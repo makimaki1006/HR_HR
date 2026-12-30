@@ -21,7 +21,7 @@
 .flow-group-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; min-height: 32px; cursor: pointer; }
 .flow-stage { font-size: 16px; font-weight: 700; }
 .flow-count { color: var(--jc-muted); font-size: 12px; font-weight: 400; }
-.flow-scroll { margin-top: 8px; overflow-x: auto; }
+.flow-scroll { margin-top: 8px; overflow-x: auto; container-type: inline-size; }
 .flow-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .flow-table th, .flow-table td { padding: 9px 8px; border-bottom: 1px solid #e6edf2; text-align: left; vertical-align: top; }
 .flow-table thead th { color: var(--jc-muted); font-size: 12px; font-weight: 600; white-space: nowrap; }
@@ -43,3 +43,8 @@
 .flow-mark-today { border-left-color: #e69f00; }
 .flow-mark-missing { border-left-color: #cc79a7; }
 .flow-mark-candidate { border-left-color: #0072b2; }
+
+/* 下書き。表が横に長くても、見えている幅に収めて左に留める（狭い画面で横に動かさずに読めるように）。 */
+.flow-draft-toggle { margin-top: 6px; }
+.flow-table .flow-draft-row > td { padding: 0 0 12px; }
+.flow-draft-slot { position: sticky; left: 0; box-sizing: border-box; width: 100cqw; }

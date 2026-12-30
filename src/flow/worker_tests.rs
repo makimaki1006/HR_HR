@@ -1,0 +1,982 @@
+//! 偽の HubSpot で、周回・読み取り・API を試す。値はすべて架空。
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::extract::State;
+use axum::http::{header, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{routing, Json, Router};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use tower_sessions::{MemoryStore, Session, SessionManagerLayer};
+
+use super::read::{plan, SEARCH_CAP};
+use super::rules::{resolve, FlowConfig, Pipelines};
+use super::tests::{at, config, pipelines, NOW};
+use super::worker::{start_worker, FlowState, StoredSettings};
+use crate::crm::rbac::{CrmAccess, CrmRole};
+use crate::hubspot::{ClientOptions, HubSpotClient};
+
+#[derive(Default)]
+struct Fake {
+    /// (メソッド, パス, 本文)
+    requests: Vec<(String, String, String)>,
+    /// Search の本文にこの文字があれば、その記録を返す
+    results: Vec<(String, Value)>,
+    /// Search の本文にこの文字があれば 500
+    fail: Option<String>,
+    /// 時刻の窓がこれ (ミリ秒) より広い Search は total を 20,000 にする
+    big_wider_than: Option<i64>,
+    /// Search の本文にこの文字があれば、total をこの数にする (担当ごとの件数)
+    totals: Vec<(String, u64)>,
+}
+
+type Shared = Arc<Mutex<Fake>>;
+
+/// 偽の HubSpot が返すパイプライン定義 (試験の見本と同じ、本物の表示名)
+fn real_like() -> Pipelines {
+    pipelines()
+}
+
+fn pipelines_json(defs: &[super::rules::PipelineDef]) -> Value {
+    json!({ "results": defs.iter().enumerate().map(|(i, p)| json!({
+        "id": p.id, "label": p.label, "displayOrder": i,
+        "stages": p.stages.iter().enumerate().map(|(j, (id, l))| json!({"id": id, "label": l, "displayOrder": j})).collect::<Vec<_>>()
+    })).collect::<Vec<_>>() })
+}
+
+fn window_width(body: &Value) -> i64 {
+    let filters = body["filterGroups"][0]["filters"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let get = |op: &str| {
+        filters
+            .iter()
+            .find(|f| f["operator"] == op)
+            .and_then(|f| f["value"].as_str())
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+    get("LTE") - get("GTE")
+}
+
+async fn fake(State(st): State<Shared>, req: Request<Body>) -> Response {
+    let method = req.method().to_string();
+    let path = req.uri().path().to_string();
+    let body =
+        String::from_utf8(to_bytes(req.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+    let mut f = st.lock().unwrap();
+    f.requests
+        .push((method.clone(), path.clone(), body.clone()));
+    assert!(
+        method == "GET" || path.ends_with("/search") || path.ends_with("/batch/read"),
+        "書き込みは認めない: {method} {path}"
+    );
+    let defs = real_like();
+    let v = match path.as_str() {
+        "/crm/v3/pipelines/deals" => pipelines_json(&defs.deals),
+        "/crm/v3/pipelines/0-421" => pipelines_json(&defs.applicants),
+        "/crm/v3/owners" | "/crm/v3/owners/" => {
+            if req_archived(&body) {
+                json!({"results": []})
+            } else {
+                json!({"results": [
+                    {"id": "101", "email": "fs1@example.com", "lastName": "架空", "firstName": "一郎"},
+                    {"id": "201", "email": "cs1@example.com", "lastName": "架空", "firstName": "二郎"}
+                ]})
+            }
+        }
+        p if p.ends_with("/search") => {
+            if f.fail.as_ref().is_some_and(|n| body.contains(n.as_str())) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
+            }
+            let b: Value = serde_json::from_str(&body).unwrap();
+            if f.big_wider_than.is_some_and(|w| window_width(&b) > w) {
+                return Json(json!({"total": 20_000, "results": []})).into_response();
+            }
+            let rs: Vec<Value> = f
+                .results
+                .iter()
+                .filter(|(n, _)| body.contains(n.as_str()))
+                .map(|(_, r)| r.clone())
+                .collect();
+            let total = f
+                .totals
+                .iter()
+                .find(|(n, _)| body.contains(n.as_str()))
+                .map(|(_, t)| *t)
+                .unwrap_or(rs.len() as u64);
+            json!({"total": total, "results": rs})
+        }
+        p if p.ends_with("/batch/read") => json!({"results": []}),
+        _ => panic!("想定外: {method} {path}"),
+    };
+    Json(v).into_response()
+}
+
+fn req_archived(_body: &str) -> bool {
+    false
+}
+
+async fn spawn(router: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+async fn start_fake(fake_state: Fake) -> (Arc<HubSpotClient>, Shared) {
+    let st: Shared = Arc::new(Mutex::new(fake_state));
+    let base = spawn(Router::new().fallback(fake).with_state(st.clone())).await;
+    let client = HubSpotClient::new(
+        "fake-key".into(),
+        &base,
+        ClientOptions {
+            timeout: Duration::from_secs(5),
+            max_retries: 0,
+            retry_base_delay: Duration::from_millis(1),
+            search_min_interval: Duration::from_millis(1),
+            rate_limited_min_wait: Duration::from_millis(1),
+        },
+    )
+    .unwrap();
+    (Arc::new(client), st)
+}
+
+fn searches(st: &Shared) -> usize {
+    st.lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(_, p, _)| p.ends_with("/search"))
+        .count()
+}
+
+/// 役割の対応を入れた設定で周回する状態
+async fn flow_with_config() -> Arc<FlowState> {
+    let flow = Arc::new(FlowState::new(true));
+    flow.set_settings(StoredSettings {
+        config: Some(config()),
+        ..Default::default()
+    })
+    .await;
+    flow
+}
+
+fn aomi(id: &str, entered: &str) -> Value {
+    json!({"id": id, "properties": {
+        "dealname": format!("架空取引{id}"), "pipeline": "21724969", "dealstage": "52035891",
+        "hs_v2_date_entered_52035891": entered
+    }})
+}
+
+fn bpo_apo(id: &str) -> Value {
+    json!({"id": id, "properties": {
+        "dealname": format!("架空取引{id}"), "pipeline": "753186575", "dealstage": "1095457875",
+        "hs_v2_date_entered_1095457875": "2026-12-15T03:00:00Z",
+        "hubspot_owner_id": "101", "bpo_26": "101"
+    }})
+}
+
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn flow_enabledが無ければhubspotを1回も読まない() {
+    let (client, st) = start_fake(Fake::default()).await;
+    let mut state = crate::handlers::admin::contract_tests::test_state(None);
+    Arc::get_mut(&mut state).unwrap().hubspot = Some(client);
+    let flow = Arc::new(FlowState::new(false));
+    assert!(!start_worker(flow.clone(), state));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(st.lock().unwrap().requests.is_empty());
+    let r = flow.response(at(NOW), |_| true);
+    assert!(!r.enabled);
+    assert!(r.tasks.is_empty());
+    // 動くのは 1 だけ (docs・.env.example と同じ)
+    for v in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("off"),
+        Some("true"),
+        Some("yes"),
+    ] {
+        assert!(!super::worker::enabled_from(v));
+    }
+    assert!(super::worker::enabled_from(Some(" 1 ")));
+}
+
+#[tokio::test]
+async fn 周回1回のsearchの回数を数える() {
+    let (client, st) = start_fake(Fake::default()).await;
+    let flow = flow_with_config().await;
+    // 15 分おきに 4 時間ぶん回す
+    let start = at(NOW);
+    let mut per_cycle = Vec::new();
+    let mut others = Vec::new();
+    for i in 0..17 {
+        let before = searches(&st);
+        let s = flow
+            .run_cycle(
+                &client,
+                None,
+                start + chrono::Duration::minutes(15 * i),
+                "1234",
+            )
+            .await;
+        assert_eq!(s.searches as usize, searches(&st) - before);
+        per_cycle.push(s.searches);
+        others.push(s.other_calls);
+    }
+    // 決まりの Search (担当ごとの件数の決まり J04 は除く)
+    let rules_only = {
+        let cfg = config();
+        let (rules, _) = resolve(&cfg, &real_like());
+        let today = at(NOW).date_naive();
+        let (d, y) = cfg.holiday_set();
+        let cal = super::detect::BusinessCalendar::new(d, y);
+        rules
+            .iter()
+            .filter(|r| r.rule.aggregate != Some(super::rules::Aggregate::Owner))
+            .filter_map(|r| plan(r, &real_like(), today, &cal, 90, false))
+            .map(|p| p.searches.len())
+            .sum::<usize>()
+    };
+    println!("flow: 決まりの Search {rules_only} 回 / 周回ごとの Search {per_cycle:?} / その他 {others:?}");
+    // どの周回も目安の上限 (30 回) 以内
+    assert!(
+        per_cycle
+            .iter()
+            .all(|n| *n <= super::worker::CYCLE_SEARCH_BUDGET),
+        "{per_cycle:?}"
+    );
+    // 1 周目は定義 2 回 + 担当者 2 回。担当者は 30 分ごとに読み直す
+    assert_eq!(others[0], 4);
+    assert_eq!(others[2], 2);
+    assert_eq!(others[1], 0);
+    // 60 分おきの決まり (J03・J11・J25) は別々の周回に分かれる: 2 時間目からは、どの周回も 30 回の山にならない
+    assert!(per_cycle[8..].iter().all(|n| *n < 30), "{per_cycle:?}");
+}
+
+#[tokio::test]
+async fn 担当ごとの件数はsearchのtotalで数えて残りの枠で順に数える() {
+    let owner_deal = json!({"id": "70", "properties": {
+        "dealname": "架空取引70", "pipeline": "753186575", "dealstage": "1095387442",
+        "hubspot_owner_id": "101", "hubspot_owner_assigneddate": "2026-12-01T01:00:00Z"
+    }});
+    let (client, st) = start_fake(Fake {
+        results: vec![("\"101\"".into(), owner_deal)],
+        totals: vec![("\"101\"".into(), 1234)],
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    let mut t = at(NOW);
+    let mut found = None;
+    for _ in 0..8 {
+        flow.run_cycle(&client, None, t, "1234").await;
+        let r = flow.response(t, |x| x.junction == "J04");
+        if let Some(x) = r.tasks.into_iter().next() {
+            found = Some(x);
+            break;
+        }
+        t += chrono::Duration::minutes(15);
+    }
+    let task = found.expect("J04 が出ない");
+    assert_eq!(task.key, "J04:owner:101");
+    assert_eq!(task.count, Some(1234));
+    assert_eq!(task.assignee_email.as_deref(), Some("fs1@example.com"));
+    // 記録は担当者 1 人につき 1 件だけ読む (limit 1)
+    let bodies: Vec<String> = st
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(_, p, b)| {
+            p.ends_with("/search")
+                && b.contains("hubspot_owner_assigneddate")
+                && b.contains("\"101\"")
+        })
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert!(!bodies.is_empty());
+    for b in &bodies {
+        let v: Value = serde_json::from_str(b).unwrap();
+        assert_eq!(v["limit"], 1);
+        assert_eq!(v["sorts"][0]["propertyName"], "hubspot_owner_assigneddate");
+    }
+    // 件数が 0 の担当者 (201) の行は出さない
+    let r = flow.response(t, |x| x.junction == "J04");
+    assert_eq!(r.tasks.len(), 1);
+}
+
+#[tokio::test]
+async fn 確かめた役割は決まりの表の役割より先に使い_読めなければproblemsに出す() {
+    let mut s = StoredSettings {
+        config: Some(config()),
+        confirmed_roles: Some(
+            [("SV".to_string(), "sv2@example.com".to_string())]
+                .into_iter()
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    let cfg = FlowState::effective(&s);
+    assert_eq!(
+        cfg.roles.get("SV").map(String::as_str),
+        Some("sv2@example.com")
+    );
+    // ほかの役割は決まりの表のまま
+    assert_eq!(
+        cfg.roles.get("経理").map(String::as_str),
+        Some("acct@example.com")
+    );
+    // 画面に返す決まりの表には重ねない
+    assert_eq!(
+        FlowState::base_config(&s)
+            .roles
+            .get("SV")
+            .map(String::as_str),
+        Some("sv@example.com")
+    );
+    let (client, _) = start_fake(Fake {
+        results: vec![("1095457875".into(), bpo_apo("60"))],
+        ..Default::default()
+    })
+    .await;
+    let flow = Arc::new(FlowState::new(true));
+    flow.set_settings(s.clone()).await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |t| t.junction == "J06");
+    assert_eq!(
+        r.tasks[0].assignee_email.as_deref(),
+        Some("sv2@example.com")
+    );
+    assert_eq!(r.tasks[0].assignee_source, super::AssigneeSource::Confirmed);
+    // 読めなければ決まりの表の役割を使い、problems に出す
+    s.confirmed_roles = None;
+    s.roles_unreadable = true;
+    flow.set_settings(s).await;
+    let later = at("2026-12-16T10:15:00+09:00");
+    flow.run_cycle(&client, None, later, "1234").await;
+    let r = flow.response(later, |t| t.junction == "J06");
+    assert_eq!(r.tasks[0].assignee_email.as_deref(), Some("sv@example.com"));
+    assert!(
+        r.problems.iter().any(|p| p.contains("確かめた役割")),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[tokio::test]
+async fn 読み取りに失敗した決まりは前の結果を残しstaleとproblemsに出す() {
+    let (client, st) = start_fake(Fake {
+        results: vec![
+            ("52035891".into(), aomi("50", "2026-12-14T01:00:00Z")),
+            ("1095457875".into(), bpo_apo("60")),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |_| true);
+    assert!(!r.stale, "{:?}", r.problems);
+    let keys: Vec<String> = r.tasks.iter().map(|t| t.junction.clone()).collect();
+    assert!(keys.contains(&"J10".to_string()), "{keys:?}");
+    assert!(keys.contains(&"J06".to_string()), "{keys:?}");
+    // 2 周目: A ヨミ (J10) の Search だけ失敗する。ほかの決まりは読み直す
+    {
+        let mut f = st.lock().unwrap();
+        f.fail = Some("52035891".into());
+        f.results.retain(|(n, _)| n != "1095457875"); // J06 の取引は付け替わった
+    }
+    let later = at("2026-12-16T10:15:00+09:00");
+    flow.run_cycle(&client, None, later, "1234").await;
+    let r = flow.response(later, |_| true);
+    assert!(r.stale);
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.starts_with("「申込書を作って送る」") && p.contains("前に読めた結果")),
+        "{:?}",
+        r.problems
+    );
+    let keys: Vec<&str> = r.tasks.iter().map(|t| t.junction.as_str()).collect();
+    assert!(keys.contains(&"J10"), "前の結果が消えた: {keys:?}");
+    assert!(!keys.contains(&"J06"), "読めた決まりは新しい結果: {keys:?}");
+}
+
+#[tokio::test]
+async fn 最初の周回で読めない決まりがあればas_ofを空にし_番号を出さない() {
+    let (client, st) = start_fake(Fake {
+        results: vec![("1095457875".into(), bpo_apo("60"))],
+        fail: Some("52035891".into()),
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |_| true);
+    // 「0 件」と読ませない: as_of は空、stale
+    assert_eq!(r.as_of, "");
+    assert!(r.stale);
+    assert!(r.problems.iter().any(
+        |p| p.contains("「申込書を作って送る」") && p.contains("まだ一度も判定できていません")
+    ));
+    // 問題の文に決まりの番号を出さない
+    assert!(
+        r.problems
+            .iter()
+            .all(|p| !p.contains("J10") && !p.contains("J06")),
+        "{:?}",
+        r.problems
+    );
+    // 読めた決まりの「やること」は返す
+    assert!(r.tasks.iter().any(|t| t.junction == "J06"));
+    // 読めるようになれば as_of が入る
+    st.lock().unwrap().fail = None;
+    let later = at("2026-12-16T10:15:00+09:00");
+    flow.run_cycle(&client, None, later, "1234").await;
+    let r = flow.response(later, |_| true);
+    assert!(!r.as_of.is_empty());
+    assert!(!r.stale, "{:?}", r.problems);
+}
+
+#[tokio::test]
+async fn 一度の条件で10000件を超えたら窓を割って読む_割れなければ途中までと出す() {
+    // 30 日より広い窓は多すぎる、と答える偽物
+    let (client, st) = start_fake(Fake {
+        results: vec![("52035891".into(), aomi("50", "2026-12-14T01:00:00Z"))],
+        big_wider_than: Some(30 * 86_400_000),
+        ..Default::default()
+    })
+    .await;
+    let cfg = config();
+    let (rules, _) = resolve(&cfg, &real_like());
+    let j10 = rules.iter().find(|r| r.rule.id == "J10").unwrap();
+    let (d, y) = cfg.holiday_set();
+    let cal = super::detect::BusinessCalendar::new(d, y);
+    let mut stats = super::read::ReadStats::default();
+    let r = super::read::read_rule(
+        &client,
+        j10,
+        &real_like(),
+        at(NOW).date_naive(),
+        &cal,
+        90,
+        &mut stats,
+    )
+    .await
+    .unwrap();
+    // 30 日の窓まで割れたので、途中で切れていない
+    assert!(!r.truncated);
+    assert_eq!(r.records.len(), 1);
+    let widths: Vec<i64> = st
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(_, p, _)| p.ends_with("/search"))
+        .map(|(_, _, b)| window_width(&serde_json::from_str(b).unwrap()))
+        .collect();
+    assert!(widths.iter().any(|w| *w <= 30 * 86_400_000));
+    assert!(widths[0] > 30 * 86_400_000);
+    // 割っても多すぎる (どの窓でも多い) なら、途中までと分かるように返す
+    let (client, _) = start_fake(Fake {
+        big_wider_than: Some(0),
+        ..Default::default()
+    })
+    .await;
+    let mut stats = super::read::ReadStats::default();
+    let r = super::read::read_rule(
+        &client,
+        j10,
+        &real_like(),
+        at(NOW).date_naive(),
+        &cal,
+        90,
+        &mut stats,
+    )
+    .await
+    .unwrap();
+    assert!(r.truncated);
+    assert!(stats.searches <= super::read::MAX_PAGES_PER_RULE);
+    let _ = SEARCH_CAP;
+}
+
+#[tokio::test]
+async fn 範囲より前の件数はproblemsに数だけ出す() {
+    let (client, st) = start_fake(Fake::default()).await;
+    // 範囲より前を数える Search (窓の下の端が 2000 年) にだけ 7 件と答える
+    st.lock().unwrap().results = (0..7)
+        .map(|i| {
+            (
+                "\"946".to_string(),
+                json!({"id": format!("{i}"), "properties": {}}),
+            )
+        })
+        .collect();
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |_| true);
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("90 日より前から止まっている取引が 7 件")),
+        "{:?}",
+        r.problems
+    );
+    // 範囲より前の記録は「やること」にしない
+    assert!(r.tasks.iter().all(|t| t.junction == "J01"), "{:?}", r.tasks);
+}
+
+// ---------------------------------------------------------------------------
+// API
+// ---------------------------------------------------------------------------
+
+const ADMIN: &str = "admin@example.com";
+const TESTER: &str = "tester@example.com";
+const OTHER: &str = "other@example.com";
+
+async fn inject(session: Session, Json(v): Json<Value>) -> StatusCode {
+    session
+        .insert(crate::auth::SESSION_USER_KEY, v["email"].as_str().unwrap())
+        .await
+        .unwrap();
+    session
+        .insert(
+            crate::auth::SESSION_LOGIN_METHOD_KEY,
+            crate::auth::LOGIN_METHOD_GOOGLE_OIDC,
+        )
+        .await
+        .unwrap();
+    StatusCode::NO_CONTENT
+}
+
+fn app(flow: Arc<FlowState>) -> Router {
+    let mut state = crate::handlers::admin::contract_tests::test_state(None);
+    let st = Arc::get_mut(&mut state).unwrap();
+    st.config.consulting_testers =
+        crate::auth::consulting_testers::ConsultingTesters::from_list(TESTER);
+    st.config.allowed_domains = vec!["example.com".into()];
+    let access = CrmAccess::from_list("")
+        .with_test_role(ADMIN, CrmRole::Admin)
+        .with_test_role(TESTER, CrmRole::Consultant)
+        .with_test_role(OTHER, CrmRole::Consultant);
+    Router::new()
+        .merge(super::routes::router_with(access, flow))
+        .route("/__test/session", routing::post(inject))
+        .with_state(state)
+        .layer(SessionManagerLayer::new(MemoryStore::default()))
+}
+
+async fn login(app: &Router, email: &str) -> String {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/__test/session")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"email": email}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    resp.headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .find(|c| c.starts_with("id="))
+        .map(|c| c.split(';').next().unwrap().to_string())
+        .unwrap()
+}
+
+async fn call(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    csrf: bool,
+    body: &str,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    if csrf {
+        // Origin の無い fetch (React の要求と同じ印)
+        b = b.header("x-requested-with", "fetch");
+    }
+    let resp = app
+        .clone()
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn apiはテスターと管理者だけ_担当で絞れて済みを押せる() {
+    let (client, _) = start_fake(Fake {
+        results: vec![
+            ("52035891".into(), aomi("50", "2026-12-14T01:00:00Z")),
+            ("1095457875".into(), bpo_apo("60")),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let app = app(flow.clone());
+
+    // 未ログインは 401、テスターでない人は 403
+    let (s, _) = call(&app, "GET", "/api/flow/tasks", None, false, "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let other = login(&app, OTHER).await;
+    let (s, v) = call(
+        &app,
+        "GET",
+        "/api/flow/tasks?owner=all",
+        Some(&other),
+        false,
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    let tester = login(&app, TESTER).await;
+    let (s, v) = call(
+        &app,
+        "GET",
+        "/api/flow/tasks?owner=all",
+        Some(&tester),
+        false,
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["enabled"], true);
+    let all = v["tasks"].as_array().unwrap().len();
+    assert!(all >= 3, "{v}");
+    // 担当者で絞る (J10 は業務管理部 = ops@example.com)
+    let (_, v) = call(
+        &app,
+        "GET",
+        "/api/flow/tasks?owner=all&junction=J10",
+        Some(&tester),
+        false,
+        "",
+    )
+    .await;
+    assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(v["tasks"][0]["assignee_email"], "ops@example.com");
+    // 自分の分 (テスターに割り当ては無い)
+    let (_, v) = call(&app, "GET", "/api/flow/tasks", Some(&tester), false, "").await;
+    assert_eq!(v["tasks"].as_array().unwrap().len(), 0);
+    // owner の番号 (101 = fs1)
+    let (_, v) = call(
+        &app,
+        "GET",
+        "/api/flow/tasks?owner=999",
+        Some(&tester),
+        false,
+        "",
+    )
+    .await;
+    assert_eq!(v["tasks"].as_array().unwrap().len(), 0);
+    let (s, _) = call(
+        &app,
+        "GET",
+        "/api/flow/tasks?owner=abc",
+        Some(&tester),
+        false,
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // 「済み」: CSRF が無ければ断る、押せない行は断る、監査 DB が無ければ 503
+    let key = v_key(&flow, "J01");
+    let uri = format!("/api/flow/tasks/{}/done", key);
+    let (s, _) = call(&app, "POST", &uri, Some(&tester), false, "").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let j10 = v_key(&flow, "J10");
+    let (s, _) = call(
+        &app,
+        "POST",
+        &format!("/api/flow/tasks/{j10}/done"),
+        Some(&tester),
+        true,
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call(&app, "POST", &uri, Some(&tester), true, "").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 決まりの表: 管理者だけ
+    let (s, _) = call(&app, "GET", "/api/flow/rules", Some(&tester), false, "").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let admin = login(&app, ADMIN).await;
+    let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 21);
+    assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
+    // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
+    let (s, v) = call(
+        &app,
+        "PUT",
+        "/api/flow/rules",
+        Some(&admin),
+        true,
+        "{\"rules\": 1}",
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let mut cfg = FlowConfig::default_rules();
+    cfg.rules.iter_mut().find(|r| r.id == "J10").unwrap().stages[0].stage = "架空のステージ".into();
+    let (s, v) = call(
+        &app,
+        "PUT",
+        "/api/flow/rules",
+        Some(&admin),
+        true,
+        &serde_json::to_string(&cfg).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "unknown_stages");
+    // 形もステージ名も正しいが監査 DB が無い → 503
+    let (s, v) = call(
+        &app,
+        "PUT",
+        "/api/flow/rules",
+        Some(&admin),
+        true,
+        &serde_json::to_string(&FlowConfig::default_rules()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+}
+
+fn v_key(flow: &FlowState, junction: &str) -> String {
+    flow.snapshot()
+        .tasks
+        .iter()
+        .find(|t| t.junction == junction)
+        .unwrap_or_else(|| panic!("{junction}"))
+        .key
+        .clone()
+}
+
+#[tokio::test]
+async fn 済みの印は応答から外れる() {
+    let flow = flow_with_config().await;
+    let (client, _) = start_fake(Fake::default()).await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let key = v_key(&flow, "J01");
+    flow.mark_done_local(&key);
+    let r = flow.response(at(NOW), |_| true);
+    assert!(r.tasks.iter().all(|t| t.key != key));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 周回はhr_hr側の記録を日付の元に使い_読めなければその決まりだけ判定しない() {
+    use super::records::{self, Who};
+    let mut cfg = config();
+    let j = cfg.rules.iter_mut().find(|r| r.id == "J19").unwrap();
+    let mut v = serde_json::to_value(&*j).unwrap();
+    v["date"] = json!({"from": "property", "property": "record:first_mtg_date"});
+    v["offset"] = json!({"days": 1, "business": true});
+    *j = serde_json::from_value(v).unwrap();
+    cfg.validate().unwrap();
+    let deal = |id: &str| {
+        json!({"id": id, "properties": {
+            "dealname": format!("架空取引{id}"), "pipeline": "21596025", "dealstage": "52016153",
+            "consultant": "201"
+        }})
+    };
+    let (client, st) = start_fake(Fake {
+        results: vec![
+            ("52016153".into(), deal("90")),
+            ("52016153".into(), deal("91")),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let flow = Arc::new(FlowState::new(true));
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    let j19 = |flow: &FlowState| -> Vec<String> {
+        flow.response(at(NOW), |t| t.junction == "J19")
+            .tasks
+            .iter()
+            .filter(|t| t.junction == "J19")
+            .map(|t| format!("{} {}", t.object_id, &t.started_at[..10]))
+            .collect()
+    };
+
+    // 監査 DB が無い: 空とみなさず、判定しない
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    assert!(j19(&flow).is_empty());
+    let problems = flow.response(at(NOW), |_| true).problems;
+    assert!(
+        problems.iter().any(|p| p.contains("HR_HR 側の記録")),
+        "{problems:?}"
+    );
+
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    records::save(
+        &audit,
+        "90",
+        "first_mtg_date",
+        "",
+        "2026-12-15",
+        None,
+        &Who::default(),
+    )
+    .await
+    .unwrap();
+    flow.run_cycle(
+        &client,
+        Some(&audit),
+        at("2026-12-16T10:20:00+09:00"),
+        "1234",
+    )
+    .await;
+    assert_eq!(j19(&flow), ["90 2026-12-16"]);
+    // HubSpot には記録の名前を渡さない
+    assert!(st
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .all(|(_, _, b)| !b.contains("record:")));
+}
+
+/// 求人の結び付きと状態だけを返す偽の HubSpot
+async fn listings_fake(req: Request<Body>) -> Json<Value> {
+    let link = |from: &str, to: &[&str]| json!({"from": {"id": from}, "to": to.iter().map(|l| json!({"toObjectId": l.parse::<i64>().unwrap()})).collect::<Vec<_>>()});
+    let listing =
+        |id: &str, status: &str| json!({"id": id, "properties": {"kyuujin_status": status}});
+    Json(match req.uri().path() {
+        "/crm/v4/associations/deals/0-420/batch/read" => json!({"results": [
+            link("1", &["11", "12"]),
+            link("2", &["21", "22"]),
+            link("3", &["31", "32"]),
+            link("4", &[]),
+        ]}),
+        "/crm/v3/objects/0-420/batch/read" => json!({"results": [
+            listing("22", "公開中"),
+            listing("32", "公開終了"),
+        ]}),
+        p => panic!("想定外: {p}"),
+    })
+}
+
+#[tokio::test]
+async fn 求人ごとの記録は_公開が終わっていない求人の全部にあるときだけそろう() {
+    let base = spawn(Router::new().fallback(listings_fake)).await;
+    let client = HubSpotClient::new("fake-key".into(), &base, ClientOptions::default()).unwrap();
+    let has = |ids: &[&'static str]| {
+        ids.iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+    };
+    // 1 = 全部にある / 2 = 公開中の 1 件に無い / 3 = 無いのは終わった求人だけ / 4 = 求人が結び付いていない
+    let recorded = std::collections::HashMap::from([
+        ("1", has(&["11", "12"])),
+        ("2", has(&["21"])),
+        ("3", has(&["31"])),
+        ("4", has(&["41"])),
+    ]);
+    let mut stats = Default::default();
+    let done = super::read::complete_listing_records(&client, &recorded, &mut stats)
+        .await
+        .unwrap();
+    let mut done: Vec<_> = done.into_iter().collect();
+    done.sort();
+    assert_eq!(done, ["1", "3"]);
+    assert_eq!(stats.other_calls, 2);
+}
+
+#[test]
+fn 範囲の外はsearchに入れられる条件だけの決まりで数える() {
+    let cfg = config();
+    let (rules, _) = resolve(&cfg, &real_like());
+    let counted: Vec<&str> = rules
+        .iter()
+        .filter(|r| super::worker::counts_out_of_range(r))
+        .map(|r| r.rule.id.as_str())
+        .collect();
+    // 消えるはずの取引まで数えてしまう決まり (架電・同じ会社・同じ値・チーム・日付の条件) は数えない
+    for id in ["J03", "J06", "J07", "J11", "J18", "J25"] {
+        assert!(!counted.contains(&id), "{id}: {counted:?}");
+    }
+    for id in ["J10", "J15", "J17", "J19", "J21", "J22"] {
+        assert!(counted.contains(&id), "{id}: {counted:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 済みの印は読めるまで周回ごとに読み直す() {
+    let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    // 起動の直後は印の表が読めない
+    conn.lock()
+        .unwrap()
+        .execute_batch("DROP TABLE flow_task_marks")
+        .unwrap();
+    let (client, _) = start_fake(Fake::default()).await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, Some(&audit), at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |_| true);
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("「済み」の印をまだ読めていません")),
+        "{:?}",
+        r.problems
+    );
+    let key = r
+        .tasks
+        .iter()
+        .find(|t| t.junction == "J01")
+        .expect("J01")
+        .key
+        .clone();
+    // 読めるようになったら、次の周回で読み、前に済みにした行は出ない
+    {
+        let c = conn.lock().unwrap();
+        c.execute_batch(
+            "CREATE TABLE flow_task_marks (key TEXT PRIMARY KEY, marked_by TEXT NOT NULL, marked_at TEXT NOT NULL)",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO flow_task_marks (key, marked_by, marked_at) VALUES (?1, 'x@example.com', ?2)",
+            rusqlite::params![key, chrono::Utc::now().to_rfc3339()],
+        )
+        .unwrap();
+    }
+    let later = at("2026-12-16T10:15:00+09:00");
+    flow.run_cycle(&client, Some(&audit), later, "1234").await;
+    let r = flow.response(later, |_| true);
+    assert!(
+        !r.problems.iter().any(|p| p.contains("「済み」の印")),
+        "{:?}",
+        r.problems
+    );
+    assert!(r.tasks.iter().all(|t| t.key != key));
+}

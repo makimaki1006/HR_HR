@@ -66,6 +66,20 @@ fn escape(text: &str) -> String {
     safe(text, NAME_CHARS)
 }
 
+/// 「宛先について」の行。Slack の飾り文字にはしない (& < > だけ直す)。
+/// 宛先のメールアドレスの `_` などを崩さないよう、[`safe`] の読み替えはしない (枠は `verbatim`)。
+fn plain_line(text: &str) -> String {
+    let mut t: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(WHY_CHARS)
+        .collect();
+    if text.chars().count() > WHY_CHARS {
+        t.push('…');
+    }
+    slack_bot::escape(&t)
+}
+
 /// リンク。`url` が `/` で始まれば、送るときにアプリの URL を足す ([`compose`])。
 fn link(url: &str, label: &str) -> String {
     format!("<{}|{}>", slack_bot::escape(url), escape(label))
@@ -126,6 +140,14 @@ pub(super) fn compose(
             Read::Wait => sections.push(vec![unread(title)]),
             // 比べる相手は変えない (次に読めた日に、間に入ったものも知らせる)。
             Read::Unread(why) => sections.push(vec![unread(why)]),
+            // そのまま並べる欄 (宛先について)。見出しだけ付けて、リンクは付けない。
+            Read::Plain(lines) => {
+                if !lines.is_empty() {
+                    let mut s = vec![format!("*{title}*")];
+                    s.extend(lines.iter().map(|l| plain_line(l)));
+                    sections.push(s);
+                }
+            }
             Read::Logins(media) => {
                 let mut s: Vec<String> = Vec::new();
                 for m in media {

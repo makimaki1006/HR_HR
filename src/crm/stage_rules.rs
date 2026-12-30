@@ -112,6 +112,25 @@ impl StageRules {
     }
 }
 
+/// ステージの決まりに出てくる取引の項目の、画面に出す名前 (`stage_rule_property_defs.json`)
+pub fn property_label(name: &str) -> Option<&'static str> {
+    static LABELS: OnceLock<HashMap<String, String>> = OnceLock::new();
+    LABELS
+        .get_or_init(|| {
+            let v: serde_json::Value =
+                serde_json::from_str(include_str!("stage_rule_property_defs.json"))
+                    .unwrap_or_default();
+            v["deals"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|d| Some((d["name"].as_str()?.into(), d["label"].as_str()?.into())))
+                .collect()
+        })
+        .get(name)
+        .map(String::as_str)
+}
+
 static RULES: OnceLock<StageRules> = OnceLock::new();
 
 /// 起動時に 1 回だけ読む。JSON が壊れていればここで panic する (テストで必ず通るのでビルド済みなら起きない)

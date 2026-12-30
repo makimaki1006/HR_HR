@@ -162,10 +162,12 @@ pub struct FlowRecord {
     pub props: BTreeMap<String, String>,
     /// `NoNewerCompanyDeal` の答え。読み取り側が調べられなかったら None (条件は成り立つとみなす)
     pub newer_company_deal: Option<bool>,
+    /// 集計の決まりで、この 1 件が何件ぶんか (担当ごとの件数を Search の total で数えたとき)。None は 1 件
+    pub weight: Option<u32>,
 }
 
 impl FlowRecord {
-    fn prop(&self, name: &str) -> Option<&str> {
+    pub(crate) fn prop(&self, name: &str) -> Option<&str> {
         self.props
             .get(name)
             .map(|s| s.trim())
@@ -178,6 +180,10 @@ impl FlowRecord {
 pub struct OwnerInfo {
     pub email: String,
     pub name: String,
+    /// HubSpot のチームの名前
+    pub teams: Vec<String>,
+    /// 退職者でない (HubSpot で archived でない)
+    pub active: bool,
 }
 
 /// 判定に要る今の状態。
@@ -275,7 +281,7 @@ fn short_hash(s: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// 1 件の記録が決まりの「今いる所」に合うか (ステージ・パイプライン・時刻によらない条件)
-fn in_scope(rule: &ResolvedRule, r: &FlowRecord) -> bool {
+fn in_scope(rule: &ResolvedRule, r: &FlowRecord, owners: &HashMap<String, OwnerInfo>) -> bool {
     let here = (r.pipeline.clone(), r.stage.clone());
     if !rule.stages.is_empty() && !rule.stages.contains(&here) {
         return false;
@@ -286,7 +292,15 @@ fn in_scope(rule: &ResolvedRule, r: &FlowRecord) -> bool {
     if !rule.rule.pipelines.is_empty() && !rule.rule.pipelines.contains(&r.pipeline) {
         return false;
     }
-    rule.rule.conditions.iter().all(|c| match c {
+    rule.rule
+        .conditions
+        .iter()
+        .all(|c| scope_holds(c, r, owners))
+}
+
+/// 今いる所の条件 1 つ (時刻による条件は始まりが決まってから見るので、ここでは成り立つ)
+fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo>) -> bool {
+    match c {
         Condition::Empty { property } => r.prop(property).is_none(),
         Condition::NotEmpty { property } => r.prop(property).is_some(),
         Condition::Eq { property, value } => r.prop(property) == Some(value.trim()),
@@ -297,11 +311,16 @@ fn in_scope(rule: &ResolvedRule, r: &FlowRecord) -> bool {
             (Some(a), Some(b)) => a == b,
             _ => false,
         },
+        Condition::OwnerInTeam { property, teams } => r
+            .prop(property)
+            .and_then(|id| owners.get(id))
+            .is_some_and(|o| o.teams.iter().any(|t| teams.iter().any(|x| x.trim() == t))),
+        Condition::AnyOf { conditions } => conditions.iter().any(|c| scope_holds(c, r, owners)),
         // 時刻による条件は始まりが決まってから見る
         Condition::DateNotPassed { .. }
         | Condition::NotAfterStart { .. }
         | Condition::NoNewerCompanyDeal => true,
-    })
+    }
 }
 
 /// 始まりが決まってから見る条件
@@ -371,7 +390,7 @@ fn start_of(rule: &ResolvedRule, r: &FlowRecord, ctx: &DetectCtx) -> Option<Date
 }
 
 /// 日付の元を読む (始まりの日時・`date_offset` の元の日は全部ここを通る)。
-/// 日付の元を増やすとき (HR_HR 側の記録など) は [`DateSource`] に足してここだけを直す
+/// HR_HR 側の記録 (`record:first_mtg_date` など) は、周回が項目と同じ形で値に混ぜる ([`super::records::attach`])
 pub fn read_date(src: &DateSource, r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
     match src {
         DateSource::Property { property } => r.prop(property).and_then(parse_hubspot_time),
@@ -419,8 +438,9 @@ fn assignee_of(
     for a in &rule.rule.assignee {
         match a {
             Assignee::OwnerProperty(p) => {
+                // 退職した人は担当にしない (次の決め方へ。最後は fallback)
                 if let Some(o) = r.and_then(|r| r.prop(p)).and_then(|id| ctx.owners.get(id)) {
-                    if !o.email.trim().is_empty() {
+                    if o.active && !o.email.trim().is_empty() {
                         return (
                             Some(o.email.clone()),
                             Some(o.name.clone()),
@@ -517,7 +537,7 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         assignee_name: name,
         assignee_missing: missing,
         assignee_source: source,
-        has_draft: false,
+        has_draft: super::drafts::has_draft(&rule.rule.id),
         object_type: object_type(rule.rule.object),
         hubspot_url: hubspot_url(rule.rule.object, &b.object_id, ctx.portal_id),
         app_url: app_url(rule, &b.object_id),
@@ -560,7 +580,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         BTreeMap::new();
     let mut seen = HashSet::new();
     for r in records {
-        if !seen.insert(r.id.as_str()) || !in_scope(rule, r) {
+        if !seen.insert(r.id.as_str()) || !in_scope(rule, r, ctx.owners) {
             continue;
         }
         let Some(start) = start_of(rule, r, ctx) else {
@@ -599,7 +619,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
                 ),
             };
             let e = groups.entry(group).or_insert((0, start, visible, r));
-            e.0 += 1;
+            e.0 += r.weight.unwrap_or(1);
             if start < e.1 {
                 e.1 = start;
             }

@@ -15,8 +15,13 @@ export const QUEUE_SORTS = [
   { value: 'last_call_asc', label: '最終架電日が古い順(未架電が先頭)' },
   { value: 'last_call_desc', label: '最終架電日が新しい順' },
 ] as const;
-export type QueueSort = (typeof QUEUE_SORTS)[number]['value'] | 'created_desc' | PropertySort;
-const SORT_VALUES: readonly string[] = QUEUE_SORTS.map(s => s.value);
+/**
+ * つながりやすさの点順 (作る順番 5-2)。点はサーバーが業種 × 曜日 × 時間帯の接触率から付ける (`call_rank.rs`)。
+ * いまはテスターと管理者だけに選択肢として出す (サーバー側でも断る)
+ */
+export const RANK_SORT = { value: 'contact_score_desc', label: 'つながりやすさ順' } as const;
+export type QueueSort = (typeof QUEUE_SORTS)[number]['value'] | 'created_desc' | typeof RANK_SORT.value | PropertySort;
+const SORT_VALUES: readonly string[] = [...QUEUE_SORTS.map(s => s.value), RANK_SORT.value];
 
 export type QueueDue = 'all' | 'today';
 export type QueueMode = 'live' | 'fixture';
@@ -59,8 +64,10 @@ export function withPipelines(f: QueueFilters, ids: string[]): QueueFilters {
 export function withTarget(f: QueueFilters, target: 'all' | undefined): QueueFilters {
   return {...f,target,stages:[],due:'all',sort:target==='all'?'created_desc':'default'};
 }
-export function sortsFor(f: QueueFilters): {value:QueueSort;label:string}[] {
-  return f.target==='all' ? [{value:'created_desc',label:'作成日の新しい順'},...QUEUE_SORTS.filter(s=>s.value!=='default').map(s=>({value:s.value,label:s.label.replace('(未架電が先頭)','')}))] : [...QUEUE_SORTS];
+export function sortsFor(f: QueueFilters, rank = false): {value:QueueSort;label:string}[] {
+  if (f.target==='all') return [{value:'created_desc',label:'作成日の新しい順'},...QUEUE_SORTS.filter(s=>s.value!=='default').map(s=>({value:s.value,label:s.label.replace('(未架電が先頭)','')}))];
+  // 点順は架電対象だけのとき (テスターと管理者だけ)
+  return rank ? [...QUEUE_SORTS, RANK_SORT] : [...QUEUE_SORTS];
 }
 export function groupsOf(f: Pick<QueueFilters, 'conditions' | 'conditionGroups'>): PropertyCondition[][] {
   return f.conditionGroups ?? (f.conditions.length ? [f.conditions] : []);
@@ -291,6 +298,8 @@ export function errorMessage(kind: string | null, status: number | null): string
     case 'hubspot_decode': return 'HubSpot の応答を読み取れませんでした。管理者に連絡してください。';
     case 'not_configured': return 'HubSpot への接続が設定されていません。管理者に連絡してください。';
     case 'cursor_mismatch': return '続きの読み込みに使う情報が古くなりました。最初から読み直してください。';
+    case 'score_not_ready': return 'つながりやすさの点をまだ用意できていません(毎朝の更新で用意されます)。しばらく待ってから再試行してください。';
+    case 'score_sort_not_allowed': return 'つながりやすさの順は、架電対象のときだけ使えます。';
     case 'condition_limit': return LIMIT_MESSAGE;
     case 'invalid_conditions': return '追加条件を使えません。項目・値を確認し、追加条件・担当者・日付の指定を減らして再試行してください。';
     case 'invalid_param': return '条件の指定が正しくないため取得できませんでした。条件を見直してください。';
@@ -305,6 +314,7 @@ export function errorMessage(kind: string | null, status: number | null): string
 
 export function unauthorizedMessage(kind: string | null, status: number): string {
   if (status === 401 || kind === 'auth_required') return 'ログインが必要です。Google Workspace でログインし直してください。';
+  if (kind === 'score_sort_not_allowed') return 'つながりやすさの順は、いまはテスターと管理者だけが使えます。';
   return 'このアカウントには架電キューを見る権限がありません。';
 }
 

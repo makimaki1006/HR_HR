@@ -212,6 +212,15 @@ struct Inner {
 pub struct HubSpotClient {
     inner: Arc<Inner>,
     priority: Priority,
+    /// 読み取りの回数の上限 (付けた複製だけ。[`Self::with_budget`])
+    budget: Option<Arc<Budget>>,
+}
+
+/// 回数の上限。使った回数と、上限に当たって断ったか
+struct Budget {
+    limit: u32,
+    used: std::sync::atomic::AtomicU32,
+    exceeded: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for HubSpotClient {
@@ -444,7 +453,54 @@ impl HubSpotClient {
                 raw_flights: Flights::default(),
             }),
             priority: Priority::Interactive,
+            budget: None,
         })
+    }
+
+    /// 呼び出しの回数に上限を付けた複製。上限を超える呼び出しは HubSpot に送らず [`HubSpotError::Busy`] を返す
+    /// (429・5xx の retry も回数に入れるが、始めた呼び出しの途中では止めない)
+    pub fn with_budget(&self, limit: u32) -> Self {
+        Self {
+            budget: Some(Arc::new(Budget {
+                limit,
+                used: Default::default(),
+                exceeded: Default::default(),
+            })),
+            ..self.clone()
+        }
+    }
+
+    /// [`Self::with_budget`] の複製で使った回数
+    pub fn budget_used(&self) -> u32 {
+        self.budget
+            .as_ref()
+            .map_or(0, |b| b.used.load(Ordering::Acquire))
+    }
+
+    /// 上限に当たって断った呼び出しがあるか
+    pub fn budget_exceeded(&self) -> bool {
+        self.budget
+            .as_ref()
+            .is_some_and(|b| b.exceeded.load(Ordering::Acquire))
+    }
+
+    /// 1 回分を使う。上限に達していたら断る
+    fn spend(&self) -> Result<(), HubSpotError> {
+        let Some(b) = &self.budget else {
+            return Ok(());
+        };
+        let ok = b
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < b.limit).then_some(n + 1)
+            })
+            .is_ok();
+        if ok {
+            Ok(())
+        } else {
+            b.exceeded.store(true, Ordering::Release);
+            Err(HubSpotError::Busy)
+        }
     }
 
     /// 案件の保存試行の世代。成功・通信不明の後に進め、古い集計を失効させる。
@@ -465,6 +521,7 @@ impl HubSpotClient {
         Self {
             inner: self.inner.clone(),
             priority,
+            budget: self.budget.clone(),
         }
     }
 
@@ -657,6 +714,7 @@ impl HubSpotClient {
             vec![("properties", properties.join(","))]
         };
         let v = if fresh {
+            self.spend()?;
             self.send_uncoalesced(&Method::GET, &path, &query, None)
                 .await?
         } else {
@@ -673,6 +731,7 @@ impl HubSpotClient {
     ) -> Result<HubSpotRecord, HubSpotError> {
         check_id(id)?;
         let path = format!("/crm/v3/objects/0-420/{id}");
+        self.spend()?;
         let value = self
             .send_uncoalesced(
                 &Method::GET,
@@ -1517,6 +1576,7 @@ impl HubSpotClient {
             return Err(HubSpotError::Decode("invalid path".into()));
         }
         let method = if post { Method::POST } else { Method::GET };
+        self.spend()?;
         let key = flight_key("raw", self.priority, &method, path, query, body);
         self.inner
             .raw_flights
@@ -1615,6 +1675,7 @@ impl HubSpotClient {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<Value, HubSpotError> {
+        self.spend()?;
         let key = flight_key("json", self.priority, &method, path, query, body);
         self.inner
             .flights
@@ -1649,6 +1710,9 @@ impl HubSpotClient {
                 Attempt::Retryable { err, wait } => {
                     if attempt >= self.inner.opts.max_retries {
                         return Err(err);
+                    }
+                    if let Some(b) = &self.budget {
+                        b.used.fetch_add(1, Ordering::AcqRel);
                     }
                     let exp = self
                         .inner
