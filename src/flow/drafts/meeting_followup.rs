@@ -260,7 +260,7 @@ impl Drafter for MeetingFollowup {
                             .push("すでに同じヨミのステージです（書くことはありません）".into());
                     } else if prop(&deal, "pipeline") != Some(YOMI_PIPELINE) {
                         warnings.push(format!(
-                            "取引が別のバイプラインにいるため、ヨミのステージは書きません（{origin}）"
+                            "取引が別のパイプラインにいるため、ヨミのステージは書きません（{origin}）"
                         ));
                     } else if let Some(e) = &defs_error {
                         warnings.push(format!(
@@ -889,7 +889,7 @@ mod tests {
         .await;
         let yomi = by_id(&drafts, "yomi");
         assert!(yomi.would_write.iter().all(|w| w.property != "dealstage"));
-        assert!(yomi.warnings.iter().any(|w| w.contains("別のバイプライン")));
+        assert!(yomi.warnings.iter().any(|w| w.contains("別のパイプライン")));
     }
 
     #[tokio::test]

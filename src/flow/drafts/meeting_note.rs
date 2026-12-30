@@ -647,10 +647,17 @@ static MONTH_EDGE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(再来月|来月|翌月|今月)\s*の?\s*(末|月初|頭|始め)").unwrap());
 static WEEKDAY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:(再来週|さ来週|来々週|来週|翌週|次週|次の週|今週)\s*の?\s*)?(月|火|水|木|金|土|日)\s*曜\s*日?",
+        // 「来週、木曜」「来週（木曜）」「来週中の木曜」のように、間に読点・かっこ・助詞があっても週を先に読む
+        r"(?:(再来週|さ来週|来々週|翌々週|来週|翌週|次週|次の週|今週)\s*(?:中|内|あたり|辺り|頃|ごろ|くらい|ぐらい)?[\s、,。・:(\[「のにはで]*)?(月|火|水|木|金|土|日)\s*曜\s*日?",
     )
     .unwrap()
 });
+/// 曜日と組にならずに残った週の言葉 (「来週以降の木曜」「先週木曜」「毎週木曜」「第3木曜」)
+static LOOSE_WEEK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"週|第\s*[0-9一二三四五]").unwrap());
+/// 読み方を決めていない相対の言葉。後ろの「来週」「来月」「来年」だけを読むと早い日になる
+static UNREAD_RELATIVE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"々来週|々来月|さ来月|々来年|再来年|さ来年").unwrap());
 static HALF_YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"半年\s*(後|以内|まで)").unwrap());
 static OFFSET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(\d{1,3})\s*(日|週間|か月|ヶ月|カ月|ケ月|箇月|年)\s*(後|以内)").unwrap()
@@ -690,6 +697,8 @@ struct Hit {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HitKind {
     Day,
+    /// 週の言葉と曜日の組 (「来週木曜」)
+    WeekAndDay,
     /// 週の書かれていない曜日 (「12月17日 木曜」の「木曜」も)
     Weekday(Weekday),
     /// 今日・本日・当日
@@ -821,16 +830,17 @@ fn find_dates(s: &str, base: NaiveDate, base_label: &str) -> (Vec<Hit>, String) 
         };
         let offset = match week.as_str() {
             "今週" => 0,
-            "再来週" | "さ来週" | "来々週" => 14,
+            "再来週" | "さ来週" | "来々週" | "翌々週" => 14,
             _ => 7,
         };
-        day(
-            Some(base + Duration::days(offset + wd_idx - base_idx)),
+        Some((
+            base + Duration::days(offset + wd_idx - base_idx),
             format!(
                 "「{}」＝ {base_label} の週（月曜始まり）から数えて ",
                 c[0].trim()
             ),
-        )
+            HitKind::WeekAndDay,
+        ))
     });
     scan(&HALF_YEAR, &mut text, &mut hits, |c| {
         day(Some(add_months(base, 6)), counted(c))
@@ -872,6 +882,9 @@ pub fn resolve_when(raw: &str, base: NaiveDate, base_label: &str) -> When {
         date: None,
         how: format!("日付に直せませんでした（{why}）"),
     };
+    if UNREAD_RELATIVE.is_match(s) {
+        return not("読み方を決めていない書き方です。日付を確かめてください");
+    }
     // 「本日の御礼、来週木曜に再訪」の「本日」は、ほかに日付があれば数えない
     if hits.iter().any(|h| h.kind != HitKind::Today) {
         hits.retain(|h| h.kind != HitKind::Today);
@@ -879,7 +892,7 @@ pub fn resolve_when(raw: &str, base: NaiveDate, base_label: &str) -> When {
     // 「12月17日 木曜」の「木曜」は、日付と合っていれば数えない
     let mut days: Vec<NaiveDate> = hits
         .iter()
-        .filter(|h| h.kind == HitKind::Day)
+        .filter(|h| matches!(h.kind, HitKind::Day | HitKind::WeekAndDay))
         .map(|h| h.date)
         .collect();
     days.dedup();
@@ -900,6 +913,10 @@ pub fn resolve_when(raw: &str, base: NaiveDate, base_label: &str) -> When {
     };
     if hits.iter().any(|h| h.date != first.date) || has_bare_day(&rest) {
         return not("日付が 2 つ以上あり、1 つに決まりません");
+    }
+    // 週の言葉が曜日と組にならずに残っていれば、どの週か決まらない (いちばん近い曜日にしない)
+    if !hits.iter().any(|h| h.kind == HitKind::Day) && LOOSE_WEEK.is_match(&rest) {
+        return not("週と曜日の組が 1 つに決まりません。日付を確かめてください");
     }
     if loose_month {
         return not(if matches!(first.kind, HitKind::Weekday(_)) {
@@ -1683,6 +1700,29 @@ AI所感：決裁者まで話が進んだ";
         ] {
             assert_eq!(d(same), NaiveDate::from_ymd_opt(2026, 12, 17), "{same}");
         }
+        // 週の言葉と曜日の間に読点・かっこ・助詞があっても、週を先に読む (レビュー PR772 の 2 回目)
+        for next_week in [
+            "来週、木曜10時",
+            "来週（木曜）10時",
+            "来週中、木曜10時に再訪",
+            "来週 木曜日",
+            "来週は木曜10時",
+            "来週に、木曜の10時",
+        ] {
+            assert_eq!(
+                d(next_week),
+                NaiveDate::from_ymd_opt(2026, 12, 17),
+                "{next_week}"
+            );
+        }
+        for after_next in ["再来週、火曜14時", "再来週あたりの火曜", "翌々週の火曜"]
+        {
+            assert_eq!(
+                d(after_next),
+                NaiveDate::from_ymd_opt(2026, 12, 22),
+                "{after_next}"
+            );
+        }
         // 1 つに決まらない文は直さない
         for vague in [
             "来週月曜か火曜",
@@ -1699,6 +1739,18 @@ AI所感：決裁者まで話が進んだ";
             "12/14の週",
             "12月17日 金曜",
             "来週木曜、または1月",
+            "来週以降の木曜",
+            "先週木曜に送付済み",
+            "第3木曜",
+            "第三週の木曜",
+            "毎週木曜",
+            "木曜（来週）10時",
+            "来週の水・木曜",
+            "来週資料を送り、木曜に再訪",
+            "来週木曜に送付、再来週に確認",
+            "再々来週火曜",
+            "さ来月10日",
+            "再来年2月10日",
         ] {
             assert_eq!(d(vague), None, "{vague}");
         }
