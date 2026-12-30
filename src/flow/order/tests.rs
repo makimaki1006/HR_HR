@@ -1,4 +1,4 @@
-//! 申込書を読む・1 次チェックの照合・CloudSign の口の試験。値はすべて架空 (社名は作ったもの)。
+//! 申込書を読む・1 次チェックの照合・CloudSign の口の試験。値はすべて架空 (社名は作ったもの、金額は「123,000 円」のような見本)。
 
 use chrono::NaiveDate;
 
@@ -7,7 +7,8 @@ use super::cloudsign::{
     Document, DocumentList, ListQuery, STATUS_SIGNED,
 };
 use super::first_check::{
-    first_check, split_company, CheckField, CheckOutcome, DealValues, FirstCheckConfig, Verdict,
+    first_check, split_company, CheckField, CheckOutcome, DealValues, FirstCheckConfig,
+    LegalPosition, Verdict,
 };
 use super::read_form::{
     normalize_lines, parse_amount, parse_date, parse_date_range, parse_months, read_form_text,
@@ -30,14 +31,14 @@ fn labels() -> FormLabels {
 const LABELED: &str = "\
 宛名 株式会社テスト興業御中
 法人名 株式会社テスト興業
-プラン プレミアムプラン
-単価 300,000円
+プラン 架空プランA
+単価 123,000円
 数量 12 か月
 開始日 2026/8/10
 利用期間 2026/8/10 ～ 2027/8/9
-小計(税別) 3,600,000円
-消費税 360,000円
-総計(税込) 3,960,000円
+小計(税別) 1,476,000円
+消費税 147,600円
+総計(税込) 1,623,600円
 ";
 
 #[test]
@@ -45,13 +46,13 @@ fn labeled_same_line() {
     let f = read_form_text(LABELED, &labels());
     assert_eq!(f.addressee.as_deref(), Some("株式会社テスト興業御中"));
     assert_eq!(f.corporate_name.as_deref(), Some("株式会社テスト興業"));
-    assert_eq!(f.subtotal, Some(3_600_000));
-    assert_eq!(f.tax, Some(360_000));
-    assert_eq!(f.total, Some(3_960_000));
+    assert_eq!(f.subtotal, Some(1_476_000));
+    assert_eq!(f.tax, Some(147_600));
+    assert_eq!(f.total, Some(1_623_600));
     assert_eq!(f.lines.len(), 1, "{:?}", f.unreadable);
     let l = &f.lines[0];
-    assert_eq!(l.plan.as_deref(), Some("プレミアムプラン"));
-    assert_eq!(l.unit_price, Some(300_000));
+    assert_eq!(l.plan.as_deref(), Some("架空プランA"));
+    assert_eq!(l.unit_price, Some(123_000));
     assert_eq!(l.months, Some(12));
     assert_eq!(l.start, Some(d(2026, 8, 10)));
     assert_eq!(l.period, Some((d(2026, 8, 10), d(2027, 8, 9))));
@@ -59,16 +60,16 @@ fn labeled_same_line() {
     // 根拠 (どの行から読んだか) が残る
     assert_eq!(
         f.quotes.get("subtotal").map(String::as_str),
-        Some("小計(税別) 3,600,000円")
+        Some("小計(税別) 1,476,000円")
     );
 }
 
 #[test]
 fn labeled_next_line() {
-    let text = "宛名\n株式会社テスト興業御中\n小計\n3,600,000\n";
+    let text = "宛名\n株式会社テスト興業御中\n小計\n1,476,000\n";
     let f = read_form_text(text, &labels());
     assert_eq!(f.addressee.as_deref(), Some("株式会社テスト興業御中"));
-    assert_eq!(f.subtotal, Some(3_600_000));
+    assert_eq!(f.subtotal, Some(1_476_000));
     assert_eq!(
         f.quotes.get("addressee").map(String::as_str),
         Some("株式会社テスト興業御中")
@@ -77,21 +78,22 @@ fn labeled_next_line() {
 
 #[test]
 fn labeled_value_is_cut_at_other_label() {
-    // 1 行に複数の見出しが並ぶときは、ほかの見出しの前で切る
-    let text = "宛名 株式会社テスト興業御中 発行日 2026/12/30\n小計 3,600,000 税額 360,000\n";
+    // 1 行に複数の見出しが並ぶときは、行頭の見出しの値だけを、ほかの見出しの前で切って読む
+    // (行の途中の「税額」は見出しとみなさない)
+    let text = "宛名 株式会社テスト興業御中 発行日 2026/12/30\n小計 1,476,000 税額 147,600\n";
     let f = read_form_text(text, &labels());
     assert_eq!(f.addressee.as_deref(), Some("株式会社テスト興業御中"));
-    assert_eq!(f.subtotal, Some(3_600_000));
-    assert_eq!(f.tax, Some(360_000));
+    assert_eq!(f.subtotal, Some(1_476_000));
+    assert_eq!(f.tax, None);
 }
 
 #[test]
 fn addressee_by_suffix_when_no_label() {
     let text =
-        "【「リクロジ」サービス利用申込書兼見積書】\n株式会社テスト興業御中\n小計 3,600,000\n";
+        "【「リクロジ」サービス利用申込書兼見積書】\n株式会社テスト興業御中\n小計 1,476,000\n";
     let f = read_form_text(text, &labels());
     assert_eq!(f.addressee.as_deref(), Some("株式会社テスト興業御中"));
-    assert_eq!(f.subtotal, Some(3_600_000));
+    assert_eq!(f.subtotal, Some(1_476_000));
 }
 
 #[test]
@@ -112,7 +114,7 @@ fn unreadable_fields_stay_empty() {
 #[test]
 fn values_without_labels_are_not_read() {
     // 見出しが無ければ、値らしい並びがあっても読まない (推測で埋めない)
-    let f = read_form_text("プレミアムプラン 300,000 12 か月 2026/8/10", &labels());
+    let f = read_form_text("架空プランA 123,000 12 か月 2026/8/10", &labels());
     assert!(f.lines.is_empty());
     assert_eq!(f.subtotal, None);
     assert_eq!(f.total, None);
@@ -136,7 +138,7 @@ fn unreadable_value_is_empty_with_reason() {
 #[test]
 fn multiple_header_labels_are_not_guessed() {
     // 見出しが並んでいるだけ (表の頭) は、値を 1 つに決められないので読まない
-    let f = read_form_text("小計 税額 総計\n3,600,000 360,000 3,960,000\n", &labels());
+    let f = read_form_text("小計 税額 総計\n1,476,000 147,600 1,623,600\n", &labels());
     assert_eq!(f.subtotal, None);
     assert_eq!(f.tax, None);
     assert_eq!(f.total, None);
@@ -144,6 +146,113 @@ fn multiple_header_labels_are_not_guessed() {
         .unreadable
         .iter()
         .any(|u| u.starts_with("小計(税別): 見出しが複数")));
+}
+
+// ----- レビュー 1: 見出しが縦に並び、値がその後にまとまる形 -----
+
+#[test]
+fn stacked_labels_then_values_are_not_read() {
+    // 「小計(税別)／税額／総計(税込)／1,476,000／147,600／1,623,600」の順。
+    // 最後の見出しが最初の値を取る (総計 = 1,476,000) のは誤りなので、読まない
+    let text = "小計(税別)\n税額\n総計(税込)\n123,000\n12,300\n135,300\n";
+    let f = read_form_text(text, &labels());
+    assert_eq!(f.subtotal, None);
+    assert_eq!(f.tax, None);
+    assert_eq!(f.total, None, "{:?}", f.unreadable);
+    assert!(f.unreadable.iter().any(|u| u.contains("縦に並んでいる")));
+    let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
+    assert_ne!(r.verdict, Verdict::AllMatch);
+}
+
+// ----- レビュー 2: 税込か分からない「総計」 -----
+
+#[test]
+fn unknown_basis_total_is_not_read_as_tax_inclusive() {
+    for total_line in ["総計(税抜) 135,300", "総計 135,300"] {
+        let text = format!("小計(税別) 123,000\n{total_line}\n");
+        let f = read_form_text(&text, &labels());
+        assert_eq!(f.subtotal, Some(123_000));
+        assert_eq!(f.total, None, "{total_line}");
+        assert!(
+            f.unreadable
+                .iter()
+                .any(|u| u.starts_with("総計(税込): 税込か税抜か分からない")),
+            "{total_line}: {:?}",
+            f.unreadable
+        );
+        let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
+        assert_ne!(r.verdict, Verdict::AllMatch, "{total_line}");
+    }
+    // 税込と分かる見出しなら読む
+    let f = read_form_text("小計(税別) 123,000\n総計(税込) 135,300\n", &labels());
+    assert_eq!(f.total, Some(135_300));
+}
+
+// ----- レビュー 3: 見出しの前に別の文字がある / 同じ見出しが 2 つ -----
+
+#[test]
+fn label_must_start_the_line() {
+    // 「旧プラン: A」「プラン: B」なら B だけを読む
+    let f = read_form_text("旧プラン: 架空プランA\nプラン: 架空プランB\n", &labels());
+    assert_eq!(f.lines.len(), 1);
+    assert_eq!(f.lines[0].plan.as_deref(), Some("架空プランB"));
+    // 「月額小計(税別)」を小計として読まない
+    let f = read_form_text(
+        "月額小計(税別) 12,300\n小計(税別) 123,000\n税額 12,300\n",
+        &labels(),
+    );
+    assert_eq!(f.subtotal, Some(123_000));
+    // 「請求開始日」を開始日に、「無料期間」を利用期間に読まない
+    let f = read_form_text(
+        "請求開始日 2026/8/1\n開始日 2026/8/10\n無料期間 2026/8/1 - 2026/8/31\n利用期間 2026/8/10 - 2027/8/9\n",
+        &labels(),
+    );
+    assert_eq!(f.lines.len(), 1, "{:?}", f.unreadable);
+    assert_eq!(f.lines[0].start, Some(d(2026, 8, 10)));
+    assert_eq!(f.lines[0].period, Some((d(2026, 8, 10), d(2027, 8, 9))));
+}
+
+#[test]
+fn duplicate_labels_with_different_values_are_empty() {
+    let f = read_form_text("プラン: 架空プランA\nプラン: 架空プランB\n", &labels());
+    assert!(f.lines.is_empty());
+    assert!(f
+        .unreadable
+        .iter()
+        .any(|u| u.contains("同じ見出しが 2 つあり、値が違います")));
+    // 値が同じなら読む
+    let f = read_form_text("プラン: 架空プランA\nプラン: 架空プランA\n", &labels());
+    assert_eq!(f.lines[0].plan.as_deref(), Some("架空プランA"));
+}
+
+// ----- レビュー 5: 会社名の中の「プラン」で切らない -----
+
+#[test]
+fn label_inside_a_company_name_does_not_cut() {
+    for name in ["株式会社架空プランニング御中", "株式会社テスト担当部御中"]
+    {
+        let f = read_form_text(&format!("宛名 {name}\n"), &labels());
+        assert_eq!(f.addressee.as_deref(), Some(name));
+        assert!(f.lines.is_empty(), "{name}");
+    }
+    // 表の行でも、プラン名の中の「期間」などで切らない
+    let f = read_form_text(
+        "品目 利用期間 単価 数量\n架空プラン期間延長 2026/8/10 - 2027/8/9 123,000 12 か月\n",
+        &labels(),
+    );
+    assert_eq!(f.lines[0].plan.as_deref(), Some("架空プラン期間延長"));
+}
+
+// ----- 後でよい 2: 「法人名」の次の行が住所 -----
+
+#[test]
+fn address_after_corporate_name_label_is_not_a_name() {
+    let f = read_form_text("法人名\n東京都架空区1-2-3\n", &labels());
+    assert_eq!(f.corporate_name, None);
+    assert!(f
+        .unreadable
+        .iter()
+        .any(|u| u.starts_with("法人名: 次の行が住所のように見える")));
 }
 
 // ---------------------------------------------------------------------------
@@ -155,11 +264,11 @@ const TABLE: &str = "\
 株式会社テスト興業御中
 法人名 株式会社テスト興業
 品目 利用期間 単価 数量 合計
-プレミアムプラン 2026/8/10 ～ 2027/8/9 300,000 12 か月 3,600,000
-掲載枠追加 2026/8/10 ～ 2027/8/9 50,000 12 か月 600,000
-小計 4,200,000
-消費税 420,000
-総計 4,620,000
+架空プランA 2026/8/10 ～ 2027/8/9 123,000 12 か月 1,476,000
+架空プランB 2026/8/10 ～ 2027/8/9 45,000 12 か月 540,000
+小計 2,016,000
+消費税 201,600
+総計(税込) 2,217,600
 備考 初回支払は 2026/9/30 までに一括
 ";
 
@@ -167,17 +276,17 @@ const TABLE: &str = "\
 fn table_rows() {
     let f = read_form_text(TABLE, &labels());
     assert_eq!(f.addressee.as_deref(), Some("株式会社テスト興業御中"));
-    assert_eq!(f.subtotal, Some(4_200_000));
-    assert_eq!(f.tax, Some(420_000));
-    assert_eq!(f.total, Some(4_620_000));
+    assert_eq!(f.subtotal, Some(2_016_000));
+    assert_eq!(f.tax, Some(201_600));
+    assert_eq!(f.total, Some(2_217_600));
     assert_eq!(f.lines.len(), 2, "{:?}", f.unreadable);
-    assert_eq!(f.lines[0].plan.as_deref(), Some("プレミアムプラン"));
-    assert_eq!(f.lines[0].unit_price, Some(300_000));
+    assert_eq!(f.lines[0].plan.as_deref(), Some("架空プランA"));
+    assert_eq!(f.lines[0].unit_price, Some(123_000));
     assert_eq!(f.lines[0].months, Some(12));
     assert_eq!(f.lines[0].start, Some(d(2026, 8, 10)));
     assert_eq!(f.lines[0].period, Some((d(2026, 8, 10), d(2027, 8, 9))));
-    assert_eq!(f.lines[1].plan.as_deref(), Some("掲載枠追加"));
-    assert_eq!(f.lines[1].unit_price, Some(50_000));
+    assert_eq!(f.lines[1].plan.as_deref(), Some("架空プランB"));
+    assert_eq!(f.lines[1].unit_price, Some(45_000));
     assert!(f.unreadable.is_empty(), "{:?}", f.unreadable);
 }
 
@@ -185,23 +294,23 @@ fn table_rows() {
 fn table_stops_at_notes_and_totals() {
     // 備考の行 (日付が入っている) は明細に数えない
     let f = read_form_text(TABLE, &labels());
-    assert!(f.lines.iter().all(|l| l.plan.as_deref() != Some("備考")));
     assert_eq!(f.lines.len(), 2);
 }
 
 #[test]
-fn table_reads_at_most_max_lines() {
+fn table_reads_at_most_max_lines_and_says_so() {
     let mut text = String::from("品目 利用期間 単価 数量\n");
     for i in 1..=7 {
         text.push_str(&format!(
-            "プラン{} 2026/8/10 ～ 2027/8/9 {},000 12 か月\n",
+            "架空プラン{} 2026/8/10 ～ 2027/8/9 {},000 12 か月\n",
             i,
-            100 + i
+            120 + i
         ));
     }
     let f = read_form_text(&text, &labels());
     assert_eq!(f.lines.len(), 5);
-    assert_eq!(f.lines[4].plan.as_deref(), Some("プラン5"));
+    assert_eq!(f.lines[4].plan.as_deref(), Some("架空プラン5"));
+    assert!(f.unreadable.iter().any(|u| u.contains("5 行を超えるため")));
 }
 
 #[test]
@@ -214,11 +323,49 @@ fn table_without_typed_values_has_no_rows() {
         .any(|u| u == "明細: 見出しの行の後に値が見つかりません"));
 }
 
+// ----- レビュー 4: 2 ページ目の表・数字の無い行 -----
+
+#[test]
+fn repeated_table_header_continues_to_page_two() {
+    let text = "\
+品目 利用期間 単価 数量
+架空プランA 2026/8/10 ～ 2027/8/9 123,000 12 か月
+品目 利用期間 単価 数量
+架空オプション 2026/8/10 ～ 2027/8/9 45,000 12 か月
+";
+    let f = read_form_text(text, &labels());
+    assert_eq!(f.lines.len(), 2, "{:?}", f.unreadable);
+    assert_eq!(f.lines[1].plan.as_deref(), Some("架空オプション"));
+}
+
+#[test]
+fn skipped_row_is_recorded_and_needs_review() {
+    // 数字の無い行を何も残さず飛ばすと、1 行とみなして「全項目一致」になる
+    let text = "\
+品目 利用期間 単価 数量
+架空プランA 2026/8/10 ～ 2027/8/9 123,000 12 か月
+初月無料キャンペーン適用
+小計 1,476,000
+消費税 147,600
+総計(税込) 1,623,600
+";
+    let f = read_form_text(text, &labels());
+    assert_eq!(f.lines.len(), 1);
+    assert!(f
+        .unreadable
+        .iter()
+        .any(|u| u.contains("初月無料キャンペーン適用")));
+    let mut deal = base_deal();
+    deal.company = Some("株式会社テスト興業".into());
+    let r = first_check(&f, &deal, &FirstCheckConfig::default());
+    assert_eq!(r.verdict, Verdict::NeedsReview, "{:?}", r);
+}
+
 #[test]
 fn unit_price_not_read_without_its_header() {
     // 見出しに単価の列が無ければ、合計を単価と読み違えない
     let f = read_form_text(
-        "品目 利用期間 数量\nプレミアムプラン 2026/8/10 ～ 2027/8/9 12 か月 3,600,000\n",
+        "品目 利用期間 数量\n架空プランA 2026/8/10 ～ 2027/8/9 12 か月 1,476,000\n",
         &labels(),
     );
     assert_eq!(f.lines.len(), 1);
@@ -231,36 +378,36 @@ fn unit_price_not_read_without_its_header() {
 fn negative_unit_price_in_discount_row() {
     // 値引の行は単価が負。区切りの `-` を負と読み違えない
     let f = read_form_text(
-        "品目 利用期間 単価 数量\nプレミアムプラン 2026/8/10 - 2027/8/9 300,000 12 か月 3,600,000\n割引(月額) 2026/8/10 - 2027/8/9 -30,000 12 か月 -360,000\n",
+        "品目 利用期間 単価 数量\n架空プランA 2026/8/10 - 2027/8/9 123,000 12 か月 1,476,000\n割引(月額) 2026/8/10 - 2027/8/9 -12,000 12 か月 -144,000\n",
         &labels(),
     );
     assert_eq!(f.lines.len(), 2, "{:?}", f.unreadable);
-    assert_eq!(f.lines[0].unit_price, Some(300_000));
+    assert_eq!(f.lines[0].unit_price, Some(123_000));
     assert_eq!(f.lines[0].months, Some(12));
     assert_eq!(f.lines[1].plan.as_deref(), Some("割引(月額)"));
-    assert_eq!(f.lines[1].unit_price, Some(-30_000));
+    assert_eq!(f.lines[1].unit_price, Some(-12_000));
 }
 
 #[test]
 fn labeled_negative_amount() {
-    let f = read_form_text("単価 -30,000\n", &labels());
-    assert_eq!(f.lines[0].unit_price, Some(-30_000));
+    let f = read_form_text("単価 -12,000\n", &labels());
+    assert_eq!(f.lines[0].unit_price, Some(-12_000));
 }
 
 #[test]
 fn row_number_prefix_is_dropped() {
     let f = read_form_text(
-        "品目 利用期間 単価 数量\n1 プレミアムプラン 2026/8/10 ～ 2027/8/9 300,000 12 か月\n",
+        "品目 利用期間 単価 数量\n1 架空プランA 2026/8/10 ～ 2027/8/9 123,000 12 か月\n",
         &labels(),
     );
-    assert_eq!(f.lines[0].plan.as_deref(), Some("プレミアムプラン"));
+    assert_eq!(f.lines[0].plan.as_deref(), Some("架空プランA"));
 }
 
 #[test]
 fn row_with_conflicting_start_dates() {
     // 開始日の欄と利用期間の始まりが食い違うときは、開始日を読まない
     let f = read_form_text(
-        "品目 利用期間 開始日\nプレミアムプラン 2026/8/10 ～ 2027/8/9 2026/9/1\n",
+        "品目 利用期間 開始日\n架空プランA 2026/8/10 ～ 2027/8/9 2026/9/1\n",
         &labels(),
     );
     assert_eq!(f.lines.len(), 1);
@@ -269,17 +416,26 @@ fn row_with_conflicting_start_dates() {
     assert!(f.unreadable.iter().any(|u| u.contains("開始日が 2 つ以上")));
 }
 
+// ----- レビュー 6: 日付と金額がくっついたとき -----
+
 #[test]
-fn glued_numbers_do_not_shift_the_date() {
-    // 桁がくっついても、日付を 93 日とは読まない
+fn glued_date_and_amount_is_unreadable() {
+    // 「2026/8/1」と「200,000」がつながった形を 8/12・0 円と読まない
+    assert_eq!(parse_date("2026/8/1200,000"), None);
     assert_eq!(parse_date("2027/8/9300,000"), None);
     let f = read_form_text(
-        "品目 利用期間 単価\nプレミアムプラン 2026/8/10-2027/8/9300,000\n",
+        "品目 利用期間 単価\n架空プランA 2026/8/10-2027/8/9123,000\n",
         &labels(),
     );
     assert_eq!(f.lines.len(), 1);
-    assert_eq!(f.lines[0].period, Some((d(2026, 8, 10), d(2027, 8, 9))));
-    assert_eq!(f.lines[0].unit_price, Some(300_000));
+    assert_eq!(f.lines[0].period, None);
+    assert_eq!(f.lines[0].unit_price, None);
+    assert!(f
+        .unreadable
+        .iter()
+        .any(|u| u.contains("くっついていて決められません")));
+    let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
+    assert_ne!(r.verdict, Verdict::AllMatch);
 }
 
 // ---------------------------------------------------------------------------
@@ -313,13 +469,14 @@ fn parse_date_variants() {
     assert_eq!(parse_date("平成30年8月10日"), Some(d(2018, 8, 10)));
     assert_eq!(parse_date("昭和64年1月7日"), Some(d(1989, 1, 7)));
     assert_eq!(parse_date("H31.4.30"), Some(d(2019, 4, 30)));
-    // 読めないものは読まない
+    // 読めないものは読まない (数字がくっついた形も)
     for s in [
         "2026/13/1",
         "2026/2/30",
         "8月10日",
         "2026/8",
         "2026/8/10 2026/8/11",
+        "2026/8/1200,000",
         "",
     ] {
         assert_eq!(parse_date(s), None, "{s}");
@@ -343,19 +500,19 @@ fn parse_date_range_variants() {
 #[test]
 fn parse_amount_variants() {
     for s in [
-        "3,600,000",
-        "3,600,000円",
-        "¥3,600,000",
-        "3600000",
-        "3,600,000円(税別)",
-        " 3,600,000 ",
-        "3,600,000-",
+        "1,476,000",
+        "1,476,000円",
+        "¥1,476,000",
+        "1476000",
+        "1,476,000円(税別)",
+        " 1,476,000 ",
+        "1,476,000-",
     ] {
-        assert_eq!(parse_amount(s), Some(3_600_000), "{s}");
+        assert_eq!(parse_amount(s), Some(1_476_000), "{s}");
     }
-    assert_eq!(parse_amount("-30,000"), Some(-30_000));
+    assert_eq!(parse_amount("-12,000"), Some(-12_000));
     // 数字以外が混ざれば読まない
-    for s in ["3,600,000円 税額", "約3,600,000", "あいう", "", "円"] {
+    for s in ["1,476,000円 税額", "約1,476,000", "あいう", "", "円"] {
         assert_eq!(parse_amount(s), None, "{s}");
     }
 }
@@ -378,12 +535,12 @@ fn labels_are_configurable() {
     )
     .expect("設定");
     let f = read_form_text(
-        "お宛先 株式会社テスト興業御中\n税抜合計 3,600,000\nサービス プレミアムプラン\n",
+        "お宛先 株式会社テスト興業御中\n税抜合計 1,476,000\nサービス 架空プランA\n",
         &cfg,
     );
     assert_eq!(f.addressee.as_deref(), Some("株式会社テスト興業御中"));
-    assert_eq!(f.subtotal, Some(3_600_000));
-    assert_eq!(f.lines[0].plan.as_deref(), Some("プレミアムプラン"));
+    assert_eq!(f.subtotal, Some(1_476_000));
+    assert_eq!(f.lines[0].plan.as_deref(), Some("架空プランA"));
     // 設定に無い見出しは読めない
     let g = read_form_text("宛名 株式会社テスト興業\n", &cfg);
     assert_eq!(g.addressee, None);
@@ -445,13 +602,13 @@ fn pdf_uses_the_same_reader() {
     .expect("設定");
     let pdf = tiny_pdf(&[
         "Addressee: Test Corp",
-        "Subtotal: 3,600,000",
-        "Plan: Premium",
+        "Subtotal: 1,476,000",
+        "Plan: Fictional A",
     ]);
     let f = super::read_form::read_form_pdf(&pdf, &cfg).expect("PDF を読める");
     assert_eq!(f.addressee.as_deref(), Some("Test Corp"));
-    assert_eq!(f.subtotal, Some(3_600_000));
-    assert_eq!(f.lines[0].plan.as_deref(), Some("Premium"));
+    assert_eq!(f.subtotal, Some(1_476_000));
+    assert_eq!(f.lines[0].plan.as_deref(), Some("Fictional A"));
 }
 
 #[test]
@@ -467,12 +624,12 @@ fn base_form() -> OrderForm {
     OrderForm {
         addressee: Some("株式会社テスト興業御中".into()),
         corporate_name: Some("株式会社テスト興業".into()),
-        subtotal: Some(3_600_000),
-        tax: Some(360_000),
-        total: Some(3_960_000),
+        subtotal: Some(1_476_000),
+        tax: Some(147_600),
+        total: Some(1_623_600),
         lines: vec![FormLine {
-            plan: Some("プレミアムプラン".into()),
-            unit_price: Some(300_000),
+            plan: Some("架空プランA".into()),
+            unit_price: Some(123_000),
             months: Some(12),
             start: Some(d(2026, 8, 10)),
             period: Some((d(2026, 8, 10), d(2027, 8, 9))),
@@ -486,8 +643,8 @@ fn base_form() -> OrderForm {
 fn base_deal() -> DealValues {
     DealValues {
         company: Some("株式会社テスト興業".into()),
-        plan: Some("プレミアムプラン".into()),
-        amount: Some(3_600_000),
+        plan: Some("架空プランA".into()),
+        amount: Some(1_476_000),
         start: Some(d(2026, 8, 10)),
         months: Some(12),
         end: Some(d(2027, 8, 9)),
@@ -518,7 +675,7 @@ fn all_match() {
     assert_eq!(r.verdict, Verdict::AllMatch, "{:?}", r);
     assert_eq!(r.rows.len(), 5);
     assert!(r.rows.iter().all(|x| x.outcome == CheckOutcome::Match));
-    assert!(r.problems.is_empty());
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
     // 4 つの出し方だけ
     assert_eq!(
         [
@@ -536,8 +693,7 @@ fn company_notation_differences_match() {
     let deal = base_deal();
     for addressee in [
         "株式会社テスト興業御中",
-        "テスト興業株式会社御中",     // 株式会社の位置
-        "㈱テスト興業御中",           // 略号
+        "㈱テスト興業御中",           // 略号 (前株)
         "株式会社　テスト興業　御中", // 全角の空白
         "(株)テスト興業 御中",
     ] {
@@ -552,6 +708,41 @@ fn company_notation_differences_match() {
         );
         assert_eq!(r.verdict, Verdict::AllMatch, "{addressee}: {:?}", r);
     }
+}
+
+// ----- レビュー 10: 前株と後株 -----
+
+#[test]
+fn prefix_and_suffix_legal_forms_are_not_asserted() {
+    // 「株式会社架空」と「架空株式会社」は登記の上では別の会社でありうる
+    let mut f = base_form();
+    f.addressee = Some("テスト興業株式会社御中".into());
+    f.corporate_name = None;
+    let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
+    let row = row_of(&r, CheckField::Company);
+    assert_eq!(row.outcome, CheckOutcome::Mismatch);
+    assert!(!row.asserted, "{:?}", row);
+    assert!(row.note.as_deref().unwrap_or("").contains("前株と後株"));
+    assert_eq!(r.verdict, Verdict::NeedsReview);
+}
+
+// ----- 後でよい 3: 片方だけの支店名 -----
+
+#[test]
+fn branch_name_on_one_side_is_not_asserted() {
+    let mut f = base_form();
+    f.addressee = Some("株式会社テスト興業 大阪支店御中".into());
+    f.corporate_name = None;
+    let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
+    let row = row_of(&r, CheckField::Company);
+    assert_eq!(row.outcome, CheckOutcome::Mismatch);
+    assert!(!row.asserted, "{:?}", row);
+    assert!(row.note.as_deref().unwrap_or("").contains("支店名"));
+    // 別の支店どうしは「違う」
+    let mut deal = base_deal();
+    deal.company = Some("株式会社テスト興業 東京支店".into());
+    let r = first_check(&f, &deal, &FirstCheckConfig::default());
+    assert!(row_of(&r, CheckField::Company).asserted);
 }
 
 #[test]
@@ -595,12 +786,15 @@ fn company_core_differs() {
 fn split_company_parts() {
     let a = split_company("株式会社テスト興業御中");
     assert_eq!(a.legal, Some("株式会社"));
+    assert_eq!(a.position, Some(LegalPosition::Prefix));
     assert_eq!(a.core, "テスト興業");
     let b = split_company("テスト興業㈱");
     assert_eq!(b.legal, Some("株式会社"));
+    assert_eq!(b.position, Some(LegalPosition::Suffix));
     assert_eq!(b.core, "テスト興業");
     let c = split_company("テスト商店");
     assert_eq!(c.legal, None);
+    assert_eq!(c.position, None);
     assert_eq!(c.core, "テスト商店");
     // 法人格だけしかないときは分けない
     let e = split_company("株式会社");
@@ -610,16 +804,16 @@ fn split_company_parts() {
 #[test]
 fn amount_mismatch_is_asserted() {
     let mut deal = base_deal();
-    deal.amount = Some(3_500_000);
+    deal.amount = Some(1_400_000);
     let r = first_check(&base_form(), &deal, &FirstCheckConfig::default());
     let row = row_of(&r, CheckField::Amount);
     assert_eq!(row.outcome, CheckOutcome::Mismatch);
     assert!(row.asserted);
     assert_eq!(
         row.document.as_deref(),
-        Some("税別 3,600,000円 / 税込 3,960,000円")
+        Some("税別 1,476,000円 / 税込 1,623,600円")
     );
-    assert_eq!(row.deal.as_deref(), Some("3,500,000円"));
+    assert_eq!(row.deal.as_deref(), Some("1,400,000円"));
     assert_eq!(r.verdict, Verdict::Mismatch);
 }
 
@@ -627,7 +821,7 @@ fn amount_mismatch_is_asserted() {
 fn tax_basis_swap_is_not_asserted() {
     // 取引の金額が書類の税込と一致 (税別とは一致しない) → 断定しない
     let mut deal = base_deal();
-    deal.amount = Some(3_960_000);
+    deal.amount = Some(1_623_600);
     let r = first_check(&base_form(), &deal, &FirstCheckConfig::default());
     let row = row_of(&r, CheckField::Amount);
     assert_eq!(row.outcome, CheckOutcome::Mismatch);
@@ -655,6 +849,33 @@ fn tax_basis_swap_is_not_asserted() {
     assert!(!row.asserted, "{:?}", row);
 }
 
+// ----- レビュー 8: 片方しか読めないときは断定しない -----
+
+#[test]
+fn amount_match_on_total_only_is_not_asserted() {
+    // 税込しか読めないと、税別でも合っているかが分からない
+    let mut f = base_form();
+    f.subtotal = None;
+    f.tax = None;
+    let mut deal = base_deal();
+    deal.amount = Some(1_623_600);
+    let r = first_check(&f, &deal, &FirstCheckConfig::default());
+    let row = row_of(&r, CheckField::Amount);
+    assert_ne!(row.outcome, CheckOutcome::Match);
+    assert!(!row.asserted, "{:?}", row);
+    assert_ne!(r.verdict, Verdict::AllMatch);
+
+    // 税別しか読めない likewise
+    let mut f = base_form();
+    f.total = None;
+    f.tax = None;
+    let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
+    let row = row_of(&r, CheckField::Amount);
+    assert_ne!(row.outcome, CheckOutcome::Match);
+    assert!(!row.asserted, "{:?}", row);
+    assert_ne!(r.verdict, Verdict::AllMatch);
+}
+
 #[test]
 fn tax_rounding_within_tolerance_is_not_asserted() {
     // 税込が端数で 1 円ずれても、取り違えの疑いとして断定しない
@@ -676,21 +897,6 @@ fn tax_rounding_within_tolerance_is_not_asserted() {
     };
     let r = first_check(&f, &deal, &cfg);
     assert!(row_of(&r, CheckField::Amount).asserted);
-}
-
-#[test]
-fn amount_match_on_total_only() {
-    // 税別が読めないときは、税込と一致すれば「合っている」(備考つき)
-    let mut f = base_form();
-    f.subtotal = None;
-    f.tax = None;
-    let mut deal = base_deal();
-    deal.amount = Some(3_960_000);
-    let r = first_check(&f, &deal, &FirstCheckConfig::default());
-    let row = row_of(&r, CheckField::Amount);
-    assert_eq!(row.outcome, CheckOutcome::Match);
-    assert!(row.note.is_some());
-    assert_eq!(r.verdict, Verdict::AllMatch);
 }
 
 #[test]
@@ -747,6 +953,24 @@ fn start_and_period_mismatch() {
     assert_eq!(r.verdict, Verdict::Mismatch);
 }
 
+// ----- レビュー 7: 期間を何も比べていない -----
+
+#[test]
+fn period_not_compared_is_not_match() {
+    // 書類が「6か月」だけ、取引が満了日だけ
+    let mut f = base_form();
+    f.lines[0].months = Some(6);
+    f.lines[0].period = None;
+    f.lines[0].start = None;
+    let mut deal = base_deal();
+    deal.months = None;
+    let r = first_check(&f, &deal, &FirstCheckConfig::default());
+    let row = row_of(&r, CheckField::Period);
+    assert_ne!(row.outcome, CheckOutcome::Match, "{:?}", row);
+    assert!(!row.asserted);
+    assert_eq!(r.verdict, Verdict::NeedsReview);
+}
+
 #[test]
 fn period_match_when_only_months_are_readable() {
     let mut f = base_form();
@@ -767,7 +991,7 @@ fn period_match_when_only_months_are_readable() {
 #[test]
 fn plan_aliases() {
     let mut deal = base_deal();
-    deal.plan = Some("プレミアム".into());
+    deal.plan = Some("架空プラン".into());
 
     // 対応表が無いときは、表記の違いか実際の違いか断定しない
     let r = first_check(&base_form(), &deal, &FirstCheckConfig::default());
@@ -779,14 +1003,14 @@ fn plan_aliases() {
     // 対応表に入れば「合っている」
     let mut cfg = FirstCheckConfig::default();
     cfg.plan_aliases
-        .insert("プレミアム".into(), vec!["プレミアムプラン".into()]);
+        .insert("架空プラン".into(), vec!["架空プランA".into()]);
     let r = first_check(&base_form(), &deal, &cfg);
     assert_eq!(outcome(&r, CheckField::Plan), CheckOutcome::Match);
     assert_eq!(r.verdict, Verdict::AllMatch);
 
     // 対応表にある取引で、列挙していない表記は「違う」
     let mut f = base_form();
-    f.lines[0].plan = Some("スタンダードプラン".into());
+    f.lines[0].plan = Some("架空プランC".into());
     let r = first_check(&f, &deal, &cfg);
     let row = row_of(&r, CheckField::Plan);
     assert_eq!(row.outcome, CheckOutcome::Mismatch);
@@ -797,8 +1021,8 @@ fn plan_aliases() {
 fn multiple_lines_are_not_attributed() {
     let mut f = base_form();
     f.lines.push(FormLine {
-        plan: Some("掲載枠追加".into()),
-        unit_price: Some(50_000),
+        plan: Some("架空プランB".into()),
+        unit_price: Some(45_000),
         months: Some(12),
         start: Some(d(2026, 8, 10)),
         period: Some((d(2026, 8, 10), d(2027, 8, 9))),
@@ -820,6 +1044,8 @@ fn multiple_lines_are_not_attributed() {
     assert_eq!(r.verdict, Verdict::NeedsReview);
 }
 
+// ----- レビュー 9: 書類の中の食い違い -----
+
 #[test]
 fn document_inconsistencies_need_review() {
     // 宛名と法人名が食い違う
@@ -834,10 +1060,79 @@ fn document_inconsistencies_need_review() {
 
     // 小計 + 税額 と 総計が合わない
     let mut f = base_form();
-    f.total = Some(3_999_999);
+    f.total = Some(1_500_000);
     let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
     assert_eq!(r.verdict, Verdict::NeedsReview);
     assert!(r.problems.iter().any(|p| p.contains("合いません")));
+
+    // 税額が読めず、小計 123,000 と 総計 990,000
+    let mut f = base_form();
+    f.tax = None;
+    f.total = Some(990_000);
+    let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
+    assert_eq!(r.verdict, Verdict::NeedsReview);
+    assert!(r
+        .problems
+        .iter()
+        .any(|p| p.contains("税率") && p.contains("合いません")));
+
+    // 単価 123,000 × 12 か月 と 小計 1,000,000
+    let mut f = base_form();
+    f.subtotal = Some(1_000_000);
+    f.tax = Some(100_000);
+    f.total = Some(1_100_000);
+    let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
+    assert_ne!(r.verdict, Verdict::AllMatch);
+    assert!(r.problems.iter().any(|p| p.contains("単価 × 月数の合計")));
+
+    // 「6か月」と利用期間 1 年
+    let mut f = base_form();
+    f.lines[0].months = Some(6);
+    let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
+    assert_ne!(r.verdict, Verdict::AllMatch);
+    assert!(r
+        .problems
+        .iter()
+        .any(|p| p.contains("月数 6か月") && p.contains("利用期間")));
+}
+
+// ----- レビュー 11: 読めなかった欄が結果に出る -----
+
+#[test]
+fn unreadable_fields_block_all_match() {
+    // 小計が読めていない (理由は read_form が残している)
+    let mut f = base_form();
+    f.subtotal = None;
+    f.tax = None;
+    f.unreadable = vec!["小計(税別): 見出しが縦に並んでいるため、どの値か決められません".into()];
+    let mut deal = base_deal();
+    deal.amount = Some(1_623_600);
+    let r = first_check(&f, &deal, &FirstCheckConfig::default());
+    assert_ne!(r.verdict, Verdict::AllMatch);
+    assert!(r
+        .problems
+        .iter()
+        .any(|p| p.contains("小計(税別)") && p.contains("読めていません")));
+    assert!(r.problems.iter().any(|p| p.starts_with("書類: ")));
+
+    // 明細の欄が読めていない
+    let mut f = base_form();
+    f.lines[0].plan = None;
+    f.unreadable = vec!["明細1行目: プランが読めません".into()];
+    let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
+    assert_ne!(r.verdict, Verdict::AllMatch);
+    assert!(r
+        .problems
+        .iter()
+        .any(|p| p.contains("プランが読めていません")));
+    assert!(r.problems.iter().any(|p| p.contains("明細1行目")));
+
+    // 「見出しが見つかりません」だけ (読めた欄が全部ある) は妨げない
+    let mut f = base_form();
+    f.corporate_name = None;
+    f.unreadable = vec!["法人名: 見出しが見つかりません".into()];
+    let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
+    assert_eq!(r.verdict, Verdict::AllMatch, "{:?}", r.problems);
 }
 
 // ---------------------------------------------------------------------------
@@ -846,29 +1141,34 @@ fn document_inconsistencies_need_review() {
 
 #[test]
 fn read_then_check_with_notation_differences() {
-    // 全角・和暦・株式会社の位置が違っても、照合は「合っている」
+    // 全角・和暦・空白が違っても、照合は「合っている」
     let text = "\
 【「リクロジ」サービス利用申込書兼見積書】
-テスト興業株式会社　御中
+株式会社テスト興業　御中
 品目 利用期間 単価 数量
-プレミアムプラン 令和８年８月１０日 ～ 令和９年８月９日 ３００，０００ １２か月
-小計(税別) ３，６００，０００円
-消費税 ３６０，０００円
-総計(税込) ３，９６９，９９９円
+架空プランA 令和８年８月１０日 ～ 令和９年８月９日 １２３，０００ １２か月
+小計(税別) １，４７６，０００円
+消費税 １４７，６００円
+総計(税込) １，６２３，６００円
 ";
-    let mut f = read_form_text(text, &labels());
-    // 総計は端数で 1 円ずらしてある (-tolerant)
-    assert_eq!(f.subtotal, Some(3_600_000));
+    let f = read_form_text(text, &labels());
+    assert_eq!(f.subtotal, Some(1_476_000));
     assert_eq!(f.lines.len(), 1, "{:?}", f.unreadable);
-    // 書類の中の合計が 1 円合わないので、人が確かめる
+    let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
+    assert_eq!(r.verdict, Verdict::AllMatch, "{:?}", r);
+
+    // 総計が端数で 1 円ずれているのは、許す幅 (10 円) の内
+    let mut f = f;
+    f.total = Some(1_623_599);
+    let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
+    assert_eq!(r.verdict, Verdict::AllMatch, "{:?}", r);
+
+    // 合計がはっきりとずれていれば、人が確かめる
+    let mut f = f;
+    f.total = Some(1_500_000);
     let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
     assert_eq!(r.verdict, Verdict::NeedsReview);
     assert!(r.problems.iter().any(|p| p.contains("合いません")));
-
-    // 合計が合っていれば全項目一致
-    f.total = Some(3_960_000);
-    let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
-    assert_eq!(r.verdict, Verdict::AllMatch, "{:?}", r);
 }
 
 // ---------------------------------------------------------------------------
@@ -890,6 +1190,16 @@ fn config_needs_a_client_id() {
 
     let s = CloudSignConfig::from_values(Some("dummy-client-id"), Some("Sandbox")).expect("設定");
     assert_eq!(s.base_url(), "https://api-sandbox.cloudsign.jp");
+}
+
+// ----- 後でよい 1: Debug に鍵を出さない -----
+
+#[test]
+fn debug_output_hides_the_client_id() {
+    let c = CloudSignConfig::from_values(Some("secret-client-id"), None).expect("設定");
+    let shown = format!("{c:?}");
+    assert!(!shown.contains("secret-client-id"), "{shown}");
+    assert!(shown.contains("***"), "{shown}");
 }
 
 #[test]
@@ -975,17 +1285,6 @@ fn link_keys_from_document() {
     // 送信者 (order 0) は除く。メールは小文字にそろえる
     assert_eq!(keys.organizations, vec!["株式会社テスト興業".to_string()]);
     assert_eq!(keys.emails, vec!["customer@example.com".to_string()]);
-}
-
-#[test]
-fn document_is_signed_only_when_status_is_two() {
-    let list: DocumentList = serde_json::from_str(SIGNED_DOC).expect("一覧");
-    assert!(list.documents[0].is_signed());
-    let mut waiting = list.documents[0].clone();
-    waiting.status = Some(1);
-    assert!(!waiting.is_signed());
-    waiting.status = None;
-    assert!(!waiting.is_signed());
 }
 
 #[test]

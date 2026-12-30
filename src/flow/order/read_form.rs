@@ -51,6 +51,9 @@ pub struct FormLabels {
     /// 総計 (税込)
     #[serde(default = "d_total")]
     pub total: Vec<String>,
+    /// 総計のうち、税込か税抜か分からない見出し (読まない。理由だけ残す)
+    #[serde(default = "d_total_unknown")]
+    pub total_unknown: Vec<String>,
     /// 明細の列: プラン (品目)
     #[serde(default = "d_line_plan")]
     pub line_plan: Vec<String>,
@@ -101,11 +104,20 @@ fn d_tax() -> Vec<String> {
     vec!["消費税額".into(), "消費税".into(), "税額".into()]
 }
 fn d_total() -> Vec<String> {
+    // 税込と分かる見出しだけ。「総計(税抜)」や「総計」だけの手がかりは、税込か税抜か分からないので読まない
     vec![
         "総計(税込)".into(),
-        "総計(税抜)".into(),
         "合計(税込)".into(),
         "税込合計".into(),
+        "税込総計".into(),
+    ]
+}
+fn d_total_unknown() -> Vec<String> {
+    vec![
+        "総計(税抜)".into(),
+        "総計(税別)".into(),
+        "税抜総計".into(),
+        "税別総計".into(),
         "総計".into(),
     ]
 }
@@ -178,6 +190,7 @@ impl Default for FormLabels {
             subtotal: d_subtotal(),
             tax: d_tax(),
             total: d_total(),
+            total_unknown: d_total_unknown(),
             line_plan: d_line_plan(),
             line_period: d_line_period(),
             line_unit_price: d_line_unit_price(),
@@ -200,6 +213,7 @@ struct Labels {
     subtotal: Vec<String>,
     tax: Vec<String>,
     total: Vec<String>,
+    total_unknown: Vec<String>,
     line_plan: Vec<String>,
     line_period: Vec<String>,
     line_unit_price: Vec<String>,
@@ -240,6 +254,7 @@ impl FormLabels {
             subtotal: compact_all(&self.subtotal),
             tax: compact_all(&self.tax),
             total: compact_all(&self.total),
+            total_unknown: compact_all(&self.total_unknown),
             line_plan: compact_all(&self.line_plan),
             line_period: compact_all(&self.line_period),
             line_unit_price: compact_all(&self.line_unit_price),
@@ -420,12 +435,63 @@ fn norm_value(s: &str) -> String {
     normalize_lines(s).join(" ")
 }
 
-/// 行の中の最初の見出しの位置 (バイト)。同じ位置なら長いほう。
-fn find_label(line: &str, labels: &[String]) -> Option<(usize, usize)> {
+/// 行頭にあってよい区切り (これだけが前にあるなら「行頭の見出し」とみなす)
+fn is_leading_sep(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            ':' | '：'
+                | '・'
+                | '●'
+                | '■'
+                | '◆'
+                | '▲'
+                | '▼'
+                | '-'
+                | '–'
+                | '—'
+                | '*'
+                | '>'
+                | '→'
+                | '='
+                | '|'
+                | '｜'
+                | '/'
+                | '／'
+                | '('
+                | ')'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '「'
+                | '」'
+                | '#'
+                | '※'
+                | '№'
+        )
+}
+
+/// 値の途中で切る見出しの、直前に要る区切り (空白かコロン)
+fn is_cut_sep(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ':' | '：' | '|' | '｜')
+}
+
+/// 条件に合う見出しのうち、行の中で最初の位置 (バイト)。同じ位置なら長いほう。
+fn find_label_where(
+    line: &str,
+    labels: &[String],
+    ok: impl Fn(&str, &str) -> bool,
+) -> Option<(usize, usize)> {
     let (c, pos) = compact_with_pos(line);
     let mut best: Option<(usize, usize)> = None;
     for l in labels {
-        if let Some(i) = c.find(l.as_str()) {
+        for (i, _) in c.match_indices(l.as_str()) {
+            // 見出しの前 (空白を抜いた文字と、元の行のそのままの文字)
+            let before = &line[..pos[c[..i].chars().count()]];
+            if !ok(&c[..i], before) {
+                continue;
+            }
             let cand = (i, l.len());
             let better = match best {
                 None => true,
@@ -445,6 +511,19 @@ fn find_label(line: &str, labels: &[String]) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+/// 行頭の見出し (前に別の文字が無い) を探す。値を読むときはこれだけを当てる
+/// (「旧プラン」「月額小計」「請求開始日」「無料期間」を見出しとみなさない)。
+fn find_label_at_start(line: &str, labels: &[String]) -> Option<(usize, usize)> {
+    find_label_where(line, labels, |_, before| before.chars().all(is_leading_sep))
+}
+
+/// 区切りを伴う見出し (行頭、または直前が空白・コロン) を探す。値を切るときと、表の見出しの判定に使う
+/// (「株式会社架空プランニング」の「プラン」では切らない)。
+fn find_label_bounded(line: &str, labels: &[String]) -> Option<(usize, usize)> {
+    find_label_where(line, labels, |_, before| {
+        before.chars().next_back().is_none_or(is_cut_sep)
+    })
+}
 /// 空白を抜いた文字と、その文字が元の行のどこにあるか (バイト)。
 fn compact_with_pos(line: &str) -> (String, Vec<usize>) {
     let mut c = String::with_capacity(line.len());
@@ -475,10 +554,10 @@ fn cut_position(
         if *f == field {
             continue;
         }
-        take(find_label(s, std::slice::from_ref(l)).map(|(st, _)| st));
+        take(find_label_bounded(s, std::slice::from_ref(l)).map(|(st, _)| st));
     }
     for l in extra {
-        take(find_label(s, std::slice::from_ref(l)).map(|(st, _)| st));
+        take(find_label_bounded(s, std::slice::from_ref(l)).map(|(st, _)| st));
     }
     if matches!(
         field,
@@ -492,18 +571,120 @@ fn cut_position(
 
 fn has_other_header_label(line: &str, all: &[(FormField, String)], field: FormField) -> bool {
     all.iter().any(|(f, l)| {
-        *f != field && f.is_header() && find_label(line, std::slice::from_ref(l)).is_some()
+        *f != field && f.is_header() && find_label_bounded(line, std::slice::from_ref(l)).is_some()
     })
 }
 
 fn has_any_label(line: &str, all: &[(FormField, String)], extra: &[String]) -> bool {
     all.iter()
-        .any(|(_, l)| find_label(line, std::slice::from_ref(l)).is_some())
+        .any(|(_, l)| find_label_bounded(line, std::slice::from_ref(l)).is_some())
         || extra
             .iter()
-            .any(|l| find_label(line, std::slice::from_ref(l)).is_some())
+            .any(|l| find_label_bounded(line, std::slice::from_ref(l)).is_some())
 }
 
+/// 見出しだけからなる行か (値がまだ無い行)。見出しが縦に並ぶ形を確かめるのに使う
+fn is_label_only(line: &str, all: &[(FormField, String)], extra: &[String]) -> bool {
+    let mut rest = compact(line);
+    let mut found = false;
+    loop {
+        let mut hit: Option<(usize, usize)> = None;
+        let mut take = |l: &String| {
+            if let Some(i) = rest.find(l.as_str()) {
+                let cand = (i, l.len());
+                if hit.is_none_or(|(s, n)| cand.0 < s || (cand.0 == s && cand.1 > n)) {
+                    hit = Some(cand);
+                }
+            }
+        };
+        for (_, l) in all {
+            take(l);
+        }
+        for l in extra {
+            take(l);
+        }
+        match hit {
+            Some((a, len)) => {
+                found = true;
+                rest.replace_range(a..a + len, "");
+            }
+            None => break,
+        }
+    }
+    found && rest.chars().all(is_leading_sep)
+}
+
+/// 住所のように見える文か (社名の次の行に住所が来たときに、社名にしない)
+fn looks_like_address(s: &str) -> bool {
+    const PREFECTURES: [&str; 47] = [
+        "北海道",
+        "青森県",
+        "岩手県",
+        "宮城県",
+        "秋田県",
+        "山形県",
+        "福島県",
+        "茨城県",
+        "栃木県",
+        "群馬県",
+        "埼玉県",
+        "千葉県",
+        "東京都",
+        "神奈川県",
+        "新潟県",
+        "富山県",
+        "石川県",
+        "福井県",
+        "山梨県",
+        "長野県",
+        "岐阜県",
+        "静岡県",
+        "愛知県",
+        "三重県",
+        "滋賀県",
+        "京都府",
+        "大阪府",
+        "兵庫県",
+        "奈良県",
+        "和歌山県",
+        "鳥取県",
+        "島根県",
+        "岡山県",
+        "広島県",
+        "山口県",
+        "徳島県",
+        "香川県",
+        "愛媛県",
+        "高知県",
+        "福岡県",
+        "佐賀県",
+        "長崎県",
+        "熊本県",
+        "大分県",
+        "宮崎県",
+        "鹿児島県",
+        "沖縄県",
+    ];
+    let t = s.trim();
+    t.starts_with('〒') || PREFECTURES.iter().any(|p| t.starts_with(p))
+}
+
+/// 同じ見出しが 2 つ以上あるとき、値が同じか (型に合わせて比べる)
+fn same_value(field: FormField, a: &str, b: &str) -> bool {
+    let parsed = |f: FormField, v: &str| match f {
+        FormField::Subtotal | FormField::Tax | FormField::Total | FormField::LineUnitPrice => {
+            parse_amount(v).map(|n| n.to_string())
+        }
+        FormField::LineStart => parse_date(v).map(|d| d.to_string()),
+        FormField::LinePeriod => parse_date_range(v).map(|r| format!("{}-{}", r.0, r.1)),
+        FormField::LineMonths => parse_months(v).map(|n| n.to_string()),
+        _ => Some(v.trim().to_string()),
+    };
+    match (parsed(field, a), parsed(field, b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
 /// 行の頭と終わりの区切りを落とす (文字の欄)。
 fn clean_text(s: &str) -> String {
     s.trim()
@@ -575,7 +756,7 @@ fn amount_full_re() -> &'static Regex {
     })
 }
 
-/// 金額として読む。`3,600,000` `¥3,600,000` `3,600,000円` `3600000` `-30,000`。
+/// 金額として読む。`1,476,000` `¥1,476,000` `1,476,000円` `1476000` `-12,000`。
 /// 数字以外が混ざるときは読まない (空にする)。
 pub fn parse_amount(s: &str) -> Option<i64> {
     let t = norm_value(s);
@@ -682,22 +863,32 @@ fn digits(chars: &[(usize, char)], pos: usize, max: usize) -> Option<(u32, usize
     (n > 0).then_some((v, n))
 }
 
-/// 月・日として読める数字。2 桁が範囲の外 (月の 13 以上など) なら 1 桁で読む
-/// (桁がくっついた `2027/8/9300,000` のような並びで、贪婪に 93 と読まないため)。
+/// 月・日・年として読める数字。**数字のすぐ後ろにまた数字が続くときは決められない**ので `None`
+/// (「2026/8/1」と「200,000」がくっついた「2026/8/1200,000」を 8/12 と読まない)。
 fn number(chars: &[(usize, char)], pos: usize, max: usize, limit: u32) -> Option<(u32, usize)> {
     let (v, n) = digits(chars, pos, max)?;
-    if v <= limit {
-        return Some((v, n));
+    if chars.get(pos + n).is_some_and(|(_, c)| c.is_ascii_digit()) || v > limit {
+        return None;
     }
-    if n > 1 {
-        let (v1, n1) = digits(chars, pos, n - 1)?;
-        if v1 <= limit {
-            return Some((v1, n1));
-        }
-    }
-    None
+    Some((v, n))
 }
 
+/// 日付らしい並び (`scan_dates` で読めたものを除く)。読めなかったら、数字がくっついていて決められない形
+fn date_like_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\d{4}[/.\-]\d{1,2}[/.\-]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日|(?:令和|平成|昭和)\d{1,2}年\d{1,2}月\d{1,2}日|[RHS]\d{1,2}[./\-]\d{1,2}[./\-]\d{1,2}",
+        )
+        .expect("date like")
+    })
+}
+
+fn has_ambiguous_date(line: &str, hits: &[DateHit]) -> bool {
+    date_like_re()
+        .find_iter(line)
+        .any(|m| !hits.iter().any(|h| h.start == m.start()))
+}
 fn parse_date_at(chars: &[(usize, char)], i: usize) -> Option<(usize, NaiveDate)> {
     let at = |k: usize| chars.get(i + k).map(|c| c.1);
     // 和暦 (令和8年8月10日・令和元年8月10日)
@@ -860,6 +1051,10 @@ impl Labeled {
 }
 
 /// 「見出し: 値」の形を 1 つの欄について読む。同じ行 → 見出しの次の行の順に探す。
+///
+/// - 見出しは行頭にあるときだけ当てる (前に別の文字があれば当てない)
+/// - 見出しだけの行が続いた後の値は、どの見出しのものか決められないので読まない
+/// - 同じ見出しが 2 つ以上あり、値が違えば空にして理由を残す
 fn read_labeled(
     lines: &[String],
     labels: &[String],
@@ -867,19 +1062,17 @@ fn read_labeled(
     cfg: &Labels,
     all: &[(FormField, String)],
 ) -> Labeled {
+    let mut found: Vec<(String, String)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        let Some((_, end)) = find_label(line, labels) else {
+        let Some((_, end)) = find_label_at_start(line, labels) else {
             continue;
         };
         let rest = &line[end..];
         let rest = cut_position(rest, all, &cfg.extra, field).map_or(rest, |p| &rest[..p]);
         let rest = clean(field, rest);
         if !rest.is_empty() {
-            return Labeled {
-                value: Some(rest),
-                quote: Some(line.clone()),
-                problem: None,
-            };
+            found.push((rest, line.clone()));
+            continue;
         }
         // 見出しの行に値がない。ほかの見出しが並んでいるなら (表の見出し) 読めない
         if has_other_header_label(line, all, field) {
@@ -887,6 +1080,17 @@ fn read_labeled(
                 "{}: 見出しが複数並んでいるため読めません（{}）",
                 field.label(),
                 line
+            ));
+        }
+        // 見出しだけの行が続いているなら、その後にまとめて来た値がどの見出しのものか決められない
+        let stacked = (i > 0 && is_label_only(&lines[i - 1], all, &cfg.extra))
+            || lines
+                .get(i + 1)
+                .is_some_and(|n| is_label_only(n, all, &cfg.extra));
+        if stacked {
+            return Labeled::problem(format!(
+                "{}: 見出しが縦に並んでいるため、どの値か決められません",
+                field.label()
             ));
         }
         let Some(next) = lines.get(i + 1).filter(|_| cfg.lookahead >= 1) else {
@@ -897,15 +1101,47 @@ fn read_labeled(
         if cand.is_empty() {
             return Labeled::problem(format!("{}: 見出しの次の行に値がありません", field.label()));
         }
-        return Labeled {
-            value: Some(cand),
-            quote: Some(next.clone()),
-            problem: None,
-        };
+        if matches!(field, FormField::Addressee | FormField::CorporateName)
+            && looks_like_address(&cand)
+        {
+            return Labeled::problem(format!(
+                "{}: 次の行が住所のように見えるため読めません（{}）",
+                field.label(),
+                cand
+            ));
+        }
+        found.push((cand, next.clone()));
     }
-    Labeled::not_found()
+    match found.len() {
+        0 => Labeled::not_found(),
+        1 => Labeled {
+            value: Some(found[0].0.clone()),
+            quote: Some(found[0].1.clone()),
+            problem: None,
+        },
+        _ => {
+            let first = found[0].0.clone();
+            if found.iter().all(|(v, _)| same_value(field, v, &first)) {
+                Labeled {
+                    value: Some(first),
+                    quote: Some(found[0].1.clone()),
+                    problem: None,
+                }
+            } else {
+                Labeled::problem(format!(
+                    "{}: 同じ見出しが {} つあり、値が違います（{}）",
+                    field.label(),
+                    found.len(),
+                    found
+                        .iter()
+                        .map(|(v, _)| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                ))
+            }
+        }
+    }
 }
-
 fn put_quote(form: &mut OrderForm, field: FormField, quote: Option<String>) {
     if let Some(q) = quote {
         form.quotes.insert(field.key().to_string(), q);
@@ -971,8 +1207,25 @@ fn take_amount(r: Labeled, field: FormField, form: &mut OrderForm) -> Option<i64
 // 明細
 // ---------------------------------------------------------------------------
 
+/// 文字数で切る (読めなかった行をそのまま出すと長いので短くする)
+fn cut_chars(s: &str, max: usize) -> &str {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// 明細の行を読んだ結果。
+enum RowOutcome {
+    /// 読めた
+    Row(FormLine, Vec<String>),
+    /// 明細の行ではない (数字が無い)。何も残さないと「1 行」と誤認するので、呼び出し側が理由を残す
+    Skipped,
+    /// 数字がくっついていて決められない
+    Unreadable(String),
+}
+
 /// 明細の表 (見出しの行の次に来る、値だけの行) の 1 行を読む。
-/// 日付・月数・金額が 1 つも無い行は明細としない (`None`)。
 ///
 /// 単価は行の最初の金額を読む (シートの並びは 単価 → 合計)。見出しに単価の列が無いときは読まない
 /// (合計を単価と読み違えないため)。
@@ -981,8 +1234,11 @@ fn parse_row(
     cfg: &Labels,
     all: &[(FormField, String)],
     read_unit_price: bool,
-) -> Option<(FormLine, Vec<String>)> {
+) -> RowOutcome {
     let hits = scan_dates(line);
+    if has_ambiguous_date(line, &hits) {
+        return RowOutcome::Unreadable("日付と数字がくっついていて決められません".to_string());
+    }
     let months_match = months_re().find(line);
     let months = months_match.and_then(|m| parse_months(m.as_str()));
     // 日付と月数、利用期間の区切りを消した残りから金額を読む
@@ -1006,7 +1262,7 @@ fn parse_row(
         .and_then(|(_, t)| parse_amount(t));
     let unit_price = if read_unit_price { first_amount } else { None };
     if hits.is_empty() && months.is_none() && first_amount.is_none() {
-        return None;
+        return RowOutcome::Skipped;
     }
 
     let mut problems = Vec::new();
@@ -1045,7 +1301,7 @@ fn parse_row(
     let lead =
         cut_position(line, all, &cfg.extra, FormField::LinePlan).map_or(line, |p| &line[..p]);
     let plan = strip_row_number(&clean_text(lead));
-    Some((
+    RowOutcome::Row(
         FormLine {
             plan: (!plan.is_empty()).then_some(plan),
             unit_price,
@@ -1055,13 +1311,12 @@ fn parse_row(
             quote: Some(line.to_string()),
         },
         problems,
-    ))
+    )
 }
-
 /// 明細の表の見出しの行か (プランの列と、ほかの列の見出しが並び、値がまだ無い)。
 /// 「プラン: ○○ 単価: ○○」のように値まで入った行は表の見出しとしない。
 fn is_table_header(line: &str, cfg: &Labels) -> bool {
-    find_label(line, &cfg.line_plan).is_some()
+    find_label_at_start(line, &cfg.line_plan).is_some()
         && [
             &cfg.line_period,
             &cfg.line_unit_price,
@@ -1069,7 +1324,7 @@ fn is_table_header(line: &str, cfg: &Labels) -> bool {
             &cfg.line_start,
         ]
         .iter()
-        .any(|ls| find_label(line, ls).is_some())
+        .any(|ls| find_label_bounded(line, ls).is_some())
         && first_typed_start(line, true).is_none()
 }
 
@@ -1077,45 +1332,69 @@ fn read_lines(lines: &[String], cfg: &Labels, all: &[(FormField, String)], form:
     let header = lines.iter().position(|l| is_table_header(l, cfg));
     match header {
         Some(h) => {
-            let read_unit_price = find_label(&lines[h], &cfg.line_unit_price).is_some();
+            let read_unit_price = find_label_bounded(&lines[h], &cfg.line_unit_price).is_some();
             for line in lines.iter().skip(h + 1) {
-                if form.lines.len() >= cfg.max_lines {
-                    break;
-                }
                 let stop = cfg
                     .line_stop
                     .iter()
-                    .any(|s| find_label(line, std::slice::from_ref(s)).is_some());
-                // 見出しの繰り返し (2 ページ目など) で止める。プラン名に「プラン」が入っていても止めない
-                if stop || is_table_header(line, cfg) {
+                    .any(|s| find_label_bounded(line, std::slice::from_ref(s)).is_some());
+                if stop {
                     break;
                 }
-                let Some((row, problems)) = parse_row(line, cfg, all, read_unit_price) else {
+                // 2 ページ目で表の見出しが繰り返されても、そこで止めずに続ける
+                if is_table_header(line, cfg) {
                     continue;
-                };
-                let no = form.lines.len() + 1;
-                for p in problems {
-                    form.unreadable.push(format!("明細{}行目: {}", no, p));
                 }
-                let mut missing = vec![
-                    (FormField::LinePlan, row.plan.is_none()),
-                    (FormField::LineMonths, row.months.is_none()),
-                    (FormField::LineStart, row.start.is_none()),
-                    (FormField::LinePeriod, row.period.is_none()),
-                ];
-                if read_unit_price {
-                    missing.push((FormField::LineUnitPrice, row.unit_price.is_none()));
-                }
-                for (field, is_missing) in missing {
-                    if is_missing {
+                match parse_row(line, cfg, all, read_unit_price) {
+                    RowOutcome::Row(row, problems) => {
+                        if form.lines.len() >= cfg.max_lines {
+                            form.unreadable.push(format!(
+                                "明細: {} 行を超えるため、続きは読みませんでした",
+                                cfg.max_lines
+                            ));
+                            break;
+                        }
+                        let no = form.lines.len() + 1;
+                        for p in problems {
+                            form.unreadable.push(format!("明細{}行目: {}", no, p));
+                        }
+                        let mut missing = vec![
+                            (FormField::LinePlan, row.plan.is_none()),
+                            (FormField::LineMonths, row.months.is_none()),
+                            (FormField::LineStart, row.start.is_none()),
+                            (FormField::LinePeriod, row.period.is_none()),
+                        ];
+                        if read_unit_price {
+                            missing.push((FormField::LineUnitPrice, row.unit_price.is_none()));
+                        }
+                        for (field, is_missing) in missing {
+                            if is_missing {
+                                form.unreadable.push(format!(
+                                    "明細{}行目: {}が読めません",
+                                    no,
+                                    field.label()
+                                ));
+                            }
+                        }
+                        form.lines.push(row);
+                    }
+                    RowOutcome::Unreadable(why) => {
+                        let no = form.lines.len() + 1;
                         form.unreadable.push(format!(
-                            "明細{}行目: {}が読めません",
+                            "明細{}行目: {}（{}）",
                             no,
-                            field.label()
+                            why,
+                            cut_chars(line, 60)
                         ));
+                        // 数えないと「1 行」と誤認する
+                        form.lines.push(FormLine::default());
+                    }
+                    RowOutcome::Skipped => {
+                        // 数字の無い行 (「初月無料キャンペーン適用」など) も、飛ばしたことが分かるように残す
+                        form.unreadable
+                            .push(format!("明細: 読めなかった行（{}）", cut_chars(line, 60)));
                     }
                 }
-                form.lines.push(row);
             }
             if form.lines.is_empty() {
                 form.unreadable
@@ -1125,7 +1404,6 @@ fn read_lines(lines: &[String], cfg: &Labels, all: &[(FormField, String)], form:
         None => read_labeled_line(lines, cfg, all, form),
     }
 }
-
 /// 見出しの行から読んだ値を、型に合わせて読む。読めなければ空にして、理由を `unreadable` に足す。
 fn take_typed<T>(
     r: Labeled,
@@ -1269,6 +1547,18 @@ pub fn read_form_text(text: &str, labels: &FormLabels) -> OrderForm {
     form.tax = take_amount(tax, FormField::Tax, &mut form);
     let total = read_labeled(&lines, &cfg.total, FormField::Total, &cfg, &all);
     form.total = take_amount(total, FormField::Total, &mut form);
+    if form.total.is_none() {
+        if let Some(line) = lines
+            .iter()
+            .find(|l| find_label_bounded(l, &cfg.total_unknown).is_some())
+        {
+            form.unreadable.push(format!(
+                "{}: 税込か税抜か分からない見出しのため読めません（{}）",
+                FormField::Total.label(),
+                line
+            ));
+        }
+    }
 
     read_lines(&lines, &cfg, &all, &mut form);
     form
@@ -1278,8 +1568,12 @@ pub fn read_form_text(text: &str, labels: &FormLabels) -> OrderForm {
 /// 画像だけの PDF は文字が空なので、全部の欄が空になる (推測で埋めない)。
 #[cfg(feature = "pdf")]
 pub fn read_form_pdf(bytes: &[u8], labels: &FormLabels) -> Result<OrderForm, String> {
-    let text = pdf_extract::extract_text_from_mem(bytes)
-        .map_err(|e| format!("PDFを読み取れません: {e}"))?;
+    // 壊れた PDF で部品が異常終了 (panic) しても、呼び出し側を落とさない
+    let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_extract::extract_text_from_mem(bytes)
+    }))
+    .map_err(|_| "PDFの読み取りが異常終了しました".to_string())?
+    .map_err(|e| format!("PDFを読み取れません: {e}"))?;
     Ok(read_form_text(&text, labels))
 }
 

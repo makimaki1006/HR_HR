@@ -3,10 +3,13 @@
 //! 計上の「1 次チェック待ち」に入った取引を、申込書から読んだ値 ([`OrderForm`]) と項目ごとに比べる。
 //! 出し方は 4 つだけ: 合っている・違う・書類に無い・取引に無い ([`CheckOutcome`])。
 //!
-//! - 表記の違い (全角半角・株式会社の位置・和暦・空白) は「合っている」
+//! - 表記の違い (全角半角・和暦・空白) は「合っている」。`(株)` と「株式会社」も同じ
+//! - 前株と後株の違い、片方だけの支店名は「断定しない」(登記の上では別の会社のことがある)
 //! - 税込と税抜の取り違えは「違う」と断定しない (`asserted = false` の「違う」にして、備考にそう書く)
 //! - 書類の明細が複数行のとき (1 枚に複数の取引) は、この取引の行が特定できないので断定しない
 //! - プランは対応表 ([`FirstCheckConfig::plan_aliases`]) に入るまで、表記の違いか実際の違いか断定しない
+//! - 全項目一致は、小計・税額・総計・期間・社名・プランが全部読めて、書類の中どうしも合ったときだけ
+//!   (読めなかった欄・書類の中の食い違いは `problems` に出て、「人が確かめる」になる)
 //!
 //! ここは HubSpot も CloudSign も読まない。取引の値は呼び出し側が [`DealValues`] に詰めて渡す
 //! (項目の内部名は確かめていない。4-1 の「入れるときの手順」で実物を見てから詰める)。
@@ -14,7 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
@@ -196,12 +199,22 @@ const LEGAL_FORMS: &[(&str, &[&str])] = &[
     ("特許業務法人", &["特許業務法人"]),
 ];
 
+/// 法人格の位置 (前株・後株)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegalPosition {
+    /// 前株 (株式会社○○)
+    Prefix,
+    /// 後株 (○○株式会社)
+    Suffix,
+}
+
 /// 社名を「法人格」と「中身」に分ける。全角半角・空白・「御中」はそろえる。
-/// 法人格は頭でも終わりでも同じ扱い (株式会社の位置の違いは表記の違い)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompanyParts {
     /// 法人格の種類 (株式会社・有限会社など)。無ければ `None`
     pub legal: Option<&'static str>,
+    /// 法人格の位置 (前株・後株)
+    pub position: Option<LegalPosition>,
     /// 法人格を抜いた中身
     pub core: String,
 }
@@ -218,10 +231,20 @@ pub fn split_company(name: &str) -> CompanyParts {
     s = s.to_lowercase();
     for (kind, notations) in LEGAL_FORMS {
         for n in *notations {
-            for core in [s.strip_prefix(n), s.strip_suffix(n)].into_iter().flatten() {
+            if let Some(core) = s.strip_prefix(n) {
                 if !core.is_empty() {
                     return CompanyParts {
                         legal: Some(kind),
+                        position: Some(LegalPosition::Prefix),
+                        core: core.to_string(),
+                    };
+                }
+            }
+            if let Some(core) = s.strip_suffix(n) {
+                if !core.is_empty() {
+                    return CompanyParts {
+                        legal: Some(kind),
+                        position: Some(LegalPosition::Suffix),
                         core: core.to_string(),
                     };
                 }
@@ -230,6 +253,7 @@ pub fn split_company(name: &str) -> CompanyParts {
     }
     CompanyParts {
         legal: None,
+        position: None,
         core: s,
     }
 }
@@ -237,6 +261,10 @@ pub fn split_company(name: &str) -> CompanyParts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompanyCmp {
     Same,
+    /// 前株と後株が違う (登記の上では別の会社のことがある)
+    PositionDiffers,
+    /// 片方だけに支店名がある
+    BranchDiffers,
     /// 法人格の種類が違う (株式会社と有限会社など)
     LegalDiffers,
     /// 法人格が片方にしかない
@@ -244,17 +272,65 @@ enum CompanyCmp {
     CoreDiffers,
 }
 
+const BRANCH_WORDS: [&str; 10] = [
+    "支店",
+    "支社",
+    "営業所",
+    "出張所",
+    "本店",
+    "本社",
+    "工場",
+    "研究所",
+    "センター",
+    "オフィス",
+];
+
+/// 長いほうの中身が、短いほうの中身に支店名を足したものか
+fn branch_differs(a: &str, b: &str) -> bool {
+    let (short, long) = if a.chars().count() <= b.chars().count() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    long.strip_prefix(short)
+        .is_some_and(|rest| !rest.is_empty() && BRANCH_WORDS.iter().any(|w| rest.ends_with(w)))
+}
+
 fn compare_company(doc: &str, deal: &str) -> CompanyCmp {
     let a = split_company(doc);
     let b = split_company(deal);
     if a.core != b.core {
-        return CompanyCmp::CoreDiffers;
+        return if branch_differs(&a.core, &b.core) {
+            CompanyCmp::BranchDiffers
+        } else {
+            CompanyCmp::CoreDiffers
+        };
     }
     match (a.legal, b.legal) {
-        (Some(x), Some(y)) if x == y => CompanyCmp::Same,
+        (Some(x), Some(y)) if x == y => {
+            if a.position == b.position {
+                CompanyCmp::Same
+            } else {
+                CompanyCmp::PositionDiffers
+            }
+        }
         (Some(_), Some(_)) => CompanyCmp::LegalDiffers,
         (None, None) => CompanyCmp::Same,
         _ => CompanyCmp::OneMissingLegal,
+    }
+}
+
+/// 開始日に月数を足した満了日 (シートの式と同じ: 同じ日が無ければ月末。同じ日ならその前日)
+fn expected_end(start: NaiveDate, months: u32) -> Option<NaiveDate> {
+    let total = start.year() as i64 * 12 + start.month0() as i64 + months as i64;
+    let (y, m0) = (total.div_euclid(12) as i32, total.rem_euclid(12) as u32);
+    let (ny, nm) = if m0 == 11 { (y + 1, 1) } else { (y, m0 + 2) };
+    let last = NaiveDate::from_ymd_opt(ny, nm, 1)?.pred_opt()?.day();
+    let e = NaiveDate::from_ymd_opt(y, m0 + 1, start.day().min(last))?;
+    if e.day() == start.day() {
+        e.pred_opt()
+    } else {
+        Some(e)
     }
 }
 
@@ -370,6 +446,22 @@ fn check_company(form: &OrderForm, deal: &DealValues, problems: &mut Vec<String>
         (Some(d), Some(t)) => {
             let (outcome, asserted, note) = match compare_company(&d, &t) {
                 CompanyCmp::Same => (CheckOutcome::Match, true, None),
+                CompanyCmp::PositionDiffers => (
+                    CheckOutcome::Mismatch,
+                    false,
+                    Some(
+                        "前株と後株が違います。登記の上では別の会社のことがあるため、断定しません"
+                            .to_string(),
+                    ),
+                ),
+                CompanyCmp::BranchDiffers => (
+                    CheckOutcome::Mismatch,
+                    false,
+                    Some(
+                        "片方だけに支店名があります。表記の違いのことが多いので、断定しません"
+                            .to_string(),
+                    ),
+                ),
                 CompanyCmp::CoreDiffers => (CheckOutcome::Mismatch, true, None),
                 CompanyCmp::LegalDiffers => (
                     CheckOutcome::Mismatch,
@@ -482,47 +574,58 @@ fn check_amount(form: &OrderForm, deal: &DealValues, cfg: &FirstCheckConfig) -> 
 
     // 税別と一致
     if s == Some(d) {
-        let note = t.filter(|t| *t != d).map(|t| {
-            format!(
-                "取引の金額は税別と一致します。書類の税込 {}円 とは一致しません",
-                yen(t)
-            )
-        });
-        return row(
-            CheckField::Amount,
-            CheckOutcome::Match,
-            doc_text,
-            deal_text,
-            true,
-            note,
-        );
-    }
-    // 税込と一致 (税別とは一致しない) → 税込と税抜の取り違えの疑い。断定しない
-    if t == Some(d) {
-        return match s {
-            Some(s) => row(
-                CheckField::Amount,
-                CheckOutcome::Mismatch,
-                doc_text,
-                deal_text,
-                false,
-                Some(format!(
-                    "取引の金額は書類の税込と一致しますが、税別 {}円とは一致しません。税込と税抜の取り違えの可能性があります（違うとは断定しません）",
-                    yen(s)
-                )),
-            ),
-            None => row(
+        return match t {
+            Some(t) if t == d => row(
                 CheckField::Amount,
                 CheckOutcome::Match,
                 doc_text,
                 deal_text,
                 true,
+                None,
+            ),
+            Some(t) => row(
+                CheckField::Amount,
+                CheckOutcome::Match,
+                doc_text,
+                deal_text,
+                true,
+                Some(format!(
+                    "取引の金額は税別と一致します。書類の税込 {}円 とは一致しません",
+                    yen(t)
+                )),
+            ),
+            // 税込が読めないと、税別で合っていても税込でも合っているかは分からない
+            None => row(
+                CheckField::Amount,
+                CheckOutcome::Mismatch,
+                doc_text,
+                deal_text,
+                false,
                 Some(
-                    "取引の金額は書類の税込と一致します。書類の税別の金額は読めませんでした"
+                    "取引の金額は書類の税別と一致しますが、税込が読めないため断定しません"
                         .to_string(),
                 ),
             ),
         };
+    }
+    // 税込と一致 (税別とは一致しない) → 税込と税抜の取り違えの疑い。断定しない
+    if t == Some(d) {
+        let note = match s {
+            Some(s) => format!(
+                "取引の金額は書類の税込と一致しますが、税別 {}円とは一致しません。税込と税抜の取り違えの可能性があります（違うとは断定しません）",
+                yen(s)
+            ),
+            None => "取引の金額は書類の税込と一致しますが、税別が読めないため断定しません"
+                .to_string(),
+        };
+        return row(
+            CheckField::Amount,
+            CheckOutcome::Mismatch,
+            doc_text,
+            deal_text,
+            false,
+            Some(note),
+        );
     }
     // どれとも一致しない。税率で説明できるなら断定しない
     let explained = s.is_some_and(|s| (d as f64 - s as f64 * rate).abs() <= tol)
@@ -623,6 +726,29 @@ fn check_period(
     }
     let mut diffs = Vec::new();
     let mut notes = Vec::new();
+    // 1 つも比べられないなら「合っている」とは言わない (書類が月数だけ、取引が満了日だけ、など)
+    let compared = (doc_months.is_some() && deal_months.is_some())
+        || (doc_end.is_some() && deal_end.is_some());
+    if !compared {
+        let outcome = if (deal_months.is_some() && doc_months.is_none())
+            || (deal_end.is_some() && doc_end.is_none())
+        {
+            CheckOutcome::MissingInDocument
+        } else {
+            CheckOutcome::MissingInDeal
+        };
+        return row(
+            CheckField::Period,
+            outcome,
+            doc_text,
+            deal_text,
+            false,
+            Some(
+                "月数も満了日も、書類と取引のどちらかに偏っていて比べられませんでした。人が確かめてください"
+                    .to_string(),
+            ),
+        );
+    }
     match (doc_months, deal_months) {
         (Some(a), Some(b)) if a != b => {
             diffs.push(format!("月数が違います（書類 {}か月 / 取引 {}か月）", a, b))
@@ -678,6 +804,60 @@ pub fn first_check(
                 yen(tax),
                 yen(t)
             ));
+        }
+    }
+
+    // 税額が読めないときは、小計と総計が税率で合うかを見る
+    if let (Some(s), None, Some(t)) = (form.subtotal, form.tax, form.total) {
+        if (s as f64 * (1.0 + cfg.tax_rate) - t as f64).abs() > cfg.tax_tolerance_yen.abs() as f64 {
+            problems.push(format!(
+                "書類の小計(税別) {}円 と 総計(税込) {}円 が税率 {:.0}% で合いません（税額が読めていません）",
+                yen(s),
+                yen(t),
+                cfg.tax_rate * 100.0
+            ));
+        }
+    }
+    // 明細の単価 × 月数 と 小計
+    if let Some(s) = form.subtotal {
+        let complete = !form.lines.is_empty()
+            && form
+                .lines
+                .iter()
+                .all(|l| l.unit_price.is_some() && l.months.is_some());
+        if complete {
+            let sum: i64 = form
+                .lines
+                .iter()
+                .map(|l| l.unit_price.unwrap_or(0) * l.months.unwrap_or(0) as i64)
+                .sum();
+            if (sum - s).abs() > cfg.tax_tolerance_yen.abs() {
+                problems.push(format!(
+                    "明細の単価 × 月数の合計 {}円 と 小計(税別) {}円 が合いません",
+                    yen(sum),
+                    yen(s)
+                ));
+            }
+        }
+    }
+    // 月数 と 利用期間
+    for (i, l) in form.lines.iter().enumerate() {
+        if let (Some(m), Some((from, to))) = (l.months, l.period) {
+            if expected_end(from, m) != Some(to) {
+                problems.push(format!(
+                    "明細{}行目: 月数 {}か月 と 利用期間（{} ～ {}）が合いません",
+                    i + 1,
+                    m,
+                    day(from),
+                    day(to)
+                ));
+            }
+        }
+    }
+    // 読めなかった欄 (見出しが無かっただけの欄は除く) は、人が確かめる
+    for u in &form.unreadable {
+        if !u.ends_with("見出しが見つかりません") {
+            problems.push(format!("書類: {u}"));
         }
     }
 
@@ -768,6 +948,39 @@ pub fn first_check(
             ),
         )
     };
+
+    // 全項目一致には、小計・税額・総計・期間・社名・プランが全部読めていることが要る
+    let mut missing: Vec<&str> = Vec::new();
+    if form.subtotal.is_none() {
+        missing.push("小計(税別)");
+    }
+    if form.tax.is_none() {
+        missing.push("税額");
+    }
+    if form.total.is_none() {
+        missing.push("総計(税込)");
+    }
+    if form.addressee.is_none() && form.corporate_name.is_none() {
+        missing.push("社名");
+    }
+    match single {
+        Some(l) => {
+            if l.plan.is_none() {
+                missing.push("プラン");
+            }
+            if l.months.is_none() && l.period.is_none() {
+                missing.push("期間");
+            }
+        }
+        None => {
+            if form.lines.is_empty() {
+                missing.push("明細");
+            }
+        }
+    }
+    if !missing.is_empty() {
+        problems.push(format!("{}が読めていません", missing.join("・")));
+    }
 
     let rows = vec![company, plan, amount, start, period];
     let verdict = if rows

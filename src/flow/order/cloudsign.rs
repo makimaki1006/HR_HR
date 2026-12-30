@@ -66,11 +66,21 @@ impl CloudSignEnv {
 }
 
 /// 接続の設定。鍵は環境変数から読む (公開リポジトリに鍵を書かない)。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Debug` は鍵を伏せ字にする (ログにそのまま出ないように)。
+#[derive(Clone, PartialEq, Eq)]
 pub struct CloudSignConfig {
     /// クライアント ID (管理画面 > アカウント > クライアントID)
     pub client_id: String,
     pub env: CloudSignEnv,
+}
+
+impl fmt::Debug for CloudSignConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CloudSignConfig")
+            .field("client_id", &"***")
+            .field("env", &self.env)
+            .finish()
+    }
 }
 
 impl CloudSignConfig {
@@ -88,7 +98,16 @@ impl CloudSignConfig {
         let client_id = client_id.map(str::trim).filter(|s| !s.is_empty())?;
         let env = match env.map(str::trim).filter(|s| !s.is_empty()) {
             None => CloudSignEnv::Production,
-            Some(s) => CloudSignEnv::parse(s)?,
+            Some(s) => match CloudSignEnv::parse(s) {
+                Some(e) => e,
+                None => {
+                    // 値は出さない (鍵や接続先の手がかりにしない)
+                    tracing::warn!(
+                        "CLOUDSIGN_ENV が読めません（production か sandbox にしてください）。CloudSign にはつながりません"
+                    );
+                    return None;
+                }
+            },
         };
         Some(Self {
             client_id: client_id.to_string(),
@@ -186,12 +205,21 @@ pub struct File {
     pub total_pages: Option<i64>,
 }
 
-/// 鍵 (`accessTokenModel`)。
-#[derive(Debug, Clone, Deserialize)]
+/// 鍵 (`accessTokenModel`)。`Debug` は鍵を伏せ字にする。
+#[derive(Clone, Deserialize)]
 struct AccessToken {
     access_token: String,
     #[serde(default)]
     expires_in: Option<i64>,
+}
+
+impl fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccessToken")
+            .field("access_token", &"***")
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
 }
 
 /// エラーの応答 (`errorModel`)。
@@ -546,5 +574,21 @@ pub fn link_keys(doc: &Document) -> LinkKeys {
         title_company: title_addressee(&doc.title),
         organizations,
         emails,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_token_debug_hides_the_token() {
+        let t = AccessToken {
+            access_token: "secret-token-value".into(),
+            expires_in: Some(3600),
+        };
+        let shown = format!("{t:?}");
+        assert!(!shown.contains("secret-token-value"), "{shown}");
+        assert!(shown.contains("***"), "{shown}");
     }
 }
