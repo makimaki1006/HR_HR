@@ -45,6 +45,7 @@ const OTHER: StageId = "other";
  */
 const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J01: "list", // 月初: 目標 → リストの量を決める
+  J01b: "list", // 月の最後の営業日: 来月の目標の案
   J02: "list", // リストを集める → HubSpot に入れる
   J03: "list", // 取り込み → FS と BPO に配る
   J04: "call", // 配った → 架電を始める

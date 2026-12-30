@@ -258,14 +258,14 @@ fn entered(stage: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn 既定の決まりの表は形の検査を通り21行ある() {
+fn 既定の決まりの表は形の検査を通り22行ある() {
     let cfg = FlowConfig::default_rules();
     cfg.validate().unwrap();
     let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
         ids,
         [
-            "J01", "J03", "J04", "J06", "J07", "J08", "J09", "J10", "J11", "J15", "J15b", "J16",
+            "J01", "J01b", "J03", "J04", "J06", "J07", "J08", "J09", "J10", "J11", "J15", "J15b", "J16",
             "J17", "J18", "J19", "J20", "J21", "J22", "J23", "J24", "J25"
         ]
     );
@@ -283,7 +283,7 @@ fn 既定の決まりの表は形の検査を通り21行ある() {
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 21);
+    assert_eq!(rules.len(), 22);
     assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
@@ -301,7 +301,7 @@ fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに�
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 20);
+    assert_eq!(rules.len(), 21);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
     // 番号 (J16) は出さず、やることの名前で書く
@@ -465,6 +465,20 @@ fn j01_月の第1営業日に管理に出て済みで消える() {
     let out = run.at("J01", "2027-01-04T09:00:00+09:00", &[]);
     assert_eq!(out.tasks[0].key, "J01:cal:2027-01-04");
     assert_eq!(out.tasks[0].overdue_days, 0);
+}
+
+#[test]
+fn j01b_月の最後の営業日に出て_次の回まで残る() {
+    let run = Run::new();
+    // 12/29〜1/3 は休みなので、12 月の最後の営業日は 12/28
+    for (now, key) in [
+        ("2026-12-27T09:00:00+09:00", "J01b:cal:2026-11-30"),
+        ("2026-12-28T09:00:00+09:00", "J01b:cal:2026-12-28"),
+        ("2027-01-28T09:00:00+09:00", "J01b:cal:2026-12-28"),
+        ("2027-01-29T09:00:00+09:00", "J01b:cal:2027-01-29"),
+    ] {
+        assert_eq!(run.at("J01b", now, &[]).tasks[0].key, key, "{now}");
+    }
 }
 
 fn import(id: &str, created: &str, name: &str, owner: &str) -> FlowRecord {

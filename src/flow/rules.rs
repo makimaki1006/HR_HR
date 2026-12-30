@@ -270,6 +270,8 @@ pub enum Aggregate {
 pub enum CalendarSpec {
     /// 月の第 n 営業日
     MonthlyBusinessDay(u32),
+    /// 月の最後の営業日 (`"monthly_last_business_day"`)
+    MonthlyLastBusinessDay,
     /// 毎週この曜日 (mon〜sun。休みならその後の営業日)
     Weekly(String),
 }

@@ -40,6 +40,7 @@ export const draftViews: Record<string, View> = {
   // 2-13 再契約の先
 
   // 3-3 目標の案
+  targets: view(() => import("./Targets")),
 
   // 3-5 掲載前の確認
 
