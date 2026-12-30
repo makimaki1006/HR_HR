@@ -61,11 +61,16 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J15: "order", // 計上: 1 次チェック待ち
   J15b: "order", // 計上: キャンセル発生
   J16: "order", // 計上済 → 請求・入金
+  J16b: "order", // 月末 → 会計ソフトのファイル
+  J16c: "order", // 月初 → 請求書の下書き
+  J16d: "order", // 毎週 → 入金の確かめと未入金
   J17: "handover", // 成約 → CS の担当を決める
   J18: "handover", // 担当が決まった → FS から CS へ引き継ぐ
   J19: "first", // 契約開始日 → 初回 MTG
   J20: "listing", // 初回 MTG → 議事・宿題 → 求人の初稿 → 掲載
+  J20c: "operation", // MTG で約束したこと（初回・定期のどちらの MTG も）
   J21: "applicant", // 掲載 → 応募 → 一次対応
+  J21b: "applicant", // 応募 → 顧客への報告
   J22: "operation", // 運用 → 定期 MTG
   J23: "renewal", // 満了 90 日前 → 継続の情報
   J24: "renewal", // 満了 60 日前 → 継続 MTG
