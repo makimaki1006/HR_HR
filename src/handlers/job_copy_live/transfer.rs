@@ -534,6 +534,47 @@ fn draft(mut saved: Saved) -> Result<TransferDraft, ReadError> {
     Ok(draft)
 }
 
+/// 転載案の、直すまで確認済みにできない所（流れの見張り役の「掲載前の検査」が使う）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TransferStops {
+    pub listing_id: String,
+    pub medium_name: String,
+    /// 「項目: 直す所」
+    pub stops: Vec<String>,
+}
+/// 求人ごとの転載案の、直すまで止まる所。**読むだけ**。画面と同じ検査を通す。読めなければ Err（「案なし」と取り違えない）。
+pub(crate) async fn stops_of(state: &AppState, ids: &[String]) -> Result<Vec<TransferStops>, ()> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let marks: Vec<String> = (1..=ids.len()).map(|i| format!("?{i}")).collect();
+    run(
+        state,
+        format!(
+            "SELECT {COLUMNS} FROM job_copy_transfer_drafts WHERE source_listing_id IN ({}) ORDER BY source_listing_id,medium",
+            marks.join(",")
+        ),
+        ids.to_vec(),
+    )
+    .await
+    .map_err(|_| ())?
+    .into_iter()
+    .filter(|s| known_medium(&s.medium).is_ok())
+    .map(|s| {
+        let d = draft(s).map_err(|_| ())?;
+        Ok(TransferStops {
+            listing_id: d.source_listing_id,
+            medium_name: d.medium_name,
+            stops: d
+                .fields
+                .iter()
+                .flat_map(|f| f.stops.iter().map(|x| format!("{}: {x}", f.label)))
+                .collect(),
+        })
+    })
+    .collect()
+}
+
 async fn list(
     State(state): State<Arc<AppState>>,
     Extension(access): Extension<Access>,

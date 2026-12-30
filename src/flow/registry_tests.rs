@@ -70,7 +70,7 @@ fn 決まりの表と議事の約束の番号が重ならない() {
     assert!(!ids.contains(external::JUNCTION));
 }
 
-/// 議事の約束の番号には約束の下書きだけ、ほかの行には約束の下書きを出さない。
+/// 議事の約束の番号には、約束の下書きと、同じ議事から作るまとめのメール (顧客あて) だけ。ほかの行には約束の下書きを出さない。
 /// 同じ番号を 2 つの意味で使うと、別の「やること」の下書きが付く (`J20b` で起きた)
 #[test]
 fn 議事の約束の番号をほかの意味で使わない() {
@@ -78,7 +78,10 @@ fn 議事の約束の番号をほかの意味で使わない() {
         .map(|d| d.id())
         .collect();
     let promise = &drafts::mtg_promise::DRAFTER;
-    assert_eq!(on_promise, [promise.id()]);
+    assert_eq!(
+        on_promise,
+        [drafts::mtg_summary::DRAFTER.id(), promise.id()]
+    );
     assert_eq!(promise.junctions(), [external::JUNCTION]);
     // 掲載前の確認の番号 (D97)。決まりの表に入る前でも、約束には使わない
     assert_ne!(external::JUNCTION, "J20b");
