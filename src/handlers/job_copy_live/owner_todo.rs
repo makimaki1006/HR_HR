@@ -188,6 +188,19 @@ pub(super) struct View {
     pub(super) facts_built_at: Option<chrono::DateTime<Utc>>,
     pub(super) facts_stale: bool,
 }
+/// テスト用: 取引・応募の集計ができた状態にする。
+#[cfg(test)]
+pub(super) async fn set_work_for_test(
+    service: &JobReadService,
+    snapshot: Snapshot,
+    facts_built_at: chrono::DateTime<Utc>,
+) {
+    let mut state = service.owner_todo.state.lock().await;
+    state.sync_revision(service.hs.deal_write_revision());
+    state.facts_snapshot = Some((Instant::now(), snapshot.facts.clone()));
+    state.facts_built_at = Some(facts_built_at);
+    state.snapshot = Some((Instant::now(), Arc::new(snapshot)));
+}
 /// テスト用: 取引の全件読みをせずに、担当者と取引の担当を決める。
 /// `owners` は (担当者の番号, 名前, メール)、`deals` は (取引の番号, コンサル担当)。
 #[cfg(test)]

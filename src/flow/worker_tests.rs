@@ -263,6 +263,81 @@ async fn 周回1回のsearchの回数を数える() {
     assert!(per_cycle[8..].iter().all(|n| *n < 30), "{per_cycle:?}");
 }
 
+/// 応募の報告 (J21b) は HubSpot を読まず、渡された記録で出す。読めない間は理由を出し、1 時間で出すのをやめる
+#[tokio::test]
+async fn hr_hrの中の計算から受け取る決まりは渡された記録で出し_読めなければ理由を出す() {
+    use super::detect::FlowRecord;
+    use super::rules::RecordSource::ApplicantReports as REPORTS;
+    let (client, st) = start_fake(Fake::default()).await;
+    let flow = flow_with_config().await;
+    assert!(flow.uses(REPORTS, None).await);
+    let rows =
+        |r: &super::FlowTasksResponse| r.tasks.iter().filter(|t| t.junction == "J21b").count();
+    let told = |r: &super::FlowTasksResponse| {
+        r.problems
+            .iter()
+            .find(|p| p.contains("「応募の報告」"))
+            .cloned()
+    };
+    let t0 = at(NOW);
+    // まだ確かめていない: 0 件と読ませない。ほかの決まりは待たせない
+    flow.run_cycle(&client, None, t0, "1234").await;
+    let r = flow.response(t0, |_| true);
+    assert_eq!(rows(&r), 0);
+    assert!(told(&r).unwrap().contains("まだ確かめていません"));
+    assert!(!r.as_of.is_empty());
+
+    let since = (t0.date_naive() - chrono::Duration::days(5)).to_string();
+    let rec = FlowRecord {
+        id: "11".into(),
+        title: "架空の取引".into(),
+        props: [
+            ("unreported_since".to_string(), since),
+            ("consultant".to_string(), "201".to_string()),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    flow.feed(REPORTS, Ok((vec![rec.clone()], vec![])));
+    flow.run_cycle(&client, None, t0 + chrono::Duration::minutes(15), "1234")
+        .await;
+    let r = flow.response(t0, |_| true);
+    assert_eq!((rows(&r), told(&r)), (1, None));
+    // 読めない周回: 前の結果と理由。1 時間を過ぎたら出さない
+    for (min, want) in [(30, 1), (80, 0)] {
+        flow.feed(REPORTS, Err("読めません".into()));
+        flow.run_cycle(&client, None, t0 + chrono::Duration::minutes(min), "1234")
+            .await;
+        let r = flow.response(t0, |_| true);
+        assert_eq!(rows(&r), want, "{min}");
+        assert!(told(&r).unwrap().contains("読めません"));
+    }
+    // 記録が見つかれば消える
+    flow.feed(
+        REPORTS,
+        Ok((vec![rec], vec!["集計は 12/16 の分です".into()])),
+    );
+    flow.run_cycle(&client, None, t0 + chrono::Duration::minutes(90), "1234")
+        .await;
+    let r = flow.response(t0, |_| true);
+    assert_eq!(
+        (rows(&r), told(&r).as_deref()),
+        (1, Some("「応募の報告」: 集計は 12/16 の分です"))
+    );
+    flow.feed(REPORTS, Ok((vec![], vec![])));
+    flow.run_cycle(&client, None, t0 + chrono::Duration::minutes(95), "1234")
+        .await;
+    let r = flow.response(t0, |_| true);
+    assert_eq!((rows(&r), told(&r)), (0, None));
+    // この決まりのために HubSpot は読まない
+    assert!(!st
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .any(|(_, _, b)| b.contains("unreported_since")));
+}
+
 #[tokio::test]
 async fn 担当ごとの件数はsearchのtotalで数えて残りの枠で順に数える() {
     let owner_deal = json!({"id": "70", "properties": {
@@ -730,7 +805,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 21);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 22);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(

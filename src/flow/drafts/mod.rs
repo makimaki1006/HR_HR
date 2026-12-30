@@ -78,6 +78,7 @@ pub mod cs_assigned;
 pub mod listing_status;
 
 // 2-10 応募者の報告
+pub mod applicant_report;
 
 // 2-11 定期の報告書
 pub mod contract_numbers;
@@ -144,7 +145,7 @@ static ALL: &[&dyn Drafter] = &[
     // 2-9 掲載の状態
     &listing_status::DRAFTER,
     // 2-10 応募者の報告
-
+    &applicant_report::DRAFTER,
     // 2-11 定期の報告書
     &regular_report::DRAFTER,
     // 2-12 継続の提案
