@@ -723,8 +723,8 @@ impl Chain {
                 ..Default::default()
             })
             .await;
-        // 担当ごとの件数 (J04) は 1 周の残りの枠で数えるので、数え終わるまで 15 分ずつ進めて回す
-        for i in 0..=4 {
+        // 担当ごとの件数 (J04) は周回のあとにまとめて数え、次の周回で出る
+        for i in 0..=1 {
             self.flow.feed(
                 RecordSource::ApplicantReports,
                 Ok((self.unreported.clone(), vec![])),
@@ -733,10 +733,7 @@ impl Chain {
             self.flow
                 .run_cycle(&self.client, Some(&self.audit), t, "1234")
                 .await;
-            let left = self.flow.response(t, |_| true).problems;
-            if !left.iter().any(|p| p.contains("まだ数えていません")) {
-                break;
-            }
+            self.flow.count_owners(&self.client, t).await;
         }
         let r = self.flow.response(now, |_| true);
         let place = format!("[{}] {what} ({})", self.name, now.format("%Y-%m-%d"));

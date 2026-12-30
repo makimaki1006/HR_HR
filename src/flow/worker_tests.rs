@@ -382,7 +382,7 @@ async fn hr_hrの中の計算から受け取る決まりは渡された記録で
 }
 
 #[tokio::test]
-async fn 担当ごとの件数はsearchのtotalで数えて残りの枠で順に数える() {
+async fn 担当ごとの件数は周回のあとに全員をまとめて数え_次の周回で出す() {
     let owner_deal = json!({"id": "70", "properties": {
         "dealname": "架空取引70", "pipeline": "753186575", "dealstage": "1095387442",
         "hubspot_owner_id": "101", "hubspot_owner_assigneddate": "2026-12-01T01:00:00Z"
@@ -395,18 +395,56 @@ async fn 担当ごとの件数はsearchのtotalで数えて残りの枠で順に
     })
     .await;
     let flow = flow_with_config().await;
+    let told = |r: &super::FlowTasksResponse| {
+        r.problems
+            .iter()
+            .any(|p| p.contains("2 人のうち 2 人はまだ数えていません"))
+    };
+    // 1 周目: まだ数えていないことを画面に書く
     let mut t = at(NOW);
-    let mut found = None;
-    for _ in 0..8 {
-        flow.run_cycle(&client, None, t, "1234").await;
-        let r = flow.response(t, |x| x.junction == "J04");
-        if let Some(x) = r.tasks.into_iter().next() {
-            found = Some(x);
-            break;
-        }
-        t += chrono::Duration::minutes(15);
+    flow.run_cycle(&client, None, t, "1234").await;
+    let r = flow.response(t, |x| x.junction == "J04");
+    assert!(r.tasks.is_empty() && told(&r), "{:?}", r.problems);
+    // 途中で読めなければ、次の周回にそう書き、周回のあとに数え直す
+    st.lock().unwrap().fail = Some("hubspot_owner_assigneddate".into());
+    flow.count_owners(&client, t).await;
+    st.lock().unwrap().fail = None;
+    t += chrono::Duration::minutes(15);
+    flow.run_cycle(&client, None, t, "1234").await;
+    let r = flow.response(t, |_| true);
+    assert!(told(&r), "{:?}", r.problems);
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("配ったリストに架電する") && p.contains("読めなかった")),
+        "{:?}",
+        r.problems
+    );
+    // 全員を 1 回で数え、次の周回で出る
+    assert_eq!(flow.count_owners(&client, t).await.searches, 2);
+    t += chrono::Duration::minutes(15);
+    flow.run_cycle(&client, None, t, "1234").await;
+    let r = flow.response(t, |x| x.junction == "J04");
+    assert!(
+        !r.problems
+            .iter()
+            .any(|p| p.contains("配ったリストに架電する")),
+        "{:?}",
+        r.problems
+    );
+    // その日はもう数えず、次の日の 7 時を過ぎたら数え直す
+    assert_eq!(flow.count_owners(&client, t).await.searches, 0);
+    for (next, searches) in [
+        ("2026-12-17T06:50:00+09:00", 0),
+        ("2026-12-17T07:05:00+09:00", 2),
+    ] {
+        flow.run_cycle(&client, None, at(next), "1234").await;
+        assert_eq!(
+            flow.count_owners(&client, at(next)).await.searches,
+            searches
+        );
     }
-    let task = found.expect("J04 が出ない");
+    let task = r.tasks.into_iter().next().expect("J04 が出ない");
     assert_eq!(task.key, "J04:owner:101");
     assert_eq!(task.count, Some(234));
     assert_eq!(task.assignee_email.as_deref(), Some("fs1@example.com"));
