@@ -599,6 +599,11 @@ pub struct Rule {
     /// 無ければ動かし始める日
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_due_business_days_before: Option<u32>,
+    /// 古い分を 1 件ずつ出さず、件数だけにする決まりの、件数の文の頭 (例「一次対応のまま」)。
+    /// 書くと、`lookback_days` より前の分に加えて、動かし始める日 (`go_live_date`) より前に始まった分も
+    /// 「前から残っているもの」に並べず、件数 (Search の合計) だけを画面に出す (D131)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_as_count: Option<String>,
 }
 
 impl Rule {
@@ -920,6 +925,17 @@ impl Rule {
                 e.push(p("lookback_days は 1〜3650 日にしてください".into()));
             }
         }
+        if let Some(x) = &self.old_as_count {
+            if x.trim().is_empty() || x.chars().count() > 40 {
+                e.push(p("old_as_count は 1〜40 字で書いてください".into()));
+            }
+            if self.kind == RuleKind::Calendar || self.source.is_some() || self.aggregate.is_some()
+            {
+                e.push(p(
+                    "old_as_count は、HubSpot を検索して 1 件ずつ出す決まりにだけ書けます".into(),
+                ));
+            }
+        }
         if let Some(n) = self.refresh_minutes {
             if !(5..=1440).contains(&n) {
                 e.push(p("refresh_minutes は 5〜1440 分にしてください".into()));
@@ -1169,9 +1185,18 @@ pub struct ResolvedRule {
     /// 今のステージに入った時刻を読むステージ (`current_stage_entered` で使う)。
     /// `stages` を書いていなければ、`pipelines` の全ステージ (`not_stages` を除く)
     pub entered_stages: BTreeSet<(String, String)>,
+    /// `old_as_count` の決まりが、1 件ずつ出し始める日 (動かし始める日)。ほかの決まりは None
+    pub list_from: Option<NaiveDate>,
 }
 
 impl ResolvedRule {
+    /// 1 件ずつ出す始まりの日の下限。これより前は件数だけ
+    pub fn cutoff(&self, today: NaiveDate, default_lookback: u32) -> NaiveDate {
+        let days = self.rule.lookback_days.unwrap_or(default_lookback);
+        let by_days = today - chrono::Duration::days(days as i64);
+        self.list_from.map_or(by_days, |d| d.max(by_days))
+    }
+
     /// 読む項目 (決まりの表に書いたものと、判定に要る最小限だけ)
     pub fn properties(&self) -> Vec<String> {
         let o = self.rule.object;
@@ -1361,6 +1386,7 @@ pub fn resolve(cfg: &FlowConfig, pipelines: &Pipelines) -> (Vec<ResolvedRule>, V
                 stages,
                 not_stages,
                 entered_stages,
+                list_from: cfg.go_live_date.filter(|_| rule.old_as_count.is_some()),
             });
         } else {
             problems.push(format!(

@@ -348,8 +348,7 @@ pub fn plan(
         return None;
     }
     let o = rule.rule.object;
-    let lookback = rule.rule.lookback_days.unwrap_or(default_lookback) as i64;
-    let cutoff = today - Duration::days(lookback);
+    let cutoff = rule.cutoff(today, default_lookback);
     let base = base_filters(rule);
     let stage_in = |base: &mut Vec<Value>| {
         if !rule.stages.is_empty() {

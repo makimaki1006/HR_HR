@@ -1257,6 +1257,10 @@ impl FlowState {
         for rule in &rules {
             if let Some((n, at)) = inner.range.get(&rule.rule.id).filter(|(n, _)| *n > 0) {
                 let days = rule.rule.lookback_days.unwrap_or(cfg.lookback_days);
+                if let Some(head) = &rule.rule.old_as_count {
+                    problems.push(old_count_line(rule, head, days, today, *n, *at));
+                    continue;
+                }
                 problems.push(format!(
                     "「{}」: {days} 日より前から止まっている取引が {n} 件あります（やることには出していません。{}時点、目安）",
                     rule.rule.label,
@@ -1507,6 +1511,35 @@ pub(crate) fn daily_read_due(
     let now = now.with_timezone(&jst()).naive_local();
     let mark = now.date().and_time(at);
     now >= mark && last.with_timezone(&jst()).naive_local() < mark
+}
+
+/// `old_as_count` の決まりの、1 件ずつ出さない分の件数の文 (D131)
+fn old_count_line(
+    rule: &ResolvedRule,
+    head: &str,
+    days: u32,
+    today: chrono::NaiveDate,
+    n: u64,
+    at: DateTime<FixedOffset>,
+) -> String {
+    let noun = match rule.rule.object {
+        super::rules::ObjectKind::Applicant => "応募",
+        super::rules::ObjectKind::Deal => "取引",
+    };
+    // 動かし始めてから日が浅い間は、日数がたっていなくても、動かし始める日より前の分が入る
+    let by_days = today - chrono::Duration::days(days as i64);
+    let what = match rule.list_from.filter(|d| *d > by_days) {
+        Some(d) => format!(
+            "{days} 日を過ぎたか、動かし始める日（{}）より前の",
+            d.format("%m/%d")
+        ),
+        None => format!("{days} 日を過ぎた"),
+    };
+    format!(
+        "「{}」: {head} {what}{noun}が {n} 件あります（やることには出していません。{}時点）",
+        rule.rule.label,
+        at.format("%m/%d %H:%M")
+    )
 }
 
 /// 範囲より前の件数を数える決まりか (取り込みの集計と、元の日が過ぎたら消える決まりは数えない)

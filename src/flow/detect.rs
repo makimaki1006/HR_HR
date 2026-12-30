@@ -835,8 +835,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         out.tasks.extend(calendar_tasks(rule, ctx));
         return out;
     }
-    let lookback = rule.rule.lookback_days.unwrap_or(ctx.default_lookback_days);
-    let cutoff = today - Duration::days(lookback as i64);
+    let cutoff = rule.cutoff(today, ctx.default_lookback_days);
     // 預かりは担当ごとの件数の決まりから作る (読み取り側の apply_holding)。ここでは何も出さない
     if rule.rule.aggregate == Some(Aggregate::Holding) {
         return out;

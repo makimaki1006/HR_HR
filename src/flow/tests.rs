@@ -1183,7 +1183,7 @@ fn j21_一次対応が要る未完了の応募_名前は出さない() {
         t.app_url.as_deref(),
         Some("/app/crm?crmMode=applicants&applicant=500")
     );
-    // ステージに入った時刻が無いので作成日から
+    // 応募の作成日から数える
     assert_eq!(t.started_at, "2026-12-15T10:00:00+09:00");
     run.none("J21", &[app("999", "必要")]);
     run.none("J21", &[app("1343099551", "不要")]);
@@ -1824,7 +1824,12 @@ fn 使う項目がhubspotに無い決まりだけを止め_応募は作成日か
         deals: all(ObjectKind::Deal),
         applicants: apps,
     };
-    let (kept, problems) = check_properties(run.rules.clone(), &props);
+    let mut rules = run.rules.clone();
+    for r in rules.iter_mut().filter(|r| r.rule.id == "J21") {
+        // 既定の J21 は作成日から数えるので、ステージに入った日から数える形にして確かめる
+        r.rule.start_property = None;
+    }
+    let (kept, problems) = check_properties(rules, &props);
     let j21 = kept
         .iter()
         .find(|r| r.rule.id == "J21")
@@ -1854,6 +1859,43 @@ fn 使う項目がhubspotに無い決まりだけを止め_応募は作成日か
         kept.iter().any(|r| r.rule.id == "J07"),
         "日付の項目で数える決まりは残す"
     );
+}
+
+#[test]
+fn j21_応募から7日を過ぎた分と動かし始める日より前の応募は件数だけにする() {
+    let app = |id: &str, created: &str| {
+        rec(
+            id,
+            APP,
+            "1343099551",
+            &[("ichijitaiounoumu", "必要"), ("hs_createdate", created)],
+        )
+    };
+    let recs = [
+        app("1", "2026-12-08T14:59:00Z"),
+        app("2", "2026-12-08T15:01:00Z"),
+        app("3", "2026-12-15T01:00:00Z"),
+    ];
+    let ids = |out: &RuleOutput| -> Vec<String> {
+        out.tasks.iter().map(|t| t.object_id.clone()).collect()
+    };
+    // 12/16 の 7 日前は 12/09 (日本時間)
+    let mut run = Run::new();
+    let out = run.run("J21", &recs);
+    assert_eq!(ids(&out), ["2", "3"]);
+    assert_eq!(out.out_of_range, 1);
+    // 動かし始める日より前の応募は、7 日たっていなくても出さない
+    let mut cfg = config();
+    cfg.go_live_date = NaiveDate::from_ymd_opt(2026, 12, 15);
+    run.rules = resolved(&cfg);
+    let out = run.run("J21", &recs);
+    assert_eq!(ids(&out), ["3"]);
+    assert_eq!(out.out_of_range, 2);
+    // ほかの決まりは、動かし始める日で切らない (前から残っているものに畳む)
+    assert!(run
+        .rules
+        .iter()
+        .all(|r| r.list_from.is_none() || r.rule.id == "J21"));
 }
 
 #[test]
