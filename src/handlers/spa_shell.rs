@@ -75,6 +75,8 @@ pub const KNOWN_SCREENS: &[&str] = &[
     "fix-from-mtg",
     // 2026-12-24: MTG の前に、前回までに決まったことを見る画面 (/app/mtg-reminder)。データは /api/mtg-reminder がテスターにだけ返す
     "mtg-reminder",
+    // 2026-12-30: やること (/app/flow)。データは /api/flow/tasks がテスターと管理者にだけ返す (1-1)。ナビは Feature::Flow
+    "flow",
     // 2026-12-30: リストの受け取りと配る案 (/app/list-intake、5-6)。データは /api/admin/flow/list-intake が管理者にだけ返す
     "list-intake",
 ];

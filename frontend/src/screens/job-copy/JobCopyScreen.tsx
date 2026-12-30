@@ -2,6 +2,7 @@ import { HoujinView } from './HoujinView';
 import { ApplyReasonCrosstab } from './ApplyReasonCrosstab';
 import { ConsultantMenu, ConsultantMenuHeader } from './ConsultantMenu';
 import { ConsultantRisk } from './ConsultantRisk';
+import { WeeklyReview } from './WeeklyReview';
 import { UnlinkedMtg } from './UnlinkedMtg';
 import { ApplicantReports } from './ApplicantReports';
 import { useConsultingTester } from '../../shell/consultingTester';
@@ -737,5 +738,5 @@ export function JobCopyScreen() {
   const view = search.get('view');
   const report = parseReportTarget(search.get('report'));
   const [menuVisit, setMenuVisit] = useState(0);
-  return <ConsultantMenu onNavigate={() => { setMenuVisit(n => n + 1); }} inlineHeader={!report && !['risk', 'good', 'houjin', 'deals', 'listings', 'occupations', 'reasons', 'unlinked', ...(tester ? ['applicants'] : [])].includes(view ?? '')}>{report ? <ReportSlides target={report} /> : view === 'risk' || view === 'good' ? <ConsultantRisk key={view} good={view === 'good'} /> : view === 'houjin' ? <HoujinView /> : view === 'deals' ? <DealBoard /> : view === 'listings' ? <ListingBoard /> : view === 'occupations' ? <><ListingTabs current="occupations" /><OccupationBulk /></> : view === 'reasons' ? <><ListingTabs current="reasons" /><ApplyReasonCrosstab /></> : view === 'unlinked' ? <UnlinkedMtg /> : view === 'applicants' && tester ? <ApplicantReports /> : <JobCopyMain key={menuVisit} />}</ConsultantMenu>;
+  return <ConsultantMenu onNavigate={() => { setMenuVisit(n => n + 1); }} inlineHeader={!report && !['risk', 'good', 'houjin', 'deals', 'listings', 'occupations', 'reasons', 'unlinked', 'weekly', ...(tester ? ['applicants'] : [])].includes(view ?? '')}>{report ? <ReportSlides target={report} /> : view === 'risk' || view === 'good' ? <ConsultantRisk key={view} good={view === 'good'} /> : view === 'houjin' ? <HoujinView /> : view === 'deals' ? <DealBoard /> : view === 'listings' ? <ListingBoard /> : view === 'occupations' ? <><ListingTabs current="occupations" /><OccupationBulk /></> : view === 'reasons' ? <><ListingTabs current="reasons" /><ApplyReasonCrosstab /></> : view === 'unlinked' ? <UnlinkedMtg /> : view === 'weekly' ? <WeeklyReview /> : view === 'applicants' && tester ? <ApplicantReports /> : <JobCopyMain key={menuVisit} />}</ConsultantMenu>;
 }

@@ -60,6 +60,8 @@ export default defineConfig({
         'fix-from-mtg': fromHere('src/entries/fix-from-mtg.tsx'),
         // MTG の前に、前回までに決まったことを見る (2026-12-24): /app/mtg-reminder。テスターだけ
         'mtg-reminder': fromHere('src/entries/mtg-reminder.tsx'),
+        // やること (2026-12-30): /app/flow。テスターと管理者だけ (nav.rs の Feature::Flow)
+        flow: fromHere('src/entries/flow.tsx'),
         // リストの受け取りと配る案 (2026-12-30): /app/list-intake。管理者だけ (nav.rs の Feature::ListIntake)
         'list-intake': fromHere('src/entries/list-intake.tsx'),
       },
