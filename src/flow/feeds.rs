@@ -648,7 +648,7 @@ async fn overdue(state: &Arc<AppState>) -> Fed {
     let mut who = consultants(&hs, &ids).await?;
     // 退職者などで使えない担当なら、CS の行を業務管理部に出さず、件数だけにする
     let owners = owners(&hs).await?;
-    who.retain(|_, id| owners.get(id).is_some_and(usable));
+    who.retain(|_, id| owners.get(&*id).is_some_and(usable));
     Ok(overdue_records(&due, &who, ctx.now.date_naive()))
 }
 
