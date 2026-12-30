@@ -3,9 +3,12 @@
 //! - 入力は案件管理の既存の計算だけ。危ない案件の名札・最後の接触・満了までの日数・MTG の途絶は
 //!   `consultant_risk::rows`（コンサルKPI の `deal_rows` を呼ぶ）、応募の減り方は `proactive` の結果。
 //!   同じ計算をここに書き写さない。出す数字は案件管理の画面と同じになる。
-//! - ここで決めるのは「どの理由を載せるか（点数としきい値）・並び・1 人あたりの件数」だけ。
+//! - 継続のヨミは、受け取っている行のステージ名から読む（HubSpot の読み取りは増やさない）。
+//! - 日数の理由を出した事実と同じ意味の名札（接触 30 日超・MTG の帯・満了 60 日以内）は出さず、点も足さない。
+//! - ここで決めるのは「どの理由を載せるか（点数としきい値）・並び・1 人あたりに最初に出す件数」だけ。
 //!   点としきい値は仮で、環境変数 `WEEKLY_REVIEW_SETTINGS` の JSON で変える。読む所は [`settings`] 1 か所
 //!   （あとで監査 Turso の設定表へ移すときは、この関数だけを変える）。
+//! - 1 人あたりの件数（既定 10 件）は最初に出す件数。理由のある案件の件数も返し、残りは画面から開ける。
 //! - 次の手（CS アクションの予定日 `actionyotei`・内容 `actionnaiyou`）の保存は、
 //!   `WEEKLY_REVIEW_WRITES_ENABLED` が無いと**何も起きない**（HubSpot にも台帳にも触らない）。
 //!   保存するときも、案件管理の既存の書き込みの経路（`PATCH /api/crm/deals/{id}`）をそのまま呼ぶ
@@ -44,12 +47,31 @@ pub(super) struct Settings {
     pub(super) contact_gap_points: i64,
     /// 満了までこの日数以内なら理由にする。
     pub(super) expiry_days: i64,
-    pub(super) expiry_points: i64,
+    /// 満了が近いとみなす日数（この日数以内は一番重い）。
+    pub(super) expiry_near_days: i64,
+    /// 満了が中くらいとみなす日数（この日数以内は 2 番目）。
+    pub(super) expiry_mid_days: i64,
+    /// 満了が近く継続のヨミが無いときの点数。
+    pub(super) expiry_near_points: i64,
+    /// 満了が中くらいで継続のヨミが無いときの点数。
+    pub(super) expiry_mid_points: i64,
+    /// 満了が先のときの点数。
+    pub(super) expiry_far_points: i64,
+    /// 満了日を過ぎたままの点数。
+    pub(super) expired_points: i64,
+    /// T・D ヨミ（継続に否定的）の点数。
+    pub(super) negative_renewal_points: i64,
     /// 応募が急に減った案件（`proactive` の既存の判定）の点数。しきい値は既存の計算のものを使う。
     pub(super) applications_drop_points: i64,
-    /// 危ない案件の名札 1 本あたりの点数。
+    /// 応募が少ない案件（`proactive` の `few`）の点数。
+    pub(super) applications_few_points: i64,
+    /// 「満足度が4以下」の名札の点数。
+    pub(super) nps_low_flag_points: i64,
+    /// 「接触の記録が無い」の名札の点数。
+    pub(super) no_contact_flag_points: i64,
+    /// そのほかの危ない案件の名札 1 本あたりの点数。
     pub(super) flag_points: i64,
-    /// 1 人あたりに出す件数。
+    /// 1 人あたりに最初に出す件数（残りは画面から開く）。
     pub(super) max_per_consultant: usize,
 }
 
@@ -61,8 +83,17 @@ impl Default for Settings {
             contact_gap_days: 30,
             contact_gap_points: 2,
             expiry_days: 90,
-            expiry_points: 2,
+            expiry_near_days: 30,
+            expiry_mid_days: 60,
+            expiry_near_points: 4,
+            expiry_mid_points: 3,
+            expiry_far_points: 1,
+            expired_points: 4,
+            negative_renewal_points: 4,
             applications_drop_points: 3,
+            applications_few_points: 2,
+            nps_low_flag_points: 4,
+            no_contact_flag_points: 4,
             flag_points: 1,
             max_per_consultant: 10,
         }
@@ -75,11 +106,22 @@ impl Settings {
         self.mtg_gap_days = self.mtg_gap_days.clamp(0, 3_650);
         self.contact_gap_days = self.contact_gap_days.clamp(0, 3_650);
         self.expiry_days = self.expiry_days.clamp(0, 3_650);
+        self.expiry_near_days = self.expiry_near_days.clamp(0, self.expiry_days);
+        self.expiry_mid_days = self
+            .expiry_mid_days
+            .clamp(self.expiry_near_days, self.expiry_days);
         for points in [
             &mut self.mtg_gap_points,
             &mut self.contact_gap_points,
-            &mut self.expiry_points,
+            &mut self.expiry_near_points,
+            &mut self.expiry_mid_points,
+            &mut self.expiry_far_points,
+            &mut self.expired_points,
+            &mut self.negative_renewal_points,
             &mut self.applications_drop_points,
+            &mut self.applications_few_points,
+            &mut self.nps_low_flag_points,
+            &mut self.no_contact_flag_points,
             &mut self.flag_points,
         ] {
             *points = (*points).clamp(0, 100);
@@ -123,7 +165,7 @@ pub(super) fn writes_enabled_from(raw: Option<&str>) -> bool {
         .is_some_and(|v| matches!(v, "1" | "true" | "TRUE"))
 }
 
-/// 1 案件の、既存の計算の値（。ここで作らない）。
+/// 1 案件の、既存の計算の値（ここで作らない）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Facts {
     /// 危ない案件の名札（案件管理と同じ文言）。
@@ -134,8 +176,78 @@ pub(super) struct Facts {
     pub(super) days_since_contact: Option<i64>,
     /// 最後の MTG からの日数（記録が無ければ None）。
     pub(super) mtg_days: Option<i64>,
+    /// Zoom の開催記録を読めているか。読めていない間は MTG の理由を出さない（既存の計算と同じ）。
+    pub(super) mtg_known: bool,
     /// 応募が急に減った案件の文面（`proactive` が作ったもの）。
     pub(super) applications_drop: Option<String>,
+    /// 応募が少ない案件の文面（`proactive` の `few`）。
+    pub(super) applications_few: Option<String>,
+    /// ステージの表示名（継続のヨミを読む。HubSpot の読み取りは増やさない）。
+    pub(super) stage: Option<String>,
+}
+
+/// 継続のヨミ（納品管理のステージ名から読む）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Renewal {
+    /// 継続のヨミに入っていない。
+    #[default]
+    None,
+    /// T・D ヨミ（継続に否定的）。
+    Negative,
+    /// C・B ヨミ、または ヨミと読めるが段階が分からないもの（継続の話を進めている）。
+    Progress,
+}
+
+/// ステージの表示名から継続のヨミを読む。全角の英字は半角にそろえてから比べる。
+pub(super) fn renewal_of(stage: Option<&str>) -> Renewal {
+    let Some(stage) = stage.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Renewal::None;
+    };
+    let text: String = stage
+        .chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect();
+    if !text.contains("ヨミ") {
+        return Renewal::None;
+    }
+    if text.contains("Tヨミ") || text.contains("Dヨミ") {
+        Renewal::Negative
+    } else {
+        Renewal::Progress
+    }
+}
+
+/// 名札がどの事実のものか。日数の理由と同じ事実の名札は出さない（点も足さない）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlagFact {
+    /// 接触が 30 日を超えて空いている。
+    ContactGap,
+    /// MTG の空き（帯の名札・満了 90 日前の MTG）。
+    Mtg,
+    /// 満了まで 60 日以内。
+    Expiry,
+    /// 満足度が 4 以下。
+    NpsLow,
+    /// 接触の記録が無い。
+    NoContact,
+    /// そのほか。
+    Other,
+}
+
+fn flag_fact(flag: &str) -> FlagFact {
+    match flag {
+        "接触が30日を超えて空いている" => FlagFact::ContactGap,
+        "MTGが60日以上空いている"
+        | "MTGが30〜59日空いている"
+        | "満了90日前でMTGが30日以上空いている" => FlagFact::Mtg,
+        "満了まで60日以内" => FlagFact::Expiry,
+        "満足度が4以下" => FlagFact::NpsLow,
+        "接触の記録が無い" => FlagFact::NoContact,
+        _ => FlagFact::Other,
+    }
 }
 
 /// 理由 1 つ。
@@ -147,53 +259,118 @@ pub(super) struct Reason {
 }
 
 /// 既存の値から理由を作る（純粋関数）。
+/// 日数の理由を出した事実と同じ意味の名札は出さない（同じ事実を 2 回出し、点も 2 回足さない）。
 pub(super) fn reasons(facts: &Facts, settings: &Settings) -> Vec<Reason> {
     let mut out = Vec::new();
+    let mut push = |key: &str, text: String, points: i64| {
+        out.push(Reason {
+            key: key.into(),
+            text,
+            points,
+        })
+    };
     if let Some(text) = facts
         .applications_drop
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty())
     {
-        out.push(Reason {
-            key: "applications_drop".into(),
-            text: format!("応募が急に減った（{text}）"),
-            points: settings.applications_drop_points,
-        });
+        push(
+            "applications_drop",
+            format!("応募が急に減った（{text}）"),
+            settings.applications_drop_points,
+        );
     }
-    if let Some(days) = facts.mtg_days.filter(|d| *d >= settings.mtg_gap_days) {
-        out.push(Reason {
-            key: "mtg_gap".into(),
-            text: format!("MTG が {days} 日無い"),
-            points: settings.mtg_gap_points,
-        });
+    if let Some(text) = facts
+        .applications_few
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        push(
+            "applications_few",
+            format!("応募が少ない（{text}）"),
+            settings.applications_few_points,
+        );
     }
-    if let Some(days) = facts
+    // Zoom の開催記録を読めていない間は、残った録画とメールだけの日数で MTG の空きを出さない。
+    let mtg_reason = facts.mtg_known
+        && facts
+            .mtg_days
+            .is_some_and(|days| days >= settings.mtg_gap_days);
+    if let Some(days) = facts.mtg_days.filter(|_| mtg_reason) {
+        push(
+            "mtg_gap",
+            format!("MTG が {days} 日無い"),
+            settings.mtg_gap_points,
+        );
+    }
+    let contact_reason = facts
         .days_since_contact
-        .filter(|d| *d > settings.contact_gap_days)
-    {
-        out.push(Reason {
-            key: "contact_gap".into(),
-            text: format!("最後の接触から {days} 日"),
-            points: settings.contact_gap_points,
-        });
+        .is_some_and(|days| days > settings.contact_gap_days);
+    if let Some(days) = facts.days_since_contact.filter(|_| contact_reason) {
+        push(
+            "contact_gap",
+            format!("最後の接触から {days} 日"),
+            settings.contact_gap_points,
+        );
     }
-    if let Some(days) = facts
-        .days_left
-        .filter(|d| (0..=settings.expiry_days).contains(d))
-    {
-        out.push(Reason {
-            key: "expiry".into(),
-            text: format!("満了まで {days} 日"),
-            points: settings.expiry_points,
-        });
+    let renewal = renewal_of(facts.stage.as_deref());
+    let mut expiry_reason = false;
+    match facts.days_left {
+        Some(days) if days < 0 => {
+            expiry_reason = true;
+            push(
+                "expired",
+                format!("満了日を {} 日過ぎている", -days),
+                settings.expired_points,
+            );
+        }
+        Some(days) if days <= settings.expiry_days => {
+            expiry_reason = true;
+            let points = if days <= settings.expiry_near_days {
+                settings.expiry_near_points
+            } else if days <= settings.expiry_mid_days {
+                settings.expiry_mid_points
+            } else {
+                settings.expiry_far_points
+            };
+            // 継続のヨミに入っている案件は、満了が中くらいより先なら出さない（継続の話を進めている）。
+            if renewal == Renewal::None {
+                push(
+                    "expiry",
+                    format!("満了まで {days} 日で継続のヨミが無い"),
+                    points,
+                );
+            } else if days > settings.expiry_mid_days {
+                push("expiry", format!("満了まで {days} 日"), points);
+            } else {
+                expiry_reason = false;
+            }
+        }
+        _ => {}
+    }
+    if renewal == Renewal::Negative {
+        let stage = facts.stage.as_deref().unwrap_or("").trim();
+        push(
+            "negative_renewal",
+            format!("継続に否定的（{stage}）"),
+            settings.negative_renewal_points,
+        );
     }
     for flag in &facts.flags {
-        out.push(Reason {
-            key: "flag".into(),
-            text: flag.clone(),
-            points: settings.flag_points,
-        });
+        let points = match flag_fact(flag) {
+            // 日数の理由を出した事実は、名札でも点でも重ねない。
+            FlagFact::ContactGap if contact_reason => continue,
+            FlagFact::Mtg if mtg_reason => continue,
+            FlagFact::Expiry if expiry_reason => continue,
+            FlagFact::NpsLow => settings.nps_low_flag_points,
+            FlagFact::NoContact => settings.no_contact_flag_points,
+            FlagFact::ContactGap | FlagFact::Mtg | FlagFact::Expiry | FlagFact::Other => {
+                settings.flag_points
+            }
+        };
+        push("flag", flag.clone(), points);
     }
     out
 }
@@ -234,11 +411,14 @@ pub(super) struct ReviewRow {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct ReviewGroup {
     pub(super) consultant: String,
+    /// 理由のある案件の件数（上限で切る前の数。画面は「N 件のうち M 件」と出す）。
+    pub(super) total: usize,
     pub(super) rows: Vec<ReviewRow>,
 }
 
-/// 理由の重さ → 満了の近さの順に並べ、担当ごとに件数で切る（純粋関数）。
+/// 理由の重さ → 満了の近さの順に並べ、担当ごとに束ねる（純粋関数）。
 /// 理由が 1 つも無い案件は出さない（全件の表にはしない）。
+/// 件数の上限（`max_per_consultant`）は画面で最初に出す件数として使い、残りは同じ並びで返す（開けるように）。
 pub(super) fn review(candidates: Vec<Candidate>, settings: &Settings) -> Vec<ReviewGroup> {
     let mut groups: BTreeMap<String, Vec<ReviewRow>> = BTreeMap::new();
     for candidate in candidates {
@@ -285,20 +465,26 @@ pub(super) fn review(candidates: Vec<Candidate>, settings: &Settings) -> Vec<Rev
                     })
                     .then_with(|| a.deal_id.cmp(&b.deal_id))
             });
-            rows.truncate(settings.max_per_consultant);
-            ReviewGroup { consultant, rows }
+            ReviewGroup {
+                consultant,
+                total: rows.len(),
+                rows,
+            }
         })
         .collect()
 }
 
 /// 既存の計算の行（`consultant_risk::rows` の 1 行）から、並べ替える前の 1 案件を作る。
 /// 数字は既存の行から写すだけ（ここで数え直さない）。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn candidate_of(
     row: &Value,
     company: Option<&str>,
     actionyotei: Option<&str>,
     actionnaiyou: Option<&str>,
     applications_drop: Option<&str>,
+    applications_few: Option<&str>,
+    mtg_known: bool,
 ) -> Candidate {
     let text = |key: &str| {
         row[key]
@@ -330,10 +516,16 @@ pub(super) fn candidate_of(
             days_left: number("days_left"),
             days_since_contact: number("days_since_contact"),
             mtg_days: number("mtg_days"),
+            mtg_known,
             applications_drop: applications_drop
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            applications_few: applications_few
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            stage: text("stage"),
         },
         n_contact: number("n_contact"),
         actionyotei: actionyotei
@@ -382,6 +574,15 @@ fn applications_status(response: &ProactiveResponse) -> &'static str {
         ProactiveStatus::Preparing => "preparing",
         ProactiveStatus::Failed => "failed",
     }
+}
+
+/// `proactive` の `few`（前の 8 週が 4〜7 件で直近 0 件）から、案件番号 → 文面。読み取りは増やさない。
+pub(super) fn few_of(response: &ProactiveResponse) -> BTreeMap<String, String> {
+    response
+        .few
+        .iter()
+        .map(|few| (few.deal_id.clone(), few.counts.clone()))
+        .collect()
 }
 
 /// テスターか管理者だけを通す（案件管理と同じ認可を通したあとに呼ぶ）。
@@ -456,6 +657,10 @@ async fn read(
     );
     let day = cs::data_as_of(&sheets.meta).and_then(|d| cs::date10(&d));
     let today = day.unwrap_or_else(|| owner_todo::today(chrono::Utc::now()));
+    // Zoom の開催記録を読めていない間は、既存の計算が接触と MTG の名札を立てない。この画面も MTG の理由を出さない。
+    let mtg_known = sheets.contacts_known();
+    let zoom_status = sheets.zoom_status();
+    let zoom_last_success_at = sheets.zoom_last_success_at();
     let (snapshot_copy, read_sheets) = (snapshot.clone(), sheets.clone());
     // 危ない案件の名札・最後の接触・満了までの日数・MTG の途絶は、案件管理と同じ計算を呼ぶ。
     let rows = tokio::task::spawn_blocking(move || {
@@ -466,16 +671,19 @@ async fn read(
     // 応募の減り方は、応募が急に減った案件の画面と同じ計算の結果（12 時間ごとの控え）を呼ぶだけ。
     let drops = proactive::current(service).await;
     let drop_texts = drops_of(&drops);
+    let few_texts = few_of(&drops);
     let (owner, notice) = snapshot.selection(&query, &email);
     let field = query.field();
     let candidates: Vec<Candidate> = rows
         .iter()
         .filter(|row| {
-            snapshot.matches(
-                row["deal_id"].as_str().unwrap_or_default(),
-                field,
-                owner.as_deref(),
-            )
+            let id = row["deal_id"].as_str().unwrap_or_default();
+            snapshot.matches(id, field, owner.as_deref())
+                // 終わったステージ（解約済み・継続済み）は「やること」と同じように外す
+                // （シートの稼働中の印は、解約済みに移した当日まだ残ることがある）。
+                && !snapshot.deals.get(id).is_some_and(|d| {
+                    owner_todo::ENDED_STAGES.contains(&d.record.value("dealstage").unwrap_or(""))
+                })
         })
         .map(|row| {
             let id = row["deal_id"].as_str().unwrap_or_default();
@@ -486,6 +694,8 @@ async fn read(
                 deal.and_then(|d| d.assignment.actionyotei.as_deref()),
                 deal.and_then(|d| snapshot.action_label(d.assignment.actionnaiyou.as_deref())),
                 drop_texts.get(id).map(String::as_str),
+                few_texts.get(id).map(String::as_str),
+                mtg_known,
             )
         })
         .collect();
@@ -508,8 +718,11 @@ async fn read(
             "writes_enabled": writes_enabled(),
             "applications_status": applications_status(&drops),
             "applications_period": drops.recent,
+            "zoom_status": zoom_status,
+            "zoom_last_success_at": zoom_last_success_at,
             "problems": problems,
             "groups": groups,
+            "limit": settings.max_per_consultant,
             "settings": settings,
             "hubspot_portal_id": crate::hubspot::deep_link::hubspot_portal_id(),
             "refreshing": view.refreshing,
@@ -642,7 +855,10 @@ mod tests {
             days_left,
             days_since_contact,
             mtg_days,
+            mtg_known: true,
             applications_drop: applications_drop.map(str::to_owned),
+            applications_few: None,
+            stage: None,
         }
     }
 
@@ -659,7 +875,15 @@ mod tests {
         }
     }
 
-    /// 仮の点数としきい値で、既存の値から理由が並ぶ（数字は既存の値のまま）。
+    fn texts(reasons: &[Reason]) -> Vec<&str> {
+        reasons.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    fn points(reasons: &[Reason]) -> Vec<i64> {
+        reasons.iter().map(|r| r.points).collect()
+    }
+
+    /// 仮の点数で、既存の値から理由が並ぶ（数字は既存の値のまま）。
     #[test]
     fn reasons_come_from_existing_values() {
         let settings = Settings::default();
@@ -673,20 +897,141 @@ mod tests {
             ),
             &settings,
         );
-        let texts: Vec<&str> = reasons.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(
-            texts,
+            texts(&reasons),
             vec![
                 "応募が急に減った（前の 8 週（9/28〜11/22）20 件 → 直近 4 週（11/23〜12/20）2 件（1 週あたり 前の 20%））",
                 "MTG が 45 日無い",
                 "最後の接触から 31 日",
-                "満了まで 52 日",
-                "接触が30日を超えて空いている",
+                "満了まで 52 日で継続のヨミが無い",
             ]
         );
+        // 応募の減り 3・MTG 3・接触 2・満了 31〜60 日でヨミ無し 3
+        assert_eq!(points(&reasons), vec![3, 3, 2, 3]);
+    }
+
+    /// 日数の理由を出した事実と同じ意味の名札は出さず、点も足さない（3 つの事実が 6 つにならない）。
+    #[test]
+    fn the_same_fact_is_not_shown_twice() {
+        let settings = Settings::default();
+        let reasons = reasons(
+            &facts(
+                &[
+                    "接触が30日を超えて空いている",
+                    "MTGが60日以上空いている",
+                    "満了90日前でMTGが30日以上空いている",
+                    "満了まで60日以内",
+                    "採用目標の半分に届いていない",
+                ],
+                Some(52),
+                Some(65),
+                Some(65),
+                None,
+            ),
+            &settings,
+        );
         assert_eq!(
-            reasons.iter().map(|r| r.points).collect::<Vec<_>>(),
-            vec![3, 3, 2, 2, 1]
+            texts(&reasons),
+            vec![
+                "MTG が 65 日無い",
+                "最後の接触から 65 日",
+                "満了まで 52 日で継続のヨミが無い",
+                "採用目標の半分に届いていない",
+            ]
+        );
+        assert_eq!(points(&reasons), vec![3, 2, 3, 1]);
+    }
+
+    /// 名札の種類ごとに点を持つ（満足度が 4 以下・接触の記録が無いは、接触 31 日より上）。
+    #[test]
+    fn flags_have_points_by_kind() {
+        let settings = Settings::default();
+        let out = reasons(
+            &facts(
+                &[
+                    "満足度が4以下",
+                    "接触の記録が無い",
+                    "採用単価が同じ進捗の区分の1.5倍以上",
+                    "担当が退職者のまま",
+                ],
+                None,
+                None,
+                None,
+                None,
+            ),
+            &settings,
+        );
+        assert_eq!(points(&out), vec![4, 4, 1, 1]);
+        // 接触が 31 日空いた案件（2 点）より、接触の記録が一度も無い案件（4 点）の方が重い。
+        let gap = reasons(&facts(&[], None, Some(31), None, None), &settings);
+        assert_eq!(points(&gap), vec![2]);
+    }
+
+    /// 継続のヨミはステージ名から読む。ヨミ無しは満了が近いほど重く、T・D ヨミは「継続に否定的」。
+    #[test]
+    fn renewal_yomi_is_read_from_the_stage_name() {
+        let settings = Settings::default();
+        let with_stage = |stage: &str, days_left: i64| {
+            let mut f = facts(&[], Some(days_left), None, None, None);
+            f.stage = Some(stage.to_owned());
+            reasons(&f, &settings)
+        };
+        // ヨミ無し: 30 日以内 4 / 31〜60 日 3 / 61〜90 日 1
+        assert_eq!(
+            texts(&with_stage("定期3", 30)),
+            vec!["満了まで 30 日で継続のヨミが無い"]
+        );
+        assert_eq!(points(&with_stage("定期3", 30)), vec![4]);
+        assert_eq!(points(&with_stage("定期3", 31)), vec![3]);
+        assert_eq!(points(&with_stage("定期3", 60)), vec![3]);
+        assert_eq!(points(&with_stage("定期3", 61)), vec![1]);
+        assert!(with_stage("定期3", 91).is_empty());
+        // T・D ヨミは継続に否定的。満了が中くらいまでは満了の理由を出さない。
+        assert_eq!(
+            texts(&with_stage("Tヨミ：10％未満", 20)),
+            vec!["継続に否定的（Tヨミ：10％未満）"]
+        );
+        assert_eq!(points(&with_stage("Tヨミ：10％未満", 20)), vec![4]);
+        assert_eq!(
+            texts(&with_stage("Ｄヨミ：20％", 40)),
+            vec!["継続に否定的（Ｄヨミ：20％）"]
+        );
+        // B ヨミまで進んだ案件は、満了が 60 日以内なら理由にしない（61 日以上先だけ 1 点）。
+        assert!(with_stage("Bヨミ：80％", 40).is_empty());
+        assert_eq!(
+            texts(&with_stage("Bヨミ：80％", 70)),
+            vec!["満了まで 70 日"]
+        );
+        assert_eq!(renewal_of(Some("Ｔヨミ")), Renewal::Negative);
+        assert_eq!(renewal_of(Some("Cヨミ：50％")), Renewal::Progress);
+        assert_eq!(renewal_of(Some("継続MTG")), Renewal::None);
+        assert_eq!(renewal_of(None), Renewal::None);
+    }
+
+    /// 満了日を過ぎた案件・応募が少ない案件・Zoom の開催記録を読めていないとき。
+    #[test]
+    fn expired_few_and_unknown_zoom_meetings() {
+        let settings = Settings::default();
+        // 満了日を過ぎている
+        let expired = reasons(&facts(&[], Some(-5), None, None, None), &settings);
+        assert_eq!(texts(&expired), vec!["満了日を 5 日過ぎている"]);
+        assert_eq!(points(&expired), vec![4]);
+        // 応募が少ない（proactive の few）
+        let mut few = facts(&[], None, None, None, None);
+        few.applications_few = Some("前の 8 週 5 件 → 直近 0 件".into());
+        let few = reasons(&few, &settings);
+        assert_eq!(
+            texts(&few),
+            vec!["応募が少ない（前の 8 週 5 件 → 直近 0 件）"]
+        );
+        assert_eq!(points(&few), vec![2]);
+        // Zoom の開催記録を読めていない間は MTG の理由を出さない
+        let mut unknown = facts(&["MTGが60日以上空いている"], None, None, Some(65), None);
+        unknown.mtg_known = false;
+        assert_eq!(
+            texts(&reasons(&unknown, &settings)),
+            vec!["MTGが60日以上空いている"],
+            "読めていない間は日数で出さない（名札は既存の計算が立てたものだけ）"
         );
     }
 
@@ -710,7 +1055,6 @@ mod tests {
             vec!["mtg_gap", "contact_gap", "expiry"]
         );
         assert!(keys(&facts(&[], Some(91), Some(30), Some(29), None)).is_empty());
-        assert!(keys(&facts(&[], Some(-1), None, None, None)).is_empty());
         assert_eq!(
             keys(&facts(&[], None, None, None, Some("  "))),
             Vec::<String>::new(),
@@ -732,18 +1076,19 @@ mod tests {
         );
     }
 
-    /// 理由の重さ → 満了の近さ。1 人 10 件まで。理由が無い案件は出さない。担当は名前の順。
+    /// 理由の重さ → 満了の近さ。理由が無い案件は出さない。担当は名前の順。
+    /// 件数の上限では切らない（画面が最初に出す件数で、残りも開ける）。
     #[test]
-    fn rows_are_sorted_by_weight_then_expiry_and_capped_per_consultant() {
+    fn rows_are_sorted_by_weight_then_expiry_and_every_row_is_kept() {
         let settings = Settings::default();
         let mut candidates = vec![
-            // 担当 A: 軽い（満了だけ）・満了が遠い
+            // 担当 A: 軽い（満了 61〜90 日）・満了が遠い
             candidate(
                 "201",
                 "架空の担当A",
                 facts(&[], Some(80), None, Some(29), None),
             ),
-            // 担当 A: 重い（MTG と満了）・満了が近い
+            // 担当 A: 重い（MTG と満了 30 日以内）・満了が近い
             candidate(
                 "202",
                 "架空の担当A",
@@ -764,12 +1109,12 @@ mod tests {
                 facts(&["満足度が4以下"], None, None, None, None),
             ),
         ];
-        // 担当 A に、軽い案件を 11 件足す（合計 14 件。10 件で切れる）。
+        // 担当 A に、軽い案件を 11 件足す（合計 14 件）。
         for id in 400..411 {
             candidates.push(candidate(
                 &id.to_string(),
                 "架空の担当A",
-                facts(&["満足度が4以下"], None, None, None, None),
+                facts(&["採用目標の半分に届いていない"], None, None, None, None),
             ));
         }
         let groups = review(candidates, &settings);
@@ -780,20 +1125,20 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["架空の担当A", "架空の担当B"]
         );
-        let a = &groups[0].rows;
-        assert_eq!(a.len(), 10, "1 人 10 件まで");
-        assert_eq!(a[0].deal_id, "202", "重い・満了が近い");
-        assert_eq!(a[1].deal_id, "203", "同じ重さなら満了が近い順");
-        assert_eq!(a[2].deal_id, "201", "軽い案件は後ろ");
+        let a = &groups[0];
+        assert_eq!(a.total, 14, "理由のある案件の件数（上限では切らない）");
+        assert_eq!(a.rows.len(), 14);
+        assert_eq!(a.rows[0].deal_id, "202", "重い・満了が近い");
+        assert_eq!(a.rows[1].deal_id, "203", "同じ重さなら満了が近い順");
+        assert_eq!(a.rows[2].deal_id, "201", "軽い案件は後ろ");
         assert!(
-            !a.iter().any(|r| r.deal_id == "204"),
+            !a.rows.iter().any(|r| r.deal_id == "204"),
             "理由が無い案件は出さない"
         );
-        assert!(!a.iter().any(|r| r.deal_id == "410"), "11 件目以降は切れる");
-        assert_eq!(groups[1].rows.len(), 1);
+        assert_eq!(groups[1].total, 1);
         // 点数は理由の点数の合計。
-        assert_eq!(a[0].score, 3 + 2);
-        assert_eq!(a[2].score, 2);
+        assert_eq!(a.rows[0].score, 3 + 4);
+        assert_eq!(a.rows[2].score, 1);
     }
 
     /// 既存の計算の行から数字をそのまま写す（数え直さない）。
@@ -803,6 +1148,7 @@ mod tests {
             "deal_id": "101",
             "name": "架空の採用支援A",
             "consultant": "架空の担当A",
+            "stage": "定期3",
             "flags": ["満了まで60日以内", "接触の記録が無い"],
             "days_left": 13,
             "days_since_contact": 1,
@@ -815,11 +1161,14 @@ mod tests {
             Some("2026-10-21"),
             Some("電話"),
             Some("前の 8 週 20 件 → 直近 4 週 2 件"),
+            Some("前の 8 週 5 件 → 直近 0 件"),
+            true,
         );
         assert_eq!(candidate.deal_id, "101");
         assert_eq!(candidate.facts.days_left, Some(13));
         assert_eq!(candidate.facts.days_since_contact, Some(1));
         assert_eq!(candidate.facts.mtg_days, Some(45));
+        assert_eq!(candidate.facts.stage.as_deref(), Some("定期3"));
         assert_eq!(candidate.n_contact, Some(3));
         assert_eq!(
             candidate.facts.flags,
@@ -828,8 +1177,16 @@ mod tests {
         assert_eq!(candidate.company.as_deref(), Some("架空の運輸A"));
         assert_eq!(candidate.actionyotei.as_deref(), Some("2026-10-21"));
         assert_eq!(candidate.actionnaiyou.as_deref(), Some("電話"));
-        // 記録が無い・読めていない値は None のまま（0 にしない）。
-        let empty = candidate_of(&json!({"deal_id": "102"}), None, None, None, None);
+        // 記録が無い・読めていない値は None のまま（0 にしない）。開催記録を読めていなければ false。
+        let empty = candidate_of(
+            &json!({"deal_id": "102"}),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
         assert_eq!(empty.facts, Facts::default());
         assert_eq!(empty.consultant, None);
     }
@@ -858,6 +1215,12 @@ mod tests {
         assert_eq!(fixed.max_per_consultant, 1);
         assert_eq!(fixed.mtg_gap_points, 0);
         assert_eq!(fixed.expiry_days, 0);
+        // 満了の区切りは入れ子のまま整える（近い ≤ 中くらい ≤ 90 日）。
+        let (nested, _) = settings_from(Some(
+            r#"{"expiry_days":90,"expiry_near_days":60,"expiry_mid_days":30}"#,
+        ));
+        assert_eq!(nested.expiry_near_days, 60);
+        assert_eq!(nested.expiry_mid_days, 60);
     }
 
     /// 保存の栓。`WEEKLY_REVIEW_WRITES_ENABLED` が無ければ・`1`/`true` 以外なら開かない。
