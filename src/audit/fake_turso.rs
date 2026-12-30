@@ -53,11 +53,7 @@ fn run(conn: &Connection, sql: &str, args: &[SqlValue]) -> Result<Value, String>
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
     let params = rusqlite::params_from_iter(args.iter());
     if stmt.readonly() || stmt.column_count() > 0 {
-        let cols: Vec<Value> = stmt
-            .column_names()
-            .iter()
-            .map(|c| json!({"name": c}))
-            .collect();
+        let cols: Vec<Value> = stmt.column_names().map(|c| json!({"name": c})).collect();
         let n = cols.len();
         let mut rows = stmt.query(params).map_err(|e| e.to_string())?;
         let mut out = Vec::new();

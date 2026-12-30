@@ -61,7 +61,7 @@ impl LocalDb {
             .prepare(sql)
             .map_err(|e| format!("SQLite prepare failed: {e}"))?;
 
-        let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let columns: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
 
         let rows = stmt
             .query_map(params_from_iter(params.iter()), |row| {
