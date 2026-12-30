@@ -27,6 +27,7 @@ pub mod roles;
 pub mod roles_guess;
 pub mod routes;
 pub mod rules;
+pub mod units;
 pub mod worker;
 pub mod zoom_meeting;
 

@@ -24,11 +24,12 @@ export const draftViews: Record<string, View> = {
   // 2-5 商談の後のヨミ・次の期限・フォローの文
 
   // 2-6 申込書の準備
+  order_prep: view(() => import("./OrderSent")),
 
   // 2-7 引き継ぎ
 
   // 2-8 担当決定の知らせ
-  cs_assigned: view(() => import("./CsAssigned")),
+  first_meeting: view(() => import("./FirstMeeting")),
 
   // 2-9 掲載の状態
 
@@ -44,10 +45,14 @@ export const draftViews: Record<string, View> = {
   targets: view(() => import("./Targets")),
 
   // 3-5 掲載前の確認
+  prepublish_check: view(() => import("./PrepublishCheck")),
 
   // 4-1 返った申込書
 
   // 4-2 1 次チェックの照合
+
+  // 6-2 キャンセルの承認の記録
+  cancel_approval: view(() => import("./CancelApproval")),
 
   // 4-3 会計ソフトのファイル
 
@@ -64,4 +69,7 @@ export const draftViews: Record<string, View> = {
   // 5-6 リストの受け取り
 
   // 5-7 応募者への連絡
+
+  // 6-5 受注の抜け
+  order_reply_check: view(() => import("./OrderSent")),
 };

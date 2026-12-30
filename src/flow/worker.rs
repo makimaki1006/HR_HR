@@ -20,8 +20,8 @@ use super::external::{self, ExternalPromise, PhoneRead, PromiseRead};
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
 use super::rules::{
-    parse_confirmed_roles, resolve, role_key, split_role_key, Aggregate, FlowConfig, Pipelines,
-    RecordSource, ResolvedRule, RuleKind, UNIT_LEAD,
+    parse_confirmed_roles, resolve, split_role_key, Aggregate, FlowConfig, Pipelines, RecordSource,
+    ResolvedRule, RuleKind,
 };
 use super::{FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
@@ -56,8 +56,6 @@ const REPORTS_WAIT: Duration = Duration::from_secs(45);
 pub const SETTINGS_KEY: &str = "config";
 /// 担当の対応表 (3-2) が確かめた役割を入れる鍵 (JSON: 役割名 → メール)
 pub const ROLES_KEY: &str = "roles";
-/// 1on1 のユニットの設定 (下書きの設定 `one_on_one_units`)
-const UNITS_KEY: &str = "draft:one_on_one_units";
 
 /// `FLOW_ENABLED` が `1` / `true` / `on` / `yes` か
 /// `now` から見た経過時間 (時計が戻ったときは 0)。周回の時刻を引数で受けるので、試験でも同じに動く
@@ -91,8 +89,14 @@ pub struct StoredSettings {
     pub confirmed_roles: Option<BTreeMap<String, String>>,
     /// 鍵 `roles` があるが読めなかった (決まりの表の roles を使っている)
     pub roles_unreadable: bool,
-    /// 名前の分かっているユニット (1on1 の設定と、担当の対応表の候補から)
+    /// 名前の分かっているユニット (確かめた所属と、担当の対応表の候補から)
     pub units: BTreeSet<String>,
+    /// 確かめたユニットの所属 (鍵 `unit_members`)。使うときは `units::load` を通す
+    pub unit_members: Vec<super::units::Member>,
+    /// 所属を保存した時刻 (保存の前に、ほかの保存が入っていないかを見る印)
+    pub unit_members_version: String,
+    /// 鍵 `unit_members` があるが読めなかった
+    pub unit_members_unreadable: bool,
 }
 
 /// 決まり 1 つの最後に読めた記録
@@ -455,10 +459,7 @@ impl FlowState {
                 .flatten()?,
             None => self.settings(None).await,
         };
-        if s.unreadable || s.roles_unreadable {
-            return None;
-        }
-        Self::effective(&s).roles.remove(&role_key(UNIT_LEAD, unit))
+        super::units::leads_of(&s)?.remove(unit.trim())
     }
 
     /// 今のパイプライン定義 (保存の前の検査に使う)
@@ -1171,7 +1172,7 @@ pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
     })
 }
 
-fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
+pub(super) fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
     let rows = audit
         .turso()
         .query(
@@ -1180,7 +1181,7 @@ fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
                 &SETTINGS_KEY,
                 &ROLES_KEY,
                 &super::roles::KEY_ROLE_CANDIDATES,
-                &UNITS_KEY,
+                &super::units::KEY,
             ],
         )
         .ok()?;
@@ -1207,9 +1208,19 @@ fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
                     out.roles_unreadable = true;
                 }
             },
-            UNITS_KEY => out
-                .units
-                .extend(super::drafts::one_on_one::unit_names(&s("value"))),
+            super::units::KEY => {
+                out.unit_members_version = s("updated_at");
+                match super::units::parse_members(&s("value")) {
+                    Ok(m) => {
+                        out.units.extend(m.iter().map(|m| m.unit.clone()));
+                        out.unit_members = m;
+                    }
+                    Err(e) => {
+                        tracing::warn!(reason = %e, "flow: ユニットの所属を読めませんでした");
+                        out.unit_members_unreadable = true;
+                    }
+                }
+            }
             super::roles::KEY_ROLE_CANDIDATES => {
                 let m: BTreeMap<String, String> =
                     serde_json::from_str(&s("value")).unwrap_or_default();
