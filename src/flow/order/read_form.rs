@@ -184,7 +184,7 @@ fn d_extra() -> Vec<String> {
     ]
 }
 fn d_line_other() -> Vec<String> {
-    vec!["合計".into(), "金額".into()]
+    vec!["合計金額".into(), "合計".into(), "金額".into()]
 }
 fn d_known_lines() -> Vec<String> {
     vec!["【「リクロジ」サービス利用申込書兼見積書】".into()]
@@ -1088,7 +1088,18 @@ fn read_labeled(
     field: FormField,
     cfg: &Labels,
     all: &[(FormField, String)],
+    used: &mut Used,
 ) -> Labeled {
+    let end_of = |s: &str| {
+        if matches!(
+            field,
+            FormField::Subtotal | FormField::Tax | FormField::Total | FormField::LineUnitPrice
+        ) {
+            amount_end(field, s)
+        } else {
+            s.len()
+        }
+    };
     let mut found: Vec<(String, String)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         let Some((_, end)) = find_label_at_start(line, labels) else {
@@ -1096,6 +1107,7 @@ fn read_labeled(
         };
         let rest = &line[end..];
         let rest = cut_position(rest, all, &cfg.extra, field).map_or(rest, |p| &rest[..p]);
+        used.mark(i, 0, end + end_of(rest));
         let rest = clean(field, rest);
         if !rest.is_empty() {
             found.push((rest, line.clone()));
@@ -1124,6 +1136,7 @@ fn read_labeled(
             return Labeled::problem(format!("{}: 見出しの次の行に値がありません", field.label()));
         };
         let cand = cut_position(next, all, &cfg.extra, field).map_or(next.as_str(), |p| &next[..p]);
+        used.mark(i + 1, 0, end_of(cand));
         let cand = clean(field, cand);
         if cand.is_empty() {
             return Labeled::problem(format!("{}: 見出しの次の行に値がありません", field.label()));
@@ -1245,7 +1258,12 @@ fn cut_chars(s: &str, max: usize) -> &str {
 /// 明細の行を読んだ結果。
 enum RowOutcome {
     /// 読めた
-    Row(FormLine, Vec<String>),
+    Row {
+        line: FormLine,
+        problems: Vec<String>,
+        /// 読むのに使った場所 (始まり, 終わり)
+        used: Vec<(usize, usize)>,
+    },
     /// 明細の行ではない (数字が無い)。何も残さないと「1 行」と誤認するので、呼び出し側が理由を残す
     Skipped,
     /// 数字がくっついていて決められない
@@ -1261,6 +1279,7 @@ fn parse_row(
     cfg: &Labels,
     all: &[(FormField, String)],
     read_unit_price: bool,
+    read_other: bool,
 ) -> RowOutcome {
     let hits = scan_dates(line);
     if has_ambiguous_date(line, &hits) {
@@ -1282,11 +1301,11 @@ fn parse_row(
     spans.sort_unstable();
     let mut rest = line.to_string();
     for (s, e) in spans.iter().rev() {
-        rest.replace_range(*s..*e, " ");
+        // 場所がずれないよう、同じ長さの空白にする
+        rest.replace_range(*s..*e, &" ".repeat(e - s));
     }
-    let first_amount = amount_like(&rest, true)
-        .first()
-        .and_then(|(_, t)| parse_amount(t));
+    let amounts = amount_like(&rest, true);
+    let first_amount = amounts.first().and_then(|(_, t)| parse_amount(t));
     let unit_price = if read_unit_price { first_amount } else { None };
     if hits.is_empty() && months.is_none() && first_amount.is_none() {
         return RowOutcome::Skipped;
@@ -1328,8 +1347,32 @@ fn parse_row(
     let lead =
         cut_position(line, all, &cfg.extra, FormField::LinePlan).map_or(line, |p| &line[..p]);
     let plan = strip_row_number(&clean_text(lead));
-    RowOutcome::Row(
-        FormLine {
+
+    // 読むのに使った場所
+    let mut used = vec![(0, lead.len())];
+    let mut at = |a: &(usize, String)| used.push((a.0, a.0 + a.1.len()));
+    if read_unit_price {
+        amounts.first().map(&mut at);
+        // 合計の列は、単価 × 月数と合うときだけ「読んだ」とする
+        let product = unit_price.zip(months).map(|(u, m)| u * i64::from(m));
+        if let Some(total) = amounts.get(1).filter(|_| read_other) {
+            if parse_amount(&total.1).is_some_and(|t| Some(t) == product) {
+                at(total);
+            }
+        }
+    }
+    if let Some(m) = months_match {
+        used.push((m.start(), m.end()));
+    }
+    // 日付は、開始日・利用期間として読めたときだけ (`start` が無ければ食い違っている)
+    if start.is_some() {
+        used.extend(hits.iter().map(|h| (h.start, h.end)));
+        if let Some((k, _, _)) = range {
+            used.push((hits[k].end, hits[k + 1].start));
+        }
+    }
+    RowOutcome::Row {
+        line: FormLine {
             plan: (!plan.is_empty()).then_some(plan),
             unit_price,
             months,
@@ -1338,7 +1381,8 @@ fn parse_row(
             quote: Some(line.to_string()),
         },
         problems,
-    )
+        used,
+    }
 }
 /// 明細の表の見出しの行か (プランの列と、ほかの列の見出しが並び、値がまだ無い)。
 /// 「プラン: ○○ 単価: ○○」のように値まで入った行は表の見出しとしない。
@@ -1355,15 +1399,41 @@ fn is_table_header(line: &str, cfg: &Labels) -> bool {
         && first_typed_start(line, true).is_none()
 }
 
-fn read_lines(lines: &[String], cfg: &Labels, all: &[(FormField, String)], form: &mut OrderForm) {
+/// 表の見出しの行で、知っている列の見出しに印を付ける (同じ列は 1 回だけ)
+fn mark_header(no: usize, line: &str, cfg: &Labels, used: &mut Used) {
+    let columns = [
+        &cfg.line_plan,
+        &cfg.line_period,
+        &cfg.line_unit_price,
+        &cfg.line_months,
+        &cfg.line_start,
+        &cfg.line_other,
+    ];
+    for c in columns {
+        if let Some((a, b)) = find_label_bounded(line, c) {
+            used.mark(no, a, b);
+        }
+    }
+}
+
+fn read_lines(
+    lines: &[String],
+    cfg: &Labels,
+    all: &[(FormField, String)],
+    form: &mut OrderForm,
+    used: &mut Used,
+) {
     let header = lines.iter().position(|l| is_table_header(l, cfg));
     match header {
         Some(h) => {
             let read_unit_price = find_label_bounded(&lines[h], &cfg.line_unit_price).is_some();
+            let read_other = find_label_bounded(&lines[h], &cfg.line_other).is_some();
+            mark_header(h, &lines[h], cfg, used);
             let mut in_table = true;
-            for line in lines.iter().skip(h + 1) {
+            for (no, line) in lines.iter().enumerate().skip(h + 1) {
                 // 2 ページ目で表の見出しが繰り返されたら、小計などで止まった後でも続きを読む
                 if is_table_header(line, cfg) {
+                    mark_header(no, line, cfg, used);
                     in_table = true;
                     continue;
                 }
@@ -1377,14 +1447,21 @@ fn read_lines(lines: &[String], cfg: &Labels, all: &[(FormField, String)], form:
                 if !in_table {
                     continue;
                 }
-                match parse_row(line, cfg, all, read_unit_price) {
-                    RowOutcome::Row(row, problems) => {
+                match parse_row(line, cfg, all, read_unit_price, read_other) {
+                    RowOutcome::Row {
+                        line: row,
+                        problems,
+                        used: spans,
+                    } => {
                         if form.lines.len() >= cfg.max_lines {
                             form.unreadable.push(format!(
                                 "明細: {} 行を超えるため、続きは読みませんでした",
                                 cfg.max_lines
                             ));
                             break;
+                        }
+                        for (a, b) in spans {
+                            used.mark(no, a, b);
                         }
                         let no = form.lines.len() + 1;
                         for p in problems {
@@ -1433,7 +1510,7 @@ fn read_lines(lines: &[String], cfg: &Labels, all: &[(FormField, String)], form:
                     .push("明細: 見出しの行の後に値が見つかりません".to_string());
             }
         }
-        None => read_labeled_line(lines, cfg, all, form),
+        None => read_labeled_line(lines, cfg, all, form, used),
     }
 }
 /// 見出しの行から読んだ値を、型に合わせて読む。読めなければ空にして、理由を `unreadable` に足す。
@@ -1479,18 +1556,34 @@ fn read_labeled_line(
     cfg: &Labels,
     all: &[(FormField, String)],
     form: &mut OrderForm,
+    used: &mut Used,
 ) {
-    let plan = read_labeled(lines, &cfg.line_plan, FormField::LinePlan, cfg, all);
+    let plan = read_labeled(lines, &cfg.line_plan, FormField::LinePlan, cfg, all, used);
     let unit = read_labeled(
         lines,
         &cfg.line_unit_price,
         FormField::LineUnitPrice,
         cfg,
         all,
+        used,
     );
-    let months = read_labeled(lines, &cfg.line_months, FormField::LineMonths, cfg, all);
-    let start = read_labeled(lines, &cfg.line_start, FormField::LineStart, cfg, all);
-    let period = read_labeled(lines, &cfg.line_period, FormField::LinePeriod, cfg, all);
+    let months = read_labeled(
+        lines,
+        &cfg.line_months,
+        FormField::LineMonths,
+        cfg,
+        all,
+        used,
+    );
+    let start = read_labeled(lines, &cfg.line_start, FormField::LineStart, cfg, all, used);
+    let period = read_labeled(
+        lines,
+        &cfg.line_period,
+        FormField::LinePeriod,
+        cfg,
+        all,
+        used,
+    );
     // 5 つの欄の見出しが 1 つも見つからなければ、欄ごとの文は出さず 1 行だけ出す
     let any = [&plan, &unit, &months, &start, &period]
         .iter()
@@ -1530,9 +1623,17 @@ pub fn read_form_text(text: &str, labels: &FormLabels) -> OrderForm {
     let cfg = labels.normalized();
     let all = cfg.all();
     let mut form = OrderForm::default();
+    let mut used = Used::default();
 
     // 宛名 (見出しが無ければ「○○御中」の行)
-    let addressee = read_labeled(&lines, &cfg.addressee, FormField::Addressee, &cfg, &all);
+    let addressee = read_labeled(
+        &lines,
+        &cfg.addressee,
+        FormField::Addressee,
+        &cfg,
+        &all,
+        &mut used,
+    );
     match addressee {
         Labeled {
             value: Some(v),
@@ -1567,6 +1668,12 @@ pub fn read_form_text(text: &str, labels: &FormLabels) -> OrderForm {
                     ));
                 }
                 Some(&l) => {
+                    // 控えの同じ宛名も、比べて同じと確かめた
+                    for (no, x) in lines.iter().enumerate() {
+                        if found.contains(&x) {
+                            used.mark(no, 0, x.len());
+                        }
+                    }
                     form.addressee = Some(clean_text(l));
                     form.quotes
                         .insert(FormField::Addressee.key().to_string(), l.clone());
@@ -1585,14 +1692,22 @@ pub fn read_form_text(text: &str, labels: &FormLabels) -> OrderForm {
         FormField::CorporateName,
         &cfg,
         &all,
+        &mut used,
     );
     form.corporate_name = take_text(corp, FormField::CorporateName, &mut form);
 
-    let subtotal = read_labeled(&lines, &cfg.subtotal, FormField::Subtotal, &cfg, &all);
+    let subtotal = read_labeled(
+        &lines,
+        &cfg.subtotal,
+        FormField::Subtotal,
+        &cfg,
+        &all,
+        &mut used,
+    );
     form.subtotal = take_amount(subtotal, FormField::Subtotal, &mut form);
-    let tax = read_labeled(&lines, &cfg.tax, FormField::Tax, &cfg, &all);
+    let tax = read_labeled(&lines, &cfg.tax, FormField::Tax, &cfg, &all, &mut used);
     form.tax = take_amount(tax, FormField::Tax, &mut form);
-    let total = read_labeled(&lines, &cfg.total, FormField::Total, &cfg, &all);
+    let total = read_labeled(&lines, &cfg.total, FormField::Total, &cfg, &all, &mut used);
     form.total = take_amount(total, FormField::Total, &mut form);
     if form.total.is_none() {
         if let Some(line) = lines.iter().find(|l| {
@@ -1607,139 +1722,64 @@ pub fn read_form_text(text: &str, labels: &FormLabels) -> OrderForm {
         }
     }
 
-    read_lines(&lines, &cfg, &all, &mut form);
+    read_lines(&lines, &cfg, &all, &mut form, &mut used);
     note_conditions(&lines, &mut form);
-    note_unread(&lines, &cfg, &all, &mut form);
+    note_unread(&lines, &cfg, &used, &mut form);
     form
 }
 
-/// 読み残した文字がある行を、そのまま残す。
+/// 読むのに使った文字の場所 (行の番号, 始まり, 終わり。バイト)。
 ///
-/// 値を読んだ行 (見出しの行・明細の行・宛名の行) からは、読んだ値と見出しを消し、文字が残れば読み残しとする
-/// (「架空プランA 12か月 初月無料」の「初月無料」)。それ以外の行は、決まった文でなければ全部が読み残し
-/// (小計の後に見出し無しで続く明細など)。
-fn note_unread(lines: &[String], cfg: &Labels, all: &[(FormField, String)], form: &mut OrderForm) {
-    // 読んだ値
-    let mut texts: Vec<String> = [&form.addressee, &form.corporate_name]
-        .into_iter()
-        .chain(form.lines.iter().map(|l| &l.plan))
-        .flatten()
-        .cloned()
-        .collect();
-    texts.sort_by_key(|t| std::cmp::Reverse(t.len()));
-    let mut numbers: Vec<i64> = [form.subtotal, form.tax, form.total]
-        .into_iter()
-        .flatten()
-        .collect();
-    let mut dates: Vec<NaiveDate> = Vec::new();
-    let mut months: Vec<u32> = Vec::new();
-    for l in &form.lines {
-        numbers.extend(l.unit_price);
-        if let (Some(u), Some(m)) = (l.unit_price, l.months) {
-            numbers.push(u * i64::from(m));
-        }
-        dates.extend(l.start);
-        dates.extend(l.period.map(|(a, _)| a));
-        dates.extend(l.period.map(|(_, b)| b));
-        months.extend(l.months);
-    }
-    let mut names: Vec<String> = all.iter().map(|(_, l)| l.clone()).collect();
-    names.extend(cfg.line_other.iter().cloned());
-    let field_names: Vec<String> = all.iter().map(|(_, l)| l.clone()).collect();
+/// 読み残しは値でなく場所で数える。同じ数字・日付が別の見出しに書いてあっても、その場所は読んでいない
+#[derive(Debug, Default)]
+struct Used(Vec<(usize, usize, usize)>);
 
-    // 明細の行は、読んだ回数だけ「読んだ行」とする (同じ行がもう 1 つあれば読み残し)
-    let mut rows: Vec<&String> = form.lines.iter().filter_map(|l| l.quote.as_ref()).collect();
-    let mut unread = Vec::new();
-    for line in lines {
-        let c = compact(line);
-        if cfg.known_lines.contains(&c)
+impl Used {
+    fn mark(&mut self, line: usize, start: usize, end: usize) {
+        self.0.push((line, start, end));
+    }
+
+    /// 印の付いていない文字があるか (空白と、列の区切りの縦線は数えない)
+    fn has_left(&self, no: usize, line: &str) -> bool {
+        line.char_indices().any(|(i, c)| {
+            !c.is_whitespace()
+                && c != '|'
+                && !self
+                    .0
+                    .iter()
+                    .any(|(n, a, b)| *n == no && (*a..*b).contains(&i))
+        })
+    }
+}
+
+/// 読むのに使っていない文字がある行を、そのままの文字で残す
+fn note_unread(lines: &[String], cfg: &Labels, used: &Used, form: &mut OrderForm) {
+    for (no, line) in lines.iter().enumerate() {
+        let known = cfg.known_lines.contains(&compact(line))
             || (!cfg.ignored_labels.is_empty()
-                && find_label_at_start(line, &cfg.ignored_labels).is_some())
-        {
-            continue;
-        }
-        let row = rows.iter().position(|q| *q == line);
-        if let Some(i) = row {
-            rows.remove(i);
-        }
-        let read = row.is_some()
-            || find_label_at_start(line, &field_names).is_some()
-            || form.addressee.as_deref().is_some_and(|a| compact(a) == c)
-            || [
-                FormField::Addressee,
-                FormField::CorporateName,
-                FormField::Subtotal,
-                FormField::Tax,
-                FormField::Total,
-            ]
-            .iter()
-            .any(|f| form.quotes.get(f.key()) == Some(line));
-        let left = if read {
-            let line = if row.is_some() {
-                strip_row_number(line)
-            } else {
-                line.clone()
-            };
-            has_text(&without_read(
-                &line, &texts, &numbers, &dates, &months, &names,
-            ))
-        } else {
-            has_text(line)
-        };
-        if left && !unread.contains(line) {
-            unread.push(line.clone());
+                && find_label_at_start(line, &cfg.ignored_labels).is_some());
+        if !known && used.has_left(no, line) && !form.unread.contains(line) {
+            form.unread.push(line.clone());
         }
     }
-    form.unread = unread;
 }
 
-fn has_text(s: &str) -> bool {
-    s.chars().any(char::is_alphanumeric)
-}
-
-/// 行から、読んだ値と見出しを消した残り。読んだ値と違う日付・金額・月数は残る
-fn without_read(
-    line: &str,
-    texts: &[String],
-    numbers: &[i64],
-    dates: &[NaiveDate],
-    months: &[u32],
-    names: &[String],
-) -> String {
-    let mut s = line.to_string();
-    for t in texts {
-        s = s.replacen(t.as_str(), " ", 1);
+/// 金額の欄で読んだ所の終わり。後ろの括弧は、欄の税の書き方 (「(税別)」など) と同じときだけ読んだとする
+/// (「1,476,000円(初月無料)」の括弧を捨てない)
+fn amount_end(field: FormField, value: &str) -> usize {
+    let Some(p) = value.find('(') else {
+        return value.len();
+    };
+    let words: &[&str] = match field {
+        FormField::Subtotal | FormField::LineUnitPrice => &["(税別)", "(税抜)"],
+        FormField::Total => &["(税込)"],
+        _ => &[],
+    };
+    if words.contains(&compact(&value[p..]).as_str()) {
+        value.len()
+    } else {
+        p
     }
-    for h in scan_dates(&s).iter().rev() {
-        if dates.contains(&h.date) {
-            s.replace_range(h.start..h.end, " ");
-        }
-    }
-    s = months_re()
-        .replace_all(&s, |c: &regex::Captures| {
-            let known = c[1].parse::<u32>().is_ok_and(|m| months.contains(&m));
-            if known {
-                " ".to_string()
-            } else {
-                c[0].to_string()
-            }
-        })
-        .into_owned();
-    while let Some((a, b)) = find_label_bounded(&s, names) {
-        s.replace_range(a..b, " ");
-    }
-    amount_re()
-        .replace_all(&s, |c: &regex::Captures| {
-            let known = parse_amount(&c[0]).is_some_and(|n| {
-                numbers.contains(&n) || u32::try_from(n).is_ok_and(|n| months.contains(&n))
-            });
-            if known {
-                " ".to_string()
-            } else {
-                c[0].to_string()
-            }
-        })
-        .into_owned()
 }
 
 /// 「初月無料」「割引」などの条件は、欄の値には出ない。読んでいない行にあれば、人が見るように残す。

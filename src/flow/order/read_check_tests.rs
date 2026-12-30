@@ -1142,6 +1142,76 @@ fn any_text_left_unread_blocks_all_match_and_is_shown() {
     }
 }
 
+/// 読み残しは値でなく場所で数える: ほかの欄で読んだ値と同じ数字・日付でも、読んでいない場所なら残す
+#[test]
+fn same_value_elsewhere_is_still_unread() {
+    let check = |text: &str| {
+        let f = read_form_text(text, &labels());
+        first_check(&f, &base_deal(), &FirstCheckConfig::default())
+    };
+    let with_total = CLEAN
+        .replace("単価 数量", "単価 数量 合計")
+        .replace("123,000 12 か月", "123,000 12 か月 1,476,000");
+    for ok in [
+        CLEAN,
+        LABELED,
+        with_total.as_str(),
+        // 控えの同じ宛名と、税の書き方の括弧
+        &format!("{CLEAN}株式会社テスト興業御中\n"),
+        &CLEAN.replace("小計(税別) 1,476,000", "小計 1,476,000円(税別)"),
+    ] {
+        let r = check(ok);
+        assert_eq!(r.verdict, Verdict::AllMatch, "{ok}\n{:?}", r.problems);
+    }
+    let row = "123,000 12 か月";
+    for (text, left) in [
+        // 表の形の書類の終わりに、別の見出しで同じ値
+        (format!("{CLEAN}開始日 2027/8/9\n"), "開始日 2027/8/9"),
+        (
+            format!("{CLEAN}契約期間 2026/8/10 ～ 2026/8/10\n"),
+            "契約期間",
+        ),
+        (format!("{CLEAN}単価 1,623,600円\n"), "単価 1,623,600円"),
+        // 明細の行の終わりに同じ値・記号
+        (CLEAN.replace(row, &format!("{row} 1,623,600")), "1,623,600"),
+        (CLEAN.replace(row, &format!("{row} 12")), "か月 12"),
+        (CLEAN.replace(row, &format!("{row} 12 か月")), "12 か月 12"),
+        (CLEAN.replace(row, &format!("{row} ×")), "×"),
+        // 合計の列が 単価 × 月数 と違う
+        (
+            with_total.replace("か月 1,476,000", "か月 1,623,600"),
+            "1,623,600",
+        ),
+        // 金額の後ろの括弧
+        (
+            CLEAN.replace("1,476,000\n", "1,476,000円(初月無料)\n"),
+            "初月無料",
+        ),
+        // 総計と同じ額の値引き
+        (format!("{CLEAN}特別値引き 1,476,000\n"), "特別値引き"),
+    ] {
+        let r = check(&text);
+        assert_ne!(r.verdict, Verdict::AllMatch, "{text}");
+        assert!(
+            r.problems
+                .iter()
+                .any(|p| p.contains("読んでいない文字") && p.contains(left)),
+            "{left}: {:?}",
+            r.problems
+        );
+    }
+}
+
+#[test]
+fn tax_must_follow_the_rate() {
+    let mut f = base_form();
+    f.tax = Some(0);
+    f.total = f.subtotal;
+    let r = first_check(&f, &base_deal(), &FirstCheckConfig::default());
+    assert_eq!(r.verdict, Verdict::NeedsReview);
+    assert!(r.problems.iter().any(|p| p.contains("税額 0円")));
+}
+
 #[test]
 fn ignored_labels_and_known_lines_are_configurable() {
     let text = format!("{CLEAN}住所 架空県架空市1-2-3\nお客様控え\n");

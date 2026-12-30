@@ -869,6 +869,17 @@ pub fn first_check(
             ));
         }
     }
+    // 税額 と 税率 (税額 0 円・別の税率の書類を「合っている」にしない)
+    if let (Some(s), Some(tax)) = (form.subtotal, form.tax) {
+        if (s as f64 * cfg.tax_rate - tax as f64).abs() > cfg.tax_tolerance_yen.abs() as f64 {
+            problems.push(format!(
+                "書類の税額 {}円 が、小計(税別) {}円 の {:.0}% ではありません",
+                yen(tax),
+                yen(s),
+                cfg.tax_rate * 100.0
+            ));
+        }
+    }
     // 明細の単価 × 月数 と 小計
     if let Some(s) = form.subtotal {
         let complete = !form.lines.is_empty()
