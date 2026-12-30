@@ -57,6 +57,7 @@ pub mod meeting_followup;
 pub mod order_prep;
 
 // 2-7 引き継ぎ
+pub mod handover;
 
 // 2-8 担当決定の知らせ
 
@@ -113,7 +114,7 @@ static ALL: &[&dyn Drafter] = &[
     // 2-6 申込書の準備
     &order_prep::DRAFTER,
     // 2-7 引き継ぎ
-
+    &handover::DRAFTER,
     // 2-8 担当決定の知らせ
 
     // 2-9 掲載の状態
