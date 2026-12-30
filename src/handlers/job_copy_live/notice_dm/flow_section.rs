@@ -123,6 +123,8 @@ pub(super) struct Input<'a> {
     pub(super) partial: bool,
     /// 見張り役が出している「うまくいっていないこと」。
     pub(super) problems: &'a [String],
+    /// まだ一度も読めていない決まりの数。
+    pub(super) unread_rules: u32,
     /// 確かめたユニットの所属。`manager` にだけ使う。読めなかったら `None`。
     pub(super) units: Option<&'a Units>,
     pub(super) tasks: &'a [FlowTask],
@@ -156,6 +158,23 @@ fn mine(t: &FlowTask, role: Role, email: &str) -> bool {
         }
 }
 
+/// 期限の日が過ぎたか。休みの間に期限が来たもの (過ぎた日数は営業日で数えるので 0) も入れる。
+fn is_late(t: &FlowTask, today: &str) -> bool {
+    t.overdue_days > 0 || (!t.due_on.is_empty() && t.due_on.as_str() < today)
+}
+
+/// 担当の名前。HubSpot に姓名が無い人は、名前の欄にメールの @ より前が入っているので出さない。
+fn person_name<'a>(t: &'a FlowTask, email: &str) -> &'a str {
+    let local = email.split('@').next().unwrap_or(email);
+    t.assignee_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| {
+            !n.is_empty() && !n.eq_ignore_ascii_case(email) && !n.eq_ignore_ascii_case(local)
+        })
+        .unwrap_or("名前の分からない担当")
+}
+
 /// `manager` に添える、自分がユニット長のユニットの人ごとの期限切れの件数 (取引の名前は出さない。D96)。
 /// ユニット長でなければ何も出さない。
 fn unit_lines(input: &Input) -> Vec<String> {
@@ -165,6 +184,7 @@ fn unit_lines(input: &Input) -> Vec<String> {
     let Some(units) = input.units else {
         return vec!["⚠ ユニットの所属を読めなかったため、自分の分だけを出しています。".into()];
     };
+    let today = input.day.to_string();
     let mut people: Vec<(String, usize)> = units
         .people_of_lead(input.email)
         .into_iter()
@@ -172,9 +192,9 @@ fn unit_lines(input: &Input) -> Vec<String> {
             let late: Vec<&FlowTask> = input
                 .tasks
                 .iter()
-                .filter(|t| t.overdue_days > 0 && mine(t, Role::Manager, email))
+                .filter(|t| is_late(t, &today) && mine(t, Role::Manager, email))
                 .collect();
-            let name = late.first()?.assignee_name.as_deref().unwrap_or(email);
+            let name = person_name(late.first()?, email);
             Some((name.to_string(), late.len()))
         })
         .collect();
@@ -282,6 +302,7 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
         return Vec::new();
     }
     let mut out: Vec<String> = Vec::new();
+    let unread = input.unread_rules > 0 || input.problems.iter().any(|p| p.contains(NEVER_JUDGED));
     // 一覧の状態を分ける (古い・まだ一度も確かめていない)。
     if input.as_of.trim().is_empty() {
         out.push("⚠ やることの一覧は、まだ全部を確かめ終えていません。".into());
@@ -290,8 +311,8 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
             "⚠ やることの一覧が {} から更新されていません。",
             clock(input.as_of, input.day)
         ));
-    } else if input.partial && !input.problems.iter().any(|p| p.contains(NEVER_JUDGED)) {
-        // まだ一度も判定できていない決まりがあるときは、下でその名前を出す
+    } else if input.partial && !unread {
+        // まだ一度も読めていない決まりがあるときは、下でそう書く
         out.push("⚠ 一部を読めなかったため、その分は前に読めた内容です。".into());
     }
     // 数えられていない決まりがあるときは、件数が足りないことを書く (0 件と読ませない)
@@ -308,6 +329,9 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
         out.push(format!(
             "⚠ まだ一度も確かめられていないものがあり、下に入っていません: {names}"
         ));
+    } else if unread && !input.as_of.trim().is_empty() {
+        // 名前が分からなくても、足りないことは書く (as_of が空のときは上の 1 行で足りる)
+        out.push("⚠ まだ読めていない決まりがあり、下に入っていません。".into());
     }
     let stopped: Vec<String> = [NAME_MISMATCH, NO_PROPERTY]
         .into_iter()
@@ -426,6 +450,7 @@ pub(super) fn read(
         stale,
         partial,
         problems: &response.problems,
+        unread_rules: response.unread_rules,
         units,
         tasks: &response.tasks,
         role: who.role,
@@ -440,7 +465,7 @@ pub(super) fn read(
     Some((Kind::Flow, section(lines, about(&input))))
 }
 
-/// 試しの見本に出す件数 (取引名は入れない)。
+/// 試しの見本に出す件数 (取引名は入れない)。数に入っていない決まりがあれば、それも添える。
 fn about(input: &Input) -> String {
     let today = input.day.to_string();
     let (mut overdue, mut due) = (0, 0);
@@ -455,7 +480,19 @@ fn about(input: &Input) -> String {
             due += 1;
         }
     }
-    format!("期限を過ぎたもの {overdue} 件・今日が期限のもの {due} 件")
+    let missing = input.as_of.trim().is_empty()
+        || input.unread_rules > 0
+        || input.problems.iter().any(|p| {
+            [NEVER_JUDGED, NAME_MISMATCH, NO_PROPERTY, CUT_SHORT]
+                .iter()
+                .any(|what| p.contains(what))
+        });
+    let note = if missing {
+        "（読めていない決まりがあり、件数は足りません）"
+    } else {
+        ""
+    };
+    format!("期限を過ぎたもの {overdue} 件・今日が期限のもの {due} 件{note}")
 }
 
 fn section(lines: Vec<String>, about: String) -> Read {
@@ -521,6 +558,7 @@ mod tests {
             stale: false,
             partial: false,
             problems: &[],
+            unread_rules: 0,
             units: None,
             tasks,
             role,
@@ -631,7 +669,7 @@ mod tests {
         let got = manager(Some(&Units::for_test(&people, &[("A", ME)], &[("A", 2)])));
         assert!(
             got.ends_with(
-                "*ユニットの人の期限切れ*\n・other@example.test 1 件\n所属の確かめ直しが 2 人（件数に入っていません）"
+                "*ユニットの人の期限切れ*\n・名前の分からない担当 1 件\n所属の確かめ直しが 2 人（件数に入っていません）"
             ),
             "{got}"
         );
@@ -808,6 +846,57 @@ mod tests {
         assert!(out[0].ends_with(": 架空のつなぎ目"));
         assert!(out[1].ends_with(": 止めたつなぎ目"));
         assert!(out[2].ends_with(": 別のつなぎ目"));
+    }
+
+    #[test]
+    fn unread_rules_without_a_name_are_still_written() {
+        let i = Input {
+            partial: true,
+            unread_rules: 2,
+            ..input(&[], Role::Cs, ME)
+        };
+        assert_eq!(
+            lines(&i),
+            ["⚠ まだ読めていない決まりがあり、下に入っていません。"]
+        );
+        assert!(about(&i).ends_with("（読めていない決まりがあり、件数は足りません）"));
+        assert!(about(&input(&[], Role::Cs, ME)).ends_with("今日が期限のもの 0 件"));
+    }
+
+    #[test]
+    fn a_unit_count_includes_a_day_off_and_never_shows_an_address() {
+        // 期限は休みの日 (12/27) で、過ぎた日数は 0。今日が期限のものは入れない
+        let row = |title: &str, due: &str, email: &str, name: &str| {
+            let mut t = task(
+                "J23",
+                "満了 90 日前",
+                title,
+                due,
+                0,
+                Some(email),
+                AssigneeSource::Confirmed,
+            );
+            t.assignee_name = Some(name.into());
+            t
+        };
+        let tasks = vec![
+            row("休みの間", "2026-12-27", OTHER, "架空 花子"),
+            row("今日", DAY, OTHER, "架空 花子"),
+            row("名前なし", "2026-12-27", "noname@example.test", "noname"),
+        ];
+        let units = Units::for_test(
+            &[(OTHER, "A"), ("noname@example.test", "A")],
+            &[("A", ME)],
+            &[],
+        );
+        let out = lines(&Input {
+            units: Some(&units),
+            ..input(&tasks, Role::Manager, ME)
+        })
+        .join("\n");
+        assert!(out.contains("・架空 花子 1 件"), "{out}");
+        assert!(out.contains("・名前の分からない担当 1 件"), "{out}");
+        assert!(!out.contains("noname"), "{out}");
     }
 
     #[test]
