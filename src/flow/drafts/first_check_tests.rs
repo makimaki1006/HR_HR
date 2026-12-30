@@ -85,6 +85,7 @@ fn 書類は会社名で探し_締結済みの申込書だけにする() {
     ];
     let ids = |c: &str| -> Vec<String> {
         same_company(&docs, c)
+            .0
             .iter()
             .map(|d| d.id.clone())
             .collect()
@@ -92,6 +93,18 @@ fn 書類は会社名で探し_締結済みの申込書だけにする() {
     assert_eq!(ids("（株）架空"), ["a"]);
     assert!(ids("株式会社別会社").is_empty());
     assert!(ids("").is_empty());
+    // 外した覚書は、題名を注意に並べる
+    let other: Vec<String> = same_company(&docs, "株式会社架空")
+        .1
+        .iter()
+        .map(|d| d.title.clone())
+        .collect();
+    assert_eq!(other, ["【覚書】株式会社架空御中"]);
+    let mut d = run(FORM, 1_476_000);
+    warn_other(&mut d, &other);
+    assert!(d
+        .iter()
+        .all(|d| d.warnings.iter().any(|w| w.contains("【覚書】"))));
 }
 
 #[test]

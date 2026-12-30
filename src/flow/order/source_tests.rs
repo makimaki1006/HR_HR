@@ -42,3 +42,52 @@ fn ステージは表示名で1つに決まるときだけ() {
     assert_eq!(stage_id(&s, "MF計上済").as_deref(), Some("3"));
     assert_eq!(stage_id(&s, "キャンセル"), None);
 }
+
+/// 計上した月は「計上済み」に入った日で決める。翌月に「MF計上済み」へ移っても、計上した月から動かさない
+#[tokio::test]
+async fn 計上した月は計上済みに入った日で決める() {
+    use axum::{routing::post, Json, Router};
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let s2 = seen.clone();
+    let app = Router::new().route(
+        "/crm/v3/objects/deals/search",
+        post(move |Json(b): Json<Value>| {
+            s2.lock().unwrap().push(b.clone());
+            let empty_done = b.to_string().contains("NOT_HAS_PROPERTY");
+            let (id, done) = if empty_done {
+                ("2", Value::Null)
+            } else {
+                ("1", json!("2026-12-10T03:00:00Z"))
+            };
+            async move {
+                Json(json!({"results": [{"id": id, "properties": {
+                    "company_name": "株式会社架空", "sales_amount": "110000",
+                    "hs_v2_date_entered_10": done,
+                    "hs_v2_date_entered_20": if empty_done { "2026-12-20T03:00:00Z" } else { "2027-01-08T03:00:00Z" }
+                }}]}))
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let hs = HubSpotClient::new("fake".into(), &base, Default::default()).unwrap();
+    let range = month_range("2027-01-04".parse().unwrap(), 1);
+    let got = booked_between(&hs, "10", "20", range).await.unwrap();
+    let months: Vec<_> = got
+        .deals
+        .iter()
+        .map(|d| (d.deal_id.as_str(), d.entered.unwrap().to_string()))
+        .collect();
+    assert_eq!(
+        months,
+        [
+            ("1", "2026-12-10".to_string()),
+            ("2", "2026-12-20".to_string())
+        ]
+    );
+    // 「計上済み」「MF計上済み」のどちらにいても、「計上済み」に入った日で絞る
+    let first = &seen.lock().unwrap()[0]["filterGroups"][0]["filters"];
+    assert_eq!(first[0]["values"], json!(["10", "20"]));
+    assert_eq!(first[1]["propertyName"], "hs_v2_date_entered_10");
+}

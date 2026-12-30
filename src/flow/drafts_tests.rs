@@ -1006,6 +1006,23 @@ async fn 役割の候補の人は担当とみなさない() {
     e.flow.set_tasks_for_test(vec![t]);
     let c = e.login(TESTER).await;
     assert_eq!(e.draft(&c, false).await["viewer_is_owner"], false);
+    // 全社の請求・入金の行は、確かめた担当だけ (担当が決まらず回った先の人には見せない)
+    for (source, want) in [
+        (AssigneeSource::Fallback, false),
+        (AssigneeSource::Confirmed, true),
+    ] {
+        for junction in ["J16b", "J16c", "J16d"] {
+            let mut t = task("");
+            t.junction = junction.into();
+            t.assignee_source = source;
+            e.flow.set_tasks_for_test(vec![t]);
+            assert_eq!(
+                e.draft(&c, true).await["viewer_is_owner"],
+                want,
+                "{junction} {source:?}"
+            );
+        }
+    }
     // コンサル側の行は、取引の担当 (営業) では見られない
     let mut t = task(DEAL);
     t.junction = "J20".into();

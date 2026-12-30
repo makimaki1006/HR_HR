@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, FixedOffset, NaiveDate};
+use chrono::NaiveDate;
 use serde_json::{json, Value};
 
 use super::accounting_file::AccountingEntry;
@@ -123,74 +123,147 @@ pub struct BookedList {
     pub truncated: bool,
 }
 
-/// 今このステージにいる計上の取引を読む。`entered` があれば、そのステージに入った日がこの範囲 (両端を含む) のものだけ
-pub async fn booked(
-    hs: &HubSpotClient,
-    stages: &[String],
-    entered: Option<(NaiveDate, NaiveDate)>,
-) -> Result<BookedList, HubSpotError> {
+/// 今「計上待ち」「計上済み」にいる取引を全部読む (日付は、今のステージに入った日)
+pub async fn booked_now(hs: &HubSpotClient, stages: &[String]) -> Result<BookedList, HubSpotError> {
     let mut out = BookedList::default();
     for stage in stages {
-        let at = format!("hs_v2_date_entered_{stage}");
-        let mut filters = vec![
-            json!({"propertyName": "pipeline", "operator": "EQ", "value": PIPELINE}),
-            json!({"propertyName": "dealstage", "operator": "EQ", "value": stage}),
-        ];
-        if let Some((from, to)) = entered {
-            let ms = |d: NaiveDate| {
-                d.and_hms_opt(0, 0, 0)
-                    .and_then(|t| t.and_local_timezone(crate::flow::detect::jst()).single())
-                    .map_or(0, |t| t.timestamp_millis())
-            };
-            let end = ms(to + chrono::Duration::days(1)) - 1;
-            filters.push(
-                json!({"propertyName": at, "operator": "GTE", "value": ms(from).to_string()}),
-            );
-            filters.push(json!({"propertyName": at, "operator": "LTE", "value": end.to_string()}));
+        let at = entered_prop(stage);
+        search(hs, vec![eq("dealstage", stage)], &[&at], &mut out).await?;
+    }
+    Ok(out)
+}
+
+/// その期間に計上した取引を読む。月は**「計上済み」に入った日**で決める
+/// (翌月に「MF計上済み」へ移っても、計上した月から動かさない)。その日が空のときだけ「MF計上済み」に入った日を使う
+pub async fn booked_between(
+    hs: &HubSpotClient,
+    done: &str,
+    mf: &str,
+    (from, to): (NaiveDate, NaiveDate),
+) -> Result<BookedList, HubSpotError> {
+    let (done_at, mf_at) = (entered_prop(done), entered_prop(mf));
+    let between = |p: &str| {
+        let ms = |d: NaiveDate| {
+            d.and_hms_opt(0, 0, 0)
+                .and_then(|t| t.and_local_timezone(crate::flow::detect::jst()).single())
+                .map_or(0, |t| t.timestamp_millis())
+        };
+        let end = ms(to + chrono::Duration::days(1)) - 1;
+        vec![
+            json!({"propertyName": p, "operator": "GTE", "value": ms(from).to_string()}),
+            json!({"propertyName": p, "operator": "LTE", "value": end.to_string()}),
+        ]
+    };
+    let mut out = BookedList::default();
+    let mut filters =
+        vec![json!({"propertyName": "dealstage", "operator": "IN", "values": [done, mf]})];
+    filters.extend(between(&done_at));
+    search(hs, filters, &[&done_at, &mf_at], &mut out).await?;
+    let mut filters = vec![
+        eq("dealstage", mf),
+        json!({"propertyName": done_at, "operator": "NOT_HAS_PROPERTY"}),
+    ];
+    filters.extend(between(&mf_at));
+    search(hs, filters, &[&done_at, &mf_at], &mut out).await?;
+    Ok(out)
+}
+
+fn entered_prop(stage: &str) -> String {
+    format!("hs_v2_date_entered_{stage}")
+}
+
+fn eq(property: &str, value: &str) -> Value {
+    json!({"propertyName": property, "operator": "EQ", "value": value})
+}
+
+/// 計上のパイプラインの取引を読む。`dates` は計上した日とみなす項目 (先にあるものから、空でない日)
+async fn search(
+    hs: &HubSpotClient,
+    mut filters: Vec<Value>,
+    dates: &[&str],
+    out: &mut BookedList,
+) -> Result<(), HubSpotError> {
+    filters.push(eq("pipeline", PIPELINE));
+    let mut props: Vec<&str> = DEAL_PROPERTIES.to_vec();
+    props.extend(dates);
+    let mut after: Option<String> = None;
+    for page in 0.. {
+        if page == MAX_PAGES {
+            out.truncated = true;
+            break;
         }
-        let mut props: Vec<&str> = DEAL_PROPERTIES.to_vec();
-        props.push(&at);
-        let mut after: Option<String> = None;
-        for page in 0.. {
-            if page == MAX_PAGES {
-                out.truncated = true;
-                break;
-            }
-            let mut body = json!({
-                "filterGroups": [{"filters": filters}],
-                "properties": props,
-                "sorts": [{"propertyName": "hs_object_id", "direction": "ASCENDING"}],
-                "limit": 200,
+        let mut body = json!({
+            "filterGroups": [{"filters": filters}],
+            "properties": props,
+            "sorts": [{"propertyName": "hs_object_id", "direction": "ASCENDING"}],
+            "limit": 200,
+        });
+        if let Some(a) = &after {
+            body["after"] = json!(a);
+        }
+        let v = hs.search("deals", body).await?;
+        for r in v["results"].as_array().into_iter().flatten() {
+            let Some(id) = r["id"].as_str() else {
+                continue;
+            };
+            let p: Props = r["properties"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, v)| (k.clone(), v.as_str().map(str::to_string)))
+                .collect();
+            out.deals.push(Booked {
+                deal_id: id.to_string(),
+                company: text(&p, "company_name").unwrap_or_default(),
+                plan: text(&p, "contract_plan").unwrap_or_default(),
+                amount: yen(&p, "sales_amount"),
+                entered: dates.iter().find_map(|k| day(&p, k)),
             });
-            if let Some(a) = &after {
-                body["after"] = json!(a);
-            }
-            let v = hs.search("deals", body).await?;
-            for r in v["results"].as_array().into_iter().flatten() {
-                let Some(id) = r["id"].as_str() else {
-                    continue;
-                };
-                let p: Props = r["properties"]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .map(|(k, v)| (k.clone(), v.as_str().map(str::to_string)))
-                    .collect();
-                out.deals.push(Booked {
-                    deal_id: id.to_string(),
-                    company: text(&p, "company_name").unwrap_or_default(),
-                    plan: text(&p, "contract_plan").unwrap_or_default(),
-                    amount: yen(&p, "sales_amount"),
-                    entered: day(&p, &at),
-                });
-            }
-            after = v["paging"]["next"]["after"].as_str().map(str::to_string);
-            if after.is_none() {
-                break;
+        }
+        after = v["paging"]["next"]["after"].as_str().map(str::to_string);
+        if after.is_none() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// 取引の今のステージの表示名 (取引 ID → 表示名)。見つからない取引・名前の分からないステージは入らない
+pub async fn stage_names(
+    hs: &HubSpotClient,
+    ids: &[String],
+) -> Result<BTreeMap<String, String>, HubSpotError> {
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let defs = hs.deal_pipelines().await?;
+    let mut names: BTreeMap<(String, String), String> = BTreeMap::new();
+    for p in defs["results"].as_array().into_iter().flatten() {
+        for s in p["stages"].as_array().into_iter().flatten() {
+            if let (Some(p), Some(id), Some(l)) =
+                (p["id"].as_str(), s["id"].as_str(), s["label"].as_str())
+            {
+                names.insert((p.into(), id.into()), l.trim().into());
             }
         }
     }
-    Ok(out)
+    Ok(hs
+        .batch_read("deals", ids, &["pipeline", "dealstage"])
+        .await?
+        .into_iter()
+        .filter_map(|r| {
+            let key = (
+                text(&r.properties, "pipeline")?,
+                text(&r.properties, "dealstage")?,
+            );
+            Some((r.id, names.get(&key)?.clone()))
+        })
+        .collect())
+}
+
+/// 回収前のステージか
+pub fn is_waiting(stage: &str) -> bool {
+    WAITING_STAGES.contains(&stage.trim())
 }
 
 /// 会計ソフトのファイルの材料。金額が読めない・入った日が読めない取引は、値を作らず理由を返す
@@ -263,8 +336,11 @@ pub struct PaymentData {
     pub warnings: Vec<String>,
     /// 金額・日付が読めなかった入金がある (入金が無いとは言えない)
     pub unread_deposits: usize,
-    /// 明細の最初の日と最後の日 (実行済みの行も含む)
+    /// 銀行の明細 (「入金明細(連携)」の全部の行) の最初の日と最後の日。明細が無ければ None。
+    /// 「入金データ」は仕訳の済んだ入金だけなので、いつまで読めたかの根拠にしない
     pub range: Option<(NaiveDate, NaiveDate)>,
+    /// 突合結果で実行済みなので、未入金から外した請求の数
+    pub settled: usize,
 }
 
 /// 見出しの名前で値を引く表
@@ -379,12 +455,16 @@ fn payment_data(
     let mut out = PaymentData::default();
     let mut add = |id: String, date: &str, amount: &str, mut d: payments::Deposit| {
         if id.is_empty() {
+            // 手で貼る表なので、ID だけ空のことがある。入金があったかもしれないので「読めない入金」に数える
+            if [date, amount, d.memo.as_str()]
+                .iter()
+                .any(|v| !v.is_empty())
+            {
+                out.unread_deposits += 1;
+            }
             return;
         }
         let on = parse_date(date);
-        if let Some(on) = on {
-            out.range = Some(out.range.map_or((on, on), |(a, b)| (a.min(on), b.max(on))));
-        }
         if done.contains(id.as_str()) {
             return;
         }
@@ -441,6 +521,15 @@ fn payment_data(
         );
     }
 
+    // いつまで読めたかは、仕訳の済み・前を問わず、銀行の明細の行だけで決める
+    for on in line
+        .rows
+        .iter()
+        .filter_map(|r| parse_date(line.get(r, "取引日")))
+    {
+        out.range = Some(out.range.map_or((on, on), |(a, b)| (a.min(on), b.max(on))));
+    }
+
     let mut unread = 0;
     for r in rec
         .rows
@@ -449,6 +538,7 @@ fn payment_data(
     {
         let id = rec.get(r, "取引ID");
         if done_deals.contains(id) {
+            out.settled += 1;
             continue;
         }
         let (Some(amount), Some(billed), false) = (
@@ -472,9 +562,15 @@ fn payment_data(
             issued_on: Some(billed),
         });
     }
+    if out.settled > 0 {
+        out.warnings.push(format!(
+            "突合結果で「実行済」の請求 {} 件は、一部だけの入金でも一覧に出していません",
+            out.settled
+        ));
+    }
     if out.unread_deposits > 0 {
         out.warnings.push(format!(
-            "日付か金額を読めない入金が {} 件あります",
+            "ID・日付・金額のどれかを読めない入金が {} 件あります",
             out.unread_deposits
         ));
     }
@@ -506,10 +602,9 @@ pub fn receivables_of(unpaid: &[payments::Unpaid]) -> Vec<billing::Receivable> {
 }
 
 /// 1 か月の初めの日と終わりの日 (`at` の月の `back` か月前)
-pub fn month_range(at: DateTime<FixedOffset>, back: u32) -> (NaiveDate, NaiveDate) {
+pub fn month_range(at: NaiveDate, back: u32) -> (NaiveDate, NaiveDate) {
     use chrono::{Datelike, Months};
-    let first = at.date_naive().with_day(1).unwrap_or_default();
-    let from = first - Months::new(back);
+    let from = at.with_day(1).unwrap_or(at) - Months::new(back);
     (from, from + Months::new(1) - chrono::Duration::days(1))
 }
 

@@ -1,6 +1,6 @@
 //! 4-4 (前半) 請求書の下書き (J16c、翌月の第 1 営業日)。
 //!
-//! 前の月に「計上済み」「MF計上済み」に入った取引から作る。請求書は送らない・番号は振らない。
+//! 前の月に「計上済み」に入った取引から作る (今は「MF計上済み」に移っていてもよい)。請求書は送らない・番号は振らない。
 
 use super::settings::SettingSpec;
 use super::*;
@@ -94,12 +94,10 @@ impl Drafter for Billing {
         ctx: &'a DraftCtx,
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
-            let at = chrono::DateTime::parse_from_rfc3339(&task.started_at)
-                .map_err(|_| DraftError("いつの分か読めないため、作れません".into()))?;
-            let (from, to) = source::month_range(at, 1);
+            let (from, to) = source::month_range(super::accounting_file::task_month(task)?, 1);
             let hs = ctx.hubspot()?;
             let stages = super::accounting_file::stage_ids(hs, &STAGES).await?;
-            let list = source::booked(hs, &stages, Some((from, to))).await?;
+            let list = source::booked_between(hs, &stages[0], &stages[1], (from, to)).await?;
             Ok(vec![draft(
                 &list,
                 &from.format("%Y-%m").to_string(),
@@ -137,8 +135,7 @@ mod tests {
             .iter()
             .any(|w| w.contains("請求書番号がありません")));
         assert!(d.would_send.is_empty() && d.mail.is_none());
-        let at = chrono::DateTime::parse_from_rfc3339("2027-01-04T00:00:00+09:00").unwrap();
-        let (a, b) = source::month_range(at, 1);
+        let (a, b) = source::month_range("2027-01-04".parse().unwrap(), 1);
         assert_eq!(
             (a.to_string(), b.to_string()),
             ("2026-12-01".into(), "2026-12-31".into())

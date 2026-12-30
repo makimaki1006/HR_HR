@@ -22,6 +22,10 @@ pub(super) struct Viewer {
     pub admin: bool,
 }
 
+/// 全社の売上・請求・入金が並ぶ決まり。確かめた担当と管理者だけに見せる
+/// (担当が決まらず回った先の人には見せない)
+const COMPANY_WIDE: [&str; 3] = ["J16b", "J16c", "J16d"];
+
 /// 営業側の決まりか (枝 `J15b` は元の番号で見る)
 fn sales_side(junction: &str) -> bool {
     #[cfg(test)]
@@ -60,6 +64,9 @@ pub(super) async fn is_owner(
         return deal_access(state, &task.object_id, &v.email)
             .await
             .is_full();
+    }
+    if COMPANY_WIDE.contains(&task.junction.as_str()) {
+        return task.assignee_source == AssigneeSource::Confirmed && assignee_is(task, &v.email);
     }
     assignee_is(task, &v.email) || same(flow.deal_owner_email(&task.key).as_deref(), &v.email)
 }

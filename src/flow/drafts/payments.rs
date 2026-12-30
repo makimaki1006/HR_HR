@@ -8,8 +8,10 @@ use super::*;
 use crate::crm::talk_review::slack_bot::SheetSource;
 use crate::db::sheets_client::SheetsClient;
 use crate::flow::detect::BusinessCalendar;
-use crate::flow::order::billing::{overdue_notices, yen_text, BillingSettings, OverdueAction};
-use crate::flow::order::payments::{match_deposits, MatchSettings, Verdict};
+use crate::flow::order::billing::{
+    overdue_notices, yen_text, BillingSettings, OverdueAction, OverdueNotice,
+};
+use crate::flow::order::payments::{match_deposits, MatchReport, MatchSettings, Verdict};
 use crate::flow::order::{settings as order_settings, source};
 
 pub static DRAFTER: Payments = Payments;
@@ -20,15 +22,26 @@ const MAX_ROWS: usize = 100;
 
 pub struct Payments;
 
-fn drafts(
-    data: &source::PaymentData,
+/// 照らした結果
+struct Matched {
+    data: source::PaymentData,
+    rep: MatchReport,
+    read_until: Option<chrono::NaiveDate>,
+    notices: Vec<OverdueNotice>,
+}
+
+fn work(
+    data: source::PaymentData,
     today: chrono::NaiveDate,
     cal: &BusinessCalendar,
     settings: &BillingSettings,
     matching: &MatchSettings,
-) -> Vec<FlowDraft> {
+) -> Matched {
     let rep = match_deposits(&data.deposits, &data.receivables, matching);
-    let mut state = rep.deposit_state(data.range.map(|(_, last)| last));
+    let mut state = rep.deposit_state(None);
+    // 部品は、渡さなければ「見つかった入金の一番新しい日」で代わりにする。それは仕訳の済んだ分だけのことが
+    // あるので使わず、銀行の明細の最後の日だけを使う (明細が無ければ「分からない」= 催促しない)
+    state.read_until = data.range.map(|(_, last)| last);
     if data.unread_deposits > 0 {
         // 読めない入金があるうちは、どの請求も「入金が無い」と言えない
         state
@@ -57,14 +70,54 @@ fn drafts(
         }
     }
 
+    Matched {
+        read_until: state.read_until,
+        data,
+        rep,
+        notices,
+    }
+}
+
+/// 催促の案を出す請求だけ、HubSpot の今のステージで確かめる (シートのステージは、同期が止まっていると古いまま)。
+/// 回収前でなくなっていれば外し、確かめられなければ「入金を確かめる」に回す。返すのは外した数
+fn confirm(
+    notices: &mut Vec<OverdueNotice>,
+    stages: Option<&std::collections::BTreeMap<String, String>>,
+) -> usize {
+    let before = notices.len();
+    notices.retain(|n| {
+        n.reminder_text.is_none()
+            || stages
+                .and_then(|s| s.get(&n.deal_id))
+                .is_none_or(|s| source::is_waiting(s))
+    });
+    for n in notices.iter_mut().filter(|n| n.reminder_text.is_some()) {
+        if stages.and_then(|s| s.get(&n.deal_id)).is_none() {
+            n.action = OverdueAction::CheckDeposits;
+            n.reminder_text = None;
+            n.hold_reasons.push(
+                "HubSpot の今のステージを読めなかったので、すでに入金済みになっているかもしれません"
+                    .into(),
+            );
+        }
+    }
+    before - notices.len()
+}
+
+fn drafts(m: &Matched, dropped: usize) -> Vec<FlowDraft> {
+    let Matched {
+        data,
+        rep,
+        read_until,
+        notices,
+    } = m;
     let mut body = format!(
         "読んだ入金 {} 件: 合った {} 件・要確認 {} 件・合わない {} 件\n明細は {} まで読めています。\n",
         rep.results.len(),
         rep.count(Verdict::Matched),
         rep.count(Verdict::Review),
         rep.count(Verdict::Unmatched),
-        state
-            .read_until
+        read_until
             .map_or("（分かりません）".into(), |d| d.format("%Y-%m-%d").to_string()),
     );
     let open: Vec<_> = rep
@@ -96,6 +149,11 @@ fn drafts(
     }
     let mut warnings = data.warnings.clone();
     warnings.extend(rep.notes.iter().cloned());
+    if dropped > 0 {
+        warnings.push(format!(
+            "シートでは未入金でも、HubSpot では回収前でなくなっていた請求 {dropped} 件を外しました（シートの同期が古いようです）"
+        ));
+    }
     warnings.push(
         "期日の列が無いので、請求日から設定の決まりで数えています。実際の期日と合うか確かめてください"
             .into(),
@@ -184,9 +242,21 @@ async fn from_sheet(ctx: &DraftCtx, sheet: &dyn SheetSource) -> Result<Vec<FlowD
     let matching: MatchSettings = order_settings::read(ctx, &order_settings::MATCH);
     let (cal, today) = (calendar(ctx).await, ctx.now.date_naive());
     // 組み合わせの探索は重いことがあるので、ほかの処理を止めない所で行う
-    tokio::task::spawn_blocking(move || drafts(&data, today, &cal, &settings, &matching))
+    let mut m = tokio::task::spawn_blocking(move || work(data, today, &cal, &settings, &matching))
         .await
-        .map_err(|_| DraftError("入金を照らせませんでした".into()))
+        .map_err(|_| DraftError("入金を照らせませんでした".into()))?;
+    let ids: Vec<String> = m
+        .notices
+        .iter()
+        .filter(|n| n.reminder_text.is_some())
+        .map(|n| n.deal_id.clone())
+        .collect();
+    let stages = match ctx.hubspot() {
+        Ok(hs) => source::stage_names(hs, &ids).await.ok(),
+        Err(_) => None,
+    };
+    let dropped = confirm(&mut m.notices, stages.as_ref());
+    Ok(drafts(&m, dropped))
 }
 
 impl Drafter for Payments {

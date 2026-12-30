@@ -32,6 +32,8 @@ enum Found {
     Form {
         title: String,
         form: Box<OrderForm>,
+        /// 会社名が同じで、読んでいない締結済みの書類の題名
+        other: Vec<String>,
     },
     /// 読めなかった・1 つに決まらなかった理由
     None(String),
@@ -42,11 +44,11 @@ fn cloudsign() -> Option<&'static CloudSignClient> {
     C.get_or_init(CloudSignClient::from_env).as_ref()
 }
 
-/// 会社名が同じ書類。申込書という名前の書類があれば、それだけにする
-fn same_company<'a>(docs: &'a [Document], company: &str) -> Vec<&'a Document> {
+/// 会社名が同じ締結済みの書類 (使う書類, 外した書類)。申込書という名前の書類があれば、それだけを使う
+fn same_company<'a>(docs: &'a [Document], company: &str) -> (Vec<&'a Document>, Vec<&'a Document>) {
     let want = split_company(company).core;
     if want.is_empty() {
-        return vec![];
+        return Default::default();
     }
     let hit: Vec<&Document> = docs
         .iter()
@@ -60,11 +62,9 @@ fn same_company<'a>(docs: &'a [Document], company: &str) -> Vec<&'a Document> {
         })
         .collect();
     if hit.iter().any(|d| d.title.contains("申込書")) {
-        hit.into_iter()
-            .filter(|d| d.title.contains("申込書"))
-            .collect()
+        hit.into_iter().partition(|d| d.title.contains("申込書"))
     } else {
-        hit
+        (hit, vec![])
     }
 }
 
@@ -104,7 +104,8 @@ async fn find_form(
             break;
         }
     }
-    let hit = same_company(&docs, company);
+    let (hit, other) = same_company(&docs, company);
+    let other = other.iter().map(|d| d.title.trim().to_string()).collect();
     let id = match hit.as_slice() {
         [] => {
             return Found::None("会社名が同じ締結済みの申込書が、CloudSign に見つかりません".into())
@@ -151,6 +152,7 @@ async fn find_form(
     Found::Form {
         title: doc.title,
         form: Box::new(form),
+        other,
     }
 }
 
@@ -297,6 +299,20 @@ fn drafts(
     out
 }
 
+/// 読んでいない書類 (覚書など) があれば、全部の下書きの注意に題名を並べる
+fn warn_other(drafts: &mut [FlowDraft], other: &[String]) {
+    if other.is_empty() {
+        return;
+    }
+    for d in drafts {
+        d.warnings.push(format!(
+            "同じ会社の締結済みの書類がほかに {} 件あります。金額や期間を変える書類でないか確かめてください（{}）",
+            other.len(),
+            other.join("・")
+        ));
+    }
+}
+
 impl Drafter for FirstCheck {
     fn id(&self) -> &'static str {
         "first_check"
@@ -335,8 +351,8 @@ impl Drafter for FirstCheck {
                     find_form(c, company, &task.started_at, &labels).await
                 }
             };
-            let (title, form) = match found {
-                Found::Form { title, form } => (title, form),
+            let (title, form, other) = match found {
+                Found::Form { title, form, other } => (title, form, other),
                 Found::None(why) => return Ok(vec![deal_only(&deal, why)]),
             };
             let r = first_check(&form, &deal, &order_settings::first_check(ctx));
@@ -346,7 +362,9 @@ impl Drafter for FirstCheck {
                 None
             };
             let now = rec.properties.get("dealstage").cloned().flatten();
-            Ok(drafts(&task.object_id, &deal, &title, &form, &r, now, next))
+            let mut out = drafts(&task.object_id, &deal, &title, &form, &r, now, next);
+            warn_other(&mut out, &other);
+            Ok(out)
         })
     }
 }
