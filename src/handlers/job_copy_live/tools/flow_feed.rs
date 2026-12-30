@@ -7,6 +7,7 @@
 //! 決まりは下書き (`flow/drafts/no_live_listing`・`quiet_week`) とそろえる。確かめられない案件は出さず、
 //! 件数だけを返す (「0 件」と「分からない」を取り違えない)。応募者の名前は読まない。
 use super::*;
+use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 
 /// 応募の集計・求人の索引がこれより古ければ、何も言わない (仮)
@@ -120,7 +121,7 @@ pub(crate) async fn works(service: &JobReadService) -> Result<Works, String> {
         ));
     }
     let today = owner_todo::today(now);
-    let day = |v: &Option<String>| v.as_deref().and_then(|s| cs::date10(s));
+    let day = |v: &Option<String>| v.as_deref().and_then(cs::date10);
     let mut by_deal: BTreeMap<&str, Vec<One>> = BTreeMap::new();
     for l in &index.records {
         let one = One {

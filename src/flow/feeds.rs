@@ -460,10 +460,13 @@ fn match_orders(
             // A ヨミに同じ会社の取引が無い (もう成約に移っている・別の書類)
             (None, _) => {}
             (Some([one]), Some(at)) => {
+                let one: &OrderDeal = one;
                 // 送り直して 2 通あれば、新しい方
-                let e = best.entry(&one.deal.id).or_insert((at, &doc.id, one));
+                let e = best
+                    .entry(&one.deal.id)
+                    .or_insert((at, doc.id.as_str(), one));
                 if at > e.0 {
-                    *e = (at, &doc.id, one);
+                    *e = (at, doc.id.as_str(), one);
                 }
             }
             _ => unsure += 1,
