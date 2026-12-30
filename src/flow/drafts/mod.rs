@@ -107,6 +107,7 @@ pub mod prepublish;
 // 5-2 架電の順
 
 // 5-3 商談の下調べ
+pub mod meeting_prep;
 
 // 5-4 1on1 の材料
 pub mod one_on_one;
@@ -169,7 +170,7 @@ static ALL: &[&dyn Drafter] = &[
     // 5-2 架電の順
 
     // 5-3 商談の下調べ
-
+    &meeting_prep::DRAFTER,
     // 5-4 1on1 の材料
     &one_on_one::DRAFTER,
     // 3-4 議事の約束
