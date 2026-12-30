@@ -54,6 +54,7 @@ pub mod sample;
 pub mod meeting_followup;
 
 // 2-6 申込書の準備
+pub mod order_prep;
 
 // 2-7 引き継ぎ
 
@@ -110,7 +111,7 @@ static ALL: &[&dyn Drafter] = &[
     // 2-5 商談の後のヨミ・次の期限・フォローの文
     &meeting_followup::DRAFTER,
     // 2-6 申込書の準備
-
+    &order_prep::DRAFTER,
     // 2-7 引き継ぎ
 
     // 2-8 担当決定の知らせ
