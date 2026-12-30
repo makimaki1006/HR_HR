@@ -68,6 +68,7 @@ pub mod apo_handover;
 // 2-12 継続の提案
 
 // 2-13 再契約の先
+pub mod winback;
 
 // 3-3 目標の案
 
@@ -125,6 +126,7 @@ static ALL: &[&dyn Drafter] = &[
     // 2-12 継続の提案
 
     // 2-13 再契約の先
+    &winback::DRAFTER,
 
     // 3-3 目標の案
 
