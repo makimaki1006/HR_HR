@@ -19,6 +19,8 @@ pub mod detect;
 pub mod drafts;
 pub mod read;
 pub mod records;
+pub mod roles;
+pub mod roles_guess;
 pub mod routes;
 pub mod rules;
 pub mod worker;

@@ -106,6 +106,7 @@ mod tests {
         crate::handlers::job_copy_live::mtg_reminder::export_ts(&cfg);
         crate::handlers::job_copy_live::link_check::export_ts(&cfg);
         crate::flow::export_ts(&cfg);
+        crate::flow::roles::export_ts(&cfg);
         AppPingResponse::export_all(&cfg).expect("AppPingResponse の TS 型を書き出せない");
         crate::handlers::crm_metadata::CrmMetadataResponse::export_all(&cfg)
             .expect("CrmMetadataResponse の TS 型を書き出せない");
