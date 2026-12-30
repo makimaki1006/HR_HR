@@ -409,8 +409,13 @@ fn mark_match(m: &Mark) -> Match {
 }
 
 /// 発信ごとに、同じ担当者で時刻が最も近い未使用の印 (差は `window_ms` 以内) を 1 つだけ当てる。
-/// 印 1 つは 1 本の発信にしか使わない。同じ担当者の印が無いときは、近くに他の担当者の印があれば
-/// [`Match::OwnerMismatch`] にする。戻り値は `dials` と同じ長さ
+/// 印 1 つは 1 本の発信にしか使わない。戻り値は `dials` と同じ長さ。
+///
+/// 担当者の食い違い ([`Match::OwnerMismatch`]) は、同じ担当者の印が当たらなかった発信のうち、
+/// **ほかの担当者の印で、その担当者のどの発信にも当たらずに残ったもの**が近くにあるときだけにする。
+/// そのために、まず全部の発信に同じ担当者の印を当て (1 回目)、残った印だけを 2 回目で見る。
+/// ほかの人がその時刻にかけた電話の印 (その人の発信に当たる印) は数えない。同じ担当者の使い済みの印も数えない。
+/// 食い違いの印も 1 つは 1 本にだけ当てる。
 pub fn classify(dials: &[Dial], marks: &[Mark], window_ms: i64) -> Vec<Match> {
     let mut by_owner: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, m) in marks.iter().enumerate() {
@@ -419,9 +424,6 @@ pub fn classify(dials: &[Dial], marks: &[Mark], window_ms: i64) -> Vec<Match> {
     for v in by_owner.values_mut() {
         v.sort_by_key(|&i| marks[i].at_ms);
     }
-    // 担当者の食い違いを数えるための、全印の時刻 (昇順)
-    let mut all_times: Vec<i64> = marks.iter().map(|m| m.at_ms).collect();
-    all_times.sort_unstable();
     let mut used = vec![false; marks.len()];
     let mut order: Vec<usize> = (0..dials.len()).collect();
     order.sort_by(|&a, &b| {
@@ -431,41 +433,74 @@ pub fn classify(dials: &[Dial], marks: &[Mark], window_ms: i64) -> Vec<Match> {
             .then(dials[a].at_ms.cmp(&dials[b].at_ms))
     });
     let mut out = vec![Match::NoContact; dials.len()];
-    for di in order {
+    let mut matched = vec![false; dials.len()];
+    // 1 回目: 同じ担当者の印
+    for &di in &order {
         let d = &dials[di];
+        let Some(cands) = by_owner.get(d.owner.as_str()) else {
+            continue;
+        };
+        if let Some(mi) = nearest_unused(cands, marks, &used, d.at_ms, window_ms) {
+            used[mi] = true;
+            matched[di] = true;
+            out[di] = mark_match(&marks[mi]);
+        }
+    }
+    // 2 回目: 同じ担当者の印が当たらなかった発信に、ほかの担当者の残った印が近くにあれば食い違い
+    let mut others: Vec<usize> = (0..marks.len()).filter(|&i| !used[i]).collect();
+    others.sort_by_key(|&i| marks[i].at_ms);
+    let mut by_time: Vec<usize> = order.iter().copied().filter(|&di| !matched[di]).collect();
+    by_time.sort_by_key(|&di| dials[di].at_ms);
+    for di in by_time {
+        let at = dials[di].at_ms;
+        let owner = dials[di].owner.as_str();
+        let lo = others.partition_point(|&i| marks[i].at_ms < at - window_ms);
         let mut best: Option<(i64, usize)> = None;
-        if let Some(cands) = by_owner.get(d.owner.as_str()) {
-            let lo = cands.partition_point(|&i| marks[i].at_ms < d.at_ms - window_ms);
-            for &mi in &cands[lo..] {
-                let m = &marks[mi];
-                if m.at_ms > d.at_ms + window_ms {
-                    break;
-                }
-                if used[mi] {
-                    continue;
-                }
-                let diff = (m.at_ms - d.at_ms).abs();
-                let better = match best {
-                    None => true,
-                    Some((b, _)) => diff < b,
-                };
-                if better {
-                    best = Some((diff, mi));
-                }
+        for &mi in &others[lo..] {
+            let m = &marks[mi];
+            if m.at_ms > at + window_ms {
+                break;
+            }
+            if used[mi] || m.owner == owner {
+                continue;
+            }
+            let diff = (m.at_ms - at).abs();
+            if best.is_none_or(|(b, _)| diff < b) {
+                best = Some((diff, mi));
             }
         }
         if let Some((_, mi)) = best {
             used[mi] = true;
-            out[di] = mark_match(&marks[mi]);
-            continue;
-        }
-        // 同じ担当者の印が無い: 近くに他の担当者の印があれば食い違い
-        let lo = all_times.partition_point(|&t| t < d.at_ms - window_ms);
-        if all_times.get(lo).is_some_and(|&t| t <= d.at_ms + window_ms) {
             out[di] = Match::OwnerMismatch;
         }
     }
     out
+}
+
+/// 時刻の昇順に並んだ印の番号 `cands` から、`at` に最も近い未使用の印 (差は `window_ms` 以内)
+fn nearest_unused(
+    cands: &[usize],
+    marks: &[Mark],
+    used: &[bool],
+    at: i64,
+    window_ms: i64,
+) -> Option<usize> {
+    let lo = cands.partition_point(|&i| marks[i].at_ms < at - window_ms);
+    let mut best: Option<(i64, usize)> = None;
+    for &mi in &cands[lo..] {
+        let m = &marks[mi];
+        if m.at_ms > at + window_ms {
+            break;
+        }
+        if used[mi] {
+            continue;
+        }
+        let diff = (m.at_ms - at).abs();
+        if best.is_none_or(|(b, _)| diff < b) {
+            best = Some((diff, mi));
+        }
+    }
+    best.map(|(_, mi)| mi)
 }
 
 // ---------------------------------------------------------------------------
@@ -1183,7 +1218,7 @@ fn first_mark_day(marks: &[Mark]) -> Option<NaiveDate> {
 
 /// 表に入れる発信を選ぶ (純粋な計算)。
 /// - 印が付く人・架電一覧の取引だけ
-/// - 印のある最初の日より前の日は外す
+/// - 印のある最初の日より前の日は外す (印が 1 つも無ければ全部外す)
 /// - 同じ取引 × 日の 2 本目以降は外す (かけ方の癖が点に混ざらないように)
 /// 戻り値は (時刻の古い順の選べた発信, 印より前で外した数, 繰り返しで外した数)
 fn select_dials(
@@ -1206,7 +1241,8 @@ fn select_dials(
             continue;
         }
         let day = jst_day_of(d.at_ms);
-        if first_mark.is_some_and(|f| day < f) {
+        // 印が 1 つも無いときは、どの日も「印のある最初の日より前」と同じ (全部が「つながらなかった」になる)
+        if first_mark.is_none_or(|f| day < f) {
             before_marks = before_marks.saturating_add(1);
             continue;
         }
@@ -1815,6 +1851,18 @@ mod tests {
             classify(&dials, &marks, 180_000),
             vec![Match::OwnerMismatch]
         );
+        // ほかの担当者の印でも、その人の発信に当たる印 (同じ時刻にその人がかけた電話) は食い違いにしない
+        let both = vec![dial("o1", 1_000_000, 1), dial("o2", 1_000_000, 2)];
+        assert_eq!(
+            classify(&both, &marks, 180_000),
+            vec![Match::NoContact, Match::Contact]
+        );
+        // 残った印 1 つは、食い違いとしても 1 本にだけ当てる
+        let two = vec![dial("o1", 1_000_000, 1), dial("o3", 1_010_000, 3)];
+        assert_eq!(
+            classify(&two, &marks, 180_000),
+            vec![Match::OwnerMismatch, Match::NoContact]
+        );
     }
 
     #[test]
@@ -1856,10 +1904,11 @@ mod tests {
             got.iter().map(|d| d.at_ms).collect::<Vec<_>>(),
             vec![jst(5, 10, 0), jst(6, 10, 0)]
         );
-        // 印が無ければ全部入る
+        // 印が 1 つも無ければ、どの日も「印のある最初の日より前」と同じなので、全部外す
+        // (入れると、全部が「つながらなかった」の表になる)
         let (all, before, repeats) = select_dials(&dials, &deals, &owners, None);
-        assert_eq!((before, repeats), (0, 1));
-        assert_eq!(all.len(), 2);
+        assert_eq!((before, repeats), (4, 0));
+        assert!(all.is_empty());
     }
 
     fn obs_at(
