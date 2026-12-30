@@ -8,10 +8,15 @@
 //! - [`detect`]: 3 種類の判定 (`in_stage` / `date_offset` / `calendar`)。純粋関数
 //! - 応答の型 ([`FlowTasksResponse`] / [`FlowTask`]) はこのファイル。画面 (`/app/flow`) はこれだけを頼りに作る
 //!
-//! HubSpot の読み取り・周回・API は別のファイル (後の PR) で足す。`FLOW_ENABLED=1` のときだけ動く。
+//! - [`read`]: HubSpot の Search (読むだけ)、[`worker`]: 背景の周回と今の一覧、[`routes`]: API
+//!
+//! `FLOW_ENABLED=1` のときだけ動く (無ければ HubSpot を 1 回も読まない)。
 
 pub mod detect;
+pub mod read;
+pub mod routes;
 pub mod rules;
+pub mod worker;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -102,3 +107,6 @@ pub(crate) fn export_ts(cfg: &ts_rs::Config) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "worker_tests.rs"]
+mod worker_tests;
