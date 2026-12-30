@@ -474,13 +474,15 @@ function Ready({ data }: { data: ProactiveResponse }) {
 }
 
 export function ProactiveScreen() {
+  // 朝の知らせのリンクから開いたとき: その担当（ユニットの人）の分だけを読む。
+  const scope = new URLSearchParams(window.location.search).get("owner");
   const [data, setData] = useState<ProactiveResponse | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
     const stop = new AbortController();
     const load = async () => {
       const result = await apiGet<ProactiveResponse>(
-        "/api/job-copy/proactive",
+        `/api/job-copy/proactive${scope ? `?owner=${encodeURIComponent(scope)}` : ""}`,
         { signal: stop.signal },
       );
       if (stop.signal.aborted) return;
@@ -496,7 +498,7 @@ export function ProactiveScreen() {
     return () => {
       stop.abort();
     };
-  }, []);
+  }, [scope]);
 
   return (
     <main className="ask-page">
@@ -512,6 +514,12 @@ export function ProactiveScreen() {
         {error && <p className="ask-error">{error}</p>}
         {data && data.status !== "ready" && (
           <p className="ask-progress">{data.message}</p>
+        )}
+        {scope && (
+          <p className="pro-note">
+            担当で絞って出しています。「見た案件」などの全体の数は、絞る前の数です。{" "}
+            <a href="/app/proactive">全員の分を見る</a>
+          </p>
         )}
         {data?.status === "ready" && <Ready data={data} />}
       </div>

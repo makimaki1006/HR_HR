@@ -55,7 +55,7 @@ const SAME_MTG_DAYS: i64 = 3;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub(crate) struct ReminderQuery {
-    /// `me`（既定）/ `all` / 担当者の ID。
+    /// `me`（既定）/ `all` / 担当者の ID（`,` で区切って複数）。
     #[serde(default)]
     pub(crate) owner: Option<String>,
     /// 今日から何日先まで見るか（1〜14、既定 7）。
@@ -2518,28 +2518,31 @@ pub(crate) fn keep_started_today(
         .collect()
 }
 
-/// 担当の選び方（`me` / `all` / ID）。
+/// 担当の選び方（`me` / `all` / ID。ID は `,` で区切って複数）。全員なら None。
 fn owner_choice(
     query: &ReminderQuery,
     owners: &[owner_todo::Owner],
     email: &str,
-) -> Result<Option<owner_todo::Owner>, String> {
+) -> Result<Option<Vec<owner_todo::Owner>>, String> {
     match query.owner.as_deref().unwrap_or("me") {
         "all" => Ok(None),
         "me" => owners
             .iter()
             .find(|o| o.is_email(email))
-            .cloned()
-            .map(Some)
+            .map(|o| Some(vec![o.clone()]))
             .ok_or_else(|| {
                 "ログインした方が HubSpot の担当者に見つかりません。担当を選んでください".into()
             }),
-        id => owners
-            .iter()
-            .find(|o| o.id == id)
-            .cloned()
-            .map(Some)
-            .ok_or_else(|| "その担当は見つかりません".into()),
+        ids => {
+            let found: Vec<_> = owners
+                .iter()
+                .filter(|o| ids.split(',').any(|id| id == o.id))
+                .cloned()
+                .collect();
+            (!found.is_empty())
+                .then_some(Some(found))
+                .ok_or_else(|| "その担当は見つかりません".into())
+        }
     }
 }
 
@@ -2848,9 +2851,10 @@ async fn answer(
         .iter()
         .filter(|(_, d)| active(d))
         .filter(|(_, d)| {
-            owner
-                .as_ref()
-                .is_none_or(|o| d.assignment.consultant.as_deref() == Some(o.id.as_str()))
+            owner.as_ref().is_none_or(|o| {
+                o.iter()
+                    .any(|o| d.assignment.consultant.as_deref() == Some(o.id.as_str()))
+            })
         })
         .map(|(id, d)| {
             let consultant = d.assignment.consultant.clone().unwrap_or_default();
@@ -2926,8 +2930,18 @@ async fn answer(
     let loaded = Loaded {
         today,
         days,
-        owner_label: owner.as_ref().map_or("全員".into(), |o| o.name.clone()),
-        owner: owner.as_ref().map_or("all".into(), |o| o.id.clone()),
+        owner_label: owner.as_ref().map_or("全員".into(), |o| {
+            o.iter()
+                .map(|o| o.name.as_str())
+                .collect::<Vec<_>>()
+                .join("・")
+        }),
+        owner: owner.as_ref().map_or("all".into(), |o| {
+            o.iter()
+                .map(|o| o.id.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        }),
         // 社員の名前は、コンサル担当（稼働中の取引の担当）だけ。営業・BPO まで入れると、顧客の人と同じ姓が増える。
         staff: owners
             .iter()

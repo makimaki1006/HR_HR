@@ -2,7 +2,7 @@
 
 export type ReminderQuery = { 
 /**
- * `me`（既定）/ `all` / 担当者の ID。
+ * `me`（既定）/ `all` / 担当者の ID（`,` で区切って複数）。
  */
 owner: string | null, 
 /**

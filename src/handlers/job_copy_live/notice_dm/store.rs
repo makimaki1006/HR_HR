@@ -45,6 +45,8 @@ pub(super) struct Before {
     pub(super) failed: Vec<NaiveDate>,
     /// 最後に届いた時刻。
     pub(super) sent_at: Option<DateTime<Utc>>,
+    /// 最後に届いた日。
+    pub(super) sent_on: Option<NaiveDate>,
 }
 
 fn text(r: &HashMap<String, Value>, k: &str) -> String {
@@ -126,6 +128,7 @@ pub(super) async fn before(
         }
     }
     out.seen = seen.unwrap_or_default();
+    out.sent_on = last_sent;
     let switches = switches
         .iter()
         .map(|r| {
@@ -150,6 +153,30 @@ pub(super) async fn before(
     out.failed.sort();
     out.unsure.sort();
     Ok(out)
+}
+
+/// `from` から `day` の前日までに、送る時間が終わっても送れなかった宛先 (日・宛先の順)。
+/// 送ろうとして失敗した行には理由のメモが付くので、メモの無い `failed` だけを探す。
+pub(super) async fn gave_up(
+    audit: &AuditDb,
+    from: NaiveDate,
+    day: NaiveDate,
+) -> Result<Vec<(NaiveDate, String)>, String> {
+    let (from, day) = (from.to_string(), day.to_string());
+    let rows = blocking(audit, move |t| {
+        t.query(
+            "SELECT day,recipient FROM notice_dm_sends \
+             WHERE day>=?1 AND day<?2 AND status=?3 AND note='' ORDER BY day,recipient",
+            &[&from, &day, &FAILED],
+        )
+    })
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let on = text(r, "day").parse().map_err(|e| format!("day: {e}"))?;
+            Ok((on, text(r, "recipient")))
+        })
+        .collect()
 }
 
 /// 動かし始めた・止めたことを残す。前と同じなら書かない。一度も動かしていなければ、止まっていることは書かない。

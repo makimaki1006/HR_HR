@@ -123,6 +123,81 @@ fn resolves_self_switches_field_and_only_assigned_owners_including_former() {
     assert!(s.matches("1", "consultant", Some("11")));
     assert!(!s.matches("1", "hubspot_owner_id", Some("11")));
 }
+
+/// 担当は `,` で区切って複数選べる (ユニットの人の分)。形の違うものは受けない。
+#[test]
+fn several_owners_can_be_selected_at_once() {
+    let s = snapshot();
+    let q = |ids: &str| OwnerQuery {
+        owner: Some(ids.into()),
+        ..Default::default()
+    };
+    assert!(q("11,22").validate().is_ok());
+    for bad in ["11,", ",", "11,all", "11 22"] {
+        assert!(q(bad).validate().is_err(), "{bad}");
+    }
+    assert!(q(&vec!["1"; 51].join(",")).validate().is_err());
+    let owner = s.selection(&q("11,22"), "reader@example.test").0;
+    assert!(s.matches("1", "consultant", owner.as_deref()));
+    assert!(s.matches("3", "consultant", owner.as_deref()));
+    assert!(!s.matches("3", "consultant", Some("11,33")));
+    // 一部だけが同じ番号を、同じ人とみなさない。
+    assert!(!s.matches("1", "consultant", Some("1,2")));
+}
+
+/// 応募が急に減った案件の画面も、選んだ担当の分だけ。担当の一覧が無い間は、全員分を出さない。
+#[test]
+fn the_dropped_deals_page_is_narrowed_to_the_selected_owners() {
+    use super::super::listings::tools::proactive::*;
+    let few = |id: &str| ProactiveFew {
+        deal_id: id.into(),
+        owner: "架空の担当".into(),
+        deal_name: "架空の案件".into(),
+        deal_url: String::new(),
+        company: "架空の会社".into(),
+        counts: String::new(),
+    };
+    let all = ProactiveResponse {
+        status: ProactiveStatus::Ready,
+        message: None,
+        computed_at: String::new(),
+        listings_at: String::new(),
+        recent: String::new(),
+        base: String::new(),
+        checked: 3,
+        eligible: 3,
+        dropped: 0,
+        open: vec![],
+        acted: vec![],
+        expiring: vec![],
+        long: vec![],
+        expired: vec![],
+        few: vec![few("1"), few("3"), few("999")],
+        zero: 0,
+        overall: None,
+        notes: vec![],
+        recent_to: None,
+    };
+    let s = OwnerQuery {
+        owner: Some("11".into()),
+        ..Default::default()
+    };
+    let ids = |r: ProactiveResponse| r.few.into_iter().map(|f| f.deal_id).collect::<Vec<_>>();
+    let scoped = super::super::proactive_page::scoped;
+    let snap = Snapshot {
+        complete: true,
+        ..snapshot()
+    };
+    assert_eq!(ids(scoped(&all, Some(&snap), &s, "")), ["1"]);
+    let both = OwnerQuery {
+        owner: Some("11,22".into()),
+        ..Default::default()
+    };
+    assert_eq!(ids(scoped(&all, Some(&snap), &both, "")), ["1", "3"]);
+    let waiting = scoped(&all, None, &s, "");
+    assert_eq!(waiting.status, ProactiveStatus::Preparing);
+    assert!(waiting.few.is_empty());
+}
 #[test]
 fn jst_midnight_and_day_seven_and_sixty_are_inclusive() {
     assert_eq!(

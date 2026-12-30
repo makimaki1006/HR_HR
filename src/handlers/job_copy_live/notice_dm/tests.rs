@@ -2073,6 +2073,7 @@ fn collected() -> Collected {
             &[("A", MGR)],
             &[],
         )),
+        units_later: false,
         watch: Read::Plain(Vec::new()),
     }
 }
@@ -2733,7 +2734,10 @@ async fn open_ignores_dry_run_and_unresolved_recipients() {
     let mut unread = collected();
     unread.consultants = None;
     let mut retry = worker_with(&audit, &api, staff_all(), &[(CS_A, Role::Cs)], false);
-    retry.deliver_all(day, now, &unread).await.unwrap();
+    assert_eq!(
+        retry.deliver_all(day, now, &unread).await,
+        Err(LATER.to_string())
+    );
     assert!(
         retry.open(day, now).await.unwrap(),
         "担当の一覧が読めるまでやり直す"
@@ -2959,6 +2963,235 @@ async fn a_slow_slack_is_recorded_as_unknown_and_told_to_the_owner() {
     assert!(!w.open(day, now).await.unwrap());
     let _ = w.deliver_all(day, now, &got).await;
     assert_eq!(sent.lock().unwrap().len(), 2);
+}
+
+// ───────── 読めなかった宛先の送り直し・ユニット長・リンクの先 (2026-12-31) ─────────
+
+fn channels(sent: &Sent) -> Vec<String> {
+    let sent = sent.lock().unwrap();
+    sent.iter()
+        .map(|b| b["channel"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// 担当の一覧を読めない回は、オーナーにだけ送って待ち、読めた回に、残りの宛先だけに 1 通ずつ送る。
+/// 直す前は、オーナーに送れた時点でその日が済みになり、宛先には 1 通も届かなかった。
+#[tokio::test]
+async fn unread_owners_are_retried_for_the_recipients_only_and_never_twice() {
+    let (audit, _) = start_sqlite_audit().await;
+    let (api, sent) = slack(vec![accepted()]).await;
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let recipients = [(CS_A, Role::Cs), (MGR, Role::Manager)];
+    let mut w = worker_with(&audit, &api, staff_all(), &recipients, false);
+    let mut unread = collected();
+    unread.consultants = None;
+
+    assert!(w.open(day, now).await.unwrap());
+    w.round(day, now, unread).await;
+    assert_eq!(channels(&sent), ["U0TEST"]);
+    assert_eq!(w.done, None, "その日を済みにしない");
+    {
+        let sent = sent.lock().unwrap();
+        let text = words(&sent[0]);
+        for to in ["cs-a@example.com（cs）", "manager@example.com（manager）"] {
+            let want = format!(
+                "{to}: 担当の一覧を読めなかったため、まだ送っていません。10:00 まで送り直し"
+            );
+            assert!(text.contains(&want), "{text}");
+        }
+    }
+
+    // まだ読めない回。オーナーに 2 通目を送らない。
+    let (_, held) = w.held.take().expect("読んだものを次の回に使う");
+    assert!(w.open(day, now).await.unwrap());
+    w.round(day, now, held).await;
+    assert_eq!(channels(&sent), ["U0TEST"]);
+
+    // 読めた回。ほかの起動が同時に送り直しても、1 人 1 通。
+    let (_, mut held) = w.held.take().unwrap();
+    held.consultants = collected().consultants;
+    let mut other = worker_with(&audit, &api, staff_all(), &recipients, false);
+    assert!(w.open(day, now).await.unwrap() && other.open(day, now).await.unwrap());
+    w.round(day, now, held).await;
+    assert_eq!(channels(&sent), ["U0TEST", "U0CSA", "U0MGR"]);
+    assert_eq!(w.done, Some(day));
+    assert!(w.held.is_none());
+    other.round(day, now, collected()).await;
+    assert_eq!(channels(&sent).len(), 3);
+
+    // 再起動しても、もう送らない。
+    let mut again = worker_with(&audit, &api, staff_all(), &recipients, false);
+    assert!(!again.open(day, now).await.unwrap());
+    w.round(day, now, collected()).await;
+    assert_eq!(channels(&sent).len(), 3);
+}
+
+/// オーナーに送った後で再起動しても、残りの宛先だけに送る。
+#[tokio::test]
+async fn a_restart_sends_only_to_the_recipients_left() {
+    let (audit, _) = start_sqlite_audit().await;
+    let (api, sent) = slack(vec![accepted()]).await;
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let recipients = [(CS_A, Role::Cs)];
+    let mut unread = collected();
+    unread.owner_ids = None;
+    let mut w = worker_with(&audit, &api, staff_all(), &recipients, false);
+    w.round(day, now, unread).await;
+    let mut next = worker_with(&audit, &api, staff_all(), &recipients, false);
+    assert!(next.open(day, now).await.unwrap());
+    next.round(day, now, collected()).await;
+    assert_eq!(channels(&sent), ["U0TEST", "U0CSA"]);
+    assert!(!next.open(day, now).await.unwrap());
+}
+
+/// 所属を後の回で読めそうな間は、マネージャーだけ待つ。待っても読めなければ、本人の案件だけを送る。
+#[tokio::test]
+async fn a_manager_waits_for_the_unit_and_then_gets_their_own_deals() {
+    let (audit, _) = start_sqlite_audit().await;
+    let (api, sent) = slack(vec![accepted()]).await;
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let recipients = [(CS_A, Role::Cs), (MGR, Role::Manager)];
+    let mut w = worker_with(&audit, &api, staff_all(), &recipients, false);
+    let mut got = collected();
+    got.units = None;
+    got.units_later = true;
+    w.round(day, now, got).await;
+    assert_eq!(channels(&sent), ["U0CSA", "U0TEST"]);
+    let (_, mut held) = w.held.take().unwrap();
+    held.units_later = false;
+    w.round(day, now, held).await;
+    assert_eq!(channels(&sent), ["U0CSA", "U0TEST", "U0MGR"]);
+    let sent = sent.lock().unwrap();
+    assert!(
+        words(&sent[2]).contains("自分の案件だけを出しています"),
+        "{}",
+        words(&sent[2])
+    );
+}
+
+/// 送る時間が終わっても送れなかった人は、次のオーナーの知らせに 1 回だけ書く。
+#[tokio::test]
+async fn recipients_given_up_are_told_in_the_next_owner_message_once() {
+    let (audit, _) = start_sqlite_audit().await;
+    let (api, sent) = slack(vec![accepted()]).await;
+    let recipients = [(CS_A, Role::Cs), (CS_B, Role::Cs)];
+    let mut w = worker_with(&audit, &api, staff_all(), &recipients, false);
+    let mut unread = collected();
+    unread.consultants = None;
+    let end = jst("2026-12-25T10:00");
+    assert_eq!(phase(end, w.cfg.time).1, Phase::Missed, "10 時で打ち切る");
+    w.round(d(DAY), jst("2026-12-25T08:45"), unread).await;
+    w.record_missed(d(DAY), end).await;
+    assert_eq!(channels(&sent), ["U0TEST"]);
+
+    let line = format!("12/25 の知らせは、送る時間のうちに送れませんでした: {CS_A}・{CS_B}");
+    for (day, told) in [("2026-12-28", true), ("2026-12-29", false)] {
+        let now = jst(&format!("{day}T08:45"));
+        w.round(d(day), now, collected()).await;
+        let sent = sent.lock().unwrap();
+        let last = sent.last().unwrap();
+        assert_eq!(last["channel"], "U0TEST");
+        assert_eq!(words(last).contains(&line), told, "{day} {}", words(last));
+    }
+    // 送ろうとして失敗した人は、その日の知らせに書いてあるので、次の日には書かない。
+    assert!(store::gave_up(&audit, d("2026-12-26"), d("2026-12-30"))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// ユニット長として確かめられていないマネージャーがいれば、オーナーの知らせに 1 行出す。
+#[tokio::test]
+async fn an_unconfirmed_manager_is_told_to_the_owner() {
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let text = |units: Option<crate::flow::units::Units>, dry: bool| async move {
+        let (audit, _) = start_sqlite_audit().await;
+        let (api, sent) = slack(vec![accepted()]).await;
+        let mut got = collected();
+        got.units = units;
+        let mut w = worker_with(&audit, &api, staff_all(), &[(MGR, Role::Manager)], dry);
+        w.round(day, now, got).await;
+        let sent = sent.lock().unwrap();
+        words(sent.last().unwrap())
+    };
+    let units =
+        |lead: &str| crate::flow::units::Units::for_test(&[(CS_A, "A")], &[("A", lead)], &[]);
+    let want = "manager@example.com（manager）: ユニット長として確かめられていないため、本人の案件だけを出しています";
+    for dry in [false, true] {
+        let got = text(Some(units(CS_B)), dry).await;
+        assert!(got.contains(want), "{got}");
+        let got = text(Some(units(MGR)), dry).await;
+        assert!(!got.contains("本人の案件だけ"), "{got}");
+        let got = text(None, dry).await;
+        assert!(
+            got.contains("ユニットの所属を読めないため、本人の案件だけ"),
+            "{got}"
+        );
+    }
+}
+
+/// マネージャーのリンクは、自分のユニットの担当の分だけの画面を開く。オーナーは今と同じ全員分。
+#[test]
+fn manager_links_open_only_their_unit() {
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let text = |got: &Collected, role: Role, mail: &str| {
+        let who = got.who(role, mail).unwrap();
+        compose(
+            role,
+            &got.reads_for(day, now, &who, mail),
+            &store::Before::default(),
+        )
+        .0
+        .unwrap()
+    };
+    let mut got = collected();
+    let one = text(&got, Role::Manager, MGR);
+    assert!(
+        one.contains("/app/mtg-reminder?owner=1&") && one.contains("/app/proactive?owner=1|"),
+        "{one}"
+    );
+    got.units = Some(crate::flow::units::Units::for_test(
+        &[(CS_A, "A"), (CS_B, "A")],
+        &[("A", MGR)],
+        &[],
+    ));
+    let two = text(&got, Role::Manager, MGR);
+    assert!(
+        two.contains("/app/mtg-reminder?owner=1,2&") && two.contains("/app/proactive?owner=1,2|"),
+        "{two}"
+    );
+    for t in [one, two] {
+        assert!(
+            !t.contains("owner=all") && !t.contains("/app/proactive|"),
+            "{t}"
+        );
+    }
+    let owner = text(&got, Role::Owner, OWNER_MAIL);
+    assert!(
+        owner.contains("owner=all") && owner.contains("/app/proactive|"),
+        "{owner}"
+    );
+    // 案件を持つ人がいないユニットは、自分の画面。月曜の見直しのリンクも同じ範囲。
+    let none = Audience {
+        role: Role::Manager,
+        only: Some(HashSet::new()),
+    };
+    assert_eq!(got.scope_of(&none), "me");
+    let weekly = Read::Daily {
+        items: vec![],
+        about: String::new(),
+        gaps: vec![],
+        notes: vec![],
+        rest: vec!["</app/job-copy?view=weekly&owner=all|開く>".into()],
+        uncertain: false,
+        path: "/app/flow".into(),
+        weekly: BTreeMap::new(),
+    };
+    let Read::Daily { rest, path, .. } = scoped_links(weekly, "1,2") else {
+        panic!()
+    };
+    assert_eq!(rest, ["</app/job-copy?view=weekly&owner=1,2|開く>"]);
+    assert_eq!(path, "/app/flow");
 }
 
 // ───────── 土台の止まりの見張り (2-14) ─────────

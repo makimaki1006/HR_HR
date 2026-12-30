@@ -1,6 +1,7 @@
 //! 応募が急に減った案件の画面 `/app/proactive` の API。案件管理の認可を通ったテスターだけ。読むだけで、送らない・書かない。
-//! 中身は `listings::tools::proactive`。
-use super::listings::tools::proactive::{self, ProactiveResponse};
+//! 中身は `listings::tools::proactive`。`?owner=<担当者ID>`（`,` で複数）で、その担当の案件だけにする。
+use super::listings::tools::proactive::{self, ProactiveResponse, ProactiveStatus};
+use super::owner_todo::{self, OwnerQuery};
 use super::*;
 
 pub(super) fn router() -> Router<Arc<AppState>> {
@@ -11,15 +12,50 @@ async fn read(
     State(state): State<Arc<AppState>>,
     Extension(access): Extension<Access>,
     session: Session,
+    Query(query): Query<OwnerQuery>,
 ) -> Result<impl IntoResponse, ReadError> {
-    authorized_user(&state, &access, &session).await?;
+    let email = authorized_user(&state, &access, &session).await?;
     crate::auth::consulting_testers::require(&session, &state).await?;
     let service = listings::service(&access)?;
+    query.validate()?;
     let result = proactive::current(service).await;
-    Ok((
-        [(header::CACHE_CONTROL, "private, no-store")],
-        Json(ProactiveResponse::clone(&result)),
-    ))
+    let body = if query.owner.is_none() {
+        ProactiveResponse::clone(&result)
+    } else {
+        let view = owner_todo::view(service).await;
+        scoped(&result, view.snapshot.as_deref(), &query, &email)
+    };
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(body)))
+}
+
+/// 担当の分だけにする。担当の一覧がまだ無い間は、全員分を出さずに待ってもらう。
+pub(super) fn scoped(
+    result: &ProactiveResponse,
+    snapshot: Option<&owner_todo::Snapshot>,
+    query: &OwnerQuery,
+    email: &str,
+) -> ProactiveResponse {
+    let Some(snapshot) = snapshot.filter(|s| s.complete) else {
+        return ProactiveResponse {
+            status: ProactiveStatus::Preparing,
+            message: Some("担当の一覧を準備しています。少し待ってください。".into()),
+            open: Vec::new(),
+            acted: Vec::new(),
+            expiring: Vec::new(),
+            long: Vec::new(),
+            expired: Vec::new(),
+            few: Vec::new(),
+            ..result.clone()
+        };
+    };
+    let (owner, _) = snapshot.selection(query, email);
+    let only = snapshot
+        .deals
+        .keys()
+        .filter(|id| snapshot.matches(id, query.field(), owner.as_deref()))
+        .cloned()
+        .collect();
+    super::notice_dm::drops_for(result, Some(&only))
 }
 
 /// TS の型を書き出す（`app_api` のテストから呼ぶ）。

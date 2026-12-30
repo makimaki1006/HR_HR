@@ -1,6 +1,6 @@
 //! MTG の前の知らせの画面 `/app/mtg-reminder` の API（読むだけ。送らない）。
 //!
-//! `GET /api/mtg-reminder?owner=me|all|<担当者ID>&days=7`。数え方は `listings::tools::mtg_reminder`。
+//! `GET /api/mtg-reminder?owner=me|all|<担当者ID（,で複数）>&days=7`。数え方は `listings::tools::mtg_reminder`。
 //! 見られるのは案件管理の認可を通ったテスターだけ（`auth::consulting_testers`）。
 use super::listings::tools::{
     mtg_reminder::{self, ReminderAnswer, ReminderQuery, ReminderStatus},
@@ -36,7 +36,7 @@ async fn read(
         .as_deref()
         .filter(|v| !["me", "all"].contains(v))
     {
-        valid_id(id)?;
+        super::owner_todo::valid_ids(id)?;
     }
     let service = listings::service(&access)?;
     let started = Instant::now();

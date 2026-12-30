@@ -53,6 +53,13 @@ const FACTS_TTL: Duration = Duration::from_secs(60 * 60);
 const OWNER_TTL: Duration = Duration::from_secs(10 * 60);
 const RETRY: Duration = Duration::from_secs(30);
 
+/// 担当者の ID。`,` で区切って複数も受ける (ユニットの人の分を 1 つの画面で見る。50 人まで)。
+pub(super) fn valid_ids(ids: &str) -> Result<(), ReadError> {
+    if ids.split(',').count() > 50 {
+        return Err(ReadError(StatusCode::BAD_REQUEST, "invalid_record_id"));
+    }
+    ids.split(',').try_for_each(valid_id)
+}
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub(super) struct OwnerQuery {
     pub(super) owner_field: Option<String>,
@@ -72,7 +79,7 @@ impl OwnerQuery {
             .as_deref()
             .filter(|id| !["all", "me"].contains(id))
         {
-            valid_id(id)?;
+            valid_ids(id)?;
         }
         Ok(())
     }
@@ -629,7 +636,8 @@ impl Snapshot {
         owner.is_none_or(|id| {
             self.deals
                 .get(deal)
-                .is_some_and(|d| d.assignment.assigned(field) == Some(id))
+                .and_then(|d| d.assignment.assigned(field))
+                .is_some_and(|assigned| id.split(',').any(|id| id == assigned))
         })
     }
     pub(super) fn scope(&self, query: &OwnerQuery, email: &str) -> Value {

@@ -92,6 +92,7 @@ export function MtgReminderScreen() {
             <select value={owner} onChange={(e) => { setOwner(e.target.value); }}>
               <option value="me">自分</option>
               <option value="all">全員</option>
+              {owner.includes(",") && <option value={owner}>ユニットの人</option>}
               {(data?.owners ?? []).map((o) => (
                 <option key={o.id} value={o.id}>{o.label}</option>
               ))}
