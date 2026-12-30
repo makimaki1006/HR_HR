@@ -3,7 +3,8 @@
 //! - 対象: 解約済に入ってから 90 日たった取引。ステージと日数は決まりの表 (J25) から取る (`crate::flow::rules`)。
 //! - 出すだけ: 取引のステージも担当も変えない。新しい取引も作らない。この口は読むだけ。
 //! - 外すもの (`crate::flow::drafts::winback` と同じ決まり): その取引か同じ会社のほかの取引が架電禁止・ブロック。
-//!   解約のあとに同じ会社の取引ができている。電話番号がどこにも無い。
+//!   同じ会社の契約が続いている (納品管理の続いているステージ)。解約のあとに同じ会社の取引ができている。
+//!   電話番号がどこにも無い。
 //!   同じ会社の取引を確かめられなかった取引も、架電禁止が無いと言えないので出さない (件数は返す)。
 //! - 並び: 契約の満了日の新しい順。
 //! - 見られる人: CRM の利用者のうち、管理者とテスターだけ (D10)。
@@ -12,7 +13,9 @@
 
 use super::*;
 use crate::flow::detect::parse_hubspot_time;
-use crate::flow::drafts::winback::{blocked_reason, is_suspect, MAX_OTHER_DEALS, OTHER_PROPS};
+use crate::flow::drafts::winback::{
+    blocked_reason, is_contracted, is_suspect, MAX_OTHER_DEALS, OTHER_PROPS,
+};
 use crate::flow::rules::{self, FlowConfig, NoCallStage, PipelineDef, Pipelines};
 use crate::flow::worker::FlowState;
 
@@ -36,11 +39,15 @@ pub struct CallQueueWinback {
     pub notices: Vec<String>,
 }
 
-/// このページで一覧から外した件数
+/// 何日たった取引を出しているかと、このページで一覧から外した件数
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
-pub struct WinbackExcluded {
+pub struct WinbackSummary {
+    /// 解約済に入ってから何日たった取引を出しているか
+    pub days: u32,
     /// その取引か同じ会社の取引が、架電禁止・ブロック
     pub blocked: u32,
+    /// 同じ会社の契約が続いている
+    pub contracted: u32,
     /// 解約のあとに、同じ会社の取引ができている
     pub newer_deal: u32,
     /// 同じ会社の取引を確かめられなかった
@@ -53,9 +60,6 @@ pub struct WinbackListResponse {
     pub items: Vec<CallQueueItem>,
     /// 続きがあるときの、次の `after`
     pub next_after: Option<u32>,
-    /// 解約済に入ってから何日たった取引を出しているか
-    pub days: u32,
-    pub excluded: WinbackExcluded,
     pub partial: CallQueuePartial,
     pub generated_at: String,
 }
@@ -148,6 +152,7 @@ fn body(target: &Target, today_ms: i64, after: u32) -> Value {
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Blocked,
+    Contracted,
     NewerDeal,
     Unread,
     Show(Vec<String>),
@@ -178,6 +183,9 @@ fn judge(
         .any(|r| blocked_reason(&r.properties, no_call).is_some())
     {
         return Verdict::Blocked;
+    }
+    if rows.iter().any(|r| is_contracted(r)) {
+        return Verdict::Contracted;
     }
     let created = |r: &HubSpotRecord| {
         nz(r, "createdate")
@@ -309,7 +317,10 @@ async fn read_page(
         .filter(|d| !d.archived && nz(d, "dealstage").is_some_and(|s| target.stages.contains(&s)))
         .collect();
 
-    let mut excluded = WinbackExcluded::default();
+    let mut excluded = WinbackSummary {
+        days: target.days as u32,
+        ..WinbackSummary::default()
+    };
     let mut partial = CallQueuePartial::default();
     let mut items = Vec::new();
     if !deals.is_empty() {
@@ -334,6 +345,10 @@ async fn read_page(
                 Verdict::Show(n) => n,
                 Verdict::Blocked => {
                     excluded.blocked += 1;
+                    continue;
+                }
+                Verdict::Contracted => {
+                    excluded.contracted += 1;
                     continue;
                 }
                 Verdict::NewerDeal => {
@@ -371,9 +386,10 @@ async fn read_page(
             .next_after
             .filter(|n| n + u64::from(PAGE) <= SEARCH_WINDOW)
             .and_then(|n| u32::try_from(n).ok()),
-        days: target.days as u32,
-        excluded,
-        partial,
+        partial: CallQueuePartial {
+            winback: Some(excluded),
+            ..partial
+        },
         generated_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
     })
 }
@@ -446,7 +462,8 @@ pub(in crate::crm) async fn get_winback_list(
         Ok(Err(resp)) => resp,
         Ok(Ok(page)) => {
             // 欠けのあるページは覚えない (次の要求で読み直す)
-            if page.partial.failed.is_empty() && page.excluded.unread == 0 {
+            let unread = page.partial.winback.as_ref().map_or(0, |w| w.unread);
+            if page.partial.failed.is_empty() && unread == 0 {
                 ctx.queue.winback.insert(key, Arc::new(page.clone()));
             }
             Json(page).into_response()

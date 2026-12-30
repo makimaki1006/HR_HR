@@ -1,6 +1,6 @@
 import { CrmModeSwitch } from './CrmModeSwitch';
 import { FailedWritesBadge } from './FailedWritesBadge';
-import { WINBACK_NOTE, WINBACK_RESULT_NOTE, winbackExcludedNotes, winbackFetch } from './winbackList';
+import { WINBACK_RESULT_NOTE, WINBACK_UNREAD_EMPTY, winbackExcludedNotes, winbackFetch, winbackNote } from './winbackList';
 import './applicants.css';
 import { QueueToolbar } from './QueueToolbar';
 import { QueuePipelinePicker } from './QueuePipelinePicker';
@@ -632,9 +632,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   const meTeams = owners.state.phase === 'ready' ? owners.state.owners.find(o => o.id === meOwnerId)?.teams ?? null : null;
   const ownerChoices = useMemo<OwnerChoices>(() => ({ state: owners.state, meId: meOwnerId, reload: owners.reload }), [owners.state, owners.reload, meOwnerId]);
   const needsOwnerPick = state.phase === 'error' && state.errorKind === 'owner_not_resolved';
-  const notes = winback && state.partial !== null
-    ? [...partialNotes({ ...state.partial, excluded: { ...state.partial.excluded, stop_reason: 0, out_of_scope: 0 } }), ...winbackExcludedNotes(state.partial)]
-    : partialNotes(state.partial);
+  const notes = [...partialNotes(state.partial), ...winbackExcludedNotes(state.partial)];
   const total = state.total;
   // 一覧を下端近くまでスクロールしたら続きを自動で読む (読み込み中・失敗中・続きなしは読まない)
   const listScrollRef = useRef<HTMLDivElement | null>(null);
@@ -920,6 +918,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
                 {state.nextCursor ? <p>このページには表示できる行がありません。{state.loadingMore ? '続きを読み込んでいます。' : <>続きを読み込んでください。 <button type="button" className="cq-btn" onClick={loadMore}>続きを読み込む</button></>}</p>
                   : hasConditions ? <><strong>条件に一致する架電先がありません</strong><p>条件を変えるか、クリアしてください。</p>
                     <button type="button" onClick={clearAll}>条件をクリア</button></>
+                    : (state.partial?.winback?.unread ?? 0) > 0 ? <><strong>{WINBACK_UNREAD_EMPTY}</strong> <button type="button" className="cq-btn" onClick={reload}>読み直す</button></>
                     : <><strong>{winback ? '再契約の先はありません' : 'いま架電キューに出ている架電先はありません'}</strong></>}</div>}
               {state.items.length > 0 && <ul className="cq-list" aria-label="架電キュー" ref={listRef} onKeyDown={onListKey}>
                 {state.items.map((item, i) => <QueueRow key={item.deal_id} item={item}
@@ -991,7 +990,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
         title={inCall ? undefined : '実際の HubSpot のデータに戻します'}>実データに戻す</button>
     </div>}
 
-    {winback ? <p className="cq-layout-note" data-testid="winback-note">{WINBACK_NOTE}</p> : <QueueToolbar summary={toolbarSummary} keepOpen={panelOpen || sortOpen} onClose={closeToolbar}>
+    {winback ? <p className="cq-layout-note" data-testid="winback-note">{winbackNote(state.partial?.winback?.days ?? null)}</p> : <QueueToolbar summary={toolbarSummary} keepOpen={panelOpen || sortOpen} onClose={closeToolbar}>
     <form ref={filterBarRef} className="cq-filters" aria-label="絞り込みと並び替え" onSubmit={e => { e.preventDefault(); update({ q: qDraft }); }}>
       <div className="cq-bar cq-fields cq-fields-scope">
         <div className="cq-field"><span className="cq-field-label">パイプライン</span>

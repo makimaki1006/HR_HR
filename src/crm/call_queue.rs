@@ -94,12 +94,12 @@ pub use stage_breakdown::StageBreakdownResponse;
 #[path = "list_segments.rs"]
 mod list_segments;
 pub(super) use list_segments::get_list_segments;
+pub use list_segments::ListSegmentsResponse;
 
 #[path = "winback_queue.rs"]
 mod winback_queue;
 pub(super) use winback_queue::get_winback_list;
-pub use winback_queue::{CallQueueWinback, WinbackListResponse};
-pub use list_segments::ListSegmentsResponse;
+pub use winback_queue::{CallQueueWinback, WinbackListResponse, WinbackSummary};
 
 pub const DEFAULT_LIMIT: u32 = 25;
 pub const MAX_LIMIT: u32 = 50;
@@ -509,6 +509,10 @@ pub struct CallQueuePartial {
     /// 選んだパイプラインにあって、架電キューの表に無いステージの数 (後から HubSpot に追加されたもの)。
     /// 架電対象外として扱い、検索しない。ステージ名を読めなかったときは 0
     pub unknown_stages: u32,
+    /// 「再契約の先」の一覧のときだけ付く (`winback_queue.rs`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub winback: Option<WinbackSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]

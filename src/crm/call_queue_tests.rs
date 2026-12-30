@@ -4161,7 +4161,7 @@ async fn 再契約の先は架電禁止と新しい取引のある会社を外�
             .p(&entered, "2026-06-01T01:00:00Z")
     };
     let mut f =
-        FakeHs::new().page(Page::new((1..=6).map(|i| ended(&i.to_string())).collect()).next("25"));
+        FakeHs::new().page(Page::new((1..=7).map(|i| ended(&i.to_string())).collect()).next("25"));
     let stage = |id: &str, label: &str| json!({"id": id, "label": label, "displayOrder": 0});
     f.extra_pipelines = vec![
         json!({"id": CS, "label": "納品管理", "displayOrder": 1, "stages": [
@@ -4171,7 +4171,7 @@ async fn 再契約の先は架電禁止と新しい取引のある会社を外�
         ]}),
     ];
     // 会社 60n に、取引 n と 90n が付いている
-    for n in 1..=6u64 {
+    for n in 1..=7u64 {
         let (deal, company) = (n.to_string(), format!("60{n}"));
         f.link(&deal, "contacts", &[(700 + n, None)]);
         f.contact(&format!("70{n}"), &[("lastname", "架空")]);
@@ -4189,6 +4189,12 @@ async fn 再契約の先は架電禁止と新しい取引のある会社を外�
     f.put("deals", "904", &[("createdate", "2026-07-01T00:00:00Z")]);
     f.put("deals", "905", &[old, ("dealstage", "1095544632")]); // 担当者ブロックの疑い
                                                                 // 906 は返らない (架電禁止でないと言えない)
+                                                                // 解約より前に作られた契約が、いまも続いている
+    f.put(
+        "deals",
+        "907",
+        &[old, ("pipeline", CS), ("dealstage", "52016156")],
+    );
     let e = env(f).await;
 
     let bpo = e.bpo_get("/winback").await;
@@ -4208,13 +4214,10 @@ async fn 再契約の先は架電禁止と新しい取引のある会社を外�
         .collect();
     assert_eq!(ids, ["1", "5"]);
     assert_eq!(
-        v["excluded"],
-        json!({"blocked": 2, "newer_deal": 1, "unread": 1, "no_phone": 0})
+        v["partial"]["winback"],
+        json!({"days": 90, "blocked": 2, "contracted": 1, "newer_deal": 1, "unread": 1, "no_phone": 0})
     );
-    assert_eq!(
-        (v["days"].as_u64(), v["next_after"].as_u64()),
-        (Some(90), Some(25))
-    );
+    assert_eq!(v["next_after"].as_u64(), Some(25));
     let first = &v["items"][0];
     assert_eq!(
         first["winback"],

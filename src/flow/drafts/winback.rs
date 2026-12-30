@@ -11,6 +11,8 @@
 //! - 架電禁止理由 (`bpo_3`)・ブロック理由 (`bpo_4`)・架電禁止先 (`forbidden_destination_of_call`) に値がある
 //! - 架電禁止のステージにいる (決まりの表の `no_call_stages`。項目が空のままのものが多いので、項目だけでは拾えない)
 //!
+//! 同じ会社のほかの取引の契約が続いている (納品管理の続いているステージにいる) ときも、案を出さない。
+//!
 //! 同じ会社のほかの取引が「担当者ブロックの疑い」のステージ ([`SUSPECT_STAGES`]) にいるときは、案は出し、
 //! かける前に確かめるよう書く。
 
@@ -101,6 +103,34 @@ pub(crate) fn is_suspect(r: &HubSpotRecord) -> bool {
     SUSPECT_STAGES
         .iter()
         .any(|(p, s)| *s == stage && p.is_none_or(|p| p == pipeline))
+}
+
+/// 納品管理のパイプラインと、契約が終わった・契約そのものではないステージ
+const DELIVERY: &[(&str, &[&str])] = &[
+    // リクロジ_納品管理: 解約済 4 つ・継続済・満了済オプション・マーケ関連
+    (
+        "21596025",
+        &[
+            "1016664339",
+            "90598807",
+            "52016159",
+            "52016158",
+            "66848546",
+            "1281526627",
+            "1278456227",
+        ],
+    ),
+    // 請負契約_納品管理: 納品完了（全記事）
+    ("743961896", &["1082007429"]),
+];
+
+/// いまも契約が続いている取引か (納品管理の続いているステージにいる)
+pub(crate) fn is_contracted(r: &HubSpotRecord) -> bool {
+    let (pipeline, stage) = (text_prop(r, "pipeline"), text_prop(r, "dealstage"));
+    !stage.is_empty()
+        && DELIVERY
+            .iter()
+            .any(|(p, ended)| *p == pipeline && !ended.contains(&stage.as_str()))
 }
 
 /// 案を出さないときの下書き (理由を 1 行だけ)
@@ -250,6 +280,18 @@ impl Drafter for Winback {
                     return Ok(no_proposal(
                         format!(
                             "同じ会社の取引「{}」は{why}ため、再契約の案を出しません",
+                            name_of(r)
+                        ),
+                        source_deal,
+                    ));
+                }
+            }
+
+            if let Ok((rows, _)) = &others {
+                if let Some(r) = rows.iter().find(|r| is_contracted(r)) {
+                    return Ok(no_proposal(
+                        format!(
+                            "同じ会社の取引「{}」の契約が続いているため、再契約の案を出しません",
                             name_of(r)
                         ),
                         source_deal,
@@ -843,6 +885,30 @@ mod tests {
                 assert_eq!(drafts[0].title, "再契約の案は出しません");
                 let w = &drafts[0].warnings;
                 assert!(w[0].contains(whose) && w[0].contains(text), "{w:?}");
+            }
+        }
+    }
+
+    /// 契約が続いている会社には案を出さない。終わった契約だけなら出す
+    #[tokio::test]
+    async fn 同じ会社の契約が続いていれば再契約の案を出さない() {
+        for (pipeline, stage, going) in [
+            ("21596025", "52016156", true),   // 定期1
+            ("21596025", "1049738304", true), // オプション
+            ("743961896", "1082007420", true),
+            ("21596025", "52016158", false),
+            ("21596025", "66848546", false),
+            ("743961896", "1082007429", false),
+            ("753186575", "1095387442", false),
+        ] {
+            let mut fake = base_fake();
+            fake.other_deals[0]["properties"]["pipeline"] = json!(pipeline);
+            fake.other_deals[0]["properties"]["dealstage"] = json!(stage);
+            let (hs, _st) = start(fake).await;
+            let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+            assert_eq!(drafts.len() == 1, going, "{pipeline} {stage}");
+            if going {
+                assert!(drafts[0].warnings[0].contains("契約が続いている"));
             }
         }
     }

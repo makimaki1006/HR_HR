@@ -3,11 +3,16 @@
 import { apiGet } from '../../api/client';
 import type { CallQueuePartial } from '../../generated/CallQueuePartial';
 import type { WinbackListResponse } from '../../generated/WinbackListResponse';
+import type { WinbackSummary } from '../../generated/WinbackSummary';
 import { selectedPipelineIds, selectedStageIds } from './queueModel';
 import type { QueueFetch } from './useCallQueue';
 
 export const WINBACK_URL = '?list=winback';
-export const WINBACK_NOTE = '解約から90日たった取引を、契約の満了日の新しい順に出しています。架電禁止・ブロックの取引がある会社と、解約のあとに新しい取引ができた会社は出しません。取引のステージと担当は変わりません。';
+/** 一覧の説明。日数は応答の値を出す（読めるまでは書かない） */
+export function winbackNote(days: number | null): string {
+  return `${days === null ? '解約から決まった日数' : `解約から${String(days)}日`}がたった取引を、契約の満了日の新しい順に出しています。架電禁止・ブロックの取引がある会社、契約が続いている会社、解約のあとに新しい取引ができた会社は出しません。取引のステージと担当は変わりません。`;
+}
+export const WINBACK_UNREAD_EMPTY = '確かめられなかった取引があります。読み直してください';
 export const WINBACK_RESULT_NOTE = '再契約の先の一覧では、取引のステージと担当を変えないため、架電結果の入力欄はありません。話した内容は HubSpot の取引にメモで残してください。';
 
 export function winbackList(search: string): boolean {
@@ -32,7 +37,7 @@ export const winbackFetch: QueueFetch = async (filters, cursor, signal, fresh = 
       truncated: false,
       partial: {
         ...d.partial,
-        excluded: { no_phone: d.excluded.no_phone, stop_reason: d.excluded.blocked, out_of_scope: d.excluded.newer_deal + d.excluded.unread },
+        excluded: { ...d.partial.excluded, no_phone: d.partial.winback?.no_phone ?? 0 },
       },
       scope: {
         pipeline: selectedPipelineIds(filters).join(','), owner: filters.owner === '' ? 'all' : filters.owner, role: 'admin', teams: [],
@@ -44,12 +49,28 @@ export const winbackFetch: QueueFetch = async (filters, cursor, signal, fresh = 
   };
 };
 
-/** 一覧から外した件数の文 */
+/** 続きのページの件数を足す */
+export function addWinback(a: WinbackSummary | undefined, b: WinbackSummary | undefined): WinbackSummary | undefined {
+  if (!a || !b) return b ?? a;
+  return {
+    days: b.days,
+    blocked: a.blocked + b.blocked,
+    contracted: a.contracted + b.contracted,
+    newer_deal: a.newer_deal + b.newer_deal,
+    unread: a.unread + b.unread,
+    no_phone: a.no_phone + b.no_phone,
+  };
+}
+
+/** 一覧から外した件数の文。理由ごとに分ける */
 export function winbackExcludedNotes(p: CallQueuePartial | null): string[] {
-  if (p === null) return [];
-  const n = (v: number): string => String(v);
-  const out: string[] = [];
-  if (p.excluded.stop_reason > 0) out.push(`同じ会社に架電禁止・ブロックの取引があるため ${n(p.excluded.stop_reason)} 件を除きました`);
-  if (p.excluded.out_of_scope > 0) out.push(`解約のあとに同じ会社の取引ができたか、同じ会社の取引を確かめられなかったため ${n(p.excluded.out_of_scope)} 件を除きました`);
-  return out;
+  const w = p?.winback;
+  if (!w) return [];
+  const reasons: [number, string][] = [
+    [w.blocked, '同じ会社に架電禁止・ブロックの取引があるため'],
+    [w.contracted, '同じ会社の契約が続いているため'],
+    [w.newer_deal, '解約のあとに同じ会社の取引ができたため'],
+    [w.unread, '同じ会社の取引を確かめられなかったため'],
+  ];
+  return reasons.filter(([n]) => n > 0).map(([n, why]) => `${why} ${String(n)} 件を除きました`);
 }
