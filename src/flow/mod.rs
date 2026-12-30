@@ -14,9 +14,9 @@
 
 pub mod detect;
 pub mod read;
-pub mod routes;
 pub mod roles;
 pub mod roles_guess;
+pub mod routes;
 pub mod rules;
 pub mod worker;
 
