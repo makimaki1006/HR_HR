@@ -77,7 +77,7 @@ fn 議事の約束の番号をほかの意味で使わない() {
     let on_promise: Vec<&str> = drafts::for_junction(external::JUNCTION)
         .map(|d| d.id())
         .collect();
-    let promise = drafts::mtg_promise::DRAFTER;
+    let promise = &drafts::mtg_promise::DRAFTER;
     assert_eq!(on_promise, [promise.id()]);
     assert_eq!(promise.junctions(), [external::JUNCTION]);
     // 掲載前の確認の番号 (D97)。決まりの表に入る前でも、約束には使わない
