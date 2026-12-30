@@ -228,14 +228,15 @@ pub enum Condition {
         property: String,
         stage_ids: Vec<String>,
     },
-    /// この契約がキャンセルになっていない: 同じ会社・同じ契約開始日の `pipeline` (計上) の取引のうち、
-    /// 一番新しく作られたものが `stage_ids` (キャンセル) にいない。読み取り側が調べて渡す
+    /// この契約がキャンセルになっていない。キャンセルとみなすのは、同じ会社・同じ契約開始日の `pipeline` (計上) の
+    /// 取引のうち、一番新しいものが `stage_ids` (キャンセル) にいて、キャンセルの数がそのほかの数以上のとき。
+    /// 読み取り側が調べて渡す (調べられなければ成り立つ)
     ContractNotCancelled {
         pipeline: String,
         stage_ids: Vec<String>,
     },
     /// 同じ会社に、この契約より後に始まる取引が `pipelines` に無い (`not_stage_ids` のものは数えない)。
-    /// 読み取り側が調べて渡す
+    /// 読み取り側が調べて渡す (調べられなければ出さず、件数を `problems` に出す)
     NoNextContract {
         pipelines: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

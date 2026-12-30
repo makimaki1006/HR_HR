@@ -1944,6 +1944,8 @@ fn j07_確かめた記録で消え_商談日が変わればまた出る() {
     run.none("J07", &[with("2026-12-17")]);
     // 前の商談日の確認は効かない
     run.one("J07", &[with("2026-12-10")]);
+    // D121 (商談メモが付いたら J08b に譲る) と両方が残っている
+    assert_eq!(run.rule("J07").rule.yield_to, ["J08b"]);
 }
 
 /// D113: 次の予定が過ぎた・予定が無く 14 日動きが無い商談を、担当ごとに 1 行、月曜から出す
@@ -2083,8 +2085,20 @@ fn j17からj19はキャンセルになった契約を出さない() {
         again.created_ms = 3;
         run.one(
             id,
-            &[deal(consultant, my_start, vec![cancel.clone(), again])],
+            &[deal(
+                consultant,
+                my_start,
+                vec![booked.clone(), cancel.clone(), again],
+            )],
         );
+        // 同じ日に始まる契約が 2 つあり、1 つだけキャンセルなら、どちらも出しておく。2 つともなら消える
+        let mut other_booked = booked.clone();
+        other_booked.created_ms = 0;
+        let two = vec![other_booked, booked.clone(), cancel.clone()];
+        run.one(id, &[deal(consultant, my_start, two.clone())]);
+        let mut both = two;
+        both.push(cancel.clone());
+        run.none(id, &[deal(consultant, my_start, both)]);
         // 別の契約 (開始日が違う) のキャンセルでは消えない
         let mut other = cancel.clone();
         other.contract_start = NaiveDate::from_ymd_opt(2026, 6, 1);
@@ -2135,6 +2149,15 @@ fn j24c_継続済のあと次の契約の取引が無ければ出る() {
         run.none("J24c", &[deal(entered, vec![next])]);
     }
     run.none("J24c", &[deal("2026-12-14T01:00:00Z", vec![])]);
+    // 確かめられないもの (読めない・会社が無い・契約開始日が空) は出さず、件数を数える
+    let mut unread = deal(entered, vec![]);
+    unread.company_deals = None;
+    let mut undated = deal(entered, vec![]);
+    undated.props.remove("contract_start_date");
+    undated.id = "81".into();
+    let out = run.run("J24c", &[unread, undated]);
+    assert!(out.tasks.is_empty(), "{:?}", out.tasks);
+    assert_eq!(out.unverified, 2);
     run.done.insert(t.key);
     run.none("J24c", &[deal(entered, vec![])]);
 }

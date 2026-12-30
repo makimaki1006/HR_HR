@@ -160,8 +160,8 @@ struct Inner {
     own_records: Option<Vec<FlowRecordValue>>,
     /// 求人ごとの記録が、対象の求人の全部にそろっている取引 (最後に読めたもの)
     complete_listings: HashSet<String>,
-    /// 同じ会社のほかの取引 (取引ID → 一覧)。キャンセル・次の契約を見る決まりが使う
-    company_deals: HashMap<String, (Arc<Vec<CompanyDeal>>, DateTime<FixedOffset>)>,
+    /// 同じ会社のほかの取引 (取引ID → 一覧。確かめられなければ None)。キャンセル・次の契約を見る決まりが使う
+    company_deals: HashMap<String, (Option<Arc<Vec<CompanyDeal>>>, DateTime<FixedOffset>)>,
     /// 担当ごとの件数 (決まりID → 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻))
     owner_counts: HashMap<String, OwnerCounts>,
     /// 決まりの表が変わった (次の周回は全部読み直す)
@@ -961,7 +961,7 @@ impl FlowState {
                             error_kind = e.error_kind(),
                             "flow: 同じ会社の取引を読めませんでした"
                         );
-                        problems.push("同じ会社の取引を読めなかったので、キャンセルと次の契約は前の結果か、確かめずに出しています".to_string());
+                        problems.push("同じ会社の取引を読めなかったので、キャンセルは前の結果か確かめずに、次の契約は確かめられた分だけで出しています".to_string());
                     }
                 }
                 stats.add(s);
@@ -1141,7 +1141,7 @@ impl FlowState {
             }
             if rule.uses_company_deals() {
                 for r in Arc::make_mut(&mut records) {
-                    r.company_deals = inner.company_deals.get(&r.id).map(|(d, _)| d.clone());
+                    r.company_deals = inner.company_deals.get(&r.id).and_then(|(d, _)| d.clone());
                 }
             }
             if rule.rule.kind != RuleKind::Calendar && rec.is_none() {
@@ -1195,6 +1195,21 @@ impl FlowState {
                 problems.push(format!(
                     "「{}」: 始まりの日時が読めない取引が {} 件あります（やることには出していません）",
                     rule.rule.label, out.missing_start
+                ));
+            }
+            if out.unverified > 0 {
+                problems.push(format!(
+                    "「{}」: 同じ会社の取引か契約開始日を確かめられない取引が {} 件あります（やることには出していません）",
+                    rule.rule.label, out.unverified
+                ));
+            }
+            // 今のステージの取引を全部読む決まりは、範囲より前の件数も判定で分かる (Search で数えない)
+            if rule.reads_whole_stage() && out.out_of_range > 0 {
+                problems.push(format!(
+                    "「{}」: {} 日より前から止まっている取引が {} 件あります（やることには出していません）",
+                    rule.rule.label,
+                    rule.rule.lookback_days.unwrap_or(cfg.lookback_days),
+                    out.out_of_range
                 ));
             }
         }
@@ -1406,6 +1421,8 @@ pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
             Some(Aggregate::ImportName | Aggregate::Holding)
         )
         || rule.uses_records()
+        // 今のステージの取引を全部読む決まりは、判定で数えた件数を出す
+        || rule.reads_whole_stage()
         || rule.rule.source.is_some()
     {
         return false;

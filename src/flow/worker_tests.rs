@@ -1249,6 +1249,108 @@ async fn 求人ごとの記録は_公開が終わっていない求人の全部�
     assert_eq!(stats.other_calls, 2);
 }
 
+/// 同じ会社の取引: 1 = 全部読めた / 2 = 返らない取引がある / 3 = 会社が無い / 9 = 関連を読めない
+async fn company_fake(req: Request<Body>) -> Response {
+    let path = req.uri().path().to_string();
+    let body = to_bytes(req.into_body(), 1 << 20).await.unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    let link = |from: &str, to: &[i64]| json!({"from": {"id": from}, "to": to.iter().map(|t| json!({"toObjectId": t})).collect::<Vec<_>>()});
+    if body.contains("\"9\"") {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
+    }
+    let v = match path.as_str() {
+        "/crm/v4/associations/deals/companies/batch/read" => json!({
+            "results": [link("1", &[701]), link("2", &[702])],
+            "errors": [{
+                "subCategory": "crm.associations.NO_ASSOCIATIONS_FOUND",
+                "context": {"fromObjectId": ["3"]}
+            }]
+        }),
+        "/crm/v4/associations/companies/deals/batch/read" => json!({
+            "results": [link("701", &[1, 11]), link("702", &[2, 21])]
+        }),
+        // 21 は返らない
+        "/crm/v3/objects/deals/batch/read" => json!({"results": [
+            {"id": "1", "properties": {}},
+            {"id": "2", "properties": {}},
+            {"id": "11", "properties": {"pipeline": "21596025", "dealstage": "52016153", "contract_start_date": "2027-01-01"}}
+        ]}),
+        p => panic!("想定外: {p}"),
+    };
+    Json(v).into_response()
+}
+
+#[tokio::test]
+async fn 同じ会社の取引は_全部読めたものだけ確かめたとみなす() {
+    let base = spawn(Router::new().fallback(company_fake)).await;
+    let options = ClientOptions {
+        max_retries: 0,
+        ..Default::default()
+    };
+    let client = HubSpotClient::new("fake-key".into(), &base, options).unwrap();
+    let ids = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let mut stats = Default::default();
+    let got = super::read::company_deals(&client, &ids(&["1", "2", "3"]), &mut stats)
+        .await
+        .unwrap();
+    let others: Vec<&str> = got["1"]
+        .as_ref()
+        .expect("全部読めた")
+        .iter()
+        .map(|d| d.id.as_str())
+        .collect();
+    assert_eq!(others, ["11"]);
+    assert!(got["2"].is_none());
+    assert!(got["3"].is_none());
+    assert_eq!(stats.searches, 0);
+    // 関連の読み取りの失敗は、呼んだ側が次の周回でやり直す
+    assert!(
+        super::read::company_deals(&client, &ids(&["9"]), &mut stats)
+            .await
+            .is_err()
+    );
+}
+
+/// 今のステージを全部読む決まりは、範囲より前に始まった取引の件数を画面に出す (Search で数えない)
+#[tokio::test]
+async fn 範囲より前の未実施の商談は件数を画面に出す() {
+    let deal = |id: &str, entered: &str| {
+        json!({"id": id, "properties": {
+            "dealname": format!("架空取引{id}"), "pipeline": "753186575", "dealstage": "1330563334",
+            "hs_v2_date_entered_current_stage": entered, "hubspot_owner_id": "101"
+        }})
+    };
+    let (client, _st) = start_fake(Fake {
+        results: vec![
+            ("1330563334".into(), deal("70", "2026-12-01T03:00:00Z")),
+            ("1330563334".into(), deal("71", "2026-08-01T03:00:00Z")),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let flow = Arc::new(FlowState::new(true));
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = r.id == "J09b";
+    }
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |_| true);
+    assert_eq!(r.tasks.len(), 1);
+    assert_eq!(r.tasks[0].count, Some(1));
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("90 日より前から止まっている取引が 1 件")),
+        "{:?}",
+        r.problems
+    );
+}
+
 #[test]
 fn 範囲の外はsearchに入れられる条件だけの決まりで数える() {
     let cfg = config();
@@ -1259,7 +1361,7 @@ fn 範囲の外はsearchに入れられる条件だけの決まりで数える()
         .map(|r| r.rule.id.as_str())
         .collect();
     // 消えるはずの取引まで数えてしまう決まり (架電・同じ会社・同じ値・チーム・日付の条件) は数えない
-    for id in ["J03", "J06", "J07", "J11", "J18", "J25"] {
+    for id in ["J03", "J06", "J07", "J08c", "J09b", "J11", "J18", "J25"] {
         assert!(!counted.contains(&id), "{id}: {counted:?}");
     }
     for id in ["J10", "J15", "J17", "J19", "J21", "J22"] {

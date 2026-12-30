@@ -1014,11 +1014,8 @@ async fn sales_front(c: &mut Chain) {
     c.done("J06c");
     let before = [("J07", "fs1", "2027-04-22")];
     c.step("商談の前日", "2027-04-22T10:00", &before).await;
-    // 確かめた記録を入れなければ、当日まで残る
+    // 確かめた記録を入れなければ、商談メモが付くまで残る (D121)
     c.step("商談の当日", "2027-04-23T10:00", &before).await;
-    c.record(FS_DEAL, "meeting_confirmed", "", "2027-04-23")
-        .await;
-    c.step("当日に確かめた", "2027-04-23T11:00", &[]).await;
     meeting_note(c, FS_DEAL);
     let t = "2027-04-23T16:00";
     c.step("商談メモが付いた", t, &[("J08b", "fs1", "2027-04-23")])

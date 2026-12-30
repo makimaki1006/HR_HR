@@ -251,6 +251,8 @@ pub struct RuleOutput {
     pub out_of_range: usize,
     /// 始まりの日時が読めなかった件数
     pub missing_start: usize,
+    /// 次の契約があるかを確かめられず、出さなかった件数 (`no_next_contract`)
+    pub unverified: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -426,7 +428,7 @@ fn time_conditions_hold(
         Condition::NoNextContract {
             pipelines,
             not_stage_ids,
-        } => !has_next_contract(r, pipelines, not_stage_ids),
+        } => has_next_contract(r, pipelines, not_stage_ids) == Some(false),
         Condition::NoBookingDeal => r.prop(BOOKING_DEAL) == Some("no"),
         Condition::NoteOnStartDay => r.prop(NOTE_ON_START_DAY) == Some("yes"),
         _ => true,
@@ -439,29 +441,38 @@ fn contract_start(r: &FlowRecord) -> Option<NaiveDate> {
         .map(|t| t.date_naive())
 }
 
-/// 同じ会社・同じ契約開始日の計上の取引のうち、一番新しいものがキャンセルか
-/// (計上を直すために一度キャンセルして作り直した契約は、キャンセルとみなさない)
+/// 同じ会社・同じ契約開始日の計上の取引のうち、一番新しいものがキャンセルで、キャンセルの数がそのほかの計上の数以上か。
+/// キャンセルは、元の計上を残したまま別の取引で足される。計上し直した契約と、同じ日に始まる契約がほかに続いている会社は、
+/// キャンセルとみなさない (どの契約のキャンセルかは分からないので、出しておく)
 fn cancelled(r: &FlowRecord, pipeline: &str, stage_ids: &[String]) -> bool {
     let (Some(deals), Some(start)) = (&r.company_deals, contract_start(r)) else {
         return false;
     };
-    deals
+    let same: Vec<_> = deals
         .iter()
         .filter(|d| d.pipeline == pipeline && d.contract_start == Some(start))
-        .max_by_key(|d| (d.created_ms, d.id.parse::<u64>().unwrap_or(0)))
-        .is_some_and(|d| stage_ids.contains(&d.stage))
+        .collect();
+    let off = |d: &CompanyDeal| stage_ids.contains(&d.stage);
+    let n = same.iter().filter(|d| off(d)).count();
+    n * 2 >= same.len()
+        && same
+            .iter()
+            .max_by_key(|d| (d.created_ms, d.id.parse::<u64>().unwrap_or(0)))
+            .is_some_and(|d| off(d))
 }
 
-/// 同じ会社に、この契約より後に始まる取引があるか
-fn has_next_contract(r: &FlowRecord, pipelines: &[String], not_stage_ids: &[String]) -> bool {
-    let (Some(deals), Some(start)) = (&r.company_deals, contract_start(r)) else {
-        return false;
-    };
-    deals.iter().any(|d| {
+/// 同じ会社に、この契約より後に始まる取引があるか。同じ会社の取引か契約開始日が分からなければ None
+fn has_next_contract(
+    r: &FlowRecord,
+    pipelines: &[String],
+    not_stage_ids: &[String],
+) -> Option<bool> {
+    let (deals, start) = (r.company_deals.as_ref()?, contract_start(r)?);
+    Some(deals.iter().any(|d| {
         pipelines.contains(&d.pipeline)
             && !not_stage_ids.contains(&d.stage)
             && d.contract_start.is_some_and(|s| s > start)
-    })
+    }))
 }
 
 /// [`Condition::NoBookingDeal`] の答えを読み取り側が記録に入れる所 (HubSpot の項目ではない)。
@@ -839,7 +850,18 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             continue;
         }
         let visible = visible_from(rule, start_day, ctx);
-        if today < visible || !time_conditions_hold(rule, r, start, ctx) {
+        if today < visible {
+            continue;
+        }
+        let unknown_next = rule.rule.conditions.iter().any(|c| {
+            matches!(c, Condition::NoNextContract { pipelines, not_stage_ids }
+                if has_next_contract(r, pipelines, not_stage_ids).is_none())
+        });
+        if unknown_next {
+            out.unverified += 1;
+            continue;
+        }
+        if !time_conditions_hold(rule, r, start, ctx) {
             continue;
         }
         if let Some(agg) = rule.rule.aggregate {

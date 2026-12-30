@@ -995,7 +995,7 @@ pub async fn company_deals(
     client: &HubSpotClient,
     ids: &[String],
     stats: &mut ReadStats,
-) -> Result<HashMap<String, std::sync::Arc<Vec<CompanyDeal>>>, HubSpotError> {
+) -> Result<HashMap<String, Option<std::sync::Arc<Vec<CompanyDeal>>>>, HubSpotError> {
     let uniq = |it: Vec<String>| -> Vec<String> {
         it.into_iter()
             .collect::<BTreeSet<_>>()
@@ -1044,17 +1044,18 @@ pub async fn company_deals(
     Ok(ids
         .iter()
         .map(|id| {
-            let list: BTreeMap<&str, CompanyDeal> = companies
-                .get(id)
-                .into_iter()
-                .flatten()
-                .flat_map(|c| deals_of.get(c).into_iter().flatten())
-                .filter(|d| *d != id)
-                .filter_map(|d| read.get(d).map(|r| (d.as_str(), r.clone())))
-                .collect();
+            // 会社が付いていない・返らなかった取引がある: 確かめられない
+            let list: Option<BTreeMap<&str, CompanyDeal>> =
+                companies.get(id).filter(|c| !c.is_empty()).and_then(|c| {
+                    c.iter()
+                        .flat_map(|c| deals_of.get(c).into_iter().flatten())
+                        .filter(|d| *d != id)
+                        .map(|d| read.get(d).map(|r| (d.as_str(), r.clone())))
+                        .collect()
+                });
             (
                 id.clone(),
-                std::sync::Arc::new(list.into_values().collect()),
+                list.map(|l| std::sync::Arc::new(l.into_values().collect())),
             )
         })
         .collect())
