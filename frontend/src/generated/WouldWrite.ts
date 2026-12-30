@@ -25,6 +25,6 @@ from: string | null, to: string,
  */
 from_text: string | null, to_text: string | null, 
 /**
- * `dealstage` のときだけ: 移す先のパイプライン
+ * `dealstage` のときだけ: 移す先のパイプライン (今のステージは `from` に入れる。再送のときも比べる)
  */
 pipeline_id: string | null, };
