@@ -704,27 +704,26 @@ async fn csrf(request: axum::extract::Request, next: axum::middleware::Next) -> 
     next.run(request).await
 }
 
-async fn read(
-    State(state): State<Arc<AppState>>,
-    Extension(access): Extension<Access>,
-    session: Session,
-    Query(query): Query<OwnerQuery>,
-) -> Result<impl IntoResponse, ReadError> {
-    let email = authorized_user(&state, &access, &session).await?;
-    require_tester_or_admin(&state, &session).await?;
-    query.validate()?;
-    let service = listings::service(&access)?;
-    let (settings, settings_problems) = settings();
-    let view = owner_todo::work_view(service).await;
-    let Some(snapshot) = view.snapshot.filter(|s| s.complete) else {
-        return Ok((
-            [(header::CACHE_CONTROL, "private, no-store")],
-            Json(json!({
-                "status": if view.failed { "failed" } else { "preparing" },
-                "writes_enabled": writes_enabled(),
-            })),
-        ));
-    };
+/// 1 回の見直しの計算の結果。
+struct Computed {
+    /// シートのデータの日。
+    day: Option<chrono::NaiveDate>,
+    /// 接触の記録を読めているか（読めていない間は、接触と MTG の理由が付かない）。
+    contacts_known: bool,
+    zoom_status: &'static str,
+    zoom_last_success_at: Option<String>,
+    drops: Arc<ProactiveResponse>,
+    groups: Vec<ReviewGroup>,
+}
+
+/// 理由のある案件を担当ごとに束ねる。画面と、朝の知らせの月曜の件数（[`flagged`]）が同じ計算を使う。
+async fn compute(
+    service: &JobReadService,
+    snapshot: &Arc<owner_todo::Snapshot>,
+    field: &str,
+    owner: Option<&str>,
+    settings: &Settings,
+) -> Result<Computed, ReadError> {
     let cq = crate::handlers::call_quality::routes::cq_state()
         .map_err(|_| ReadError(StatusCode::SERVICE_UNAVAILABLE, "consulting_unavailable"))?;
     // コンサルKPI と同じシートを読むので「見ている」に数える（案件管理のアラート案件と同じ）。
@@ -751,13 +750,11 @@ async fn read(
     let drops = proactive::current(service).await;
     let drop_texts = drops_of(&drops);
     let few_texts = few_of(&drops);
-    let (owner, notice) = snapshot.selection(&query, &email);
-    let field = query.field();
     let candidates: Vec<Candidate> = rows
         .iter()
         .filter(|row| {
             let id = row["deal_id"].as_str().unwrap_or_default();
-            snapshot.matches(id, field, owner.as_deref())
+            snapshot.matches(id, field, owner)
                 // 終わったステージ（解約済み・継続済み）は「やること」と同じように外す
                 // （シートの稼働中の印は、解約済みに移した当日まだ残ることがある）。
                 && !snapshot.deals.get(id).is_some_and(|d| {
@@ -779,7 +776,90 @@ async fn read(
             )
         })
         .collect();
-    let groups = review(candidates, &settings);
+    let groups = review(candidates, settings);
+    Ok(Computed {
+        day,
+        contacts_known: mtg_known,
+        zoom_status,
+        zoom_last_success_at,
+        drops,
+        groups,
+    })
+}
+
+/// 理由のある案件（全員分）。朝の知らせが月曜に件数だけを出すのに使う（2-1）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Flagged {
+    pub(super) deal_ids: Vec<String>,
+    /// まだ読めていなくて、数に入っていない理由（「応募の減り方」など）。
+    pub(super) missing: Vec<&'static str>,
+}
+
+/// 画面の「全員」と同じ数え方。取引の一覧の準備中・シートを読めないときは `Err`。
+pub(super) async fn flagged(service: &JobReadService) -> Result<Flagged, ReadError> {
+    let snapshot = owner_todo::view(service)
+        .await
+        .snapshot
+        .filter(|s| s.complete)
+        .ok_or(ReadError(StatusCode::SERVICE_UNAVAILABLE, "preparing"))?;
+    let (settings, _) = settings();
+    let everyone = OwnerQuery::default();
+    let got = compute(service, &snapshot, everyone.field(), None, &settings).await?;
+    let mut missing = Vec::new();
+    if !got.contacts_known {
+        missing.push("接触と MTG の記録");
+    }
+    if got.drops.status != ProactiveStatus::Ready {
+        missing.push("応募の減り方");
+    }
+    Ok(Flagged {
+        deal_ids: got
+            .groups
+            .into_iter()
+            .flat_map(|g| g.rows)
+            .map(|r| r.deal_id)
+            .collect(),
+        missing,
+    })
+}
+
+async fn read(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    session: Session,
+    Query(query): Query<OwnerQuery>,
+) -> Result<impl IntoResponse, ReadError> {
+    let email = authorized_user(&state, &access, &session).await?;
+    require_tester_or_admin(&state, &session).await?;
+    query.validate()?;
+    let service = listings::service(&access)?;
+    let (settings, settings_problems) = settings();
+    let view = owner_todo::work_view(service).await;
+    let Some(snapshot) = view.snapshot.filter(|s| s.complete) else {
+        return Ok((
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(json!({
+                "status": if view.failed { "failed" } else { "preparing" },
+                "writes_enabled": writes_enabled(),
+            })),
+        ));
+    };
+    let (owner, notice) = snapshot.selection(&query, &email);
+    let Computed {
+        day,
+        zoom_status,
+        zoom_last_success_at,
+        drops,
+        groups,
+        ..
+    } = compute(
+        service,
+        &snapshot,
+        query.field(),
+        owner.as_deref(),
+        &settings,
+    )
+    .await?;
     let mut problems: Vec<String> = settings_problems;
     if let Some(notice) = notice {
         problems.push(notice.to_owned());

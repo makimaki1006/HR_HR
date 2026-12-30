@@ -250,6 +250,8 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
         due_on: due.format("%Y-%m-%d").to_string(),
         overdue_days: ctx.cal.between(due, ctx.today),
         count: None,
+        carried_count: None,
+        meeting_on: None,
         // 「済み」は人が押す
         can_mark_done: true,
         hubspot_url: crate::hubspot::deep_link::record_url(

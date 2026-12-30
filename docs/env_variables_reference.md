@@ -215,7 +215,7 @@ cargo run
 | `GOOGLE_OIDC_CLIENT_ID` / `_CLIENT_SECRET` / `_REDIRECT_URL` / `_HOSTED_DOMAIN` | Google ログイン (§2c、sync:false) |
 | `HUBSPOT_ACCESS_TOKEN` | HubSpot CRM API 読み取り (§2d、sync:false) |
 
-⚠ Docker Build Argument: `GITHUB_TOKEN` (download_db.sh のレート制限回避)
+ビルドに `GITHUB_TOKEN` は要らない (2026-12-30 に `Dockerfile` から外した。DB は公開の Release から URL で取る)
 
 ---
 

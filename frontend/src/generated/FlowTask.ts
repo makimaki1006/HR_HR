@@ -55,9 +55,18 @@ due_on: string,
  */
 overdue_days: number, 
 /**
- * 集計の決まり (J03・J04) の件数
+ * 集計の決まり (J03・J04・J11) の件数。`tasks` の行は動かし始める日 (`go_live_date`) 以降に
+ * 新しく始まった分、`carried` の行は前から残っている分
  */
-count: number | null, can_mark_done: boolean, 
+count: number | null, 
+/**
+ * 集計の決まりで、同じ担当 (取り込み) の前から残っている分の件数 (無ければ 0)。1 件ずつの行は null
+ */
+carried_count: number | null, 
+/**
+ * 商談の日 (YYYY-MM-DD、JST)。決まりが商談の日を読んでいる 1 件ずつの行だけ。無ければ欄ごと省く
+ */
+meeting_on?: string, can_mark_done: boolean, 
 /**
  * HubSpot で開く (portal ID とオブジェクト ID から作る。対象が 1 件に決まらないときは一覧)
  */

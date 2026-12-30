@@ -48,3 +48,45 @@
 .flow-draft-toggle { margin-top: 6px; }
 .flow-table .flow-draft-row > td { padding: 0 0 12px; }
 .flow-draft-slot { position: sticky; left: 0; box-sizing: border-box; width: 100cqw; }
+
+/* 動かし始める前から残っているもの（期限を過ぎた数に入れない。控えめに出す） */
+.flow-carried {
+  margin-top: 24px;
+}
+.flow-carried-head {
+  font-size: 15px;
+  margin: 0 0 4px;
+}
+.flow-carried-lead {
+  margin: 0 0 8px;
+  color: var(--jc-muted, #555);
+  font-size: 13px;
+}
+
+/* 土台の止まりの見張り（2-14、管理者だけ） */
+.flow-watch { margin-top: 28px; }
+.flow-watch-title { font-size: 15px; margin: 0 0 6px; }
+.flow-watch tr[data-state="stopped"] td:first-child,
+.flow-watch tr[data-state="quota_out"] td:first-child,
+.flow-watch tr[data-state="failed"] td:first-child { font-weight: 700; }
+/* 同じ人・同じ番号の行が多いときの 1 行（開くと、すぐ下に 1 件ずつ並ぶ） */
+.flow-fold > * { background: #f7fafc; }
+.flow-table .flow-row-in-fold > th { padding-left: 28px; }
+
+/* 狭い画面では横に送る表をやめ、やることの下に項目を並べる（この画面の一覧だけ） */
+@media (max-width: 640px) {
+  .flow-body { padding: 12px 12px 40px; }
+  .flow-group { padding: 10px 12px; }
+  .flow-task-table, .flow-task-table > tbody, .flow-task-table > tbody > tr,
+  .flow-task-table > tbody > tr > th, .flow-task-table > tbody > tr > td { display: block; }
+  .flow-task-table > thead { display: none; }
+  .flow-task-table > tbody > .flow-row { padding: 10px 8px 12px 12px; border-bottom: 1px solid #e6edf2; }
+  .flow-task-table > tbody > .flow-row > th, .flow-task-table > tbody > .flow-row > td { padding: 2px 0; border-bottom: 0; box-shadow: none; text-align: left; overflow-wrap: anywhere; }
+  .flow-task-table > tbody > .flow-row > td[data-label]::before { content: attr(data-label) "："; color: var(--jc-muted); font-size: 12px; }
+  .flow-task-table > tbody > .flow-row > .flow-cell-none { display: none; }
+  .flow-task-table > tbody > .flow-row-overdue { box-shadow: inset 4px 0 #d55e00; }
+  .flow-task-table > tbody > .flow-row-today { box-shadow: inset 4px 0 #e69f00; }
+  .flow-task-table > tbody > .flow-row-in-fold { padding-left: 28px; }
+  .flow-task-table > tbody > .flow-fold { background: #f7fafc; }
+  .flow-task-table .flow-links { flex-direction: row; flex-wrap: wrap; gap: 4px 16px; }
+}

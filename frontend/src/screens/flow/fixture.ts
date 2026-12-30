@@ -64,6 +64,7 @@ function deal(today: string, row: DealRow): FlowTask {
     due_on: shiftDay(today, row.dueInDays),
     overdue_days: row.overdueDays,
     count: row.count ?? null,
+    carried_count: null,
     can_mark_done: row.canMarkDone ?? false,
     // ポータル ID 0 は架空（実在しない）。
     hubspot_url: `https://app.hubspot.com/contacts/0/record/0-3/${row.id}`,
@@ -107,6 +108,7 @@ export function buildFixtureResponse(today: string = todayJst()): FlowTasksRespo
     due_on: shiftDay(today, 0),
     overdue_days: 0,
     count: null,
+    carried_count: null,
     can_mark_done: false,
     hubspot_url: "https://app.hubspot.com/contacts/0/record/0-421/900006",
     app_url: "/app/crm?view=applicant",
@@ -253,10 +255,12 @@ export function buildFixtureResponse(today: string = todayJst()): FlowTasksRespo
     enabled: true,
     problems: [],
     tasks,
+    carried: [],
+    unread_rules: 0,
   };
 }
 
 /** 「やること 0 件」の見本（読めたが 1 件も無い）。 */
 export function buildEmptyResponse(today: string = todayJst()): FlowTasksResponse {
-  return { as_of: at(today, "09:15"), stale: false, enabled: true, problems: [], tasks: [] };
+  return { as_of: at(today, "09:15"), stale: false, enabled: true, problems: [], tasks: [], carried: [], unread_rules: 0 };
 }

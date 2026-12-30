@@ -11,9 +11,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{Duration, NaiveDate, TimeZone};
 use serde_json::{json, Value};
 
-use super::detect::{jst, parse_hubspot_time, BusinessCalendar, FlowRecord, OwnerInfo};
+use super::detect::{
+    jst, parse_hubspot_time, BusinessCalendar, CompanyDeal, FlowRecord, OwnerInfo,
+};
 use super::rules::{
-    Condition, DateSource, ObjectKind, PipelineDef, Pipelines, ResolvedRule, RuleKind,
+    Condition, DateSource, ObjectKind, ObjectProperties, PipelineDef, Pipelines, ResolvedRule,
+    RuleKind, CONTRACT_START, CURRENT_STAGE_ENTERED,
 };
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
@@ -88,6 +91,38 @@ pub async fn read_pipelines(
         deals: pipeline_defs(&deals)?,
         applicants: pipeline_defs(&apps)?,
     })
+}
+
+/// 取引と応募にある項目の名前 (2 回)。決まりが使う項目が HubSpot にあるかを見るため
+pub async fn read_properties(
+    client: &HubSpotClient,
+    stats: &mut ReadStats,
+) -> Result<ObjectProperties, HubSpotError> {
+    stats.other_calls += 2;
+    let (deals, apps) = tokio::try_join!(
+        raw_get(client, "/crm/v3/properties/deals"),
+        raw_get(client, "/crm/v3/properties/0-421")
+    )?;
+    Ok(ObjectProperties {
+        deals: property_names(&deals)?,
+        applicants: property_names(&apps)?,
+    })
+}
+
+fn property_names(v: &Value) -> Result<BTreeSet<String>, HubSpotError> {
+    let results = v
+        .get("results")
+        .and_then(Value::as_array)
+        .ok_or_else(|| HubSpotError::Decode("properties without results".into()))?;
+    let names: BTreeSet<String> = results
+        .iter()
+        .map(|p| text(p, "name"))
+        .filter(|n| !n.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Err(HubSpotError::Decode("properties without names".into()));
+    }
+    Ok(names)
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -348,8 +383,8 @@ pub fn plan(
     let (mut lo_ms, mut hi_ms) = (day_start_ms(lo), day_end_ms(hi));
     let mut source = rule.rule.date_source()?;
     let mut fallback = rule.rule.start_fallback_property.as_ref();
-    // 元の日が HR_HR 側の記録: 日付では絞れないので、今そのステージにいる取引を全部読み、判定で記録の日を見る
-    if rule.record_dated() {
+    // 元の日が HR_HR 側の記録・次の予定: 日付では絞れないので、今そのステージにいる取引を全部読み、判定で日を見る
+    if rule.reads_whole_stage() {
         if out_of_range {
             return None;
         }
@@ -358,14 +393,17 @@ pub fn plan(
         lo_ms = day_start_ms(NaiveDate::from_ymd_opt(2000, 1, 1)?);
         hi_ms = day_end_ms(today);
     }
+    // 今のステージに入った日: 今いる所 (ステージ IN) と、今のステージに入った日の項目の窓のまとまり 1 つ。
+    // ステージごとの `hs_v2_date_entered_<ステージ>` は無いステージがあり、検索ごと断られるので使わない
     let stage_groups = || {
-        stages_of(rule, pipelines)
-            .into_iter()
-            .map(|s| GroupSpec {
-                extra: vec![f(o.stage_property(), "EQ", s.clone())],
-                time_prop: format!("hs_v2_date_entered_{s}"),
-            })
-            .collect::<Vec<_>>()
+        let stages = stages_of(rule, pipelines);
+        if stages.is_empty() {
+            return Vec::new();
+        }
+        vec![GroupSpec {
+            extra: vec![f_values(o.stage_property(), "IN", stages)],
+            time_prop: CURRENT_STAGE_ENTERED.to_string(),
+        }]
     };
     let searches = match (&source, fallback) {
         // ステージに入った時刻 (無ければ項目): ステージごとのまとまりに、項目の窓のまとまりを OR で足す。
@@ -399,6 +437,8 @@ pub fn plan(
             }
             chunk(b, groups)
         }
+        // 上で、今のステージに入った日に直してある
+        (DateSource::NextAction { .. }, _) => return None,
         // ステージに入った時刻: ステージごとのまとまり
         (DateSource::CurrentStageEntered, None) => {
             let groups = stage_groups();
@@ -478,7 +518,9 @@ fn record_of(rule: &ResolvedRule, r: &Value) -> Option<FlowRecord> {
         stage: get(o.stage_property()),
         props,
         newer_company_deal: None,
+        company_deals: None,
         weight: None,
+        key_suffix: String::new(),
     })
 }
 
@@ -623,7 +665,143 @@ pub async fn read_rule(
             ));
         }
     }
+    if rule
+        .rule
+        .conditions
+        .iter()
+        .any(|c| matches!(c, Condition::NoBookingDeal))
+        && !out.records.is_empty()
+    {
+        // 確かめられなければ読み取りごと失敗にする (前に読めた結果を残し、次の周回でやり直す)。
+        // 確かめないまま「計上の取引が無い」にすると、間違った行が出る
+        mark_booking_deals(client, &mut out.records, stats).await?;
+    }
+    if rule
+        .rule
+        .conditions
+        .iter()
+        .any(|c| matches!(c, Condition::NoteOnStartDay))
+        && !out.records.is_empty()
+    {
+        // 読めなければ読み取りごと失敗にする (行を出さず、次の周回でやり直す)
+        mark_notes_on_start_day(client, rule, &mut out.records, today, cal, stats).await?;
+    }
     Ok(out)
+}
+
+/// 始まりの日が今日の取引だけ、関連するメモを読み、今日 (日本時間) 作られたメモがあるかを記録に入れる
+/// ([`Condition::NoteOnStartDay`])。関連の読み取り 1 回 (500 件ごと) とメモの読み取り 1 回 (100 件ごと)。
+/// 始まりの日が今日でない取引は読まない (その日にしか出ない決まりに使う)
+async fn mark_notes_on_start_day(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    records: &mut [FlowRecord],
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+    stats: &mut ReadStats,
+) -> Result<(), HubSpotError> {
+    let ids: Vec<String> = records
+        .iter()
+        .filter(|r| {
+            super::detect::start_with(rule, r, cal)
+                .is_some_and(|s| s.with_timezone(&jst()).date_naive() == today)
+        })
+        .map(|r| r.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    stats.other_calls += ids.len().div_ceil(500) as u32;
+    let linked = client
+        .batch_association_ids_complete("deals", "notes", &ids)
+        .await?;
+    let notes: Vec<String> = linked
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut made_today: std::collections::HashSet<String> = Default::default();
+    if !notes.is_empty() {
+        stats.other_calls += notes.len().div_ceil(100) as u32;
+        for n in client
+            .batch_read("notes", &notes, &["hs_createdate"])
+            .await?
+        {
+            let day = n
+                .properties
+                .get("hs_createdate")
+                .and_then(|v| v.as_deref())
+                .and_then(parse_hubspot_time)
+                .map(|t| t.with_timezone(&jst()).date_naive());
+            if day == Some(today) {
+                made_today.insert(n.id);
+            }
+        }
+    }
+    for r in records.iter_mut().filter(|r| ids.contains(&r.id)) {
+        let has = linked
+            .get(&r.id)
+            .into_iter()
+            .flatten()
+            .any(|n| made_today.contains(n));
+        r.props.insert(
+            super::detect::NOTE_ON_START_DAY.into(),
+            if has { "yes" } else { "no" }.into(),
+        );
+    }
+    Ok(())
+}
+
+/// 取引に関連する取引に、計上のパイプラインの取引があるかを記録に入れる ([`Condition::NoBookingDeal`])。
+/// 1 件でも確かめられなければ失敗を返す。
+/// 関連の読み取り 1 回 (500 件ごと) と、関連の取引のパイプラインの読み取り 1 回 (100 件ごと)
+async fn mark_booking_deals(
+    client: &HubSpotClient,
+    records: &mut [FlowRecord],
+    stats: &mut ReadStats,
+) -> Result<(), HubSpotError> {
+    let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
+    stats.other_calls += ids.len().div_ceil(500) as u32;
+    // 一部の取引だけ読めなかったときも失敗にする (読めなかった取引を「無い」にしない)
+    let linked = client
+        .batch_association_ids_complete("deals", "deals", &ids)
+        .await?;
+    let others: Vec<String> = linked
+        .values()
+        .flatten()
+        .filter(|d| !ids.contains(d))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut booking: std::collections::HashSet<String> = Default::default();
+    if !others.is_empty() {
+        stats.other_calls += others.len().div_ceil(100) as u32;
+        for r in client.batch_read("deals", &others, &["pipeline"]).await? {
+            let pipeline = r
+                .properties
+                .get("pipeline")
+                .and_then(|v| v.as_deref())
+                .unwrap_or("");
+            if super::drafts::booking_missing::is_accounting(pipeline) {
+                booking.insert(r.id);
+            }
+        }
+    }
+    for r in records.iter_mut() {
+        let has = linked
+            .get(&r.id)
+            .into_iter()
+            .flatten()
+            .any(|d| booking.contains(d));
+        r.props.insert(
+            super::detect::BOOKING_DEAL.into(),
+            if has { "yes" } else { "no" }.into(),
+        );
+    }
+    Ok(())
 }
 
 /// 範囲より前の件数 (Search の total だけ。条件のうち Search で書けないものは見ないので、目安)
@@ -672,50 +850,81 @@ pub async fn count_for_owner(
     default_lookback: u32,
     owner_property: &str,
     owner_id: &str,
+    split: Option<NaiveDate>,
     stats: &mut ReadStats,
-) -> Result<Option<FlowRecord>, HubSpotError> {
+) -> Result<Vec<FlowRecord>, HubSpotError> {
     let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let object = rule.rule.object.api_name();
     let props = rule.properties();
-    let mut n: u64 = 0;
-    let mut first: Option<(i64, FlowRecord)> = None;
+    // 境目 (期限が動かし始める日以降になる最初の始まりの日。[`super::detect::carry_split_day`]) が窓の中にあれば、
+    // それより後に始まった分を別に数える (前から残っている分と分けるため)
+    let split_ms = split
+        .map(day_start_ms)
+        .filter(|g| *g > p.lo_ms && *g <= p.hi_ms);
+    let mut all = Count::default();
+    let mut fresh = Count::default();
     for sp in &p.searches {
         for g in &sp.groups {
             let mut one = SearchPlan {
                 base: sp.base.clone(),
                 groups: vec![g.clone()],
             };
+            // 担当を名指しするので「担当が空でない」は要らない (HubSpot の条件は 1 まとまり 6 個まで)
+            one.base
+                .retain(|x| x["propertyName"] != owner_property || x["operator"] != "HAS_PROPERTY");
             one.base.push(f(owner_property, "EQ", owner_id));
-            let mut b = body(&one, p.lo_ms, p.hi_ms, &props, 1, None);
-            // 一番早い始まりの 1 件を返させる (期限はそこから数える)
-            b["sorts"] = json!([{ "propertyName": g.time_prop, "direction": "ASCENDING" }]);
-            stats.searches += 1;
-            let v = client.search(object, b).await?;
-            n += total_of(&v);
-            let r = v
-                .get("results")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(|r| record_of(rule, r));
-            if let Some(r) = r {
-                let t = r
-                    .props
-                    .get(&g.time_prop)
-                    .and_then(|s| parse_hubspot_time(s))
-                    .map(|t| t.timestamp_millis())
-                    .unwrap_or(i64::MAX);
-                if first.as_ref().is_none_or(|(ft, _)| t < *ft) {
-                    first = Some((t, r));
+            for (lo, into) in [(Some(p.lo_ms), &mut all), (split_ms, &mut fresh)] {
+                let Some(lo) = lo else { continue };
+                let mut b = body(&one, lo, p.hi_ms, &props, 1, None);
+                // 一番早い始まりの 1 件を返させる (期限はそこから数える)
+                b["sorts"] = json!([{ "propertyName": g.time_prop, "direction": "ASCENDING" }]);
+                stats.searches += 1;
+                let v = client.search(object, b).await?;
+                into.n += total_of(&v);
+                let r = v
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(|r| record_of(rule, r));
+                if let Some(r) = r {
+                    let t = r
+                        .props
+                        .get(&g.time_prop)
+                        .and_then(|s| parse_hubspot_time(s))
+                        .map(|t| t.timestamp_millis())
+                        .unwrap_or(i64::MAX);
+                    if into.first.as_ref().is_none_or(|(ft, _)| t < *ft) {
+                        into.first = Some((t, r));
+                    }
                 }
             }
         }
     }
-    Ok(first.filter(|_| n > 0).map(|(_, mut r)| {
-        r.weight = Some(n.min(u32::MAX as u64) as u32);
-        r
-    }))
+    let weigh = |c: Count, n: u64| {
+        c.first.filter(|_| n > 0).map(|(_, mut r)| {
+            r.weight = Some(n.min(u32::MAX as u64) as u32);
+            r
+        })
+    };
+    if split_ms.is_none() {
+        let n = all.n;
+        return Ok(weigh(all, n).into_iter().collect());
+    }
+    // 一番早い 1 件 (前から残っている分の代表) と、新しく始まった分の一番早い 1 件
+    let older = all.n.saturating_sub(fresh.n);
+    let fresh_n = fresh.n;
+    Ok(weigh(all, older)
+        .into_iter()
+        .chain(weigh(fresh, fresh_n))
+        .collect())
+}
+
+#[derive(Default)]
+struct Count {
+    n: u64,
+    first: Option<(i64, FlowRecord)>,
 }
 
 /// 解約の取引の会社に、解約 (今のステージに入った時刻) より後に作られた別の取引があるか
@@ -769,7 +978,7 @@ async fn mark_newer_company_deals(
     for r in records.iter_mut() {
         let churned = r
             .props
-            .get(&format!("hs_v2_date_entered_{}", r.stage))
+            .get(CURRENT_STAGE_ENTERED)
             .and_then(|s| parse_hubspot_time(s))
             .map(|t| t.timestamp_millis());
         let Some(churned) = churned else { continue };
@@ -783,6 +992,77 @@ async fn mark_newer_company_deals(
         r.newer_company_deal = Some(newer);
     }
     Ok(())
+}
+
+/// 取引ごとの、同じ会社のほかの取引 (キャンセル・次の契約を見るため)。会社が無い取引は空の一覧
+pub async fn company_deals(
+    client: &HubSpotClient,
+    ids: &[String],
+    stats: &mut ReadStats,
+) -> Result<HashMap<String, Option<std::sync::Arc<Vec<CompanyDeal>>>>, HubSpotError> {
+    let uniq = |it: Vec<String>| -> Vec<String> {
+        it.into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    stats.other_calls += ids.len().div_ceil(500) as u32;
+    let companies = client
+        .batch_association_ids_complete("deals", "companies", ids)
+        .await?;
+    let all_companies = uniq(companies.values().flatten().cloned().collect());
+    let deals_of = if all_companies.is_empty() {
+        HashMap::new()
+    } else {
+        stats.other_calls += all_companies.len().div_ceil(500) as u32;
+        client
+            .batch_association_ids_complete("companies", "deals", &all_companies)
+            .await?
+    };
+    let others = uniq(deals_of.values().flatten().cloned().collect());
+    let mut read: HashMap<String, CompanyDeal> = HashMap::new();
+    if !others.is_empty() {
+        stats.other_calls += others.len().div_ceil(100) as u32;
+        let props = ["pipeline", "dealstage", "createdate", CONTRACT_START];
+        for r in client.batch_read("deals", &others, &props).await? {
+            let get = |k: &str| {
+                r.properties
+                    .get(k)
+                    .and_then(|v| v.as_deref())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            let deal = CompanyDeal {
+                id: r.id.clone(),
+                pipeline: get("pipeline"),
+                stage: get("dealstage"),
+                created_ms: parse_hubspot_time(&get("createdate"))
+                    .map(|t| t.timestamp_millis())
+                    .unwrap_or(0),
+                contract_start: parse_hubspot_time(&get(CONTRACT_START)).map(|t| t.date_naive()),
+            };
+            read.insert(r.id, deal);
+        }
+    }
+    Ok(ids
+        .iter()
+        .map(|id| {
+            // 会社が付いていない・返らなかった取引がある: 確かめられない
+            let list: Option<BTreeMap<&str, CompanyDeal>> =
+                companies.get(id).filter(|c| !c.is_empty()).and_then(|c| {
+                    c.iter()
+                        .flat_map(|c| deals_of.get(c).into_iter().flatten())
+                        .filter(|d| *d != id)
+                        .map(|d| read.get(d).map(|r| (d.as_str(), r.clone())))
+                        .collect()
+                });
+            (
+                id.clone(),
+                list.map(|l| std::sync::Arc::new(l.into_values().collect())),
+            )
+        })
+        .collect())
 }
 
 /// 求人ごとの記録が、対象の求人の全部にそろっている取引。

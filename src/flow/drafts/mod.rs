@@ -73,9 +73,16 @@ pub mod handover;
 
 // 2-8 担当決定の知らせ
 pub mod cs_assigned;
+pub mod first_meeting;
 
 // 2-9 掲載の状態
 pub mod listing_status;
+
+// 6-2 コンサル側の抜け (顧客あての便り・掲載 0 件・MTG のまとめ)
+mod cs_facts;
+pub mod mtg_summary;
+pub mod no_live_listing;
+pub mod quiet_week;
 
 // 2-10 応募者の報告
 pub mod applicant_report;
@@ -95,11 +102,15 @@ pub mod targets;
 
 // 3-5 掲載前の確認
 pub mod prepublish;
+pub mod prepublish_check;
 
 // 4-1 返った申込書
 
 // 4-2 1 次チェックの照合
 pub mod first_check;
+
+// 6-2 キャンセルの承認の記録
+pub mod cancel_approval;
 
 // 4-3 会計ソフトのファイル
 pub mod accounting_file;
@@ -127,6 +138,16 @@ pub mod listing_forecast;
 // 5-7 応募者への連絡
 pub mod applicant_first;
 
+// 6-5 受注の抜け
+pub mod booking_missing;
+pub mod order_reply_check;
+pub mod order_returned;
+pub mod overdue_task;
+
+// 6-6 通しの試験の切れ目
+pub mod gap_notes;
+pub mod meeting_confirm;
+
 // ---------------------------------------------------------------------------
 // 登録 2: 部品 (自分の番号の行のすぐ下に `&名前::DRAFTER,` を 1 行)
 // ---------------------------------------------------------------------------
@@ -149,8 +170,13 @@ static ALL: &[&dyn Drafter] = &[
     &handover::DRAFTER,
     // 2-8 担当決定の知らせ
     &cs_assigned::DRAFTER,
+    &first_meeting::DRAFTER,
     // 2-9 掲載の状態
     &listing_status::DRAFTER,
+    // 6-2 コンサル側の抜け
+    &quiet_week::DRAFTER,
+    &no_live_listing::DRAFTER,
+    &mtg_summary::DRAFTER,
     // 2-10 応募者の報告
     &applicant_report::DRAFTER,
     // 2-11 定期の報告書
@@ -163,10 +189,13 @@ static ALL: &[&dyn Drafter] = &[
     &targets::DRAFTER,
     // 3-5 掲載前の確認
     &prepublish::DRAFTER,
+    &prepublish_check::DRAFTER,
     // 4-1 返った申込書
 
     // 4-2 1 次チェックの照合
     &first_check::DRAFTER,
+    // 6-2 キャンセルの承認の記録
+    &cancel_approval::DRAFTER,
     // 4-3 会計ソフトのファイル
     &accounting_file::DRAFTER,
     // 4-4 請求書・入金・未入金
@@ -186,6 +215,14 @@ static ALL: &[&dyn Drafter] = &[
 
     // 5-7 応募者への連絡
     &applicant_first::DRAFTER,
+    // 6-5 受注の抜け
+    &order_reply_check::DRAFTER,
+    &booking_missing::DRAFTER,
+    &order_returned::DRAFTER,
+    &overdue_task::DRAFTER,
+    // 6-6 通しの試験の切れ目
+    &gap_notes::DRAFTER,
+    &meeting_confirm::DRAFTER,
 ];
 
 pub fn all() -> &'static [&'static dyn Drafter] {

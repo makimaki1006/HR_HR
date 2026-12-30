@@ -478,6 +478,8 @@ mod tests {
             due_on: "2026-12-15".into(),
             overdue_days: 0,
             count: None,
+            carried_count: None,
+            meeting_on: None,
             can_mark_done: false,
             hubspot_url: "https://app.hubspot.com/contacts/0/record/0-421/9001/".into(),
             app_url: Some("/app/crm?crmMode=applicants&applicant=9001".into()),

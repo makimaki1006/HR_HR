@@ -584,7 +584,10 @@ fn next_when_for_mail(raw: &str, when: &When) -> String {
 }
 
 /// 取引に紐づくコンタクトのメール (宛先の欄にだけ出す)
-async fn contact_emails(ctx: &DraftCtx, deal_id: &str) -> Result<Vec<String>, DraftError> {
+pub(super) async fn contact_emails(
+    ctx: &DraftCtx,
+    deal_id: &str,
+) -> Result<Vec<String>, DraftError> {
     let hs = ctx.hubspot()?;
     let (refs, _) = hs.list_associations("deals", deal_id, "contacts").await?;
     let mut ids: Vec<String> = refs.into_iter().map(|r| r.id).collect();
@@ -644,6 +647,8 @@ mod tests {
             due_on: "2026-12-10".into(),
             overdue_days: 0,
             count: None,
+            carried_count: None,
+            meeting_on: None,
             can_mark_done: false,
             hubspot_url: "https://app.hubspot.com/contacts/1/record/0-3/900".into(),
             app_url: None,

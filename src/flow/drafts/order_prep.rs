@@ -17,6 +17,7 @@ use super::meeting_followup::meeting_note::{
 use super::settings::SettingSpec;
 use super::*;
 use crate::flow::detect::parse_hubspot_time;
+use crate::flow::records::ORDER_SENT;
 use crate::flow::FlowObjectType;
 
 pub static DRAFTER: OrderPrep = OrderPrep;
@@ -335,6 +336,9 @@ impl Drafter for OrderPrep {
                 ));
             }
 
+            // --- 申込書を送った記録 (HR_HR 側の記録。送ったら下の欄で入れる。J10c の日の元)
+            fields.push(sent_field(ctx));
+
             // --- 商談メモ (取引の値と違うところがあれば両方を出す)
             let read = meeting_note::read(ctx, &task.object_id).await;
             let mut sources = vec![FlowDraftSource {
@@ -424,8 +428,87 @@ fn field(label: &str, current: Option<String>, check: &str, source: &str) -> Flo
     }
 }
 
+/// 申込書を送った記録 (`flow_records` の `order_sent`)。無い・読めないも分けて言う
+pub(super) fn sent_record(ctx: &DraftCtx) -> SentRecord {
+    match ctx
+        .records
+        .iter()
+        .find(|r| r.kind == ORDER_SENT && r.sub_id.is_empty())
+    {
+        Some(r) => match chrono::NaiveDate::parse_from_str(r.value.trim(), "%Y-%m-%d") {
+            Ok(day) => SentRecord::Sent {
+                day,
+                by: r.by.trim().to_string(),
+                at: r.at.trim().to_string(),
+            },
+            Err(_) => SentRecord::Unreadable,
+        },
+        None if ctx.unread => SentRecord::Unread,
+        None => SentRecord::None,
+    }
+}
+
+/// 申込書を送った記録の状態
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SentRecord {
+    Sent {
+        day: chrono::NaiveDate,
+        by: String,
+        at: String,
+    },
+    /// 記録が無い
+    None,
+    /// 記録を読めなかった (無いとは言えない)
+    Unread,
+    /// 記録の値が日付でない
+    Unreadable,
+}
+
+impl SentRecord {
+    /// 画面に出す今の状態
+    pub(super) fn text(&self) -> String {
+        match self {
+            SentRecord::Sent { day, by, at } => {
+                let mut extra: Vec<&str> = Vec::new();
+                if !by.is_empty() {
+                    extra.push(by);
+                }
+                if !at.is_empty() {
+                    extra.push(at);
+                }
+                if extra.is_empty() {
+                    format!("{day} に送った")
+                } else {
+                    format!("{day} に送った（記録: {}）", extra.join("・"))
+                }
+            }
+            SentRecord::None => "記録なし".into(),
+            SentRecord::Unread => "読めませんでした".into(),
+            SentRecord::Unreadable => "記録が読めません".into(),
+        }
+    }
+}
+
+fn sent_field(ctx: &DraftCtx) -> FlowDraftField {
+    let rec = sent_record(ctx);
+    let next = match rec {
+        SentRecord::Sent { .. } => "送り直したら、送った日を入れ直します。2 営業日返事が無ければ、確かめの「やること」が出ます",
+        SentRecord::None => "申込書を送ったら、下の欄で送った日を入れます（HR_HR の記録。HubSpot には書きません）",
+        SentRecord::Unread | SentRecord::Unreadable => "少し待ってから作り直し、記録を確かめてください",
+    };
+    FlowDraftField {
+        label: "申込書を送った日".into(),
+        current: Some(rec.text()),
+        proposed: Some(next.into()),
+        source: "HR_HR の記録（flow_records の order_sent）".into(),
+    }
+}
+
 /// 取引に紐づく会社の名前
-async fn company_names(ctx: &DraftCtx, deal_id: &str) -> Result<Vec<String>, DraftError> {
+pub(super) async fn company_names(
+    ctx: &DraftCtx,
+    deal_id: &str,
+) -> Result<Vec<String>, DraftError> {
     let hs = ctx.hubspot()?;
     let (refs, _) = hs.list_associations("deals", deal_id, "companies").await?;
     let mut ids: Vec<String> = refs.into_iter().map(|r| r.id).collect();
@@ -537,6 +620,8 @@ mod tests {
             due_on: "2026-12-03".into(),
             overdue_days: 0,
             count: None,
+            carried_count: None,
+            meeting_on: None,
             can_mark_done: false,
             hubspot_url: "https://app.hubspot.com/contacts/1/record/0-3/900".into(),
             app_url: None,
@@ -851,6 +936,61 @@ mod tests {
         assert_eq!(
             d.body_text.as_deref(),
             Some("抜け 0 件・形の誤り 3 件・食い違い 0 件（読んだ日 2026-12-15）")
+        );
+    }
+
+    #[tokio::test]
+    async fn 申込書を送った記録の状態を出す() {
+        let field_of = |d: &FlowDraft| {
+            d.fields
+                .iter()
+                .find(|f| f.label == "申込書を送った日")
+                .cloned()
+                .expect("申込書を送った日が無い")
+        };
+        let build = |records: Vec<FlowRecordValue>, unread: bool| async move {
+            let (hs, _) = spawn(routes(deal_props(&[]), &["株式会社サンプル物流"], None)).await;
+            let mut ctx = DraftCtx::for_test(Some(hs), None);
+            ctx.records = records;
+            ctx.unread = unread;
+            DRAFTER.build(&task(), &ctx).await.expect("下書き")
+        };
+        let rec = |value: &str| FlowRecordValue {
+            deal_id: "900".into(),
+            kind: ORDER_SENT.into(),
+            sub_id: String::new(),
+            value: value.into(),
+            by: "ops@example.com".into(),
+            at: "2026-12-11T15:00:00+09:00".into(),
+        };
+        let f = field_of(&build(vec![], false).await[0]);
+        assert_eq!(f.current.as_deref(), Some("記録なし"));
+        assert!(f
+            .proposed
+            .as_deref()
+            .unwrap()
+            .contains("送った日を入れます"));
+        assert_eq!(f.source, "HR_HR の記録（flow_records の order_sent）");
+        let f = field_of(&build(vec![rec("2026-12-11")], false).await[0]);
+        assert_eq!(
+            f.current.as_deref(),
+            Some("2026-12-11 に送った（記録: ops@example.com・2026-12-11T15:00:00+09:00）")
+        );
+        let f = field_of(&build(vec![], true).await[0]);
+        assert_eq!(f.current.as_deref(), Some("読めませんでした"));
+        let f = field_of(&build(vec![rec("12/11")], false).await[0]);
+        assert_eq!(f.current.as_deref(), Some("記録が読めません"));
+        // 送った記録は抜けの数に入れない (送る前の確かめなので)
+        let d = &build(vec![], false).await[0];
+        assert!(
+            d.body_text
+                .as_deref()
+                .unwrap()
+                .starts_with("読めた範囲では")
+                || d.body_text
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("抜け・形の誤り")
         );
     }
 

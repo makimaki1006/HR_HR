@@ -1152,6 +1152,8 @@ mod tests {
             due_on: "2026-12-15".into(),
             overdue_days: 0,
             count: None,
+            carried_count: None,
+            meeting_on: None,
             can_mark_done: false,
             hubspot_url: format!("https://app.hubspot.com/contacts/1/record/0-3/{DEAL_ID}"),
             app_url: Some("/app/crm".into()),

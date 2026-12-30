@@ -1,0 +1,373 @@
+//! 流れの見張り役に渡す、案件ごとの掲載と応募の今。
+//!
+//! - [`zero_live`]: 運用中なのに掲載中の求人が 0 件の案件 (J22b)
+//! - [`quiet_week`]: 掲載中の求人があるのに 7 日応募が無い案件 (J22c、D104)
+//!
+//! 材料は手元の控え (求人の索引と、次にやることの取引・応募の集計) だけで、HubSpot を新しく読まない。
+//! 決まりは下書き (`flow/drafts/no_live_listing`・`quiet_week`) とそろえる。確かめられない案件は出さず、
+//! 件数だけを返す (「0 件」と「分からない」を取り違えない)。応募者の名前は読まない。
+use super::*;
+use chrono::{DateTime, Utc};
+use std::collections::BTreeMap;
+
+/// 応募の集計・求人の索引がこれより古ければ、何も言わない (仮)
+const TOO_OLD: chrono::Duration = chrono::Duration::hours(24);
+/// これより古ければ、いつの分かを添える
+const OLD: chrono::Duration = chrono::Duration::hours(3);
+/// 媒体の一覧で見た日がこれを超えて前なら、取り込みが止まっているとみなす (「掲載の動き」と同じ)
+const SOURCE_STOP_DAYS: i64 = 3;
+/// 掲載が終わった日からこの日数がたつまで出さない (終了が後で取り消されることがある。48 時間)
+const CONFIRM_DAYS: i64 = 2;
+/// 応募が無いとみなす日数 (回の日を含む)
+const QUIET_DAYS: i64 = 7;
+
+/// 見張り役の記録にする案件 1 件
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FeedDeal {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) pipeline: String,
+    pub(crate) stage: String,
+    pub(crate) consultant: String,
+    pub(crate) owner: String,
+}
+
+/// 求人 1 件
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct One {
+    state: State,
+    started: Option<NaiveDate>,
+    ended: Option<NaiveDate>,
+    /// 媒体の一覧で最後に見た日
+    seen: Option<NaiveDate>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Live,
+    Ended,
+    Before,
+    Unknown,
+}
+
+/// 案件 1 件の材料
+#[derive(Clone, Debug, Default)]
+struct Work {
+    deal: FeedDeal,
+    /// 運用中 (終わったステージ・紹介料・オプション・満了日を過ぎた契約を除く)
+    operating: bool,
+    company: Option<String>,
+    listings: Vec<One>,
+    /// 応募の集計 (無ければ数えられない)
+    apps: Option<Apps>,
+}
+#[derive(Clone, Debug, Default)]
+struct Apps {
+    /// 集計したときの掲載中の求人・求人の全部
+    live: usize,
+    listings: usize,
+    days: Vec<NaiveDate>,
+    undated: usize,
+}
+
+impl Work {
+    fn live(&self) -> impl Iterator<Item = &One> {
+        self.listings.iter().filter(|l| l.state == State::Live)
+    }
+    fn unreadable(&self) -> bool {
+        self.listings.iter().any(|l| l.state == State::Unknown)
+    }
+    /// 索引に無い求人が付いている (状態を確かめられない)
+    fn hidden(&self) -> bool {
+        self.apps
+            .as_ref()
+            .is_some_and(|a| a.listings != self.listings.len())
+    }
+}
+
+/// 全部の案件と、応募の集計・求人の索引の古い方の時刻
+pub(crate) struct Works {
+    list: Vec<Work>,
+    as_of: DateTime<Utc>,
+}
+
+/// 見つかった案件と、確かめられなかった案件の数
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Found {
+    /// (案件, 始まりの日)
+    pub(crate) deals: Vec<(FeedDeal, NaiveDate)>,
+    pub(crate) unknown: usize,
+}
+
+/// 手元の控えを読む。まだ無い・古すぎるときは、人に見せる理由
+pub(crate) async fn works(service: &JobReadService) -> Result<Works, String> {
+    let view = owner_todo::work_view(service).await;
+    let index = service.listing_index.state.read().await.snapshot.clone();
+    let snapshot = view.snapshot.filter(|s| s.complete && !view.partial);
+    let built = |at: &str| {
+        DateTime::parse_from_rfc3339(at)
+            .ok()
+            .map(|t| t.with_timezone(&Utc))
+    };
+    let (Some(snapshot), Some(facts_at), Some(index)) = (snapshot, view.facts_built_at, index)
+    else {
+        return Err("求人と応募の集計がまだ終わっていません".into());
+    };
+    let as_of = built(&index.built_at).map_or(facts_at, |t| t.min(facts_at));
+    let now = Utc::now();
+    if now - as_of > TOO_OLD {
+        return Err(format!(
+            "求人と応募の集計が {} の分で古いため、確かめられません",
+            jst_text(as_of)
+        ));
+    }
+    let today = owner_todo::today(now);
+    let day = |v: &Option<String>| v.as_deref().and_then(cs::date10);
+    let mut by_deal: BTreeMap<&str, Vec<One>> = BTreeMap::new();
+    for l in &index.records {
+        let one = One {
+            state: match l.publication_status.as_deref() {
+                Some("掲載中") => State::Live,
+                Some("掲載終了") => State::Ended,
+                Some("掲載前") => State::Before,
+                _ => State::Unknown,
+            },
+            started: day(&l.listing_started_on),
+            ended: day(&l.listing_ended_on),
+            seen: listing_status::day(l.last_csv_detected_at.as_deref())
+                .and_then(|d| cs::date10(&d)),
+        };
+        for id in &l.deal_ids {
+            by_deal.entry(id).or_default().push(one.clone());
+        }
+    }
+    let list = snapshot
+        .deals
+        .iter()
+        .filter(|(_, d)| listings::is_delivery(d.record.value("pipeline")))
+        .map(|(id, d)| {
+            let deal = feed_deal(id, d);
+            let over = d
+                .assignment
+                .contract_expiration_date
+                .as_deref()
+                .and_then(cs::date10)
+                .is_some_and(|end| end < today);
+            Work {
+                operating: !owner_todo::ENDED_STAGES.contains(&deal.stage.as_str())
+                    && !cs::is_excluded_deal(&deal.name, &deal.stage)
+                    && !over,
+                company: snapshot.companies.get(id).map(|c| c.0.clone()),
+                listings: by_deal.remove(id.as_str()).unwrap_or_default(),
+                apps: snapshot.facts.get(id).and_then(|f| {
+                    Some(Apps {
+                        live: f.live,
+                        listings: f.listings?,
+                        days: f.days.clone(),
+                        undated: f.unknown_dates,
+                    })
+                }),
+                deal,
+            }
+        })
+        .collect();
+    Ok(Works { list, as_of })
+}
+
+/// 次の MTG の予定日が分かる案件 (画面の「MTG の前の確かめ」と同じ予定) と、予定を読めなかった所 (J22d)
+pub(crate) async fn next_mtg(
+    service: &JobReadService,
+) -> Result<(Vec<(FeedDeal, NaiveDate)>, Vec<String>), String> {
+    let (dates, gaps) = mtg_reminder::next_dates(service)
+        .await
+        .map_err(|e| match e {
+            ToolError::Preparing => "取引の一覧がまだ読めていません".to_string(),
+            ToolError::Cannot(why) => why,
+            ToolError::Read(_) => "HubSpot を読めませんでした".to_string(),
+        })?;
+    let (_, snapshot) = owner_todo::held(service)
+        .await
+        .ok_or("取引の一覧がまだ読めていません")?;
+    let deals = dates
+        .into_iter()
+        .filter_map(|(id, day)| Some((feed_deal(&id, snapshot.deals.get(&id)?), day)))
+        .collect();
+    Ok((deals, gaps))
+}
+
+fn feed_deal(id: &str, d: &owner_todo::WorkDeal) -> FeedDeal {
+    let v = |k| d.record.value(k).unwrap_or("").trim().to_string();
+    FeedDeal {
+        id: id.into(),
+        name: v("dealname"),
+        pipeline: v("pipeline"),
+        stage: v("dealstage"),
+        consultant: d.assignment.consultant.clone().unwrap_or_default(),
+        owner: d.assignment.hubspot_owner_id.clone().unwrap_or_default(),
+    }
+}
+
+fn jst_text(at: DateTime<Utc>) -> String {
+    at.with_timezone(&crate::flow::detect::jst())
+        .format("%m/%d %H:%M")
+        .to_string()
+}
+
+impl Works {
+    /// 集計が古いときの注意
+    pub(crate) fn old_note(&self, now: DateTime<Utc>) -> Option<String> {
+        (now - self.as_of > OLD).then(|| {
+            format!(
+                "求人と応募の集計は {} の分です（新しい集計がまだできていません）",
+                jst_text(self.as_of)
+            )
+        })
+    }
+    pub(crate) fn zero_live(&self, today: NaiveDate) -> Found {
+        zero_live(&self.list, today)
+    }
+    pub(crate) fn quiet_week(&self, on: NaiveDate, today: NaiveDate) -> Found {
+        quiet_week(&self.list, on, today)
+    }
+    /// 会社ごとの、運用中の案件のコンサル担当 (1 人に決まる会社だけ)
+    pub(crate) fn consultant_by_company(&self) -> BTreeMap<String, String> {
+        let mut by: BTreeMap<&str, std::collections::BTreeSet<&str>> = BTreeMap::new();
+        for w in self.list.iter().filter(|w| w.operating) {
+            if let Some(c) = &w.company {
+                by.entry(c).or_default().insert(&w.deal.consultant);
+            }
+        }
+        by.into_iter()
+            .filter_map(|(c, who)| {
+                let mut who = who.into_iter().filter(|x| !x.is_empty());
+                match (who.next(), who.next()) {
+                    (Some(one), None) => Some((c.to_string(), one.to_string())),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+}
+
+/// 同じ会社の、ほかの契約 (会社が分からなければ None)
+fn siblings<'a>(
+    works: &'a [Work],
+    by_company: &BTreeMap<&str, Vec<usize>>,
+    w: &Work,
+) -> Option<Vec<&'a Work>> {
+    let all = by_company.get(w.company.as_deref()?)?;
+    Some(
+        all.iter()
+            .map(|i| &works[*i])
+            .filter(|o| o.deal.id != w.deal.id)
+            .collect(),
+    )
+}
+
+fn companies(works: &[Work]) -> BTreeMap<&str, Vec<usize>> {
+    let mut out: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, w) in works.iter().enumerate() {
+        if let Some(c) = &w.company {
+            out.entry(c).or_default().push(i);
+        }
+    }
+    out
+}
+
+/// 求人を一度は載せたのに、いま掲載中が 0 件の案件。始まりは、最後の求人の掲載が終わった日
+fn zero_live(works: &[Work], today: NaiveDate) -> Found {
+    let by_company = companies(works);
+    let mut out = Found::default();
+    for w in works.iter().filter(|w| w.operating) {
+        let ended: Vec<&One> = (w.listings.iter())
+            .filter(|l| l.state == State::Ended)
+            .collect();
+        // 掲載中がある・まだ一度も載せていない
+        if w.live().next().is_some() || w.apps.as_ref().is_some_and(|a| a.live > 0) {
+            continue;
+        }
+        if ended.is_empty() && !w.unreadable() && !w.hidden() {
+            continue;
+        }
+        let others = siblings(works, &by_company, w);
+        // 更新した契約では、求人が前の契約に付いたままのことがある
+        if others
+            .iter()
+            .flatten()
+            .any(|o| o.live().next().is_some() || o.apps.as_ref().is_some_and(|a| a.live > 0))
+        {
+            continue;
+        }
+        let last = (ended.iter().all(|l| l.ended.is_some()))
+            .then(|| ended.iter().filter_map(|l| l.ended).max())
+            .flatten();
+        let unsure = w.apps.is_none()
+            || w.unreadable()
+            || w.hidden()
+            || others.is_none_or(|o| o.iter().any(|o| o.unreadable() || o.hidden()));
+        match last {
+            Some(last) if !unsure => {
+                if (today - last).num_days() >= CONFIRM_DAYS {
+                    out.deals.push((w.deal.clone(), last));
+                }
+            }
+            _ => out.unknown += 1,
+        }
+    }
+    out
+}
+
+/// 回の日 `on` までの 7 日 (と、その後今日まで) に応募が無い案件。始まりは `on`
+fn quiet_week(works: &[Work], on: NaiveDate, today: NaiveDate) -> Found {
+    let from = on - chrono::Duration::days(QUIET_DAYS - 1);
+    let recent = |w: &Work| (w.apps.as_ref()).is_some_and(|a| a.days.iter().any(|d| *d >= from));
+    let unseen = |w: &Work| {
+        w.live().any(|l| {
+            l.seen
+                .is_none_or(|d| (today - d).num_days() > SOURCE_STOP_DAYS)
+        })
+    };
+    let by_company = companies(works);
+    let mut out = Found::default();
+    for w in works.iter().filter(|w| w.operating) {
+        let live = w.live().count();
+        if live == 0 && w.apps.as_ref().is_none_or(|a| a.live == 0) {
+            continue;
+        }
+        let others = siblings(works, &by_company, w);
+        if recent(w) || others.iter().flatten().any(|o| recent(o)) {
+            continue;
+        }
+        // 載せて 7 日たった求人がまだ無い。始めた日が分からない求人があれば、たったかを確かめられない
+        if live > 0 && !w.live().any(|l| l.started.is_some_and(|d| d <= from)) {
+            if w.live().any(|l| l.started.is_none()) {
+                out.unknown += 1;
+            }
+            continue;
+        }
+        let counted = |w: &Work| w.apps.as_ref().is_some_and(|a| a.undated == 0);
+        let unsure = live == 0
+            || !counted(w)
+            || w.unreadable()
+            || w.hidden()
+            || unseen(w)
+            || others.is_none_or(|o| {
+                o.iter().any(|o| {
+                    o.unreadable()
+                        || o.hidden()
+                        || unseen(o)
+                        // 掲載中の求人がある・集計のある契約は、応募を数え切れていること
+                        || ((o.live().next().is_some() || o.apps.is_some()) && !counted(o))
+                })
+            });
+        if unsure {
+            out.unknown += 1;
+        } else {
+            out.deals.push((w.deal.clone(), on));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "flow_feed_tests.rs"]
+mod tests;

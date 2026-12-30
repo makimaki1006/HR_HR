@@ -21,15 +21,20 @@ import { AppShell } from "../../shell";
 import { useNav } from "../../shell/useNav";
 import { formatDateJst, formatDateTimeJst } from "../job-copy/format";
 import { OutLink } from "../job-copy/Pressable";
+import { dealRecordsUrl, parseDealId } from "./dealRecordsUrl";
 import { buildFixtureResponse } from "./fixture";
+import { Watch } from "./Watch";
 import {
   assigneeState,
   bucketOf,
+  foldTasks,
+  groupCarried,
   groupTasks,
   isOverdue,
   summarize,
   todayJst,
   unassignedOnly,
+  type TaskFold,
   type TaskGroup,
 } from "./flowModel";
 import type { FlowTask } from "../../generated/FlowTask";
@@ -41,6 +46,11 @@ const REFRESH_MS = 120_000;
 /** 下書きは、行を開いたときだけ読み込む。 */
 const DraftPanel = lazy(() =>
   import("./DraftPanel").then((module) => ({ default: module.DraftPanel })),
+);
+
+/** 案件の記録（?records=取引ID）。開いたときだけ読み込む。 */
+const DealRecords = lazy(() =>
+  import("./DealRecords").then((module) => ({ default: module.DealRecords })),
 );
 
 /**
@@ -128,12 +138,15 @@ function Row({
   today,
   showAssignee,
   pending,
+  inFold = false,
   onDone,
 }: {
   task: FlowTask;
   today: string;
   showAssignee: boolean;
   pending: boolean;
+  /** たたんだ行を開いた中の 1 件か（字下げして出す） */
+  inFold?: boolean;
   onDone: (task: FlowTask) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
@@ -141,12 +154,13 @@ function Row({
   const hasDraft = task.has_draft;
   const bucket = bucketOf(task, today);
   const assignee = assigneeState(task);
-  const rowClass =
+  const bucketClass =
     bucket === "overdue"
       ? "flow-row flow-row-overdue"
       : bucket === "today"
         ? "flow-row flow-row-today"
         : "flow-row";
+  const rowClass = inFold ? `${bucketClass} flow-row-in-fold` : bucketClass;
   const main = (
     <tr className={rowClass}>
       <th scope="row">
@@ -172,6 +186,12 @@ function Row({
       </th>
       <td>
         {task.title}
+        {task.meeting_on !== undefined && (
+          <small className="flow-rule">
+            商談{" "}
+            <time dateTime={task.meeting_on}>{formatDateJst(task.meeting_on, "—")}</time>
+          </small>
+        )}
         {assignee === "fallback" && (
           <span className="flow-mark flow-mark-missing">担当が決まっていない</span>
         )}
@@ -179,9 +199,9 @@ function Row({
           <span className="flow-mark flow-mark-candidate">担当は候補</span>
         )}
       </td>
-      {showAssignee && <td>{assigneeText(task)}</td>}
-      <td>{task.step_from}</td>
-      <td className="flow-nowrap">
+      {showAssignee && <td data-label="担当">{assigneeText(task)}</td>}
+      <td data-label="前の工程">{task.step_from}</td>
+      <td className="flow-nowrap" data-label="期限">
         <time dateTime={task.due_on}>{formatDateJst(task.due_on, "—")}</time>
         {bucket === "overdue" && (
           <span className="flow-mark flow-mark-overdue">▲ 期限を過ぎた</span>
@@ -190,7 +210,10 @@ function Row({
           <span className="flow-mark flow-mark-today">◆ 今日</span>
         )}
       </td>
-      <td className="flow-num">
+      <td
+        className={bucket === "overdue" ? "flow-num" : "flow-num flow-cell-none"}
+        data-label="過ぎた日数"
+      >
         {task.overdue_days > 0
           ? `${String(task.overdue_days)} 営業日`
           : isOverdue(task, today)
@@ -207,12 +230,20 @@ function Row({
             />
           )}
           {task.app_url && <a href={task.app_url}>{appLinkLabel(task.app_url)}</a>}
+          {task.object_type === "deal" && parseDealId(task.object_id) !== null && (
+            <a
+              href={dealRecordsUrl(task.object_id)}
+              aria-label={`${task.title} の記録を開く`}
+            >
+              記録を開く
+            </a>
+          )}
           {!task.hubspot_url && !task.app_url && (
             <span className="flow-none">—</span>
           )}
         </div>
       </td>
-      <td>
+      <td className={task.can_mark_done ? undefined : "flow-cell-none"}>
         {task.can_mark_done ? (
           <button
             type="button"
@@ -247,6 +278,93 @@ function Row({
   );
 }
 
+/** 同じ人・同じ番号の行が多いときの 1 行。押すと、すぐ下に 1 件ずつ並ぶ。 */
+function FoldRow({
+  fold,
+  open,
+  showAssignee,
+  onToggle,
+}: {
+  fold: TaskFold;
+  open: boolean;
+  showAssignee: boolean;
+  onToggle: () => void;
+}) {
+  const first = fold.tasks[0];
+  if (first === undefined) return null;
+  const dueOn = fold.tasks.reduce((min, t) => (t.due_on < min ? t.due_on : min), first.due_on);
+  const longest = Math.max(...fold.tasks.map((t) => t.overdue_days));
+  const rowClass =
+    fold.overdue > 0
+      ? "flow-row flow-fold flow-row-overdue"
+      : fold.today > 0
+        ? "flow-row flow-fold flow-row-today"
+        : "flow-row flow-fold";
+  const count = `${String(fold.tasks.length)} 件`;
+  const states = fold.tasks.map(assigneeState);
+  const missing = states.filter((state) => state === "fallback").length;
+  const candidates = states.filter((state) => state === "candidate").length;
+  return (
+    <tr className={rowClass}>
+      <th scope="row">
+        <span className="flow-action">{first.action}</span>
+        <small className="flow-rule">{first.junction_label}</small>
+        <button
+          type="button"
+          className="jc-button flow-draft-toggle"
+          aria-expanded={open}
+          aria-label={`${first.junction_label} ${count}を${open ? "閉じる" : "開く"}`}
+          onClick={onToggle}
+        >
+          {open ? `▾ ${count}を閉じる` : `▸ ${count}を開く`}
+        </button>
+      </th>
+      <td>
+        <strong>{count}</strong>
+        {missing > 0 && (
+          <span className="flow-mark flow-mark-missing">
+            担当が決まっていない {missing} 件
+          </span>
+        )}
+        {candidates > 0 && (
+          <span className="flow-mark flow-mark-candidate">担当は候補 {candidates} 件</span>
+        )}
+        {fold.nextMeeting !== null && (
+          <small className="flow-rule">
+            一番近い商談{" "}
+            <time dateTime={fold.nextMeeting}>{formatDateJst(fold.nextMeeting, "—")}</time>
+          </small>
+        )}
+      </td>
+      {showAssignee && <td data-label="担当">{assigneeText(first)}</td>}
+      <td data-label="前の工程">{first.step_from}</td>
+      <td data-label="一番早い期限">
+        <time dateTime={dueOn}>{formatDateJst(dueOn, "—")}</time>
+        {fold.overdue > 0 && (
+          <span className="flow-mark flow-mark-overdue">
+            ▲ 期限を過ぎた {fold.overdue} 件
+          </span>
+        )}
+        {fold.today > 0 && (
+          <span className="flow-mark flow-mark-today">◆ 今日 {fold.today} 件</span>
+        )}
+      </td>
+      <td
+        className={longest > 0 ? "flow-num" : "flow-num flow-cell-none"}
+        data-label="過ぎた日数"
+      >
+        {longest > 0 ? `最長 ${String(longest)} 営業日` : "—"}
+      </td>
+      <td className="flow-cell-none">
+        <span className="flow-none">—</span>
+      </td>
+      <td className="flow-cell-none">
+        <span className="flow-none">—</span>
+      </td>
+    </tr>
+  );
+}
+
 function Group({
   group,
   today,
@@ -265,6 +383,26 @@ function Group({
   // 期限を過ぎた行・今日の行がある工程は最初から開く。人が開いた後はその操作を優先する。
   const [toggled, setToggled] = useState<boolean | null>(null);
   const open = toggled ?? (openAll || group.overdue > 0 || group.today > 0);
+  // たたんだ行のうち、人が開いたもの
+  const [openFolds, setOpenFolds] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleFold = (key: string): void => {
+    setOpenFolds((previous) => {
+      const next = new Set(previous);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
+  };
+  const row = (task: FlowTask, inFold: boolean) => (
+    <Row
+      key={task.key}
+      task={task}
+      today={today}
+      showAssignee={showAssignee}
+      pending={pendingKeys.has(task.key)}
+      inFold={inFold}
+      onDone={onDone}
+    />
+  );
   return (
     <details
       className="flow-group"
@@ -286,7 +424,7 @@ function Group({
         )}
       </summary>
       <div className="flow-scroll">
-        <table className="flow-table">
+        <table className="flow-table flow-task-table">
           <thead>
             <tr>
               <th scope="col">やること</th>
@@ -300,16 +438,23 @@ function Group({
             </tr>
           </thead>
           <tbody>
-            {group.tasks.map((task) => (
-              <Row
-                key={task.key}
-                task={task}
-                today={today}
-                showAssignee={showAssignee}
-                pending={pendingKeys.has(task.key)}
-                onDone={onDone}
-              />
-            ))}
+            {foldTasks(group.tasks, today).flatMap((line) => {
+              if (line.kind === "task") return [row(line.task, false)];
+              const { fold } = line;
+              const opened = openFolds.has(fold.key);
+              return [
+                <FoldRow
+                  key={`fold:${fold.key}`}
+                  fold={fold}
+                  open={opened}
+                  showAssignee={showAssignee}
+                  onToggle={() => {
+                    toggleFold(fold.key);
+                  }}
+                />,
+                ...(opened ? fold.tasks.map((task) => row(task, true)) : []),
+              ];
+            })}
           </tbody>
         </table>
       </div>
@@ -317,9 +462,86 @@ function Group({
   );
 }
 
+/** 動かし始める前から残っているもの（決まりごと・担当ごとに 1 行。開けば中が見られる） */
+function Carried({
+  carried,
+  today,
+  showAssignee,
+  pendingKeys,
+  onDone,
+}: {
+  carried: readonly FlowTask[];
+  today: string;
+  showAssignee: boolean;
+  pendingKeys: ReadonlySet<string>;
+  onDone: (task: FlowTask) => Promise<void>;
+}) {
+  const groups = groupCarried(carried);
+  if (groups.length === 0) return null;
+  return (
+    <section className="flow-carried" aria-label="前から残っているもの">
+      <h2 className="flow-carried-head">前から残っているもの</h2>
+      <p className="flow-carried-lead">
+        見張り役を動かし始める前に始まっていたものです。期限を過ぎた数には入れていません。
+      </p>
+      {groups.map((group) => (
+        <details key={group.key} className="flow-group flow-carried-group">
+          <summary className="flow-group-head">
+            <span className="flow-stage">{group.label}</span>
+            {showAssignee && <span>{group.assignee}</span>}
+            <span className="flow-count">前から残っているもの {group.count} 件</span>
+          </summary>
+          <div className="flow-scroll">
+            <table className="flow-table flow-task-table">
+              <thead>
+                <tr>
+                  <th scope="col">やること</th>
+                  <th scope="col">取引名</th>
+                  {showAssignee && <th scope="col">担当</th>}
+                  <th scope="col">前の工程</th>
+                  <th scope="col">期限</th>
+                  <th scope="col">過ぎた日数</th>
+                  <th scope="col">開く</th>
+                  <th scope="col">済み</th>
+                </tr>
+              </thead>
+              <tbody>
+                {group.tasks.map((task) => (
+                  <Row
+                    key={task.key}
+                    task={task}
+                    today={today}
+                    showAssignee={showAssignee}
+                    pending={pendingKeys.has(task.key)}
+                    onDone={onDone}
+                  />
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      ))}
+    </section>
+  );
+}
+
+/** やることが 0 件のときの文。読めていない決まりがあるとき・前から残っているものだけのときは言い切らない */
+function zeroMessage(scope: Scope, unreadRules: number, carriedRows: number): string {
+  if (unreadRules > 0) {
+    return `いま出せるやることは 0 件です。ただし、まだ一度も読めていない決まりが ${String(unreadRules)} 個あるので、ほかにもあるかもしれません。`;
+  }
+  if (carriedRows > 0) {
+    return "新しく始まったやることは 0 件です。動かし始める前から残っているものは、下の「前から残っているもの」にあります。";
+  }
+  return scope === "unassigned"
+    ? "担当が決まっていない行はありません（0 件）。"
+    : "いま、やることはありません（0 件）。";
+}
+
 function Body({
   data,
   groups,
+  carried,
   counts,
   scope,
   isAdmin,
@@ -332,6 +554,7 @@ function Body({
 }: {
   data: FlowTasksResponse;
   groups: TaskGroup[];
+  carried: readonly FlowTask[];
   counts: { overdue: number; today: number; later: number };
   scope: Scope;
   isAdmin: boolean;
@@ -345,10 +568,7 @@ function Body({
   const showAssignee = scope !== "me";
   const openAll =
     groups.reduce((sum, group) => sum + group.tasks.length, 0) <= SMALL_LIST_ROWS;
-  const zeroText =
-    scope === "unassigned"
-      ? "担当が決まっていない行はありません（0 件）。"
-      : "いま、やることはありません（0 件）。";
+  const zeroText = zeroMessage(scope, data.unread_rules, carried.length);
   return (
     <>
       {(data.stale || data.problems.length > 0) && (
@@ -418,6 +638,13 @@ function Body({
             />
           ))
         )}
+        <Carried
+          carried={carried}
+          today={today}
+          showAssignee={showAssignee}
+          pendingKeys={pendingKeys}
+          onDone={onDone}
+        />
       </div>
     </>
   );
@@ -600,6 +827,11 @@ export function FlowScreen() {
     return scope === "unassigned" ? unassignedOnly(rest) : rest;
   }, [data, doneKeys, scope]);
   const groups = useMemo(() => groupTasks(tasks, today), [tasks, today]);
+  const carried = useMemo(() => {
+    if (!data) return [];
+    const rest = data.carried.filter((task) => !doneKeys.has(task.key));
+    return scope === "unassigned" ? unassignedOnly(rest) : rest;
+  }, [data, doneKeys, scope]);
   const counts = useMemo(() => summarize(tasks, today), [tasks, today]);
 
   return (
@@ -609,6 +841,7 @@ export function FlowScreen() {
         <p className="flow-lead">
           工程の順・期限の順で並べます。開いただけでは、HubSpot にも人にも何も送りません。
         </p>
+        <a href="/app/flow?records=">案件の記録を開く</a>
         <button type="button" className="jc-button" onClick={retry}>
           読み直す
         </button>
@@ -628,6 +861,7 @@ export function FlowScreen() {
         <Body
           data={data}
           groups={groups}
+          carried={carried}
           counts={counts}
           scope={scope}
           isAdmin={isAdmin}
@@ -647,16 +881,26 @@ export function FlowScreen() {
       ) : (
         <Loading />
       )}
+      {/* 土台の止まりの見張り（2-14）。管理者だけ。読めなければ何も出さない（やることの画面は止めない） */}
+      {!fixtureMode && <Watch isAdmin={isAdmin} />}
     </div>
   );
 }
 
 /** /app/flow の入口（案件管理と同じ、上の帯とナビの中に入れる）。 */
 export function FlowApp() {
+  // ?records= があれば、一覧のかわりに案件の記録を出す（番号が無い・違うときは開く欄だけ）
+  const records = new URLSearchParams(window.location.search).get("records");
   return (
     <div className="jc-shell flow-shell">
       <AppShell screen="flow">
-        <FlowScreen />
+        {records === null ? (
+          <FlowScreen />
+        ) : (
+          <Suspense fallback={<p role="status">読み込み中…</p>}>
+            <DealRecords dealId={parseDealId(records)} />
+          </Suspense>
+        )}
       </AppShell>
     </div>
   );

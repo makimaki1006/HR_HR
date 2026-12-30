@@ -20,6 +20,18 @@ pub const PREFIX: &str = "record:";
 pub const FIRST_MTG_DATE: &str = "first_mtg_date";
 /// 掲載前の確認をした日 (取引 + 求人ごと、`YYYY-MM-DD`)
 pub const PREPUBLISH_OK: &str = "prepublish_ok";
+/// 申込書を送った日 (取引に 1 つ、`YYYY-MM-DD`)。送り直したら上書きする。J10c (返事の確かめ) の日の元
+pub const ORDER_SENT: &str = "order_sent";
+
+/// 初回 MTG の開始日時 (取引に 1 つ、日本時間の `YYYY-MM-DDTHH:MM`)。会議と案内の文を作るもと。
+/// [`FIRST_MTG_DATE`] を入れると案内の「やること」が消えるので、日時だけを先に持てるように分けてある (D100)
+pub const FIRST_MTG_AT: &str = "first_mtg_at";
+/// キャンセルの承認 (取引に 1 つ、[`CancelApproval`] の JSON。D102)。入れた人と時刻は記録の `by` / `at`
+pub const CANCEL_APPROVAL: &str = "cancel_approval";
+
+/// 商談の前日の確認で確かめた商談の日 (取引に 1 つ、`YYYY-MM-DD`)。今の商談日と同じ間だけ J07 が消え、
+/// 商談日が変われば前の確認は効かない (D112)
+pub const MEETING_CONFIRMED: &str = "meeting_confirmed";
 
 /// 記録の種類。増やすときはここに 1 行足す
 pub struct RecordKind {
@@ -27,31 +39,95 @@ pub struct RecordKind {
     /// 求人ごとに 1 つ (`sub_id` に求人の ID)。false なら取引に 1 つ
     pub per_listing: bool,
     check: fn(&str) -> bool,
+    /// 形が違うときに人に見せる文
+    message: &'static str,
 }
+
+const DATE_MESSAGE: &str = "日付は YYYY-MM-DD で入れてください";
 
 const KINDS: &[RecordKind] = &[
     RecordKind {
         kind: FIRST_MTG_DATE,
         per_listing: false,
         check: is_date,
+        message: DATE_MESSAGE,
     },
     RecordKind {
         kind: PREPUBLISH_OK,
         per_listing: true,
         check: is_date,
+        message: DATE_MESSAGE,
+    },
+    RecordKind {
+        kind: FIRST_MTG_AT,
+        per_listing: false,
+        check: |s| date_time(s).is_some(),
+        message: "日時は YYYY-MM-DDTHH:MM で入れてください",
+    },
+    RecordKind {
+        kind: CANCEL_APPROVAL,
+        per_listing: false,
+        check: |s| {
+            let today = chrono::Utc::now().with_timezone(&super::detect::jst());
+            CancelApproval::parse(s)
+                .is_some_and(|a| a.approved_on <= today.format("%Y-%m-%d").to_string())
+        },
+        message: "承認した人（50 字まで）・承認した日（今日まで）・理由（500 字まで）を全部入れてください",
+    },
+    RecordKind {
+        kind: MEETING_CONFIRMED,
+        per_listing: false,
+        check: is_date,
+        message: DATE_MESSAGE,
+    },
+    RecordKind {
+        kind: ORDER_SENT,
+        per_listing: false,
+        check: is_date,
+        message: DATE_MESSAGE,
     },
 ];
+
+/// `YYYY-MM-DDTHH:MM` (秒や時差は受け取らない)
+pub fn date_time(s: &str) -> Option<chrono::NaiveDateTime> {
+    (s.len() == 16)
+        .then(|| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").ok())
+        .flatten()
+}
+
+/// キャンセルの承認 (誰が・いつ・理由)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelApproval {
+    pub approver: String,
+    /// 承認した日 (`YYYY-MM-DD`)
+    pub approved_on: String,
+    pub reason: String,
+}
+
+impl CancelApproval {
+    pub fn parse(s: &str) -> Option<Self> {
+        let v: Self = serde_json::from_str(s).ok()?;
+        let len = |s: &str, max: usize| (1..=max).contains(&s.trim().chars().count());
+        (len(&v.approver, 50) && is_date(&v.approved_on) && len(&v.reason, 500)).then_some(v)
+    }
+}
 
 fn is_date(s: &str) -> bool {
     s.len() == 10 && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
-fn is_id(s: &str) -> bool {
+pub fn is_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub fn kind(name: &str) -> Option<&'static RecordKind> {
     KINDS.iter().find(|k| k.kind == name)
+}
+
+/// 記録の種類の全部
+pub fn kinds() -> &'static [RecordKind] {
+    KINDS
 }
 
 /// 決まりの表の項目名が記録を指すか
@@ -127,15 +203,19 @@ pub fn validate(
         return bad("求人の番号が正しくありません");
     }
     if !value.is_empty() && !(k.check)(value) {
-        return bad("日付は YYYY-MM-DD で入れてください");
+        return bad(k.message);
     }
     Ok(k)
 }
+
+/// 直した跡の行の印: 跡は残したが、ほかの人が先に変えていて書けなかった
+pub const UNSAVED: &str = "unsaved";
 
 /// 記録を入れる (空の値なら取り消す。行は空の値で残し、だれがいつ取り消したかを残す)。
 ///
 /// - `base` は画面で見ていた値 (無ければ空)。今の値と違えば [`SaveError::Conflict`] で、書かない
 /// - 前と後の値を `activity_logs` に先に 1 行残す。残せなければ何も変えない
+/// - 同時に直した人がいて書けなかったら、その行に「書けなかった」の印 ([`UNSAVED`]) を付ける
 pub async fn save(
     audit: &AuditDb,
     deal_id: &str,
@@ -169,7 +249,12 @@ pub async fn save(
         if base.is_some_and(|b| b != before) {
             return Ok(false);
         }
-        let meta = json!({ "kind": kind, "sub_id": sub, "before": before, "after": value }).to_string();
+        // `op` は、書けなかったときに自分の行だけへ印を付けるため
+        let mut meta = json!({
+            "kind": kind, "sub_id": sub, "before": before, "after": value,
+            "op": crate::audit::new_uuid(),
+        });
+        let trail = meta.to_string();
         if !crate::audit::dao::insert_activity(
             &a,
             &who.account_id,
@@ -177,18 +262,30 @@ pub async fn save(
             "flow_record",
             "deal",
             &deal,
-            &meta,
+            &trail,
         ) {
             return Err("activity".into());
         }
         // 読んでから書くまでの間に別の人が変えていたら書かない
-        t.query(
+        let written = t.query(
             "INSERT INTO flow_records (deal_id, kind, sub_id, value, by_email, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
              ON CONFLICT(deal_id, kind, sub_id) DO UPDATE SET value = excluded.value, by_email = excluded.by_email, at = excluded.at \
              WHERE flow_records.value = ?7 RETURNING value",
             &[&deal, &kind, &sub, &value, &who.email, &crate::audit::now_iso8601(), &before],
         )
-        .map(|r| !r.is_empty())
+        .map(|r| !r.is_empty())?;
+        if !written {
+            meta[UNSAVED] = json!(true);
+            // 印を付けられなくても、書けなかったことの知らせ方は変えない
+            if let Err(e) = t.execute(
+                "UPDATE activity_logs SET meta = ?1 \
+                 WHERE event_type = 'flow_record' AND target_id = ?2 AND meta = ?3",
+                &[&meta.to_string(), &deal, &trail],
+            ) {
+                tracing::warn!("flow: 書けなかった記録の跡に印を付けられませんでした: {e}");
+            }
+        }
+        Ok(written)
     })
     .await
     .map_err(SaveError::Unavailable)?;
@@ -277,5 +374,27 @@ pub fn attach(records: &mut [FlowRecord], values: &[FlowRecordValue], complete: 
                 *slot = v.value.clone();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod order_sent_tests {
+    use super::*;
+
+    #[test]
+    fn 申込書を送った日は取引に1つの日付() {
+        let k = validate("900", ORDER_SENT, "", "2026-12-11").expect("入る");
+        assert!(!k.per_listing);
+        assert!(is_record_property(&format!("{PREFIX}{ORDER_SENT}")));
+        // 取り消し (空) も入る
+        assert!(validate("900", ORDER_SENT, "", "").is_ok());
+        assert!(matches!(
+            validate("900", ORDER_SENT, "", "12/11"),
+            Err(SaveError::Invalid(_))
+        ));
+        assert!(matches!(
+            validate("900", ORDER_SENT, "77", "2026-12-11"),
+            Err(SaveError::Invalid(_))
+        ));
     }
 }
