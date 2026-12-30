@@ -74,11 +74,12 @@ fn is_confirmed(t: &FlowTask) -> bool {
 }
 
 /// その宛先に出す行か。担当でない人には送らない。
+/// オーナーと `manager` は全員分 (宛先の役割の決まりと同じ)、`cs` は自分が担当の分だけ。
 fn mine(t: &FlowTask, role: Role, email: &str) -> bool {
     is_confirmed(t)
         && match role {
-            Role::Owner => true,
-            Role::Cs | Role::Manager => t
+            Role::Owner | Role::Manager => true,
+            Role::Cs => t
                 .assignee_email
                 .as_deref()
                 .is_some_and(|a| a.eq_ignore_ascii_case(email)),
@@ -162,13 +163,20 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
             clock(input.as_of)
         ));
     }
+    let today = input.day.to_string();
+    // 期限を過ぎた・今日が期限のものだけを数える (この欄に出す範囲と同じ。仮)
+    let in_scope = |t: &&FlowTask| t.overdue_days > 0 || t.due_on == today;
     if input.role == Role::Owner {
-        let unconfirmed = input.tasks.iter().filter(|t| !is_confirmed(t)).count();
+        let unconfirmed = input
+            .tasks
+            .iter()
+            .filter(in_scope)
+            .filter(|t| !is_confirmed(t))
+            .count();
         if unconfirmed > 0 {
             out.push(format!("担当が確かめられていないやること {unconfirmed} 件"));
         }
     }
-    let today = input.day.to_string();
     let mine: Vec<&FlowTask> = input
         .tasks
         .iter()
@@ -409,6 +417,38 @@ mod tests {
         assert_eq!(owner[0], "担当が確かめられていないやること 2 件");
         assert!(owner.iter().any(|l| l.contains("自分の案件")));
         assert!(owner.iter().any(|l| l.contains("他人の案件")));
+        // manager は全員分 (確かめられた分だけ)。候補の件数はオーナーにだけ出る
+        let manager = lines(&input(&tasks, Role::Manager, "manager@example.test"));
+        assert!(manager.iter().any(|l| l.contains("自分の案件")));
+        assert!(manager.iter().any(|l| l.contains("他人の案件")));
+        assert!(!manager.iter().any(|l| l.contains("候補の案件")));
+        assert!(!manager.iter().any(|l| l.contains("確かめられていない")));
+    }
+
+    #[test]
+    fn unconfirmed_count_is_only_for_overdue_or_today() {
+        let tasks = vec![
+            task(
+                "J06",
+                "BPO がアポを取った",
+                "候補の過ぎた案件",
+                "2026-12-22",
+                6,
+                Some(ME),
+                AssigneeSource::Candidate,
+            ),
+            task(
+                "J06",
+                "BPO がアポを取った",
+                "候補の先の案件",
+                "2027-01-10",
+                0,
+                Some(ME),
+                AssigneeSource::Candidate,
+            ),
+        ];
+        let owner = lines(&input(&tasks, Role::Owner, "owner@example.test"));
+        assert_eq!(owner, ["担当が確かめられていないやること 1 件"]);
     }
 
     #[test]
@@ -487,7 +527,7 @@ mod tests {
             AssigneeSource::DealField,
         )];
         let day = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
-        let before = super::store::Before::default();
+        let before = super::super::store::Before::default();
         let flow = (
             Kind::Flow,
             Read::Daily {
@@ -501,7 +541,7 @@ mod tests {
             },
         );
         let mtg = (Kind::Mtg, Read::Unread("今日の MTG".into()));
-        let with = super::message::compose(
+        let with = super::super::message::compose(
             day,
             Role::Owner,
             &[flow, mtg.clone()],
@@ -515,11 +555,16 @@ mod tests {
         let mtg_at = with.find("今日の MTG").expect("MTG の欄");
         assert!(flow_at < mtg_at, "やことの欄が先頭: {with}");
         // 欄を足さなければ、昔と同じ文面（1 字も変えない）。
-        let without =
-            super::message::compose(day, Role::Owner, &[mtg], &before, "https://app.example")
-                .text
-                .expect("知らせがある")
-                .plain();
+        let without = super::super::message::compose(
+            day,
+            Role::Owner,
+            &[mtg],
+            &before,
+            "https://app.example",
+        )
+        .text
+        .expect("知らせがある")
+        .plain();
         assert!(!without.contains("やること"), "{without}");
     }
 
