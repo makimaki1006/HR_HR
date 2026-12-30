@@ -640,6 +640,9 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `JOB_COPY_DRAFT_WRITES_ENABLED` | OFF | `true` のときだけ、求人の下書きを HubSpot に保存する (全部の求人)。`1` では入らない | 保存しない | `src/handlers/job_copy_live/drafts.rs` |
 | `JOB_COPY_DRAFT_WRITE_ALLOWLIST` | - | 上が OFF でも保存を許す求人の ID (数字、カンマ区切り) | 許す求人なし | `src/handlers/job_copy_live/drafts.rs` |
 | `JOB_COPY_CAPTURE_PATH` | - | 求人文面の画面が読む、媒体の取得結果のファイル | 読まない | `src/handlers/job_copy_capture.rs` |
+| `JOB_COPY_MOC_PATH` | - | 非公開の確認用データの手元のファイル。下の 2 つがあればそちらを使う | 読まない | `src/handlers/job_copy_live.rs` |
+| `JOB_COPY_MOC_DRIVE_FILE_ID`・`JOB_COPY_MOC_DRIVE_SHA256` | - | 非公開の確認用データの Google ドライブの ID と、中身の SHA256。両方入れる | 読まない | `src/handlers/job_copy_live.rs` |
+| `JOB_COPY_DRIVE_LISTINGS` | - | 画像を読んでよい求人の ID (カンマ区切り) | 許す求人なし | `src/handlers/job_copy_live.rs` |
 | `LISTING_FIX_HINT_MODEL` | `MiniMax-M3` | 求人の直し方の案のモデル | 既定 | `src/handlers/job_copy_live/listing_fix_hints.rs` |
 | `REPORT_SLIDES_REDIRECT_URL` | 本番の `/api/job-copy/report/slides/callback` | 報告書を Google スライドに出すときの、Google の許可の戻り先 | 既定 | `src/handlers/job_copy_live/report_slides.rs` |
 | `RIKUROZI_MODEL` | `MiniMax-M3` | リクロジ向けの案のモデル | 既定 | `src/handlers/job_copy_live/rikurozi.rs` |
