@@ -2711,3 +2711,123 @@ async fn recipients_who_were_never_sent_are_recorded_after_the_window() {
     dry.record_missed(day, now).await;
     assert!(store::row(&audit, day, MGR).await.unwrap().is_none());
 }
+
+// ───────── PR #758 の 2 回目のレビューで直した点 (2026-12-30) ─────────
+
+/// 宛先の表を読むのが遅い偽のシート (読み終わるまでに `0` かかる)。
+struct SlowStaff(Duration, Vec<(&'static str, &'static str)>);
+impl SheetSource for SlowStaff {
+    fn table<'a>(
+        &'a self,
+        tab: &'a str,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<slack_bot::Table>> + Send + 'a>> {
+        Box::pin(async move {
+            tokio::time::sleep(self.0).await;
+            Staff(self.1.clone()).table(tab).await
+        })
+    }
+}
+
+/// 応答の前に待つ偽の Slack (送られた本文は受け取った時点で数える)。
+async fn slow_slack(wait: Duration) -> (String, Sent) {
+    let sent: Sent = Default::default();
+    async fn handle(
+        AxState((sent, wait)): AxState<(Sent, Duration)>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        sent.lock().unwrap().push(body);
+        tokio::time::sleep(wait).await;
+        Json(json!({"ok": true, "ts": "1.2"}))
+    }
+    let app = Router::new()
+        .route("/chat.postMessage", post(handle))
+        .with_state((sent.clone(), wait));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, sent)
+}
+
+fn note_of(conn: &SharedConn, to: &str) -> (String, String) {
+    conn.lock()
+        .unwrap()
+        .query_row(
+            "SELECT status,note FROM notice_dm_sends WHERE recipient=?1",
+            [to],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+/// 必ず直す 2: 宛先の表を読むのが遅く、行を取る前に時間切れになったときは、
+/// 「送れなかった」と記録に残し、オーナーに知らせる (次の回で「済み」と見なして黙らない)。
+/// 直す前は、行も残らず、オーナーの知らせにも出ず、その日は二度と送らなかった。
+#[tokio::test]
+async fn a_slow_staff_table_is_recorded_and_told_to_the_owner() {
+    let (audit, conn) = start_sqlite_audit().await;
+    let (api, sent) = slack(vec![accepted()]).await;
+    let got = collected();
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let mut w = worker_with(&audit, &api, staff_all(), &[(CS_A, Role::Cs)], false);
+    w.sheet = Arc::new(SlowStaff(Duration::from_millis(300), staff_all()));
+    w.per_recipient = Duration::from_millis(50);
+    assert_eq!(w.deliver_all(day, now, &got).await.unwrap(), store::SENT);
+    {
+        let sent = sent.lock().unwrap();
+        // 宛先には送っていない。オーナーには届く (オーナーの分には上限を付けない)。
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["channel"], "U0TEST");
+        let text = words(&sent[0]);
+        assert!(
+            text.contains(&format!(
+                "{CS_A}（cs）: 宛先の表などを時間内に読めなかったため、今日の知らせは送れませんでした。"
+            )),
+            "{text}"
+        );
+    }
+    // 記録に残る (届いていない日として、次の知らせで本人に知らせられる)。
+    assert_eq!(
+        note_of(&conn, CS_A),
+        ("failed".to_string(), "timeout_before_send".to_string())
+    );
+    // 同じ日は、もう送らない。
+    assert!(!w.open(day, now).await.unwrap());
+}
+
+/// 必ず直す 2 (続き): Slack へ送っている間に時間切れになったときは、届いたか分からないと記録に残し、
+/// オーナーに知らせる。送り直さない。
+/// 直す前は、行が「送りかけ」のまま残り、オーナーの知らせにも出なかった。
+#[tokio::test]
+async fn a_slow_slack_is_recorded_as_unknown_and_told_to_the_owner() {
+    let (audit, conn) = start_sqlite_audit().await;
+    let (api, sent) = slow_slack(Duration::from_millis(300)).await;
+    let got = collected();
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let mut w = worker_with(&audit, &api, staff_all(), &[(CS_A, Role::Cs)], false);
+    w.per_recipient = Duration::from_millis(100);
+    assert_eq!(w.deliver_all(day, now, &got).await.unwrap(), store::SENT);
+    {
+        let sent = sent.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            2,
+            "宛先に 1 通 (届いたか分からない)、オーナーに 1 通"
+        );
+        assert_eq!(sent[1]["channel"], "U0TEST");
+        let text = words(&sent[1]);
+        assert!(
+            text.contains(&format!(
+                "{CS_A}（cs）: 今日の知らせは、届いたか確かめられませんでした。"
+            )),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        note_of(&conn, CS_A),
+        ("unknown".to_string(), "timeout".to_string())
+    );
+    // 送り直さない。
+    assert!(!w.open(day, now).await.unwrap());
+    let _ = w.deliver_all(day, now, &got).await;
+    assert_eq!(sent.lock().unwrap().len(), 2);
+}

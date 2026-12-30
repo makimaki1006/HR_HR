@@ -81,6 +81,8 @@ const DROPS_TIMEOUT: Duration = Duration::from_secs(30);
 /// MTG の計算の上限。ログインの記録 ([`logins::LIMIT`]) と同時に読むので、1 回の読み取りは全体で 4 分以内。
 const MTG_TIMEOUT: Duration = Duration::from_secs(180);
 /// 宛先 1 人あたりの待ちの上限 (Slack が応答しないとき、後の宛先とオーナーが遅れないように)。
+/// 行を取る前 (宛先の表などを読む間) と、Slack へ送る間に、それぞれこの上限を付ける。
+/// 前で切れたら「送れなかった」、送る間で切れたら「届いたか分からない」と記録し、どちらもオーナーに知らせる。
 const PER_RECIPIENT: Duration = Duration::from_secs(30);
 /// 担当で絞るための対応 (取引の一覧・担当の一覧) を読む上限。
 const OWNERS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -656,6 +658,20 @@ pub(super) fn start_worker(service: &Arc<JobReadService>, testers: &ConsultingTe
 
 /// 今日の行を、ほかの起動が取っていた。
 const TAKEN: &str = "taken";
+/// 行を取る前に時間切れになり、「送れなかった」と記録した (今日はもう送らない)。
+const TIMED_OUT: &str = "timed_out";
+
+/// 送る前の準備の結果。
+enum Prepared {
+    /// 知らせることが無い (見たものだけ残す)
+    Quiet(store::Seen),
+    /// 送る (Slack の ID が 1 つに決まらなければ `person` は None)
+    Send {
+        text: message::Text,
+        seen: store::Seen,
+        person: Option<String>,
+    },
+}
 /// 管理者の口に出す名前。
 const TASK: &str = "job_copy.notice_dm";
 /// 続けてこの日数届かなければ「止まっている」と出す。
@@ -726,6 +742,8 @@ struct Worker {
     unsettled: BTreeMap<(NaiveDate, String), (&'static str, String)>,
     /// 送らないと決めた宛先 (担当が見つからない・画面を見られない)。同じ日に何度も読み直さない。
     skipped: BTreeSet<(NaiveDate, String)>,
+    /// 宛先 1 人あたりの待ちの上限 ([`PER_RECIPIENT`]。試験では短くする)。
+    per_recipient: Duration,
 }
 
 impl Worker {
@@ -745,6 +763,7 @@ impl Worker {
             attempted: BTreeSet::new(),
             unsettled: BTreeMap::new(),
             skipped: BTreeSet::new(),
+            per_recipient: PER_RECIPIENT,
         }
     }
 
@@ -993,7 +1012,8 @@ impl Worker {
         reads: &[(Kind, Read)],
     ) -> Result<&'static str, String> {
         let owner = self.cfg.owner.clone();
-        self.deliver_one(day, now, &owner, Role::Owner, reads).await
+        self.deliver_one(day, now, &owner, Role::Owner, reads, None)
+            .await
     }
 
     /// 宛先ごとに 1 通ずつ作る。`Err` は、まだ送れていない宛先が残っている (やり直してよい)。
@@ -1063,28 +1083,21 @@ impl Worker {
                 continue;
             }
             // 1 人あたりの待ちに上限を付ける (Slack が応答しないと、後の宛先とオーナーが遅れる)。
-            let sent = tokio::time::timeout(
-                PER_RECIPIENT,
-                self.deliver_one(day, now, &r.email, r.role, &reads),
-            )
-            .await;
-            let result = match sent {
-                Ok(r) => r,
-                Err(_) => {
-                    // 届いたか分からない。送り直さない。
-                    tracing::error!(
-                        "知らせの DM: 宛先への送信が時間内に終わらなかったため、送り直しません"
-                    );
-                    self.attempted.insert((day, r.email.clone()));
-                    self.unsettled.insert(
-                        (day, r.email.clone()),
-                        (store::UNKNOWN, "timeout".to_string()),
-                    );
-                    Err("時間内に終わりませんでした".to_string())
-                }
-            };
+            // 上限は行を取る前と送る間に分けて付ける (どちらで切れても、記録に残してオーナーに知らせる)。
+            let limit = Some(self.per_recipient);
+            let result = self
+                .deliver_one(day, now, &r.email, r.role, &reads, limit)
+                .await;
             match result {
                 Ok(TAKEN) | Ok(store::SENT) | Ok(store::QUIET) => {}
+                Ok(TIMED_OUT) => {
+                    about.push(format!(
+                        "• {}（{}）: 宛先の表などを時間内に読めなかったため、今日の知らせは送れませんでした。",
+                        r.email,
+                        r.role.label()
+                    ));
+                    any = true;
+                }
                 Ok(store::FAILED) => {
                     about.push(format!(
                         "• {}（{}）: 今日の知らせは送れませんでした。",
@@ -1126,7 +1139,7 @@ impl Worker {
         }
         let owner = self.cfg.owner.clone();
         let status = self
-            .deliver_one(day, now, &owner, Role::Owner, &reads)
+            .deliver_one(day, now, &owner, Role::Owner, &reads, None)
             .await?;
         if retry {
             return Err("宛先にまだ送れていない人がいます".into());
@@ -1135,6 +1148,11 @@ impl Worker {
     }
 
     /// 1 人ぶんを作って送る。`Err` は、まだ送っていない (やり直してよい)。
+    ///
+    /// `limit` があれば、行を取る前 (前の記録・宛先の表を読む間) と、Slack へ送る間に、それぞれ上限を付ける。
+    /// - 行を取る前に切れたら、行を取って「送れなかった」(`failed`、メモ `timeout_before_send`) と記録し、
+    ///   [`TIMED_OUT`] を返す (今日はもう送らない。オーナーに知らせる)
+    /// - 送る間に切れたら、届いたか分からないので「分からない」(`unknown`、メモ `timeout`) と記録する
     async fn deliver_one(
         &mut self,
         day: NaiveDate,
@@ -1142,6 +1160,7 @@ impl Worker {
         to: &str,
         role: Role,
         reads: &[(Kind, Read)],
+        limit: Option<Duration>,
     ) -> Result<&'static str, String> {
         let key = (day, to.to_string());
         // 送ったのに記録だけできなかったときは、送り直さない。記録だけをやり直す。
@@ -1156,33 +1175,26 @@ impl Worker {
                 Err(e) => Err(e),
             };
         }
-        let last = store::before(&self.audit, day, to, |d| self.end(d)).await?;
-        let composed = message::compose(day, role, reads, &last, &self.cfg.app_url);
-        let Some(text) = composed.text else {
-            // 送らない日も、見たものは残す (次に比べるため)。
-            store::claim(
-                &self.audit,
-                day,
-                to,
-                &self.claim,
-                store::QUIET,
-                &composed.seen,
-                now,
-            )
-            .await?;
-            self.attempted.insert(key);
-            return Ok(store::QUIET);
+        let prep = self.prepare(day, role, to, reads);
+        let prepared = match limit {
+            None => Some(prep.await?),
+            Some(l) => tokio::time::timeout(l, prep).await.ok().transpose()?,
         };
-        let staff = self
-            .sheet
-            .table(slack_bot::TAB_STAFF)
-            .await
-            .map_err(|e| format!("宛先の表を読めない: {e}"))?;
-        let ids = slack_bot::slack_ids_of(&staff, to);
-        // 人の ID (U・W で始まる) が 1 つに決まるときだけ。チャンネルには送らない。
-        let person = match ids.as_slice() {
-            [one] if one.starts_with(['U', 'W']) => Some(one),
-            _ => None,
+        let Some(prepared) = prepared else {
+            tracing::error!(
+                role = role.label(),
+                "知らせの DM: 宛先の表などを時間内に読めなかったため、今日は送りません"
+            );
+            return self.record_timeout(day, now, to).await;
+        };
+        let (text, seen, person) = match prepared {
+            Prepared::Quiet(seen) => {
+                // 送らない日も、見たものは残す (次に比べるため)。
+                store::claim(&self.audit, day, to, &self.claim, store::QUIET, &seen, now).await?;
+                self.attempted.insert(key);
+                return Ok(store::QUIET);
+            }
+            Prepared::Send { text, seen, person } => (text, seen, person),
         };
         if !store::claim(
             &self.audit,
@@ -1190,7 +1202,7 @@ impl Worker {
             to,
             &self.claim,
             store::SENDING,
-            &composed.seen,
+            &seen,
             now,
         )
         .await?
@@ -1206,11 +1218,104 @@ impl Worker {
                 );
                 (store::FAILED, "slack_id_not_found".to_string())
             }
-            Some(person) => self.post(&text.body(person)).await,
+            Some(person) => {
+                let body = text.body(&person);
+                match limit {
+                    None => self.post(&body).await,
+                    Some(l) => match tokio::time::timeout(l, self.post(&body)).await {
+                        Ok(r) => r,
+                        Err(_) => {
+                            // 届いたか分からない。送り直さない。
+                            tracing::error!(
+                                "知らせの DM: 宛先への送信が時間内に終わらなかったため、送り直しません"
+                            );
+                            (store::UNKNOWN, "timeout".to_string())
+                        }
+                    },
+                }
+            }
         };
-        // ここから先は、記録に失敗しても送り直さない。
+        self.settle(key, status, note).await
+    }
+
+    /// 送る前の準備 (前の記録・文面・宛先の表)。書き込みはしない。
+    async fn prepare(
+        &self,
+        day: NaiveDate,
+        role: Role,
+        to: &str,
+        reads: &[(Kind, Read)],
+    ) -> Result<Prepared, String> {
+        let last = store::before(&self.audit, day, to, |d| self.end(d)).await?;
+        let composed = message::compose(day, role, reads, &last, &self.cfg.app_url);
+        let Some(text) = composed.text else {
+            return Ok(Prepared::Quiet(composed.seen));
+        };
+        let staff = self
+            .sheet
+            .table(slack_bot::TAB_STAFF)
+            .await
+            .map_err(|e| format!("宛先の表を読めない: {e}"))?;
+        let ids = slack_bot::slack_ids_of(&staff, to);
+        // 人の ID (U・W で始まる) が 1 つに決まるときだけ。チャンネルには送らない。
+        let person = match ids.as_slice() {
+            [one] if one.starts_with(['U', 'W']) => Some(one.clone()),
+            _ => None,
+        };
+        Ok(Prepared::Send {
+            text,
+            seen: composed.seen,
+            person,
+        })
+    }
+
+    /// 行を取る前に時間切れになった宛先を「送れなかった」と記録する (今日はもう送らない)。
+    /// 行がもうあれば (ほかの起動が取った) 何も書かない。
+    async fn record_timeout(
+        &mut self,
+        day: NaiveDate,
+        now: DateTime<Utc>,
+        to: &str,
+    ) -> Result<&'static str, String> {
+        let key = (day, to.to_string());
+        if !store::claim(
+            &self.audit,
+            day,
+            to,
+            &self.claim,
+            store::SENDING,
+            &store::Seen::default(),
+            now,
+        )
+        .await?
+        {
+            return Ok(TAKEN);
+        }
+        self.attempted.insert(key.clone());
+        self.settle(key, store::FAILED, "timeout_before_send".to_string())
+            .await
+            .map(|s| if s == store::FAILED { TIMED_OUT } else { s })
+    }
+
+    /// 取った行に結果を書く。記録に失敗しても送り直さない (次の回で記録だけをやり直す)。
+    async fn settle(
+        &mut self,
+        key: (NaiveDate, String),
+        status: &'static str,
+        note: String,
+    ) -> Result<&'static str, String> {
+        let (day, to) = (key.0, key.1.clone());
         for attempt in 1..=3u32 {
-            match store::finish(&self.audit, day, to, &self.claim, status, &note, Utc::now()).await
+            match store::finish(
+                &self.audit,
+                day,
+                &to,
+                &self.claim,
+                status,
+                &note,
+                Utc::now(),
+            )
+            .await
             {
                 Ok(()) => return Ok(status),
                 Err(e) => {
