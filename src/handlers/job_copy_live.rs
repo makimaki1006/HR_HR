@@ -67,6 +67,7 @@ pub mod listing_patrol;
 mod listing_retry;
 mod listing_status;
 mod listings;
+pub(crate) use listings::tools::{similar, ToolError}; // 5-5 の下書きが使う（質問の画面と同じ計算）
 mod manual_edit;
 /// 決まった時刻に、知らせを Slack の DM で届ける (既定 OFF)。
 mod notice_dm;

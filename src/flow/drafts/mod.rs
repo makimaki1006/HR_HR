@@ -90,6 +90,7 @@ pub mod sample;
 // 5-4 1on1 の材料
 
 // 5-5 応募数の見込み
+pub mod listing_forecast;
 
 // 5-6 リストの受け取り
 
@@ -147,7 +148,7 @@ static ALL: &[&dyn Drafter] = &[
     // 5-4 1on1 の材料
 
     // 5-5 応募数の見込み
-
+    &listing_forecast::DRAFTER,
     // 5-6 リストの受け取り
 
     // 5-7 応募者への連絡
