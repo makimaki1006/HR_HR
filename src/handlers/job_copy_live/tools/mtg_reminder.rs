@@ -2766,10 +2766,16 @@ pub(crate) fn hide_mail_subjects(card: &mut DealCard) {
 
 /// 決まったこと（議事の約束の文・発言の引用・電話の要約の「次にやること」と、その根拠）を外し、件数だけを残す。
 /// 中身は、その案件の担当と管理者だけに返す（D146。「やること」の約束の行と同じ形）。
+/// 予定の出どころに入れた、議事の「次回の予定」の原文も外す（自由に書かれた議事の一部で、用件や人が入りうる）。
 pub(crate) fn hide_promises(card: &mut DealCard) {
     let n = card.items.iter().filter(|i| !i.event).count();
     card.items.clear();
     card.hidden_items = Some(n);
+    for source in card.upcoming.iter_mut().flat_map(|u| &mut u.sources) {
+        if source.kind == SourceKind::Minutes {
+            source.detail = "議事から".into();
+        }
+    }
 }
 
 /// 議事の約束・電話の「次にやること」・予定だけの文・メールが 1 つずつのカード（人・取引は作り物）。
@@ -2804,7 +2810,23 @@ pub(crate) fn sample_card(id: &str) -> DealCard {
         owner_name: String::new(),
         hubspot_url: String::new(),
         page_url: String::new(),
-        upcoming: vec![],
+        upcoming: vec![Upcoming {
+            date: "2026-12-25".into(),
+            time: None,
+            sources: [
+                (SourceKind::Zoom, "Zoom の予定「架空の会議」"),
+                (
+                    SourceKind::Minutes,
+                    "議事の「次回の予定」: 架空の用件で25日",
+                ),
+            ]
+            .map(|(kind, detail)| MeetingSource {
+                kind,
+                detail: detail.into(),
+                how: "架空の当て方".into(),
+            })
+            .into(),
+        }],
         last_mtg: None,
         minutes_date: Some("2026-12-10".into()),
         minutes_note: String::new(),

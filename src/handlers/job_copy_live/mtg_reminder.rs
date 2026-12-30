@@ -24,7 +24,7 @@ pub(super) fn router() -> Router<Arc<AppState>> {
 }
 
 /// 見ている人に合わせて、カードの中身を外す。決められないとき（担当の情報をまだ読めていない）も外す。
-/// - 決まったこと（約束の文・発言の引用・電話の要約）: コンサル担当・取引の担当者・管理者だけ（D146）。
+/// - 決まったこと（約束の文・発言の引用・電話の要約）と、議事の「次回の予定」の原文: コンサル担当・取引の担当者・管理者だけ（D146）。
 /// - メールの件名: コンサル担当・管理者だけ（コンサルKPI の案件の詳細・過去の連絡と同じ判定）。
 async fn gate(state: &AppState, service: &JobReadService, email: &str, cards: &mut [DealCard]) {
     for card in cards {
@@ -106,17 +106,28 @@ mod tests {
                 gate(&state, &service, email, &mut cards).await;
                 let card = cards.remove(0);
                 let json = serde_json::to_string(&card).unwrap();
-                let texts = ["架空の約束", "架空の発言", "架空の要約", "架空の次の一手"]
-                    .iter()
-                    .filter(|t| json.contains(**t))
-                    .count();
+                let texts = [
+                    "架空の約束",
+                    "架空の発言",
+                    "架空の要約",
+                    "架空の次の一手",
+                    "架空の用件",
+                ]
+                .iter()
+                .filter(|t| json.contains(**t))
+                .count();
+                // 原文を外した人には「議事から」とだけ出す。Zoom の予定と日付は、だれにも同じ。
+                let sources = &card.upcoming[0].sources;
+                assert_eq!(sources[0].detail, "Zoom の予定「架空の会議」");
+                assert_eq!(card.upcoming[0].date, "2026-12-25");
+                assert_eq!(sources[1].detail == "議事から", texts == 0, "{email}");
                 let subject = json.contains("架空の件名");
                 (texts, card.hidden_items, subject)
             }
         };
         // 担当の情報をまだ読めていない間は、管理者だけ。
         assert_eq!(seen("consultant@example.test").await, (0, Some(2), false));
-        assert_eq!(seen("admin@example.test").await, (4, None, true));
+        assert_eq!(seen("admin@example.test").await, (5, None, true));
         owner_todo::set_snapshot_for_test(
             &service,
             &[
@@ -128,10 +139,10 @@ mod tests {
         )
         .await;
         owner_todo::set_deal_owner_for_test(&service, "100", "12").await;
-        assert_eq!(seen("consultant@example.test").await, (4, None, true));
-        assert_eq!(seen("admin@example.test").await, (4, None, true));
+        assert_eq!(seen("consultant@example.test").await, (5, None, true));
+        assert_eq!(seen("admin@example.test").await, (5, None, true));
         // 取引の担当者: 中身は見える。件名は今までどおり見えない。
-        assert_eq!(seen("sales@example.test").await, (4, None, false));
+        assert_eq!(seen("sales@example.test").await, (5, None, false));
         assert_eq!(seen("member@example.test").await, (0, Some(2), false));
         assert_eq!(seen("nobody@example.test").await, (0, Some(2), false));
     }
