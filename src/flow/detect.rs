@@ -356,7 +356,9 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         | Condition::NotSameDay { .. }
         | Condition::ContractNotCancelled { .. }
         | Condition::NoNextContract { .. }
-        | Condition::NoNewerCompanyDeal => true,
+        | Condition::AfterStart { .. }
+        | Condition::NoNewerCompanyDeal
+        | Condition::NoBookingDeal => true,
     }
 }
 
@@ -389,6 +391,14 @@ fn time_conditions_hold(
                     (false, Some(d)) => d <= start,
                 })
         }
+        Condition::AfterStart { property } => {
+            r.prop(property)
+                .is_some_and(|v| match (is_date_only(v), parse_hubspot_time(v)) {
+                    (_, None) => false,
+                    (true, Some(d)) => d.date_naive() >= start.date_naive(),
+                    (false, Some(d)) => d >= start,
+                })
+        }
         Condition::NoNewerCompanyDeal => r.newer_company_deal != Some(true),
         Condition::NotSameDay { property, other } => {
             let day = |p: &str| {
@@ -406,6 +416,7 @@ fn time_conditions_hold(
             pipelines,
             not_stage_ids,
         } => !has_next_contract(r, pipelines, not_stage_ids),
+        Condition::NoBookingDeal => r.prop(BOOKING_DEAL) == Some("no"),
         _ => true,
     })
 }
@@ -440,6 +451,10 @@ fn has_next_contract(r: &FlowRecord, pipelines: &[String], not_stage_ids: &[Stri
             && d.contract_start.is_some_and(|s| s > start)
     })
 }
+
+/// [`Condition::NoBookingDeal`] の答えを読み取り側が記録に入れる所 (HubSpot の項目ではない)。
+/// `"yes"` = 計上の取引が関連にある、`"no"` = 無い。調べられなかった取引には入れない
+pub const BOOKING_DEAL: &str = "flow_booking_deal";
 
 /// 日付だけの値 (HubSpot の日付型の項目)
 fn is_date_only(v: &str) -> bool {
