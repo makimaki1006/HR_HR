@@ -39,6 +39,7 @@ import {
   taskAppUrl,
   todayJst,
   unassignedOnly,
+  unconfirmedKinds,
   type CarriedGroup,
   type Person,
   type TaskFold,
@@ -593,11 +594,14 @@ function Carried({
   );
 }
 
-/** 注意書き。1 行にたたみ、開けば全部読める。 */
-function Notes({ data }: { data: FlowTasksResponse }) {
+/** 注意書きの場所（件数の行から飛ぶ先）。 */
+const NOTES_ID = "flow-notes";
+
+/** 注意書き。1 行にたたみ、開けば全部読める。やることが 0 件のときは、はじめから開いておく。 */
+function Notes({ data, startOpen }: { data: FlowTasksResponse; startOpen: boolean }) {
   if (!data.stale && data.problems.length === 0) return null;
   return (
-    <details className="flow-notes">
+    <details id={NOTES_ID} className="flow-notes" open={startOpen}>
       <summary>
         {data.problems.length > 0 && `読めなかったもの・注意 ${String(data.problems.length)} 件`}
         <span className="flow-count">
@@ -615,10 +619,17 @@ function Notes({ data }: { data: FlowTasksResponse }) {
   );
 }
 
-/** やることが 0 件のときの文。読めていない決まりがあるとき・前から残っているものだけのときは言い切らない */
-function zeroMessage(scope: Scope, unreadRules: number, carriedRows: number): string {
-  if (unreadRules > 0) {
-    return `いま出せるやることは 0 件です。ただし、まだ一度も読めていない決まりが ${String(unreadRules)} 個あるので、ほかにもあるかもしれません。`;
+/** やることが 0 件のときの文。確かめられていないものがあるとき・前から残っているものだけのときは言い切らない */
+function zeroMessage(
+  scope: Scope,
+  data: Pick<FlowTasksResponse, "problems" | "unread_rules">,
+  carriedRows: number,
+): string {
+  const unconfirmed = unconfirmedKinds(data);
+  if (unconfirmed > 0) {
+    return `まだ確かめられていないものがあります（${String(unconfirmed)} 種類）。いま出せるやることは 0 件ですが、ほかにもあるかもしれません。${
+      data.problems.length > 0 ? "下の「読めなかったもの・注意」を見てください。" : ""
+    }`;
   }
   if (carriedRows > 0) {
     return "新しく始まったやることは 0 件です。動かし始める前から残っているものは、下の「前から残っているもの」にあります。";
@@ -666,7 +677,7 @@ function Body({
   const showAssignee = scope !== "me";
   const openAll =
     groups.reduce((sum, group) => sum + group.tasks.length, 0) <= SMALL_LIST_ROWS;
-  const zeroText = zeroMessage(scope, data.unread_rules, carried.length);
+  const zeroText = zeroMessage(scope, data, carried.length);
   return (
     <>
       <p className="jc-snapshot-summary">
@@ -680,6 +691,11 @@ function Body({
           あと <strong>{counts.later}</strong> 件
         </span>
         {data.stale && <span>少し古い内容です</span>}
+        {data.problems.length > 0 && (
+          <a href={`#${NOTES_ID}`}>
+            読めなかったもの・注意 {data.problems.length} 件（下）
+          </a>
+        )}
       </p>
       <div className="flow-body">
         {refreshError && (
@@ -751,7 +767,7 @@ function Body({
           pendingKeys={pendingKeys}
           onDone={onDone}
         />
-        <Notes data={data} />
+        <Notes data={data} startOpen={groups.length === 0} />
       </div>
     </>
   );

@@ -194,8 +194,9 @@ fn is_mine(t: &FlowTask, email: &str) -> bool {
 /// 決まりの注意は「「見出し」: …」で始まる。その決まりの行を持っている・役割の担当・
 /// 自分の行と同じ担当の項目 (取引の担当・コンサル担当など) で決まる決まりなら関わる。
 /// 見出しの無い注意 (HubSpot を読めないなど) は全員に関わる。
-/// 行も役割も無い人は仕事の種類が分からないので、項目で決まる決まりは全部関わるとみなす
-fn concerns(problem: &str, cfg: &FlowConfig, mine: &[&FlowTask], email: &str) -> bool {
+/// 自分の行から担当の項目が 1 つも分からない人 (行が無い・役割の行だけの人) は、役割を持っていても、
+/// 項目で決まる決まりは全部関わるとみなす (たまたま 0 件のときに、読めていないことを隠さない)
+pub(super) fn concerns(problem: &str, cfg: &FlowConfig, mine: &[&FlowTask], email: &str) -> bool {
     let Some(label) = problem
         .strip_prefix('「')
         .and_then(|p| p.split_once("」:"))
@@ -218,11 +219,6 @@ fn concerns(problem: &str, cfg: &FlowConfig, mine: &[&FlowTask], email: &str) ->
             .iter()
             .any(|(k, v)| split_role_key(k).0 == role && v.trim().eq_ignore_ascii_case(email))
     };
-    let known = !mine.is_empty()
-        || cfg
-            .roles
-            .values()
-            .any(|v| v.trim().eq_ignore_ascii_case(email));
     let mut my_properties: Vec<String> = cfg
         .rules
         .iter()
@@ -257,7 +253,9 @@ fn concerns(problem: &str, cfg: &FlowConfig, mine: &[&FlowTask], email: &str) ->
         || named.iter().any(|(id, props, role)| {
             *role
                 || mine.iter().any(|t| t.junction == *id)
-                || props.iter().any(|p| !known || my_properties.contains(p))
+                || props
+                    .iter()
+                    .any(|p| my_properties.is_empty() || my_properties.contains(p))
         })
 }
 

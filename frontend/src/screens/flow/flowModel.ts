@@ -4,6 +4,7 @@
 // 1-1 の決まりの表と同じ番号で割り当てた。表に無い番号（J26・J27 など）や、こちらが知らない
 // 番号は最後の「そのほか」に出す。行は落とさない。期限切れと今日の分は、工程によらず一番上にまとめる。
 import type { FlowTask } from "../../generated/FlowTask";
+import type { FlowTasksResponse } from "../../generated/FlowTasksResponse";
 
 export type StageId =
   | "now"
@@ -411,4 +412,31 @@ export function groupCarried(carried: readonly FlowTask[], byPerson = true): Car
       junctionRank(a.junction) - junctionRank(b.junction) ||
       a.assignee.localeCompare(b.assignee, "ja"),
   );
+}
+
+/** 読めたうえで書いている注意。確かめられていないものには数えない。 */
+const CONFIRMED_NOTES = [
+  /日より前から止まっている取引が .*件あります/,
+  /日を過ぎた(取引|応募)が .*件あります/,
+  /期限の新しい欄が無い/,
+  /作成日から数えています/,
+  /保存された決まりの表が読めないので/,
+  /「済み」の印をまだ読めていません/,
+];
+
+/**
+ * まだ確かめられていないものの種類の数。注意書きの見出し（「…」:）ごとに 1 つと数える。
+ * `unread_rules` には、アプリの中の計算から受け取る決まりと、担当ごとの件数の決まりが入らないので、注意書きも見る。
+ * 知らない書き方の注意は、確かめられていない側に数える（「やることはありません」と言い切らないため）。
+ */
+export function unconfirmedKinds({
+  problems,
+  unread_rules,
+}: Pick<FlowTasksResponse, "problems" | "unread_rules">): number {
+  const kinds = new Set(
+    problems
+      .filter((problem) => !CONFIRMED_NOTES.some((note) => note.test(problem)))
+      .map((problem) => /^「(.+?)」:/.exec(problem)?.[1] ?? problem),
+  );
+  return Math.max(kinds.size, unread_rules);
 }

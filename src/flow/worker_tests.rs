@@ -1033,6 +1033,40 @@ async fn 注意書きは本人の仕事の種類の分だけ返す() {
 }
 
 #[tokio::test]
+async fn 役割を持つ人は自分の行が無くても読めていない決まりの注意を受け取る() {
+    let (client, _) = start_fake(Fake::default()).await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let mut cfg = config();
+    cfg.roles.insert("ユニット長:第1".into(), TESTER.into());
+    let concerns = |mine: Vec<crate::flow::FlowTask>| {
+        let mine: Vec<&crate::flow::FlowTask> = mine.iter().collect();
+        super::routes::concerns(
+            "「7 日応募が無い」: まだ確かめていません",
+            &cfg,
+            &mine,
+            TESTER,
+        )
+    };
+    // コンサル担当の行がたまたま 0 件
+    assert!(concerns(vec![]));
+    // 役割だけで担当が決まる行しか無いとき (項目が 1 つも分からない)
+    let role_only = cfg
+        .rules
+        .iter()
+        .find(|r| {
+            !r.assignee.is_empty()
+                && r.assignee
+                    .iter()
+                    .all(|a| matches!(a, super::rules::Assignee::Role(_)))
+        })
+        .expect("役割だけの決まり");
+    assert!(concerns(vec![count_row("role:1", &role_only.id, TESTER)]));
+    // 架電の行を持つ人には、今までどおり出さない
+    assert!(!concerns(vec![count_row("J11:owner:101", "J11", TESTER)]));
+}
+
+#[tokio::test]
 async fn apiはテスターと管理者だけ_担当で絞れて済みを押せる() {
     let (client, _) = start_fake(Fake {
         results: vec![

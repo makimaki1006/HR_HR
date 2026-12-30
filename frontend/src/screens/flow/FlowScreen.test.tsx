@@ -284,9 +284,25 @@ describe("API を読む", () => {
     installFetch(() => jsonResponse({ ...buildEmptyResponse(), unread_rules: 2 }));
     render(<FlowScreen />);
     expect(
-      await screen.findByText(/まだ一度も読めていない決まりが 2 個あるので/),
+      await screen.findByText(/まだ確かめられていないものがあります（2 種類）/),
     ).toBeTruthy();
     expect(screen.queryByText("いま、やることはありません（0 件）。")).toBeNull();
+  });
+
+  it("計算から受け取る決まり・件数の決まりが読めていないときも、0 件と言い切らず注意書きを開いておく", async () => {
+    setUrl("");
+    const problems = [
+      "「7 日応募が無い」: まだ確かめていません（この決まりのやることは出していません）",
+      "「架電を始める」: 担当者 5 人のうち 2 人はまだ数えていません（これから数え、次の周回で出します）",
+    ];
+    // unread_rules には、この 2 つは入らない
+    installFetch(() => jsonResponse({ ...buildEmptyResponse(), problems, unread_rules: 0 }));
+    render(<FlowScreen />);
+    expect(await screen.findByText(/まだ確かめられていないものがあります（2 種類）/)).toBeTruthy();
+    expect(screen.queryByText(/やることはありません/)).toBeNull();
+    const notes = document.querySelector("details.flow-notes");
+    expect(notes?.hasAttribute("open")).toBe(true);
+    expect(document.querySelector(".jc-snapshot-summary")?.textContent).toContain("読めなかったもの・注意 2 件（下）");
   });
 
   it("前から残っているものだけなら、そう書く", async () => {
@@ -383,7 +399,7 @@ describe("API を読む", () => {
       jsonResponse({ ...buildFixtureResponse(), stale: true, problems }),
     );
     render(<FlowScreen />);
-    const notes = (await screen.findByText(/読めなかったもの・注意 2 件/)).closest("details");
+    const notes = (await screen.findByText(/読めなかったもの・注意 2 件/, { selector: "summary" })).closest("details");
     if (!notes) throw new Error("注意書きの枠が無い");
     expect(notes.open).toBe(false);
     expect([...notes.querySelectorAll("li")].map((li) => li.textContent)).toEqual(problems);
@@ -393,6 +409,8 @@ describe("API を読む", () => {
     expect(last.compareDocumentPosition(notes) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     // 古い内容であることだけは、件数の横に出す
     expect(document.querySelector(".jc-snapshot-summary")?.textContent).toContain("少し古い内容です");
+    // 注意があることも件数の行に出し、下の注意書きへ飛べる
+    expect(screen.getByRole("link", { name: "読めなかったもの・注意 2 件（下）" }).getAttribute("href")).toBe(`#${notes.id}`);
   });
 
   it("前から残っている行には「期限を過ぎた」「休みのみ」を出さない", async () => {
@@ -456,6 +474,23 @@ describe("API を読む", () => {
     expect(
       screen.getByRole("link", { name: "合成案件 72 を画面で開く" }).getAttribute("href"),
     ).toBe("/app/crm?deal=72");
+  });
+
+  it.each([
+    [false, /次に数え直したときに消えます/],
+    [true, /途中までしか読めていません/],
+  ])("件数だけの行の中が 0 件のとき（途中まで: %s）", async (truncated, text) => {
+    setUrl("");
+    const task = { ...row(1, "J11", "2099-01-01"), key: "J11:owner:101", object_id: "", count: 3 };
+    installFetch((url) =>
+      url.endsWith("/members")
+        ? jsonResponse({ total: 0, truncated, items: [] })
+        : jsonResponse({ ...buildEmptyResponse(), tasks: [task] }),
+    );
+    render(<FlowScreen />);
+    fireEvent.click(await screen.findByRole("button", { name: /の取引を並べる/ }));
+    expect(await screen.findByText(text)).toBeTruthy();
+    if (truncated) expect(screen.queryByText(/取引はありません/)).toBeNull();
   });
 
   it("件数だけの行の中を読めなければ、理由を出す", async () => {

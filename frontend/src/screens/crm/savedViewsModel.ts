@@ -7,11 +7,11 @@ export interface ViewsClient {
   patch: (id:string,input:Partial<ViewInput>)=>Promise<SavedView>;
   remove: (id:string)=>Promise<void>;
 }
-/** Only screen metadata is removed. Filter bytes, order and repeated keys are preserved. */
+/** Only screen metadata (including the linked deal) is removed. Filter bytes, order and repeated keys are preserved. */
 export function queueQuery(search:string):string {
   return search.replace(/^\?/u,'').split('&').filter(part=>{
     let key=part.split('=')[0] ?? '';try{key=decodeURIComponent(key);}catch{/* preserve invalid input for server validation */}
-    return key!=='view' && key!=='cursor' && key!=='mode';
+    return key!=='view' && key!=='deal' && key!=='cursor' && key!=='mode';
   }).join('&');
 }
 export function selectedViewId(search:string):string|null {

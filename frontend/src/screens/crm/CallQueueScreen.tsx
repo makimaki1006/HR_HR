@@ -611,11 +611,13 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
     return () => { window.clearTimeout(t); };
   }, [qDraft]);
 
-  // 条件を URL に残す (再読み込みで復元)。履歴は増やさない
+  // 条件を URL に残す (再読み込みで復元)。履歴は増やさない。
+  // 「やること」から開いた取引は、ほかの取引を選ぶまで残す (保存するビューの条件には入れない)
+  const linkedOpen = linked !== null && selectedId === linked.id ? `deal=${linked.id}` : '';
   useEffect(() => {
     if (initialSearch !== undefined || winback) return;
-    try { window.history.replaceState(null, '', viewSearch(currentQuery, selectedViewId(search), mode === 'fixture') || window.location.pathname); } catch { /* URL を書けない環境では何もしない */ }
-  }, [currentQuery, search, mode, initialSearch, winback]);
+    try { window.history.replaceState(null, '', viewSearch([currentQuery, linkedOpen].filter(Boolean).join('&'), selectedViewId(search), mode === 'fixture') || window.location.pathname); } catch { /* URL を書けない環境では何もしない */ }
+  }, [currentQuery, linkedOpen, search, mode, initialSearch, winback]);
 
   // 「条件をクリア」はパイプラインを残す (選んだパイプラインの中で条件だけ戻す)
   const hasConditions = useMemo(() => filtersKey(filters) !== filtersKey({ ...DEFAULT_FILTERS, pipeline: filters.pipeline }), [filters]);

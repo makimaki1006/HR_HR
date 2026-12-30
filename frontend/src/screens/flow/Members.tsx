@@ -42,7 +42,11 @@ export function Members({ task }: { task: FlowTask }) {
   if (error !== "") return <p role="alert">{error}</p>;
   if (data === null) return <p role="status">取引を読んでいます…</p>;
   if (data.items.length === 0) {
-    return <p>いま当てはまる取引はありません。次の読み直しで、この行は消えます。</p>;
+    return data.truncated ? (
+      <p>途中までしか読めていません。読めた分には、当てはまる取引がありませんでした。</p>
+    ) : (
+      <p>いま当てはまる取引はありません。この行は、次に数え直したときに消えます（担当ごとの架電の件数は 1 日 1 回、朝に数えます）。</p>
+    );
   }
   const rest = data.total - data.items.length;
   return (

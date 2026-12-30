@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiHttpError } from '../../api/client';
 import type { ApiResult } from '../../api/client';
 import type { WorkspaceResponse } from '../../generated/WorkspaceResponse';
+import { queueQuery } from './savedViewsModel';
 import { CallQueueScreen, HOVER_PREFETCH_DELAY_MS } from './CallQueueScreen';
 import { makeItem, makeResponse, okMetadataFetch, okUserFetch, okCatalogFetch, resetDockStorage, setScreenHeight } from './queueTestUtil';
 import type { QueueFilters } from './queueModel';
@@ -38,10 +39,10 @@ const okR = (d: WorkspaceResponse): ApiResult<WorkspaceResponse> => ({ ok: true,
 const answer = async (c: Call | undefined, d: WorkspaceResponse) => { await act(async () => { c?.resolve(okR(d)); await Promise.resolve(); }); };
 
 const ITEMS = [makeItem('1'), makeItem('2'), makeItem('3'), makeItem('4')];
-async function renderScreen(df: DetailFetch, items = ITEMS, search = '?view=queue&owner=all') {
+async function renderScreen(df: DetailFetch, items = ITEMS, search: string | null = '?view=queue&owner=all') {
   const queue = (f: QueueFilters) => Promise.resolve<ApiResult<ReturnType<typeof makeResponse>>>({ ok: true, data: makeResponse(f, items) });
   render(<CallQueueScreen catalogFetcher={okCatalogFetch} userFetcher={okUserFetch} fetcher={queue} ownersFetcher={fixtureOwnersFetch} detailFetcher={df}
-    metadataFetcher={okMetadataFetch} zoomOptions={{ loadTimeoutMs: 600_000 }} initialSearch={search} />);
+    metadataFetcher={okMetadataFetch} zoomOptions={{ loadTimeoutMs: 600_000 }} {...(search === null ? {} : { initialSearch: search })} />);
   await waitFor(() => { expect(screen.getByRole('list', { name: '架電キュー' })).toBeTruthy(); });
 }
 const row = (n: string) => within(screen.getByRole('list', { name: '架電キュー' })).getByText(`架空会社${n}`).closest('button') as HTMLElement;
@@ -92,6 +93,20 @@ describe('「やること」からの入口 (?deal=)', () => {
     const bad = manual();
     await renderScreen(bad.fetcher, ITEMS, '?view=queue&owner=all&deal=abc');
     expect(bad.normal()).toHaveLength(0);
+  });
+
+  it('keeps the linked deal in the URL until another deal is selected, and never in a saved view query', async () => {
+    window.history.replaceState(null, '', '/app/crm?deal=77');
+    try {
+      await renderScreen(manual().fetcher, ITEMS, null);
+      const deal = () => new URLSearchParams(window.location.search).get('deal');
+      expect(deal()).toBe('77');
+      expect(queueQuery('?deal=77&owner=all')).toBe('owner=all');
+      fireEvent.click(row('1'));
+      await waitFor(() => { expect(deal()).toBeNull(); });
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
   });
 });
 

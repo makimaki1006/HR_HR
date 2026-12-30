@@ -19,6 +19,7 @@
 .flow-app .flow-person select { width: auto; max-width: 220px; min-height: 32px; font: inherit; }
 
 /* 注意書き（一覧の下に 1 行でたたむ） */
+.jc-snapshot-summary a[href="#flow-notes"] { align-self: flex-end; padding-bottom: 2px; text-decoration: underline; }
 .flow-notes { margin-top: 24px; padding: 8px 16px; border: 1px solid var(--jc-border); border-radius: 8px; background: var(--jc-paper); font-size: 13px; }
 .flow-notes summary { cursor: pointer; }
 .flow-notes summary .flow-count { margin-left: 8px; }

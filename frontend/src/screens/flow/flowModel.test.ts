@@ -16,6 +16,7 @@ import {
   summarize,
   taskAppUrl,
   unassignedOnly,
+  unconfirmedKinds,
 } from "./flowModel";
 import type { FlowTask } from "../../generated/FlowTask";
 
@@ -375,5 +376,26 @@ describe("行の開き先", () => {
     expect(url({ app_url: "/app/crm", object_id: "" })).toBe("/app/crm");
     expect(url({ app_url: "/app/job-copy?deal=12", object_id: "12" })).toBe("/app/job-copy?deal=12");
     expect(url({ app_url: null, object_id: "12" })).toBeNull();
+  });
+});
+
+describe("まだ確かめられていないものの種類", () => {
+  const kinds = (problems: string[], unread_rules = 0) => unconfirmedKinds({ problems, unread_rules });
+  it("見出しごとに 1 つと数え、読めたうえでの注意は数えない", () => {
+    expect(kinds([])).toBe(0);
+    expect(
+      kinds([
+        "「甲」: まだ確かめていません（この決まりのやることは出していません）",
+        "「甲」: 件数が多く、読み取りの上限で途中までしか数えていません",
+        "「乙」: 45 日を過ぎた応募の件数はまだ確かめられていません（やることには出していません）",
+        "「丙」: 90 日より前から止まっている取引が 5 件あります（やることには出していません。12/31 07:00時点、目安）",
+        "「丁」: 前から残っている 7 日を過ぎた応募が 5 件あります（やることには出していません。12/31 07:00時点）",
+        "「済み」の印をまだ読めていません（前に済みにした行が出ていることがあります）",
+      ]),
+    ).toBe(2);
+  });
+  it("知らない書き方の注意と、注意書きに出ない読めていない決まりも数える", () => {
+    expect(kinds(["架空の知らない注意"])).toBe(1);
+    expect(kinds([], 3)).toBe(3);
   });
 });
