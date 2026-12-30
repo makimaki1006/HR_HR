@@ -95,11 +95,16 @@ pub mod sample;
 
 // 5-4 1on1 の材料
 
+// 3-4 議事の約束
+pub mod mtg_promise;
+
 // 5-5 応募数の見込み
+pub mod listing_forecast;
 
 // 5-6 リストの受け取り
 
 // 5-7 応募者への連絡
+pub mod applicant_first;
 
 // ---------------------------------------------------------------------------
 // 登録 2: 部品 (自分の番号の行のすぐ下に `&名前::DRAFTER,` を 1 行)
@@ -151,11 +156,14 @@ static ALL: &[&dyn Drafter] = &[
 
     // 5-4 1on1 の材料
 
+    // 3-4 議事の約束
+    &mtg_promise::DRAFTER,
     // 5-5 応募数の見込み
-
+    &listing_forecast::DRAFTER,
     // 5-6 リストの受け取り
 
     // 5-7 応募者への連絡
+    &applicant_first::DRAFTER,
 ];
 
 pub fn all() -> &'static [&'static dyn Drafter] {
