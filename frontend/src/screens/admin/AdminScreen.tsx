@@ -16,6 +16,7 @@ import { DealNoteHoldsPanel } from './DealNoteHoldsPanel';
 import { CallersPanel } from './CallersPanel';
 import { FailedOpsPanel } from './FailedOpsPanel';
 import { FlowRolesPanel } from './FlowRoles';
+import { FlowUnitsPanel } from './FlowUnits';
 import { HubSpotUsagePanel } from './HubSpotUsagePanel';
 import { TalkPanel } from './TalkPanel';
 import { adminApiPath, adminHref, parseAdminRoute, type AdminRoute } from './route';
@@ -616,7 +617,7 @@ export function AdminScreen() {
     <NavigateContext.Provider value={navigate}>
       <div className="w8-page">
         <AdminNav />
-        {route.view === 'hubspot' ? <HubSpotUsagePanel /> : route.view === 'callers' ? <CallersPanel /> : route.view === 'crm-failed' ? <FailedOpsPanel /> : route.view === 'calendar' ? <CalendarPanel /> : route.view === 'deal-note-holds' ? <DealNoteHoldsPanel /> : route.view === 'flow-roles' ? <FlowRolesPanel /> : route.view === 'talk' ? <TalkPanel route={route} navigate={navigate} /> : <AdminBody route={route} />}
+        {route.view === 'hubspot' ? <HubSpotUsagePanel /> : route.view === 'callers' ? <CallersPanel /> : route.view === 'crm-failed' ? <FailedOpsPanel /> : route.view === 'calendar' ? <CalendarPanel /> : route.view === 'deal-note-holds' ? <DealNoteHoldsPanel /> : route.view === 'flow-roles' ? <><FlowRolesPanel /><FlowUnitsPanel /></> : route.view === 'talk' ? <TalkPanel route={route} navigate={navigate} /> : <AdminBody route={route} />}
       </div>
     </NavigateContext.Provider>
   );

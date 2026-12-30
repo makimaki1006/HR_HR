@@ -668,7 +668,9 @@ fn opt_text(v: &Value, key: &str) -> Option<String> {
 }
 
 /// 担当者の一覧 (有効な人を先に、アーカイブ済みは別に読む)。100 人ごと 1 回
-async fn read_owners(client: &HubSpotClient) -> Result<(Vec<OwnerFact>, bool), HubSpotError> {
+pub(super) async fn read_owners(
+    client: &HubSpotClient,
+) -> Result<(Vec<OwnerFact>, bool), HubSpotError> {
     let mut out: Vec<OwnerFact> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut truncated = false;
@@ -1177,7 +1179,7 @@ fn current(state: &Arc<AppState>, cfg: &GuessConfig, force: bool) -> Now {
 // API
 // ---------------------------------------------------------------------------
 
-struct Ctx {
+pub(super) struct Ctx {
     access: CrmAccess,
 }
 
@@ -1186,10 +1188,11 @@ pub fn router(access: CrmAccess) -> Router<Arc<AppState>> {
         .route("/api/flow/roles/candidates", routing::get(candidates))
         .route("/api/flow/roles/decide", routing::post(decide))
         .route("/api/flow/roles/config", routing::put(put_config))
+        .merge(super::units::routes())
         .layer(Extension(Arc::new(Ctx { access })))
 }
 
-fn err(status: StatusCode, code: &str, message: &str) -> Response {
+pub(super) fn err(status: StatusCode, code: &str, message: &str) -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
@@ -1198,18 +1201,22 @@ fn err(status: StatusCode, code: &str, message: &str) -> Response {
         .into_response()
 }
 
-fn json_response<T: Serialize>(body: T) -> Response {
+pub(super) fn json_response<T: Serialize>(body: T) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
-struct Who {
-    email: String,
+pub(super) struct Who {
+    pub(super) email: String,
 }
 
 /// オーナー (`NOTICE_DM_OWNER_EMAIL`) か管理者。どちらでもなければ 403。
 /// 認可で落ちる人は HubSpot を 1 回も読まない。
 #[allow(clippy::result_large_err)]
-async fn who(session: &Session, state: &Arc<AppState>, ctx: &Ctx) -> Result<Who, Response> {
+pub(super) async fn who(
+    session: &Session,
+    state: &Arc<AppState>,
+    ctx: &Ctx,
+) -> Result<Who, Response> {
     let p = rbac::authorize(session, state, &ctx.access, None)
         .await
         .map_err(IntoResponse::into_response)?;
@@ -1244,7 +1251,7 @@ fn fetch_request(headers: &HeaderMap) -> bool {
         })
 }
 
-fn csrf_ok(request: &axum::extract::Request) -> bool {
+pub(super) fn csrf_ok(request: &axum::extract::Request) -> bool {
     fetch_request(request.headers()) && crate::check_csrf(request).is_ok()
 }
 
