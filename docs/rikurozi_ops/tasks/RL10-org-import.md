@@ -74,7 +74,7 @@ CSV は `csv` クレート（`Cargo.toml` に既にある）で読む。
    - 同じ (source, external_id) が 2 つの違う member に結ばれたら `identity_conflict`（メールと手の両方で同じ member なら 1 行にまとめる）。
    - `exclusions.csv` にある (source, external_id) が対応表にあれば `excluded_identity`。
 5. `ops_member_identities` を **全部消してから** 4 の対応表を入れる。`ops_identity_exclusions` も全部消してから入れ直す。
-6. `targets.csv`: ファイルに出てくる月の `ops_monthly_targets` を全部消してから入れる（ほかの月は残す）。
+6. `targets.csv`: ファイルに出てくる月と部門の `ops_monthly_targets` を消してから入れる（ほかの月と、ファイルに無い部門の目標は残す。人の部門は、その月の初日のユニットの部門、無ければその人の部門）。
 
 `OrgImportSummary`（CLI は次の順に `key=value` を空白区切りで 1 行に出す）:
 
