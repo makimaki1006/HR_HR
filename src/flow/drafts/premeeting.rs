@@ -12,6 +12,10 @@
 //! - `MINIMAX_API_KEY` / `MINIMAX_BASE_URL`: 判定に使う MiniMax の鍵と接続先
 //!
 //! 下書きは読むだけ。HubSpot にも Slack にも顧客にも何も書かない・送らない。
+//!
+//! 2-0 の 2 段目（押すボタンの口）は、`would_send` 1 件につき [`Drafter::send`] を 1 回だけ呼ぶ。
+//! まとめの 1 通を作る朝の周回はまだ無いので、`send` は何も送らず理由を返す
+//! （1 取引のボタンから送ると、その日の対象 1 件ごとに投稿が重なるため）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
