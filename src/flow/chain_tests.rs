@@ -71,9 +71,16 @@ const NO_ROW: &[(&str, &str)] = &[
 /// 決まりの表に入る前の番号。表に入ったら、話の中の期待が効き、通らなければ落ちる
 const PENDING: &[(&str, &str)] = &[
     ("J06b", "FS が受け取った BPO のアポ。決まりの表の直しで入る"),
-    ("J08b", "商談メモが付いた行。部品だけが先にある"),
+    (
+        "J06c",
+        "新規営業のアポの会議と案内の行。部品が先にできている",
+    ),
+    ("J08b", "商談メモが付いた行。部品が先にできている"),
     ("J17b", "初回の案内を送る行。決まりの表の直しで入る"),
     ("J20b", "掲載前の確認の行。決まりの表の直しで入る"),
+    ("J22b", "掲載中の求人が 0 件の行。部品が先にできている"),
+    ("J22c", "応募が無い週の行。部品が先にできている"),
+    ("J22d", "定期 MTG の報告書の行。部品が先にできている"),
 ];
 
 /// 行は出るが、下書きの部品が無い番号と、その理由
@@ -108,10 +115,16 @@ const NO_DRAFT: &[(&str, &str)] = &[
 ];
 
 /// 部品はあるが、案件管理の中の計算 (求人の写し・議事) が要るので、ここでは作れない番号
-const DRAFT_ELSEWHERE: &[(&str, &str)] = &[(
-    "J20c",
-    "議事の約束の下書きは、案件管理が読んだ議事から作る。部品の試験で見る",
-)];
+const DRAFT_ELSEWHERE: &[(&str, &str)] = &[
+    (
+        "J20c",
+        "議事の約束の下書きは、案件管理が読んだ議事から作る。部品の試験で見る",
+    ),
+    (
+        "J21b",
+        "応募の報告の下書きは、案件管理の応募の集計から作る。部品の試験で見る",
+    ),
+];
 
 // ---------------------------------------------------------------------------
 // 状態を持つ偽の HubSpot
@@ -550,6 +563,8 @@ struct Chain {
     flow: FlowState,
     audit: AuditDb,
     rules: BTreeSet<String>,
+    /// 暦の決まり (月初など)。取引とは別に出るので、工程の期待には入れない
+    calendar: BTreeSet<String>,
     /// J03 が「預かっている人の件数」で出る版か
     holding: bool,
     /// 応募の報告の元 (中の計算から受け取る記録)
@@ -587,6 +602,11 @@ impl Chain {
             audit: start_sqlite_audit().await.0,
             rules: rows
                 .iter()
+                .map(|r| r["id"].as_str().unwrap().to_string())
+                .collect(),
+            calendar: rows
+                .iter()
+                .filter(|r| r["kind"] == "calendar")
                 .map(|r| r["id"].as_str().unwrap().to_string())
                 .collect(),
             holding: rows
@@ -664,35 +684,31 @@ impl Chain {
                 ..Default::default()
             })
             .await;
-        self.flow.feed(
-            RecordSource::ApplicantReports,
-            Ok((self.unreported.clone(), vec![])),
-        );
-        self.flow
-            .run_cycle(&self.client, Some(&self.audit), now, "1234")
-            .await;
         // 担当ごとの件数 (J04) は 1 周の残りの枠で数えるので、数え終わるまで 15 分ずつ進めて回す
-        for i in 1..=4 {
-            let r = self.flow.response(now, |_| true);
-            if !r.problems.iter().any(|p| p.contains("まだ数えていません")) {
+        for i in 0..=4 {
+            self.flow.feed(
+                RecordSource::ApplicantReports,
+                Ok((self.unreported.clone(), vec![])),
+            );
+            let t = now + chrono::Duration::minutes(15 * i);
+            self.flow
+                .run_cycle(&self.client, Some(&self.audit), t, "1234")
+                .await;
+            let left = self.flow.response(t, |_| true).problems;
+            if !left.iter().any(|p| p.contains("まだ数えていません")) {
                 break;
             }
-            let later = now + chrono::Duration::minutes(15 * i);
-            self.flow
-                .run_cycle(&self.client, Some(&self.audit), later, "1234")
-                .await;
         }
         let r = self.flow.response(now, |_| true);
         let place = format!("[{}] {what} ({})", self.name, now.format("%Y-%m-%d"));
         for p in &r.problems {
             self.errors.push(format!("{place}: 読めなかった {p}"));
         }
-        // 月初の行は毎月出るので、別の話で見る
-        let tasks: Vec<FlowTask> = r
+        let (calendar, tasks): (Vec<FlowTask>, Vec<FlowTask>) = r
             .tasks
             .into_iter()
-            .filter(|t| t.junction != "J01")
-            .collect();
+            .partition(|t| self.calendar.contains(&t.junction));
+        self.seen.extend(calendar.into_iter().map(|t| t.junction));
         let row = |j: &str, who: &str, due: &str| format!("{j} {who} {due}");
         let mut got: Vec<String> = tasks
             .iter()
@@ -742,8 +758,6 @@ impl Chain {
         }
         let mut ctx = DraftCtx::for_test(Some(self.client.clone()), Some(self.audit.clone()));
         ctx.now = now;
-        let state = Arc::get_mut(&mut ctx.state).expect("作ったばかり");
-        state.hubspot = Some(self.client.clone());
         if !t.object_id.is_empty() {
             ctx.records = records::of_deal(&self.audit, &t.object_id).await.unwrap();
         }
@@ -1171,6 +1185,9 @@ async fn renewal(c: &mut Chain) {
     let t = "2027-09-21T10:00";
     c.stage(NOU_DEAL, t, NOU, "1216616082");
     c.step("継続のヨミを入れた", t, &[]).await;
+    // 切れ目: 満了が来ても、ヨミのままの取引には行が出ない
+    c.step("満了の日、ヨミのまま", "2027-11-16T09:00", &[])
+        .await;
     let t = "2027-11-16T10:00";
     c.stage(NOU_DEAL, t, NOU, "52016159");
     c.step("解約になった", t, &[]).await;
@@ -1180,7 +1197,8 @@ async fn renewal(c: &mut Chain) {
         &[("J25", "head", "2028-02-21")],
     )
     .await;
-    let t = "2028-02-15T10:00";
+    // 2028 年の祝日は暦の表にまだ無いので、祝日をまたがない日にする
+    let t = "2028-02-24T10:00";
     c.deal(
         NEXT_DEAL,
         t,
@@ -1194,8 +1212,8 @@ async fn renewal(c: &mut Chain) {
     c.step("架電リストに戻した", t, &[]).await;
     c.step(
         "戻して 5 営業日、架電が無い (最初の工程に戻る)",
-        "2028-02-22T10:00",
-        &[("J04", "fs2", "2028-03-01")],
+        "2028-03-02T10:00",
+        &[("J04", "fs2", "2028-03-09")],
     )
     .await;
 }
@@ -1384,7 +1402,6 @@ async fn month_start(c: &mut Chain) {
             c.errors
                 .push(format!("[月初] {now}: {got:?} / 期待 {want:?}"));
         }
-        c.seen.insert("J01".into());
         c.done("J01");
     }
 }
@@ -1394,7 +1411,8 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
     let mut seen = BTreeSet::new();
     let mut errors = Vec::new();
 
-    for bpo in [true, false] {
+    // 話どうしは別の偽物・別の監査 DB なので、同時に進める
+    let main = |bpo: bool| async move {
         let mut c = Chain::new(if bpo {
             "BPO のアポ"
         } else {
@@ -1410,23 +1428,30 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
         to_listing(&mut c).await;
         applicant(&mut c).await;
         renewal(&mut c).await;
-        c.end(&mut seen, &mut errors);
-    }
+        c
+    };
     macro_rules! branch {
-        ($($name:literal => $f:ident),* $(,)?) => {$(
-            let mut c = Chain::new($name).await;
-            $f(&mut c).await;
-            c.end(&mut seen, &mut errors);
-        )*};
+        ($name:literal, $f:ident) => {
+            async {
+                let mut c = Chain::new($name).await;
+                $f(&mut c).await;
+                c
+            }
+        };
     }
-    branch! {
-        "未実施" => not_held,
-        "日を決め直す" => rescheduled,
-        "失注" => lost,
-        "キャンセル" => cancelled,
-        "未入金" => unpaid,
-        "応募なし・掲載 0 件" => no_applicant,
-        "月初" => month_start,
+    let (a, b, c, d, e, f, g, h, i) = futures::join!(
+        main(true),
+        main(false),
+        branch!("未実施", not_held),
+        branch!("日を決め直す", rescheduled),
+        branch!("失注", lost),
+        branch!("キャンセル", cancelled),
+        branch!("未入金", unpaid),
+        branch!("応募なし・掲載 0 件", no_applicant),
+        branch!("月初", month_start),
+    );
+    for c in [a, b, c, d, e, f, g, h, i] {
+        c.end(&mut seen, &mut errors);
     }
 
     // 番号の抜け: つなぎ目 J01〜J27・決まりの表・部品が出す番号の全部が、話を通ったか、理由の一覧にある
