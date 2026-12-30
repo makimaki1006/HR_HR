@@ -234,8 +234,9 @@ export function buildFixtureResponse(today: string = todayJst()): FlowTasksRespo
       hasDraft: false,
     }),
     deal(today, {
+      // 1-1 の決まりの表に無い番号の例（画面では最後の「そのほか」に出る）。
       junction: "J26",
-      junction_label: "キャンセルの承認（1-1 の表にはまだ無い番号の例）",
+      junction_label: "キャンセルの承認",
       step_from: "キャンセルのステージに入った",
       action: "承認の段を 1 つ進める",
       assignee: b,

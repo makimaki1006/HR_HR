@@ -2,10 +2,14 @@
 // 読むだけ（1-1 の API を読む。HubSpot にも人にも何も送らない）。
 //
 // - 1-1 がまだ無い・404・enabled=false のときは「まだ動いていません」と出す（エラーの画面にしない）。
+// - 1 周目がまだ終わっていない（as_of が空）ときは「まだ 1 回も確かめていません」だけを出す
+//   （0 件とも、古い内容とも見せない）。
 // - 「やること 0 件」と「読めなかった」は別々の文面・別々の見た目で出す。
 // - 開いている間は 2 分おきに読み直す。タブが隠れている間は読まない。
+//   読み直しが 1 回失敗しても、出ていた一覧は残して「読み直せませんでした」を上に足す。
 // - テスターでない人が直接開いたときは、proactive と同じ文面を出す（API が 403 で返す）。
-import { useCallback, useEffect, useMemo, useState } from "react";
+// - 見本（?mode=fixture）も、テスターか管理者のときだけ出す。
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   apiGet,
   apiPost,
@@ -22,6 +26,7 @@ import {
   assigneeState,
   bucketOf,
   groupTasks,
+  isOverdue,
   summarize,
   todayJst,
   unassignedOnly,
@@ -39,15 +44,20 @@ const REFRESH_MS = 120_000;
 const SMALL_LIST_ROWS = 20;
 
 const NOT_RUNNING_NO_API =
-  "まだ動いていません。やることを作る処理（API）がまだ入っていないため、何も表示できません。";
+  "まだ動いていません。やることを作る処理がまだ入っていないため、何も表示できません。";
 const NOT_RUNNING_DISABLED =
   "まだ動いていません。設定で止まっているため、やることは作っていません。";
+const NOT_CHECKED = "まだ 1 回も確かめていません。";
 const TESTER_ONLY = "この画面は、いまは決まった人だけが使えます。";
 const FORBIDDEN = "この画面を見る権限がありません。";
 const LOGIN_EXPIRED =
   "ログインが切れています。開き直してログインしてください。";
 const UNREADABLE =
   "読み込めませんでした。少し待ってから「読み直す」を押してください。";
+const REFRESH_FAILED =
+  "読み直せませんでした。いま出ているのは、最後に読めた内容です。";
+const DONE_FAILED =
+  "済みにできませんでした。少し待ってからもう一度押してください。";
 
 type Scope = "me" | "all" | "unassigned";
 
@@ -60,6 +70,7 @@ const SCOPE_LABEL: Record<Scope, string> = {
 type Phase =
   | { kind: "loading" }
   | { kind: "not-running"; message: string }
+  | { kind: "not-checked" }
   | { kind: "blocked"; message: string }
   | { kind: "unreadable"; message: string }
   | { kind: "ready"; data: FlowTasksResponse; scope: Scope };
@@ -76,13 +87,25 @@ function classify(error: ApiError): {
     if (error.status === 404) {
       return { kind: "not-running", message: NOT_RUNNING_NO_API };
     }
-    const body = error.body as { code?: unknown } | null | undefined;
-    if (body?.code === "consulting_tester_only") {
+    // 1-1 の API は 403 の本文の `error` に種類を入れて返す。
+    const body = error.body as { error?: unknown } | null | undefined;
+    if (body?.error === "consulting_tester_only") {
       return { kind: "blocked", message: TESTER_ONLY };
     }
     if (error.status === 403) return { kind: "blocked", message: FORBIDDEN };
   }
   return { kind: "unreadable", message: UNREADABLE };
+}
+
+/** 「済み」が失敗したときの文面。API が理由を返していれば、その理由を出す。 */
+function doneErrorText(error: ApiError): string {
+  if (error instanceof ApiHttpError) {
+    const body = error.body as { message?: unknown } | null | undefined;
+    if (typeof body?.message === "string" && body.message !== "") {
+      return body.message;
+    }
+  }
+  return DONE_FAILED;
 }
 
 function assigneeText(task: FlowTask): string {
@@ -98,11 +121,13 @@ function Row({
   task,
   today,
   showAssignee,
+  pending,
   onDone,
 }: {
   task: FlowTask;
   today: string;
   showAssignee: boolean;
+  pending: boolean;
   onDone: (task: FlowTask) => Promise<void>;
 }) {
   const bucket = bucketOf(task, today);
@@ -117,9 +142,7 @@ function Row({
     <tr className={rowClass}>
       <th scope="row">
         <span className="flow-action">{task.action}</span>
-        <small className="flow-rule">
-          {task.junction}・{task.junction_label}
-        </small>
+        <small className="flow-rule">{task.junction_label}</small>
         {task.count !== null && (
           <small className="flow-rule">対象 {task.count} 件</small>
         )}
@@ -145,22 +168,23 @@ function Row({
         )}
       </td>
       <td className="flow-num">
-        {task.overdue_days > 0 ? `${String(task.overdue_days)} 営業日` : "—"}
+        {task.overdue_days > 0
+          ? `${String(task.overdue_days)} 営業日`
+          : isOverdue(task, today)
+            ? "休みのみ"
+            : "—"}
       </td>
       <td>
         <div className="flow-links">
-          {task.hubspot_url ? (
+          {task.hubspot_url && (
             <OutLink
               href={task.hubspot_url}
               label="HubSpot で開く"
               name={`${task.title} を HubSpot で開く`}
             />
-          ) : (
-            <span className="flow-none">—</span>
           )}
-          {task.app_url ? (
-            <a href={task.app_url}>{appLinkLabel(task.app_url)}</a>
-          ) : (
+          {task.app_url && <a href={task.app_url}>{appLinkLabel(task.app_url)}</a>}
+          {!task.hubspot_url && !task.app_url && (
             <span className="flow-none">—</span>
           )}
         </div>
@@ -170,6 +194,7 @@ function Row({
           <button
             type="button"
             className="jc-button"
+            disabled={pending}
             onClick={() => {
               void onDone(task);
             }}
@@ -189,12 +214,14 @@ function Group({
   today,
   showAssignee,
   openAll,
+  pendingKeys,
   onDone,
 }: {
   group: TaskGroup;
   today: string;
   showAssignee: boolean;
   openAll: boolean;
+  pendingKeys: ReadonlySet<string>;
   onDone: (task: FlowTask) => Promise<void>;
 }) {
   // 期限を過ぎた行・今日の行がある工程は最初から開く。人が開いた後はその操作を優先する。
@@ -241,6 +268,7 @@ function Group({
                 task={task}
                 today={today}
                 showAssignee={showAssignee}
+                pending={pendingKeys.has(task.key)}
                 onDone={onDone}
               />
             ))}
@@ -259,6 +287,8 @@ function Body({
   isAdmin,
   today,
   doneError,
+  refreshError,
+  pendingKeys,
   onScope,
   onDone,
 }: {
@@ -269,11 +299,14 @@ function Body({
   isAdmin: boolean;
   today: string;
   doneError: string;
+  refreshError: string;
+  pendingKeys: ReadonlySet<string>;
   onScope: (scope: Scope) => void;
   onDone: (task: FlowTask) => Promise<void>;
 }) {
   const showAssignee = scope !== "me";
-  const openAll = groups.reduce((sum, group) => sum + group.tasks.length, 0) <= SMALL_LIST_ROWS;
+  const openAll =
+    groups.reduce((sum, group) => sum + group.tasks.length, 0) <= SMALL_LIST_ROWS;
   const zeroText =
     scope === "unassigned"
       ? "担当が決まっていない行はありません（0 件）。"
@@ -285,7 +318,7 @@ function Body({
           <div className="jc-notice flow-fresh">
             <p>
               最後に確かめたのは {formatDateTimeJst(data.as_of, "時刻不明")} です。
-              {data.stale && "（2 周回より古い内容です）"}
+              {data.stale && "（少し古い内容です）"}
             </p>
             {data.problems.map((problem) => (
               <p key={problem}>{problem}</p>
@@ -305,6 +338,11 @@ function Body({
         </span>
       </p>
       <div className="flow-body">
+        {refreshError && (
+          <p className="jc-notice flow-refresh-error" role="alert">
+            {refreshError}
+          </p>
+        )}
         {isAdmin && (
           <div className="flow-scope" role="group" aria-label="誰のやること">
             {(["me", "all", "unassigned"] as const).map((value) => (
@@ -337,12 +375,21 @@ function Body({
               today={today}
               showAssignee={showAssignee}
               openAll={openAll}
+              pendingKeys={pendingKeys}
               onDone={onDone}
             />
           ))
         )}
       </div>
     </>
+  );
+}
+
+function Loading() {
+  return (
+    <div className="flow-body">
+      <p role="status">読み込んでいます…</p>
+    </div>
   );
 }
 
@@ -380,11 +427,21 @@ export function FlowScreen() {
     () => new URLSearchParams(window.location.search).get("mode") === "fixture",
     [],
   );
+  // 見本も、対象の人（テスターか管理者）だけに見せる。誰か分かるまでは出さない。
+  const fixtureAllowed = nav !== null && (nav.consulting_tester || nav.is_admin);
+  const fixtureRefused = fixtureMode && nav !== null && !fixtureAllowed;
+  const fixturePending = fixtureMode && nav === null;
   const [scope, setScope] = useState<Scope>("me");
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
   const [doneKeys, setDoneKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [doneError, setDoneError] = useState("");
+  const [refreshError, setRefreshError] = useState("");
+  const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [reloadCount, setReloadCount] = useState(0);
+  /** 最後に読めた範囲。読み直しが失敗しても、この範囲の一覧は残す。 */
+  const lastReadyScope = useRef<Scope | null>(null);
+  /** 「済み」を送っている途中の行（続けて押しても 2 回送らない）。 */
+  const inFlight = useRef<Set<string>>(new Set());
 
   const load = useCallback(
     async (signal: AbortSignal): Promise<void> => {
@@ -400,13 +457,29 @@ export function FlowScreen() {
       if (signal.aborted) return;
       if (!result.ok) {
         const judged = classify(result.error);
+        // 読み直しが 1 回失敗しただけなら、出ていた一覧を残す
+        // （403 は権限が変わったかもしれないので、入れ替える）。
+        if (judged.kind !== "blocked" && lastReadyScope.current === scope) {
+          setRefreshError(REFRESH_FAILED);
+          return;
+        }
+        lastReadyScope.current = null;
         setPhase({ kind: judged.kind, message: judged.message });
         return;
       }
+      setRefreshError("");
       if (!result.data.enabled) {
+        lastReadyScope.current = null;
         setPhase({ kind: "not-running", message: NOT_RUNNING_DISABLED });
         return;
       }
+      if (result.data.as_of.trim() === "") {
+        // 1 周目がまだ終わっていない。0 件とも、古い内容とも見せない。
+        lastReadyScope.current = null;
+        setPhase({ kind: "not-checked" });
+        return;
+      }
+      lastReadyScope.current = scope;
       setPhase({ kind: "ready", data: result.data, scope });
     },
     [fixtureMode, scope],
@@ -444,21 +517,28 @@ export function FlowScreen() {
 
   const markDone = useCallback(
     async (task: FlowTask): Promise<void> => {
+      // 押している間は 1 回だけ送る（2 回目が失敗して「済みにできませんでした」と出ないように）。
+      if (inFlight.current.has(task.key)) return;
+      inFlight.current.add(task.key);
+      setPendingKeys(new Set(inFlight.current));
       setDoneError("");
-      if (!fixtureMode) {
-        const result = await apiPost<unknown>(
-          `/api/flow/tasks/${encodeURIComponent(task.key)}/done`,
-          {},
-          { expect: "text" },
-        );
-        if (!result.ok) {
-          setDoneError(
-            "済みにできませんでした。少し待ってからもう一度押してください。",
+      try {
+        if (!fixtureMode) {
+          const result = await apiPost<unknown>(
+            `/api/flow/tasks/${encodeURIComponent(task.key)}/done`,
+            {},
+            { expect: "text" },
           );
-          return;
+          if (!result.ok) {
+            setDoneError(doneErrorText(result.error));
+            return;
+          }
         }
+        setDoneKeys((previous) => new Set(previous).add(task.key));
+      } finally {
+        inFlight.current.delete(task.key);
+        setPendingKeys(new Set(inFlight.current));
       }
-      setDoneKeys((previous) => new Set(previous).add(task.key));
     },
     [fixtureMode],
   );
@@ -495,14 +575,18 @@ export function FlowScreen() {
           読み直す
         </button>
       </div>
-      {fixtureMode && (
+      {fixtureMode && fixtureAllowed && (
         <div className="flow-body flow-fixture-wrap">
           <p className="jc-notice flow-fixture">
-            見本です。架空の 10 行で表示しています（?mode=fixture）。本物のデータは表示しません。
+            見本です。架空の 10 行で表示しています。本物のデータは表示しません。
           </p>
         </div>
       )}
-      {data ? (
+      {fixtureRefused ? (
+        <Failure phase={{ kind: "blocked", message: TESTER_ONLY }} onRetry={retry} />
+      ) : fixturePending ? (
+        <Loading />
+      ) : data ? (
         <Body
           data={data}
           groups={groups}
@@ -511,15 +595,19 @@ export function FlowScreen() {
           isAdmin={isAdmin}
           today={today}
           doneError={doneError}
+          refreshError={refreshError}
+          pendingKeys={pendingKeys}
           onScope={setScope}
           onDone={markDone}
         />
+      ) : phase.kind === "not-checked" ? (
+        <div className="flow-body">
+          <p className="jc-notice flow-failure">{NOT_CHECKED}</p>
+        </div>
       ) : failure ? (
         <Failure phase={failure} onRetry={retry} />
       ) : (
-        <div className="flow-body">
-          <p role="status">読み込んでいます…</p>
-        </div>
+        <Loading />
       )}
     </div>
   );

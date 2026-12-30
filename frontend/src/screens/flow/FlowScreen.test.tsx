@@ -38,7 +38,7 @@ interface Stub {
 function installFetch(
   tasks: (url: string) => Response,
   nav: unknown = NAV_DEFAULT,
-  done: () => Response = () =>
+  done: () => Response | Promise<Response> = () =>
     new Response("OK", { status: 200, headers: { "Content-Type": "text/plain" } }),
 ): Stub {
   const calls: string[] = [];
@@ -188,6 +188,9 @@ describe("見本（?mode=fixture）", () => {
     // 応募の行に名前は出さない
     expect(screen.getByText("応募 900006")).toBeTruthy();
 
+    // 作り手の言葉（つなぎ目の番号）は画面に出さない
+    expect(screen.queryByText(/^J\d/)).toBeNull();
+
     // 担当の決まり方を文字で出す（候補・決まっていない）。応答に項目が無い行には印を出さない
     expect(screen.getAllByText("担当は候補")).toHaveLength(1);
     expect(screen.getAllByText("担当が決まっていない")).toHaveLength(1);
@@ -281,7 +284,7 @@ describe("API を読む", () => {
     setUrl("");
     installFetch(() =>
       jsonResponse(
-        { status: "error", code: "consulting_tester_only", message: "…" },
+        { error: "consulting_tester_only", message: "…" },
         403,
       ),
     );
@@ -296,7 +299,7 @@ describe("API を読む", () => {
 
   it("403 でも、テスター以外の理由なら権限の文面", async () => {
     setUrl("");
-    installFetch(() => jsonResponse({ status: "error" }, 403));
+    installFetch(() => jsonResponse({ error: "forbidden", message: "…" }, 403));
     render(<FlowScreen />);
     expect(await screen.findByText("この画面を見る権限がありません。")).toBeTruthy();
     expect(screen.queryByText(/読み込めませんでした/)).toBeNull();
@@ -313,10 +316,71 @@ describe("API を読む", () => {
     );
     render(<FlowScreen />);
     expect(await screen.findByText(/最後に確かめたのは/)).toBeTruthy();
-    expect(screen.getByText(/2 周回より古い内容/)).toBeTruthy();
+    expect(screen.getByText(/少し古い内容/)).toBeTruthy();
     expect(
       screen.getByText("ステージ名「A」が HubSpot にありません"),
     ).toBeTruthy();
+  });
+
+
+  it("1 周目がまだ終わっていない（as_of が空）ときは「まだ 1 回も確かめていません」だけ", async () => {
+    setUrl("");
+    installFetch(() =>
+      jsonResponse({
+        as_of: "",
+        stale: true,
+        enabled: true,
+        problems: ["まだ 1 回も確かめていません。数分後に開き直してください"],
+        tasks: [],
+      }),
+    );
+    render(<FlowScreen />);
+    expect(await screen.findByText("まだ 1 回も確かめていません。")).toBeTruthy();
+    // 0 件の文も 3 つの件数も、古い内容の行も出さない
+    expect(screen.queryByText(/0 件/)).toBeNull();
+    expect(document.querySelector(".jc-snapshot-summary")).toBeNull();
+    expect(screen.queryByText(/最後に確かめたのは/)).toBeNull();
+    expect(screen.queryByText(/数分後に開き直してください/)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("読み直しが 1 回失敗しても、出ていた一覧を残す", async () => {
+    setUrl("");
+    let fail = false;
+    installFetch(() =>
+      fail ? jsonResponse({ message: "boom" }, 500) : jsonResponse(buildFixtureResponse()),
+    );
+    render(<FlowScreen />);
+    await screen.findByText("架電を始める（番号が空の先は調べる）");
+    fail = true;
+    fireEvent.click(screen.getByRole("button", { name: "読み直す" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("読み直せませんでした");
+    // 一覧は残る（エラーの文に入れ替わらない）
+    expect(screen.getByText("架電を始める（番号が空の先は調べる）")).toBeTruthy();
+    expect(screen.queryByText(/読み込めませんでした/)).toBeNull();
+    // 読めたら元に戻る
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "読み直す" }));
+    await waitFor(() => {
+      expect(screen.queryByText(/読み直せませんでした/)).toBeNull();
+    });
+    expect(screen.getByText("架電を始める（番号が空の先は調べる）")).toBeTruthy();
+  });
+
+  it("期限が過ぎていても営業日で 0 日なら「休みのみ」と出す", async () => {
+    setUrl("");
+    const yesterday = new Date(Date.now() + 9 * 3600_000 - 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+    const base = buildEmptyResponse();
+    installFetch(() =>
+      jsonResponse({ ...base, tasks: [row(1, "J04", yesterday)] }),
+    );
+    render(<FlowScreen />);
+    await screen.findByText("合成のやること 1");
+    expect(screen.getByText("▲ 期限を過ぎた")).toBeTruthy();
+    expect(screen.getByText("休みのみ")).toBeTruthy();
   });
 
   it("タブが隠れている間は読まず、見えたときに読む", async () => {
@@ -336,6 +400,37 @@ describe("API を読む", () => {
       await screen.findByText("架電を始める（番号が空の先は調べる）"),
     ).toBeTruthy();
     expect(stub.calls).toHaveLength(1);
+  });
+});
+
+
+describe("見本を出す相手", () => {
+  it("テスターでも管理者でもない人には見本を出さない", async () => {
+    setUrl("?mode=fixture");
+    installFetch(() => jsonResponse(buildFixtureResponse()), {
+      ...NAV_DEFAULT,
+      consulting_tester: false,
+      is_admin: false,
+    });
+    render(<FlowScreen />);
+    expect(
+      await screen.findByText("この画面は、いまは決まった人だけが使えます。"),
+    ).toBeTruthy();
+    expect(screen.queryByText("架電を始める（番号が空の先は調べる）")).toBeNull();
+    expect(screen.queryByText(/架空の 10 行/)).toBeNull();
+  });
+
+  it("管理者には見本を出す", async () => {
+    setUrl("?mode=fixture");
+    installFetch(() => jsonResponse(buildFixtureResponse()), {
+      ...NAV_DEFAULT,
+      consulting_tester: false,
+      is_admin: true,
+    });
+    render(<FlowScreen />);
+    expect(
+      await screen.findByText("架電を始める（番号が空の先は調べる）"),
+    ).toBeTruthy();
   });
 });
 
@@ -398,6 +493,57 @@ describe("済み", () => {
     await waitFor(() => {
       expect(screen.getAllByRole("button", { name: "済み" })).toHaveLength(1);
     });
+  });
+
+
+  it("続けて押しても 1 回だけ送る（押している間は止める）", async () => {
+    setUrl("");
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const stub = installFetch(
+      () => jsonResponse(buildFixtureResponse()),
+      NAV_DEFAULT,
+      () =>
+        gate.then(
+          () =>
+            new Response("OK", {
+              status: 200,
+              headers: { "Content-Type": "text/plain" },
+            }),
+        ),
+    );
+    render(<FlowScreen />);
+    const buttons = await screen.findAllByRole("button", { name: "済み" });
+    fireEvent.click(at(buttons, 0));
+    fireEvent.click(at(buttons, 0));
+    await waitFor(() => {
+      expect(stub.doneCalls).toHaveLength(1);
+    });
+    expect(at(buttons, 0).hasAttribute("disabled")).toBe(true);
+    release?.();
+    await waitFor(() => {
+      expect(screen.getAllByRole("button", { name: "済み" })).toHaveLength(1);
+    });
+  });
+
+  it("API が理由を返したら、その理由を出す", async () => {
+    setUrl("");
+    installFetch(
+      () => jsonResponse(buildFixtureResponse()),
+      NAV_DEFAULT,
+      () =>
+        jsonResponse(
+          { error: "not_markable", message: "このやることは「済み」を押せません" },
+          400,
+        ),
+    );
+    render(<FlowScreen />);
+    const buttons = await screen.findAllByRole("button", { name: "済み" });
+    fireEvent.click(at(buttons, 0));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("このやることは「済み」を押せません");
   });
 
   it("API が断ったら理由を出し、行は残す", async () => {

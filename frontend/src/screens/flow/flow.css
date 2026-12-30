@@ -12,7 +12,7 @@
 .flow-fixture { margin: 0 !important; }
 .flow-fresh p { margin: 0; }
 .flow-fresh p + p { margin-top: 4px; }
-.flow-failure { margin: 0 0 12px !important; }
+.flow-failure, .flow-refresh-error { margin: 0 0 12px !important; }
 .flow-zero { padding: 24px 8px; }
 
 .flow-scope { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
