@@ -46,8 +46,8 @@
 | 15f | `NOTICE_DM_OWNER_EMAIL` | - | 知らせの DM の宛先 (1 人だけ)。`CONSULTING_TESTER_EMAILS` にもあること | 動かさない (error のログ) | `src/handlers/job_copy_live/notice_dm.rs` |
 | 15g | `NOTICE_DM_TIME` | `08:45` | 知らせの DM を送る時刻 (日本時間、06:00〜21:59)。既定は仮の値 | 既定の時刻 | `src/handlers/job_copy_live/notice_dm.rs` |
 | 15h | `NOTICE_DM_AIRWORK_LOG_SHEET_ID` | - | AirWork の取得の記録 (タブ「実行ログ」) があるシートの ID。サービスアカウントに閲覧の権限が要る。ブルルは `LISTING_PATROL_SHEET_ID`、アカウントの一覧は `BRURU_SHEET_ID`・`BRURU_SHEET_GID` を使う | 知らせに「AirWork のログインの記録（設定がありません）は読めませんでした」と書く | `src/handlers/job_copy_live/notice_dm/logins.rs` |
-| 15i | `NOTICE_DM_RECIPIENTS` | 未設定 (空) | 朝の知らせを、オーナー (`NOTICE_DM_OWNER_EMAIL`) に加えて担当者にも送る。`メール:役割` をカンマで並べる (例 `a@example.com:cs,b@example.com:manager`)。役割は `cs` (自分が `consultant` の案件だけ) と `manager` (全員分)。宛先 1 人につき 1 通。ログインできない会社の欄は、どの設定でもオーナー以外には出さない。**`CONSULTING_TESTER_EMAILS` に無い人には送らない** (知らせのリンク先の画面を開けないため。オーナーの知らせに 1 行)。**1 つでも形が違うとき (役割が無い・知らない役割・メールの形でない・Slack の文や URL を壊す文字・オーナー自身・同じ人の重複・空の項目) は、広く送る側に倒さず、オーナーだけに送る** (オーナーの知らせに 1 行)。担当が HubSpot の担当に見つからない・1 つに決まらない人にも送らない (オーナーの知らせに 1 行)。変更後は再起動 | オーナー 1 人のまま (今と同じ。読む計算も文面も変えない) | `src/handlers/job_copy_live/notice_dm.rs` |
-| 15j | `NOTICE_DM_DRY_RUN_RECIPIENTS` | 未設定 (空) | `1` で、宛先 (`NOTICE_DM_RECIPIENTS`) には送らず、「この人にはこう届く」を件数と案件の数だけでオーナーにまとめて 1 通で送る (取引名は出さない)。宛先の送った記録も残さない。**空・`0` のときだけ本当に送る。`true`・`on`・`yes` などほかの値は、試しのつもりが本物になりうるので、宛先を 0 人にして、オーナーの知らせに 1 行出す**。`NOTICE_DM_RECIPIENTS` が無ければ何もしない | 宛先に送る | `src/handlers/job_copy_live/notice_dm.rs` |
+| 15i | `WEEKLY_REVIEW_WRITES_ENABLED` | - | `1` か `true` で、週 1 の案件の見直しの「次の手」を HubSpot の取引 (CSアクション予定日 `actionyotei`・CSアクション内容 `actionnaiyou`) へ保存する。保存は案件管理の既存の書き込みの経路 (`PATCH /api/crm/deals/{id}`) を通るので、`CRM_WRITES_ENABLED` も同じに開く必要がある | **保存しない** (画面は「まだ保存されません」と出し、次の手はこの画面の下書きだけ。HubSpot にも台帳にも触らない) | `src/handlers/job_copy_live/weekly_review.rs` |
+| 15j | `WEEKLY_REVIEW_SETTINGS` | - | 週 1 の案件の見直しの設定の JSON (理由ごとの点数としきい値・1 人あたりに最初に出す件数。値は仮)。例 `{"mtg_gap_days":30,"mtg_gap_points":3,"contact_gap_days":30,"contact_gap_points":2,"expiry_days":90,"expiry_near_days":30,"expiry_mid_days":60,"expiry_near_points":4,"expiry_mid_points":3,"expiry_far_points":1,"expired_points":4,"negative_renewal_points":4,"applications_drop_points":3,"applications_few_points":2,"nps_low_flag_points":4,"no_contact_flag_points":4,"flag_points":1,"max_per_consultant":10}`。応募の減り方のしきい値は既存の計算 (`proactive`) のものを使う。**知らない名前は無視して読み進め、画面の注意書きに出す** (例: 前の版の `expiry_points`) | 既定値 (左の例と同じ) | `src/handlers/job_copy_live/weekly_review.rs` |
 
 ---
 
@@ -622,3 +622,10 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 毎分の `mem` の行の `trims=` / `trimmed_mb=` / `trim_ms=` で、返した回数・量・時間を見る。
 手元の 10 人・10 分の試験 (Linux の debug ビルド、同じ乱数) で、負荷の終わりの RSS 208→174MB、
 無負荷 3 分後 182→144MB。1 回 3 ミリ秒で、操作の応答時間は変わらなかった。
+
+## 朝の知らせの宛先 (ADR-050 追記)
+
+| 変数 | デフォルト | 用途 | 未設定時影響 | 参照 |
+|------|----------|------|-------------|------|
+| `NOTICE_DM_RECIPIENTS` | 未設定 (空) | 朝の知らせを、オーナー (`NOTICE_DM_OWNER_EMAIL`) に加えて担当者にも送る。`メール:役割` をカンマで並べる (例 `a@example.com:cs,b@example.com:manager`)。役割は `cs` (自分が `consultant` の案件だけ) と `manager` (全員分)。宛先 1 人につき 1 通。ログインできない会社の欄は、どの設定でもオーナー以外には出さない。**`CONSULTING_TESTER_EMAILS` に無い人には送らない** (知らせのリンク先の画面を開けないため。オーナーの知らせに 1 行)。**1 つでも形が違うとき (役割が無い・知らない役割・メールの形でない・Slack の文や URL を壊す文字・オーナー自身・同じ人の重複・空の項目) は、広く送る側に倒さず、オーナーだけに送る** (オーナーの知らせに 1 行)。担当が HubSpot の担当に見つからない・1 つに決まらない人にも送らない (オーナーの知らせに 1 行)。変更後は再起動 | オーナー 1 人のまま (今と同じ。読む計算も文面も変えない) | `src/handlers/job_copy_live/notice_dm.rs` |
+| `NOTICE_DM_DRY_RUN_RECIPIENTS` | 未設定 (空) | `1` で、宛先 (`NOTICE_DM_RECIPIENTS`) には送らず、「この人にはこう届く」を件数と案件の数だけでオーナーにまとめて 1 通で送る (取引名は出さない)。宛先の送った記録も残さない。**空・`0` のときだけ本当に送る。`true`・`on`・`yes` などほかの値は、試しのつもりが本物になりうるので、宛先を 0 人にして、オーナーの知らせに 1 行出す**。`NOTICE_DM_RECIPIENTS` が無ければ何もしない | 宛先に送る | `src/handlers/job_copy_live/notice_dm.rs` |
