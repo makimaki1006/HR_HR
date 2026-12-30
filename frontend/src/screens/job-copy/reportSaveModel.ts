@@ -6,8 +6,21 @@ import type { ReportDraft } from './reportSlidesModel';
 
 /** 取引の項目（複数行テキスト、システム用の JSON）。 */
 export const REPORT_SAVE_PROP = 'teiki_mtg_houkoku_data';
-/** 残す件数。 */
+/** 残す件数（人が保存した分だけで数える）。 */
 export const MAX_SAVED = 3;
+/**
+ * 流れの見張り役が作った下書きの印（`savedBy`）。Rust の `regular_report.rs` の `AUTO_BY` と同じ文字。
+ * 見張り役の分は直近3件の枠の外に、最大1件だけ持つ（D67）。人が保存しても、見張り役の分で人の分が消えない。
+ */
+export const AUTO_SAVED_BY = '流れの見張り役（自動の下書き）';
+const isAuto = (item: SavedReport): boolean => item.savedBy === AUTO_SAVED_BY;
+
+/** 人の分は新しい3件、見張り役の分は新しい1件だけ残す（新しい順のまま）。 */
+function keep(sorted: readonly SavedReport[]): SavedReport[] {
+  let humans = 0;
+  let autos = 0;
+  return sorted.filter(item => (isAuto(item) ? autos++ < 1 : humans++ < MAX_SAVED));
+}
 /** HubSpot の複数行テキストの上限（65,536 文字）より少し小さく。 */
 export const MAX_SAVE_CHARS = 65_000;
 
@@ -33,25 +46,28 @@ export function readSaved(value: string | null | undefined): SavedReport[] {
   try {
     const parsed = JSON.parse(value) as { items?: unknown };
     if (!Array.isArray(parsed.items)) return [];
-    return parsed.items.flatMap((item: unknown) => {
+    return keep(parsed.items.flatMap((item: unknown) => {
       const row = item as Partial<SavedReport> | null;
       return row && isText(row.savedAt) && validDraft(row.draft) ? [{ savedAt: row.savedAt, savedBy: isText(row.savedBy) ? row.savedBy : null, draft: row.draft }] : [];
-    }).sort((a, b) => b.savedAt.localeCompare(a.savedAt)).slice(0, MAX_SAVED);
+    }).sort((a, b) => b.savedAt.localeCompare(a.savedAt)));
   } catch {
     return [];
   }
 }
 
 /**
- * 新しい下書きを先頭に足し、直近3件にした値を作る。上限の文字数を超えるときは古いものから落とす。
+ * 新しい下書きを先頭に足し、人の分は直近3件・見張り役の分は1件にした値を作る。
+ * 上限の文字数を超えるときは、見張り役の分 → 古い人の分の順に落とす（新しい1件は落とさない）。
  * 新しい1件だけでも超えるときは null（文章が長すぎて保存できない）。
  */
 export function savedValue(list: readonly SavedReport[], item: SavedReport): string | null {
-  const items = [item, ...list].slice(0, MAX_SAVED);
+  const items = keep([item, ...list.filter(x => !(isAuto(item) && isAuto(x)))]);
   while (items.length) {
     const text = JSON.stringify({ version: 1, items });
     if (text.length <= MAX_SAVE_CHARS) return text;
-    items.pop();
+    if (items.length === 1) return null;
+    const auto = items.findIndex((x, i) => i > 0 && isAuto(x));
+    items.splice(auto > 0 ? auto : items.length - 1, 1);
   }
   return null;
 }

@@ -315,6 +315,18 @@ pub enum Aggregate {
     ImportName,
 }
 
+/// 記録を HubSpot の Search で読まず、HR_HR の中の計算から受け取る決まり
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordSource {
+    /// 報告の記録が見つからない応募がある取引 (案件管理の「応募の報告」と同じ計算)。
+    /// 始まりの項目は [`UNREPORTED_SINCE`] (記録が見つからない応募のうち、一番古い応募の日)
+    ApplicantReports,
+}
+
+/// [`RecordSource::ApplicantReports`] の始まりの項目
+pub const UNREPORTED_SINCE: &str = "unreported_since";
+
 /// 暦の決まりの回
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -347,6 +359,9 @@ pub struct Rule {
     pub kind: RuleKind,
     #[serde(default)]
     pub object: ObjectKind,
+    /// 記録を HR_HR の中の計算から受け取る (無ければ HubSpot の Search で読む)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<RecordSource>,
     /// 今いるステージ (どれか)。`in_stage` では始まりの印、`date_offset` では「ここから出たら消える」
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<StageRef>,
@@ -690,6 +705,16 @@ impl Rule {
                     e.push(p("calendar の担当は役割で書いてください".into()));
                 }
             }
+        }
+        if self.source.is_some()
+            && (self.kind != RuleKind::InStage
+                || self.object != ObjectKind::Deal
+                || self.start_property.as_deref() != Some(UNREPORTED_SINCE)
+                || self.aggregate.is_some())
+        {
+            e.push(p(format!(
+                "source を使う決まりは、取引の in_stage で、start_property を {UNREPORTED_SINCE} にしてください"
+            )));
         }
         if self.aggregate == Some(Aggregate::Owner) && self.aggregate_owner_property().is_none() {
             e.push(p(

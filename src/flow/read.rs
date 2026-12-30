@@ -306,6 +306,10 @@ pub fn plan(
     default_lookback: u32,
     out_of_range: bool,
 ) -> Option<RulePlan> {
+    // HR_HR の中の計算から受け取る決まりは、HubSpot を読まない
+    if rule.rule.source.is_some() {
+        return None;
+    }
     let o = rule.rule.object;
     let lookback = rule.rule.lookback_days.unwrap_or(default_lookback) as i64;
     let cutoff = today - Duration::days(lookback);
