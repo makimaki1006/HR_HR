@@ -32,7 +32,8 @@ import {
   unassignedOnly,
   type TaskGroup,
 } from "./flowModel";
-import type { FlowTask, FlowTasksResponse } from "./types";
+import type { FlowTask } from "../../generated/FlowTask";
+import type { FlowTasksResponse } from "../../generated/FlowTasksResponse";
 
 /** 開いている間の読み直し間隔。 */
 const REFRESH_MS = 120_000;
@@ -137,7 +138,7 @@ function Row({
 }) {
   const [open, setOpen] = useState(false);
   const draftId = useId();
-  const hasDraft = task.has_draft === true;
+  const hasDraft = task.has_draft;
   const bucket = bucketOf(task, today);
   const assignee = assigneeState(task);
   const rowClass =
@@ -237,13 +238,7 @@ function Row({
         <td colSpan={showAssignee ? 8 : 7}>
           <div className="flow-draft-slot">
             <Suspense fallback={<p role="status">読み込み中…</p>}>
-              <DraftPanel
-                task={{
-                  ...task,
-                  assignee_source: task.assignee_source ?? "confirmed",
-                  has_draft: true,
-                }}
-              />
+              <DraftPanel task={task} />
             </Suspense>
           </div>
         </td>

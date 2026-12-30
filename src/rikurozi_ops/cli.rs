@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use super::{
     batches, call_match, calls_check_export, check, consumption, cs, cs_meetings, cs_steps, daily,
-    db, derive, ingest, org, readonly, report, summary_export, time, views_export,
+    db, derive, ingest, night, org, readonly, report, summary_export, time, views_export,
 };
 
 /// `--db` を省略したときの DB の場所。
@@ -85,6 +85,7 @@ const USAGE: &str = "\
   meetings-import [--db PATH] [--recordings DIR] [--invitations DIR]  録画と会議の案内の受け渡しを取り込む（結び付けは link-recordings）
   export-watch [--db PATH] --as-of YYYY-MM-DD --out-dir DIR [--run-status FILE]  業務の決まりの見張り（R1〜R26 の 19 個）を CSV に書き出す
   feedback-import [--db PATH] --file CSV [--allow-empty]  ユニット長の FB の記録（day,target_member_id,issue,next_action）を丸ごと入れ替える（0 件のファイルは --allow-empty のときだけ）
+  night-check --paste-config PATH  夜の機械で毎朝の回を始めてよいか確かめる（貼る先が写しのシートだけであること。DB は開かない。設定は環境変数 RIKUROZI_OPS_DB_PATH・RIKUROZI_OPS_SHEET_COPY・RIKUROZI_OPS_SHEET_REAL・RIKUROZI_OPS_SHEET_ID_MIN_LEN・RIKUROZI_OPS_ALLOW_REAL_SHEET）
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -143,6 +144,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "meetings-import" => meetings_import_command(&args[1..], now, out, err),
         "export-watch" => export_watch_command(&args[1..], out, err),
         "feedback-import" => feedback_import_command(&args[1..], now, out, err),
+        "night-check" => night_check(&args[1..], out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -2345,6 +2347,58 @@ fn feedback_import_command(
             1
         }
     }
+}
+
+/// `night-check --paste-config PATH`: 夜の機械で毎朝の回を始めてよいか確かめる（3-1）。
+///
+/// - 設定は環境変数で読む（`RIKUROZI_OPS_DB_PATH`・`RIKUROZI_OPS_SHEET_COPY`・`RIKUROZI_OPS_SHEET_REAL`）。
+/// - `--db` は取らない（DB の置き場所は環境変数 1 つ。DB は開かない）。
+/// - 通れば `night-check ok …` の 1 行を標準出力へ、止めるときは理由を 1 行ずつ標準エラーへ出す。
+///   どちらにもシートの ID は出さない。
+/// - 終了コード: 通れば 0、止める理由があれば 1、引数が違う・足りなければ 2。
+fn night_check(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    night_check_with(args, |name| std::env::var(name).ok(), out, err)
+}
+
+/// `night_check` の中身（設定を読む口を差し替えられる形。テストから呼ぶ）。
+pub(crate) fn night_check_with(
+    args: &[String],
+    lookup: impl Fn(&str) -> Option<String>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let usage_message = "引数が違う・足りません（night-check --paste-config PATH）";
+    let Some(paste_config) = parse_night_check_args(args) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+
+    let report = night::check(lookup, std::path::Path::new(&paste_config));
+    if report.is_ok() {
+        let _ = writeln!(out, "{}", report.ok_line());
+        return 0;
+    }
+    for problem in &report.problems {
+        let _ = writeln!(err, "night-check: {problem}");
+    }
+    1
+}
+
+/// `--paste-config PATH` を読む（`--db` は取らない）。
+///
+/// 値が無い・同じオプションが 2 回・ほかのオプションや位置引数があるときは `None`。
+fn parse_night_check_args(args: &[String]) -> Option<String> {
+    let mut paste_config = None;
+    let mut i = 0;
+    while i < args.len() {
+        let value = args.get(i + 1)?;
+        if args[i] != "--paste-config" || paste_config.is_some() {
+            return None;
+        }
+        paste_config = Some(value.clone());
+        i += 2;
+    }
+    paste_config
 }
 
 /// `run-daily` の引数。

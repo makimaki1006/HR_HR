@@ -1042,6 +1042,46 @@ async fn 再送で_hubspot_の値が変わっていたら_上書きせず_failed
     assert_eq!(ops[0]["status"], "failed");
 }
 
+/// 取引のステージを HubSpot の側で動かす (人の操作の代わり)
+fn move_by_hand(e: &Env, stage: &str) {
+    e.hs.lock()
+        .unwrap()
+        .objects
+        .get_mut(&("deals".to_string(), DEAL.to_string()))
+        .unwrap()
+        .insert("dealstage".into(), stage.into());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 元のステージを渡した移動は_今のステージが違えば書かず_再送でも比べる() {
+    let mut f = base_fake();
+    f.patch_fail = vec![500];
+    let e = env_with(f, open(), true).await;
+    let from = e.hs.lock().unwrap().value("deals", DEAL, "dealstage");
+    let body = |op: &str, from: Option<&str>| {
+        json!({"operation_id": op, "base": {"bpo_10": null}, "set": {"bpo_10": "reception_refused"},
+            "stage": {"pipeline_id": PIPELINE, "stage_id": FUZUU, "from_stage_id": from}})
+    };
+    // 見ていたステージと違えば、送る前に止める
+    let (s, v) = e.patch(body("op-from-00001", Some("999"))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["changed_by_hubspot"], json!(["dealstage"]));
+    assert_eq!(e.calls("PATCH"), 0);
+    // 再送を待つ間に人が動かしたら、戻さない
+    let (s, _) = e.patch(body("op-from-00002", from.as_deref())).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    move_by_hand(&e, SASHIMODOSHI);
+    e.make_due("op-from-00002");
+    write::run_due(&e.audit, &e.client, &e.write).await;
+    let (status, _, code) = e.ledger("op-from-00002");
+    assert_eq!((status.as_str(), code.as_str()), ("failed", "conflict"));
+    let now = e.hs.lock().unwrap().value("deals", DEAL, "dealstage");
+    assert_eq!(now.as_deref(), Some(SASHIMODOSHI));
+    // 渡さない CRM の画面は今までどおり移せる
+    let (s, v) = e.patch(body("op-from-00003", None)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn 再送の途中で応答だけ失われた書き込みは_保存済みとして扱う() {
     // 1 回目: HubSpot には書けたが応答が 5xx だった想定 (値は既に新しい)
@@ -2864,11 +2904,14 @@ async fn flow_env(fake: Fake) -> (Router, Shared<Fake>, SharedConn, String) {
         Arc::new(super::caller_metrics::CallerMetricsState::new()),
     );
     let flow = Arc::new(FlowState::new(true));
-    flow.set_tasks_for_test(vec![drafts_tests::task(DEAL)]);
+    let mut task = drafts_tests::task(DEAL);
+    task.assignee_email = Some(OPERATOR.into());
+    flow.set_tasks_for_test(vec![task]);
     let app = Router::new()
         .merge(drafts::routes::router_with(
             access,
             flow,
+            Arc::default(),
             Arc::new(move |s, st, id, b| {
                 Box::pin(write::patch_deal(
                     s,

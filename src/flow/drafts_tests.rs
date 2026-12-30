@@ -13,11 +13,14 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 use tower_sessions::{MemoryStore, Session, SessionManagerLayer};
 
-use super::actions::{self, ActionId, FlowActionState};
+use super::actions::{self, ActionId, FlowActionState, What};
 use super::detect::{detect, BusinessCalendar, DetectCtx, FlowRecord};
+use super::drafts::build::{check, Drafts};
 use super::drafts::routes::{router_with, DealWriter};
 use super::drafts::switch::{FlowSwitchMode, Switch};
-use super::drafts::{SendOutcome, WouldWrite};
+use super::drafts::{
+    FlowDraft, FlowDraftFile, FlowFileKind, SendOutcome, WouldSend, WouldWrite, FILE_MAX_BYTES,
+};
 use super::records::{self, FlowRecordValue, SaveError, Who};
 use super::rules::{resolve, FlowConfig};
 use super::tests::{at, config, pipelines, NOW};
@@ -34,6 +37,10 @@ const ADMIN: &str = "admin@f-a-c.co.jp";
 const TESTER: &str = "tester@f-a-c.co.jp";
 const TESTER2: &str = "tester2@f-a-c.co.jp";
 const OTHER: &str = "other@f-a-c.co.jp";
+/// 担当でないテスター
+const BYSTANDER: &str = "bystander@f-a-c.co.jp";
+/// 見本の会議の下書きの名前 (日時は `drafts/sample.rs` の既定)
+const ZOOM: &str = "zoom@2026-12-20T14:00";
 
 /// 見本の部品 (`drafts/sample.rs`) が出る「やること」
 pub(crate) fn task(deal: &str) -> FlowTask {
@@ -43,10 +50,10 @@ pub(crate) fn task(deal: &str) -> FlowTask {
         junction_label: "試験".into(),
         step_from: "前".into(),
         action: "次".into(),
-        assignee_email: None,
+        assignee_email: Some(TESTER.into()),
         assignee_name: None,
-        assignee_missing: true,
-        assignee_source: AssigneeSource::Fallback,
+        assignee_missing: false,
+        assignee_source: AssigneeSource::Confirmed,
         has_draft: true,
         object_type: FlowObjectType::Deal,
         object_id: deal.into(),
@@ -96,11 +103,16 @@ impl Drop for Switches {
 #[derive(Default)]
 struct Hs {
     memo: Option<String>,
+    /// 商談の日時 (会議の下書きの名前に入る)
+    meeting: Option<String>,
     reads: usize,
 }
 
 struct Env {
     app: Router,
+    flow: Arc<FlowState>,
+    drafts: Arc<Drafts>,
+    state: Arc<crate::AppState>,
     hs: Arc<Mutex<Hs>>,
     /// 書く口に届いた本文
     writes: Arc<Mutex<Vec<(String, Value)>>>,
@@ -111,10 +123,20 @@ struct Env {
 }
 
 async fn hs_get(State(hs): State<Arc<Mutex<Hs>>>, req: Request<Body>) -> Response {
+    let path = req.uri().path().to_string();
+    if path.ends_with("/associations/deals/0-420/batch/read") {
+        return Json(json!({"results": [{"from": {"id": DEAL}, "to": [
+            {"toObjectId": 88, "associationTypes": []}
+        ]}]}))
+        .into_response();
+    }
     assert_eq!(req.method(), "GET", "HubSpot に直接書かない");
+    if !path.ends_with(DEAL) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut h = hs.lock().unwrap();
     h.reads += 1;
-    Json(json!({"id": DEAL, "properties": {"bpo_16": h.memo}})).into_response()
+    Json(json!({"id": DEAL, "properties": {"bpo_16": h.memo, "scheduled_business_meeting_date": h.meeting}})).into_response()
 }
 
 async fn hubspot(hs: Arc<Mutex<Hs>>) -> Arc<HubSpotClient> {
@@ -162,16 +184,20 @@ async fn env_on(audit: AuditDb, conn: SharedConn, hs: Arc<Mutex<Hs>>, with_audit
         crate::handlers::admin::contract_tests::test_state(with_audit.then(|| audit.clone()));
     let st = Arc::get_mut(&mut state).unwrap();
     st.config.consulting_testers = crate::auth::consulting_testers::ConsultingTesters::from_list(
-        &format!("{TESTER},{TESTER2}"),
+        &format!("{TESTER},{TESTER2},{BYSTANDER}"),
     );
     st.hubspot = Some(hubspot(hs.clone()).await);
     let access = CrmAccess::from_list("")
         .with_test_role(ADMIN, CrmRole::Admin)
         .with_test_role(TESTER, CrmRole::Consultant)
         .with_test_role(TESTER2, CrmRole::Consultant)
+        .with_test_role(BYSTANDER, CrmRole::Consultant)
         .with_test_role(OTHER, CrmRole::Consultant);
     let flow = Arc::new(FlowState::new(true));
     flow.set_tasks_for_test(vec![task(DEAL)]);
+    // 取引の担当 (営業) は 2 人目のテスター
+    flow.set_deal_owner_for_test(KEY, TESTER2);
+    let drafts: Arc<Drafts> = Arc::default();
     let writes: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
     let answer = Arc::new(Mutex::new((200u16, json!({"status": "saved"}))));
     let (w, a, h) = (writes.clone(), answer.clone(), hs.clone());
@@ -196,12 +222,15 @@ async fn env_on(audit: AuditDb, conn: SharedConn, hs: Arc<Mutex<Hs>>, with_audit
         })
     });
     let app = Router::new()
-        .merge(router_with(access, flow, writer))
+        .merge(router_with(access, flow.clone(), drafts.clone(), writer))
         .route("/__test/session", routing::post(inject))
-        .with_state(state)
+        .with_state(state.clone())
         .layer(SessionManagerLayer::new(MemoryStore::default()));
     Env {
         app,
+        flow,
+        drafts,
+        state,
         hs,
         writes,
         answer,
@@ -347,7 +376,7 @@ async fn offと未知の値では書くはずのものだけ見せて何も書�
         assert_eq!(drafts[0]["would_write"][0]["to"], "新しいメモ", "{v:?}");
         assert_eq!(drafts[0]["switch"]["mode"], "off", "{v:?}");
         assert_eq!(drafts[1]["would_send"][0]["summary"], "商談の会議");
-        for id in ["memo", "zoom"] {
+        for id in ["memo", ZOOM] {
             let (s, r) = e.act(&t, id, &d["built_at"]).await;
             assert_eq!(
                 (s, &r["code"]),
@@ -438,8 +467,8 @@ async fn 再起動しても二度目はしない_途中で落ちたものは分�
         .lock()
         .unwrap()
         .execute(
-            "INSERT INTO flow_actions VALUES (?1, ?2, 'sample', 'zoom', 'reserved', 'c', ?3, ?4, ?4, '')",
-            rusqlite::params![format!("{KEY}|sample|zoom"), KEY, TESTER, old],
+            "INSERT INTO flow_actions VALUES (?1, ?2, 'sample', ?5, 'reserved', 'c', ?3, ?4, ?4, '', 'send', '', '', '', '')",
+            rusqlite::params![format!("{KEY}|sample|{ZOOM}"), KEY, TESTER, old, ZOOM],
         )
         .unwrap();
     // 再起動
@@ -450,7 +479,7 @@ async fn 再起動しても二度目はしない_途中で落ちたものは分�
         (&r["already"], &r["action"]["state"]),
         (&json!(true), &json!("done"))
     );
-    let (_, r) = e2.press(&t, "zoom").await;
+    let (_, r) = e2.press(&t, ZOOM).await;
     assert_eq!(
         (&r["already"], &r["action"]["state"]),
         (&json!(true), &json!("unknown")),
@@ -535,12 +564,12 @@ async fn 会議の作成は1回で_urlが次の下書きに入る() {
     let _sw = Switches::set(Some("button")).await;
     let e = env().await;
     let t = e.login(TESTER).await;
-    let (_, r) = e.press(&t, "zoom").await;
+    let (_, r) = e.press(&t, ZOOM).await;
     assert_eq!(r["action"]["result"], "https://example.com/meeting", "{r}");
     let d = e.draft(&t, false).await;
     let body = d["groups"][0]["drafts"][2]["body_text"].as_str().unwrap();
     assert!(body.ends_with("https://example.com/meeting"), "{body}");
-    let (_, r) = e.press(&t, "zoom").await;
+    let (_, r) = e.press(&t, ZOOM).await;
     assert_eq!(r["already"], true);
     // 押す所の無い下書き (メール) は押せない
     let (s, _) = e.press(&t, "mail").await;
@@ -605,6 +634,10 @@ fn 書けるのは取引1件の別々の項目だけ_担当は書けない() {
         vec![w("deals", "1", "hubspot_owner_id")],
         vec![w("deals", "1", "pipeline")],
         vec![w("deals", "1", "dealstage")],
+        vec![WouldWrite {
+            pipeline_id: Some("p".into()),
+            ..w("deals", "1", "dealstage")
+        }],
     ] {
         assert!(ok(&bad).is_err(), "{bad:?}");
     }
@@ -618,7 +651,7 @@ fn 書けるのは取引1件の別々の項目だけ_担当は書けない() {
 async fn 実行が落ちても分からないとして残り_周回から呼んでも一度だけ() {
     let (audit, _conn) = start_sqlite_audit().await;
     let id = ActionId::new("J07-1-1", "sample", "post");
-    let r = actions::once(&audit, &id, actions::BY_AUTO, || async {
+    let r = actions::once(&audit, &id, actions::BY_AUTO, What::send(), || async {
         panic!("途中で落ちた")
     })
     .await
@@ -629,10 +662,16 @@ async fn 実行が落ちても分からないとして残り_周回から呼ん�
         let id = ActionId::new("J07-1-1", "sample", draft);
         for _ in 0..3 {
             let c = calls.clone();
-            actions::once(&audit, &id, actions::BY_AUTO, move || async move {
-                c.fetch_add(1, Ordering::SeqCst);
-                SendOutcome::Done("送りました".into())
-            })
+            actions::once(
+                &audit,
+                &id,
+                actions::BY_AUTO,
+                What::send(),
+                move || async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    SendOutcome::Done("送りました".into())
+                },
+            )
             .await
             .unwrap();
         }
@@ -655,7 +694,7 @@ async fn 予約を残せなければ実行しない() {
     let ran = Arc::new(AtomicUsize::new(0));
     let c = ran.clone();
     let id = ActionId::new("k", "sample", "memo");
-    let r = actions::once(&audit, &id, TESTER, move || async move {
+    let r = actions::once(&audit, &id, TESTER, What::send(), move || async move {
         c.fetch_add(1, Ordering::SeqCst);
         SendOutcome::Done(String::new())
     })
@@ -779,15 +818,23 @@ async fn 記録の形が違えば断る() {
         ("7001", "nothing", "", "2026-12-16"),
         ("abc", "first_mtg_date", "", "2026-12-16"),
     ] {
-        let r = records::save(&audit, deal, kind, sub, value, &who).await;
+        let r = records::save(&audit, deal, kind, sub, value, None, &who).await;
         assert!(
             matches!(r, Err(SaveError::Invalid(_))),
             "{deal} {kind} {sub} {value}"
         );
     }
-    records::save(&audit, "7001", "prepublish_ok", "88", "2026-12-16", &who)
-        .await
-        .unwrap();
+    records::save(
+        &audit,
+        "7001",
+        "prepublish_ok",
+        "88",
+        "2026-12-16",
+        None,
+        &who,
+    )
+    .await
+    .unwrap();
     assert_eq!(records::all(&audit).await.unwrap().len(), 1);
 }
 
@@ -837,6 +884,7 @@ fn 記録を日付の元にした決まりが始まり_記録とステージで�
                 .into_iter()
                 .collect(),
             newer_company_deal: None,
+            weight: None,
         }];
         let own: Vec<FlowRecordValue> = date
             .map(|d| FlowRecordValue {
@@ -849,7 +897,7 @@ fn 記録を日付の元にした決まりが始まり_記録とステージで�
             })
             .into_iter()
             .collect();
-        records::attach(&mut recs, &own);
+        records::attach(&mut recs, &own, &Default::default());
         rules
             .iter()
             .filter(|r| r.rule.id.starts_with("J19"))
@@ -879,4 +927,554 @@ fn 決まりの表に書けるのは決まった記録だけ() {
     v["date"]["property"] = json!("record:nothing");
     *r = serde_json::from_value(v).unwrap();
     assert!(cfg.validate().is_err());
+}
+
+// ---------------------------------------------------------------------------
+// だれに見せるか
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 担当でない人には担当だけの下書きと根拠を外し_押させない() {
+    let _sw = Switches::set(Some("button")).await;
+    let e = env().await;
+    // やることの担当・取引の担当・管理者は全部見える
+    for who in [TESTER, TESTER2, ADMIN] {
+        let c = e.login(who).await;
+        let d = e.draft(&c, false).await;
+        assert_eq!(d["viewer_is_owner"], true, "{who}");
+        assert_eq!(d["viewer_can_settle"], who == ADMIN);
+        assert_eq!(d["groups"][0]["drafts"].as_array().unwrap().len(), 3);
+        assert_eq!(d["groups"][0]["hidden_drafts"], 0);
+    }
+    let b = e.login(BYSTANDER).await;
+    let d = e.draft(&b, false).await;
+    assert_eq!(d["viewer_is_owner"], false);
+    // 見本で印を付けてあるのはメモだけ。付け忘れ (会議・メール) は見せない
+    let g = &d["groups"][0];
+    assert_eq!(g["drafts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&g["drafts"][0]["id"], &g["hidden_drafts"]),
+        (&json!("memo"), &json!(2))
+    );
+    assert_eq!(g["drafts"][0]["hidden_sources"], 1);
+    assert_eq!(g["drafts"][0]["sources"].as_array().unwrap().len(), 1);
+    assert!(!d.to_string().contains("customer@example.com"), "{d}");
+    // 見えている下書きも押せず、ファイルも担当だけ
+    let (s, r) = e.act(&b, "memo", &d["built_at"]).await;
+    assert_eq!(
+        (s, &r["code"]),
+        (StatusCode::FORBIDDEN, &json!("owner_only"))
+    );
+    let file = |id: &str| {
+        format!(
+            "/api/flow/tasks/{KEY}/draft/file?drafter=sample&draft_id={id}&name=%E6%9E%B6%E7%A9%BA.csv&built_at={}",
+            urlencoding::encode(d["built_at"].as_str().unwrap())
+        )
+    };
+    let (s, _) = e
+        .send("GET", &file("mail"), Some(&b), false, Value::Null)
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let t = e.login(TESTER).await;
+    let resp = e
+        .app
+        .clone()
+        .oneshot(
+            Request::get(file("mail"))
+                .header(header::COOKIE, &t)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let h = resp.headers()[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap();
+    assert_eq!(h, "attachment; filename*=UTF-8''%E6%9E%B6%E7%A9%BA.csv");
+    let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(&body[..], "項目,値\n".as_bytes());
+    assert_eq!(e.write_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 役割の候補の人は担当とみなさない() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    let mut t = task(DEAL);
+    t.assignee_source = AssigneeSource::Candidate;
+    e.flow.set_tasks_for_test(vec![t]);
+    let c = e.login(TESTER).await;
+    assert_eq!(e.draft(&c, false).await["viewer_is_owner"], false);
+    // コンサル側の行は、取引の担当 (営業) では見られない
+    let mut t = task(DEAL);
+    t.junction = "J20".into();
+    e.flow.set_tasks_for_test(vec![t]);
+    let c = e.login(TESTER2).await;
+    assert_eq!(e.draft(&c, true).await["viewer_is_owner"], false);
+}
+
+// ---------------------------------------------------------------------------
+// 「分からない」の後
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 会議の分からないは管理者だけが結果を入れられ_だれが入れたかが残る() {
+    let _sw = Switches::set(Some("button")).await;
+    let e = env().await;
+    let (t, a) = (e.login(TESTER).await, e.login(ADMIN).await);
+    let put = |minutes: i64| {
+        let at = (chrono::Utc::now() - chrono::Duration::minutes(minutes))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        e.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO flow_actions VALUES (?1, ?2, 'sample', ?5, 'reserved', 'c', ?3, ?4, ?4, '', 'send', '', '', '', '')",
+                rusqlite::params![format!("{KEY}|sample|{ZOOM}"), KEY, TESTER, at, ZOOM],
+            )
+            .unwrap();
+    };
+    let uri = format!("/api/flow/tasks/{KEY}/draft/settle");
+    let body = |done: bool| json!({"drafter": "sample", "draft_id": ZOOM, "done": done, "result": "https://example.com/found"});
+    // 実行の途中は入れられない
+    put(1);
+    let (s, r) = e.send("POST", &uri, Some(&a), true, body(true)).await;
+    assert_eq!(
+        (s, &r["code"]),
+        (StatusCode::CONFLICT, &json!("not_unknown"))
+    );
+    put(11);
+    let d = e.draft(&t, true).await;
+    assert_eq!(d["groups"][0]["actions"][0]["can_settle"], true);
+    let (s, _) = e.send("POST", &uri, Some(&t), true, body(true)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = e.send("POST", &uri, Some(&a), false, body(true)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, r) = e.send("POST", &uri, Some(&a), true, body(true)).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["action"]["state"], "done");
+    assert_eq!(r["action"]["settled_by"], ADMIN);
+    // 次の下書きに URL が入る
+    let d = e.draft(&t, false).await;
+    assert!(d["groups"][0]["drafts"][2]["body_text"]
+        .as_str()
+        .unwrap()
+        .ends_with("https://example.com/found"));
+    // 2 回目は入れられない
+    let (s, _) = e.send("POST", &uri, Some(&a), true, body(false)).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    // できていなかったなら、もう一度押せる
+    put(11);
+    let (s, _) = e.send("POST", &uri, Some(&a), true, body(false)).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, r) = e.press(&t, ZOOM).await;
+    assert_eq!(
+        (&r["action"]["state"], &r["already"]),
+        (&json!("done"), &json!(false))
+    );
+    let n: i64 = e
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM activity_logs WHERE event_type = 'flow_action_settle'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 書き込みの分からないは台帳に行が無ければ書いていないと言える() {
+    let (audit, conn) = start_sqlite_audit().await;
+    let now = chrono::Utc::now();
+    let put = |draft: &str, at: chrono::DateTime<chrono::Utc>| {
+        conn.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO flow_actions VALUES (?1, ?2, 'sample', ?3, 'unknown', 'c', 'x', ?4, ?4, '', 'write', '', '', '', '')",
+                rusqlite::params![
+                    format!("{KEY}|sample|{draft}"),
+                    KEY,
+                    draft,
+                    at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                ],
+            )
+            .unwrap();
+    };
+    put("a_new", now - chrono::Duration::minutes(5));
+    put("b_mid", now - chrono::Duration::minutes(11));
+    put("c_old", now - chrono::Duration::days(8));
+    let v = actions::load(&audit, KEY, now).await.unwrap();
+    let got: Vec<_> = v.iter().map(|a| (a.state, a.can_settle)).collect();
+    use FlowActionState::*;
+    assert_eq!(got, [(Unknown, false), (Failed, false), (Unknown, true)]);
+}
+
+// ---------------------------------------------------------------------------
+// 部品の誤り・期限・会議の日時・選んだ案
+// ---------------------------------------------------------------------------
+
+#[test]
+fn 部品の誤りは作った直後に止める() {
+    let t = task(DEAL);
+    let write = |id: &str| WouldWrite {
+        object: "deals".into(),
+        id: id.into(),
+        property: "bpo_16".into(),
+        ..Default::default()
+    };
+    let d = |id: &str, writes: Vec<WouldWrite>, sends: usize| FlowDraft {
+        id: id.into(),
+        would_write: writes,
+        would_send: vec![WouldSend::default(); sends],
+        ..Default::default()
+    };
+    assert!(check(&t, &[d("a", vec![write(DEAL)], 0), d("b", vec![], 1)]).is_ok());
+    for bad in [
+        vec![d("", vec![], 0)],
+        vec![d("a", vec![], 0), d("a", vec![], 0)],
+        vec![d("a", vec![write("7002")], 0)],
+        vec![d("a", vec![write(DEAL)], 1)],
+    ] {
+        assert!(check(&t, &bad).is_err(), "{bad:?}");
+    }
+    // 取引が 1 件に決まらない行・応募の行からは、取引に書けない
+    assert!(check(&task(""), &[d("a", vec![write("")], 0)]).is_err());
+    let mut ap = task(DEAL);
+    ap.object_type = FlowObjectType::Applicant;
+    assert!(check(&ap, &[d("a", vec![write(DEAL)], 0)]).is_err());
+    // 会議は日時の入った名前だけ
+    let mut z = d("zoom", vec![], 1);
+    z.would_send[0].channel = super::drafts::FlowChannel::Zoom;
+    assert!(check(&t, std::slice::from_ref(&z)).is_err());
+    z.id = ZOOM.into();
+    assert!(check(&t, &[z]).is_ok());
+}
+
+#[test]
+fn ファイルは名前と大きさを確かめる() {
+    let f = |n: &str, size: usize| FlowDraftFile::new(n, FlowFileKind::Csv, vec![b'a'; size]);
+    assert_eq!(f("架空.csv", 3).unwrap().size, 3);
+    assert!(f("架空.csv", FILE_MAX_BYTES).is_ok());
+    for (n, size) in [
+        ("架空.csv", FILE_MAX_BYTES + 1),
+        ("架空.csv", 0),
+        ("架空.exe", 1),
+        (".csv", 1),
+        ("a/b.csv", 1),
+        ("a\\b.csv", 1),
+        ("a\n.csv", 1),
+    ] {
+        assert!(f(n, size).is_err(), "{n} {size}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 期限の切れた下書きは押せない() {
+    let _sw = Switches::set(Some("button")).await;
+    let e = env().await;
+    let t = e.login(TESTER).await;
+    let d = e.draft(&t, false).await;
+    e.drafts
+        .age_for_test(KEY, Duration::from_secs(31 * 60))
+        .await;
+    for id in ["memo", ZOOM] {
+        let (s, r) = e.act(&t, id, &d["built_at"]).await;
+        assert_eq!(
+            (s, &r["code"]),
+            (StatusCode::CONFLICT, &json!("draft_changed"))
+        );
+    }
+    assert_eq!(e.write_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 商談の日時が変わったら会議を作り直せて_前の会議が残っていると出す() {
+    let _sw = Switches::set(Some("button")).await;
+    let e = env().await;
+    let t = e.login(TESTER).await;
+    assert_eq!(e.press(&t, ZOOM).await.1["action"]["state"], "done");
+    e.hs.lock().unwrap().meeting = Some("2026-12-21T01:00:00Z".into());
+    let d = e.draft(&t, true).await;
+    let z = &d["groups"][0]["drafts"][1];
+    assert_eq!(z["id"], "zoom@2026-12-21T10:00");
+    let w = z["warnings"][0].as_str().unwrap();
+    assert!(
+        w.contains("前の会議が残っています") && w.contains("2026-12-20 14:00"),
+        "{w}"
+    );
+    let (_, r) = e.act(&t, "zoom@2026-12-21T10:00", &d["built_at"]).await;
+    assert_eq!(
+        (&r["action"]["state"], &r["already"]),
+        (&json!("done"), &json!(false))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 選んだ案が残る() {
+    let (audit, _conn) = start_sqlite_audit().await;
+    let id = ActionId::new("k", "sample", "memo");
+    let what = What {
+        choice: Some((2, "担当: 架空 花子".into())),
+        ..What::send()
+    };
+    actions::once(&audit, &id, TESTER, what, || async {
+        SendOutcome::Done(String::new())
+    })
+    .await
+    .unwrap();
+    let a = &actions::load(&audit, "k", chrono::Utc::now())
+        .await
+        .unwrap()[0];
+    assert_eq!(
+        (a.choice, a.choice_label.as_str()),
+        (Some(2), "担当: 架空 花子")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 周回からの送信はスイッチがautoのときだけ予約する() {
+    let sw = Switches::set(Some("button")).await;
+    let (audit, _conn) = start_sqlite_audit().await;
+    let s = Switch::up_to_auto("FLOW_TEST_ZOOM_CREATE");
+    let id = ActionId::new("k", "sample", "post");
+    let run = || async { SendOutcome::Done("送りました".into()) };
+    assert_eq!(
+        actions::once_auto(&audit, &id, &s, run).await.unwrap(),
+        None
+    );
+    assert!(actions::load(&audit, "k", chrono::Utc::now())
+        .await
+        .unwrap()
+        .is_empty());
+    sw.change(Some("auto"));
+    let r = actions::once_auto(&audit, &id, &s, run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((r.action.state, r.already), (FlowActionState::Done, false));
+}
+
+// ---------------------------------------------------------------------------
+// 記録を読めない・だれが入れられるか
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 記録を読めないときは読めなかったと出し_空とは言わない() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    let t = e.login(TESTER).await;
+    assert_eq!(e.draft(&t, false).await["problems"], json!([]));
+    e.conn
+        .lock()
+        .unwrap()
+        .execute("DROP TABLE flow_records", [])
+        .unwrap();
+    let d = e.draft(&t, true).await;
+    assert!(
+        d["problems"][0]
+            .as_str()
+            .unwrap()
+            .contains("読めませんでした"),
+        "{d}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 記録は担当だけが実在する取引と求人に入れられ_同時に直すと後の人に知らせる() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    let (t, b) = (e.login(TESTER).await, e.login(BYSTANDER).await);
+    let uri = |deal: &str, kind: &str| format!("/api/flow/records/{deal}/{kind}");
+    let day = |v: &str, base: &str| json!({"value": v, "base": base});
+    let first = uri(DEAL, "first_mtg_date");
+    let (s, r) = e
+        .send("PUT", &first, Some(&b), true, day("2026-12-16", ""))
+        .await;
+    assert_eq!(
+        (s, &r["code"]),
+        (StatusCode::FORBIDDEN, &json!("owner_only"))
+    );
+    let (s, _) = e
+        .send(
+            "PUT",
+            &uri("7999", "first_mtg_date"),
+            Some(&t),
+            true,
+            day("2026-12-16", ""),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, r) = e
+        .send("PUT", &first, Some(&t), true, day("2026-12-16", ""))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let (s, r) = e
+        .send("PUT", &first, Some(&t), true, day("2026-12-18", ""))
+        .await;
+    assert_eq!(
+        (s, &r["code"]),
+        (StatusCode::CONFLICT, &json!("record_changed"))
+    );
+    // 結び付いていない求人には入れられない
+    for (sub, want) in [("88", StatusCode::OK), ("89", StatusCode::BAD_REQUEST)] {
+        let (s, r) = e
+            .send(
+                "PUT",
+                &uri(DEAL, "prepublish_ok"),
+                Some(&t),
+                true,
+                json!({"value": "2026-12-16", "sub_id": sub}),
+            )
+            .await;
+        assert_eq!(s, want, "{r}");
+    }
+    // 跡を残せなければ何も変えない
+    e.conn
+        .lock()
+        .unwrap()
+        .execute("DROP TABLE activity_logs", [])
+        .unwrap();
+    let (s, _) = e
+        .send("PUT", &first, Some(&t), true, day("", "2026-12-16"))
+        .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(e.draft(&t, true).await["records"][0]["value"], "2026-12-16");
+}
+
+// ---------------------------------------------------------------------------
+// 周回で先に作る
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 周回で作る下書きはhubspotの読み取りの上限で止め_残りを次の周回で作る() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    // 見本の部品は「TEST1」の 1 件につき HubSpot を 1 回読む
+    let tasks: Vec<FlowTask> = (0..5)
+        .map(|i| FlowTask {
+            key: format!("TEST1-{i}"),
+            ..task(DEAL)
+        })
+        .collect();
+    e.flow.set_tasks_for_test(tasks.clone());
+    let limit = super::drafts::build::PREBUILD_CALLS.key;
+    super::drafts::settings::save(
+        &e.audit,
+        &super::drafts::build::PREBUILD_CALLS,
+        &json!(2),
+        ADMIN,
+    )
+    .await
+    .unwrap();
+    assert_eq!(limit, "prebuild_calls_per_cycle");
+    let run = || async {
+        let s = e.drafts.prebuild(&e.state, &e.flow).await;
+        (s.built, s.carried, s.calls)
+    };
+    assert_eq!(run().await, (2, 3, 2));
+    assert_eq!(run().await, (2, 1, 2));
+    assert_eq!(run().await, (1, 0, 1));
+    assert_eq!(e.hs.lock().unwrap().reads, 5);
+    // 作ったばかりのものは作り直さない
+    assert_eq!(run().await, (0, 0, 0));
+    assert!(e.drafts.latest("TEST1-4").await.is_some());
+    // 一覧から消えた分は捨てる
+    e.flow.set_tasks_for_test(tasks[..1].to_vec());
+    run().await;
+    assert!(e.drafts.latest("TEST1-4").await.is_none());
+    assert!(e.drafts.latest("TEST1-0").await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 部品が落ちてもその1件だけエラーにして_次の分を作る() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    let one = |key: &str, title: &str| FlowTask {
+        key: key.into(),
+        title: title.into(),
+        ..task(DEAL)
+    };
+    e.flow.set_tasks_for_test(vec![
+        one("TEST1-a", super::drafts::sample::PANIC_TITLE),
+        one("TEST1-b", "合成案件"),
+    ]);
+    let s = e.drafts.prebuild(&e.state, &e.flow).await;
+    assert_eq!((s.built, s.carried), (2, 0));
+    let a = e.drafts.latest("TEST1-a").await.unwrap();
+    assert!(a.groups[0]
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("途中で止まりました"));
+    assert!(a.groups[0].drafts.is_empty());
+    let b = e.drafts.latest("TEST1-b").await.unwrap();
+    assert_eq!(
+        (b.groups[0].error.as_ref(), b.groups[0].drafts.len()),
+        (None, 3)
+    );
+}
+
+#[test]
+fn 求人の記録は_今読んだ取引の分だけを調べる() {
+    let v = |deal: &str, kind: &str, sub: &str| super::records::FlowRecordValue {
+        deal_id: deal.into(),
+        kind: kind.into(),
+        sub_id: sub.into(),
+        value: "2026-12-16".into(),
+        by: String::new(),
+        at: String::new(),
+    };
+    let own = [
+        v("1", "prepublish_ok", "11"),
+        v("1", "first_mtg_date", ""),
+        v("2", "prepublish_ok", "21"),
+    ];
+    let got = super::records::listings_with_records(&own, &["1", "3"].into());
+    assert_eq!(got, [("1", ["11"].into())].into());
+}
+
+// ---------------------------------------------------------------------------
+// 期限に記録を使う・求人の全部に確認があるか
+// ---------------------------------------------------------------------------
+
+#[test]
+fn 期限に記録を書いた決まりも記録を読む() {
+    let mut cfg = config();
+    let r = cfg.rules.iter_mut().find(|r| r.id == "J18").unwrap();
+    r.due.property = Some("record:first_mtg_date".into());
+    cfg.validate().unwrap();
+    let (rules, _) = resolve(&cfg, &pipelines());
+    let r = rules.iter().find(|r| r.rule.id == "J18").unwrap();
+    assert!(r.uses_records() && !r.uses_listing_records() && !r.record_dated());
+    assert!(r.properties().iter().all(|p| !p.starts_with("record:")));
+}
+
+#[test]
+fn 求人ごとの確認は対象の全部にそろったときだけ取引に入れる() {
+    let v = |sub: &str, day: &str| FlowRecordValue {
+        deal_id: "90".into(),
+        kind: "prepublish_ok".into(),
+        sub_id: sub.into(),
+        value: day.into(),
+        by: String::new(),
+        at: String::new(),
+    };
+    let own = [v("1", "2026-12-15"), v("2", "2026-12-16")];
+    let mut recs = vec![FlowRecord {
+        id: "90".into(),
+        title: String::new(),
+        pipeline: String::new(),
+        stage: String::new(),
+        props: Default::default(),
+        newer_company_deal: None,
+        weight: None,
+    }];
+    records::attach(&mut recs, &own, &Default::default());
+    assert_eq!(recs[0].prop("record:prepublish_ok"), None);
+    records::attach(&mut recs, &own, &["90".to_string()].into());
+    assert_eq!(recs[0].prop("record:prepublish_ok"), Some("2026-12-16"));
 }

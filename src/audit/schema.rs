@@ -199,7 +199,9 @@ const TABLE_DDL: &[&str] = &[
     r#"CREATE TABLE IF NOT EXISTS flow_actions (
         action_key TEXT PRIMARY KEY, task_key TEXT NOT NULL, drafter TEXT NOT NULL, draft_id TEXT NOT NULL,
         state TEXT NOT NULL, claim TEXT NOT NULL, by_email TEXT NOT NULL,
-        reserved_at TEXT NOT NULL, updated_at TEXT NOT NULL, result TEXT NOT NULL
+        reserved_at TEXT NOT NULL, updated_at TEXT NOT NULL, result TEXT NOT NULL,
+        kind TEXT NOT NULL, choice TEXT NOT NULL, choice_label TEXT NOT NULL,
+        settled_by TEXT NOT NULL, settled_at TEXT NOT NULL
     )"#,
     r#"CREATE TABLE IF NOT EXISTS flow_records (
         deal_id TEXT NOT NULL, kind TEXT NOT NULL, sub_id TEXT NOT NULL, value TEXT NOT NULL,
