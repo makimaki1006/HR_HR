@@ -383,6 +383,7 @@ fn unread_is_never_written_as_zero() {
         rest: vec![],
         uncertain,
         path: "/x".into(),
+        weekly: BTreeMap::new(),
     };
     assert!(compose(Role::Owner, &[(Kind::Mtg, empty(false))], &before)
         .0
@@ -2021,7 +2022,30 @@ fn collected() -> Collected {
         ]),
         weekly: None,
         units: None,
+        watch: Read::Plain(Vec::new()),
     }
+}
+
+/// オーナーには「止まっているもの」「やること」の順。ほかの宛先には「やること」が先頭。
+#[test]
+fn the_flow_section_comes_after_the_watch_section() {
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let kinds = |role: Role| {
+        let mut reads = collected().reads(day, now, &Audience { role, only: None });
+        add_flow(&mut reads, (Kind::Flow, Read::Plain(Vec::new())));
+        reads.into_iter().map(|(k, _)| k).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        kinds(Role::Owner),
+        [
+            Kind::Watch,
+            Kind::Flow,
+            Kind::Mtg,
+            Kind::Drops,
+            Kind::Logins
+        ]
+    );
+    assert_eq!(kinds(Role::Manager), [Kind::Flow, Kind::Mtg, Kind::Drops]);
 }
 
 /// 宛先が無ければ、読むものも文面も送る時刻も今と同じ。
@@ -2051,6 +2075,10 @@ fn without_recipients_nothing_changes() {
         ),
         (Kind::Logins, Read::Logins(got.logins.clone())),
     ];
+    // オーナーには、先頭に「止まっているもの」(2-14) が足される (止まっているものが無い日は文面に出ない。
+    // 文面が変わらないことは、下の owner_message_is_identical_with_and_without_the_new_path で確かめる)
+    let mut owner_want = vec![(Kind::Watch, got.watch.clone())];
+    owner_want.extend(want.iter().cloned());
     assert_eq!(
         got.reads(
             day,
@@ -2060,12 +2088,12 @@ fn without_recipients_nothing_changes() {
                 only: None
             }
         ),
-        want
+        owner_want
     );
     assert_eq!(
         got.reads(day, now, &got.who(Role::Manager, MGR).unwrap()),
         want[..2].to_vec(),
-        "マネージャーは全員分 (ログインの欄は渡さない)"
+        "マネージャーは全員分 (ログインの欄と、止まっているものの欄は渡さない)"
     );
 }
 
@@ -2833,4 +2861,255 @@ async fn a_slow_slack_is_recorded_as_unknown_and_told_to_the_owner() {
     assert!(!w.open(day, now).await.unwrap());
     let _ = w.deliver_all(day, now, &got).await;
     assert_eq!(sent.lock().unwrap().len(), 2);
+}
+
+// ───────── 土台の止まりの見張り (2-14) ─────────
+
+fn watch_answer(rows: Vec<crate::flow::watch::WatchRow>) -> crate::flow::watch::WatchResponse {
+    crate::flow::watch::WatchResponse {
+        checked_at: "2026-12-25T08:15:00+09:00".into(),
+        rows,
+        actions_minutes: None,
+        github_read_at: None,
+        hidden_owner_only: 0,
+    }
+}
+
+fn watch_row(
+    source: &str,
+    name: &str,
+    state: crate::flow::watch::WatchState,
+    last_at: Option<&str>,
+    days: Option<u32>,
+    note: &str,
+) -> crate::flow::watch::WatchRow {
+    crate::flow::watch::WatchRow {
+        source: source.into(),
+        name: name.into(),
+        state,
+        last_at: last_at.map(String::from),
+        stopped_days: days,
+        note: note.into(),
+    }
+}
+
+/// 止まっているものは、オーナーの知らせの先頭に出る。担当・マネージャーには出ない。
+#[tokio::test]
+async fn stopped_foundations_lead_the_owner_message_only() {
+    use crate::flow::watch::WatchState;
+    let (audit, _) = start_sqlite_audit().await;
+    let (api, sent) = slack(vec![accepted()]).await;
+    let mut got = collected();
+    got.watch = watch_section::read(&watch_answer(vec![
+        watch_row(
+            "GitHub Actions",
+            "架空/自動化 前確の見張り",
+            WatchState::Stopped,
+            Some("2026-12-22T07:30:00+09:00"),
+            Some(3),
+            "2 日より長く定期の実行がありません",
+        ),
+        watch_row(
+            "GAS",
+            "心拍",
+            WatchState::NotConfigured,
+            None,
+            None,
+            "設定なし",
+        ),
+        watch_row("HR_HR", "notice", WatchState::Ok, None, None, ""),
+    ]));
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let mut w = worker_with(&audit, &api, staff_all(), &[(CS_A, Role::Cs)], false);
+    assert_eq!(w.deliver_all(day, now, &got).await.unwrap(), store::SENT);
+    let sent = sent.lock().unwrap();
+    let cs = words(&sent[0]);
+    assert!(!cs.contains("止まっているもの"), "{cs}");
+    let owner = words(&sent[1]);
+    let first = owner.find("止まっているもの").expect("欄がある");
+    assert!(
+        first < owner.find("今日の MTG").unwrap_or(usize::MAX),
+        "先頭に出る: {owner}"
+    );
+    assert!(
+        owner.contains("GitHub Actions「架空/自動化 前確の見張り」: 止まっています。最後に動いたのは 12/22 07:30（3 日前）"),
+        "{owner}"
+    );
+    assert!(
+        owner.contains("設定が無くて見張れていないもの: GAS「心拍」"),
+        "{owner}"
+    );
+    // 動いているものは出さない
+    assert!(!owner.contains("notice"), "{owner}");
+}
+
+/// 止まっているものも見られなかったものも無い日は、欄を出さない (設定が無いだけでは毎日知らせない)。
+#[test]
+fn quiet_foundations_are_not_shown() {
+    use crate::flow::watch::WatchState;
+    let read = watch_section::read(&watch_answer(vec![
+        watch_row(
+            "GAS",
+            "心拍",
+            WatchState::NotConfigured,
+            None,
+            None,
+            "設定なし",
+        ),
+        watch_row("HR_HR", "x", WatchState::Ok, None, None, ""),
+        watch_row(
+            "GitHub Actions",
+            "止めたもの",
+            WatchState::ExpectedOff,
+            None,
+            None,
+            "止めてあります",
+        ),
+    ]));
+    let composed = message::compose(
+        d(DAY),
+        Role::Owner,
+        &[(Kind::Watch, read)],
+        &store::Before::default(),
+        "https://app.example.com",
+    );
+    assert!(composed.text.is_none());
+}
+
+/// 見られなかったものだけの日も、欄を出す (止まっていないとは言い切れない)。
+#[test]
+fn unseen_foundations_are_shown() {
+    use crate::flow::watch::WatchState;
+    let read = watch_section::read(&watch_answer(vec![watch_row(
+        "GitHub Actions",
+        "架空/自動化",
+        WatchState::Unseen,
+        None,
+        None,
+        "GitHub が HTTP 401 を返しました",
+    )]));
+    let composed = message::compose(
+        d(DAY),
+        Role::Owner,
+        &[(Kind::Watch, read)],
+        &store::Before::default(),
+        "https://app.example.com",
+    );
+    let text = composed.text.expect("欄が出る").plain();
+    assert!(
+        text.contains("GitHub Actions「架空/自動化」（GitHub が HTTP 401 を返しました）"),
+        "{text}"
+    );
+    assert!(text.contains("止まっていないとは言い切れません"), "{text}");
+}
+
+/// 無料の枠切れは、始まった日と、そのあとは週 1 回だけ知らせる。直ったら忘れ、また始まれば知らせる。
+#[test]
+fn quota_outage_is_told_on_the_first_day_and_then_weekly() {
+    use crate::flow::watch::WatchState;
+    let quota = || {
+        watch_row(
+            "GitHub Actions",
+            "架空/自動化 夜の更新",
+            WatchState::QuotaOut,
+            Some("2026-12-22T06:00:00+09:00"),
+            Some(1),
+            "",
+        )
+    };
+    let unseen = || {
+        watch_row(
+            "GitHub Actions",
+            "架空/自動化",
+            WatchState::Unseen,
+            None,
+            None,
+            "x",
+        )
+    };
+    let mut before = store::Before::default();
+    let mut told = |on: &str, rows: Vec<crate::flow::watch::WatchRow>| {
+        let read = watch_section::read(&watch_answer(rows));
+        let c = message::compose(
+            d(on),
+            Role::Owner,
+            &[(Kind::Watch, read)],
+            &before,
+            "https://app.example.com",
+        );
+        before.seen = c.seen;
+        c.text
+            .is_some_and(|t| t.plain().contains("無料の枠が切れて"))
+    };
+    assert!(told("2026-12-23", vec![quota()]), "始まった日");
+    assert!(!told("2026-12-24", vec![quota()]));
+    // 見られなかった日をはさんでも、数え直さない
+    assert!(!told("2026-12-25", vec![unseen()]));
+    assert!(!told("2026-12-28", vec![quota()]));
+    assert!(told("2026-12-30", vec![quota()]), "7 日たった");
+    assert!(!told("2026-12-31", vec![quota()]));
+    // 直った後にまた切れたら、その日に知らせる
+    assert!(!told("2027-01-04", vec![]));
+    assert!(told("2027-01-05", vec![quota()]));
+}
+
+/// 枠が切れる月は実行時間も線を超える。一緒に出ても、毎朝は知らせない。月が変わって超えたら、また知らせる。
+/// 本番の版が古いことも、1 回知らせたら続けては知らせない。
+#[test]
+fn minutes_and_stale_deploy_are_not_told_every_morning() {
+    use crate::flow::watch::{ActionsMinutes, WatchState};
+    let mut before = store::Before::default();
+    let mut told = |on: &str, month: &str, minutes: u32, deploy: Option<&str>| -> String {
+        let mut rows = vec![watch_row(
+            "GitHub Actions",
+            "架空/自動化 夜の更新",
+            WatchState::QuotaOut,
+            Some("2026-12-22T06:00:00+09:00"),
+            Some(1),
+            "",
+        )];
+        rows.extend(deploy.map(|v| {
+            watch_row(
+                crate::flow::watch_deploy::SOURCE,
+                v,
+                WatchState::Stopped,
+                None,
+                Some(0),
+                "12/22 14:00 より後に main に入った版が、本番に出ていません",
+            )
+        }));
+        let mut w = watch_answer(rows);
+        w.actions_minutes = Some(ActionsMinutes {
+            month: month.into(),
+            minutes,
+            alert_at: 1_400,
+            partial: false,
+        });
+        let c = message::compose(
+            d(on),
+            Role::Owner,
+            &[(Kind::Watch, watch_section::read(&w))],
+            &before,
+            "https://app.example.com",
+        );
+        before.seen = c.seen;
+        c.text.map(|t| t.plain()).unwrap_or_default()
+    };
+    let first = told("2026-12-23", "2026-12", 1_500, Some("aaaaaaaa"));
+    assert!(first.contains("無料の枠が切れて"), "{first}");
+    assert!(first.contains("1500 分で、1400 分を超えました"), "{first}");
+    assert!(
+        first.contains(
+            "本番の版「aaaaaaaa」: 12/22 14:00 より後に main に入った版が、本番に出ていません"
+        ),
+        "{first}"
+    );
+    for day in ["2026-12-24", "2026-12-25", "2026-12-28", "2026-12-29"] {
+        assert_eq!(told(day, "2026-12", 1_600, Some("aaaaaaaa")), "", "{day}");
+    }
+    assert!(told("2026-12-30", "2026-12", 1_700, None).contains("1700 分"));
+    // 次の版がまた出なくなったら、その日に知らせる
+    assert!(told("2026-12-31", "2026-12", 1_700, Some("bbbbbbbb")).contains("本番の版"));
+    assert_eq!(told("2027-01-04", "2027-01", 10, Some("bbbbbbbb")), "");
+    assert!(told("2027-01-05", "2027-01", 1_401, None).contains("2027-01 の実行時間が 1401 分"));
 }

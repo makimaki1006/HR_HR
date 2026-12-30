@@ -22,6 +22,7 @@ import { useNav } from "../../shell/useNav";
 import { formatDateJst, formatDateTimeJst } from "../job-copy/format";
 import { OutLink } from "../job-copy/Pressable";
 import { buildFixtureResponse } from "./fixture";
+import { Watch } from "./Watch";
 import {
   assigneeState,
   bucketOf,
@@ -736,6 +737,8 @@ export function FlowScreen() {
       ) : (
         <Loading />
       )}
+      {/* 土台の止まりの見張り（2-14）。管理者だけ。読めなければ何も出さない（やることの画面は止めない） */}
+      {!fixtureMode && <Watch isAdmin={isAdmin} />}
     </div>
   );
 }

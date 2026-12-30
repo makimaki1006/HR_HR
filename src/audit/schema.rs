@@ -207,6 +207,8 @@ const TABLE_DDL: &[&str] = &[
         deal_id TEXT NOT NULL, kind TEXT NOT NULL, sub_id TEXT NOT NULL, value TEXT NOT NULL,
         by_email TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (deal_id, kind, sub_id)
     )"#,
+    // 土台の止まりの見張り (2-14): GAS の心拍の最後の時刻。1 名前 1 行で、書くのは 6 時間おきまで
+    r#"CREATE TABLE IF NOT EXISTS flow_heartbeats (name TEXT PRIMARY KEY, at TEXT NOT NULL)"#,
     // ADR-019: 求人本文の複製DBではなく、書き込みの再送と冪等性だけの台帳。
     r#"CREATE TABLE IF NOT EXISTS job_copy_draft_operations (
         operation_id TEXT PRIMARY KEY, operator_email TEXT NOT NULL, listing_id TEXT NOT NULL,
