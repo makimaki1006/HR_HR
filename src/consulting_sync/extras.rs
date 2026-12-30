@@ -9,7 +9,8 @@
 //!   (Python の `ledger_mails`)。
 //! - `CS_台帳の追加_状態`: `作った時刻`・`通話の行数`・`メールの行数`。行数が中身と合わなければ書かない。
 //! - `CS_外した結び付け`: 読んで別の拠点と決めたメール・MTG・電話の (番号, 取引)。付け直さず、表からも外す
-//!   (Python の `excluded_links`。電話は 2026-12-24 に足した)。番号だけを持ち、社名・人名は持たない。
+//!   (Python の `excluded_links`。電話は 2026-12-24 に足した。電話は `CS_通話明細` と `CS_通話要約` から外す)。
+//!   番号だけを持ち、社名・人名は持たない。
 //!
 //! どれかが無い・読めないときは書かずに止める (無いまま書くと、外した組が戻り、足した行が消える)。
 //! Mac が動かなかった夜は前の行をそのまま使い、`CS_メタ` に作った時刻を残す (画面が「○日の時点」と出す)。
@@ -110,6 +111,8 @@ impl Excluded {
             "CS_MTG" => ("録画UUID", &self.mtgs),
             super::mail::TAB_ZOOM => ("uuid", &self.mtgs),
             super::calls::TABLE => ("call_id", &self.calls),
+            // 通話の要約も、外した電話の行を外す (AI の夜だけ書く表。書かない夜も突き合わせ用の表から外す)
+            super::call_summary::TABLE => ("call_id", &self.calls),
             _ => return 0,
         };
         let (Some(ki), Some(di)) = (
@@ -528,6 +531,16 @@ mod tests {
         let e = Excluded::from_table(&t).unwrap();
         let mut calls = table(&["call_id", "deal_id"], &[&["c1", "d1"], &["c1", "d2"]]);
         assert_eq!(e.drop_rows(super::super::calls::TABLE, &mut calls), 1);
+        // 通話の要約からも同じ組を外す
+        let mut sums = table(
+            &["call_id", "deal_id", "status"],
+            &[&["c1", "d1", "ok"], &["c1", "d2", "ok"]],
+        );
+        assert_eq!(e.drop_rows(super::super::call_summary::TABLE, &mut sums), 1);
+        assert_eq!(
+            sums.rows,
+            vec![vec!["c1".to_string(), "d2".into(), "ok".into()]]
+        );
         let t = table(&["種類", "番号", "deal_id"], &[&["メール", "", "2"]]);
         assert!(Excluded::from_table(&t).is_err());
         let t = table(&["種類", "番号", "deal_id"], &[&["", "", ""]]);
