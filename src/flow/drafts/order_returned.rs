@@ -7,13 +7,17 @@
 //! - 「やること」の取引は商談の取引 (A ヨミから成約にする方)。始まりは締結の時刻
 //! - 書類の ID は行の key の末尾 `:doc:<ID>` から読む。無ければ、始まりの 14 日前から後に締結した、
 //!   会社名が同じ書類を探す (仮)
-//! - 商談の取引は売上額 (`sales_amount`) が空のことが多いので、空なら金額 (`amount`) と比べる
+//! - 売上額 (`sales_amount`) が空の取引は、金額 (`amount`) と比べる (本物ではほとんど入っている。念のため)
+//! - 全部合っても、同じ会社に中身が同じ取引がほかにある・読んでいない締結済みの書類があるときは、
+//!   一致にせず人が確かめる (商談と納品管理のパイプラインの中を探す)
+//! - 成約の後 (取引が商談のパイプラインに無い) に開いたら、計上の取引も直すよう書く
 //!
 //! ## やらないこと
 //! CloudSign・HubSpot に書かない。ステージを移さない (人が HubSpot でする)。AI を呼ばない。
 
 use super::first_check::{
-    check_draft, cloudsign, deal_only, find_form, notice_text, read_document, warn_other, Found,
+    apply_others, apply_twins, check_draft, cloudsign, deal_only, find_by_id, find_form,
+    notice_text, whole_yen, Found, ORDER_PIPELINES,
 };
 use super::settings::SettingSpec;
 use super::*;
@@ -39,27 +43,33 @@ fn doc_id(key: &str) -> Option<&str> {
     ok.then_some(id)
 }
 
-/// 整数の円 (小数の端数がある値は読まない)
-fn whole_yen(v: Option<&str>) -> Option<i64> {
-    let v: f64 = v?.trim().parse().ok()?;
-    (v.is_finite() && v.fract() == 0.0 && v.abs() < 1e13).then_some(v as i64)
-}
+/// 商談のパイプライン (ここに無ければ、もう成約して納品管理へ移っている)
+const DEAL_PIPELINE: &str = "21724969";
 
-/// 照らした結果から、人がすることの下書き
-fn todo(verdict: Verdict) -> FlowDraft {
-    let steps: &[&str] = match verdict {
-        Verdict::AllMatch => &[
+/// 照らした結果から、人がすることの下書き。`won` はもう成約しているか
+fn todo(verdict: Verdict, won: bool) -> FlowDraft {
+    let steps: &[&str] = match (verdict, won) {
+        (Verdict::AllMatch, true) => &[
+            "申込書と取引は、全部の項目が合っていて、読み残した文字もありません。",
+            "1. もう成約しています。計上の 1 次チェックで、同じ書類をもう一度照らします",
+        ],
+        (Verdict::Mismatch, true) => &[
+            "申込書と取引に、違う所があります（上の表の「違う」）。",
+            "1. 違う所を商談の担当に確かめます。下の文を社内の Slack に貼れます",
+            "2. もう成約しています。取引の値が違うなら HubSpot で直し、計上の取引も同じように直してください（HR_HR からは直しません）。申込書が違うなら、申込書を作り直して送り直します",
+        ],
+        (Verdict::AllMatch, false) => &[
             "申込書と取引は、全部の項目が合っていて、読み残した文字もありません。",
             "1. 商談の担当に、申込書が返ってきて中身が合っていたことを伝えます",
             "2. 成約へ移すのは商談の担当が HubSpot でします（HR_HR からは移しません）。成約の後、計上の 1 次チェックで同じ書類をもう一度照らします",
         ],
-        Verdict::Mismatch => &[
+        (Verdict::Mismatch, false) => &[
             "申込書と取引に、違う所があります（上の表の「違う」）。",
             "1. 違う所を商談の担当に確かめます。下の文を社内の Slack に貼れます",
             "2. 取引の値が違うなら HubSpot で直します。申込書が違うなら、申込書を作り直して送り直します（HR_HR からは直しません）",
             "3. 直すまで、成約へは移さないでください。違うまま成約すると、計上の取引にも違う値が写ります",
         ],
-        Verdict::NeedsReview => &[
+        (Verdict::NeedsReview, _) => &[
             "申込書と取引を、全部は照らせていません（上の表の「書類に無い」「取引に無い」と、注意の読み残し）。",
             "1. CloudSign で書類を開き、上の表と見比べます",
             "2. 違う所があれば、商談の担当に確かめてから直します（HR_HR からは直しません）",
@@ -74,9 +84,15 @@ fn todo(verdict: Verdict) -> FlowDraft {
     }
 }
 
-/// 照合の結果を下書きにする (純粋)
-fn drafts(company: &str, title: &str, form: &OrderForm, r: &FirstCheckResult) -> Vec<FlowDraft> {
-    let mut out = vec![check_draft(title, form, r), todo(r.verdict)];
+/// 照合の結果を下書きにする (純粋)。`won` はもう成約しているか
+fn drafts(
+    company: &str,
+    title: &str,
+    form: &OrderForm,
+    r: &FirstCheckResult,
+    won: bool,
+) -> Vec<FlowDraft> {
+    let mut out = vec![check_draft(title, form, r), todo(r.verdict, won)];
     if r.verdict == Verdict::Mismatch {
         out.push(FlowDraft {
             id: "notice".into(),
@@ -134,7 +150,9 @@ impl Drafter for OrderReturned {
                 (None, _, _) => Found::None(
                     "CloudSign を読む鍵がまだ入っていないため、返った申込書を読めません".into(),
                 ),
-                (Some(c), Some(id), _) => read_document(c, id, &labels, vec![]).await,
+                (Some(c), Some(id), company) => {
+                    find_by_id(c, id, company, &task.started_at, LOOK_BACK_DAYS, &labels).await
+                }
                 (_, None, None) => {
                     Found::None("取引の会社名が空なので、どの申込書か探せません".into())
                 }
@@ -150,11 +168,18 @@ impl Drafter for OrderReturned {
                     return Ok(vec![d, todo_unread()]);
                 }
             };
-            let r = first_check(&form, &deal, &order_settings::first_check(ctx));
+            let mut r = first_check(&form, &deal, &order_settings::first_check(ctx));
+            apply_others(&mut r, &other);
+            apply_twins(hs, &task.object_id, &deal, &ORDER_PIPELINES, true, &mut r).await;
+            let won = rec
+                .properties
+                .get("pipeline")
+                .cloned()
+                .flatten()
+                .is_some_and(|p| p.trim() != DEAL_PIPELINE);
             let company = deal.company.as_deref().unwrap_or("（会社名が空の取引）");
-            let mut out = drafts(company, &title, &form, &r);
+            let mut out = drafts(company, &title, &form, &r, won);
             out[0].warnings.extend(notes);
-            warn_other(&mut out, &other);
             Ok(out)
         })
     }

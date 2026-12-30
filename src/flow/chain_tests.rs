@@ -116,7 +116,7 @@ const PROPERTIES: &[(&str, &str)] = &[
         "deals",
         "dealname pipeline dealstage createdate hs_object_id hs_lastmodifieddate hs_object_source_detail_1 \
          hs_v2_date_entered_current_stage hubspot_owner_id hubspot_owner_assigneddate bpo_13 bpo_20 bpo_26 \
-         risuto_kadennbi scheduled_business_meeting_date jikan notes_last_updated consultant contract_start_date \
+         risuto_kadennbi scheduled_business_meeting_date jikan consultant contract_start_date \
          contract_expiration_date",
     ),
     (
@@ -126,7 +126,7 @@ const PROPERTIES: &[(&str, &str)] = &[
     ("0-420", "hs_object_id hs_name kyuujin_status"),
     ("companies", "hs_object_id name"),
     ("contacts", "hs_object_id email lastname"),
-    ("notes", "hs_object_id hs_note_body hs_timestamp"),
+    ("notes", "hs_object_id hs_note_body hs_timestamp hs_createdate"),
 ];
 
 /// その種類に、その項目があるか
@@ -977,11 +977,10 @@ fn meeting_note(c: &Chain, deal: &str) {
                      <p>出所: Zoom録画 2027-04-23 14:00（uuid abcdef123456…）</p>",
                 ),
                 ("hs_timestamp", &t),
+                ("hs_createdate", &t),
             ],
         );
         w.link(("deals", deal), ("notes", "2001"));
-        // 活動が付くと HubSpot が入れる
-        w.set("deals", deal, &t, &[("notes_last_updated", &t)]);
     });
 }
 
@@ -1052,9 +1051,13 @@ async fn sales_front(c: &mut Chain) {
     // 切れ目 7: 確かめても、当日まで J07 が残る
     c.step("商談の当日", "2027-04-23T10:00", &before).await;
     meeting_note(c, FS_DEAL);
-    let follow = [before[0], ("J08b", "fs1", "2027-04-23")];
-    c.step("商談の日、メモが付いた", "2027-04-23T16:00", &follow)
-        .await;
+    // J08b が出たら J07 は消える (D121)
+    c.step(
+        "商談の日、メモが付いた",
+        "2027-04-23T16:00",
+        &[("J08b", "fs1", "2027-04-23")],
+    )
+    .await;
     c.step(
         "商談の翌営業日、結果が無い",
         "2027-04-26T10:00",
@@ -1379,16 +1382,26 @@ async fn rescheduled(c: &mut Chain) {
         "52035886",
         &[("hubspot_owner_id", "101"), MEETING[0], MEETING[1]],
     );
-    let late = [("J06c", "fs1", "2027-04-15"), ("J08", "fs1", "2027-04-26")];
-    c.step("商談の翌営業日", "2027-04-26T10:00", &late).await;
-    c.done("J06c");
+    // 会議と案内の行 (J06c) は、済みにしていなくても商談の日を過ぎたら消える (D120)
+    c.step(
+        "商談の翌営業日",
+        "2027-04-26T10:00",
+        &[("J08", "fs1", "2027-04-26")],
+    )
+    .await;
     c.set(
         FS_DEAL,
         "2027-04-27T09:00",
         &[("scheduled_business_meeting_date", "2027-05-06")],
     );
-    c.step("商談の日を決め直した", "2027-04-27T10:00", &[])
-        .await;
+    // 済みにしていなかった会議と案内は、新しい日の分として戻る
+    c.step(
+        "商談の日を決め直した",
+        "2027-04-27T10:00",
+        &[("J06c", "fs1", "2027-04-15")],
+    )
+    .await;
+    c.done("J06c");
     // 5/3〜5/5 は休みなので、前の営業日は 4/30
     c.step(
         "新しい商談の前の営業日",
@@ -1631,11 +1644,15 @@ async fn go_live(c: &mut Chain) {
         ("前:J04", "fs1", "2026-12-15"),
         ("J04", "fs1", "2027-01-08"),
         ("J06b", "fs1", "2027-01-04"),
-        ("J06c", "fs1", "2027-01-04"),
-        ("J06c", "fs1", "2027-01-04"),
     ];
     let mut want = both.to_vec();
-    want.extend([("J07", "fs1", "2027-01-04"), ("J07", "fs1", "2027-01-04")]);
+    want.extend([
+        // 前に取ったアポの会議と案内は畳み、商談の日を過ぎたら消える (D120)
+        ("前:J06c", "fs1", "2026-12-21"),
+        ("前:J06c", "fs1", "2026-12-21"),
+        ("J07", "fs1", "2027-01-04"),
+        ("J07", "fs1", "2027-01-04"),
+    ]);
     c.step("動かし始める日", "2027-01-04T10:00", &want).await;
     let mut want = both.to_vec();
     want.extend([

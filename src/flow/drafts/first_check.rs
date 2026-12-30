@@ -33,8 +33,8 @@ pub(super) enum Found {
     Form {
         title: String,
         form: Box<OrderForm>,
-        /// 会社名が同じで、読んでいない締結済みの書類の題名
-        other: Vec<String>,
+        /// 会社名が同じで、読んでいない締結済みの書類の題名 (探せなかったときは理由)
+        other: Result<Vec<String>, String>,
     },
     /// 読めなかった・1 つに決まらなかった理由
     None(String),
@@ -94,13 +94,35 @@ pub(crate) async fn signed_since(
             .map_err(unread_text)?;
         let n = list.documents.len();
         docs.extend(list.documents);
-        let more =
-            list.total.is_some_and(|t| t > docs.len() as i64) || (list.total.is_none() && n >= 100);
-        if n == 0 || !more {
+        if !more_pages(n, list.total, docs.len())? {
             return Ok(docs);
         }
     }
     Err("締結済みの書類が多く、全部は見られませんでした。CloudSign で探してください".into())
+}
+
+/// `entered` の `back_days` 日前から後に締結した書類を全部読む。読めない・全部は見られないときは理由
+async fn signed_docs(
+    client: &CloudSignClient,
+    entered: &str,
+    back_days: i64,
+) -> Result<Vec<Document>, String> {
+    let from = chrono::DateTime::parse_from_rfc3339(entered)
+        .ok()
+        .map(|t| (t - chrono::Duration::days(back_days)).to_rfc3339());
+    signed_since(client, from).await
+}
+
+/// 次のページを読むか。件数 (`total`) に届かないまま空のページが返ったら、全部は見られていない
+fn more_pages(n: usize, total: Option<i64>, read: usize) -> Result<bool, String> {
+    let short = total.is_some_and(|t| t > read as i64);
+    if n == 0 && short {
+        return Err(
+            "締結済みの書類の一覧が途中で切れ、全部は見られませんでした。CloudSign で探してください"
+                .into(),
+        );
+    }
+    Ok(n > 0 && (short || (total.is_none() && n >= 100)))
 }
 
 /// この取引の申込書を探して読む。`entered` の `back_days` 日前から後に締結した書類を見る
@@ -111,15 +133,12 @@ pub(super) async fn find_form(
     back_days: i64,
     labels: &FormLabels,
 ) -> Found {
-    let from = chrono::DateTime::parse_from_rfc3339(entered)
-        .ok()
-        .map(|t| (t - chrono::Duration::days(back_days)).to_rfc3339());
-    let docs = match signed_since(client, from).await {
+    let docs = match signed_docs(client, entered, back_days).await {
         Ok(d) => d,
         Err(why) => return Found::None(why),
     };
     let (hit, other) = same_company(&docs, company);
-    let other = other.iter().map(|d| d.title.trim().to_string()).collect();
+    let other = Ok(other.iter().map(|d| d.title.trim().to_string()).collect());
     let id = match hit.as_slice() {
         [] => {
             return Found::None("会社名が同じ締結済みの申込書が、CloudSign に見つかりません".into())
@@ -139,17 +158,45 @@ pub(super) async fn find_form(
     read_document(client, &id, labels, other).await
 }
 
+/// ID の分かっている書類を読み、同じ会社のほかの締結済みの書類も探す (`entered` の `back_days` 日前から)。
+/// 会社名が空・一覧を読めないときは、ほかの書類があるかは「確かめていない」にする
+pub(super) async fn find_by_id(
+    client: &CloudSignClient,
+    id: &str,
+    company: Option<&str>,
+    entered: &str,
+    back_days: i64,
+    labels: &FormLabels,
+) -> Found {
+    let other = match company {
+        None => Err("取引の会社名が空です".to_string()),
+        Some(company) => signed_docs(client, entered, back_days).await.map(|docs| {
+            let (hit, rest) = same_company(&docs, company);
+            hit.into_iter()
+                .chain(rest)
+                .filter(|d| d.id != id)
+                .map(|d| d.title.trim().to_string())
+                .collect()
+        }),
+    };
+    read_document(client, id, labels, other).await
+}
+
 /// 書類 1 つを読む (ID が分かっているとき)。`other` は同じ会社の、読んでいない締結済みの書類の題名
+/// (探せなかったときは理由)
 pub(super) async fn read_document(
     client: &CloudSignClient,
     id: &str,
     labels: &FormLabels,
-    other: Vec<String>,
+    other: Result<Vec<String>, String>,
 ) -> Found {
     let doc = match client.document(id).await {
         Ok(d) => d,
         Err(e) => return unread(e),
     };
+    if !doc.is_signed() {
+        return Found::None("この書類はまだ締結されていません".into());
+    }
     let mut files = doc.files.clone();
     files.sort_by_key(|f| f.order.unwrap_or(i64::MAX));
     let Some(first) = files.first() else {
@@ -177,6 +224,158 @@ pub(super) async fn read_document(
         title: doc.title,
         form: Box::new(form),
         other,
+    }
+}
+
+/// 「全部合う」を「人が確かめる」に下げ、理由を足す (違う所がある見立てはそのまま)
+fn downgrade(r: &mut FirstCheckResult, why: String) {
+    if r.verdict == Verdict::AllMatch {
+        r.verdict = Verdict::NeedsReview;
+    }
+    r.problems.push(why);
+}
+
+/// 同じ会社の、読んでいない締結済みの書類 (覚書など) があれば、全部合っても「人が確かめる」にする (D69)
+pub(super) fn apply_others(r: &mut FirstCheckResult, other: &Result<Vec<String>, String>) {
+    match other {
+        Ok(o) if o.is_empty() => {}
+        Ok(o) => downgrade(
+            r,
+            format!(
+                "同じ会社の締結済みの書類がほかに {} 件あり、読んでいません。金額や期間を変える書類でないか確かめてください（{}）",
+                o.len(),
+                o.join("・")
+            ),
+        ),
+        Err(why) => downgrade(
+            r,
+            format!("同じ会社のほかの締結済みの書類があるかは、確かめていません（{why}）"),
+        ),
+    }
+}
+
+/// 同じ中身の取引を探すパイプライン。J13 は商談と納品管理、J15 は計上 (混ぜると、同じ契約のもう 1 つの取引が当たる)
+pub(super) const ORDER_PIPELINES: [&str; 2] = ["21724969", "21596025"];
+/// 同じ中身の取引を読むページ数の上限 (1 ページ 100 件。仮)
+const TWIN_PAGES: usize = 3;
+
+/// 整数の円 (小数の端数がある値は読まない)
+pub(super) fn whole_yen(v: Option<&str>) -> Option<i64> {
+    let v: f64 = v?.trim().parse().ok()?;
+    (v.is_finite() && v.fract() == 0.0 && v.abs() < 1e13).then_some(v as i64)
+}
+
+/// 会社名の中身・プラン・金額・開始日・満了日が同じか
+fn same_contents(a: &DealValues, b: &DealValues) -> bool {
+    let core = |v: &DealValues| v.company.as_deref().map(|c| split_company(c).core);
+    let plan = |v: &DealValues| v.plan.as_deref().map(str::trim).map(str::to_string);
+    core(a).is_some()
+        && core(a) == core(b)
+        && plan(a) == plan(b)
+        && a.amount == b.amount
+        && a.start == b.start
+        && a.end == b.end
+}
+
+/// 同じ中身の、ほかの取引の数を HubSpot で数える (開始日の前後 1 日・`pipelines` の中を読み、手元で比べる)。
+/// `amount_fallback` なら、売上額が空の取引は金額 (`amount`) で比べる (J13)
+pub(super) async fn twins(
+    hs: &crate::hubspot::HubSpotClient,
+    deal_id: &str,
+    deal: &DealValues,
+    pipelines: &[&str],
+    amount_fallback: bool,
+) -> Result<usize, String> {
+    let Some(start) = deal.start else {
+        return Err("取引の契約開始日が空です".into());
+    };
+    let ms = |d: chrono::NaiveDate| {
+        d.and_hms_opt(0, 0, 0)
+            .and_then(|t| t.and_local_timezone(crate::flow::detect::jst()).single())
+            .map_or(0, |t| t.timestamp_millis())
+    };
+    let from = ms(start - chrono::Duration::days(1));
+    let to = ms(start + chrono::Duration::days(2)) - 1;
+    let mut props: Vec<&str> = source::DEAL_PROPERTIES.to_vec();
+    props.push("amount");
+    let mut after: Option<String> = None;
+    let mut rows: Vec<(String, DealValues)> = Vec::new();
+    for page in 0.. {
+        if page == TWIN_PAGES {
+            return Err("開始日が同じ取引が多く、全部は見られませんでした".into());
+        }
+        let mut body = serde_json::json!({
+            "filterGroups": [{"filters": [
+                {"propertyName": "pipeline", "operator": "IN", "values": pipelines},
+                {"propertyName": "contract_start_date", "operator": "GTE", "value": from.to_string()},
+                {"propertyName": "contract_start_date", "operator": "LTE", "value": to.to_string()},
+            ]}],
+            "properties": props,
+            "sorts": [{"propertyName": "hs_object_id", "direction": "ASCENDING"}],
+            "limit": 100,
+        });
+        if let Some(a) = &after {
+            body["after"] = serde_json::json!(a);
+        }
+        let v = hs.search("deals", body).await.map_err(|e| {
+            tracing::warn!(error = %e, "flow: 同じ中身の取引を探せませんでした");
+            "HubSpot を読めませんでした".to_string()
+        })?;
+        for r in v["results"].as_array().into_iter().flatten() {
+            let Some(id) = r["id"].as_str() else {
+                continue;
+            };
+            let p: std::collections::BTreeMap<String, Option<String>> = r["properties"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, v)| (k.clone(), v.as_str().map(str::to_string)))
+                .collect();
+            let mut values = source::deal_values(&p);
+            if amount_fallback && values.amount.is_none() {
+                values.amount = whole_yen(p.get("amount").cloned().flatten().as_deref());
+            }
+            rows.push((id.to_string(), values));
+        }
+        after = v["paging"]["next"]["after"].as_str().map(str::to_string);
+        if after.is_none() {
+            break;
+        }
+    }
+    Ok(count_twins(deal_id, deal, &rows))
+}
+
+/// 読んだ取引のうち、自分でなく中身が同じものの数 (純粋)
+fn count_twins(deal_id: &str, deal: &DealValues, rows: &[(String, DealValues)]) -> usize {
+    rows.iter()
+        .filter(|(id, v)| id != deal_id && same_contents(deal, v))
+        .map(|(id, _)| id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+/// 全部合ったときだけ、同じ中身の取引がほかにあるかを確かめる。ほかにある・探せなかったら一致にしない
+pub(super) async fn apply_twins(
+    hs: &crate::hubspot::HubSpotClient,
+    deal_id: &str,
+    deal: &DealValues,
+    pipelines: &[&str],
+    amount_fallback: bool,
+    r: &mut FirstCheckResult,
+) {
+    if r.verdict != Verdict::AllMatch {
+        return;
+    }
+    match twins(hs, deal_id, deal, pipelines, amount_fallback).await {
+        Ok(0) => {}
+        Ok(n) => downgrade(
+            r,
+            format!("同じ中身（会社名・プラン・金額・開始日・満了日）の取引がほかに {n} 件あり、どちらの申込書か決められません"),
+        ),
+        Err(why) => downgrade(
+            r,
+            format!("同じ中身の取引がほかにあるかを、確かめられませんでした（{why}）"),
+        ),
     }
 }
 
@@ -324,20 +523,6 @@ fn drafts(
     out
 }
 
-/// 読んでいない書類 (覚書など) があれば、全部の下書きの注意に題名を並べる
-pub(super) fn warn_other(drafts: &mut [FlowDraft], other: &[String]) {
-    if other.is_empty() {
-        return;
-    }
-    for d in drafts {
-        d.warnings.push(format!(
-            "同じ会社の締結済みの書類がほかに {} 件あります。金額や期間を変える書類でないか確かめてください（{}）",
-            other.len(),
-            other.join("・")
-        ));
-    }
-}
-
 impl Drafter for FirstCheck {
     fn id(&self) -> &'static str {
         "first_check"
@@ -380,10 +565,18 @@ impl Drafter for FirstCheck {
                 Found::Form { title, form, other } => (title, form, other),
                 Found::None(why) => return Ok(vec![deal_only(&deal, why)]),
             };
-            let r = first_check(&form, &deal, &order_settings::first_check(ctx));
-            let mut out = drafts(&task.hubspot_url, &deal, &title, &form, &r);
-            warn_other(&mut out, &other);
-            Ok(out)
+            let mut r = first_check(&form, &deal, &order_settings::first_check(ctx));
+            apply_others(&mut r, &other);
+            apply_twins(
+                hs,
+                &task.object_id,
+                &deal,
+                &[source::PIPELINE],
+                false,
+                &mut r,
+            )
+            .await;
+            Ok(drafts(&task.hubspot_url, &deal, &title, &form, &r))
         })
     }
 }

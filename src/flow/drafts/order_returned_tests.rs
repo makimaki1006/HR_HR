@@ -24,10 +24,14 @@ fn deal(amount: i64) -> DealValues {
     }
 }
 
-fn run(text: &str, amount: i64) -> Vec<FlowDraft> {
+fn run_at(text: &str, amount: i64, won: bool) -> Vec<FlowDraft> {
     let form = read_form_text(text, &FormLabels::default());
     let r = first_check(&form, &deal(amount), &FirstCheckConfig::default());
-    drafts("株式会社架空", "【申込書】株式会社架空御中", &form, &r)
+    drafts("株式会社架空", "【申込書】株式会社架空御中", &form, &r, won)
+}
+
+fn run(text: &str, amount: i64) -> Vec<FlowDraft> {
+    run_at(text, amount, false)
 }
 
 fn ids(d: &[FlowDraft]) -> Vec<&str> {
@@ -69,6 +73,20 @@ fn 合えば人がすることだけ_違えば知らせの文も出す() {
     assert_eq!(ids(&d), ["check", "todo"]);
     assert!(d[0].warnings.iter().any(|w| w.contains("初月無料")));
     assert!(d[1].body_text.as_deref().unwrap().contains("見比べます"));
+}
+
+#[test]
+fn 成約の後に開いたら計上の取引も直すよう書く() {
+    let body = |d: &[FlowDraft]| d[1].body_text.clone().unwrap();
+    let t = body(&run_at(FORM, 900_000, true));
+    assert!(t.contains("もう成約しています"), "{t}");
+    assert!(t.contains("計上の取引も同じように直してください"), "{t}");
+    assert!(!t.contains("成約へは移さないでください"), "{t}");
+    let t = body(&run_at(FORM, 1_476_000, true));
+    assert!(t.contains("もう成約しています"), "{t}");
+    assert!(!t.contains("成約へ移すのは"), "{t}");
+    // 成約の前は今までどおり
+    assert!(body(&run(FORM, 1_476_000)).contains("成約へ移すのは商談の担当"));
 }
 
 #[test]
