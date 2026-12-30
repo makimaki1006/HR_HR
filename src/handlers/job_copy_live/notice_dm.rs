@@ -46,6 +46,7 @@ use std::{
     time::Duration,
 };
 
+mod flow_section;
 mod logins;
 mod message;
 mod store;
@@ -96,6 +97,8 @@ const LISTINGS_MAX_AGE_HOURS: i64 = 48;
 /// 知らせの種類。並びが DM の並び。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
+    /// 期限を過ぎた・今日が期限の「やること」 (1-1 の今の一覧)
+    Flow,
     /// 今日の MTG の前に確かめること
     Mtg,
     /// 応募が急に減った案件 (前に知らせた後で新しく入ったものだけ)
@@ -109,6 +112,7 @@ impl Kind {
     /// 記録 (`seen`) の鍵。変えると、前に知らせたものを忘れる。
     fn key(self) -> &'static str {
         match self {
+            Kind::Flow => "flow",
             Kind::Mtg => "mtg",
             Kind::Drops => "drops",
             Kind::Logins => "logins",
@@ -117,6 +121,7 @@ impl Kind {
     }
     fn title(self) -> &'static str {
         match self {
+            Kind::Flow => "やること",
             Kind::Mtg => "今日の MTG の前に確かめること",
             Kind::Drops => "応募が急に減った案件",
             Kind::Logins => "媒体にログインできない会社",
@@ -127,7 +132,7 @@ impl Kind {
     fn for_role(self, role: Role) -> bool {
         match self {
             Kind::Logins | Kind::Recipients => role == Role::Owner,
-            Kind::Mtg | Kind::Drops => true,
+            Kind::Flow | Kind::Mtg | Kind::Drops => true,
         }
     }
 }
@@ -288,6 +293,21 @@ impl Collected {
         let mut out = vec![(Kind::Mtg, mtg), (Kind::Drops, drops)];
         if who.role == Role::Owner {
             out.push((Kind::Logins, Read::Logins(self.logins.clone())));
+        }
+        out
+    }
+
+    /// その宛先に出す読み取り結果に、「やること」の欄を先頭へ足す (2-1)。
+    fn reads_for(
+        &self,
+        day: NaiveDate,
+        now: DateTime<Utc>,
+        who: &Audience,
+        email: &str,
+    ) -> Vec<(Kind, Read)> {
+        let mut out = self.reads(day, now, who);
+        if let Some(flow) = flow_section::read(day, now, who.role, email) {
+            out.insert(0, flow);
         }
         out
     }
@@ -1071,7 +1091,7 @@ impl Worker {
                     continue;
                 }
             };
-            let reads = got.reads(day, now, &who);
+            let reads = got.reads_for(day, now, &who, &r.email);
             if self.cfg.dry_run {
                 // 試しのときは、宛先には送らない。届くものだけを、オーナーに知らせる。
                 let last = store::before(&self.audit, day, &r.email, |d| self.end(d)).await?;
@@ -1120,13 +1140,14 @@ impl Worker {
                 }
             }
         }
-        let mut reads = got.reads(
+        let mut reads = got.reads_for(
             day,
             now,
             &Audience {
                 role: Role::Owner,
                 only: None,
             },
+            &self.cfg.owner,
         );
         if any {
             if self.cfg.dry_run {

@@ -43,7 +43,7 @@ fn md_week(d: NaiveDate) -> String {
 
 /// 記録から来た文字を、Slack の飾り・呼び出し・リンクとして働かない形にして、長さを切る。
 /// (`@here`・`#general` は、枠の `verbatim` で読み替えを止める)
-fn safe(text: &str, max: usize) -> String {
+pub(super) fn safe(text: &str, max: usize) -> String {
     let mut t: String = text
         .chars()
         .map(|c| match c {
@@ -62,7 +62,7 @@ fn safe(text: &str, max: usize) -> String {
     }
     slack_bot::escape(&t)
 }
-fn escape(text: &str) -> String {
+pub(super) fn escape(text: &str) -> String {
     safe(text, NAME_CHARS)
 }
 
@@ -81,7 +81,7 @@ fn plain_line(text: &str) -> String {
 }
 
 /// リンク。`url` が `/` で始まれば、送るときにアプリの URL を足す ([`compose`])。
-fn link(url: &str, label: &str) -> String {
+pub(super) fn link(url: &str, label: &str) -> String {
     format!("<{}|{}>", slack_bot::escape(url), escape(label))
 }
 
