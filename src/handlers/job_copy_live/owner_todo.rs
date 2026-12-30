@@ -188,6 +188,19 @@ pub(super) struct View {
     pub(super) facts_built_at: Option<chrono::DateTime<Utc>>,
     pub(super) facts_stale: bool,
 }
+/// テスト用: 取引・応募の集計ができた状態にする。
+#[cfg(test)]
+pub(super) async fn set_work_for_test(
+    service: &JobReadService,
+    snapshot: Snapshot,
+    facts_built_at: chrono::DateTime<Utc>,
+) {
+    let mut state = service.owner_todo.state.lock().await;
+    state.sync_revision(service.hs.deal_write_revision());
+    state.facts_snapshot = Some((Instant::now(), snapshot.facts.clone()));
+    state.facts_built_at = Some(facts_built_at);
+    state.snapshot = Some((Instant::now(), Arc::new(snapshot)));
+}
 /// テスト用: 取引の全件読みをせずに、担当者と取引の担当を決める。
 /// `owners` は (担当者の番号, 名前, メール)、`deals` は (取引の番号, コンサル担当)。
 #[cfg(test)]
@@ -229,6 +242,30 @@ pub(super) async fn set_snapshot_for_test(
 /// 初回も待たない。取得中は UI が集計中と表示し、次回の要求で結果を読む。
 pub(super) async fn view(service: &JobReadService) -> View {
     view_inner(service, false).await
+}
+/// 手元の取引の一覧 (読み終えた時刻つき)。期限を過ぎていても、読み直しを始めない。
+pub(super) async fn held(service: &JobReadService) -> Option<(Instant, Arc<Snapshot>)> {
+    service.owner_todo.state.lock().await.snapshot.clone()
+}
+/// 手元の担当者の一覧。期限を過ぎていても、読み直さない。
+pub(super) async fn held_owners(service: &JobReadService) -> Option<Vec<Owner>> {
+    let held = service.owner_todo.owners.lock().await;
+    held.as_ref().map(|(_, owners)| owners.clone())
+}
+/// 取引の一覧と担当者を読み直し、終わるまで待つ (見張り役が営業日の朝に呼ぶ)。
+/// 失敗したら待つのをやめて false (手元の値は残る)。
+pub(super) async fn refresh_and_wait(service: &JobReadService) -> bool {
+    let mut service = service.clone();
+    service.hs = service.hs.background();
+    let owners_read = owners(&service).await.is_ok();
+    loop {
+        let v = view(&service).await;
+        let fresh = v.read_at.is_some_and(|at| at.elapsed() < TTL);
+        if fresh || v.failed {
+            return fresh && owners_read;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
 }
 /// 重い応募の更新は、ホーム／次にやることを開く要求だけが開始する。
 pub(super) async fn work_view(service: &JobReadService) -> View {
