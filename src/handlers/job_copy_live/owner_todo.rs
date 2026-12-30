@@ -239,17 +239,17 @@ pub(super) async fn held_owners(service: &JobReadService) -> Option<Vec<Owner>> 
     let held = service.owner_todo.owners.lock().await;
     held.as_ref().map(|(_, owners)| owners.clone())
 }
-/// 取引の一覧と担当者を読み直し、終わるまで待つ (見張り役が営業日の朝に 1 回だけ呼ぶ)。
-/// 失敗したら待つのをやめる (手元の値は残る)。
-pub(super) async fn refresh_and_wait(service: &JobReadService) {
+/// 取引の一覧と担当者を読み直し、終わるまで待つ (見張り役が営業日の朝に呼ぶ)。
+/// 失敗したら待つのをやめて false (手元の値は残る)。
+pub(super) async fn refresh_and_wait(service: &JobReadService) -> bool {
     let mut service = service.clone();
     service.hs = service.hs.background();
-    let _ = owners(&service).await;
+    let owners_read = owners(&service).await.is_ok();
     loop {
         let v = view(&service).await;
         let fresh = v.read_at.is_some_and(|at| at.elapsed() < TTL);
         if fresh || v.failed {
-            return;
+            return fresh && owners_read;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }

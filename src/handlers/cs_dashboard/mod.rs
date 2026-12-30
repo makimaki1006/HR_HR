@@ -863,11 +863,17 @@ pub(crate) async fn held_call_summary(store: &SheetStore) -> Option<Arc<SheetDat
     store.latest(SHEET_CALL_SUMMARY).await
 }
 
-/// 見張り役が営業日の朝に 1 回だけ呼ぶ取り直し。電話の要約を読めたかを返す。
+/// 見張り役が営業日の朝に呼ぶ取り直し。(シートを読めたか, 電話の要約を読めたか) を返す。
 /// 直近 1 周期に取り直していればシートは読まない。「見ている人がいる」とは数えない。
-pub(crate) async fn refresh_for_morning(client: &SheetsClient, store: &SheetStore) -> bool {
+pub(crate) async fn refresh_for_morning(client: &SheetsClient, store: &SheetStore) -> (bool, bool) {
     run_pass(Pass::Periodic, Some(prefetch_interval())).await;
-    load_call_summary(client, store, false).await.is_some()
+    let phone = load_call_summary(client, store, false).await.is_some();
+    let mut sheets = true;
+    for name in [SHEET_DEAL, SHEET_MTG, SHEET_CALL] {
+        // まとめての取り直しで読めなかった枚は、ここでもう一度だけ読む (直近に取り直していると、まとめては読まないため)
+        sheets &= store.fresh(name).await.is_some() || store.refresh(client, name).await.is_ok();
+    }
+    (sheets, phone)
 }
 
 /// `refresh` に並べたシートだけを取り直して読む (画面の「読み直す」)。

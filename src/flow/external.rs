@@ -14,7 +14,8 @@
 //! - 受け取る文は、部品の側で `mask_names` を通した伏せ済みの文だけ
 //!
 //! 周回 (`worker`) は手元の値 (案件管理が持っている取引の一覧と、コンサルKPI のシート) だけを使い、
-//! 期限を過ぎていても取りに行かない。取り直すのは営業日の朝 7 時台の 1 回だけ (朝の知らせの前。
+//! 期限を過ぎていても取りに行かない。取り直すのは営業日の朝 7 時からの 1 回 (朝の知らせの前。
+//! 失敗したら 9 時までに 2 回までやり直す) と、起動の 5 分後の 1 回 (営業日の 7〜19 時だけ。
 //! 取引の全件の検索と担当者の一覧、シート 13 枚)。人が画面を開いて手元の値が新しくなれば、次の周回でそれを使う。
 
 use chrono::NaiveDate;
@@ -144,33 +145,34 @@ pub(crate) struct PromiseRead {
     pub has_phone: bool,
 }
 
+/// 元の記録を取り直す。(全部読めたか, 電話の要約を読めたか) を返す
+pub(crate) async fn refresh() -> (bool, PhoneRead) {
+    use crate::handlers::job_copy_live::{deal_access, refresh_promise_sources};
+    /// 取り直しを待つ上限。過ぎたら手元の値で出す
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(150);
+    let Some(service) = deal_access::registered() else {
+        return (false, PhoneRead::Failed);
+    };
+    match tokio::time::timeout(LIMIT, refresh_promise_sources(&service)).await {
+        Ok((all, true)) => (all, PhoneRead::Read),
+        _ => (false, PhoneRead::Failed),
+    }
+}
+
 /// 稼働中の取引の約束を引く（周回から）。失敗は人に見せる文で返す。
-/// 手元の記録が `since` から変わっていなければ `None`。`refresh` は営業日の朝の 1 回だけ真にする
+/// 手元の記録が `since` から変わっていなければ `None`。`phone` は、直前の取り直しの結果 (していなければ `Held`)
 pub(crate) async fn read(
-    refresh: bool,
+    phone: PhoneRead,
     since: Option<PromiseStamp>,
 ) -> Result<Option<PromiseRead>, String> {
-    use crate::handlers::job_copy_live::{
-        deal_access, mtg_promises, refresh_promise_sources, ToolError,
-    };
-    /// 朝の取り直しを待つ上限。過ぎたら手元の値で出す
-    const REFRESH_LIMIT: std::time::Duration = std::time::Duration::from_secs(150);
+    use crate::handlers::job_copy_live::{deal_access, mtg_promises, ToolError};
     /// 数百件の取引の記録を組み立てるので、周回を長く止めないための上限
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
     let Some(service) = deal_access::registered() else {
         return Err("案件管理の読み取りが始まっていません".into());
     };
-    let mut phone = PhoneRead::Held;
-    if refresh {
-        let ok = tokio::time::timeout(REFRESH_LIMIT, refresh_promise_sources(&service)).await;
-        phone = if ok == Ok(true) {
-            PhoneRead::Read
-        } else {
-            PhoneRead::Failed
-        };
-    }
     // 取り直した回は、結果 (電話の要約を読めたか) を必ず伝える
-    let since = since.filter(|_| !refresh);
+    let since = since.filter(|_| phone == PhoneRead::Held);
     match tokio::time::timeout(LIMIT, mtg_promises(&service, None, since.as_ref())).await {
         Ok(Ok(None)) => Ok(None),
         Ok(Ok(Some((list, stamp)))) => Ok(Some(PromiseRead {

@@ -1453,15 +1453,16 @@ pub(crate) struct PromiseStamp {
     today: NaiveDate,
 }
 
-/// 営業日の朝の 1 回だけ: 取引の一覧とシートを取り直す。電話の要約を読めたかを返す。
-pub(crate) async fn refresh_promise_sources(service: &JobReadService) -> bool {
+/// 取引の一覧とシートを取り直す。(全部読めたか, 電話の要約を読めたか) を返す。
+pub(crate) async fn refresh_promise_sources(service: &JobReadService) -> (bool, bool) {
     let sheets = async {
         match crate::handlers::call_quality::routes::cq_state() {
             Ok(cq) => cs::refresh_for_morning(&cq.client, &cq.store).await,
-            Err(_) => false,
+            Err(_) => (false, false),
         }
     };
-    tokio::join!(owner_todo::refresh_and_wait(service), sheets).1
+    let (deals, (sheets, phone)) = tokio::join!(owner_todo::refresh_and_wait(service), sheets);
+    (deals && sheets && phone, phone)
 }
 
 /// 約束の一覧（`only` があればその取引だけ）。画面と同じ記録・同じ組み立てから作る。

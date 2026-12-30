@@ -1110,20 +1110,67 @@ async fn 議事の約束をやることに足し_読めなくなっても前の�
 }
 
 #[tokio::test]
-async fn 議事の約束の元を取り直すのは営業日の朝7時台の1回だけ() {
-    let flow = flow_with_config().await;
+async fn 議事の約束の元を取り直すのは営業日の朝1回_失敗したら9時までに2回まで() {
     let (hd, hy) = super::rules::FlowConfig::default_rules().holiday_set();
     let cal = super::detect::BusinessCalendar::new(hd, hy);
-    for (now, due) in [
-        ("2026-12-14T06:59:00+09:00", false),
-        ("2026-12-14T07:05:00+09:00", true),
-        ("2026-12-14T07:20:00+09:00", false),
-        ("2026-12-14T09:00:00+09:00", false),
-        ("2026-12-15T07:00:00+09:00", true),
-        // 土曜・年末の休み
-        ("2026-12-19T07:10:00+09:00", false),
-        ("2026-12-30T07:10:00+09:00", false),
-    ] {
-        assert_eq!(flow.promises_refresh_due(at(now), &cal), due, "{now}");
-    }
+    let long = Duration::from_secs(3600);
+    // (時刻, 起動してからの時間, 読むか, 読んだら全部読めたか)
+    let run = |flow: Arc<FlowState>, steps: &[(&str, Duration, bool, bool)]| {
+        for (now, uptime, due, ok) in steps {
+            assert_eq!(
+                flow.promises_refresh_due(at(now), *uptime, &cal),
+                *due,
+                "{now}"
+            );
+            if *due && *ok {
+                flow.promises_refreshed();
+            }
+        }
+    };
+    // 読めた日は 1 回だけ。休みの日と夜は読まない
+    run(
+        flow_with_config().await,
+        &[
+            ("2026-12-14T06:59:00+09:00", long, false, true),
+            ("2026-12-14T07:05:00+09:00", long, true, true),
+            ("2026-12-14T07:20:00+09:00", long, false, true),
+            ("2026-12-14T09:00:00+09:00", long, false, true),
+            ("2026-12-15T07:00:00+09:00", long, true, true),
+            ("2026-12-19T07:10:00+09:00", long, false, true),
+            ("2026-12-30T07:10:00+09:00", long, false, true),
+            // 周回の間隔が長くて 7 時台を飛ばしても、その日の分は読む
+            ("2027-01-04T10:30:00+09:00", long, true, true),
+        ],
+    );
+    // 失敗したら 15 分以上空けて 2 回まで
+    run(
+        flow_with_config().await,
+        &[
+            ("2026-12-14T07:00:00+09:00", long, true, false),
+            ("2026-12-14T07:10:00+09:00", long, false, false),
+            ("2026-12-14T07:15:00+09:00", long, true, false),
+            ("2026-12-14T07:30:00+09:00", long, true, false),
+            ("2026-12-14T07:45:00+09:00", long, false, false),
+            // 次の日はまた最初から。9 時を過ぎたらやり直さない
+            ("2026-12-15T08:50:00+09:00", long, true, false),
+            ("2026-12-15T09:05:00+09:00", long, false, false),
+        ],
+    );
+    // 再起動: 5 分たってから、営業日の 7〜19 時だけ 1 回
+    let min = |m: u64| Duration::from_secs(m * 60);
+    run(
+        flow_with_config().await,
+        &[
+            ("2026-12-14T14:00:00+09:00", min(2), false, false),
+            ("2026-12-14T14:03:00+09:00", min(5), true, false),
+            ("2026-12-14T14:20:00+09:00", min(22), false, false),
+        ],
+    );
+    run(
+        flow_with_config().await,
+        &[
+            ("2026-12-14T19:00:00+09:00", min(5), false, false),
+            ("2026-12-19T14:00:00+09:00", min(5), false, false),
+        ],
+    );
 }
