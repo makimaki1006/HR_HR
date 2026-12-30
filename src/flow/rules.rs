@@ -1,0 +1,740 @@
+//! 決まりの表の型・形の検査・ステージ名を ID に直す処理。
+//!
+//! 既定は `default_rules.json`。管理者が保存した上書き (`flow_settings`) は同じ形で読む。
+//! 期限の日数・条件・文面・担当の割り当ては、どれもこの表で変えられる (コードを直さない)。
+//!
+//! 決まりの種類は 3 つ:
+//! - `in_stage`: 今ステージ S にいて、入ってから N 営業日を過ぎた (または入った当日から) → やること。S から出たら消える
+//! - `date_offset`: 日付の項目 P から N 日前／後 → やること。条件が崩れたら消える
+//! - `calendar`: 月の第 n 営業日・毎週の曜日 → 役割にやること。人が「済み」を押すと、その回は消える
+//!
+//! ステージは「パイプライン ID ＋ ステージの表示名」で書く (ID を書いてもよい)。HubSpot のパイプライン定義で
+//! ID に直し、名前が見つからない決まりは止めて `problems` に出す ([`resolve`])。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+
+/// 既定の決まりの表 (値はすべて仮)。
+pub const DEFAULT_RULES_JSON: &str = include_str!("default_rules.json");
+
+/// 役割の名前 (この 6 つだけ。書き間違いを検査で止めるため)。
+pub const KNOWN_ROLES: [&str; 6] = [
+    "事業部長",
+    "マネージャー",
+    "SV",
+    "業務管理部",
+    "経理",
+    "管理",
+];
+
+const DEFAULT_CADENCE_MINUTES: u32 = 15;
+const DEFAULT_LOOKBACK_DAYS: u32 = 90;
+
+fn d_cadence() -> u32 {
+    DEFAULT_CADENCE_MINUTES
+}
+fn d_lookback() -> u32 {
+    DEFAULT_LOOKBACK_DAYS
+}
+fn d_true() -> bool {
+    true
+}
+
+/// 決まりの表と設定の全体。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowConfig {
+    /// 人が読む説明 (判定には使わない)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// 周回の間隔 (分)
+    #[serde(default = "d_cadence")]
+    pub cadence_minutes: u32,
+    /// 「何日前までの始まりを見るか」の既定 (決まりごとに `lookback_days` で変えられる)。範囲の外は数だけ出す
+    #[serde(default = "d_lookback")]
+    pub lookback_days: u32,
+    /// 担当が決まらないときに出す先。空なら担当なし (`assignee_email` が null) で出す。
+    /// 環境変数 `FLOW_FALLBACK_EMAIL` があればそちらを使う (公開リポジトリに社員のアドレスを書かないため)
+    #[serde(default)]
+    pub fallback_email: String,
+    /// 休みの日 (土日のほか)。`YYYY-MM-DD` はその日だけ、`MM-DD` は毎年
+    #[serde(default)]
+    pub holidays: Vec<String>,
+    /// 役割 → メール (オーナーが確かめた対応)。空・無い役割は候補、それも無ければ fallback に出す
+    #[serde(default)]
+    pub roles: BTreeMap<String, String>,
+    /// 役割 → メールの候補 (組織の対応表 (3-2) から作る。画面の表示だけに使い、`assignee_source = "candidate"`)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_candidates: BTreeMap<String, String>,
+    pub rules: Vec<Rule>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleKind {
+    #[default]
+    InStage,
+    DateOffset,
+    Calendar,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectKind {
+    #[default]
+    Deal,
+    Applicant,
+}
+
+impl ObjectKind {
+    /// HubSpot の Search の対象
+    pub fn api_name(self) -> &'static str {
+        match self {
+            ObjectKind::Deal => "deals",
+            ObjectKind::Applicant => "0-421",
+        }
+    }
+    pub fn pipeline_property(self) -> &'static str {
+        match self {
+            ObjectKind::Deal => "pipeline",
+            ObjectKind::Applicant => "hs_pipeline",
+        }
+    }
+    pub fn stage_property(self) -> &'static str {
+        match self {
+            ObjectKind::Deal => "dealstage",
+            ObjectKind::Applicant => "hs_pipeline_stage",
+        }
+    }
+    pub fn created_property(self) -> &'static str {
+        match self {
+            ObjectKind::Deal => "createdate",
+            ObjectKind::Applicant => "hs_createdate",
+        }
+    }
+    /// 取引名 (応募は名前を読まない)
+    pub fn title_property(self) -> Option<&'static str> {
+        match self {
+            ObjectKind::Deal => Some("dealname"),
+            ObjectKind::Applicant => None,
+        }
+    }
+}
+
+/// ステージ。`stage` (表示名) か `stage_id` のどちらかを書く。両方あれば ID を使う
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageRef {
+    pub pipeline: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stage_id: String,
+}
+
+/// 条件。全部が成り立つ間だけ「やること」が出る (崩れたら消える)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Condition {
+    /// 項目が空
+    Empty { property: String },
+    /// 項目が空でない
+    NotEmpty { property: String },
+    /// 項目がこの値
+    Eq { property: String, value: String },
+    /// 項目がこのどれか
+    In {
+        property: String,
+        values: Vec<String>,
+    },
+    /// 2 つの項目が同じ値 (どちらかが空なら成り立たない)。例: 取引の担当 = アポ獲得者
+    SameAs { property: String, other: String },
+    /// 日付の項目が今日より前でない (空は成り立つ)。例: 商談日が過ぎたら消える
+    DateNotPassed { property: String },
+    /// 日時の項目が始まりより後でない (空は成り立つ)。例: 始まりより後に架電したら消える
+    NotAfterStart { property: String },
+    /// 同じ会社に、始まりの元の日 (解約) より後に作られた取引が無い。読み取り側が調べて渡す
+    NoNewerCompanyDeal,
+}
+
+impl Condition {
+    pub fn property(&self) -> Option<&str> {
+        match self {
+            Condition::Empty { property }
+            | Condition::NotEmpty { property }
+            | Condition::Eq { property, .. }
+            | Condition::In { property, .. }
+            | Condition::SameAs { property, .. }
+            | Condition::DateNotPassed { property }
+            | Condition::NotAfterStart { property } => Some(property),
+            Condition::NoNewerCompanyDeal => None,
+        }
+    }
+}
+
+/// `date_offset` の元の日。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "from", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DateSource {
+    /// 日付・日時の項目
+    Property { property: String },
+    /// 今のステージに入った日 (`hs_v2_date_entered_<今のステージ>`)。`stages` か `pipelines` で今いる所を絞って使う
+    CurrentStageEntered,
+}
+
+/// 元の日からのずれ。`business` なら営業日で数える (前営業日 = -1)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Offset {
+    pub days: i32,
+    #[serde(default)]
+    pub business: bool,
+}
+
+/// 期限。出た日から `business_days` 営業日後 (0 = 当日)。`month_end` ならその月の最後の営業日
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Due {
+    #[serde(default)]
+    pub business_days: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub month_end: bool,
+}
+
+/// 担当の決め方。上から順に試し、決まらなければ fallback。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Assignee {
+    /// 取引の担当者を選ぶ項目 (`hubspot_owner_id`・`consultant`・`bpo_26`)
+    OwnerProperty(String),
+    /// 役割 (`roles` の表でメールに直す)
+    Role(String),
+}
+
+/// 集計の決まり (1 件ずつでなく、まとめて 1 件の「やること」にする)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Aggregate {
+    /// 担当ごと (`assignee` の最初の `owner_property` の値で分ける)
+    Owner,
+    /// 取り込み名ごと (`hs_object_source_detail_1`。末尾の「 (31-40)」は外す)
+    ImportName,
+}
+
+/// 暦の決まりの回
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CalendarSpec {
+    /// 月の第 n 営業日
+    MonthlyBusinessDay(u32),
+    /// 毎週この曜日 (mon〜sun。休みならその後の営業日)
+    Weekly(String),
+}
+
+/// 決まり 1 行。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    /// 決まりID (つなぎ目の番号。"J15b" のように枝を付けてよい)
+    pub id: String,
+    /// 人が読む説明 (元の決まり・仮の印)。判定には使わない
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// 見出し (`junction_label`)
+    pub label: String,
+    /// 前の工程の名前
+    pub step_from: String,
+    /// やることの文面
+    pub action: String,
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    pub kind: RuleKind,
+    #[serde(default)]
+    pub object: ObjectKind,
+    /// 今いるステージ (どれか)。`in_stage` では始まりの印、`date_offset` では「ここから出たら消える」
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<StageRef>,
+    /// 今このステージなら出さない
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_stages: Vec<StageRef>,
+    /// 今いるパイプライン (どれか)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pipelines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<Condition>,
+    /// `in_stage` の始まりを、ステージに入った時刻でなくこの項目にする (例: 取り込みは作成日)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_property: Option<String>,
+    /// 始まりの項目が空のときに使う項目 (例: 応募のステージに入った時刻が無いときの作成日)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_fallback_property: Option<String>,
+    /// `date_offset` の元の日
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<DateSource>,
+    /// `date_offset` の元の日からのずれ
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<Offset>,
+    /// 始まりからこの営業日を過ぎてから出す (0 = 始まりの日から)
+    #[serde(default)]
+    pub show_after_business_days: u32,
+    #[serde(default)]
+    pub due: Due,
+    #[serde(default)]
+    pub assignee: Vec<Assignee>,
+    /// 人が「済み」を押せる
+    #[serde(default)]
+    pub can_mark_done: bool,
+    /// 何日前までの始まりを見るか (無ければ全体の `lookback_days`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookback_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregate: Option<Aggregate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<CalendarSpec>,
+    /// この決まりを読み直す間隔 (分)。無ければ周回ごと。重い集計の読み取りを間引く
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_minutes: Option<u32>,
+    /// 案件管理・CRM のページ (`/app/` で始める。`{id}` を取引・応募の ID に置き換える)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_url: Option<String>,
+}
+
+impl Rule {
+    pub fn lookback(&self, cfg: &FlowConfig) -> u32 {
+        self.lookback_days.unwrap_or(cfg.lookback_days)
+    }
+
+    /// 始まり (`in_stage`) か元の日 (`date_offset`) をどこから読むか。暦の決まりは None
+    pub fn date_source(&self) -> Option<DateSource> {
+        match self.kind {
+            RuleKind::InStage => Some(match &self.start_property {
+                Some(p) => DateSource::Property {
+                    property: p.clone(),
+                },
+                None => DateSource::CurrentStageEntered,
+            }),
+            RuleKind::DateOffset => self.date.clone(),
+            RuleKind::Calendar => None,
+        }
+    }
+
+    /// 集計の担当ごとに分ける項目
+    pub fn aggregate_owner_property(&self) -> Option<&str> {
+        self.assignee.iter().find_map(|a| match a {
+            Assignee::OwnerProperty(p) => Some(p.as_str()),
+            Assignee::Role(_) => None,
+        })
+    }
+}
+
+impl FlowConfig {
+    /// 既定の決まりの表
+    pub fn default_rules() -> FlowConfig {
+        serde_json::from_str(DEFAULT_RULES_JSON).expect("default_rules.json の形が正しい")
+    }
+
+    /// JSON を読んで形を検査する。管理者の保存 (`PUT /api/flow/rules`) と起動時の読み込みで使う
+    pub fn parse(json: &str) -> Result<FlowConfig, Vec<String>> {
+        let cfg: FlowConfig = serde_json::from_str(json)
+            .map_err(|e| vec![format!("決まりの表の形が違います: {e}")])?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// 休みの日を読む。`validate` を通った表では失敗しない
+    pub fn holiday_set(&self) -> (BTreeSet<NaiveDate>, BTreeSet<(u32, u32)>) {
+        let mut days = BTreeSet::new();
+        let mut yearly = BTreeSet::new();
+        for h in &self.holidays {
+            match parse_holiday(h) {
+                Some(Holiday::Day(d)) => {
+                    days.insert(d);
+                }
+                Some(Holiday::Yearly(m, d)) => {
+                    yearly.insert((m, d));
+                }
+                None => {}
+            }
+        }
+        (days, yearly)
+    }
+
+    /// 形の検査。問題を全部並べて返す (人に見せる文)
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut e = Vec::new();
+        if !(5..=1440).contains(&self.cadence_minutes) {
+            e.push("周回の間隔 (cadence_minutes) は 5〜1440 分にしてください".into());
+        }
+        if !(1..=3650).contains(&self.lookback_days) {
+            e.push("見る範囲 (lookback_days) は 1〜3650 日にしてください".into());
+        }
+        if !self.fallback_email.is_empty() && !looks_like_email(&self.fallback_email) {
+            e.push("fallback_email がメールアドレスの形ではありません".into());
+        }
+        for h in &self.holidays {
+            if parse_holiday(h).is_none() {
+                e.push(format!(
+                    "休みの日「{h}」は YYYY-MM-DD か MM-DD で書いてください"
+                ));
+            }
+        }
+        for (role, email) in self.roles.iter().chain(&self.role_candidates) {
+            if !KNOWN_ROLES.contains(&role.as_str()) {
+                e.push(format!("役割「{role}」は決まった名前ではありません"));
+            }
+            if !email.is_empty() && !looks_like_email(email) {
+                e.push(format!(
+                    "役割「{role}」のメールがアドレスの形ではありません"
+                ));
+            }
+        }
+        let mut ids = BTreeSet::new();
+        for r in &self.rules {
+            if !ids.insert(r.id.as_str()) {
+                e.push(format!("決まりID「{}」が 2 回あります", r.id));
+            }
+            r.validate_into(&mut e);
+        }
+        if self.rules.is_empty() {
+            e.push("決まりが 1 つもありません".into());
+        }
+        if e.is_empty() {
+            Ok(())
+        } else {
+            Err(e)
+        }
+    }
+}
+
+impl Rule {
+    fn validate_into(&self, e: &mut Vec<String>) {
+        let id = &self.id;
+        let p = |m: String| format!("{id}: {m}");
+        if id.is_empty()
+            || id.len() > 16
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            e.push(format!(
+                "決まりID「{id}」は英数字・_・- の 16 文字までにしてください"
+            ));
+        }
+        for (name, v) in [
+            ("label", &self.label),
+            ("step_from", &self.step_from),
+            ("action", &self.action),
+        ] {
+            if v.trim().is_empty() || v.chars().count() > 200 {
+                e.push(p(format!("{name} は 1〜200 文字にしてください")));
+            }
+        }
+        for s in self.stages.iter().chain(&self.not_stages) {
+            if s.pipeline.trim().is_empty() || (s.stage.is_empty() && s.stage_id.is_empty()) {
+                e.push(p(
+                    "ステージはパイプラインと、表示名か ID を書いてください".into()
+                ));
+            }
+        }
+        let mut props: Vec<&str> = Vec::new();
+        for c in &self.conditions {
+            props.extend(c.property());
+            match c {
+                Condition::SameAs { other, .. } => props.push(other),
+                Condition::In { values, .. } if values.is_empty() => {
+                    e.push(p("in の条件に値がありません".into()))
+                }
+                _ => {}
+            }
+        }
+        props.extend(self.start_property.as_deref());
+        props.extend(self.start_fallback_property.as_deref());
+        if let Some(DateSource::Property { property }) = &self.date {
+            props.push(property);
+        }
+        for a in &self.assignee {
+            match a {
+                Assignee::OwnerProperty(x) => props.push(x),
+                Assignee::Role(r) => {
+                    if !KNOWN_ROLES.contains(&r.as_str()) {
+                        e.push(p(format!("役割「{r}」は決まった名前ではありません")));
+                    }
+                }
+            }
+        }
+        for x in props {
+            if !valid_property(x) {
+                e.push(p(format!(
+                    "項目名「{x}」は英小文字・数字・_ で書いてください"
+                )));
+            }
+        }
+        if let Some(u) = &self.app_url {
+            if !u.starts_with("/app/") {
+                e.push(p("app_url は /app/ で始めてください".into()));
+            }
+        }
+        if let Some(n) = self.lookback_days {
+            if !(1..=3650).contains(&n) {
+                e.push(p("lookback_days は 1〜3650 日にしてください".into()));
+            }
+        }
+        if let Some(n) = self.refresh_minutes {
+            if !(5..=1440).contains(&n) {
+                e.push(p("refresh_minutes は 5〜1440 分にしてください".into()));
+            }
+        }
+        if self.due.business_days > 60 {
+            e.push(p("期限は 60 営業日までにしてください".into()));
+        }
+        if self.show_after_business_days > 60 {
+            e.push(p(
+                "show_after_business_days は 60 営業日までにしてください".into()
+            ));
+        }
+        match self.kind {
+            RuleKind::InStage => {
+                if self.stages.is_empty() && self.start_property.is_none() {
+                    e.push(p("in_stage にはステージか start_property が要ります".into()));
+                }
+                if self.date.is_some() || self.offset.is_some() || self.calendar.is_some() {
+                    e.push(p("in_stage に date・offset・calendar は書けません".into()));
+                }
+            }
+            RuleKind::DateOffset => {
+                if self.date.is_none() || self.offset.is_none() {
+                    e.push(p("date_offset には date と offset が要ります".into()));
+                }
+                if matches!(self.date, Some(DateSource::CurrentStageEntered))
+                    && self.stages.is_empty()
+                    && self.pipelines.is_empty()
+                {
+                    e.push(p(
+                        "current_stage_entered を使うときはステージかパイプラインを書いてください"
+                            .into(),
+                    ));
+                }
+                if self.aggregate.is_some() || self.calendar.is_some() {
+                    e.push(p("date_offset に aggregate・calendar は書けません".into()));
+                }
+                if self.offset.is_some_and(|o| o.days.unsigned_abs() > 3650) {
+                    e.push(p("offset は ±3650 日までにしてください".into()));
+                }
+            }
+            RuleKind::Calendar => {
+                match &self.calendar {
+                    None => e.push(p("calendar には回 (calendar) が要ります".into())),
+                    Some(CalendarSpec::MonthlyBusinessDay(n)) if !(1..=20).contains(n) => {
+                        e.push(p("月の第 n 営業日は 1〜20 にしてください".into()))
+                    }
+                    Some(CalendarSpec::Weekly(w)) if parse_weekday(w).is_none() => {
+                        e.push(p("曜日は mon〜sun で書いてください".into()))
+                    }
+                    _ => {}
+                }
+                if !self.stages.is_empty()
+                    || !self.conditions.is_empty()
+                    || self.aggregate.is_some()
+                    || self.date.is_some()
+                {
+                    e.push(p("calendar にステージ・条件・集計・日付は書けません".into()));
+                }
+                if self
+                    .assignee
+                    .iter()
+                    .any(|a| matches!(a, Assignee::OwnerProperty(_)))
+                {
+                    e.push(p("calendar の担当は役割で書いてください".into()));
+                }
+            }
+        }
+        if self.aggregate == Some(Aggregate::Owner) && self.aggregate_owner_property().is_none() {
+            e.push(p(
+                "担当ごとの集計には owner_property の担当が要ります".into()
+            ));
+        }
+        if self.aggregate.is_some() && self.can_mark_done {
+            e.push(p("集計の決まりは「済み」を押せません".into()));
+        }
+    }
+}
+
+enum Holiday {
+    Day(NaiveDate),
+    Yearly(u32, u32),
+}
+
+fn parse_holiday(s: &str) -> Option<Holiday> {
+    let s = s.trim();
+    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Some(Holiday::Day(d));
+    }
+    let (m, d) = s.split_once('-')?;
+    let (m, d): (u32, u32) = (m.parse().ok()?, d.parse().ok()?);
+    // 閏年で確かめる (02-29 も書ける)
+    NaiveDate::from_ymd_opt(2028, m, d).map(|_| Holiday::Yearly(m, d))
+}
+
+pub(crate) fn parse_weekday(s: &str) -> Option<chrono::Weekday> {
+    use chrono::Weekday::*;
+    Some(match s.trim().to_ascii_lowercase().as_str() {
+        "mon" => Mon,
+        "tue" => Tue,
+        "wed" => Wed,
+        "thu" => Thu,
+        "fri" => Fri,
+        "sat" => Sat,
+        "sun" => Sun,
+        _ => return None,
+    })
+}
+
+fn valid_property(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn looks_like_email(s: &str) -> bool {
+    match s.trim().split_once('@') {
+        Some((a, b)) => !a.is_empty() && b.contains('.') && !b.contains('@') && !s.contains(' '),
+        None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ステージ名を ID に直す
+// ---------------------------------------------------------------------------
+
+/// HubSpot のパイプライン 1 本 (ID・表示名・ステージ (ID, 表示名))。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineDef {
+    pub id: String,
+    pub label: String,
+    pub stages: Vec<(String, String)>,
+}
+
+/// 取引と応募のパイプライン定義。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pipelines {
+    pub deals: Vec<PipelineDef>,
+    pub applicants: Vec<PipelineDef>,
+}
+
+impl Pipelines {
+    fn of(&self, o: ObjectKind) -> &[PipelineDef] {
+        match o {
+            ObjectKind::Deal => &self.deals,
+            ObjectKind::Applicant => &self.applicants,
+        }
+    }
+}
+
+/// ステージを ID に直した決まり。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedRule {
+    pub rule: Rule,
+    /// (パイプライン ID, ステージ ID)
+    pub stages: BTreeSet<(String, String)>,
+    pub not_stages: BTreeSet<(String, String)>,
+}
+
+impl ResolvedRule {
+    /// 読む項目 (決まりの表に書いたものと、判定に要る最小限だけ)
+    pub fn properties(&self) -> Vec<String> {
+        let o = self.rule.object;
+        let mut out: BTreeSet<String> = BTreeSet::new();
+        out.insert(o.pipeline_property().into());
+        out.insert(o.stage_property().into());
+        out.extend(o.title_property().map(String::from));
+        for (_, s) in &self.stages {
+            out.insert(format!("hs_v2_date_entered_{s}"));
+        }
+        for c in &self.rule.conditions {
+            out.extend(c.property().map(String::from));
+            if let Condition::SameAs { other, .. } = c {
+                out.insert(other.clone());
+            }
+        }
+        out.extend(self.rule.start_property.clone());
+        out.extend(self.rule.start_fallback_property.clone());
+        if let Some(DateSource::Property { property }) = &self.rule.date {
+            out.insert(property.clone());
+        }
+        for a in &self.rule.assignee {
+            if let Assignee::OwnerProperty(p) = a {
+                out.insert(p.clone());
+            }
+        }
+        if self.rule.aggregate == Some(Aggregate::ImportName) {
+            out.insert("hs_object_source".into());
+            out.insert("hs_object_source_detail_1".into());
+        }
+        out.into_iter().collect()
+    }
+}
+
+/// 決まりのステージを ID に直す。見つからない決まりは止め (返す一覧に入れない)、理由を `problems` に足す。
+/// 止めてある決まり (`enabled: false`) は黙って外す
+pub fn resolve(cfg: &FlowConfig, pipelines: &Pipelines) -> (Vec<ResolvedRule>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut problems = Vec::new();
+    for rule in cfg.rules.iter().filter(|r| r.enabled) {
+        let defs = pipelines.of(rule.object);
+        let mut miss = Vec::new();
+        let mut map = |refs: &[StageRef]| -> BTreeSet<(String, String)> {
+            let mut set = BTreeSet::new();
+            for r in refs {
+                let Some(p) = defs.iter().find(|p| p.id == r.pipeline) else {
+                    miss.push(format!("パイプライン「{}」", r.pipeline));
+                    continue;
+                };
+                let found = if !r.stage_id.is_empty() {
+                    p.stages.iter().find(|(id, _)| *id == r.stage_id)
+                } else {
+                    p.stages.iter().find(|(_, l)| l.trim() == r.stage.trim())
+                };
+                match found {
+                    Some((id, _)) => {
+                        set.insert((p.id.clone(), id.clone()));
+                    }
+                    None => miss.push(format!(
+                        "ステージ「{}」（{}）",
+                        if r.stage_id.is_empty() {
+                            &r.stage
+                        } else {
+                            &r.stage_id
+                        },
+                        p.label
+                    )),
+                }
+            }
+            set
+        };
+        let stages = map(&rule.stages);
+        let not_stages = map(&rule.not_stages);
+        for pid in &rule.pipelines {
+            if !defs.iter().any(|p| &p.id == pid) {
+                miss.push(format!("パイプライン「{pid}」"));
+            }
+        }
+        if miss.is_empty() {
+            out.push(ResolvedRule {
+                rule: rule.clone(),
+                stages,
+                not_stages,
+            });
+        } else {
+            problems.push(format!(
+                "{}（{}）: 設定の名前が HubSpot と合わないため止めています: {}",
+                rule.id,
+                rule.label,
+                miss.join("、")
+            ));
+        }
+    }
+    (out, problems)
+}

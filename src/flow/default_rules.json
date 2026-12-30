@@ -1,0 +1,791 @@
+{
+ "note": "流れの見張り役の既定の決まり（つなぎ目 J01〜J25 のうち 21 行）。値はすべて仮。管理画面の保存（flow_settings）で上書きする。担当の役割は空（空なら fallback に出す）",
+ "cadence_minutes": 15,
+ "lookback_days": 90,
+ "fallback_email": "",
+ "holidays": [
+  "12-29",
+  "12-30",
+  "12-31",
+  "01-01",
+  "01-02",
+  "01-03"
+ ],
+ "roles": {
+  "事業部長": "",
+  "マネージャー": "",
+  "SV": "",
+  "業務管理部": "",
+  "経理": "",
+  "管理": ""
+ },
+ "rules": [
+  {
+   "id": "J01",
+   "note": "R21。月初に目標とリストの量を決める。仮",
+   "label": "月初の目標とリストの量",
+   "step_from": "月が替わった",
+   "action": "今月の目標とリストの量を決める",
+   "kind": "calendar",
+   "calendar": {
+    "monthly_business_day": 1
+   },
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "role": "管理"
+    }
+   ],
+   "can_mark_done": true
+  },
+  {
+   "id": "J03",
+   "note": "R4。取り込みから 14 日以内で担当が空の取引を取り込み名ごとに数える。重いので 60 分おき。仮",
+   "label": "取り込んだリストを配る",
+   "step_from": "リストを HubSpot に取り込んだ",
+   "action": "取り込んだリストを FS・BPO に配る（担当を付ける）",
+   "kind": "in_stage",
+   "start_property": "createdate",
+   "conditions": [
+    {
+     "op": "eq",
+     "property": "hs_object_source",
+     "value": "IMPORT"
+    },
+    {
+     "op": "empty",
+     "property": "hubspot_owner_id"
+    }
+   ],
+   "lookback_days": 14,
+   "aggregate": "import_name",
+   "due": {
+    "business_days": 1
+   },
+   "assignee": [
+    {
+     "role": "事業部長"
+    }
+   ],
+   "refresh_minutes": 60
+  },
+  {
+   "id": "J04",
+   "note": "R4。担当が付いてから 5 営業日たっても最終架電日 (bpo_20) が空の未済の取引を担当ごとに数える。重いので 60 分おき。仮",
+   "label": "配ったリストに架電する",
+   "step_from": "リストを配った",
+   "action": "配られたリストへの架電を始める",
+   "kind": "in_stage",
+   "stages": [
+    {
+     "pipeline": "753186575",
+     "stage": "未済"
+    },
+    {
+     "pipeline": "default",
+     "stage_id": "appointmentscheduled"
+    },
+    {
+     "pipeline": "681393283",
+     "stage": "TEL_未済"
+    },
+    {
+     "pipeline": "681393283",
+     "stage": "TEL_未済(30名未満)"
+    }
+   ],
+   "start_property": "hubspot_owner_assigneddate",
+   "conditions": [
+    {
+     "op": "not_empty",
+     "property": "hubspot_owner_id"
+    },
+    {
+     "op": "empty",
+     "property": "bpo_20"
+    }
+   ],
+   "show_after_business_days": 5,
+   "aggregate": "owner",
+   "due": {
+    "business_days": 5
+   },
+   "assignee": [
+    {
+     "owner_property": "hubspot_owner_id"
+    }
+   ],
+   "refresh_minutes": 60,
+   "app_url": "/app/crm"
+  },
+  {
+   "id": "J06",
+   "note": "R6。担当がアポ獲得者のままの BPO のアポ。仮",
+   "label": "BPO のアポを FS に渡す",
+   "step_from": "BPO がアポを取った",
+   "action": "取引の担当を FS に付け替え、会議と案内を用意する",
+   "kind": "in_stage",
+   "stages": [
+    {
+     "pipeline": "753186575",
+     "stage": "アポ日確定"
+    }
+   ],
+   "conditions": [
+    {
+     "op": "same_as",
+     "property": "hubspot_owner_id",
+     "other": "bpo_26"
+    }
+   ],
+   "due": {
+    "business_days": 1
+   },
+   "assignee": [
+    {
+     "role": "SV"
+    }
+   ],
+   "app_url": "/app/crm"
+  },
+  {
+   "id": "J07",
+   "note": "R6（前確）。商談日の前営業日から当日まで。仮",
+   "label": "商談の前日の確認",
+   "step_from": "アポ日が決まった",
+   "action": "商談の前日の確認（前確）をする",
+   "kind": "date_offset",
+   "date": {
+    "from": "property",
+    "property": "scheduled_business_meeting_date"
+   },
+   "offset": {
+    "days": -1,
+    "business": true
+   },
+   "conditions": [
+    {
+     "op": "date_not_passed",
+     "property": "scheduled_business_meeting_date"
+    }
+   ],
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "owner_property": "hubspot_owner_id"
+    }
+   ],
+   "app_url": "/app/crm"
+  },
+  {
+   "id": "J08",
+   "note": "R14。商談日の翌営業日に新規営業のアポ日確定のまま。仮",
+   "label": "新規営業の商談の結果を入れる",
+   "step_from": "商談日が来た",
+   "action": "商談の結果（ヨミ・失注）をステージに入れる",
+   "kind": "date_offset",
+   "stages": [
+    {
+     "pipeline": "21724969",
+     "stage_id": "52035886"
+    }
+   ],
+   "date": {
+    "from": "property",
+    "property": "scheduled_business_meeting_date"
+   },
+   "offset": {
+    "days": 1,
+    "business": true
+   },
+   "due": {
+    "business_days": 1
+   },
+   "assignee": [
+    {
+     "owner_property": "hubspot_owner_id"
+    }
+   ],
+   "app_url": "/app/crm"
+  },
+  {
+   "id": "J09",
+   "note": "R1。商談日の翌営業日に BPO のアポ日確定のまま。仮",
+   "label": "BPO の取引を商談の後の処理へ",
+   "step_from": "商談日が来た",
+   "action": "BPO の取引を「商談実施処理」か「商談未実施処理」へ移す",
+   "kind": "date_offset",
+   "stages": [
+    {
+     "pipeline": "753186575",
+     "stage": "アポ日確定"
+    }
+   ],
+   "date": {
+    "from": "property",
+    "property": "scheduled_business_meeting_date"
+   },
+   "offset": {
+    "days": 1,
+    "business": true
+   },
+   "due": {
+    "business_days": 1
+   },
+   "assignee": [
+    {
+     "role": "SV"
+    }
+   ],
+   "app_url": "/app/crm"
+  },
+  {
+   "id": "J10",
+   "note": "R2。仮",
+   "label": "申込書を作って送る",
+   "step_from": "A ヨミになった",
+   "action": "申込書を作って送る",
+   "kind": "in_stage",
+   "stages": [
+    {
+     "pipeline": "21724969",
+     "stage": "Aヨミ：90％（契約手続き中）"
+    }
+   ],
+   "due": {
+    "business_days": 2
+   },
+   "assignee": [
+    {
+     "role": "業務管理部"
+    }
+   ]
+  },
+  {
+   "id": "J11",
+   "note": "R4（仮）。商談済リードの今のステージに入った日 + 90 日。最終架電日 (bpo_20) がそれより後なら消える。60 分おき",
+   "label": "失注から期間を空けて架電に戻す",
+   "step_from": "商談済リードに移った",
+   "action": "期間を空けて架電する",
+   "kind": "date_offset",
+   "pipelines": [
+    "62583420"
+   ],
+   "date": {
+    "from": "current_stage_entered"
+   },
+   "offset": {
+    "days": 90,
+    "business": false
+   },
+   "conditions": [
+    {
+     "op": "not_after_start",
+     "property": "bpo_20"
+    }
+   ],
+   "due": {
+    "business_days": 5
+   },
+   "assignee": [
+    {
+     "owner_property": "hubspot_owner_id"
+    },
+    {
+     "role": "事業部長"
+    }
+   ],
+   "refresh_minutes": 60,
+   "app_url": "/app/crm"
+  },
+  {
+   "id": "J15",
+   "note": "R2。ステージ ID は既存の見張り (watch_export) と同じ。仮",
+   "label": "計上の 1 次チェック",
+   "step_from": "成約して計上に入った",
+   "action": "1 次チェックをする",
+   "kind": "in_stage",
+   "stages": [
+    {
+     "pipeline": "22417753",
+     "stage_id": "53282375"
+    }
+   ],
+   "due": {
+    "business_days": 2
+   },
+   "assignee": [
+    {
+     "role": "業務管理部"
+    }
+   ]
+  },
+  {
+   "id": "J15b",
+   "note": "R13。ステージ ID は既存の見張りと同じ。仮",
+   "label": "キャンセルの計上",
+   "step_from": "キャンセルが発生した",
+   "action": "キャンセルを計上する",
+   "kind": "in_stage",
+   "stages": [
+    {
+     "pipeline": "22417753",
+     "stage_id": "53292313"
+    }
+   ],
+   "due": {
+    "business_days": 5
+   },
+   "assignee": [
+    {
+     "role": "経理"
+    }
+   ]
+  },
+  {
+   "id": "J16",
+   "note": "R26。ステージ名「計上済」は HubSpot で確かめていない。合わなければ止まり、problems に出る。仮",
+   "label": "会計ソフトへの計上",
+   "step_from": "計上済になった",
+   "action": "会計ソフト（MF）に計上し、MF計上済へ移す",
+   "kind": "in_stage",
+   "stages": [
+    {
+     "pipeline": "22417753",
+     "stage": "計上済"
+    }
+   ],
+   "due": {
+    "business_days": 0,
+    "month_end": true
+   },
+   "assignee": [
+    {
+     "role": "経理"
+    }
+   ]
+  },
+  {
+   "id": "J17",
+   "note": "R3。仮",
+   "label": "CS の担当を決める",
+   "step_from": "成約して納品管理に入った",
+   "action": "CS の担当（コンサル担当）を決める",
+   "kind": "in_stage",
+   "stages": [
+    {
+     "pipeline": "21596025",
+     "stage": "運用MTG実施前"
+    }
+   ],
+   "conditions": [
+    {
+     "op": "empty",
+     "property": "consultant"
+    }
+   ],
+   "due": {
+    "business_days": 1
+   },
+   "assignee": [
+    {
+     "role": "マネージャー"
+    }
+   ],
+   "app_url": "/app/job-copy?deal={id}"
+  },
+  {
+   "id": "J18",
+   "note": "R7。担当が入った時刻は読まないので、始まりはステージに入った時刻。仮",
+   "label": "FS から CS へ引き継ぐ",
+   "step_from": "CS の担当が決まった",
+   "action": "FS から CS へ引き継ぐ",
+   "kind": "in_stage",
+   "stages": [
+    {
+     "pipeline": "21596025",
+     "stage": "運用MTG実施前"
+    }
+   ],
+   "conditions": [
+    {
+     "op": "not_empty",
+     "property": "consultant"
+    },
+    {
+     "op": "date_not_passed",
+     "property": "contract_start_date"
+    }
+   ],
+   "due": {
+    "business_days": 1
+   },
+   "assignee": [
+    {
+     "owner_property": "hubspot_owner_id"
+    }
+   ],
+   "can_mark_done": true,
+   "app_url": "/app/job-copy?deal={id}"
+  },
+  {
+   "id": "J19",
+   "note": "R8。仮",
+   "label": "初回 MTG",
+   "step_from": "契約が始まった",
+   "action": "初回 MTG を行う",
+   "kind": "date_offset",
+   "stages": [
+    {
+     "pipeline": "21596025",
+     "stage": "運用MTG実施前"
+    }
+   ],
+   "date": {
+    "from": "property",
+    "property": "contract_start_date"
+   },
+   "offset": {
+    "days": 3,
+    "business": true
+   },
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "owner_property": "consultant"
+    }
+   ],
+   "app_url": "/app/job-copy?deal={id}"
+  },
+  {
+   "id": "J20",
+   "note": "R10（仮）。仕様の「運用MTG実施後」は HubSpot の「運用MTG実施済」",
+   "label": "求人を掲載する",
+   "step_from": "初回 MTG が済んだ",
+   "action": "求人の初稿・レビューを済ませて掲載する",
+   "kind": "in_stage",
+   "stages": [
+    {
+     "pipeline": "21596025",
+     "stage": "運用MTG実施済"
+    }
+   ],
+   "due": {
+    "business_days": 10
+   },
+   "assignee": [
+    {
+     "owner_property": "consultant"
+    }
+   ],
+   "app_url": "/app/job-copy?deal={id}"
+  },
+  {
+   "id": "J21",
+   "note": "R11。一次対応の未完了の 8 ステージ (crm::applicants の OPEN_STAGES と同じ ID)。ステージに入った時刻が無ければ作成日。仮",
+   "label": "応募の一次対応",
+   "step_from": "応募が来た",
+   "action": "応募者に一次対応の連絡をする",
+   "kind": "in_stage",
+   "object": "applicant",
+   "stages": [
+    {
+     "pipeline": "t_3c8f8179ebedb62c890f1cf2c73ff9c8",
+     "stage_id": "1343099551"
+    },
+    {
+     "pipeline": "t_3c8f8179ebedb62c890f1cf2c73ff9c8",
+     "stage_id": "1431582290"
+    },
+    {
+     "pipeline": "t_3c8f8179ebedb62c890f1cf2c73ff9c8",
+     "stage_id": "1431574804"
+    },
+    {
+     "pipeline": "t_3c8f8179ebedb62c890f1cf2c73ff9c8",
+     "stage_id": "1431574805"
+    },
+    {
+     "pipeline": "t_3c8f8179ebedb62c890f1cf2c73ff9c8",
+     "stage_id": "1431580509"
+    },
+    {
+     "pipeline": "t_3c8f8179ebedb62c890f1cf2c73ff9c8",
+     "stage_id": "1431576654"
+    },
+    {
+     "pipeline": "t_3c8f8179ebedb62c890f1cf2c73ff9c8",
+     "stage_id": "1431589173"
+    },
+    {
+     "pipeline": "t_3c8f8179ebedb62c890f1cf2c73ff9c8",
+     "stage_id": "1431589174"
+    }
+   ],
+   "conditions": [
+    {
+     "op": "eq",
+     "property": "ichijitaiounoumu",
+     "value": "必要"
+    }
+   ],
+   "start_fallback_property": "hs_createdate",
+   "due": {
+    "business_days": 1
+   },
+   "assignee": [
+    {
+     "role": "SV"
+    }
+   ],
+   "app_url": "/app/crm?crmMode=applicants&applicant={id}"
+  },
+  {
+   "id": "J22",
+   "note": "R27（仮）。今の定期のステージに入った日 + 35 日",
+   "label": "定期 MTG",
+   "step_from": "定期 MTG のステージに入った",
+   "action": "次の定期 MTG を行う",
+   "kind": "date_offset",
+   "stages": [
+    {
+     "pipeline": "21596025",
+     "stage": "定期1"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期2"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期3"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期4"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期5"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期6"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期7"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期8"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期9"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期10"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期11"
+    }
+   ],
+   "date": {
+    "from": "current_stage_entered"
+   },
+   "offset": {
+    "days": 35,
+    "business": false
+   },
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "owner_property": "consultant"
+    }
+   ],
+   "app_url": "/app/job-copy?deal={id}"
+  },
+  {
+   "id": "J23",
+   "note": "R16。解約済・継続済の取引は外す（仮）",
+   "label": "満了 90 日前の継続の情報",
+   "step_from": "契約満了まで 90 日",
+   "action": "継続の提案の材料（CS 提案内容メモ）を入れる",
+   "kind": "date_offset",
+   "pipelines": [
+    "21596025"
+   ],
+   "not_stages": [
+    {
+     "pipeline": "21596025",
+     "stage": "解約済架電禁止先"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "解約済（充足）"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "解約済(成果不足)"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "解約済(会社方針・その他)"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "継続済"
+    }
+   ],
+   "date": {
+    "from": "property",
+    "property": "contract_expiration_date"
+   },
+   "offset": {
+    "days": -90,
+    "business": false
+   },
+   "conditions": [
+    {
+     "op": "empty",
+     "property": "teian"
+    }
+   ],
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "owner_property": "consultant"
+    }
+   ],
+   "app_url": "/app/job-copy?deal={id}"
+  },
+  {
+   "id": "J24",
+   "note": "R12。仮",
+   "label": "満了 60 日前の継続 MTG",
+   "step_from": "契約満了まで 60 日",
+   "action": "継続 MTG を行い、継続のヨミを入れる",
+   "kind": "date_offset",
+   "pipelines": [
+    "21596025"
+   ],
+   "not_stages": [
+    {
+     "pipeline": "21596025",
+     "stage": "Tヨミ：10％未満（継続に対して否定的意見、解約意向がある提案（10％未満））"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "Dヨミ：20％（継続意思不明だが提案中）"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "Cヨミ：50％（担当者の継続意思あり）"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "Bヨミ：80％（決裁者の継続意思あり）"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "継続済"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "解約済架電禁止先"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "解約済（充足）"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "解約済(成果不足)"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "解約済(会社方針・その他)"
+    }
+   ],
+   "date": {
+    "from": "property",
+    "property": "contract_expiration_date"
+   },
+   "offset": {
+    "days": -60,
+    "business": false
+   },
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "owner_property": "consultant"
+    }
+   ],
+   "app_url": "/app/job-copy?deal={id}"
+  },
+  {
+   "id": "J25",
+   "note": "R12（仮）。今の解約済のステージに入った日 + 90 日。同じ会社に解約より後の取引があれば消える。60 分おき",
+   "label": "解約から 3 か月で FS に戻す",
+   "step_from": "解約した",
+   "action": "FS の架電リストに戻す（担当を決める）",
+   "kind": "date_offset",
+   "stages": [
+    {
+     "pipeline": "21596025",
+     "stage": "解約済架電禁止先"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "解約済（充足）"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "解約済(成果不足)"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "解約済(会社方針・その他)"
+    }
+   ],
+   "date": {
+    "from": "current_stage_entered"
+   },
+   "offset": {
+    "days": 90,
+    "business": false
+   },
+   "conditions": [
+    {
+     "op": "no_newer_company_deal"
+    }
+   ],
+   "due": {
+    "business_days": 5
+   },
+   "assignee": [
+    {
+     "role": "事業部長"
+    }
+   ],
+   "can_mark_done": true,
+   "refresh_minutes": 60,
+   "app_url": "/app/job-copy?deal={id}"
+  }
+ ]
+}

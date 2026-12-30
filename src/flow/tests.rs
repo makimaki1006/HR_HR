@@ -1,0 +1,1078 @@
+//! 決まりの表・判定の試験。値はすべて架空 (取引名・担当者・メールは作ったもの)。
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone};
+
+use super::detect::{
+    detect, jst, parse_hubspot_time, sort_tasks, BusinessCalendar, DetectCtx, FlowRecord,
+    OwnerInfo, RuleOutput,
+};
+use super::rules::{resolve, FlowConfig, PipelineDef, Pipelines, ResolvedRule};
+use super::{AssigneeSource, FlowObjectType, FlowTask};
+
+const NOU: &str = "21596025";
+const BPO: &str = "753186575";
+const SHO: &str = "21724969";
+const KEI: &str = "22417753";
+const APP: &str = "t_3c8f8179ebedb62c890f1cf2c73ff9c8";
+
+fn pipe(id: &str, label: &str, stages: &[(&str, &str)]) -> PipelineDef {
+    PipelineDef {
+        id: id.into(),
+        label: label.into(),
+        stages: stages
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect(),
+    }
+}
+
+/// 架空のパイプライン定義 (ID と表示名は HubSpot の形に合わせた。計上済・MF計上済の ID は作ったもの)
+fn pipelines() -> Pipelines {
+    Pipelines {
+        deals: vec![
+            pipe(
+                BPO,
+                "bpo_リクロジ",
+                &[
+                    ("1095387442", "未済"),
+                    ("1095457875", "アポ日確定"),
+                    ("1325086466", "商談実施処理"),
+                ],
+            ),
+            pipe(
+                "default",
+                "リクロジ受注管理_アポ前",
+                &[("appointmentscheduled", "未済")],
+            ),
+            pipe(
+                "681393283",
+                "リクロジエージェント",
+                &[
+                    ("1016664325", "TEL_未済"),
+                    ("1025335864", "TEL_未済(30名未満)"),
+                ],
+            ),
+            pipe(
+                SHO,
+                "リクロジ受注管理_商談",
+                &[
+                    ("52035886", "アポ日確定"),
+                    ("52035891", "Aヨミ：90％（契約手続き中）"),
+                    ("52017683", "成約"),
+                ],
+            ),
+            pipe(
+                "62583420",
+                "リクロジ_商談済リード",
+                &[("155012224", "A_決裁者価値合意案件_成約見込み")],
+            ),
+            pipe(
+                KEI,
+                "商談管理_計上",
+                &[
+                    ("53282375", "1次チェック待ち"),
+                    ("53292313", "キャンセル発生"),
+                    ("900001", "計上済"),
+                    ("900002", "MF計上済"),
+                ],
+            ),
+            pipe(
+                NOU,
+                "リクロジ_納品管理",
+                crate::consulting_sync::stages::STAGE_LABELS,
+            ),
+        ],
+        applicants: vec![pipe(
+            APP,
+            "一次対応_BPO",
+            &[
+                ("1343099551", "未対応"),
+                ("1431582290", "架電1"),
+                ("1431574804", "架電2"),
+                ("1431574805", "架電3"),
+                ("1431580509", "架電4"),
+                ("1431576654", "約束あり連絡"),
+                ("1431589173", "架電5"),
+                ("1431589174", "架電6"),
+                ("999", "完了"),
+            ],
+        )],
+    }
+}
+
+fn config() -> FlowConfig {
+    let mut cfg = FlowConfig::default_rules();
+    for (role, email) in [
+        ("事業部長", "head@example.com"),
+        ("マネージャー", "manager@example.com"),
+        ("SV", "sv@example.com"),
+        ("業務管理部", "ops@example.com"),
+        ("経理", "acct@example.com"),
+        ("管理", "admin@example.com"),
+    ] {
+        cfg.roles.insert(role.into(), email.into());
+    }
+    cfg
+}
+
+fn resolved(cfg: &FlowConfig) -> Vec<ResolvedRule> {
+    let (rules, problems) = resolve(cfg, &pipelines());
+    assert!(problems.is_empty(), "{problems:?}");
+    rules
+}
+
+fn owners() -> HashMap<String, OwnerInfo> {
+    [
+        ("101", "fs1"),
+        ("102", "fs2"),
+        ("201", "cs1"),
+        ("301", "bpo1"),
+    ]
+    .into_iter()
+    .map(|(id, n)| {
+        (
+            id.to_string(),
+            OwnerInfo {
+                email: format!("{n}@example.com"),
+                name: format!("担当{n}"),
+            },
+        )
+    })
+    .collect()
+}
+
+fn at(s: &str) -> DateTime<FixedOffset> {
+    parse_hubspot_time(s).unwrap_or_else(|| panic!("{s}"))
+}
+
+/// 水曜日 10:00 (年末年始の休みから離れた日)
+const NOW: &str = "2026-12-16T10:00:00+09:00";
+
+fn rec(id: &str, pipeline: &str, stage: &str, props: &[(&str, &str)]) -> FlowRecord {
+    FlowRecord {
+        id: id.into(),
+        title: format!("架空取引{id}"),
+        pipeline: pipeline.into(),
+        stage: stage.into(),
+        props: props
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        newer_company_deal: None,
+    }
+}
+
+struct Run {
+    cfg: FlowConfig,
+    rules: Vec<ResolvedRule>,
+    owners: HashMap<String, OwnerInfo>,
+    done: HashSet<String>,
+    cal: BusinessCalendar,
+}
+
+impl Run {
+    fn new() -> Self {
+        let cfg = config();
+        let (d, y) = cfg.holiday_set();
+        Self {
+            rules: resolved(&cfg),
+            cfg,
+            owners: owners(),
+            done: HashSet::new(),
+            cal: BusinessCalendar::new(d, y),
+        }
+    }
+    fn rule(&self, id: &str) -> &ResolvedRule {
+        self.rules
+            .iter()
+            .find(|r| r.rule.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    }
+    fn at(&self, id: &str, now: &str, records: &[FlowRecord]) -> RuleOutput {
+        let ctx = DetectCtx {
+            now: at(now),
+            cal: &self.cal,
+            roles: &self.cfg.roles,
+            role_candidates: &self.cfg.role_candidates,
+            owners: &self.owners,
+            fallback_email: "fallback@example.com",
+            portal_id: "1234",
+            done: &self.done,
+            default_lookback_days: self.cfg.lookback_days,
+        };
+        detect(self.rule(id), records, &ctx)
+    }
+    fn run(&self, id: &str, records: &[FlowRecord]) -> RuleOutput {
+        self.at(id, NOW, records)
+    }
+    fn one(&self, id: &str, records: &[FlowRecord]) -> FlowTask {
+        let out = self.run(id, records);
+        assert_eq!(out.tasks.len(), 1, "{id}: {:?}", out.tasks);
+        out.tasks.into_iter().next().unwrap()
+    }
+    fn none(&self, id: &str, records: &[FlowRecord]) {
+        let out = self.run(id, records);
+        assert!(out.tasks.is_empty(), "{id}: {:?}", out.tasks);
+    }
+}
+
+fn entered(stage: &str) -> String {
+    format!("hs_v2_date_entered_{stage}")
+}
+
+// ---------------------------------------------------------------------------
+// 決まりの表
+// ---------------------------------------------------------------------------
+
+#[test]
+fn 既定の決まりの表は形の検査を通り21行ある() {
+    let cfg = FlowConfig::default_rules();
+    cfg.validate().unwrap();
+    let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "J01", "J03", "J04", "J06", "J07", "J08", "J09", "J10", "J11", "J15", "J15b", "J16",
+            "J17", "J18", "J19", "J20", "J21", "J22", "J23", "J24", "J25"
+        ]
+    );
+    // 役割は空 (誰が SV かを推測で埋めない)、fallback も空 (社員のアドレスを公開リポジトリに書かない)
+    assert!(cfg.roles.values().all(String::is_empty));
+    assert!(cfg.fallback_email.is_empty());
+    assert_eq!(cfg.cadence_minutes, 15);
+    assert_eq!(cfg.lookback_days, 90);
+    // 同じ文字列を読み直しても同じ形 (保存して読み直しても変わらない)
+    let again = FlowConfig::parse(&serde_json::to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(again, cfg);
+}
+
+#[test]
+fn 架空のパイプライン定義で全部の決まりのステージが見つかる() {
+    let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(rules.len(), 21);
+}
+
+#[test]
+fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに出す() {
+    let mut p = pipelines();
+    // 計上済の名前が変わった
+    for d in &mut p.deals {
+        if d.id == KEI {
+            for s in &mut d.stages {
+                if s.1 == "計上済" {
+                    s.1 = "計上完了".into();
+                }
+            }
+        }
+    }
+    let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
+    assert_eq!(rules.len(), 20);
+    assert!(!rules.iter().any(|r| r.rule.id == "J16"));
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].starts_with("J16"), "{}", problems[0]);
+    assert!(problems[0].contains("設定の名前が HubSpot と合わない"));
+    assert!(problems[0].contains("計上済"));
+}
+
+#[test]
+fn パイプラインが無い決まりも止める_止めた決まりは黙って外す() {
+    let mut p = pipelines();
+    p.applicants.clear();
+    let mut cfg = FlowConfig::default_rules();
+    cfg.rules
+        .iter_mut()
+        .find(|r| r.id == "J10")
+        .unwrap()
+        .enabled = false;
+    let (rules, problems) = resolve(&cfg, &p);
+    assert!(!rules
+        .iter()
+        .any(|r| r.rule.id == "J21" || r.rule.id == "J10"));
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].starts_with("J21"));
+}
+
+#[test]
+fn 形の検査は問題を全部並べる() {
+    let mut cfg = FlowConfig::default_rules();
+    cfg.cadence_minutes = 1;
+    cfg.roles.insert("社長".into(), "".into());
+    cfg.holidays.push("12/31".into());
+    let r = &mut cfg.rules[1];
+    r.id = "J01".into(); // 重なる
+    r.action = "".into();
+    r.app_url = Some("https://example.com".into());
+    let e = cfg.validate().unwrap_err();
+    for want in [
+        "cadence_minutes",
+        "役割「社長」",
+        "12/31",
+        "2 回あります",
+        "action は",
+        "app_url",
+    ] {
+        assert!(e.iter().any(|x| x.contains(want)), "{want}: {e:?}");
+    }
+}
+
+#[test]
+fn 知らない項目は読まない() {
+    let mut v: serde_json::Value = serde_json::from_str(super::rules::DEFAULT_RULES_JSON).unwrap();
+    v["rules"][0]["dueday"] = serde_json::json!(3);
+    let e = FlowConfig::parse(&v.to_string()).unwrap_err();
+    assert!(e[0].contains("dueday"), "{e:?}");
+    let mut v: serde_json::Value = serde_json::from_str(super::rules::DEFAULT_RULES_JSON).unwrap();
+    v["rules"][2]["assignee"] = serde_json::json!([{ "role": "部長" }]);
+    let e = FlowConfig::parse(&v.to_string()).unwrap_err();
+    assert!(e.iter().any(|x| x.contains("部長")), "{e:?}");
+}
+
+#[test]
+fn 読む項目は決まりに書いたものだけ() {
+    let run = Run::new();
+    let props = run.rule("J06").properties();
+    assert_eq!(
+        props,
+        [
+            "bpo_26",
+            "dealname",
+            "dealstage",
+            "hs_v2_date_entered_1095457875",
+            "hubspot_owner_id",
+            "pipeline"
+        ]
+    );
+    let props = run.rule("J21").properties();
+    assert!(props.contains(&"hs_pipeline_stage".to_string()));
+    assert!(props.contains(&"ichijitaiounoumu".to_string()));
+    // 応募者の名前は読まない
+    assert!(!props
+        .iter()
+        .any(|p| p.contains("shimei") || p == "dealname"));
+}
+
+// ---------------------------------------------------------------------------
+// 営業日
+// ---------------------------------------------------------------------------
+
+fn d(s: &str) -> NaiveDate {
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+}
+
+#[test]
+fn 営業日は土日と設定の休みを飛ばす() {
+    let cfg = FlowConfig::default_rules();
+    let (days, yearly) = cfg.holiday_set();
+    let cal = BusinessCalendar::new(days, yearly);
+    // 金曜 + 1 営業日 = 月曜
+    assert_eq!(cal.add(d("2026-12-18"), 1), d("2026-12-21"));
+    // 年末年始 (12-29〜01-03) と土日を飛ばす
+    assert_eq!(cal.add(d("2026-12-28"), 1), d("2027-01-04"));
+    // 0 営業日は当日、休みなら次の営業日
+    assert_eq!(cal.add(d("2026-12-19"), 0), d("2026-12-21"));
+    // 前営業日
+    assert_eq!(cal.sub(d("2026-12-21"), 1), d("2026-12-18"));
+    assert_eq!(cal.sub(d("2027-01-04"), 1), d("2026-12-28"));
+    // 間の営業日
+    assert_eq!(cal.between(d("2026-12-18"), d("2026-12-22")), 2);
+    assert_eq!(cal.between(d("2026-12-22"), d("2026-12-18")), 0);
+    // 月の第 1 営業日・月末の営業日
+    assert_eq!(cal.nth_of_month(2027, 1, 1), Some(d("2027-01-04")));
+    assert_eq!(cal.month_end_from(d("2026-12-10")), d("2026-12-28"));
+    assert_eq!(cal.month_end_from(d("2026-10-30")), d("2026-10-30"));
+    // 月の最後の営業日より後 (休み) なら次の月
+    assert_eq!(cal.month_end_from(d("2026-10-31")), d("2026-11-30"));
+}
+
+#[test]
+fn hubspotの日付と日時を日本時間で読む() {
+    assert_eq!(at("2026-12-01").date_naive(), d("2026-12-01"));
+    // UTC の 20 時は JST の翌日
+    assert_eq!(at("2026-12-01T20:00:00.000Z").date_naive(), d("2026-12-02"));
+    // ミリ秒 (日付型は UTC の 0 時)
+    let ms = chrono::Utc
+        .with_ymd_and_hms(2026, 12, 1, 0, 0, 0)
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(at(&ms.to_string()).date_naive(), d("2026-12-01"));
+    assert!(parse_hubspot_time("").is_none());
+    assert!(parse_hubspot_time("あした").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 決まりごとの判定 (始まる・期限・消える)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn j01_月の第1営業日に管理に出て済みで消える() {
+    let mut run = Run::new();
+    let t = run.one("J01", &[]);
+    assert_eq!(t.key, "J01:cal:2026-12-01");
+    assert_eq!(t.due_on, "2026-12-01");
+    assert_eq!(t.assignee_email.as_deref(), Some("admin@example.com"));
+    assert!(t.can_mark_done);
+    assert_eq!(t.overdue_days, 11);
+    assert_eq!(t.object_id, "");
+    // 済みを押すと、その回は消える
+    run.done.insert(t.key);
+    run.none("J01", &[]);
+    // 次の月の第 1 営業日 (1/1〜1/3 は休み) に次の回が出る
+    let out = run.at("J01", "2027-01-04T09:00:00+09:00", &[]);
+    assert_eq!(out.tasks[0].key, "J01:cal:2027-01-04");
+    assert_eq!(out.tasks[0].overdue_days, 0);
+}
+
+fn import(id: &str, created: &str, name: &str, owner: &str) -> FlowRecord {
+    rec(
+        id,
+        "default",
+        "appointmentscheduled",
+        &[
+            ("createdate", created),
+            ("hs_object_source", "IMPORT"),
+            ("hs_object_source_detail_1", name),
+            ("hubspot_owner_id", owner),
+        ],
+    )
+}
+
+#[test]
+fn j03_担当が空の取り込みを取り込み名ごとに1件にまとめる() {
+    let run = Run::new();
+    let recs = [
+        import("1", "2026-12-10T01:00:00Z", "新規リード_架空 (1-10)", ""),
+        import("2", "2026-12-11T01:00:00Z", "新規リード_架空 (11-20)", ""),
+        import("3", "2026-12-11T01:00:00Z", "新規リード_架空", "101"), // 担当あり
+        import("4", "2026-12-12T01:00:00Z", "別の取り込み", ""),
+        import("5", "2026-11-01T01:00:00Z", "古い取り込み", ""), // 14 日より前
+    ];
+    let out = run.run("J03", &recs);
+    assert_eq!(out.out_of_range, 1);
+    let mut tasks = out.tasks;
+    tasks.sort_by(|a, b| a.title.cmp(&b.title));
+    assert_eq!(tasks.len(), 2);
+    let t = tasks.iter().find(|t| t.title == "新規リード_架空").unwrap();
+    assert_eq!(t.count, Some(2));
+    assert_eq!(t.started_at, "2026-12-10T10:00:00+09:00");
+    assert_eq!(t.due_on, "2026-12-11");
+    assert_eq!(t.assignee_email.as_deref(), Some("head@example.com"));
+    assert!(t.key.starts_with("J03:import:"));
+    assert!(!t.can_mark_done);
+    // 担当が付いたら (0 件) 消える
+    run.none(
+        "J03",
+        &[import(
+            "1",
+            "2026-12-10T01:00:00Z",
+            "新規リード_架空",
+            "101",
+        )],
+    );
+}
+
+fn unworked(id: &str, owner: &str, assigned: &str, last_call: &str) -> FlowRecord {
+    rec(
+        id,
+        BPO,
+        "1095387442",
+        &[
+            ("hubspot_owner_id", owner),
+            ("hubspot_owner_assigneddate", assigned),
+            ("bpo_20", last_call),
+        ],
+    )
+}
+
+#[test]
+fn j04_付け替えから5営業日たって架電の無い取引を担当ごとに数える() {
+    let run = Run::new();
+    let recs = [
+        unworked("1", "301", "2026-12-08T01:00:00Z", ""),
+        unworked("2", "301", "2026-12-07T01:00:00Z", ""),
+        unworked("3", "301", "2026-12-14T01:00:00Z", ""), // まだ 5 営業日たっていない
+        unworked("4", "301", "2026-12-07T01:00:00Z", "2026-12-08"), // 架電した
+        unworked("5", "102", "2026-12-01T01:00:00Z", ""),
+    ];
+    let out = run.run("J04", &recs);
+    assert_eq!(out.tasks.len(), 2);
+    let t = out.tasks.iter().find(|t| t.key == "J04:owner:301").unwrap();
+    assert_eq!(t.count, Some(2));
+    assert_eq!(t.assignee_email.as_deref(), Some("bpo1@example.com"));
+    assert_eq!(t.assignee_source, AssigneeSource::DealField);
+    assert_eq!(t.title, "担当bpo1 さんの担当分");
+    // 12/07 + 5 営業日 = 12/14 に出て、期限はそこから 5 営業日
+    assert_eq!(t.due_on, "2026-12-21");
+    assert_eq!(t.app_url.as_deref(), Some("/app/crm"));
+    // 架電して最終架電日が入れば消える
+    run.none(
+        "J04",
+        &[unworked("1", "301", "2026-12-07T01:00:00Z", "2026-12-15")],
+    );
+}
+
+fn bpo_apo(id: &str, owner: &str, getter: &str) -> FlowRecord {
+    rec(
+        id,
+        BPO,
+        "1095457875",
+        &[
+            ("hubspot_owner_id", owner),
+            ("bpo_26", getter),
+            (&entered("1095457875"), "2026-12-15T03:00:00Z"),
+        ],
+    )
+}
+
+#[test]
+fn j06_担当がアポ獲得者のままのbpoのアポをsvに出す() {
+    let run = Run::new();
+    let t = run.one("J06", &[bpo_apo("10", "301", "301")]);
+    assert_eq!(
+        t.key,
+        format!("J06:10:{}", at("2026-12-15T03:00:00Z").timestamp())
+    );
+    assert_eq!(t.due_on, "2026-12-16");
+    assert_eq!(t.overdue_days, 0);
+    assert_eq!(t.assignee_email.as_deref(), Some("sv@example.com"));
+    assert_eq!(t.assignee_name.as_deref(), Some("SV"));
+    assert_eq!(t.title, "架空取引10");
+    assert_eq!(t.object_type, FlowObjectType::Deal);
+    assert_eq!(
+        t.hubspot_url,
+        "https://app.hubspot.com/contacts/1234/record/0-3/10/"
+    );
+    // FS に付け替えたら消える
+    run.none("J06", &[bpo_apo("10", "101", "301")]);
+    // ステージから出たら消える
+    let mut moved = bpo_apo("10", "301", "301");
+    moved.stage = "1325086466".into();
+    run.none("J06", &[moved]);
+}
+
+fn meeting(id: &str, pipeline: &str, stage: &str, date: &str) -> FlowRecord {
+    rec(
+        id,
+        pipeline,
+        stage,
+        &[
+            ("scheduled_business_meeting_date", date),
+            ("hubspot_owner_id", "101"),
+        ],
+    )
+}
+
+#[test]
+fn j07_商談日の前営業日から当日まで出る() {
+    let run = Run::new();
+    // 12/17 (木) の商談 → 12/16 に出る
+    let t = run.one(
+        "J07",
+        &[meeting("20", SHO, "52035886", "2026-12-17T05:00:00Z")],
+    );
+    assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
+    assert_eq!(t.due_on, "2026-12-16");
+    assert_eq!(t.assignee_email.as_deref(), Some("fs1@example.com"));
+    // 12/21 (月) の商談 → 前営業日は 12/18 (金)。今日 (12/16) はまだ出ない
+    run.none(
+        "J07",
+        &[meeting("21", SHO, "52035886", "2026-12-21T05:00:00Z")],
+    );
+    // 商談日が過ぎたら消える
+    run.none(
+        "J07",
+        &[meeting("22", SHO, "52035886", "2026-12-15T05:00:00Z")],
+    );
+    // 商談日が空なら対象でない (始まりが読めない数にも入れない)
+    let out = run.run("J07", &[rec("23", SHO, "52035886", &[])]);
+    assert!(out.tasks.is_empty());
+    assert_eq!(out.missing_start, 0);
+}
+
+#[test]
+fn j08_商談日の翌営業日に新規営業のアポ日確定のままなら出る() {
+    let run = Run::new();
+    let t = run.one(
+        "J08",
+        &[meeting("30", SHO, "52035886", "2026-12-15T05:00:00Z")],
+    );
+    assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
+    assert_eq!(t.due_on, "2026-12-17");
+    // 金曜の商談の翌営業日は月曜 (まだ出ない)
+    let out = run.at(
+        "J08",
+        "2026-12-19T10:00:00+09:00",
+        &[meeting("31", SHO, "52035886", "2026-12-18T05:00:00Z")],
+    );
+    assert!(out.tasks.is_empty());
+    // ヨミに移ったら消える
+    run.none(
+        "J08",
+        &[meeting("30", SHO, "52035891", "2026-12-15T05:00:00Z")],
+    );
+}
+
+#[test]
+fn j09_商談日の翌営業日にbpoのアポ日確定のままならsvに出る() {
+    let run = Run::new();
+    let t = run.one(
+        "J09",
+        &[meeting("40", BPO, "1095457875", "2026-12-14T05:00:00Z")],
+    );
+    assert_eq!(t.due_on, "2026-12-16");
+    assert_eq!(t.assignee_email.as_deref(), Some("sv@example.com"));
+    // 期限を過ぎた営業日
+    let t = run.one(
+        "J09",
+        &[meeting("41", BPO, "1095457875", "2026-12-10T05:00:00Z")],
+    );
+    assert_eq!(t.due_on, "2026-12-14");
+    assert_eq!(t.overdue_days, 2);
+    run.none(
+        "J09",
+        &[meeting("40", BPO, "1325086466", "2026-12-14T05:00:00Z")],
+    );
+}
+
+fn staged(
+    id: &str,
+    pipeline: &str,
+    stage: &str,
+    entered_at: &str,
+    extra: &[(&str, &str)],
+) -> FlowRecord {
+    let mut r = rec(id, pipeline, stage, extra);
+    r.props.insert(entered(stage), entered_at.into());
+    r
+}
+
+#[test]
+fn j10_aヨミに入ったら業務管理部に2営業日で出る() {
+    let run = Run::new();
+    let t = run.one(
+        "J10",
+        &[staged("50", SHO, "52035891", "2026-12-14T01:00:00Z", &[])],
+    );
+    assert_eq!(t.due_on, "2026-12-16");
+    assert_eq!(t.assignee_email.as_deref(), Some("ops@example.com"));
+    assert_eq!(t.app_url, None);
+    run.none(
+        "J10",
+        &[staged("50", SHO, "52017683", "2026-12-15T01:00:00Z", &[])],
+    );
+}
+
+#[test]
+fn j11_商談済リードから90日で担当に出て架電で消える() {
+    let run = Run::new();
+    let lost = |last: &str, owner: &str| {
+        staged(
+            "60",
+            "62583420",
+            "155012224",
+            "2026-09-10T01:00:00Z",
+            &[("bpo_20", last), ("hubspot_owner_id", owner)],
+        )
+    };
+    let t = run.one("J11", &[lost("", "102")]);
+    assert_eq!(t.started_at, "2026-12-09T00:00:00+09:00");
+    assert_eq!(t.due_on, "2026-12-16");
+    assert_eq!(t.assignee_email.as_deref(), Some("fs2@example.com"));
+    // 失注の前の架電は残る、始まりより後に架電したら消える
+    run.one("J11", &[lost("2026-09-01", "102")]);
+    run.none("J11", &[lost("2026-12-10", "102")]);
+    // 担当がいなければ事業部長
+    let t = run.one("J11", &[lost("", "")]);
+    assert_eq!(t.assignee_email.as_deref(), Some("head@example.com"));
+    assert!(!t.assignee_missing);
+}
+
+#[test]
+fn j15_j15b_j16_計上のステージ() {
+    let run = Run::new();
+    let t = run.one(
+        "J15",
+        &[staged("70", KEI, "53282375", "2026-12-15T01:00:00Z", &[])],
+    );
+    assert_eq!(t.due_on, "2026-12-17");
+    assert_eq!(t.assignee_email.as_deref(), Some("ops@example.com"));
+    let t = run.one(
+        "J15b",
+        &[staged("71", KEI, "53292313", "2026-12-15T01:00:00Z", &[])],
+    );
+    assert_eq!(t.due_on, "2026-12-22");
+    assert_eq!(t.assignee_email.as_deref(), Some("acct@example.com"));
+    // 計上済は月末の営業日 (12/29〜31 は休みなので 12/28)
+    let t = run.one(
+        "J16",
+        &[staged("72", KEI, "900001", "2026-12-02T01:00:00Z", &[])],
+    );
+    assert_eq!(t.due_on, "2026-12-28");
+    // MF計上済に移ったら消える
+    run.none(
+        "J16",
+        &[staged("72", KEI, "900002", "2026-12-15T01:00:00Z", &[])],
+    );
+    run.none(
+        "J15",
+        &[staged("70", KEI, "53292313", "2026-12-15T01:00:00Z", &[])],
+    );
+}
+
+const BEFORE_MTG: &str = "52016153";
+
+#[test]
+fn j17_j18_cs担当の割り振りと引き継ぎ() {
+    let mut run = Run::new();
+    let deal = |consultant: &str, start: &str| {
+        staged(
+            "80",
+            NOU,
+            BEFORE_MTG,
+            "2026-12-15T01:00:00Z",
+            &[
+                ("consultant", consultant),
+                ("hubspot_owner_id", "101"),
+                ("contract_start_date", start),
+            ],
+        )
+    };
+    let t = run.one("J17", &[deal("", "2026-12-21")]);
+    assert_eq!(t.assignee_email.as_deref(), Some("manager@example.com"));
+    assert_eq!(t.app_url.as_deref(), Some("/app/job-copy?deal=80"));
+    run.none("J18", &[deal("", "2026-12-21")]);
+    // consultant が入ると J17 は消えて J18 が FS 担当に出る
+    run.none("J17", &[deal("201", "2026-12-21")]);
+    let t = run.one("J18", &[deal("201", "2026-12-21")]);
+    assert_eq!(t.assignee_email.as_deref(), Some("fs1@example.com"));
+    assert_eq!(t.due_on, "2026-12-16");
+    assert!(t.can_mark_done);
+    // 契約開始日が過ぎたら消える
+    run.none("J18", &[deal("201", "2026-12-15")]);
+    // 済みを押したら消える
+    run.done.insert(t.key);
+    run.none("J18", &[deal("201", "2026-12-21")]);
+}
+
+#[test]
+fn j19_契約開始から3営業日で運用mtg実施前のままなら出る() {
+    let run = Run::new();
+    let deal = |stage: &str| {
+        rec(
+            "90",
+            NOU,
+            stage,
+            &[("contract_start_date", "2026-12-11"), ("consultant", "201")],
+        )
+    };
+    let t = run.one("J19", &[deal(BEFORE_MTG)]);
+    assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
+    assert_eq!(t.assignee_email.as_deref(), Some("cs1@example.com"));
+    run.none("J19", &[deal("52016154")]);
+}
+
+#[test]
+fn j20_運用mtg実施済から10営業日() {
+    let run = Run::new();
+    let t = run.one(
+        "J20",
+        &[staged(
+            "91",
+            NOU,
+            "52016154",
+            "2026-12-01T01:00:00Z",
+            &[("consultant", "201")],
+        )],
+    );
+    assert_eq!(t.due_on, "2026-12-15");
+    assert_eq!(t.overdue_days, 1);
+    run.none(
+        "J20",
+        &[staged(
+            "91",
+            NOU,
+            "52016155",
+            "2026-12-14T01:00:00Z",
+            &[("consultant", "201")],
+        )],
+    );
+}
+
+#[test]
+fn j21_一次対応が要る未完了の応募_名前は出さない() {
+    let run = Run::new();
+    let app = |stage: &str, need: &str| {
+        let mut r = rec(
+            "500",
+            APP,
+            stage,
+            &[
+                ("ichijitaiounoumu", need),
+                ("hs_createdate", "2026-12-15T01:00:00Z"),
+            ],
+        );
+        r.title = "読んではいけない名前".into();
+        r
+    };
+    let t = run.one("J21", &[app("1343099551", "必要")]);
+    assert_eq!(t.object_type, FlowObjectType::Applicant);
+    assert_eq!(t.title, "応募 500");
+    assert_eq!(
+        t.hubspot_url,
+        "https://app.hubspot.com/contacts/1234/record/0-421/500/"
+    );
+    assert_eq!(
+        t.app_url.as_deref(),
+        Some("/app/crm?crmMode=applicants&applicant=500")
+    );
+    // ステージに入った時刻が無いので作成日から
+    assert_eq!(t.started_at, "2026-12-15T10:00:00+09:00");
+    run.none("J21", &[app("999", "必要")]);
+    run.none("J21", &[app("1343099551", "不要")]);
+}
+
+#[test]
+fn j22_定期のステージに入ってから35日() {
+    let run = Run::new();
+    let t = run.one(
+        "J22",
+        &[staged(
+            "92",
+            NOU,
+            "121846961",
+            "2026-11-11T01:00:00Z",
+            &[("consultant", "201")],
+        )],
+    );
+    assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
+    // 次の定期に入ったら始まりが変わり、前の key は消える
+    let next = run.run(
+        "J22",
+        &[staged(
+            "92",
+            NOU,
+            "164378752",
+            "2026-12-15T01:00:00Z",
+            &[("consultant", "201")],
+        )],
+    );
+    assert!(next.tasks.is_empty());
+}
+
+fn expiring(stage: &str, exp: &str, teian: &str) -> FlowRecord {
+    rec(
+        "93",
+        NOU,
+        stage,
+        &[
+            ("contract_expiration_date", exp),
+            ("teian", teian),
+            ("consultant", "201"),
+        ],
+    )
+}
+
+#[test]
+fn j23_満了90日前にteianが空なら出る() {
+    let run = Run::new();
+    let t = run.one("J23", &[expiring("52016156", "2027-03-10", "")]);
+    assert_eq!(t.started_at, "2026-12-10T00:00:00+09:00");
+    run.none(
+        "J23",
+        &[expiring("52016156", "2027-03-10", "架空の提案メモ")],
+    );
+    run.none("J23", &[expiring("52016156", "2027-04-30", "")]); // まだ 90 日前でない
+    run.none("J23", &[expiring("90598807", "2027-03-10", "")]); // 解約済
+}
+
+#[test]
+fn j24_満了60日前に継続のヨミに入っていなければ出る() {
+    let run = Run::new();
+    run.one("J24", &[expiring("52016157", "2027-02-10", "")]);
+    run.none("J24", &[expiring("1216616082", "2027-02-10", "")]);
+    run.none("J24", &[expiring("66848546", "2027-02-10", "")]);
+}
+
+#[test]
+fn j25_解約から90日で事業部長に出て新しい取引か済みで消える() {
+    let mut run = Run::new();
+    let churned = |newer: Option<bool>| {
+        let mut r = staged("94", NOU, "52016159", "2026-09-10T01:00:00Z", &[]);
+        r.newer_company_deal = newer;
+        r
+    };
+    let t = run.one("J25", &[churned(Some(false))]);
+    assert_eq!(t.assignee_email.as_deref(), Some("head@example.com"));
+    assert_eq!(t.due_on, "2026-12-16");
+    // 調べられなかったときは出しておく
+    run.one("J25", &[churned(None)]);
+    run.none("J25", &[churned(Some(true))]);
+    run.done.insert(t.key);
+    run.none("J25", &[churned(Some(false))]);
+}
+
+// ---------------------------------------------------------------------------
+// 共通の決まり
+// ---------------------------------------------------------------------------
+
+#[test]
+fn 範囲より前の始まりはやることにせず数だけ返す() {
+    let run = Run::new();
+    // 何年も前に A ヨミに入ったまま
+    let recs = [
+        staged("1", SHO, "52035891", "2023-01-10T01:00:00Z", &[]),
+        staged("2", SHO, "52035891", "2026-09-01T01:00:00Z", &[]),
+        staged("3", SHO, "52035891", "2026-12-14T01:00:00Z", &[]),
+    ];
+    let out = run.run("J10", &recs);
+    assert_eq!(out.tasks.len(), 1);
+    assert_eq!(out.out_of_range, 2);
+    // 決まりごとに範囲を変えられる
+    let mut cfg = config();
+    cfg.rules
+        .iter_mut()
+        .find(|r| r.id == "J10")
+        .unwrap()
+        .lookback_days = Some(3650);
+    let mut wide = Run::new();
+    wide.rules = resolved(&cfg);
+    let out = wide.run("J10", &recs);
+    assert_eq!(out.tasks.len(), 3);
+    assert_eq!(out.out_of_range, 0);
+}
+
+#[test]
+fn 始まりの日時が読めない記録は数だけ返す() {
+    let run = Run::new();
+    let out = run.run("J10", &[rec("1", SHO, "52035891", &[])]);
+    assert!(out.tasks.is_empty());
+    assert_eq!(out.missing_start, 1);
+}
+
+#[test]
+fn 役割が空ならfallbackに出して印を付ける() {
+    let mut run = Run::new();
+    run.cfg.roles.insert("SV".into(), "".into());
+    let t = run.one("J06", &[bpo_apo("10", "301", "301")]);
+    assert!(t.assignee_missing);
+    assert_eq!(t.assignee_source, AssigneeSource::Fallback);
+    assert_eq!(t.assignee_email.as_deref(), Some("fallback@example.com"));
+    assert_eq!(t.assignee_name, None);
+    // 確かめた対応が無い役割は候補で出し、印を付ける
+    run.cfg
+        .role_candidates
+        .insert("SV".into(), "sv-candidate@example.com".into());
+    let t = run.one("J06", &[bpo_apo("10", "301", "301")]);
+    assert!(!t.assignee_missing);
+    assert_eq!(t.assignee_source, AssigneeSource::Candidate);
+    assert_eq!(
+        t.assignee_email.as_deref(),
+        Some("sv-candidate@example.com")
+    );
+    run.cfg.role_candidates.clear();
+    // 担当の項目が知らない owner なら、次の候補 (無ければ fallback)
+    let t = run.one(
+        "J07",
+        &[{
+            let mut r = meeting("20", SHO, "52035886", "2026-12-17T05:00:00Z");
+            r.props.insert("hubspot_owner_id".into(), "999999".into());
+            r
+        }],
+    );
+    assert!(t.assignee_missing);
+}
+
+#[test]
+fn 同じ取引が2回来ても1件() {
+    let run = Run::new();
+    let r = staged("50", SHO, "52035891", "2026-12-14T01:00:00Z", &[]);
+    let out = run.run("J10", &[r.clone(), r]);
+    assert_eq!(out.tasks.len(), 1);
+}
+
+#[test]
+fn 並びは期限を過ぎた日数の多い順() {
+    let run = Run::new();
+    let mut tasks: Vec<FlowTask> = Vec::new();
+    tasks.extend(
+        run.run(
+            "J10",
+            &[staged("1", SHO, "52035891", "2026-12-15T01:00:00Z", &[])],
+        )
+        .tasks,
+    );
+    tasks.extend(
+        run.run(
+            "J20",
+            &[staged("2", NOU, "52016154", "2026-11-20T01:00:00Z", &[])],
+        )
+        .tasks,
+    );
+    tasks.extend(
+        run.run(
+            "J15",
+            &[staged("3", KEI, "53282375", "2026-12-01T01:00:00Z", &[])],
+        )
+        .tasks,
+    );
+    sort_tasks(&mut tasks);
+    let order: Vec<&str> = tasks.iter().map(|t| t.junction.as_str()).collect();
+    assert_eq!(order, ["J15", "J20", "J10"]);
+    assert!(tasks[0].overdue_days >= tasks[1].overdue_days);
+}
+
+#[test]
+fn 応答の形はjsonで仕様のとおり() {
+    let run = Run::new();
+    let t = run.one("J06", &[bpo_apo("10", "301", "301")]);
+    let v = serde_json::to_value(super::FlowTasksResponse {
+        as_of: "2026-12-16T10:00:00+09:00".into(),
+        stale: false,
+        enabled: true,
+        problems: vec![],
+        tasks: vec![t],
+    })
+    .unwrap();
+    let keys: Vec<&str> = v["tasks"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let mut want = vec![
+        "key",
+        "junction",
+        "junction_label",
+        "step_from",
+        "action",
+        "assignee_email",
+        "assignee_name",
+        "assignee_missing",
+        "assignee_source",
+        "has_draft",
+        "object_type",
+        "object_id",
+        "title",
+        "started_at",
+        "due_on",
+        "overdue_days",
+        "count",
+        "can_mark_done",
+        "hubspot_url",
+        "app_url",
+    ];
+    let mut got = keys.clone();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+    assert_eq!(v["tasks"][0]["object_type"], "deal");
+    assert_eq!(v["tasks"][0]["assignee_source"], "confirmed");
+    assert_eq!(v["tasks"][0]["has_draft"], false);
+    assert_eq!(v["tasks"][0]["count"], serde_json::Value::Null);
+    let mut top: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    top.sort();
+    assert_eq!(top, ["as_of", "enabled", "problems", "stale", "tasks"]);
+    let _ = jst();
+}
