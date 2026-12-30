@@ -728,23 +728,23 @@ impl MiniMaxJudge {
                 last = "body".into();
                 continue;
             };
-            // 本文の `base_resp` の失敗 (2056 = 枠切れ など) は、理由に番号を残す (呼ぶ側が種類を分ける。試し直しの回数は変えない)
-            if let Some(code) = v
-                .pointer("/base_resp/status_code")
-                .and_then(Value::as_i64)
-                .filter(|c| *c != 0)
-            {
-                last = format!("base_resp {code}");
-                continue;
-            }
             let content = v
                 .pointer("/choices/0/message/content")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            match extract_json(content) {
-                Some(j) => return Ok(j),
-                None => last = "json".into(),
+            if let Some(j) = extract_json(content) {
+                return Ok(j);
             }
+            // 答えを取り出せなかったときだけ、本文の `base_resp` の失敗 (2056 = 枠切れ など) を見て理由に番号を残す
+            // (呼ぶ側が種類を分ける。答えが一緒に返っていれば使う。試し直しの回数は変えない)
+            last = match v
+                .pointer("/base_resp/status_code")
+                .and_then(Value::as_i64)
+                .filter(|c| *c != 0)
+            {
+                Some(code) => format!("base_resp {code}"),
+                None => "json".into(),
+            };
         }
         Err(JudgeError::Transient(last))
     }
@@ -1335,5 +1335,34 @@ mod tests {
             j.complete_json("P").await,
             Err(JudgeError::Transient("base_resp 2056".into()))
         );
+    }
+
+    /// 0 でない `base_resp` があっても、答えが一緒に返っていれば使う (1 回目で返り、送り直さない)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_is_used_even_with_a_nonzero_base_resp() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                HITS.fetch_add(1, Ordering::SeqCst);
+                Json(json!({
+                    "base_resp": {"status_code": 1001, "status_msg": "warn"},
+                    "choices": [{"message": {"content": "{\"ok\": true}"}}]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let j = MiniMaxJudge {
+            http: reqwest::Client::new(),
+            base_url: url,
+            api_key: "fake-test-key".into(),
+            model: "m".into(),
+        };
+        assert_eq!(j.complete_json("P").await, Ok(json!({"ok": true})));
+        assert_eq!(HITS.load(Ordering::SeqCst), 1);
     }
 }

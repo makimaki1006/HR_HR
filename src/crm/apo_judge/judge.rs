@@ -368,17 +368,29 @@ pub fn decide(votes: &[Vote], source: &str, calls: u8, failures: Vec<FailKind>) 
     }
 }
 
-/// モデルに渡す文字起こし (前から `MAX_TRANSCRIPT_CHARS` 字まで、発言の途中では切らない)
+/// モデルに渡す文字起こし (前から `MAX_TRANSCRIPT_CHARS` 字まで)。
+/// 入りきらない発言は、残りの字数に収まるところで切って入れ、そこで終える
+/// (最初の発言 1 つで上限を超えても、空の文字起こしを渡さない)
 pub fn included_turns(turns: &[TalkTurn]) -> Vec<TalkTurn> {
     let mut len = 0;
     let mut out = Vec::new();
     for t in turns {
-        let line = turn_line(t);
-        len += line.chars().count();
-        if len > MAX_TRANSCRIPT_CHARS {
-            break;
+        let line = turn_line(t).chars().count();
+        if len + line <= MAX_TRANSCRIPT_CHARS {
+            len += line;
+            out.push(t.clone());
+            continue;
         }
-        out.push(t.clone());
+        // 番号・話し手・改行の分を除いた、本文に使える残りの字数
+        let overhead = line - t.text.chars().count();
+        let room = MAX_TRANSCRIPT_CHARS.saturating_sub(len + overhead);
+        if room > 0 {
+            out.push(TalkTurn {
+                text: t.text.chars().take(room).collect(),
+                ..t.clone()
+            });
+        }
+        break;
     }
     out
 }
@@ -403,7 +415,10 @@ fn same(a: &Vote, b: &Vote) -> bool {
 
 /// 同じ文字起こしを最大 `VOTES` 回判定して多数決で決める。
 /// - 最初の 2 票が条件・層とも全部同じなら 3 回目は呼ばない。
-/// - 枠切れ (`FailKind::Quota`) が出たらそこで呼ぶのをやめる (残りの呼び出しで枠を使わない)。
+/// - 枠切れ (`FailKind::Quota`) か接続の失敗 (`FailKind::Connection`) が出たらそこで呼ぶのをやめる
+///   (枠切れは残りの呼び出しで枠を使わないため。接続の失敗は、応答が無いと 1 回で最大約 15 分
+///   (`complete_json` の 300 秒 × 3 回) かかり、残りの票も同じになりやすいため)。
+///   それまでに 2 票そろっていれば、その 2 票で決める (2 回とも出たものだけを採る)。
 /// - 判定できた票が 2 票以上なら決める。1 票以下なら `JudgeFailure` (種類は 枠切れ > 接続 > 形 の順で 1 つ)
 pub async fn judge_apo<C: Completer>(
     c: &C,
@@ -432,7 +447,7 @@ pub async fn judge_apo<C: Completer>(
             Err(e) => {
                 let k = classify(&e);
                 failures.push(k);
-                if k == FailKind::Quota {
+                if matches!(k, FailKind::Quota | FailKind::Connection) {
                     break;
                 }
             }
@@ -665,10 +680,16 @@ mod tests {
             speaker: "customer".into(),
             text: long,
         });
+        t.push(TalkTurn {
+            n: 7,
+            speaker: "customer".into(),
+            text: "来月入社予定です".into(),
+        });
+        // 6 は残りの字数で切って入り、7 は入らない
         let inc = included_turns(&t);
-        assert_eq!(inc.len(), 5);
+        assert_eq!(inc.len(), 6);
         let mut v = good();
-        v["conditions"]["timing"] = json!({"present": true, "turn": 6, "quote": null});
+        v["conditions"]["timing"] = json!({"present": true, "turn": 7, "quote": null});
         assert!(!parse_vote(&v, &inc).unwrap().present[1]);
     }
 
@@ -752,7 +773,55 @@ mod tests {
         ]);
         let e = judge_apo(&f, &turns()).await.unwrap_err();
         assert_eq!(e.kind, FailKind::Connection);
-        assert_eq!(e.tally.failures_text(), "connection:2");
+        // 接続の失敗が出たら残りの票は呼ばない
+        assert_eq!(f.calls(), 2);
+        assert_eq!(e.tally.failures_text(), "connection:1");
+    }
+
+    #[tokio::test]
+    async fn a_connection_failure_stops_the_remaining_votes() {
+        let f = Fake::new(vec![
+            Err(JudgeError::Transient("send: timeout".into())),
+            Ok(good()),
+            Ok(good()),
+        ]);
+        let e = judge_apo(&f, &turns()).await.unwrap_err();
+        assert_eq!(f.calls(), 1);
+        assert_eq!(e.kind, FailKind::Connection);
+        // 2 票そろった後の接続の失敗は、その 2 票で決める (2 回とも出たものだけを採る)
+        let mut b = good();
+        b["conditions"]["budget"] = json!({"present": false, "turn": null, "quote": null});
+        let f = Fake::new(vec![
+            Ok(good()),
+            Ok(b),
+            Err(JudgeError::Transient("http 503".into())),
+        ]);
+        let j = judge_apo(&f, &turns()).await.unwrap();
+        assert_eq!(f.calls(), 3);
+        assert!(!j.conditions[0].present);
+        assert_eq!(j.tally.failures_text(), "connection:1");
+    }
+
+    #[test]
+    fn a_first_turn_longer_than_the_limit_is_cut_not_dropped() {
+        let t = vec![
+            TalkTurn {
+                n: 1,
+                speaker: "customer".into(),
+                text: "い".repeat(MAX_TRANSCRIPT_CHARS + 500),
+            },
+            TalkTurn {
+                n: 2,
+                speaker: "rep".into(),
+                text: "はい".into(),
+            },
+        ];
+        let inc = included_turns(&t);
+        assert_eq!(inc.len(), 1);
+        assert!(!inc[0].text.is_empty());
+        assert!(build_prompt(&t).contains("1. 先: いい"));
+        let total: usize = inc.iter().map(|t| turn_line(t).chars().count()).sum();
+        assert!(total <= MAX_TRANSCRIPT_CHARS);
     }
 
     #[tokio::test]

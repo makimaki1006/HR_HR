@@ -16,7 +16,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
-use super::judge::{judge_apo, ApoJudgement, FailKind, JudgeFailure};
+use super::judge::{included_turns, judge_apo, ApoJudgement, FailKind, JudgeFailure};
 use super::{ApoJudgeConfig, PROP_CALL_ID, PROP_GRADE, PROP_JUDGED_AT, PROP_REASON, PROP_SCORE};
 use crate::crm::caller_metrics::flt;
 use crate::crm::talk_review::judge::{Completer, MiniMaxJudge};
@@ -39,8 +39,14 @@ pub const START_AFTER: chrono::Duration = chrono::Duration::minutes(30);
 const MAX_CANDIDATES: usize = 3;
 /// 答えの形が崩れて判定できなかったのが続いたら諦める回数
 const MAX_JUDGE_FAILURES: u32 = 3;
-/// 枠切れ・接続の失敗で判定できなかったのがこの回数になったら諦める (間隔は `retry_after`)
+/// 接続の失敗で判定できなかったのがこの回数になったら諦める (間隔は `retry_after`)。
+/// 枠切れは取引ごとに数えない (全部の判定を休むだけ。取引は Search の範囲から外れるまで待つ)
 pub const MAX_TRANSIENT_FAILURES: u32 = 12;
+/// 1 周の中で接続の失敗がこの回数続いたら、その周回を打ち切る。
+/// 応答が無いと 1 取引で最大約 15 分 (`complete_json` の 300 秒 × 3 回) かかる。
+/// 1 回はその取引だけの失敗 (長い文字起こしで時間切れなど) のことがあるので次の取引へ進むが、
+/// 別の取引で 2 回続けば MiniMax 側が止まっているとみなし、それ以上待たずに次の周回 (5 分後) に回す
+pub const MAX_CONNECTION_FAILURES_PER_CYCLE: u32 = 2;
 /// MiniMax の枠切れのとき、全部の判定を休む時間 (続けて枠切れなら倍々、`QUOTA_PAUSE_MAX` まで)
 pub const QUOTA_PAUSE: chrono::Duration = chrono::Duration::minutes(30);
 pub const QUOTA_PAUSE_MAX: chrono::Duration = chrono::Duration::hours(2);
@@ -475,6 +481,14 @@ pub async fn process_deal<H: ApoHubSpot, Z: TranscriptSource, C: Completer>(
     let Some((call, turns)) = found else {
         return Outcome::Verdict(Verdict::NoTranscript("transcript_unavailable"));
     };
+    // 渡す範囲 (前から `MAX_TRANSCRIPT_CHARS` 字) に先方の発言が無いときは判定しない
+    // (最初の発言 1 つが長すぎるなど。営業の発言だけで判定すると、条件が全部「ない」になる)
+    if !included_turns(&turns)
+        .iter()
+        .any(|t| t.speaker == "customer")
+    {
+        return Outcome::Verdict(Verdict::NoTranscript("transcript_too_long"));
+    }
     match judge_apo(judge, &turns).await {
         Ok(j) => Outcome::Verdict(Verdict::Scored {
             j,
@@ -492,6 +506,9 @@ fn no_transcript_text(why: &str) -> &'static str {
         "no_contact" => "取引に関連する担当者が見つかりませんでした",
         "no_call" => "アポ日確定より前の発信の記録が見つかりませんでした",
         "transcript_unavailable" => "発信の録音・文字起こしを取得できませんでした",
+        "transcript_too_long" => {
+            "文字起こしの最初の発言が長すぎて、先方の発言を判定に渡せませんでした"
+        }
         _ => "文字起こしを取得できませんでした",
     }
 }
@@ -592,7 +609,7 @@ pub struct Cycle {
     unwritten: HashMap<String, Verdict>,
     /// 答えの形が崩れて判定できなかった回数
     judge_failures: HashMap<String, u32>,
-    /// 枠切れ・接続の失敗で判定できなかった回数
+    /// 接続の失敗で判定できなかった回数 (枠切れは数えない)
     transient_failures: HashMap<String, u32>,
     /// 待ちになった取引と、次に読み直してよい時刻 (`RECHECK_AFTER` / `retry_after` の後)
     next_check: HashMap<String, DateTime<Utc>>,
@@ -643,7 +660,17 @@ impl Cycle {
             !self.judge_failures.contains_key(&d.id) && !self.transient_failures.contains_key(&d.id)
         });
         let mut paused = self.quota_until.is_some_and(|t| t > now);
+        // この周回で続けて接続の失敗になった数 (MiniMax が答えたら 0 に戻す)
+        let mut connection_streak = 0u32;
         for deal in fresh.into_iter().chain(retries) {
+            // MiniMax が続けて答えない周回は、残りの取引を次の周回に回す
+            if connection_streak >= MAX_CONNECTION_FAILURES_PER_CYCLE {
+                tracing::warn!(
+                    failures = connection_streak,
+                    "apo judge: MiniMax not answering; ending this cycle"
+                );
+                break;
+            }
             if self.done.contains(&deal.id) || !seen.insert(deal.id.clone()) {
                 continue;
             }
@@ -679,6 +706,7 @@ impl Cycle {
                         self.transient_failures.remove(&deal.id);
                         if matches!(v, Verdict::Scored { .. }) {
                             self.quota_streak = 0;
+                            connection_streak = 0;
                         }
                         judged += 1;
                         v
@@ -703,29 +731,32 @@ impl Cycle {
                         let give_up = match f.kind {
                             // 答えの形が崩れた: 次の周回でやり直し、続けて MAX_JUDGE_FAILURES 回で諦める
                             FailKind::Shape => {
+                                connection_streak = 0;
                                 let n = self.judge_failures.entry(deal.id.clone()).or_default();
                                 *n += 1;
                                 *n >= MAX_JUDGE_FAILURES
                             }
-                            // 枠切れ・接続: 判定の失敗には数えず、間をあけてやり直す
-                            FailKind::Quota | FailKind::Connection => {
+                            // 枠切れ: 取引ごとには数えず、全部の判定を休む (取引は Search の範囲から外れるまで待つ)
+                            FailKind::Quota => {
+                                self.quota_streak += 1;
+                                let until = now + quota_pause(self.quota_streak);
+                                tracing::warn!(
+                                    pause_min = (until - now).num_minutes(),
+                                    streak = self.quota_streak,
+                                    "apo judge: MiniMax quota; pausing judgements"
+                                );
+                                self.quota_until = Some(until);
+                                paused = true;
+                                false
+                            }
+                            // 接続: 判定の失敗には数えず、取引ごとに間をあけてやり直す
+                            FailKind::Connection => {
+                                connection_streak += 1;
                                 let n = self.transient_failures.entry(deal.id.clone()).or_default();
                                 *n += 1;
                                 let n = *n;
-                                if f.kind == FailKind::Quota {
-                                    self.quota_streak += 1;
-                                    let until = now + quota_pause(self.quota_streak);
-                                    tracing::warn!(
-                                        pause_min = (until - now).num_minutes(),
-                                        streak = self.quota_streak,
-                                        "apo judge: MiniMax quota; pausing judgements"
-                                    );
-                                    self.quota_until = Some(until);
-                                    paused = true;
-                                } else {
-                                    self.next_check
-                                        .insert(deal.id.clone(), now + retry_after(n));
-                                }
+                                self.next_check
+                                    .insert(deal.id.clone(), now + retry_after(n));
                                 n >= MAX_TRANSIENT_FAILURES
                             }
                         };
@@ -1690,19 +1721,163 @@ mod tests {
             .unwrap();
         assert_eq!((s.written, s.waiting), (0, 2));
         assert_eq!(hs.call_reads.lock().unwrap().len(), 1);
-        // 明けたら両方判定する (新しいアポの B が先)
+        // 明けたら両方判定する (枠切れは取引のやり直しに数えないので、並びはそのまま)
         let s = cycle
             .run_once(&hs, &zoom, &good(), &cfg(), at(30))
             .await
             .unwrap();
         assert_eq!(s.written, 2);
-        assert_eq!(*hs.call_reads.lock().unwrap(), vec!["A", "B", "A"]);
+        assert_eq!(*hs.call_reads.lock().unwrap(), vec!["A", "A", "B"]);
         assert!(hs
             .written
             .lock()
             .unwrap()
             .iter()
             .all(|(_, p)| p["apo_ai_grade"].as_deref() == Some("attend")));
+    }
+
+    #[tokio::test]
+    async fn quota_is_not_counted_as_a_failure_of_the_deal() {
+        // 枠切れが何回続いても、その取引を「判定失敗」にしない (休みが明けるたびに試す)
+        let hs = hs_with(
+            vec![deal_id("A", 40)],
+            vec![call("C", 50, 120, &url_body())],
+        );
+        let zoom = FakeZoom::ok();
+        let mut cycle = Cycle::default();
+        let mut t = now();
+        for streak in 1..=(MAX_TRANSIENT_FAILURES + 3) {
+            let s = cycle
+                .run_once(
+                    &hs,
+                    &zoom,
+                    &FakeJudge(Mutex::new(vec![quota_err()])),
+                    &cfg(),
+                    t,
+                )
+                .await
+                .unwrap();
+            assert_eq!(s.written, 0, "streak={streak}");
+            t += quota_pause(streak);
+        }
+        assert!(hs.written.lock().unwrap().is_empty());
+        assert_eq!(
+            hs.call_reads.lock().unwrap().len() as u32,
+            MAX_TRANSIENT_FAILURES + 3
+        );
+        // 枠が戻れば判定して書く
+        let s = cycle
+            .run_once(
+                &hs,
+                &zoom,
+                &FakeJudge(Mutex::new(vec![Ok(good_json())])),
+                &cfg(),
+                t,
+            )
+            .await
+            .unwrap();
+        assert_eq!(s.written, 1);
+        assert_eq!(
+            hs.written.lock().unwrap()[0].1["apo_ai_grade"].as_deref(),
+            Some("attend")
+        );
+    }
+
+    #[tokio::test]
+    async fn two_connection_failures_in_a_row_end_the_cycle() {
+        let mut hs = hs_with(
+            vec![deal_id("A", 40), deal_id("B", 40), deal_id("C", 40)],
+            vec![call("X", 50, 120, &url_body())],
+        );
+        hs.calls_by_deal.clear();
+        let zoom = FakeZoom::ok();
+        let mut cycle = Cycle::default();
+        let s = cycle
+            .run_once(
+                &hs,
+                &zoom,
+                &FakeJudge(Mutex::new(vec![conn_err(), conn_err(), conn_err()])),
+                &cfg(),
+                now(),
+            )
+            .await
+            .unwrap();
+        // A・B で続けて答えが無ければ、C は読まずに次の周回へ
+        assert_eq!(*hs.call_reads.lock().unwrap(), vec!["A", "B"]);
+        assert_eq!(s.written, 0);
+        // 次の周回は、間をあけている A・B を飛ばして C から
+        let s = cycle
+            .run_once(
+                &hs,
+                &zoom,
+                &FakeJudge(Mutex::new(vec![Ok(good_json())])),
+                &cfg(),
+                now() + chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*hs.call_reads.lock().unwrap(), vec!["A", "B", "C"]);
+        assert_eq!(s.written, 1);
+    }
+
+    #[tokio::test]
+    async fn one_connection_failure_does_not_end_the_cycle() {
+        let mut hs = hs_with(
+            vec![deal_id("A", 40), deal_id("B", 40)],
+            vec![call("X", 50, 120, &url_body())],
+        );
+        hs.calls_by_deal.clear();
+        let zoom = FakeZoom::ok();
+        let s = run(
+            &hs,
+            &zoom,
+            vec![conn_err(), Ok(good_json())],
+            &cfg(),
+            &mut Cycle::default(),
+        )
+        .await;
+        assert_eq!(*hs.call_reads.lock().unwrap(), vec!["A", "B"]);
+        assert_eq!(s.written, 1);
+    }
+
+    #[tokio::test]
+    async fn a_transcript_whose_first_turn_is_too_long_is_not_judged() {
+        // 営業の最初の発言 1 つで上限を超え、先方の発言を渡せない
+        let hs = hs_with(vec![deal(40)], vec![call("C", 50, 120, &url_body())]);
+        let mut zoom = FakeZoom::ok();
+        zoom.fetch = Ok(vec![
+            TalkTurn {
+                n: 1,
+                speaker: "rep".into(),
+                text: "あ".repeat(super::super::judge::MAX_TRANSCRIPT_CHARS + 10),
+            },
+            TalkTurn {
+                n: 2,
+                speaker: "customer".into(),
+                text: "月30万円で来月から".into(),
+            },
+        ]);
+        let judge = FakeJudge(Mutex::new(vec![Ok(good_json())]));
+        let out = process_deal(&hs, &zoom, &judge, &cfg(), &deal(40), now()).await;
+        assert!(matches!(
+            out,
+            Outcome::Verdict(Verdict::NoTranscript("transcript_too_long"))
+        ));
+        // 先方の最初の発言が長いときは、切って判定する
+        zoom.fetch = Ok(vec![
+            TalkTurn {
+                n: 1,
+                speaker: "customer".into(),
+                text: "い".repeat(super::super::judge::MAX_TRANSCRIPT_CHARS + 10),
+            },
+            TalkTurn {
+                n: 2,
+                speaker: "rep".into(),
+                text: "はい".into(),
+            },
+        ]);
+        let out = process_deal(&hs, &zoom, &judge, &cfg(), &deal(40), now()).await;
+        assert!(matches!(out, Outcome::Verdict(Verdict::Scored { .. })));
     }
 
     #[test]
