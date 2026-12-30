@@ -1,35 +1,29 @@
-//! 2-13 解約の 90 日後に、再契約の先として FS に回す案 (J25)。
+//! 2-13 解約の 90 日後に、再契約の先として FS に見せる 1 枚 (J25)。
 //!
-//! 解約済に入って 90 日たった取引に、前の成果と解約の理由を添えた 1 枚と、付け替え先の FS の案を作る。
+//! 解約済に入って 90 日たった取引に、前の成果と解約の理由を添えた 1 枚と、かける FS の候補を作る。
 //!
-//! ## 付け替え先は「取引の担当」
-//! 架電一覧 (`crm::call_queue`) は **取引の** `hubspot_owner_id` を見ている (会社の担当は見ない)。
-//! だから会社の担当ではなく取引の担当を替える案にする。
-//! ただし納品管理のパイプラインは架電一覧の対象外 (`crm::queue_pipelines` の表に無い) なので、
-//! **担当を替えただけでは架電一覧には出ない**。そのことは下書きに必ず書く。
+//! ## 取引のステージも担当も変えない (D98)
+//! 再契約の先は、架電一覧の中の「再契約の先」という別の一覧 (`crm::call_queue` の `winback_queue`) に出る。
+//! 担当を付け替えなくても出るので、付け替えの案は作らない。候補は、人がだれに頼むかを決めるためのもの。
 //!
 //! ## 架電禁止・ブロックなら、案を出さない
 //! この取引か同じ会社のほかの取引が、次のどれか 1 つにでも当たれば、1 枚も付け替えの案も出さず、理由を 1 行だけ出す。
 //! - 架電禁止理由 (`bpo_3`)・ブロック理由 (`bpo_4`)・架電禁止先 (`forbidden_destination_of_call`) に値がある
 //! - 架電禁止のステージにいる (決まりの表の `no_call_stages`。項目が空のままのものが多いので、項目だけでは拾えない)
 //!
+//! 同じ会社のほかの取引の契約が続いている (納品管理の続いているステージにいる) ときも、案を出さない。
+//!
 //! 同じ会社のほかの取引が「担当者ブロックの疑い」のステージ ([`SUSPECT_STAGES`]) にいるときは、案は出し、
 //! かける前に確かめるよう書く。
-//!
-//! ## 担当の書き込みはしない (スイッチは常に off)
-//! 2-2 と同じ ([`super::apo_handover::OWNER_WRITE_REASON`])。案と理由と HubSpot の取引を開くリンクまで。
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use chrono::NaiveDate;
 use serde_json::Value;
 
-use super::apo_handover::{candidates_text, plan_fs, OWNER_WRITE_REASON};
+use super::apo_handover::{candidates_text, plan_fs};
 use super::settings::{SettingSpec, FS_ASSIGN};
-use super::switch::Switch;
 use super::*;
-use crate::crm::queue_pipelines::{find_pipeline, StageRule};
 use crate::flow::detect::parse_hubspot_time;
 use crate::flow::rules::NoCallStage;
 use crate::flow::worker::FlowState;
@@ -39,17 +33,14 @@ use crate::hubspot::HubSpotRecord;
 
 pub static DRAFTER: Winback = Winback;
 
-/// 担当の書き込みのスイッチの名前 (値は読まない。常に off)
-pub const REASSIGN_SWITCH_NAME: &str = "FLOW_REASSIGN_FS";
-/// 取引の担当の書き込みのスイッチ。**開けられない** (案を見せるだけ。人が HubSpot で直す)
-pub static REASSIGN_FS: Switch = Switch::off_only(REASSIGN_SWITCH_NAME);
+/// 架電一覧の中の「再契約の先」の一覧
+const LIST_URL: &str = "/app/crm?list=winback";
 
 /// 取引から読む項目
 const DEAL_PROPS: &[&str] = &[
     "dealname",
     "pipeline",
     "dealstage",
-    "hubspot_owner_id",
     "consultant",
     "kaiyaku",
     "contract_start_date",
@@ -57,11 +48,10 @@ const DEAL_PROPS: &[&str] = &[
     "amount",
     "bpo_3",
     "bpo_4",
-    "bpo_13",
     "forbidden_destination_of_call",
 ];
 /// 同じ会社のほかの取引から読む項目
-const OTHER_PROPS: &[&str] = &[
+pub(crate) const OTHER_PROPS: &[&str] = &[
     "dealname",
     "pipeline",
     "dealstage",
@@ -81,12 +71,12 @@ const SUSPECT_STAGES: &[(Option<&str>, &str)] = &[
 ];
 /// 読む求人・ほかの取引の件数の上限
 const MAX_LISTINGS: usize = 50;
-const MAX_OTHER_DEALS: usize = 100;
+pub(crate) const MAX_OTHER_DEALS: usize = 100;
 
 pub struct Winback;
 
 /// 架電禁止・ブロックに当たるときの文 (「架電禁止理由（…）が入っている」など)。どれにも当たらなければ None
-fn blocked_reason(
+pub(crate) fn blocked_reason(
     props: &BTreeMap<String, Option<String>>,
     no_call: &[NoCallStage],
 ) -> Option<String> {
@@ -108,11 +98,39 @@ fn blocked_reason(
 }
 
 /// 担当者ブロックの疑いのステージにいるか
-fn is_suspect(r: &HubSpotRecord) -> bool {
+pub(crate) fn is_suspect(r: &HubSpotRecord) -> bool {
     let (pipeline, stage) = (text_prop(r, "pipeline"), text_prop(r, "dealstage"));
     SUSPECT_STAGES
         .iter()
         .any(|(p, s)| *s == stage && p.is_none_or(|p| p == pipeline))
+}
+
+/// 納品管理のパイプラインと、契約が終わった・契約そのものではないステージ
+const DELIVERY: &[(&str, &[&str])] = &[
+    // リクロジ_納品管理: 解約済 4 つ・継続済・満了済オプション・マーケ関連
+    (
+        "21596025",
+        &[
+            "1016664339",
+            "90598807",
+            "52016159",
+            "52016158",
+            "66848546",
+            "1281526627",
+            "1278456227",
+        ],
+    ),
+    // 請負契約_納品管理: 納品完了（全記事）
+    ("743961896", &["1082007429"]),
+];
+
+/// いまも契約が続いている取引か (納品管理の続いているステージにいる)
+pub(crate) fn is_contracted(r: &HubSpotRecord) -> bool {
+    let (pipeline, stage) = (text_prop(r, "pipeline"), text_prop(r, "dealstage"));
+    !stage.is_empty()
+        && DELIVERY
+            .iter()
+            .any(|(p, ended)| *p == pipeline && !ended.contains(&stage.as_str()))
 }
 
 /// 案を出さないときの下書き (理由を 1 行だけ)
@@ -180,7 +198,7 @@ impl Drafter for Winback {
     }
 
     fn label(&self) -> &'static str {
-        "再契約の先と、付け替え先の FS"
+        "再契約の先と、かける FS の候補"
     }
 
     fn junctions(&self) -> &'static [&'static str] {
@@ -212,9 +230,7 @@ impl Drafter for Winback {
                     .filter(|s| !s.is_empty())
             };
             let deal_name = prop("dealname").unwrap_or_else(|| task.title.clone());
-            let pipeline = prop("pipeline");
             let stage = prop("dealstage");
-            let owner_id = prop("hubspot_owner_id");
             let consultant = prop("consultant");
             let reason_raw = prop("kaiyaku");
             let start_day = prop("contract_start_date")
@@ -232,6 +248,11 @@ impl Drafter for Winback {
                 url: Some(deal_url),
                 quote: None,
                 at: None,
+                ..Default::default()
+            };
+            let source_list = FlowDraftSource {
+                label: "CRM の「再契約の先」の一覧".into(),
+                url: Some(LIST_URL.into()),
                 ..Default::default()
             };
             if let Some(why) = blocked_reason(&deal.properties, &no_call) {
@@ -259,6 +280,18 @@ impl Drafter for Winback {
                     return Ok(no_proposal(
                         format!(
                             "同じ会社の取引「{}」は{why}ため、再契約の案を出しません",
+                            name_of(r)
+                        ),
+                        source_deal,
+                    ));
+                }
+            }
+
+            if let Ok((rows, _)) = &others {
+                if let Some(r) = rows.iter().find(|r| is_contracted(r)) {
+                    return Ok(no_proposal(
+                        format!(
+                            "同じ会社の取引「{}」の契約が続いているため、再契約の案を出しません",
                             name_of(r)
                         ),
                         source_deal,
@@ -386,22 +419,13 @@ impl Drafter for Winback {
                 }
             };
 
-            // ── 付け替え先の FS ──
+            // ── かける FS の候補 ──
             let team = ctx
                 .setting(&super::apo_handover::FS_TEAM)
                 .as_str()
                 .unwrap_or("新規営業")
                 .to_string();
             let plan = plan_fs(ctx, &team, None).await?;
-            let today = ctx.now.date_naive();
-            let queue = queue_note(
-                pipeline.as_deref(),
-                stage.as_deref(),
-                prop("bpo_3").as_deref(),
-                prop("bpo_4").as_deref(),
-                prop("bpo_13").as_deref(),
-                today,
-            );
 
             // ── 1 枚 ──
             let period = match (start_day, end_day) {
@@ -426,7 +450,7 @@ impl Drafter for Winback {
                 .unwrap_or_else(|| "取引にありません".to_string());
             let fs_text = match &plan.chosen {
                 Some(c) => format!("{}（{}）", c.name, plan.reason),
-                None => "1 人には決めていません（候補は下の付け替えの案）".to_string(),
+                None => "1 人には決めていません（候補は下）".to_string(),
             };
             let mut body = String::new();
             body.push_str(&format!("再契約の先：{deal_name}\n\n"));
@@ -444,7 +468,7 @@ impl Drafter for Winback {
             body.push_str(&format!("契約の期間：{period}\n"));
             body.push_str(&format!("金額：{amount_text}\n"));
             body.push_str(&format!("同じ会社のほかの取引：{others_text}\n"));
-            body.push_str(&format!("付け替え先の FS：{fs_text}\n"));
+            body.push_str(&format!("かける FS：{fs_text}\n"));
 
             let fields = vec![
                 FlowDraftField {
@@ -480,120 +504,40 @@ impl Drafter for Winback {
                 body_text: Some(body),
                 fields,
                 warnings: warnings.clone(),
-                sources: vec![source_deal.clone()],
+                sources: vec![source_deal.clone(), source_list.clone()],
                 ..Default::default()
             };
 
-            // ── 取引の担当の付け替えの案 (押すボタンは出さない) ──
-            let mut owner_warnings: Vec<String> = suspect.into_iter().collect();
-            owner_warnings.extend(plan.warnings.iter().cloned());
-            owner_warnings.push(OWNER_WRITE_REASON.to_string());
-            owner_warnings.push(
-                "付け替えるのは取引の担当です（会社の担当は替えません）。架電一覧は取引の担当を見ています".into(),
+            // ── かける FS の候補 (書き込みは無い) ──
+            let mut fs_warnings: Vec<String> = suspect.into_iter().collect();
+            fs_warnings.extend(plan.warnings.iter().cloned());
+            fs_warnings.push(
+                "取引のステージも担当も変えません。担当を替えなくても、CRM の「再契約の先」の一覧に出ます"
+                    .into(),
             );
-            if let Some(q) = &queue {
-                owner_warnings.push(q.clone());
-            }
-            let owner_write = match &plan.chosen {
-                Some(c) => vec![WouldWrite {
-                    label: "取引の担当".into(),
-                    object: "deals".into(),
-                    id: task.object_id.clone(),
-                    property: "hubspot_owner_id".into(),
-                    from: owner_id.clone(),
-                    to: c.id.clone(),
-                    from_text: plan.owner_name(owner_id.as_deref()),
-                    to_text: Some(c.name.clone()),
-                    pipeline_id: None,
-                }],
-                None => Vec::new(),
-            };
-            let owner_fields = vec![
-                FlowDraftField {
-                    label: "取引の担当（いま）".into(),
-                    current: plan.owner_name(owner_id.as_deref()),
+            let fs_draft = FlowDraft {
+                id: "fs".into(),
+                kind: FlowDraftKind::Checklist,
+                title: "かける FS の候補".into(),
+                body_text: Some(candidates_text(&plan)),
+                fields: vec![FlowDraftField {
+                    label: "かける FS".into(),
+                    current: None,
                     proposed: Some(
                         plan.chosen
                             .as_ref()
                             .map(|c| c.name.clone())
                             .unwrap_or_else(|| "候補から人が選ぶ".to_string()),
                     ),
-                    source: "取引の担当者".into(),
-                },
-                FlowDraftField {
-                    label: "選んだ理由".into(),
-                    current: None,
-                    proposed: Some(plan.reason.clone()),
                     source: "設定「新規営業の割り当て」".into(),
-                },
-            ];
-            let owner_draft = FlowDraft {
-                id: "owner".into(),
-                kind: FlowDraftKind::Reassign,
-                title: "取引の担当を FS に替える案".into(),
-                body_text: Some(candidates_text(&plan)),
-                fields: owner_fields,
-                warnings: owner_warnings,
-                would_write: owner_write,
-                sources: vec![source_deal],
-                switch: Some(REASSIGN_FS.read()),
+                }],
+                warnings: fs_warnings,
+                sources: vec![source_list, source_deal],
                 ..Default::default()
             };
 
-            Ok(vec![sheet, owner_draft])
+            Ok(vec![sheet, fs_draft])
         })
-    }
-}
-
-/// 担当を替えたあとも架電一覧に出ない理由 (出ないときだけ文を返す)。
-/// `crm::call_queue::deal_in_queue` と同じ条件 (パイプライン・ステージ・架電禁止理由・次回架電日) を、
-/// 担当を替えた前提で確かめる。
-pub(crate) fn queue_note(
-    pipeline: Option<&str>,
-    stage: Option<&str>,
-    bpo_3: Option<&str>,
-    bpo_4: Option<&str>,
-    bpo_13: Option<&str>,
-    today: NaiveDate,
-) -> Option<String> {
-    let Some(pipeline) = pipeline.map(str::trim).filter(|p| !p.is_empty()) else {
-        return Some("取引のパイプラインが読めないので、架電一覧に出るかは確かめられません".into());
-    };
-    let Some(q) = find_pipeline(pipeline) else {
-        return Some(
-            "この取引のパイプラインは架電一覧の対象外です。担当を替えても、ステージを移すまで架電一覧には出ません"
-                .into(),
-        );
-    };
-    if bpo_3.is_some_and(|v| !v.trim().is_empty()) || bpo_4.is_some_and(|v| !v.trim().is_empty()) {
-        return Some(
-            "架電禁止の理由かブロックの理由が埋まっているので、架電一覧には出ません".into(),
-        );
-    }
-    let Some(stage) = stage.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Some("取引のステージが読めないので、架電一覧に出るかは確かめられません".into());
-    };
-    match q.rule(stage) {
-        Some(StageRule::All) => None,
-        Some(StageRule::Exclude) | None => Some(
-            "このステージは架電一覧に出ない設定です。担当を替えても、ステージを移すまで架電一覧には出ません"
-                .into(),
-        ),
-        Some(StageRule::Due) => {
-            let due = bpo_13
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .and_then(parse_hubspot_time)
-                .map(|t| t.date_naive());
-            match due {
-                None => Some("次回架電日が空なので、担当を替えても架電一覧には出ません".into()),
-                Some(d) if d > today => Some(format!(
-                    "次回架電日が {} のため、担当を替えても今日は架電一覧に出ません",
-                    d.format("%Y/%m/%d")
-                )),
-                Some(_) => None,
-            }
-        }
     }
 }
 
@@ -826,66 +770,6 @@ mod tests {
             .unwrap_or_else(|| panic!("下書き {id} が無い"))
     }
 
-    #[test]
-    fn 架電一覧に出ない条件を確かめる() {
-        let today = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
-        // 納品管理は架電一覧の対象外
-        let note = queue_note(Some("21596025"), Some("52016159"), None, None, None, today);
-        assert!(
-            note.as_deref().is_some_and(|n| n.contains("対象外")),
-            "{note:?}"
-        );
-        // BPO の未済は出る (担当を替えれば)
-        assert!(queue_note(
-            Some("753186575"),
-            Some("1095387442"),
-            None,
-            None,
-            None,
-            today
-        )
-        .is_none());
-        // 架電禁止の理由が埋まっていると出ない
-        assert!(queue_note(
-            Some("753186575"),
-            Some("1095387442"),
-            Some("理由"),
-            None,
-            None,
-            today
-        )
-        .is_some());
-        // 次回架電日が未来なら出ない / 今日以前なら出る
-        assert!(queue_note(
-            Some("753186575"),
-            Some("1095387443"),
-            None,
-            None,
-            Some("2026-12-20"),
-            today
-        )
-        .is_some_and(|n| n.contains("次回架電日")));
-        assert!(queue_note(
-            Some("753186575"),
-            Some("1095387443"),
-            None,
-            None,
-            Some("2026-12-01"),
-            today
-        )
-        .is_none());
-        // 架電禁止のステージは出ない
-        assert!(queue_note(
-            Some("753186575"),
-            Some("1095457878"),
-            None,
-            None,
-            None,
-            today
-        )
-        .is_some());
-    }
-
     #[tokio::test]
     async fn 解約の理由と成果の1枚を作る() {
         let (hs, _st) = start(base_fake()).await;
@@ -918,61 +802,27 @@ mod tests {
             .is_some_and(|u| u.contains("/record/0-3/2001/")));
     }
 
+    /// D98: ステージも担当も変えない。候補を見せて、別の一覧へのリンクを付ける
     #[tokio::test]
-    async fn 決まりが空なら1人に決めず押すボタンも出さない() {
-        let (hs, _st) = start(base_fake()).await;
-        let ctx = ctx_with(hs, &[]);
-        let drafts = DRAFTER.build(&task(), &ctx).await.unwrap();
-        let owner = find(&drafts, "owner");
-        assert!(owner.would_write.is_empty());
-        assert_eq!(
-            owner.switch.as_ref().map(|s| s.mode),
-            Some(crate::flow::drafts::switch::FlowSwitchMode::Off)
-        );
-        assert_eq!(
-            owner.switch.as_ref().map(|s| s.name.clone()),
-            Some(REASSIGN_SWITCH_NAME.to_string())
-        );
-        let body = owner.body_text.clone().unwrap();
-        assert!(body.contains("1 人には決めていません"), "{body}");
-        assert!(body.contains("fs1") && body.contains("fs2"), "{body}");
-        // 担当を替えても架電一覧には出ないことを必ず書く
-        assert!(
-            owner.warnings.iter().any(|w| w.contains("架電一覧")),
-            "{:?}",
-            owner.warnings
-        );
-        assert!(owner.warnings.iter().any(|w| w.contains("書きません")));
-        assert!(
-            owner.sources[0].url.is_some(),
-            "HubSpot の取引を開くリンクを付ける"
-        );
-    }
-
-    #[tokio::test]
-    async fn 決まりで決まれば取引の担当の案を出す() {
-        let (hs, _st) = start(base_fake()).await;
-        let ctx = ctx_with(hs, &[("fs_assign", json!({"owner_id": "101"}))]);
-        let drafts = DRAFTER.build(&task(), &ctx).await.unwrap();
-        let owner = find(&drafts, "owner");
-        assert_eq!(owner.would_write.len(), 1);
-        let w = &owner.would_write[0];
-        assert_eq!(w.object, "deals");
-        assert_eq!(w.property, "hubspot_owner_id");
-        assert_eq!(w.from.as_deref(), Some("201"));
-        assert_eq!(w.to, "101");
-        assert_eq!(
-            owner.switch.as_ref().map(|s| s.mode),
-            Some(crate::flow::drafts::switch::FlowSwitchMode::Off),
-            "押すボタンは出さない"
-        );
-        let reason = owner
-            .fields
-            .iter()
-            .find(|f| f.label == "選んだ理由")
-            .and_then(|f| f.proposed.clone())
-            .unwrap();
-        assert!(reason.contains("決まり"), "{reason}");
+    async fn 担当の付け替えは出さず_かけるfsの候補と一覧へのリンクを出す() {
+        for (settings, chosen) in [
+            (vec![], None),
+            (vec![("fs_assign", json!({"owner_id": "101"}))], Some("fs1")),
+        ] {
+            let (hs, _st) = start(base_fake()).await;
+            let ctx = ctx_with(hs, &settings);
+            let drafts = DRAFTER.build(&task(), &ctx).await.unwrap();
+            assert!(drafts
+                .iter()
+                .all(|d| d.would_write.is_empty() && d.switch.is_none()));
+            let fs = find(&drafts, "fs");
+            let body = fs.body_text.clone().unwrap();
+            assert!(body.contains("fs1") && body.contains("fs2"), "{body}");
+            let who = fs.fields[0].proposed.clone().unwrap();
+            assert!(who.contains(chosen.unwrap_or("候補から人が選ぶ")), "{who}");
+            assert!(fs.warnings.iter().any(|w| w.contains("担当も変えません")));
+            assert_eq!(fs.sources[0].url.as_deref(), Some(LIST_URL));
+        }
     }
 
     /// 使うのは取引と関連だけ (検索は使わない)
@@ -1039,6 +889,30 @@ mod tests {
         }
     }
 
+    /// 契約が続いている会社には案を出さない。終わった契約だけなら出す
+    #[tokio::test]
+    async fn 同じ会社の契約が続いていれば再契約の案を出さない() {
+        for (pipeline, stage, going) in [
+            ("21596025", "52016156", true),   // 定期1
+            ("21596025", "1049738304", true), // オプション
+            ("743961896", "1082007420", true),
+            ("21596025", "52016158", false),
+            ("21596025", "66848546", false),
+            ("743961896", "1082007429", false),
+            ("753186575", "1095387442", false),
+        ] {
+            let mut fake = base_fake();
+            fake.other_deals[0]["properties"]["pipeline"] = json!(pipeline);
+            fake.other_deals[0]["properties"]["dealstage"] = json!(stage);
+            let (hs, _st) = start(fake).await;
+            let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+            assert_eq!(drafts.len() == 1, going, "{pipeline} {stage}");
+            if going {
+                assert!(drafts[0].warnings[0].contains("契約が続いている"));
+            }
+        }
+    }
+
     /// 担当者ブロックの疑いなら案は出し、確かめるよう書く。closedwon はパイプラインも見る
     #[tokio::test]
     async fn 担当者ブロックの疑いは案に書いて外さない() {
@@ -1053,7 +927,7 @@ mod tests {
             fake.other_deals[0]["properties"]["dealstage"] = json!(stage);
             let (hs, _st) = start(fake).await;
             let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
-            for id in ["sheet", "owner"] {
+            for id in ["sheet", "fs"] {
                 let w = &find(&drafts, id).warnings;
                 let found = w.iter().any(|w| {
                     w.contains("担当者ブロックの疑いの取引があります。かける前に確かめてください")
