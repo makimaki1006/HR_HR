@@ -3,11 +3,11 @@
 //! `FLOW_ENABLED=1` かつ `FLOW_MAEKAKU_SLACK=auto` のときだけ動く。どちらかが違えば HubSpot を 1 回も読まない。
 //!
 //! - 対象: BPO のアポ日確定にいて、商談予定日が翌営業日の取引 (HSA の `maekaku_check.py` と同じ)。
-//!   予定日が空・読めない・過ぎたままの取引は、件数だけを添える
+//!   予定日が空・読めない・過ぎたまま・その前の休みの日の取引は、件数だけを添える
 //! - 時刻: 設定 `maekaku.slack_time` (既定 08:00)。再起動などで過ぎても 2 時間以内なら送る
 //! - 1 日 1 通: 送る前に `flow_actions` の行を取る ([`actions::once_auto`])。届いたか分からないときは送り直さない
-//! - 失敗は 10 分あけて 3 回まで。3 回とも HubSpot を読めなければ「作れませんでした」と 1 通送る
-//!   (「対象なし」と読ませない)
+//! - 失敗は 10 分あけて 3 回まで。3 回目か、送る時間の最後の回でも HubSpot を読めなければ「作れませんでした」と
+//!   1 通送る (「対象なし」と読ませない)
 //! - 1 つの取引の通話だけ読めないときは、その取引を「確かめられない」の行にして続ける
 
 use std::time::Duration as StdDuration;
@@ -47,6 +47,13 @@ fn minutes_of(s: &str) -> Option<i64> {
 fn due(now: DateTime<FixedOffset>, at: i64, cal: &BusinessCalendar) -> bool {
     let m = chrono::Timelike::num_seconds_from_midnight(&now) as i64 / 60;
     cal.is_business_day(now.date_naive()) && (at..at + CATCH_UP_MINUTES).contains(&m)
+}
+
+/// 次にやり直すころには、送る時間が終わっているか
+fn last_slot(now: DateTime<FixedOffset>, at: i64) -> bool {
+    let m = chrono::Timelike::num_seconds_from_midnight(&now) as i64 / 60;
+    // 周回の間隔の分だけ遅れることがある
+    m + RETRY_MINUTES + TICK.as_secs() as i64 / 60 >= at + CATCH_UP_MINUTES
 }
 
 /// 今日の試し方 (プロセス内だけ。一度だけ送る記録は監査 DB にある)
@@ -133,7 +140,8 @@ async fn tick(
         return;
     }
     let _task = crate::mem_watch::task("flow.maekaku_morning");
-    match send_today(&ctx, audit, &cal, today.tries >= ATTEMPTS).await {
+    let last_try = today.tries >= ATTEMPTS || last_slot(now, at);
+    match send_today(&ctx, audit, &cal, last_try).await {
         Ok(done) => today.done = done,
         Err(e) => tracing::warn!(error = %e, tries = today.tries, "前確のまとめ: 送れませんでした"),
     }
@@ -219,11 +227,13 @@ async fn post(api: &str, token: &str, channel: &str, text: &str) -> SendOutcome 
     }
 }
 
-/// アポ日確定にいる取引を全部読む (ID の順に続きを読む)
+/// アポ日確定にいる取引を全部読む (ID の順に続きを読む)。
+/// 途中のページが少なく返ることがあるので、0 件のページが返るまで続け、最初の `total` に足りなければ失敗にする
 async fn read_deals(hs: &HubSpotClient) -> Result<Vec<HubSpotRecord>, DraftError> {
     let entered = maekaku::entered_prop();
     let mut out: Vec<HubSpotRecord> = Vec::new();
     let mut last = "0".to_string();
+    let mut total: Option<u64> = None;
     for _ in 0..MAX_PAGES {
         let v = hs
             .search(
@@ -252,14 +262,25 @@ async fn read_deals(hs: &HubSpotClient) -> Result<Vec<HubSpotRecord>, DraftError
                     .collect::<Option<Vec<HubSpotRecord>>>()
             })
             .ok_or_else(|| DraftError("取引の検索の応答を読めませんでした".into()))?;
-        let n = rows.len();
-        if let Some(r) = rows.last() {
-            last = r.id.clone();
-        }
-        out.extend(rows);
-        if n < PAGE {
+        let all = match total {
+            Some(t) => t,
+            None => v
+                .get("total")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| DraftError("取引の検索の応答を読めませんでした".into()))?,
+        };
+        total = Some(all);
+        let Some(r) = rows.last() else {
+            if (out.len() as u64) < all {
+                return Err(DraftError(format!(
+                    "アポ日確定の取引 {all} 件のうち {} 件しか読めませんでした",
+                    out.len()
+                )));
+            }
             return Ok(out);
-        }
+        };
+        last = r.id.clone();
+        out.extend(rows);
     }
     Err(DraftError(
         "アポ日確定の取引が多すぎて、全部は読めませんでした".into(),
@@ -274,7 +295,7 @@ async fn compose(
 ) -> Result<String, DraftError> {
     let hs = ctx.hubspot()?;
     let today = ctx.now.date_naive();
-    let (mut undated, mut unreadable, mut stale) = (0, 0, 0);
+    let (mut undated, mut unreadable, mut stale, mut holiday) = (0, 0, 0, 0);
     let mut targets = Vec::new();
     for d in read_deals(hs).await? {
         let written = maekaku::DATE_PROPS
@@ -285,6 +306,8 @@ async fn compose(
             None => undated += 1,
             Some(m) if m < today => stale += 1,
             Some(m) if m == target => targets.push(d),
+            // 今日と翌営業日の間 (土日・祝日)
+            Some(m) if m > today && m < target => holiday += 1,
             Some(_) => {}
         }
     }
@@ -347,6 +370,11 @@ async fn compose(
     }
     let at = ctx.now.format("%Y-%m-%d %H:%M").to_string();
     let mut text = maekaku::summary_text(target, &lines, undated, stale, &at);
+    if holiday > 0 {
+        text.push_str(&format!(
+            "\nその前の休みの日に商談予定の取引が {holiday} 件あります。対象に入れていません（日付が正しいか確かめてください）"
+        ));
+    }
     if unreadable > 0 {
         text.push_str(&format!(
             "\n商談予定日を読めない取引が {unreadable} 件あります。対象に入れていません"
@@ -378,6 +406,9 @@ mod tests {
         ] {
             assert_eq!(due(at(now), 8 * 60, &cal), want, "{now}");
         }
+        // 送る時間の最後の回 (次にやり直すころには時間が終わっている)
+        assert!(!last_slot(at("2026-12-15T09:40:00+09:00"), 8 * 60));
+        assert!(last_slot(at("2026-12-15T09:46:00+09:00"), 8 * 60));
         assert!((SLACK_TIME.check)(&json!("08:30")).is_ok());
         assert!((SLACK_TIME.check)(&json!("朝")).is_err());
     }
@@ -424,10 +455,44 @@ mod tests {
         }])
     }
 
+    /// 検索の続き (ID の順)。1 回に `page` 件まで返す
+    fn page_of(deals: &[Value], total: usize, page: usize, b: &Value) -> Value {
+        let after: u64 = b["filterGroups"][0]["filters"][1]["value"]
+            .as_str()
+            .and_then(|v| v.parse().ok())
+            .unwrap();
+        let rows: Vec<&Value> = deals
+            .iter()
+            .filter(|d| d["id"].as_str().unwrap().parse::<u64>().unwrap() > after)
+            .take(page)
+            .collect();
+        json!({"total": total, "results": rows})
+    }
+
+    #[tokio::test]
+    async fn 途中のページが少なくても最後まで読み_足りなければ失敗にする() {
+        let all: Vec<Value> = (1000..1201)
+            .map(|i| deal(&i.to_string(), "架空", "2026-12-16"))
+            .collect();
+        for (have, total, ok) in [(201, 201, true), (199, 201, false)] {
+            let rows = all[..have].to_vec();
+            let (base, seen) = spawn_fake(Arc::new(move |_: &str, _: &str, b: &Value| {
+                page_of(&rows, total, 150, b)
+            }))
+            .await;
+            let r = read_deals(&client(&base)).await;
+            assert_eq!(seen.lock().unwrap().len(), 3, "0 件のページまで読む");
+            match r {
+                Ok(v) => assert!(ok && v.len() == 201),
+                Err(e) => assert!(!ok && e.0.contains("201 件のうち 199 件"), "{}", e.0),
+            }
+        }
+    }
+
     async fn text_with(deals: Vec<Value>) -> Result<String, DraftError> {
         let (base, seen) = spawn_fake(Arc::new(
-            move |_m: &str, path: &str, _b: &Value| match path {
-                "/crm/v3/objects/deals/search" => json!({"total": deals.len(), "results": deals}),
+            move |_m: &str, path: &str, b: &Value| match path {
+                "/crm/v3/objects/deals/search" => page_of(&deals, deals.len(), 200, b),
                 "/crm/v3/owners/9" => json!({"id": "9", "lastName": "担当", "firstName": "一号"}),
                 "/crm/v4/associations/deals/calls/batch/read" => json!({"results": [
                     {"from": {"id": "12"}, "to": [{"toObjectId": "501"}]}
