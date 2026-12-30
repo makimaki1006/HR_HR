@@ -3205,6 +3205,76 @@ async fn failures_told_on_the_day_are_not_repeated() {
     );
 }
 
+/// 宛先の行を作れないまま終わった人 (10 時の記録の失敗・停止・宛先から外した) も、次の知らせと表に出す。
+/// 直す前は、オーナーの行に「まだ送っていない」と残っていても、どこにも出なかった。
+#[tokio::test]
+async fn recipients_without_a_row_are_told_in_the_next_message() {
+    let day = d(DAY);
+    // (名前, 次の平日の宛先, 宛先の設定が読めないか, 知らせの文, 表の文)
+    let failed = ("送れませんでした", "12/25 に送れなかった");
+    let removed = (
+        "送る前に宛先から外したため、送っていません",
+        "12/25 は送る前に宛先から外したため、送っていない",
+    );
+    let cases = [
+        ("行が無い", vec![(CS_A, Role::Cs)], false, failed),
+        ("外した", vec![], false, removed),
+        ("設定が読めない", vec![], true, failed),
+    ];
+    for (name, recipients, broken, (told, table)) in cases {
+        let (audit, _) = start_sqlite_audit().await;
+        let (api, sent) = slack(vec![accepted()]).await;
+        let mut w = worker_with(&audit, &api, staff_all(), &[(CS_A, Role::Cs)], false);
+        let mut unread = collected();
+        unread.consultants = None;
+        w.round(day, jst("2026-12-25T08:45"), unread).await;
+        // まだ送り直している間は入れない。10 時を過ぎたら、行が無くても入れる。
+        let table_at = |at: &str| {
+            let (audit, api) = (audit.clone(), api.clone());
+            let (recipients, at) = (recipients.clone(), jst(at));
+            async move {
+                let mut w = worker_with(&audit, &api, staff_all(), &recipients, false);
+                w.cfg.recipients_broken = broken;
+                missed_note(w.undelivered(d("2026-12-26"), at).await.unwrap())
+            }
+        };
+        let early = table_at("2026-12-25T09:59").await;
+        assert_eq!(early.0, u32::from(name == "外した"), "{name}");
+        let late = table_at("2026-12-25T10:00").await;
+        assert_eq!(late, (1, format!("{table}: {CS_A}")), "{name}");
+
+        // 10 時の記録が無いまま、次の平日になった。
+        let mut next = worker_with(&audit, &api, staff_all(), &recipients, false);
+        next.cfg.recipients_broken = broken;
+        let line = format!("⚠ 12/25 の知らせは、{told}: {CS_A}");
+        for (day, shown) in [("2026-12-28", true), ("2026-12-29", false)] {
+            next.round(d(day), jst(&format!("{day}T08:45")), collected())
+                .await;
+            let sent = sent.lock().unwrap();
+            let last = words(sent.last().unwrap());
+            assert_eq!(last.contains(&line), shown, "{name} {day} {last}");
+        }
+    }
+}
+
+/// 最初の回で送らないと決めた人は、行が無くても管理者の表に出す。その日の知らせに書いたので、次の日には重ねない。
+#[tokio::test]
+async fn recipients_skipped_on_the_day_are_in_the_table_too() {
+    let (audit, _) = start_sqlite_audit().await;
+    let (api, sent) = slack(vec![accepted()]).await;
+    let mut w = worker_with(&audit, &api, staff_all(), &[(CS_A, Role::Cs)], false);
+    w.cfg.recipients[0].can_view = false;
+    w.round(d(DAY), jst("2026-12-25T08:45"), collected()).await;
+    let at = jst("2026-12-25T08:46");
+    let missed = w.undelivered(d("2026-12-26"), at).await.unwrap();
+    let want = (1, format!("12/25 に送れなかった: {CS_A}"));
+    assert_eq!(missed_note(missed), want);
+    w.round(d("2026-12-28"), jst("2026-12-28T08:45"), collected())
+        .await;
+    let sent = sent.lock().unwrap();
+    assert!(!words(sent.last().unwrap()).contains("12/25 の知らせは"));
+}
+
 /// 昼に足した宛先は「送れなかった」としない。朝の宛先は、昼に再起動しても残す。
 #[tokio::test]
 async fn recipients_added_after_the_window_are_not_recorded_as_missed() {

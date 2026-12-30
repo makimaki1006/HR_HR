@@ -1467,11 +1467,11 @@ impl Worker {
         if !missed.is_empty() {
             let lines = by_day(missed)
                 .into_iter()
-                .map(|((on, unknown), to)| {
-                    let what = if unknown {
-                        "届いたか確かめられませんでした"
-                    } else {
-                        "送れませんでした"
+                .map(|((on, why), to)| {
+                    let what = match why {
+                        store::Why::Failed => "送れませんでした",
+                        store::Why::Unknown => "届いたか確かめられませんでした",
+                        store::Why::Removed => "送る前に宛先から外したため、送っていません",
                     };
                     format!(
                         "⚠ {} の知らせは、{what}: {}",
@@ -1493,12 +1493,24 @@ impl Worker {
 
     /// 最後にオーナーへ届いた日から `until` の前日までに、知らせが届かなかった宛先。
     /// 送ろうとして失敗した人・届いたか分からない人・送る時間のうちに送れなかった人の全部。
+    /// 行を作れないまま終わった人も入れる。ただし、まだ送り直している間 (その日の送る時間の終わりより前) は入れない。
     async fn undelivered(
         &self,
         until: NaiveDate,
         now: DateTime<Utc>,
     ) -> Result<Vec<store::Missed>, String> {
-        store::undelivered(&self.audit, &self.cfg.owner, until, now).await
+        // 宛先の設定を読めないときは、外したのかどうか分からない。
+        let known = !self.cfg.recipients_broken && !self.cfg.dry_run_broken;
+        let mut missed = store::undelivered(&self.audit, &self.cfg.owner, until, now).await?;
+        for m in missed.iter_mut().filter(|m| m.no_row && !m.told) {
+            if known && !self.cfg.recipients.iter().any(|r| r.email == m.to) {
+                m.why = store::Why::Removed;
+            }
+        }
+        missed.retain(|m| {
+            !m.no_row || m.told || m.why == store::Why::Removed || now >= self.end(m.day)
+        });
+        Ok(missed)
     }
 
     /// 1 人ぶんを作って送る。`Err` は、まだ送っていない (やり直してよい)。
@@ -1711,11 +1723,11 @@ impl Worker {
     }
 }
 
-/// 日と「届いたか分からない」かどうかごとに、宛先をまとめる。
-fn by_day(missed: Vec<store::Missed>) -> BTreeMap<(NaiveDate, bool), Vec<String>> {
+/// 日と理由ごとに、宛先をまとめる。
+fn by_day(missed: Vec<store::Missed>) -> BTreeMap<(NaiveDate, store::Why), Vec<String>> {
     let mut out: BTreeMap<_, Vec<String>> = BTreeMap::new();
     for m in missed {
-        out.entry((m.day, m.unknown)).or_default().push(m.to);
+        out.entry((m.day, m.why)).or_default().push(m.to);
     }
     out
 }
@@ -1725,13 +1737,13 @@ fn missed_note(missed: Vec<store::Missed>) -> (u32, String) {
     let people = missed.len() as u32;
     let note: Vec<String> = by_day(missed)
         .into_iter()
-        .map(|((on, unknown), to)| {
-            let what = if unknown {
-                "届いたか分からない"
-            } else {
-                "送れなかった"
+        .map(|((on, why), to)| {
+            let what = match why {
+                store::Why::Failed => "に送れなかった",
+                store::Why::Unknown => "に届いたか分からない",
+                store::Why::Removed => "は送る前に宛先から外したため、送っていない",
             };
-            format!("{} に{what}: {}", message::md(on), to.join("・"))
+            format!("{} {what}: {}", message::md(on), to.join("・"))
         })
         .collect();
     (people, note.join("／"))
