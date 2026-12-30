@@ -310,6 +310,11 @@ impl Condition {
         )
     }
 
+    /// 同じ会社のほかの取引から「別の契約がある」を見分ける条件か (取引の多い会社では使わない。D134)
+    pub fn uses_other_contracts(&self) -> bool {
+        self.needs_company_deals() || matches!(self, Condition::NoNewerCompanyDeal)
+    }
+
     /// 始まりが決まる前に見られる (今いる所の) 条件か
     fn is_scope(&self) -> bool {
         matches!(
@@ -588,6 +593,10 @@ pub struct Rule {
     /// 例: 商談の日に商談メモが付いたら (J08b)、同じ取引の前日の確認 (J07) は消す
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub yield_to: Vec<String>,
+    /// 取引に結び付いた求人の公開の状態で、行の形を変える (D133。取引の決まりだけ)。
+    /// 求人を読めないときは今の形のまま出す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_listing: Option<LiveListingSpec>,
     /// 案件管理・CRM のページ (`/app/` で始める。`{id}` を取引・応募の ID に置き換える)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_url: Option<String>,
@@ -644,7 +653,37 @@ impl Rule {
     }
 }
 
+/// 公開中の求人がある取引での行の形 ([`Rule::live_listing`])
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveListingSpec {
+    /// 公開中の求人があれば、やることをこの文にする
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// 公開中の求人があれば、これから公開する求人 (公開中でも公開終了でもない求人) が残っている取引だけ出す
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_pending: bool,
+}
+
 impl FlowConfig {
+    /// 保存された表に、後から既定に足した `live_listing` が無い決まりの見出し (D133)。
+    /// 管理者がわざと外したのかは見分けられないので、値は足さずに知らせるだけにする
+    pub fn rules_without_live_listing(&self) -> Vec<&str> {
+        let default = Self::default_rules();
+        self.rules
+            .iter()
+            .filter(|r| {
+                r.enabled
+                    && r.live_listing.is_none()
+                    && default
+                        .rules
+                        .iter()
+                        .any(|d| d.id == r.id && d.live_listing.is_some())
+            })
+            .map(|r| r.label.as_str())
+            .collect()
+    }
+
     /// 既定の決まりの表
     pub fn default_rules() -> FlowConfig {
         serde_json::from_str(DEFAULT_RULES_JSON).expect("default_rules.json の形が正しい")
@@ -950,6 +989,18 @@ impl Rule {
                 e.push(p(format!(
                     "hide_when_recorded「{x}」は、取引に 1 つの record: の記録で書いてください"
                 )));
+            }
+        }
+        if let Some(l) = &self.live_listing {
+            let empty_action = l.action.as_ref().is_some_and(|a| a.trim().is_empty());
+            if self.object != ObjectKind::Deal
+                || empty_action
+                || (l.action.is_none() && !l.only_pending)
+            {
+                e.push(p(
+                    "live_listing は取引の決まりに、action (空でない文) か only_pending を書いてください"
+                        .into(),
+                ));
             }
         }
         if let Some(t) = &self.read_daily_at {

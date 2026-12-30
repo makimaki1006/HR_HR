@@ -15,9 +15,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, FixedOffset};
 use tokio::sync::Mutex;
 
-use super::detect::{
-    detect, jst, sort_tasks, BusinessCalendar, CompanyDeal, DetectCtx, FlowRecord, OwnerInfo,
-};
+use super::detect::{detect, jst, sort_tasks, BusinessCalendar, DetectCtx, FlowRecord, OwnerInfo};
 use super::external::{self, ExternalPromise, PhoneRead, PromiseRead};
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
@@ -27,7 +25,7 @@ use super::rules::{
 };
 use super::{FlowObjectType, FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
-use crate::hubspot::HubSpotClient;
+use crate::hubspot::{HubSpotClient, HubSpotError};
 
 /// パイプライン定義を読み直す間隔
 const PIPELINES_TTL: Duration = Duration::from_secs(6 * 3600);
@@ -41,6 +39,13 @@ const RANGE_TTL: Duration = Duration::from_secs(6 * 3600);
 pub const RANGE_PER_CYCLE: usize = 6;
 /// 1 周の Search の目安の上限 (仮)。担当ごとの件数 (J04) は周回の外で数えるので、この枠に入れない
 pub const CYCLE_SEARCH_BUDGET: u32 = 30;
+/// 1 周の裏の読み取りで、混んでいる (429) ときに延ばして待つ時間の合計 (仮。D136)。
+/// 起動の直後の混雑で 1 秒 × 2 回のやり直しが尽き、決まりが 1 周読めなかったことがあった。
+/// 普段の周回は 1 分ほどで、延ばす分を足しても 15 分の周回の間隔に収める
+pub const CYCLE_RATE_LIMIT_PATIENCE: Duration = Duration::from_secs(4 * 60);
+/// 範囲より前の件数を数える Search の、1 周の枠 (仮)。普段の枠 ([`CYCLE_SEARCH_BUDGET`]) とは別に持つ (D135)。
+/// 普段の周回だけで枠を使い切り、範囲より前の件数を 1 度も数えられないことがあったため
+pub const RANGE_SEARCH_BUDGET: u32 = 6;
 /// 担当ごとの件数を続けて数える時間の上限 (仮)。過ぎたらやめ、残りは次の周回のあとに数える (周回を止めない)
 const OWNER_COUNTS_LIMIT: Duration = Duration::from_secs(8 * 60);
 /// 設定を覚える時間
@@ -161,7 +166,7 @@ struct Inner {
     /// 求人ごとの記録が、対象の求人の全部にそろっている取引 (最後に読めたもの)
     complete_listings: HashSet<String>,
     /// 同じ会社のほかの取引 (取引ID → 一覧。確かめられなければ None)。キャンセル・次の契約を見る決まりが使う
-    company_deals: HashMap<String, (Option<Arc<Vec<CompanyDeal>>>, DateTime<FixedOffset>)>,
+    company_deals: HashMap<String, (read::DealCompanies, DateTime<FixedOffset>)>,
     /// 担当ごとの件数 (決まりID → 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻))
     owner_counts: HashMap<String, OwnerCounts>,
     /// 周回のあとで数える、担当ごとの件数 ([`FlowState::count_owners`])
@@ -579,6 +584,9 @@ impl FlowState {
         portal_id: &str,
     ) -> ReadStats {
         let _guard = self.cycle.lock().await;
+        // 裏の読み取りは、混んでいる (429) ときに長く待ってやり直す。延ばす待ちは 1 周で合計この時間まで (D136)
+        let patient = client.with_rate_limit_patience(CYCLE_RATE_LIMIT_PATIENCE);
+        let client = &patient;
         let mut stats = ReadStats::default();
         let mut problems: Vec<String> = Vec::new();
         let mut failed = false;
@@ -605,6 +613,15 @@ impl FlowState {
         {
             problems.push(format!(
                 "「{label}」: 保存した決まりの表に期限の新しい欄が無いので、前から残っている分の期限が動かし始める日のままです（決まりの表に欄を足して保存し直すと直ります）"
+            ));
+        }
+        for label in settings
+            .config
+            .iter()
+            .flat_map(FlowConfig::rules_without_live_listing)
+        {
+            problems.push(format!(
+                "「{label}」: 保存した決まりの表に公開中の求人を見る新しい欄が無いので、公開中の求人がある取引も今までの形で出しています（決まりの表に欄を足して保存し直すと直ります）"
             ));
         }
         if settings.roles_unreadable {
@@ -824,13 +841,15 @@ impl FlowState {
             // 古い分を件数だけで出す決まり (J21) を先に数える
             stale_range.sort_by_key(|r| r.rule.old_as_count.is_none());
             stale_range.truncate(RANGE_PER_CYCLE);
+            // 普段の枠とは別の、1 周 RANGE_SEARCH_BUDGET 回の枠で数える (足りなければ次の周回で)
+            let mut range_used = 0u32;
             for rule in stale_range {
-                // 1 周 CYCLE_SEARCH_BUDGET 回の枠の残りで数える (足りなければ次の周回で)
                 let need = read::plan(rule, p, today, &cal, cfg.lookback_days, true)
                     .map_or(0, |x| x.searches.len()) as u32;
-                if stats.searches + need > CYCLE_SEARCH_BUDGET {
+                if range_used + need > RANGE_SEARCH_BUDGET {
                     break;
                 }
+                range_used += need;
                 let mut s = ReadStats::default();
                 match read::count_out_of_range(
                     client,
@@ -849,11 +868,17 @@ impl FlowState {
                     Ok(None) => {
                         inner.range.remove(&rule.rule.id);
                     }
-                    // 数えられなければ前の値を残し、次の周回で数え直す
+                    // 数えられなければ前の値を残し、次の周回で数え直す。混んでいる (429) ときは、この周回の残りも数えない
                     Err(e) => {
-                        tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 範囲より前の件数を数えられませんでした")
+                        tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 範囲より前の件数を数えられませんでした");
+                        if matches!(e, HubSpotError::RateLimited | HubSpotError::Busy) {
+                            s.range_searches = s.searches;
+                            stats.add(s);
+                            break;
+                        }
                     }
                 }
+                s.range_searches = s.searches;
                 stats.add(s);
             }
         }
@@ -999,7 +1024,7 @@ impl FlowState {
                             error_kind = e.error_kind(),
                             "flow: 同じ会社の取引を読めませんでした"
                         );
-                        problems.push("同じ会社の取引を読めなかったので、キャンセルは前の結果か確かめずに、次の契約は確かめられた分だけで出しています".to_string());
+                        problems.push("同じ会社の取引を読めなかったので、前に確かめた結果で出しています。まだ確かめていない取引は出さず、次の周回で確かめます".to_string());
                     }
                 }
                 stats.add(s);
@@ -1183,8 +1208,26 @@ impl FlowState {
                 }
             }
             if rule.uses_company_deals() {
-                for r in Arc::make_mut(&mut records) {
-                    r.company_deals = inner.company_deals.get(&r.id).and_then(|(d, _)| d.clone());
+                // 一度も確かめられていない取引は出さない (確かめずに出すと、キャンセル・次の契約のある取引まで出る。D136)
+                let list = Arc::make_mut(&mut records);
+                let before = list.len();
+                list.retain(|r| inner.company_deals.contains_key(&r.id));
+                if list.len() < before {
+                    problems.push(format!(
+                        "「{}」: 同じ会社の取引をまだ確かめられていない取引が {} 件あります（やることには出していません。次の周回で確かめます）",
+                        rule.rule.label,
+                        before - list.len()
+                    ));
+                }
+                for r in list.iter_mut() {
+                    let Some((d, _)) = inner.company_deals.get(&r.id) else {
+                        continue;
+                    };
+                    r.company_deals = d.deals.clone();
+                    if d.many {
+                        r.props
+                            .insert(super::detect::MANY_COMPANY_DEALS.into(), "yes".into());
+                    }
                 }
             }
             if rule.rule.kind != RuleKind::Calendar && rec.is_none() {

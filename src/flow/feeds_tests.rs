@@ -95,6 +95,36 @@ fn 週の回は金曜_休みならその後の営業日() {
     }
 }
 
+#[test]
+fn 七日に平日の休みが2日以上ある回は出さず_次の回を知らせる() {
+    // 架空の祝日 (月曜) を 1 日足す
+    let yearly = [(12, 29), (12, 30), (12, 31), (1, 1), (1, 2), (1, 3)];
+    let c = BusinessCalendar::new([day("2027-07-19")].into(), yearly.into());
+    let works: Result<Works, String> = Err("読めません".into());
+    // 1/4 の回は 12/29〜1/4 を見る (平日の休みが 4 日)。1/5〜1/7 も同じ回
+    for today in ["2027-01-04", "2027-01-06"] {
+        let (rows, notes) = quiet_week(&works, day(today), &c).unwrap();
+        assert!(rows.is_empty(), "{today}");
+        assert_eq!(
+            notes,
+            ["01/04 の回は、見る 7 日に平日の休みが 4 日あるので出していません。休みをはさむため、次は 01/08 に出します"],
+            "{today}"
+        );
+    }
+    // 1/8 の回は普段どおり計算する (ここでは控えが読めないので、その失敗がそのまま返る)
+    assert_eq!(
+        quiet_week(&works, day("2027-01-08"), &c),
+        Err("読めません".into())
+    );
+    // 平日の祝日が 1 日だけの週も普段どおり
+    assert_eq!(weekday_holidays(day("2027-07-23"), &c), 1);
+    assert_eq!(
+        quiet_week(&works, day("2027-07-23"), &c),
+        Err("読めません".into())
+    );
+    assert_eq!(QUIET_SKIP_HOLIDAYS, 2);
+}
+
 fn deal(id: &str) -> FeedDeal {
     FeedDeal {
         id: id.into(),

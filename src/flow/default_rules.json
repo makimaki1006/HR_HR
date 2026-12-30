@@ -1189,7 +1189,7 @@
   },
   {
    "id": "J20b",
-   "note": "3-5（仮）。運用MTG実施済の取引で、掲載前の確認の記録が、公開終了でない求人の全部にそろっていない。そろったら消える。J20（掲載する）より先の期限",
+   "note": "3-5（仮）。運用MTG実施済の取引で、掲載前の確認の記録が、公開終了でない求人の全部にそろっていない。そろったら消える。J20（掲載する）より先の期限。公開中の求人がある取引は、これから公開する求人が残っているときだけ出す (D133)",
    "label": "掲載前の確認",
    "step_from": "初回 MTG が済んだ",
    "action": "掲載する前に求人を確認し、確認の記録を入れる",
@@ -1214,11 +1214,14 @@
      "owner_property": "consultant"
     }
    ],
-   "app_url": "/app/job-copy?deal={id}"
+   "app_url": "/app/job-copy?deal={id}",
+   "live_listing": {
+    "only_pending": true
+   }
   },
   {
    "id": "J20",
-   "note": "R10（仮）。仕様の「運用MTG実施後」は HubSpot の「運用MTG実施済」",
+   "note": "R10（仮）。仕様の「運用MTG実施後」は HubSpot の「運用MTG実施済」。公開中の求人がある取引は、やることを「ステージを進める」にする (D133)",
    "label": "求人を掲載する",
    "step_from": "初回 MTG が済んだ",
    "action": "求人の初稿・レビューを済ませて掲載する",
@@ -1237,7 +1240,10 @@
      "owner_property": "consultant"
     }
    ],
-   "app_url": "/app/job-copy?deal={id}"
+   "app_url": "/app/job-copy?deal={id}",
+   "live_listing": {
+    "action": "もう公開中の求人があります。残りが無ければ、掲載中のステージへ進める"
+   }
   },
   {
    "id": "J21",

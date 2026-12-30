@@ -33,6 +33,14 @@ struct Fake {
     totals: Vec<(String, u64)>,
     /// 項目の一覧から外す項目 (HubSpot に無い項目)
     missing_props: Vec<String>,
+    /// 関連 ((元の種類, 先の種類, 元の ID) → 先の ID)。無い ID は「関連が無い」と答える
+    links: Vec<((String, String, String), Vec<i64>)>,
+    /// パスにこの文字がある関連の読み取りは 500
+    fail_links: Option<String>,
+    /// batch read (オブジェクト) が返す記録 ((種類, ID) → 項目)
+    objects: Vec<((String, String), Value)>,
+    /// Search の本文にこの文字があれば 429
+    rate_limited: Option<String>,
 }
 
 /// 偽の HubSpot の項目の一覧: 決まりの表が使う項目全部 (`missing` を除く)
@@ -118,6 +126,12 @@ async fn fake(State(st): State<Shared>, req: Request<Body>) -> Response {
             if f.fail.as_ref().is_some_and(|n| body.contains(n.as_str())) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
             }
+            if f.rate_limited
+                .as_ref()
+                .is_some_and(|n| body.contains(n.as_str()))
+            {
+                return (StatusCode::TOO_MANY_REQUESTS, "slow down").into_response();
+            }
             let b: Value = serde_json::from_str(&body).unwrap();
             if f.big_wider_than.is_some_and(|w| window_width(&b) > w) {
                 return Json(json!({"total": 20_000, "results": []})).into_response();
@@ -136,7 +150,49 @@ async fn fake(State(st): State<Shared>, req: Request<Body>) -> Response {
                 .unwrap_or(rs.len() as u64);
             json!({"total": total, "results": rs})
         }
-        p if p.ends_with("/batch/read") => json!({"results": []}),
+        p if p.starts_with("/crm/v4/associations/") => {
+            if f.fail_links
+                .as_ref()
+                .is_some_and(|n| p.contains(n.as_str()))
+            {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
+            }
+            let parts: Vec<&str> = p.split('/').collect();
+            let (from, to) = (parts[4].to_string(), parts[5].to_string());
+            let b: Value = serde_json::from_str(&body).unwrap();
+            let ids: Vec<String> = (b["inputs"].as_array().into_iter().flatten())
+                .filter_map(|i| i["id"].as_str().map(str::to_string))
+                .collect();
+            let mut results = Vec::new();
+            let mut none = Vec::new();
+            for id in ids {
+                let key = (from.clone(), to.clone(), id.clone());
+                match f.links.iter().find(|(k, _)| *k == key) {
+                    Some((_, tos)) => results.push(json!({
+                        "from": {"id": id},
+                        "to": tos.iter().map(|t| json!({"toObjectId": t})).collect::<Vec<_>>()
+                    })),
+                    None => none.push(id),
+                }
+            }
+            json!({"results": results, "errors": [{
+                "subCategory": "crm.associations.NO_ASSOCIATIONS_FOUND",
+                "context": {"fromObjectId": none}
+            }]})
+        }
+        p if p.ends_with("/batch/read") => {
+            let object = p.split('/').nth(4).unwrap_or("").to_string();
+            let b: Value = serde_json::from_str(&body).unwrap();
+            let rs: Vec<Value> = (b["inputs"].as_array().into_iter().flatten())
+                .filter_map(|i| i["id"].as_str())
+                .filter_map(|id| {
+                    (f.objects.iter())
+                        .find(|((o, i), _)| *o == object && i == id)
+                        .map(|(_, props)| json!({"id": id, "properties": props}))
+                })
+                .collect();
+            json!({"results": rs})
+        }
         _ => panic!("想定外: {method} {path}"),
     };
     Json(v).into_response()
@@ -261,6 +317,7 @@ async fn 周回1回のsearchの回数を数える() {
     // 15 分おきに 4 時間ぶん回す
     let start = at(NOW);
     let mut per_cycle = Vec::new();
+    let mut ranges = Vec::new();
     let mut others = Vec::new();
     for i in 0..17 {
         let before = searches(&st);
@@ -274,6 +331,7 @@ async fn 周回1回のsearchの回数を数える() {
             .await;
         assert_eq!(s.searches as usize, searches(&st) - before);
         per_cycle.push(s.searches);
+        ranges.push(s.range_searches);
         others.push(s.other_calls);
     }
     // 決まりの Search (担当ごとの件数の決まり J04 は除く)
@@ -291,19 +349,274 @@ async fn 周回1回のsearchの回数を数える() {
             .sum::<usize>()
     };
     println!("flow: 決まりの Search {rules_only} 回 / 周回ごとの Search {per_cycle:?} / その他 {others:?}");
-    // どの周回も目安の上限 (30 回) 以内
+    // どの周回も、普段の分は目安の上限 (30 回) 以内、範囲より前の件数は別の枠 (6 回) 以内 (D135)
+    use super::worker::{CYCLE_SEARCH_BUDGET, RANGE_SEARCH_BUDGET};
     assert!(
         per_cycle
             .iter()
-            .all(|n| *n <= super::worker::CYCLE_SEARCH_BUDGET),
-        "{per_cycle:?}"
+            .zip(&ranges)
+            .all(|(n, r)| n - r <= CYCLE_SEARCH_BUDGET && *r <= RANGE_SEARCH_BUDGET),
+        "{per_cycle:?} / {ranges:?}"
     );
+    // 範囲より前の件数も数えられている (普段の分で枠を使い切っても数える)
+    assert!(ranges.iter().any(|r| *r > 0), "{ranges:?}");
     // 1 周目は定義 2 回 + 項目の一覧 2 回 + 担当者 2 回。担当者は 30 分ごとに読み直す
     assert_eq!(others[0], 6);
     assert_eq!(others[2], 2);
     assert_eq!(others[1], 0);
-    // 60 分おきの決まり (J03・J11・J25) は別々の周回に分かれる: 2 時間目からは、どの周回も 30 回の山にならない
-    assert!(per_cycle[8..].iter().all(|n| *n < 30), "{per_cycle:?}");
+    // 60 分おきの決まり (J03・J11・J25) は別々の周回に分かれる: 2 時間目からは、どの周回も普段の分が 30 回の山にならない
+    assert!(
+        per_cycle[8..]
+            .iter()
+            .zip(&ranges[8..])
+            .all(|(n, r)| n - r < 30),
+        "{per_cycle:?} / {ranges:?}"
+    );
+}
+
+fn churned_deal(id: &str) -> Value {
+    json!({"id": id, "properties": {
+        "dealname": format!("架空取引{id}"), "pipeline": "21596025", "dealstage": "52016159",
+        "hs_v2_date_entered_current_stage": "2026-09-10T01:00:00Z"
+    }})
+}
+
+fn link(from: &str, to: &str, id: &str, tos: &[i64]) -> ((String, String, String), Vec<i64>) {
+    ((from.into(), to.into(), id.into()), tos.to_vec())
+}
+
+async fn only(rule: &str) -> Arc<FlowState> {
+    let flow = Arc::new(FlowState::new(true));
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = r.id == rule;
+    }
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    flow
+}
+
+/// D136: 同じ会社の取引を読めなければ、確かめずに出さない。読み取りごと失敗にし、次の周回 (15 分後) で読み直す。
+/// 一度出した行は、後の 1 回の失敗で消えない
+#[tokio::test]
+async fn j25は会社の取引を読めなければ確かめずに出さず_前に出した行は残す() {
+    let (client, st) = start_fake(Fake {
+        results: vec![("52016159".into(), churned_deal("94"))],
+        links: vec![
+            link("deals", "companies", "94", &[701]),
+            link("companies", "deals", "701", &[94, 95]),
+        ],
+        // 95 は解約より後に作られた取引
+        objects: vec![(
+            ("deals".into(), "95".into()),
+            json!({"createdate": "2026-10-01T00:00:00Z"}),
+        )],
+        fail_links: Some("deals/companies".into()),
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J25").await;
+    let rows = |t: chrono::DateTime<chrono::FixedOffset>| {
+        flow.response(t, |_| true)
+            .tasks
+            .iter()
+            .filter(|t| t.junction == "J25")
+            .count()
+    };
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    assert_eq!(rows(t0), 0, "確かめずに出さない");
+    // 15 分後 (60 分おきの決まりでも、失敗した決まりは次の周回で読み直す): 新しい取引があるので出ない
+    st.lock().unwrap().fail_links = None;
+    let t1 = t0 + chrono::Duration::minutes(15);
+    flow.run_cycle(&client, None, t1, "1234").await;
+    assert_eq!(rows(t1), 0);
+    // 新しい取引が別の会社に移った: 出る
+    {
+        let mut f = st.lock().unwrap();
+        f.links = vec![
+            link("deals", "companies", "94", &[701]),
+            link("companies", "deals", "701", &[94]),
+        ];
+    }
+    let t2 = t1 + chrono::Duration::minutes(61);
+    flow.run_cycle(&client, None, t2, "1234").await;
+    assert_eq!(rows(t2), 1);
+    // 次の読み直しで会社の取引を読めない: 前に出した行を残す
+    st.lock().unwrap().fail_links = Some("deals/companies".into());
+    let t3 = t2 + chrono::Duration::minutes(61);
+    flow.run_cycle(&client, None, t3, "1234").await;
+    assert_eq!(rows(t3), 1);
+    let r = flow.response(t3, |_| true);
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("HubSpot を読めなかったので、前に読めた結果を出しています")),
+        "{:?}",
+        r.problems
+    );
+}
+
+/// D134: 取引が 100 件以上付いた会社では、同じ会社の新しい取引で消さず、注意を添えて出す
+#[tokio::test]
+async fn j25は取引の多い会社では新しい取引で消さず注意を添える() {
+    let mut deals: Vec<i64> = vec![94, 95];
+    deals.extend(1000..1098);
+    assert_eq!(deals.len(), super::detect::COMPANY_DEALS_LIMIT);
+    let (client, st) = start_fake(Fake {
+        results: vec![("52016159".into(), churned_deal("94"))],
+        links: vec![
+            link("deals", "companies", "94", &[701]),
+            link("companies", "deals", "701", &deals),
+        ],
+        objects: vec![(
+            ("deals".into(), "95".into()),
+            json!({"createdate": "2026-10-01T00:00:00Z"}),
+        )],
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J25").await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |_| true);
+    let t: Vec<_> = r.tasks.iter().filter(|t| t.junction == "J25").collect();
+    assert_eq!(t.len(), 1, "{:?}", r.problems);
+    assert!(
+        t[0].action.contains(super::detect::MANY_COMPANY_DEALS_NOTE),
+        "{}",
+        t[0].action
+    );
+    // 取引の多い会社の取引は読まない
+    assert!(!st
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .any(|(_, p, _)| p == "/crm/v3/objects/deals/batch/read"));
+}
+
+/// D134: 同じ会社の取引 (キャンセル・次の契約) も、取引の多い会社では見分けに使わない
+#[tokio::test]
+async fn 同じ会社の取引は取引の多い会社では読まずに印を付ける() {
+    let mut deals: Vec<i64> = vec![1];
+    deals.extend(1000..1099);
+    let (client, st) = start_fake(Fake {
+        links: vec![
+            link("deals", "companies", "1", &[701]),
+            link("deals", "companies", "2", &[702]),
+            link("companies", "deals", "701", &deals),
+            link("companies", "deals", "702", &[2, 21]),
+        ],
+        objects: vec![(
+            ("deals".into(), "21".into()),
+            json!({"pipeline": "21596025"}),
+        )],
+        ..Default::default()
+    })
+    .await;
+    let ids = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let mut stats = Default::default();
+    let got = super::read::company_deals(&client, &ids(&["1", "2"]), &mut stats)
+        .await
+        .unwrap();
+    assert!(got["1"].many && got["1"].deals.is_none());
+    assert!(!got["2"].many);
+    assert_eq!(got["2"].deals.as_ref().map(|d| d.len()), Some(1));
+    let read: Vec<String> = (st.lock().unwrap().requests.iter())
+        .filter(|(_, p, _)| p == "/crm/v3/objects/deals/batch/read")
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert!(read.iter().all(|b| !b.contains("\"1000\"")), "{read:?}");
+}
+
+/// D133: J20 は結び付いた求人の公開の状態を読み、公開中の求人があれば「ステージを進める」にする。
+/// 求人を読めなければ今の形のまま出し、画面に知らせる
+#[tokio::test]
+async fn j20は公開中の求人を読み_読めなければ今の形で出す() {
+    let deal = json!({"id": "92", "properties": {
+        "dealname": "架空取引92", "pipeline": "21596025", "dealstage": "52016154",
+        "hs_v2_date_entered_current_stage": "2026-12-10T01:00:00Z", "consultant": "201"
+    }});
+    let listing = |id: &str, status: &str| {
+        (
+            ("0-420".to_string(), id.to_string()),
+            json!({"kyuujin_status": status}),
+        )
+    };
+    let (client, st) = start_fake(Fake {
+        results: vec![("52016154".into(), deal)],
+        links: vec![link("deals", "0-420", "92", &[11, 12])],
+        objects: vec![listing("11", "公開中"), listing("12", "公開終了")],
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J20").await;
+    let action = |t: chrono::DateTime<chrono::FixedOffset>| {
+        let r = flow.response(t, |_| true);
+        let a: Vec<String> = r.tasks.iter().map(|t| t.action.clone()).collect();
+        (a, r.problems)
+    };
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    let (a, _) = action(t0);
+    assert_eq!(a.len(), 1);
+    assert!(a[0].contains("掲載中のステージへ進める"), "{a:?}");
+    // 求人を読めない: 今の形のまま出す
+    st.lock().unwrap().fail_links = Some("deals/0-420".into());
+    let t1 = t0 + chrono::Duration::minutes(15);
+    flow.run_cycle(&client, None, t1, "1234").await;
+    let (a, problems) = action(t1);
+    assert_eq!(a, ["求人の初稿・レビューを済ませて掲載する"]);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("求人の公開の状態を読めなかった")),
+        "{problems:?}"
+    );
+}
+
+/// D135: 普段の周回で Search の目安の上限 (30 回) を使い切っても、範囲より前の件数は別の枠 (1 周 6 回) で数える。
+/// 混んでいる (429) ときは、その周回の残りを数えない
+#[tokio::test]
+async fn 範囲より前の件数は普段とは別の枠で数え_429ならその周回の残りを数えない() {
+    use super::worker::{CYCLE_SEARCH_BUDGET, RANGE_SEARCH_BUDGET};
+    // 窓の広い Search は total を 20,000 にして割らせ、普段の周回の Search を増やす
+    let (client, st) = start_fake(Fake {
+        big_wider_than: Some(20 * 24 * 3600 * 1000),
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    let s = flow.run_cycle(&client, None, at(NOW), "1234").await;
+    assert!(
+        s.searches - s.range_searches > CYCLE_SEARCH_BUDGET,
+        "普段の分が上限を超える見本にする: {s:?}"
+    );
+    assert!(
+        (1..=RANGE_SEARCH_BUDGET).contains(&s.range_searches),
+        "{s:?}"
+    );
+    // 429: 数え始めた 1 回目で止め、残りの決まりは次の周回に回す
+    let (client, st2) = start_fake(Fake {
+        rate_limited: Some("\"limit\":1}".into()),
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    let s = flow.run_cycle(&client, None, at(NOW), "1234").await;
+    assert_eq!(s.range_searches, 1, "{s:?}");
+    let limited = st2
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(_, _, b)| b.contains("\"limit\":1}"))
+        .count();
+    assert_eq!(limited, 1);
+    drop(st);
 }
 
 /// 応募の報告 (J21b) は HubSpot を読まず、渡された記録で出す。読めない間は理由を出し、1 時間で出すのをやめる
@@ -1301,10 +1614,15 @@ async fn 全部の決まりを動かしても_起動した直後の1周の検索
         .filter(|(_, p, _)| p.ends_with("/search"))
         .count() as u32;
     assert_eq!(stats.searches, searches);
+    // 普段の分は目安の上限以内、範囲より前の件数は別の枠以内 (D135)。合計の上限は 2 つの和
+    use super::worker::{CYCLE_SEARCH_BUDGET, RANGE_SEARCH_BUDGET};
     assert!(
-        searches <= super::worker::CYCLE_SEARCH_BUDGET,
-        "1 周の Search が {searches} 回"
+        searches - stats.range_searches <= CYCLE_SEARCH_BUDGET
+            && stats.range_searches <= RANGE_SEARCH_BUDGET,
+        "1 周の Search が {searches} 回 (範囲より前の件数 {} 回)",
+        stats.range_searches
     );
+    assert!(searches <= CYCLE_SEARCH_BUDGET + RANGE_SEARCH_BUDGET);
 }
 
 /// 求人の結び付きと状態だけを返す偽の HubSpot
@@ -1398,14 +1716,16 @@ async fn 同じ会社の取引は_全部読めたものだけ確かめたとみ�
         .await
         .unwrap();
     let others: Vec<&str> = got["1"]
+        .deals
         .as_ref()
         .expect("全部読めた")
         .iter()
         .map(|d| d.id.as_str())
         .collect();
     assert_eq!(others, ["11"]);
-    assert!(got["2"].is_none());
-    assert!(got["3"].is_none());
+    assert!(got["2"].deals.is_none());
+    assert!(got["3"].deals.is_none());
+    assert!(!got["1"].many && !got["2"].many && !got["3"].many);
     assert_eq!(stats.searches, 0);
     // 関連の読み取りの失敗は、呼んだ側が次の周回でやり直す
     assert!(

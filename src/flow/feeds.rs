@@ -338,9 +338,45 @@ fn weekly_day(today: NaiveDate, cal: &BusinessCalendar) -> NaiveDate {
     friday
 }
 
+/// 週の回が見る 7 日 (回の日まで) に平日の休みがこの日数以上あれば、その回は出さず次の回に回す (D137。仮)。
+/// 年末年始などは、休みで応募が無いだけの案件が混ざるため
+pub const QUIET_SKIP_HOLIDAYS: usize = 2;
+
+/// 回の日 `on` までの 7 日のうち、平日 (月〜金) で営業日でない日の数
+fn weekday_holidays(on: NaiveDate, cal: &BusinessCalendar) -> usize {
+    (0..7)
+        .map(|i| on - chrono::Duration::days(i))
+        .filter(|d| d.weekday().num_days_from_monday() < 5 && !cal.is_business_day(*d))
+        .count()
+}
+
+/// `on` の次の週の回のうち、休みで飛ばさない最初の回
+fn next_quiet_day(on: NaiveDate, cal: &BusinessCalendar) -> NaiveDate {
+    let back = (on.weekday().num_days_from_monday() + 7 - Weekday::Fri.num_days_from_monday()) % 7;
+    let mut friday = on - chrono::Duration::days(back as i64);
+    let mut next = on;
+    for _ in 0..8 {
+        friday += chrono::Duration::days(7);
+        next = cal.on_or_after(friday);
+        if weekday_holidays(next, cal) < QUIET_SKIP_HOLIDAYS {
+            break;
+        }
+    }
+    next
+}
+
 fn quiet_week(works: &Result<Works, String>, today: NaiveDate, cal: &BusinessCalendar) -> Fed {
-    let w = works.as_ref().map_err(String::clone)?;
     let on = weekly_day(today, cal);
+    let holidays = weekday_holidays(on, cal);
+    if holidays >= QUIET_SKIP_HOLIDAYS {
+        let notes = vec![format!(
+            "{} の回は、見る 7 日に平日の休みが {holidays} 日あるので出していません。休みをはさむため、次は {} に出します",
+            on.format("%m/%d"),
+            next_quiet_day(on, cal).format("%m/%d")
+        )];
+        return Ok((Vec::new(), notes));
+    }
+    let w = works.as_ref().map_err(String::clone)?;
     let unknown = "掲載中の求人の応募が 7 日無いかを確かめられない";
     found(w, w.quiet_week(on, today), unknown, |d, on| {
         let title = format!(
