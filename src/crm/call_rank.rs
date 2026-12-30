@@ -64,6 +64,10 @@ const RETRIES: u32 = 6;
 const MARKS_PAGE: usize = 2_000;
 /// 取引の項目の読み直しを覚えておく件数の上限 (超えたら全部捨てる)
 const DEAL_INFO_MAX: usize = 200_000;
+/// 作り直しに失敗したとき、やり直す回数の上限
+const REBUILD_ATTEMPTS: u32 = 6;
+/// 作り直しのやり直しまでの待ち (秒)
+const REBUILD_RETRY_SECS: u64 = 600;
 
 // ---------------------------------------------------------------------------
 // 設定
@@ -1229,19 +1233,38 @@ pub fn spawn_worker(state: Arc<AppState>) {
     );
     tokio::spawn(async move {
         loop {
-            {
-                // 起動直後の重い処理は順番待ちにする
-                let _turn = crate::startup_queue::turn("call_rank.build").await;
-                let _task = crate::mem_watch::task("call_rank.build");
-                match rebuild(&client, &audit, &cfg, Utc::now()).await {
-                    Ok(s) => tracing::info!(
-                        dials = s.dials,
-                        contacts = s.contacts,
-                        cells = s.cells,
-                        industries = s.industries,
-                        "[call rank] 点の表を作り直した"
-                    ),
-                    Err(e) => tracing::warn!(error = %e, "[call rank] 点の表を作れなかった"),
+            let mut attempt = 1u32;
+            loop {
+                let result = {
+                    // 起動直後の重い処理は順番待ちにする (最初の 1 回だけ。やり直しで順番を持たない)
+                    let _turn = if attempt == 1 {
+                        crate::startup_queue::turn("call_rank.build").await
+                    } else {
+                        None
+                    };
+                    let _task = crate::mem_watch::task("call_rank.build");
+                    rebuild(&client, &audit, &cfg, Utc::now()).await
+                };
+                match result {
+                    Ok(s) => {
+                        tracing::info!(
+                            dials = s.dials,
+                            contacts = s.contacts,
+                            cells = s.cells,
+                            industries = s.industries,
+                            "[call rank] 点の表を作り直した"
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, attempt, "[call rank] 点の表を作れなかった");
+                        if attempt >= REBUILD_ATTEMPTS {
+                            break;
+                        }
+                        attempt += 1;
+                        // 1 回の失敗で朝が終わるのを避ける (10 分おきに最大 6 回)
+                        tokio::time::sleep(Duration::from_secs(REBUILD_RETRY_SECS)).await;
+                    }
                 }
             }
             tokio::time::sleep(until_next_rebuild(Utc::now(), cfg.rebuild_hour_jst)).await;
