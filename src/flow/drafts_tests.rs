@@ -817,6 +817,15 @@ async fn 記録の形が違えば断る() {
         ("7001", "prepublish_ok", "", "2026-12-16"),
         ("7001", "nothing", "", "2026-12-16"),
         ("abc", "first_mtg_date", "", "2026-12-16"),
+        ("7001", "first_mtg_at", "", "2026-12-16"),
+        ("7001", "first_mtg_at", "", "2026-12-16T25:00"),
+        ("7001", "cancel_approval", "", "承認した"),
+        (
+            "7001",
+            "cancel_approval",
+            "",
+            r#"{"approver":"架空","approved_on":"2026-12-16","reason":" "}"#,
+        ),
     ] {
         let r = records::save(&audit, deal, kind, sub, value, None, &who).await;
         assert!(

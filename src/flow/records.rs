@@ -21,26 +21,75 @@ pub const FIRST_MTG_DATE: &str = "first_mtg_date";
 /// 掲載前の確認をした日 (取引 + 求人ごと、`YYYY-MM-DD`)
 pub const PREPUBLISH_OK: &str = "prepublish_ok";
 
+/// 初回 MTG の開始日時 (取引に 1 つ、日本時間の `YYYY-MM-DDTHH:MM`)。会議と案内の文を作るもと。
+/// [`FIRST_MTG_DATE`] を入れると案内の「やること」が消えるので、日時だけを先に持てるように分けてある (D100)
+pub const FIRST_MTG_AT: &str = "first_mtg_at";
+/// キャンセルの承認 (取引に 1 つ、[`CancelApproval`] の JSON。D102)。入れた人と時刻は記録の `by` / `at`
+pub const CANCEL_APPROVAL: &str = "cancel_approval";
+
 /// 記録の種類。増やすときはここに 1 行足す
 pub struct RecordKind {
     pub kind: &'static str,
     /// 求人ごとに 1 つ (`sub_id` に求人の ID)。false なら取引に 1 つ
     pub per_listing: bool,
     check: fn(&str) -> bool,
+    /// 形が違うときに人に見せる文
+    message: &'static str,
 }
+
+const DATE_MESSAGE: &str = "日付は YYYY-MM-DD で入れてください";
 
 const KINDS: &[RecordKind] = &[
     RecordKind {
         kind: FIRST_MTG_DATE,
         per_listing: false,
         check: is_date,
+        message: DATE_MESSAGE,
     },
     RecordKind {
         kind: PREPUBLISH_OK,
         per_listing: true,
         check: is_date,
+        message: DATE_MESSAGE,
+    },
+    RecordKind {
+        kind: FIRST_MTG_AT,
+        per_listing: false,
+        check: |s| date_time(s).is_some(),
+        message: "日時は YYYY-MM-DDTHH:MM で入れてください",
+    },
+    RecordKind {
+        kind: CANCEL_APPROVAL,
+        per_listing: false,
+        check: |s| CancelApproval::parse(s).is_some(),
+        message: "承認した人（50 字まで）・承認した日・理由（500 字まで）を全部入れてください",
     },
 ];
+
+/// `YYYY-MM-DDTHH:MM` (秒や時差は受け取らない)
+pub fn date_time(s: &str) -> Option<chrono::NaiveDateTime> {
+    (s.len() == 16)
+        .then(|| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").ok())
+        .flatten()
+}
+
+/// キャンセルの承認 (誰が・いつ・理由)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelApproval {
+    pub approver: String,
+    /// 承認した日 (`YYYY-MM-DD`)
+    pub approved_on: String,
+    pub reason: String,
+}
+
+impl CancelApproval {
+    pub fn parse(s: &str) -> Option<Self> {
+        let v: Self = serde_json::from_str(s).ok()?;
+        let len = |s: &str, max: usize| (1..=max).contains(&s.trim().chars().count());
+        (len(&v.approver, 50) && is_date(&v.approved_on) && len(&v.reason, 500)).then_some(v)
+    }
+}
 
 fn is_date(s: &str) -> bool {
     s.len() == 10 && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
@@ -127,7 +176,7 @@ pub fn validate(
         return bad("求人の番号が正しくありません");
     }
     if !value.is_empty() && !(k.check)(value) {
-        return bad("日付は YYYY-MM-DD で入れてください");
+        return bad(k.message);
     }
     Ok(k)
 }
