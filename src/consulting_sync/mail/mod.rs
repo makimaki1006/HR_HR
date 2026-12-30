@@ -87,6 +87,46 @@ const SYSTEM_DOMAINS: [&str; 14] = [
     "googlemail.com",
 ];
 
+/// 会社のドメインとみなさない、個人用のメールのドメイン (Python の `excluded_links.FREE` と同じ)
+const FREE_DOMAINS: [&str; 36] = [
+    "gmail.com",
+    "googlemail.com",
+    "yahoo.co.jp",
+    "yahoo.com",
+    "ymail.ne.jp",
+    "icloud.com",
+    "me.com",
+    "mac.com",
+    "outlook.jp",
+    "outlook.com",
+    "hotmail.co.jp",
+    "hotmail.com",
+    "live.jp",
+    "live.com",
+    "msn.com",
+    "aol.com",
+    "docomo.ne.jp",
+    "ezweb.ne.jp",
+    "au.com",
+    "softbank.ne.jp",
+    "i.softbank.jp",
+    "vodafone.ne.jp",
+    "ymobile.ne.jp",
+    "nifty.com",
+    "biglobe.ne.jp",
+    "ocn.ne.jp",
+    "so-net.ne.jp",
+    "plala.or.jp",
+    "dion.ne.jp",
+    "tokai.or.jp",
+    "eonet.ne.jp",
+    "asahi-net.or.jp",
+    "infoweb.ne.jp",
+    "jcom.home.ne.jp",
+    "jcom.zaq.ne.jp",
+    "wakwak.com",
+];
+
 /// 設定の取引の番号。数字でないものがあれば止める (書き間違いで、黙って効かないことが無いように)
 fn own_mail_deals(raw: &str) -> Result<BTreeSet<String>, C3Error> {
     raw.split(',')
@@ -109,6 +149,27 @@ fn addresses<'a>(texts: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
         .into_iter()
         .flat_map(|t| RE.find_iter(t))
         .map(|m| m.as_str().to_lowercase())
+        .collect()
+}
+
+/// 取引の会社のドメイン = HubSpot の会社のドメイン + 担当者のアドレスのドメイン。会社のドメインと実際のメールの
+/// ドメインが違う会社がある。個人用・プロバイダと、社内・会議の仕組みは入れない (Python の `company_domains`)
+fn company_domains(
+    own: &BTreeSet<String>,
+    firms: impl IntoIterator<Item = String>,
+    internal: &[String],
+) -> BTreeSet<String> {
+    own.iter()
+        .filter_map(|a| Some(a.split_once('@')?.1.to_string()))
+        .chain(firms.into_iter().map(|d| d.trim().to_lowercase()))
+        .filter(|d| {
+            !d.is_empty()
+                && !SYSTEM_DOMAINS.iter().any(|s| d.contains(s))
+                && !internal.iter().any(|s| d.contains(&s.to_lowercase()))
+                && !FREE_DOMAINS
+                    .iter()
+                    .any(|f| d == f || d.ends_with(&format!(".{f}")))
+        })
         .collect()
 }
 
@@ -138,7 +199,7 @@ fn other_company(
 /// 設定の取引から、他社あてのメールを外す (Python の `drop_other_companies`)。
 ///
 /// HubSpot の自動の記録が、別の会社とのメールを同じ取引に付け続けることがある。1 通ずつ番号で外すと増えた分に
-/// 効かないので、この取引には、その会社の人 (取引の担当者のアドレスか、取引の会社のドメイン) が差出人・宛先・CC に
+/// 効かないので、この取引には、その会社の人 (取引の担当者のアドレスか、`company_domains`) が差出人・宛先・CC に
 /// いるメールだけを付ける。読めないメールは外さない。電話と MTG の結び付けは変えない。
 /// 外した数を返す。会社の人が分からない取引は外さず、その数を 2 つ目に返す
 async fn drop_other_companies(
@@ -180,12 +241,13 @@ async fn drop_other_companies(
                 .filter_map(|c| people.get(c))
                 .flat_map(|p| p.values().map(String::as_str)),
         );
-        let domains: BTreeSet<String> = of(&companies)
-            .iter()
-            .filter_map(|c| firms.get(c)?.get("domain"))
-            .map(|d| d.trim().to_lowercase())
-            .filter(|d| !d.is_empty())
-            .collect();
+        let domains = company_domains(
+            &own,
+            of(&companies)
+                .iter()
+                .filter_map(|c| firms.get(c)?.get("domain").cloned()),
+            internal,
+        );
         if own.is_empty() && domains.is_empty() {
             unknown += 1;
             continue;
@@ -2713,6 +2775,10 @@ mod assoc_tests {
                 mail("no-reply@zoom.us", "me@uchi.example", ""),
             ),
             ("109", mail("", "", "")),
+            (
+                "111", // 担当者と同じ別ドメインの同僚
+                mail("doryo@other-mail.example", "me@uchi.example", ""),
+            ),
         ] {
             fake.object("emails", id, m);
         }
@@ -2727,6 +2793,7 @@ mod assoc_tests {
             "108", // 会議の知らせ
             "109", // 相手が空
             "110", // 読めない
+            "111", // 担当者と同じ別ドメインの同僚
         ];
         let all: BTreeSet<String> = ids.iter().map(|s| s.to_string()).collect();
         let mut graph = [("1".to_string(), all.clone()), ("2".to_string(), all)].into();
@@ -2747,7 +2814,7 @@ mod assoc_tests {
     async fn 設定した取引だけ他社あてのメールが外れる() {
         let (g, got, _) = 他社あてを外す(" 1 , ", true).await;
         assert_eq!(got, (2, 0));
-        assert_eq!(g["2"].len(), 10);
+        assert_eq!(g["2"].len(), 11);
         let gone: Vec<&str> = g["2"].difference(&g["1"]).map(String::as_str).collect();
         assert_eq!(gone, ["105", "106"]);
     }
@@ -2756,7 +2823,7 @@ mod assoc_tests {
     async fn 設定が空なら何も読まず何も外さない() {
         for deals in ["", "999"] {
             let (g, got, paths) = 他社あてを外す(deals, true).await;
-            assert_eq!((g["1"].len(), got), (10, (0, 0)));
+            assert_eq!((g["1"].len(), got), (11, (0, 0)));
             assert!(paths.is_empty());
         }
     }
@@ -2764,7 +2831,21 @@ mod assoc_tests {
     #[tokio::test]
     async fn 会社の人が分からない取引は外さずに数で知らせる() {
         let (g, got, _) = 他社あてを外す("1", false).await;
-        assert_eq!((g["1"].len(), got), (10, (0, 1)));
+        assert_eq!((g["1"].len(), got), (11, (0, 1)));
+    }
+
+    #[test]
+    fn 個人用と社内と会議のドメインは会社のドメインにしない() {
+        let own = super::addresses([
+            "a@kaisha.example;b@gmail.com",
+            "c@abc.ocn.ne.jp",
+            "d@uchi.example",
+            "e@zoom.us",
+        ]);
+        let firms = [" Honsha.example ".to_string(), "yahoo.co.jp".to_string()];
+        let got = super::company_domains(&own, firms, &["uchi.example".to_string()]);
+        let got: Vec<&str> = got.iter().map(String::as_str).collect();
+        assert_eq!(got, ["honsha.example", "kaisha.example"]);
     }
 
     #[test]

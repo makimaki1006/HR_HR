@@ -432,7 +432,7 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `CONSULTING_ZOOM_DEPTS` | 空 (MTG の段を止める) | 録画を読む Zoom の部署名 (カンマ区切り、完全一致)。Python は 1 つの名前から新旧両方の部署名を読むが、こちらは書いた名前だけを読む。**部署の名前を全部書く** (古い名前を残して並べてよい)。書いた部署の全部で 1 人もいないときは止まる。書いていない似た名前の部署があるときは、その数を注意として出す (読まない) |
 | `CONSULTING_LINK_SIGNALS_STAMP` | 空 | 録画の会社名の読み取り (AI) の結果のうち使う印。Python の `extract_link_signals.stamp()` の値と同じものを入れる。空のとき・前の夜の結果のどれとも合わないとき、書く回は止まる (AI で付いた結び付けが外れた表で上書きしないため)。Python 側の読み方を変えたら同じ日に入れ替える |
 | `CONSULTING_DEAL_CHOICE_STAMP` | 空 | 録画の取引の選択 (AI) の結果のうち使う印。Python の `choose_deal.stamp()` の値。扱いは上と同じ |
-| `CONSULTING_OWN_MAIL_DEALS` | 空 (何もしない) | 取引の番号 (カンマ区切り)。HubSpot の自動の記録で他社あてのメールが付き続ける取引に、その会社の人 (取引の担当者のアドレスか会社のドメイン) が差出人・宛先・CC にいるメールだけを付ける。電話と MTG は変えない。数字でないものがあると止まる。Python の `excluded_links.json` の `own_mail_deals` と同じ番号を入れる |
+| `CONSULTING_OWN_MAIL_DEALS` | 空 (何もしない) | 取引の番号 (カンマ区切り)。HubSpot の自動の記録で他社あてのメールが付き続ける取引に、その会社の人 (取引の担当者のアドレスか、会社・担当者のアドレスのドメイン。個人用のドメインは除く) が差出人・宛先・CC にいるメールだけを付ける。電話と MTG は変えない。数字でないものがあると止まる。Python の `excluded_links.json` の `own_mail_deals` と同じ番号を入れる |
 | `CONSULTING_MAIL_BODY_LIMIT` | `200000` | 1 晩に本文を読むメールの上限 (Python と同じ) |
 | `CONSULTING_SYNC_ENABLED` | 未設定 (動かさない) | `1` のときだけ夜の更新の定時の周回を始める (火〜土 2:00〜3:30)。始め方は [`docs/consulting_nightly_in_app.md`](consulting_nightly_in_app.md) |
 | `CONSULTING_SYNC_MODE` | 未設定 (作って数えるだけ) | `live` のときだけ専用のシート (`CONSULTING_SPREADSHEET_ID`) に書く。`CONSULTING_SPREADSHEET_ID` が無い・`SPREADSHEET_ID` と同じ・`CONSULTING_WRITE_SPREADSHEET_ID` と違うときは始めない |
