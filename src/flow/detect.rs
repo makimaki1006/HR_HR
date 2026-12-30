@@ -10,8 +10,8 @@ use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, TimeZone, Wee
 use sha2::{Digest, Sha256};
 
 use super::rules::{
-    parse_weekday, Aggregate, Assignee, CalendarSpec, Condition, DateSource, ObjectKind,
-    ResolvedRule, RuleKind,
+    parse_weekday, split_role_key, Aggregate, Assignee, CalendarSpec, Condition, DateSource,
+    ObjectKind, ResolvedRule, RuleKind, UNIT_LEAD,
 };
 use super::{AssigneeSource, FlowObjectType, FlowTask};
 
@@ -570,7 +570,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
     let mut out = RuleOutput::default();
     let today = ctx.today();
     if rule.rule.kind == RuleKind::Calendar {
-        out.tasks.extend(calendar_task(rule, ctx));
+        out.tasks.extend(calendar_tasks(rule, ctx));
         return out;
     }
     let lookback = rule.rule.lookback_days.unwrap_or(ctx.default_lookback_days);
@@ -688,9 +688,66 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
 }
 
 /// 暦の決まりの、今日までで一番新しい回
-fn calendar_task(rule: &ResolvedRule, ctx: &DetectCtx) -> Option<FlowTask> {
+/// 暦の決まりの「やること」。担当がユニット長の決まりは、確かめたユニット長のいるユニットごとに 1 つ
+fn calendar_tasks(rule: &ResolvedRule, ctx: &DetectCtx) -> Vec<FlowTask> {
+    let Some(occ) = occurrence(rule, ctx) else {
+        return vec![];
+    };
+    let day = occ.format("%Y-%m-%d");
+    let task = |unit: &str| {
+        let (key, title) = if unit.is_empty() {
+            (format!("{}:cal:{day}", rule.rule.id), String::new())
+        } else {
+            (
+                format!("{}:cal:{unit}:{day}", rule.rule.id),
+                format!(" {unit}"),
+            )
+        };
+        if ctx.done.contains(&key) {
+            return None;
+        }
+        let base = Base {
+            key,
+            object_id: String::new(),
+            title: format!("{}{title}（{}）", rule.rule.label, occ.format("%m/%d")),
+            start: midnight(occ),
+            visible: occ,
+            count: None,
+        };
+        Some(make_task(rule, base, None, ctx))
+    };
+    if !rule.rule.for_unit_leads() {
+        return task("").into_iter().collect();
+    }
+    ctx.roles
+        .iter()
+        .filter_map(|(key, email)| {
+            let (_, unit) = split_role_key(key);
+            let email = email.trim();
+            if unit.trim().is_empty() || email.is_empty() {
+                return None;
+            }
+            Some(FlowTask {
+                assignee_email: Some(email.to_string()),
+                assignee_name: Some(UNIT_LEAD.to_string()),
+                assignee_missing: false,
+                assignee_source: AssigneeSource::Confirmed,
+                ..task(unit)?
+            })
+        })
+        .collect()
+}
+
+/// ユニットごとの「やること」の key から、ユニットの名前を読む
+pub fn unit_of_key<'a>(junction: &str, key: &'a str) -> Option<&'a str> {
+    let rest = key.strip_prefix(junction)?.strip_prefix(":cal:")?;
+    rest.rsplit_once(':').map(|(unit, _)| unit)
+}
+
+/// 暦の決まりの、今日までで一番新しい回の日
+fn occurrence(rule: &ResolvedRule, ctx: &DetectCtx) -> Option<NaiveDate> {
     let today = ctx.today();
-    let occ = match rule.rule.calendar.as_ref()? {
+    Some(match rule.rule.calendar.as_ref()? {
         CalendarSpec::MonthlyBusinessDay(n) => {
             let this = ctx.cal.nth_of_month(today.year(), today.month(), *n);
             match this {
@@ -699,6 +756,16 @@ fn calendar_task(rule: &ResolvedRule, ctx: &DetectCtx) -> Option<FlowTask> {
                     let (y, m) = prev_month(today.year(), today.month());
                     ctx.cal.nth_of_month(y, m, *n)?
                 }
+            }
+        }
+        CalendarSpec::MonthlyLastBusinessDay => {
+            let first = today.with_day(1)?;
+            let this = ctx.cal.month_end_from(first);
+            if this <= today {
+                this
+            } else {
+                let (y, m) = prev_month(today.year(), today.month());
+                ctx.cal.month_end_from(NaiveDate::from_ymd_opt(y, m, 1)?)
             }
         }
         CalendarSpec::Weekly(w) => {
@@ -713,20 +780,7 @@ fn calendar_task(rule: &ResolvedRule, ctx: &DetectCtx) -> Option<FlowTask> {
                 ctx.cal.on_or_after(today - Duration::days(back + 7))
             }
         }
-    };
-    let key = format!("{}:cal:{}", rule.rule.id, occ.format("%Y-%m-%d"));
-    if ctx.done.contains(&key) {
-        return None;
-    }
-    let base = Base {
-        key,
-        object_id: String::new(),
-        title: format!("{}（{}）", rule.rule.label, occ.format("%m/%d")),
-        start: midnight(occ),
-        visible: occ,
-        count: None,
-    };
-    Some(make_task(rule, base, None, ctx))
+    })
 }
 
 /// 画面に出す順: 期限を過ぎた日数の多い順 → 期限の早い順 → つなぎ目 → key

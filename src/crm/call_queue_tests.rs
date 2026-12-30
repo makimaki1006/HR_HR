@@ -4144,3 +4144,105 @@ async fn 点順はテスターと管理者だけ_点が無ければ503_点があ
     assert_eq!(v["scope"]["sort"], "contact_score_desc");
     assert_eq!(v["next_cursor"], Value::Null);
 }
+
+// ---------------------------------------------------------------------------
+// 再契約の先の一覧 (`winback_queue.rs`、D98)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 再契約の先は架電禁止と新しい取引のある会社を外し_何も書かない() {
+    const CS: &str = "21596025";
+    const ENDED: &str = "52016159";
+    let entered = format!("hs_v2_date_entered_{ENDED}");
+    let ended = |id: &str| {
+        Deal::new(id, ENDED)
+            .p("pipeline", CS)
+            .p("kaiyaku", "架空の理由")
+            .p(&entered, "2026-06-01T01:00:00Z")
+    };
+    let mut f =
+        FakeHs::new().page(Page::new((1..=7).map(|i| ended(&i.to_string())).collect()).next("25"));
+    let stage = |id: &str, label: &str| json!({"id": id, "label": label, "displayOrder": 0});
+    f.extra_pipelines = vec![
+        json!({"id": CS, "label": "納品管理", "displayOrder": 1, "stages": [
+            stage("90598807", "解約済（充足）"),
+            stage(ENDED, "解約済(成果不足)"),
+            stage("52016158", "解約済(会社方針・その他)"),
+        ]}),
+    ];
+    // 会社 60n に、取引 n と 90n が付いている
+    for n in 1..=7u64 {
+        let (deal, company) = (n.to_string(), format!("60{n}"));
+        f.link(&deal, "contacts", &[(700 + n, None)]);
+        f.contact(&format!("70{n}"), &[("lastname", "架空")]);
+        f.link(&deal, "companies", &[(600 + n, None)]);
+        f.company(&company, &[("name", "架空会社")]);
+        f.assocs.insert(
+            ("companies".into(), "deals".into(), company),
+            vec![(n, None), (900 + n, None)],
+        );
+    }
+    let old = ("createdate", "2025-01-01T00:00:00Z");
+    f.put("deals", "901", &[old]);
+    f.put("deals", "902", &[old, ("dealstage", "1016664339")]); // 解約済架電禁止先
+    f.put("deals", "903", &[old, ("bpo_4", "架空の理由")]);
+    f.put("deals", "904", &[("createdate", "2026-07-01T00:00:00Z")]);
+    f.put("deals", "905", &[old, ("dealstage", "1095544632")]); // 担当者ブロックの疑い
+                                                                // 906 は返らない (架電禁止でないと言えない)
+                                                                // 解約より前に作られた契約が、いまも続いている
+    f.put(
+        "deals",
+        "907",
+        &[old, ("pipeline", CS), ("dealstage", "52016156")],
+    );
+    let e = env(f).await;
+
+    let bpo = e.bpo_get("/winback").await;
+    assert_eq!(
+        (bpo.0, kind(&bpo.1)),
+        (StatusCode::FORBIDDEN, Some("winback_not_allowed"))
+    );
+    assert!(e.calls().is_empty(), "断るときは HubSpot を呼ばない");
+
+    let (s, v) = e.admin_get("/winback").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ids: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["deal_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["1", "5"]);
+    assert_eq!(
+        v["partial"]["winback"],
+        json!({"days": 90, "blocked": 2, "contracted": 1, "newer_deal": 1, "unread": 1, "no_phone": 0})
+    );
+    assert_eq!(v["next_after"].as_u64(), Some(25));
+    let first = &v["items"][0];
+    assert_eq!(
+        first["winback"],
+        json!({"churned_on": "2026-06-01", "notices": []})
+    );
+    assert_eq!(first["extra"][0]["value"], "架空の理由");
+    assert!(v["items"][1]["winback"]["notices"][0]
+        .as_str()
+        .unwrap()
+        .contains("担当者ブロックの疑い"));
+
+    let calls = e.calls();
+    assert!(
+        calls
+            .iter()
+            .all(|c| c.starts_with("GET ") || c.ends_with("/search") || c.ends_with("/batch/read")),
+        "読むだけ: {calls:?}"
+    );
+    let body = e.hs.lock().unwrap().search_bodies().remove(0);
+    let groups = body["filterGroups"].as_array().unwrap();
+    assert_eq!(groups.len(), 3);
+    // JST 2026-10-05 の 90 日前 (7/7) の終わりまで
+    let until = midnight_utc_ms(2026, 7, 7) + 15 * 60 * 60 * 1000 - 1;
+    for g in groups {
+        assert_eq!(g["filters"][1]["value"], until.to_string(), "{g}");
+        assert_eq!(g["filters"].as_array().unwrap().len(), 5);
+    }
+}

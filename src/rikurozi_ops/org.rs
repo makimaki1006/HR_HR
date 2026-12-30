@@ -580,6 +580,30 @@ struct Inputs<'a> {
 /// 対応表の 1 行（`ops_member_identities` に入れる前の形）。
 type IdentityKey = (String, String);
 
+/// 目標の行の部門。人は、その月の初日のユニットの部門（無ければその人の部門）。
+fn target_department(
+    tx: &Transaction,
+    month: &str,
+    scope_type: &str,
+    scope_id: &str,
+) -> Result<String> {
+    let sql = match scope_type {
+        "member" => {
+            "SELECT COALESCE(
+               (SELECT u.department FROM ops_unit_memberships s
+                  JOIN ops_units u ON u.unit_id = s.unit_id
+                 WHERE s.member_id = p.member_id AND s.valid_from <= ?2 || '-01'
+                   AND (s.valid_to IS NULL OR s.valid_to > ?2 || '-01')),
+               p.department)
+             FROM ops_members p WHERE p.member_id = ?1 AND ?2 <> ''"
+        }
+        "unit" => "SELECT department FROM ops_units WHERE unit_id = ?1 AND ?2 <> ''",
+        _ => return Ok(scope_id.to_string()),
+    };
+    tx.query_row(sql, params![scope_id, month], |r| r.get(0))
+        .map_err(|e| db_error(TARGETS, &e))
+}
+
 fn import_into(tx: &Transaction, inputs: &Inputs) -> Result<OrgImportSummary> {
     let mut summary = OrgImportSummary {
         units: inputs.units.rows.len(),
@@ -832,9 +856,9 @@ fn import_into(tx: &Transaction, inputs: &Inputs) -> Result<OrgImportSummary> {
         .map_err(|e| db_error(EXCLUSIONS, &e))?;
     }
 
-    // 6. targets.csv（ファイルに出てくる月の行だけ消してから入れる。ほかの月は残す）
+    // 6. targets.csv（ファイルに出てくる月と部門の行だけ消してから入れる。ほかの月・ほかの部門は残す）
     if let Some(targets) = inputs.targets {
-        let mut months: BTreeSet<String> = BTreeSet::new();
+        let mut replaced: BTreeSet<(String, String)> = BTreeSet::new();
         let mut rows: Vec<(u64, String, String, String, String, i64)> = Vec::new();
         for row in &targets.rows {
             let month = row.text(TARGETS, 0)?;
@@ -870,7 +894,10 @@ fn import_into(tx: &Transaction, inputs: &Inputs) -> Result<OrgImportSummary> {
                 return Err(row_error(TARGETS, row.line, "unknown_metric"));
             }
 
-            months.insert(month.to_string());
+            replaced.insert((
+                month.to_string(),
+                target_department(tx, month, scope_type, scope_id)?,
+            ));
             rows.push((
                 row.line,
                 month.to_string(),
@@ -880,12 +907,27 @@ fn import_into(tx: &Transaction, inputs: &Inputs) -> Result<OrgImportSummary> {
                 target_value,
             ));
         }
-        for month in &months {
-            tx.execute(
-                "DELETE FROM ops_monthly_targets WHERE month = ?1",
-                params![month],
-            )
-            .map_err(|e| db_error(TARGETS, &e))?;
+        for month in replaced.iter().map(|(m, _)| m).collect::<BTreeSet<_>>() {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT DISTINCT scope_type, scope_id FROM ops_monthly_targets WHERE month = ?1",
+                )
+                .map_err(|e| db_error(TARGETS, &e))?;
+            let existing: Vec<(String, String)> = stmt
+                .query_map(params![month], |r| Ok((r.get(0)?, r.get(1)?)))
+                .and_then(|rows| rows.collect())
+                .map_err(|e| db_error(TARGETS, &e))?;
+            for (scope_type, scope_id) in existing {
+                let department = target_department(tx, month, &scope_type, &scope_id)?;
+                if replaced.contains(&(month.clone(), department)) {
+                    tx.execute(
+                        "DELETE FROM ops_monthly_targets
+                          WHERE month = ?1 AND scope_type = ?2 AND scope_id = ?3",
+                        params![month, scope_type, scope_id],
+                    )
+                    .map_err(|e| db_error(TARGETS, &e))?;
+                }
+            }
         }
         for (line, month, scope_type, scope_id, metric, target_value) in &rows {
             tx.execute(

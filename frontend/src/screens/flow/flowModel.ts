@@ -45,10 +45,12 @@ const OTHER: StageId = "other";
  */
 const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J01: "list", // 月初: 目標 → リストの量を決める
+  J01b: "list", // 月の最後の営業日: 来月の目標の案
   J02: "list", // リストを集める → HubSpot に入れる
   J03: "list", // 取り込み → FS と BPO に配る
   J04: "call", // 配った → 架電を始める
   J05: "call", // 架電 → アポ日確定
+  J05b: "call", // 毎週: ユニット長の 1on1 の材料
   J11: "call", // 失注 → 期間を空けて架電に戻る
   J06: "apo", // BPO のアポ → FS に渡す
   J07: "apo", // アポ日確定 → 商談の前日の確認
@@ -69,6 +71,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J21: "applicant", // 掲載 → 応募 → 一次対応
   J21b: "applicant", // 応募 → 顧客への報告
   J22: "operation", // 運用 → 定期 MTG
+  J22d: "operation", // 定期 MTG の予定日の 2 営業日前
   J23: "renewal", // 満了 90 日前 → 継続の情報
   J24: "renewal", // 満了 60 日前 → 継続 MTG
   J25: "recontract", // 解約 → 3 か月 → FS の架電リストへ戻す

@@ -608,7 +608,13 @@ async fn 範囲より前の件数はproblemsに数だけ出す() {
         r.problems
     );
     // 範囲より前の記録は「やること」にしない
-    assert!(r.tasks.iter().all(|t| t.junction == "J01"), "{:?}", r.tasks);
+    assert!(
+        r.tasks
+            .iter()
+            .all(|t| ["J01", "J01b", "J05b"].contains(&t.junction.as_str())),
+        "{:?}",
+        r.tasks
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -743,6 +749,21 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     assert_eq!(v["enabled"], true);
     let all = v["tasks"].as_array().unwrap().len();
     assert!(all >= 3, "{v}");
+    // ユニット長が未確認なことは、管理者にだけ出す
+    let unconfirmed = |v: &Value| v["problems"].to_string().contains("ユニット長が未確認");
+    assert!(!unconfirmed(&v), "{v}");
+    let admin = login(&app, ADMIN).await;
+    let (_, v) = call(&app, "GET", "/api/flow/tasks", Some(&admin), false, "").await;
+    assert!(unconfirmed(&v), "{v}");
+    let mut s = StoredSettings {
+        config: Some(config()),
+        units: ["第1".to_string(), "第2".to_string()].into(),
+        ..Default::default()
+    };
+    s.confirmed_roles = Some([("ユニット長:第1".to_string(), "l@example.com".to_string())].into());
+    let p = super::worker::unconfirmed_units(&s);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(p[0].contains("ユニット「第2」"));
     // 担当者で絞る (J10 は業務管理部 = ops@example.com)
     let (_, v) = call(
         &app,
@@ -805,7 +826,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 22);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 24);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(

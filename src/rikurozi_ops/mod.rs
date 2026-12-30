@@ -31,6 +31,7 @@ pub mod report;
 pub mod stage_map;
 pub mod stale_export;
 pub mod summary_export;
+pub mod targets;
 pub mod time;
 pub mod views_export;
 pub mod watch_export;
