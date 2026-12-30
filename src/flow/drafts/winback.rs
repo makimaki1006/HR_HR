@@ -13,6 +13,9 @@
 //! - 架電禁止理由 (`bpo_3`)・ブロック理由 (`bpo_4`)・架電禁止先 (`forbidden_destination_of_call`) に値がある
 //! - 架電禁止のステージにいる (決まりの表の `no_call_stages`。項目が空のままのものが多いので、項目だけでは拾えない)
 //!
+//! 同じ会社のほかの取引が「担当者ブロックの疑い」のステージ ([`SUSPECT_STAGES`]) にいるときは、案は出し、
+//! かける前に確かめるよう書く。
+//!
 //! ## 担当の書き込みはしない (スイッチは常に off)
 //! 2-2 と同じ ([`super::apo_handover::OWNER_WRITE_REASON`])。案と理由と HubSpot の取引を開くリンクまで。
 
@@ -68,6 +71,14 @@ const OTHER_PROPS: &[&str] = &[
     "bpo_4",
     "forbidden_destination_of_call",
 ];
+/// 担当者ブロックの疑いのステージ (パイプライン, ステージ)。案は外さず、確かめるよう書く。
+/// `closedwon` はほかのパイプラインにもあるので、パイプラインも合わせて見る (None はステージだけで決まる)
+const SUSPECT_STAGES: &[(Option<&str>, &str)] = &[
+    // 要精査（担当者ブロック）
+    (None, "1095544632"),
+    // 受注管理_アポ前の「担当者接触/担当者ブロック」
+    (Some("default"), "closedwon"),
+];
 /// 読む求人・ほかの取引の件数の上限
 const MAX_LISTINGS: usize = 50;
 const MAX_OTHER_DEALS: usize = 100;
@@ -94,6 +105,14 @@ fn blocked_reason(
         .or_else(|| {
             value("forbidden_destination_of_call").map(|_| "架電禁止先の印が付いている".into())
         })
+}
+
+/// 担当者ブロックの疑いのステージにいるか
+fn is_suspect(r: &HubSpotRecord) -> bool {
+    let (pipeline, stage) = (text_prop(r, "pipeline"), text_prop(r, "dealstage"));
+    SUSPECT_STAGES
+        .iter()
+        .any(|(p, s)| *s == stage && p.is_none_or(|p| p == pipeline))
 }
 
 /// 案を出さないときの下書き (理由を 1 行だけ)
@@ -246,6 +265,21 @@ impl Drafter for Winback {
                     ));
                 }
             }
+
+            let suspect = others.as_ref().ok().and_then(|(rows, _)| {
+                let names: Vec<String> = rows
+                    .iter()
+                    .filter(|r| is_suspect(r))
+                    .map(|r| format!("「{}」", name_of(r)))
+                    .collect();
+                (!names.is_empty()).then(|| {
+                    format!(
+                        "同じ会社に、担当者ブロックの疑いの取引があります。かける前に確かめてください（{}）",
+                        names.join("、")
+                    )
+                })
+            });
+            warnings.extend(suspect.clone());
 
             // ── 解約済に入った日 (ステージに入った時刻。1-1 と同じ項目) ──
             let entered = match stage.as_deref() {
@@ -451,7 +485,8 @@ impl Drafter for Winback {
             };
 
             // ── 取引の担当の付け替えの案 (押すボタンは出さない) ──
-            let mut owner_warnings = plan.warnings.clone();
+            let mut owner_warnings: Vec<String> = suspect.into_iter().collect();
+            owner_warnings.extend(plan.warnings.iter().cloned());
             owner_warnings.push(OWNER_WRITE_REASON.to_string());
             owner_warnings.push(
                 "付け替えるのは取引の担当です（会社の担当は替えません）。架電一覧は取引の担当を見ています".into(),
@@ -983,7 +1018,7 @@ mod tests {
     #[tokio::test]
     async fn 項目が空でも架電禁止のステージなら再契約の案を出さない() {
         let stages = crate::flow::rules::FlowConfig::default_rules().no_call_stages;
-        assert_eq!(stages.len(), 5);
+        assert_eq!(stages.len(), 12);
         let marks = stages
             .iter()
             .map(|s| ("dealstage", s.stage_id.as_str(), s.stage.as_str()))
@@ -1000,6 +1035,31 @@ mod tests {
                 assert_eq!(drafts[0].title, "再契約の案は出しません");
                 let w = &drafts[0].warnings;
                 assert!(w[0].contains(whose) && w[0].contains(text), "{w:?}");
+            }
+        }
+    }
+
+    /// 担当者ブロックの疑いなら案は出し、確かめるよう書く。closedwon はパイプラインも見る
+    #[tokio::test]
+    async fn 担当者ブロックの疑いは案に書いて外さない() {
+        for (pipeline, stage, hit) in [
+            ("753186575", "1095544632", true),
+            ("default", "closedwon", true),
+            ("999", "closedwon", false),
+            ("default", "appointmentscheduled", false),
+        ] {
+            let mut fake = base_fake();
+            fake.other_deals[0]["properties"]["pipeline"] = json!(pipeline);
+            fake.other_deals[0]["properties"]["dealstage"] = json!(stage);
+            let (hs, _st) = start(fake).await;
+            let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+            for id in ["sheet", "owner"] {
+                let w = &find(&drafts, id).warnings;
+                let found = w.iter().any(|w| {
+                    w.contains("担当者ブロックの疑いの取引があります。かける前に確かめてください")
+                        && w.contains("架空取引2002")
+                });
+                assert_eq!(found, hit, "{pipeline} {stage} {id}: {w:?}");
             }
         }
     }
