@@ -19,6 +19,7 @@ import { formatDateJst, formatDateTimeJst } from "../job-copy/format";
 import { OutLink } from "../job-copy/Pressable";
 import { buildFixtureResponse } from "./fixture";
 import {
+  assigneeState,
   bucketOf,
   groupTasks,
   summarize,
@@ -105,6 +106,7 @@ function Row({
   onDone: (task: FlowTask) => Promise<void>;
 }) {
   const bucket = bucketOf(task, today);
+  const assignee = assigneeState(task);
   const rowClass =
     bucket === "overdue"
       ? "flow-row flow-row-overdue"
@@ -124,8 +126,11 @@ function Row({
       </th>
       <td>
         {task.title}
-        {task.assignee_missing && (
+        {assignee === "fallback" && (
           <span className="flow-mark flow-mark-missing">担当が決まっていない</span>
+        )}
+        {assignee === "candidate" && (
+          <span className="flow-mark flow-mark-candidate">担当は候補</span>
         )}
       </td>
       {showAssignee && <td>{assigneeText(task)}</td>}

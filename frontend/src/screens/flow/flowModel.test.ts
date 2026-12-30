@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { buildFixtureResponse, FIXTURE_ROWS } from "./fixture";
 import {
   STAGES,
+  assigneeState,
   bucketOf,
   compareTasks,
   groupTasks,
@@ -122,6 +123,55 @@ describe("期限の区切り", () => {
     const unreadable = task({ junction: "J04", due_on: "", overdue_days: 0 });
     expect(isOverdue(unreadable, TODAY)).toBe(false);
     expect(bucketOf(unreadable, TODAY)).toBe("later");
+  });
+});
+
+
+describe("担当の決まり方", () => {
+  it("応答に assignee_source が無いときは confirmed と読む", () => {
+    expect(assigneeState(task({ junction: "J04" }))).toBe("confirmed");
+    expect(
+      assigneeState(task({ junction: "J04", assignee_source: "confirmed" })),
+    ).toBe("confirmed");
+    // 取引の項目で決めた担当は印を出さない
+    expect(
+      assigneeState(task({ junction: "J04", assignee_source: "deal_field" })),
+    ).toBe("confirmed");
+  });
+
+  it("candidate は候補、fallback と assignee_missing は決まっていない", () => {
+    expect(
+      assigneeState(task({ junction: "J04", assignee_source: "candidate" })),
+    ).toBe("candidate");
+    expect(
+      assigneeState(task({ junction: "J04", assignee_source: "fallback" })),
+    ).toBe("fallback");
+    expect(assigneeState(task({ junction: "J04", assignee_missing: true }))).toBe(
+      "fallback",
+    );
+    expect(
+      assigneeState(
+        task({ junction: "J04", assignee_source: "confirmed", assignee_missing: true }),
+      ),
+    ).toBe("fallback");
+  });
+
+  it("担当が決まっていない行は assignee_source が fallback の行も含む", () => {
+    const rows = [
+      task({ junction: "J04", assignee_source: "fallback", object_id: "1" }),
+      task({ junction: "J04", assignee_source: "candidate", object_id: "2" }),
+      task({ junction: "J04", object_id: "3" }),
+    ];
+    expect(unassignedOnly(rows).map((row) => row.object_id)).toEqual(["1"]);
+  });
+
+  it("見本に候補・決まっていない・項目なしの行がそれぞれある", () => {
+    const fixture = buildFixtureResponse(TODAY);
+    expect(fixture.tasks.filter((t) => assigneeState(t) === "candidate")).toHaveLength(1);
+    expect(fixture.tasks.filter((t) => assigneeState(t) === "fallback")).toHaveLength(1);
+    expect(
+      fixture.tasks.filter((t) => t.assignee_source === undefined && t.has_draft === undefined),
+    ).toHaveLength(1);
   });
 });
 

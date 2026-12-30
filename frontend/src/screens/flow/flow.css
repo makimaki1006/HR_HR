@@ -42,3 +42,4 @@
 .flow-mark-overdue { border-left-color: #d55e00; }
 .flow-mark-today { border-left-color: #e69f00; }
 .flow-mark-missing { border-left-color: #cc79a7; }
+.flow-mark-candidate { border-left-color: #0072b2; }

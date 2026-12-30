@@ -3,8 +3,10 @@
 // すべて合成データ。会社・担当・取引・応募の名前も、HubSpot のポータル ID も、本物ではない。
 // 応募の行は「応募」と番号だけ（応募者の名前・電話は持たない）。
 // 期限は「今日」からの日数で決めるので、いつ開いても期限を過ぎた行・今日・あとが混ざる。
+// 担当の決まり方（assignee_source）と下書きの有無（has_draft）は、応答に無いことがあるので、
+// 書かない行を 1 件（J26）入れてある（無いときは confirmed / false と読む）。
 import { todayJst } from "./flowModel";
-import type { FlowTask, FlowTasksResponse } from "./types";
+import type { FlowAssigneeSource, FlowTask, FlowTasksResponse } from "./types";
 
 const DAY_MS = 86_400_000;
 
@@ -34,6 +36,10 @@ interface DealRow {
   count?: number;
   canMarkDone?: boolean;
   assigneeMissing?: boolean;
+  /** 担当の決まり方。書かない行は応答にこの項目が無い場合（"confirmed" と読む）。 */
+  assigneeSource?: FlowAssigneeSource;
+  /** 下書きの有無。書かない行は応答にこの項目が無い場合（false と読む）。 */
+  hasDraft?: boolean;
 }
 
 function deal(today: string, row: DealRow): FlowTask {
@@ -48,6 +54,10 @@ function deal(today: string, row: DealRow): FlowTask {
     assignee_email: row.assignee?.email ?? null,
     assignee_name: row.assignee?.name ?? null,
     assignee_missing: row.assigneeMissing ?? false,
+    ...(row.assigneeSource === undefined
+      ? {}
+      : { assignee_source: row.assigneeSource }),
+    ...(row.hasDraft === undefined ? {} : { has_draft: row.hasDraft }),
     object_type: "deal",
     object_id: row.id,
     title: row.title,
@@ -88,6 +98,8 @@ export function buildFixtureResponse(today: string = todayJst()): FlowTasksRespo
     assignee_email: c.email,
     assignee_name: c.name,
     assignee_missing: false,
+    assignee_source: "confirmed",
+    has_draft: false,
     object_type: "applicant",
     object_id: "900006",
     // 応募は「応募」と番号だけ。応募者の名前は出さない。
@@ -114,6 +126,8 @@ export function buildFixtureResponse(today: string = todayJst()): FlowTasksRespo
       dueInDays: -3,
       overdueDays: 3,
       count: 7,
+      assigneeSource: "confirmed",
+      hasDraft: false,
     }),
     deal(today, {
       junction: "J06",
@@ -126,6 +140,8 @@ export function buildFixtureResponse(today: string = todayJst()): FlowTasksRespo
       startedDaysAgo: 8,
       dueInDays: -1,
       overdueDays: 1,
+      assigneeSource: "deal_field",
+      hasDraft: false,
     }),
     deal(today, {
       junction: "J10",
@@ -138,6 +154,8 @@ export function buildFixtureResponse(today: string = todayJst()): FlowTasksRespo
       startedDaysAgo: 11,
       dueInDays: -2,
       overdueDays: 2,
+      assigneeSource: "confirmed",
+      hasDraft: false,
     }),
     deal(today, {
       junction: "J07",
@@ -150,6 +168,8 @@ export function buildFixtureResponse(today: string = todayJst()): FlowTasksRespo
       startedDaysAgo: 6,
       dueInDays: 0,
       overdueDays: 0,
+      assigneeSource: "deal_field",
+      hasDraft: false,
     }),
     deal(today, {
       junction: "J19",
@@ -162,6 +182,8 @@ export function buildFixtureResponse(today: string = todayJst()): FlowTasksRespo
       startedDaysAgo: 4,
       dueInDays: 0,
       overdueDays: 0,
+      assigneeSource: "confirmed",
+      hasDraft: false,
     }),
     applicant,
     deal(today, {
@@ -176,6 +198,9 @@ export function buildFixtureResponse(today: string = todayJst()): FlowTasksRespo
       dueInDays: 1,
       overdueDays: 0,
       canMarkDone: true,
+      assigneeSource: "confirmed",
+      // 下書きが添えてある例。開く所は後の PR で足す（いまは画面に出さない）。
+      hasDraft: true,
     }),
     deal(today, {
       junction: "J23",
@@ -188,6 +213,9 @@ export function buildFixtureResponse(today: string = todayJst()): FlowTasksRespo
       startedDaysAgo: 10,
       dueInDays: 9,
       overdueDays: 0,
+      // 担当が候補の例（画面では「担当は候補」と文字で出す）。
+      assigneeSource: "candidate",
+      hasDraft: false,
     }),
     deal(today, {
       junction: "J25",
@@ -202,6 +230,8 @@ export function buildFixtureResponse(today: string = todayJst()): FlowTasksRespo
       overdueDays: 0,
       canMarkDone: true,
       assigneeMissing: true,
+      assigneeSource: "fallback",
+      hasDraft: false,
     }),
     deal(today, {
       junction: "J26",

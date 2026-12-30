@@ -8,6 +8,9 @@
 /** 対象の HubSpot オブジェクト。応募（0-421）は応募者の名前・電話を出さない。 */
 export type FlowObjectType = "deal" | "applicant";
 
+/** 担当の決まり方。 */
+export type FlowAssigneeSource = "confirmed" | "candidate" | "deal_field" | "fallback";
+
 /** 「やること」1 行。 */
 export interface FlowTask {
   /** 決まりID + 取引/応募ID + 始まりの時刻（同じ「やること」は同じ key）。 */
@@ -24,6 +27,13 @@ export interface FlowTask {
   assignee_name: string | null;
   /** 役割の対応が空で fallback に出した。 */
   assignee_missing: boolean;
+  /**
+   * 担当の決まり方。応答に無いことがあるので、無いときは `"confirmed"` と読む。
+   * `"candidate"` は「担当は候補」、`"fallback"` は「担当が決まっていない」。
+   */
+  assignee_source?: FlowAssigneeSource;
+  /** 下書きが添えてあるか。応答に無いときは false と読む。下書きを開く所は後の PR で足す。 */
+  has_draft?: boolean;
   object_type: FlowObjectType;
   object_id: string;
   /** 取引名（応募は「応募」と番号だけ。応募者の名前は出さない）。 */

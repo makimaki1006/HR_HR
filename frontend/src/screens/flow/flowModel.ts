@@ -181,7 +181,22 @@ export function groupTasks(tasks: readonly FlowTask[], today: string): TaskGroup
   return groups;
 }
 
+/** 担当の決まり方（画面に文字で出す 3 つ）。 */
+export type AssigneeState = "confirmed" | "candidate" | "fallback";
+
+/**
+ * 担当の決まり方。`assignee_source` が応答に無いときは `"confirmed"` と読む。
+ * `"candidate"` は「担当は候補」、`"fallback"`（または `assignee_missing`）は「担当が決まっていない」。
+ * `"deal_field"` は取引の項目で決めた担当なので、印は出さない。
+ */
+export function assigneeState(task: FlowTask): AssigneeState {
+  const source = task.assignee_source;
+  if (source === "fallback" || task.assignee_missing) return "fallback";
+  if (source === "candidate") return "candidate";
+  return "confirmed";
+}
+
 /** 担当が決まっていない行だけ（管理者の「担当が決まっていない」用）。 */
 export function unassignedOnly(tasks: readonly FlowTask[]): FlowTask[] {
-  return tasks.filter((task) => task.assignee_missing);
+  return tasks.filter((task) => assigneeState(task) === "fallback");
 }

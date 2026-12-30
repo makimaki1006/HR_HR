@@ -188,6 +188,10 @@ describe("見本（?mode=fixture）", () => {
     // 応募の行に名前は出さない
     expect(screen.getByText("応募 900006")).toBeTruthy();
 
+    // 担当の決まり方を文字で出す（候補・決まっていない）。応答に項目が無い行には印を出さない
+    expect(screen.getAllByText("担当は候補")).toHaveLength(1);
+    expect(screen.getAllByText("担当が決まっていない")).toHaveLength(1);
+
     // 新しいデータでは無いので、stale・problems の行は出さない
     expect(screen.queryByText(/最後に確かめたのは/)).toBeNull();
   });
@@ -365,7 +369,10 @@ describe("管理者の切り替え", () => {
     expect(
       screen.getByText("前の成果と解約の理由を添えて FS に回す"),
     ).toBeTruthy();
-    expect(screen.getAllByText("担当が決まっていない").length).toBeGreaterThan(0);
+    // 行の印は 1 つ（切り替えの札にも同じ文字があるので、印のクラスで数える）
+    expect(document.querySelectorAll(".flow-mark-missing")).toHaveLength(1);
+    // 候補の行は「担当が決まっていない」には出さない
+    expect(screen.queryByText("担当は候補")).toBeNull();
   });
 
   it("管理者でない人には切り替えが出ない", async () => {
