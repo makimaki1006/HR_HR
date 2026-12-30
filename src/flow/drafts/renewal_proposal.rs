@@ -90,16 +90,33 @@ impl Drafter for RenewalProposal {
             }
             let per_application = per_application(&cost, &applications);
 
-            // 議事の要点（前回の MTG）。読めなければ「読めませんでした」。
-            let minutes = match contract_numbers::mtg_events_of(&task.object_id).await {
+            // 議事の要点（前回の MTG）。読めなかった・記録が無いを分けて書く。
+            let (minutes, minutes_section) = match contract_numbers::mtg_events_of(&task.object_id)
+                .await
+            {
                 Ok(events) => {
                     let usable = contract_numbers::usable_mtg_events(&events, today);
-                    usable.last().map(|(date, event)| (*date, points_of(event)))
+                    match usable.last() {
+                        Some((date, event)) => {
+                            let points = points_of(event);
+                            let section = if points.is_empty() {
+                                format!("（{date} の MTG）要点の記録がありません\n")
+                            } else {
+                                let mut text = format!("（{date} の MTG）\n");
+                                for point in &points {
+                                    text.push_str(&format!("・{point}\n"));
+                                }
+                                text
+                            };
+                            (Some((*date, points)), section)
+                        }
+                        None => (None, "前回の MTG の記録がありません\n".to_string()),
+                    }
                 }
                 Err(reason) => {
                     tracing::warn!(%reason, "flow renewal_proposal: MTG の記録を読めませんでした");
                     warnings.push("議事の要点（コンサルKPI のシート）を読めませんでした".into());
-                    None
+                    (None, "読めませんでした\n".to_string())
                 }
             };
 
@@ -110,7 +127,7 @@ impl Drafter for RenewalProposal {
                 &applications,
                 &cost,
                 &per_application,
-                minutes.as_ref(),
+                &minutes_section,
                 &plan,
                 today,
             );
@@ -339,7 +356,7 @@ fn body_text(
     applications: &Count,
     cost: &Cost,
     per_application: &Result<i64, String>,
-    minutes: Option<&(NaiveDate, Vec<String>)>,
+    minutes_section: &str,
     plan: &[String],
     today: NaiveDate,
 ) -> String {
@@ -377,16 +394,7 @@ fn body_text(
         }
     ));
     out.push_str("■ 議事の要点（前回の MTG）\n");
-    match minutes {
-        Some((date, points)) if !points.is_empty() => {
-            out.push_str(&format!("（{date} の MTG）\n"));
-            for point in points {
-                out.push_str(&format!("・{point}\n"));
-            }
-        }
-        Some((date, _)) => out.push_str(&format!("（{date} の MTG）要点の記録がありません\n")),
-        None => out.push_str("読めませんでした\n"),
-    }
+    out.push_str(minutes_section);
     out.push_str("\n■ 次の期間の計画の案（人が確かめて直してください。金額は提案しません）\n");
     for (index, line) in plan.iter().enumerate() {
         out.push_str(&format!("{}. {line}\n", index + 1));
