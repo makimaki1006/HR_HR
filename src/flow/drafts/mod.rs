@@ -54,10 +54,13 @@ use switch::FlowSwitch;
 pub mod sample;
 
 // 2-2 BPO のアポを FS に渡す
+pub mod apo_handover;
 
 // 2-3 前日の確認
+pub mod premeeting;
 
 // 2-4 BPO の取引の実施・未実施
+pub mod bpo_outcome;
 
 // 2-5 商談の後のヨミ・次の期限・フォローの文
 pub mod meeting_followup;
@@ -81,6 +84,7 @@ pub mod listing_status;
 // 2-12 継続の提案
 
 // 2-13 再契約の先
+pub mod winback;
 
 // 3-3 目標の案
 
@@ -121,11 +125,11 @@ static ALL: &[&dyn Drafter] = &[
     #[cfg(test)]
     &sample::DRAFTER,
     // 2-2 BPO のアポを FS に渡す
-
+    &apo_handover::DRAFTER,
     // 2-3 前日の確認
-
+    &premeeting::DRAFTER,
     // 2-4 BPO の取引の実施・未実施
-
+    &bpo_outcome::DRAFTER,
     // 2-5 商談の後のヨミ・次の期限・フォローの文
     &meeting_followup::DRAFTER,
     // 2-6 申込書の準備
@@ -143,7 +147,7 @@ static ALL: &[&dyn Drafter] = &[
     // 2-12 継続の提案
 
     // 2-13 再契約の先
-
+    &winback::DRAFTER,
     // 3-3 目標の案
 
     // 3-5 掲載前の確認

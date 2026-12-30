@@ -829,6 +829,13 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             "/api/admin/background-tasks",
             get(bg_retry::api_admin_background_tasks),
         )
+        // リストの受け取りと配る案 (5-6)。管理者だけ。読むだけ・HubSpot には書かない (CSV まで)。
+        // 大きさの上限は `flow::list_intake` が自分で確かめる (全体の上限はここで張る)
+        .route(
+            "/api/admin/flow/list-intake",
+            post(flow::list_intake::api_admin_list_intake)
+                .layer(DefaultBodyLimit::max(flow::list_intake::BODY_LIMIT_BYTES)),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_admin_mw,
