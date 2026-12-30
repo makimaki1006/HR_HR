@@ -2,12 +2,14 @@
 //!
 //! 中身は [`crate::flow::watch`] が作る。ここでは知らせの 1 欄の形にするだけ。
 //! - 止まっている・最後の実行が失敗・その月の Actions の実行時間が線を超えた → 項目
+//! - 無料の枠が切れて動いていない → 始まった日と、そのあとは週 1 回だけ
 //! - 見られなかった → 「…は読めませんでした」の行
 //! - 設定が無くて見張れていないもの → 何かを知らせる日だけ 1 行添える (毎日それだけで知らせない)
 //! - 止めてあると分かっているもの・動いているもの → 出さない
 use super::Read;
 use crate::flow::watch::{WatchResponse, WatchState};
 use chrono::{DateTime, FixedOffset};
+use std::collections::BTreeMap;
 
 /// 知らせの欄の画面 (管理者の表)
 pub(super) const PATH: &str = "/app/flow#watch";
@@ -39,20 +41,35 @@ fn when(s: &Option<String>) -> String {
 /// 見張りの結果を知らせの 1 欄にする
 pub(super) fn read(w: &WatchResponse) -> Read {
     let mut items = Vec::new();
+    let mut weekly = BTreeMap::new();
     let mut gaps = Vec::new();
     let mut not_configured = Vec::new();
     for r in &w.rows {
         let name = esc(&format!("{}「{}」", r.source, r.name));
         match r.state {
             WatchState::Stopped => items.push(format!(
-                "• {name}: 最後に動いたのは {}（{} 日止まっています）",
+                "• {name}: 止まっています。最後に動いたのは {}（{} 日前）。{}",
                 when(&r.last_at),
-                r.stopped_days.unwrap_or(0)
+                r.stopped_days.unwrap_or(0),
+                esc(&r.note)
             )),
             WatchState::Failed => items.push(format!(
-                "• {name}: 最後の実行（{}）が失敗しました",
-                when(&r.last_at)
+                "• {name}: 最後の実行（{}）が失敗しました。{}",
+                when(&r.last_at),
+                esc(&r.note)
             )),
+            WatchState::QuotaOut => {
+                weekly.insert(
+                    format!("quota:{}", r.name),
+                    match r.stopped_days {
+                        Some(d) => format!(
+                            "• {name}: 無料の枠が切れて動いていません。最後に動いたのは {}（{d} 日前）",
+                            when(&r.last_at)
+                        ),
+                        None => format!("• {name}: 無料の枠が切れて動いていません"),
+                    },
+                );
+            }
             WatchState::Unseen => gaps.push(format!("{name}（{}）", esc(&r.note))),
             WatchState::NotConfigured => not_configured.push(name),
             WatchState::Ok | WatchState::ExpectedOff => {}
@@ -70,6 +87,11 @@ pub(super) fn read(w: &WatchResponse) -> Read {
                     ""
                 },
                 m.alert_at
+            ));
+        } else if m.partial {
+            gaps.push(format!(
+                "GitHub Actions の {} の実行時間（途中まで数えて {} 分）",
+                m.month, m.minutes
             ));
         }
     }
@@ -92,6 +114,7 @@ pub(super) fn read(w: &WatchResponse) -> Read {
         rest,
         uncertain: false,
         path: PATH.into(),
+        weekly,
     }
 }
 

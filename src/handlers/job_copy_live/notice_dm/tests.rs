@@ -383,6 +383,7 @@ fn unread_is_never_written_as_zero() {
         rest: vec![],
         uncertain,
         path: "/x".into(),
+        weekly: BTreeMap::new(),
     };
     assert!(compose(Role::Owner, &[(Kind::Mtg, empty(false))], &before)
         .0
@@ -2906,7 +2907,7 @@ async fn stopped_foundations_lead_the_owner_message_only() {
         "先頭に出る: {owner}"
     );
     assert!(
-        owner.contains("GitHub Actions「架空/自動化 前確の見張り」: 最後に動いたのは 12/22 07:30（3 日止まっています）"),
+        owner.contains("GitHub Actions「架空/自動化 前確の見張り」: 止まっています。最後に動いたのは 12/22 07:30（3 日前）"),
         "{owner}"
     );
     assert!(
@@ -2975,4 +2976,54 @@ fn unseen_foundations_are_shown() {
         "{text}"
     );
     assert!(text.contains("止まっていないとは言い切れません"), "{text}");
+}
+
+/// 無料の枠切れは、始まった日と、そのあとは週 1 回だけ知らせる。直ったら忘れ、また始まれば知らせる。
+#[test]
+fn quota_outage_is_told_on_the_first_day_and_then_weekly() {
+    use crate::flow::watch::WatchState;
+    let quota = || {
+        watch_row(
+            "GitHub Actions",
+            "架空/自動化 夜の更新",
+            WatchState::QuotaOut,
+            Some("2026-12-22T06:00:00+09:00"),
+            Some(1),
+            "",
+        )
+    };
+    let unseen = || {
+        watch_row(
+            "GitHub Actions",
+            "架空/自動化",
+            WatchState::Unseen,
+            None,
+            None,
+            "x",
+        )
+    };
+    let mut before = store::Before::default();
+    let mut told = |on: &str, rows: Vec<crate::flow::watch::WatchRow>| {
+        let read = watch_section::read(&watch_answer(rows));
+        let c = message::compose(
+            d(on),
+            Role::Owner,
+            &[(Kind::Watch, read)],
+            &before,
+            "https://app.example.com",
+        );
+        before.seen = c.seen;
+        c.text
+            .is_some_and(|t| t.plain().contains("無料の枠が切れて"))
+    };
+    assert!(told("2026-12-23", vec![quota()]), "始まった日");
+    assert!(!told("2026-12-24", vec![quota()]));
+    // 見られなかった日をはさんでも、数え直さない
+    assert!(!told("2026-12-25", vec![unseen()]));
+    assert!(!told("2026-12-28", vec![quota()]));
+    assert!(told("2026-12-30", vec![quota()]), "7 日たった");
+    assert!(!told("2026-12-31", vec![quota()]));
+    // 直った後にまた切れたら、その日に知らせる
+    assert!(!told("2027-01-04", vec![]));
+    assert!(told("2027-01-05", vec![quota()]));
 }

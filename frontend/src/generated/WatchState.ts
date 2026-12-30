@@ -3,4 +3,4 @@
 /**
  * 見張りの状態
  */
-export type WatchState = "ok" | "stopped" | "failed" | "unseen" | "not_configured" | "expected_off";
+export type WatchState = "ok" | "stopped" | "failed" | "quota_out" | "unseen" | "not_configured" | "expected_off";

@@ -31,8 +31,6 @@ struct Ctx {
 }
 
 pub fn router(access: CrmAccess) -> Router<Arc<AppState>> {
-    // 心拍の「起動してから一度も無い」を見分けるため、起動の時刻を覚える
-    super::heartbeat::mark_started();
     router_with(access, FlowState::global())
 }
 
@@ -244,7 +242,13 @@ async fn watch(
         .ok()
         .is_some_and(|o| !o.trim().is_empty() && o.trim().eq_ignore_ascii_case(&w.email));
     let now = chrono::Utc::now().with_timezone(&jst());
-    let body = super::watch::check(now, owner, true).await;
+    let body = super::watch::check(
+        state.audit.as_ref(),
+        now,
+        owner,
+        super::watch::FRESH_FOR_SCREEN,
+    )
+    .await;
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 

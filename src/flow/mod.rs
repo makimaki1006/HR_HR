@@ -24,6 +24,7 @@ pub mod records;
 pub mod routes;
 pub mod rules;
 pub mod watch;
+mod watch_cron;
 pub mod worker;
 
 use serde::{Deserialize, Serialize};

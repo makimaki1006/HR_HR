@@ -3,24 +3,26 @@
 //! どの土台 (HR_HR の背景の処理・Mac の毎朝の回・GAS・GitHub Actions) が止まっても、次の朝の知らせで
 //! 気づけるようにする。1 つの読み先が落ちても、ほかの見張りと朝の知らせは止めない。
 //!
-//! 状態は 4 つに分ける:
+//! 状態を分ける:
 //! - 止まっている ([`WatchState::Stopped`])・最後の実行が失敗 ([`WatchState::Failed`])
 //! - 見られなかった ([`WatchState::Unseen`]): 読み先が読めない・まだ読んでいない
 //! - 設定が無くて見張れていない ([`WatchState::NotConfigured`])
-//! - 止めてあると分かっている ([`WatchState::ExpectedOff`]): 手で止めた Actions など。知らせには出さない
+//! - 無料の枠が切れて動いていない ([`WatchState::QuotaOut`]): 始まった日と、そのあとは週 1 回だけ知らせる
+//! - 止めてあると分かっている ([`WatchState::ExpectedOff`]): schedule をコメントにした・GitHub の画面で止めた・
+//!   設定に書いた。知らせには出さず、画面では別の欄に出す
 //!
 //! 読み先と決まり (値はすべて仮。環境変数で変えられる):
 //! - HR_HR: [`crate::bg_retry::snapshot`] (`GET /api/admin/background-tasks` と同じ中身)。`stuck` を止まっているとする
 //! - Mac の毎朝の回: 貼り付け先のシートの「最後に貼った時刻」のセル (`FLOW_WATCH_MAC_SHEET_ID`・`FLOW_WATCH_MAC_RANGE`)。
 //!   リクロジの毎朝のシートはオーナーだけが見るので、結果もオーナーにだけ出す (管理者の表では隠す)
 //! - GAS: 心拍の口 ([`super::heartbeat`])。名前ごとの「これだけ空いたら止まっている」時間
-//! - GitHub Actions: 読むだけのトークン (`FLOW_GITHUB_READ_TOKEN`) で、1 日 1 回だけ読む。読む回数に上限を付ける。
-//!   定期 (`schedule`) で動くワークフローの最後の実行と、非公開リポジトリのその月の実行時間 (1 回ごとに 1 分に切り上げ)
+//! - GitHub Actions: 読むだけのトークン (`FLOW_GITHUB_READ_TOKEN`) で読む。読む回数に上限を付ける。
+//!   yml の `schedule` から「動くはずだった最後の時刻」を出し、それから 2 時間 (設定) たっても動いていなければ止まっている。
+//!   朝の知らせは 3 時間以内に読んだ結果だけを使う。非公開リポジトリのその月の実行時間 (1 回ごとに 1 分に切り上げ)
 //! - HubSpot のワークフロー (成約 → 計上の取引): まだ見張らない (数え方を決めてから)
 //!
 //! トークンの値は、ログにもエラーの文にも出さない (状態の番号だけを出す)。
 
-use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -29,6 +31,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+use super::detect::BusinessCalendar;
+use super::watch_cron::{last_due, read_schedule, Schedule};
+use crate::audit::AuditDb;
 use crate::bg_retry::BgTaskStatus;
 
 /// 日本時間
@@ -40,10 +45,14 @@ fn jst() -> FixedOffset {
 pub const ENV_GITHUB_TOKEN: &str = "FLOW_GITHUB_READ_TOKEN";
 /// 見張るリポジトリ (`持ち主/名前` をカンマ区切り)
 pub const ENV_GITHUB_REPOS: &str = "FLOW_WATCH_GITHUB_REPOS";
-/// 止めてあると分かっているワークフロー (`持ち主/名前:ファイル名` か `ファイル名` をカンマ区切り)
-pub const ENV_GITHUB_EXPECTED_OFF: &str = "FLOW_WATCH_GITHUB_EXPECTED_OFF";
-/// 定期のワークフローの最後の実行が、これより古ければ止まっている (日。仮)
-pub const ENV_GITHUB_STALE_DAYS: &str = "FLOW_WATCH_GITHUB_STALE_DAYS";
+/// 止めてあると分かっているもの。`名前=2026-12-20 理由` をカンマ区切り (日付と理由は無くてもよい)。
+/// 名前は、ワークフローの `ファイル名` か `持ち主/名前:ファイル名`、心拍の名前、`mac`
+pub const ENV_EXPECTED_OFF: &str = "FLOW_WATCH_EXPECTED_OFF";
+/// 動くはずの時刻からこれだけ過ぎても動いていなければ止まっている (時間)
+pub const ENV_GITHUB_GRACE_HOURS: &str = "FLOW_WATCH_GITHUB_GRACE_HOURS";
+/// 定期でなく、別の所 (GAS など) から起動されるワークフロー。`ファイル名:時間` か `ファイル名:時間:平日` をカンマ区切り。
+/// 起動の仕方を問わず、最後の実行からこの時間が空いたら止まっている
+pub const ENV_GITHUB_DISPATCHED: &str = "FLOW_WATCH_GITHUB_DISPATCHED";
 /// その月の実行時間がこれを超えたら知らせる (分。無料枠 2,000 分の 7 割。D14)
 pub const ENV_ACTIONS_MINUTES_ALERT: &str = "FLOW_WATCH_ACTIONS_MINUTES_ALERT";
 /// 1 回の読み取りで GitHub を呼ぶ回数の上限
@@ -57,15 +66,23 @@ pub const ENV_MAC_RANGE: &str = "FLOW_WATCH_MAC_RANGE";
 /// 最後に貼った時刻が、これより古ければ止まっている (時間。仮)
 pub const ENV_MAC_MAX_HOURS: &str = "FLOW_WATCH_MAC_MAX_HOURS";
 
-const DEFAULT_GITHUB_STALE_DAYS: u32 = 2;
+const DEFAULT_GITHUB_GRACE_HOURS: u32 = 2;
 const DEFAULT_ACTIONS_MINUTES_ALERT: u32 = 1_400;
-const DEFAULT_GITHUB_MAX_CALLS: u32 = 60;
+const DEFAULT_GITHUB_MAX_CALLS: u32 = 150;
 const DEFAULT_GITHUB_API: &str = "https://api.github.com";
 const DEFAULT_MAC_MAX_HOURS: u32 = 26;
 /// GitHub の 1 回の呼び出しの時間の上限
 const GITHUB_TIMEOUT: Duration = Duration::from_secs(10);
 /// GitHub を 1 回読む全体の時間の上限 (朝の知らせを遅らせない)
 pub const GITHUB_BUDGET: Duration = Duration::from_secs(60);
+/// 読み取りに失敗したあと、読み直すまでの時間
+const GITHUB_RETRY: chrono::Duration = chrono::Duration::minutes(10);
+/// 朝の知らせに使ってよい、GitHub の結果の古さ
+pub const FRESH_FOR_NOTICE: chrono::Duration = chrono::Duration::hours(3);
+/// 管理者の画面に使ってよい古さ (その日のうちに 1 回読む)
+pub const FRESH_FOR_SCREEN: chrono::Duration = chrono::Duration::hours(24);
+/// 1 回の実行の長さの上限 (分)。記録が後から変わって何日分にもなるのを防ぐ (GitHub の 1 つの仕事の上限は 6 時間)
+const MAX_RUN_MINUTES: u32 = 360;
 /// Mac のシートを読む時間の上限
 const MAC_TIMEOUT: Duration = Duration::from_secs(20);
 /// Mac のシートの読み取りを覚える時間 (管理者が画面を開くたびに読まない)
@@ -81,6 +98,8 @@ pub enum WatchState {
     Stopped,
     /// 最後の実行が失敗した
     Failed,
+    /// 無料の枠が切れて動いていない (仕事が 1 つも始まらずに落ちている)
+    QuotaOut,
     /// 見られなかった (読み先が読めない・まだ読んでいない)
     Unseen,
     /// 設定が無くて見張れていない
@@ -150,8 +169,8 @@ fn days_since(from: DateTime<FixedOffset>, now: DateTime<FixedOffset>) -> u32 {
 pub struct GithubConfig {
     pub token: String,
     pub repos: Vec<String>,
-    pub expected_off: BTreeSet<String>,
-    pub stale_days: u32,
+    pub dispatched: Vec<Interval>,
+    pub grace_hours: u32,
     pub minutes_alert: u32,
     pub max_calls: u32,
     pub api: String,
@@ -161,9 +180,105 @@ impl std::fmt::Debug for GithubConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GithubConfig")
             .field("repos", &self.repos)
-            .field("stale_days", &self.stale_days)
+            .field("grace_hours", &self.grace_hours)
             .finish_non_exhaustive()
     }
+}
+
+/// これだけ空いたら止まっている、という間隔 (`名前:時間` か `名前:時間:平日`)
+#[derive(Debug, Clone, PartialEq)]
+pub struct Interval {
+    pub name: String,
+    pub hours: u32,
+    /// 土日と、決まりの表の休みの日を時間に数えない
+    pub weekdays: bool,
+}
+
+impl Interval {
+    /// `名前:時間:平日` を読む。時間が無い・読めなければ `default`
+    pub fn parse(item: &str, default: u32) -> Option<Self> {
+        let item = item.trim();
+        let (item, weekdays) = match item.strip_suffix(":平日") {
+            Some(i) => (i, true),
+            None => (item, false),
+        };
+        let (name, hours) = match item.rsplit_once(':') {
+            Some((n, h)) => (
+                n.trim(),
+                h.trim()
+                    .parse()
+                    .ok()
+                    .filter(|h| (1..=24 * 31).contains(h))
+                    .unwrap_or(default),
+            ),
+            None => (item, default),
+        };
+        (!name.is_empty()).then(|| Self {
+            name: name.to_string(),
+            hours,
+            weekdays,
+        })
+    }
+
+    /// `last` から `now` までが、この間隔を (`slack` 時間のゆとりを足して) 超えたか
+    fn over(
+        &self,
+        last: DateTime<FixedOffset>,
+        now: DateTime<FixedOffset>,
+        slack: i64,
+        cal: &BusinessCalendar,
+    ) -> bool {
+        let gone = if self.weekdays {
+            weekday_time(last, now, cal)
+        } else {
+            now - last
+        };
+        gone > chrono::Duration::hours(i64::from(self.hours) + slack)
+    }
+
+    fn label(&self) -> String {
+        format!(
+            "{}{} 時間",
+            if self.weekdays { "平日の " } else { "" },
+            self.hours
+        )
+    }
+}
+
+/// `from` から `to` までのうち、営業日の分の時間
+fn weekday_time(
+    from: DateTime<FixedOffset>,
+    to: DateTime<FixedOffset>,
+    cal: &BusinessCalendar,
+) -> chrono::Duration {
+    let (from, to) = (from.with_timezone(&jst()), to.with_timezone(&jst()));
+    let midnight = |d: NaiveDate| {
+        jst()
+            .from_local_datetime(&d.and_hms_opt(0, 0, 0).expect("0 時"))
+            .single()
+            .expect("JST は一意")
+    };
+    let mut sum = chrono::Duration::zero();
+    // 長く止まっているものは、400 日で打ち切っても間隔を超えることに変わりはない
+    let mut d = from
+        .date_naive()
+        .max(to.date_naive() - chrono::Duration::days(400));
+    while d <= to.date_naive() {
+        let next = d + chrono::Duration::days(1);
+        if cal.is_business_day(d) {
+            sum += (to.min(midnight(next)) - from.max(midnight(d))).max(chrono::Duration::zero());
+        }
+        d = next;
+    }
+    sum
+}
+
+/// 止めてあると分かっているもの 1 つ
+#[derive(Debug, Clone, PartialEq)]
+pub struct Off {
+    pub key: String,
+    /// 止めた日と理由 (人が書いたまま)
+    pub why: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,7 +296,25 @@ pub struct WatchConfig {
     pub github_no_repos: bool,
     pub mac: Option<MacConfig>,
     /// 心拍の名前と、これだけ空いたら止まっている時間
-    pub heartbeats: Vec<(String, u32)>,
+    pub heartbeats: Vec<Interval>,
+    /// 止めてあると分かっているもの
+    pub off: Vec<Off>,
+}
+
+impl WatchConfig {
+    /// 止めてあると書いてあれば、その補足
+    fn off(&self, keys: &[&str]) -> Option<String> {
+        self.off
+            .iter()
+            .find(|o| keys.contains(&o.key.as_str()))
+            .map(|o| {
+                if o.why.is_empty() {
+                    "止めてあります（理由は書かれていません）".to_string()
+                } else {
+                    format!("止めてあります（{}）", o.why)
+                }
+            })
+    }
 }
 
 fn list(v: Option<String>) -> Vec<String> {
@@ -220,11 +353,14 @@ impl WatchConfig {
             .map(|token| GithubConfig {
                 token,
                 repos,
-                expected_off: list(get(ENV_GITHUB_EXPECTED_OFF)).into_iter().collect(),
-                stale_days: num(
-                    get(ENV_GITHUB_STALE_DAYS),
-                    DEFAULT_GITHUB_STALE_DAYS,
-                    1..=60,
+                dispatched: list(get(ENV_GITHUB_DISPATCHED))
+                    .iter()
+                    .filter_map(|i| Interval::parse(i, super::heartbeat::DEFAULT_MAX_HOURS))
+                    .collect(),
+                grace_hours: num(
+                    get(ENV_GITHUB_GRACE_HOURS),
+                    DEFAULT_GITHUB_GRACE_HOURS,
+                    1..=48,
                 ),
                 minutes_alert: num(
                     get(ENV_ACTIONS_MINUTES_ALERT),
@@ -249,6 +385,19 @@ impl WatchConfig {
             github_no_repos,
             mac,
             heartbeats: super::heartbeat::configured(&get),
+            off: list(get(ENV_EXPECTED_OFF))
+                .iter()
+                .map(|i| match i.split_once('=') {
+                    Some((k, why)) => Off {
+                        key: k.trim().into(),
+                        why: why.trim().into(),
+                    },
+                    None => Off {
+                        key: i.clone(),
+                        why: String::new(),
+                    },
+                })
+                .collect(),
         }
     }
 }
@@ -292,64 +441,98 @@ pub fn bg_rows(tasks: &[BgTaskStatus], now: DateTime<FixedOffset>) -> Vec<WatchR
                 stopped_days: stuck.then(|| since.map(|s| days_since(s, now)).unwrap_or(0)),
                 note: match task.state.as_str() {
                     "stuck" => format!("{} 回続けて失敗しています", task.failures),
-                    "retrying" => "失敗してやり直しています".into(),
-                    _ => String::new(),
+                    "retrying" => "起動時の読み取りに失敗して、やり直しています".into(),
+                    _ => "起動時の読み取りが済んだかだけを見ています".into(),
                 },
             }
         })
         .collect()
 }
 
-/// GAS の心拍。`beats` は (名前, 最後に届いた時刻)。`up_since` はこの起動の時刻 (記録は再起動で消える)
+/// 届いた心拍 1 つ
+#[derive(Debug, Clone, PartialEq)]
+pub struct Beat {
+    pub name: String,
+    pub at: DateTime<FixedOffset>,
+    /// 記録から読んだもの (この起動ではまだ届いていない)。記録は 6 時間おきなので、その分だけ古いことがある
+    pub stored: bool,
+}
+
+/// GAS の心拍。`beats` は記録を読めなければ None (この起動で届いた分だけが分かるときは Some)
 pub fn heartbeat_rows(
-    configured: &[(String, u32)],
-    beats: &[(String, DateTime<FixedOffset>)],
+    cfg: &WatchConfig,
+    beats: &[Beat],
+    records_read: bool,
     now: DateTime<FixedOffset>,
-    up_since: DateTime<FixedOffset>,
+    cal: &BusinessCalendar,
 ) -> Vec<WatchRow> {
-    if configured.is_empty() {
-        return vec![WatchRow {
+    let row =
+        |name: &str, state, last: Option<DateTime<FixedOffset>>, days, note: String| WatchRow {
             source: "GAS".into(),
-            name: "心拍".into(),
-            state: WatchState::NotConfigured,
-            last_at: None,
-            stopped_days: None,
-            note: format!(
+            name: name.into(),
+            state,
+            last_at: last.map(iso),
+            stopped_days: days,
+            note,
+        };
+    if cfg.heartbeats.is_empty() {
+        return vec![row(
+            "心拍",
+            WatchState::NotConfigured,
+            None,
+            None,
+            format!(
                 "{} が無いので見張っていません（GAS に心拍の 1 行を足してから）",
                 super::heartbeat::ENV_NAMES
             ),
-        }];
+        )];
     }
-    configured
+    cfg.heartbeats
         .iter()
-        .map(|(name, hours)| {
-            let max = chrono::Duration::hours(i64::from(*hours));
-            let last = beats.iter().find(|(n, _)| n == name).map(|(_, t)| *t);
-            let (state, stopped_days, note) = match last {
-                Some(t) if now - t > max => (
-                    WatchState::Stopped,
-                    Some(days_since(t, now)),
-                    format!("{hours} 時間より長く心拍がありません"),
+        .map(|c| {
+            let beat = beats.iter().find(|b| b.name == c.name);
+            if let Some(why) = cfg.off(&[&c.name]) {
+                return row(
+                    &c.name,
+                    WatchState::ExpectedOff,
+                    beat.map(|b| b.at),
+                    None,
+                    why,
+                );
+            }
+            match beat {
+                Some(b) => {
+                    let slack = if b.stored {
+                        super::heartbeat::WRITE_EVERY.num_hours()
+                    } else {
+                        0
+                    };
+                    if c.over(b.at, now, slack, cal) {
+                        row(
+                            &c.name,
+                            WatchState::Stopped,
+                            Some(b.at),
+                            Some(days_since(b.at, now)),
+                            format!("{}より長く心拍がありません", c.label()),
+                        )
+                    } else {
+                        row(&c.name, WatchState::Ok, Some(b.at), None, String::new())
+                    }
+                }
+                None if records_read => row(
+                    &c.name,
+                    WatchState::NotConfigured,
+                    None,
+                    None,
+                    "心拍がまだ一度も届いていません（GAS に 1 行を足してから見張れます）".into(),
                 ),
-                Some(_) => (WatchState::Ok, None, String::new()),
-                None if now - up_since > max => (
-                    WatchState::Stopped,
-                    Some(days_since(up_since, now)),
-                    format!("起動してから {hours} 時間より長く心拍が届いていません"),
-                ),
-                None => (
+                None => row(
+                    &c.name,
                     WatchState::Unseen,
                     None,
-                    "起動してから、まだ心拍が届いていません（記録は再起動で消えます）".into(),
+                    None,
+                    "心拍の記録を読めませんでした".into(),
                 ),
-            };
-            WatchRow {
-                source: "GAS".into(),
-                name: name.clone(),
-                state,
-                last_at: last.map(iso),
-                stopped_days,
-                note,
             }
         })
         .collect()
@@ -417,7 +600,17 @@ pub fn mac_row(
     }
 }
 
-/// GitHub のワークフロー 1 つの最後の定期の実行
+/// 最後の実行
+#[derive(Debug, Clone, PartialEq)]
+pub struct LastRun {
+    pub at: DateTime<FixedOffset>,
+    /// 結果 (`success`・`failure` など。動いている途中なら None)
+    pub conclusion: Option<String>,
+    /// 仕事が 1 つも始まらずに落ちた (無料の枠切れ)
+    pub not_started: bool,
+}
+
+/// GitHub のワークフロー 1 つ
 #[derive(Debug, Clone, PartialEq)]
 pub struct Workflow {
     pub repo: String,
@@ -426,10 +619,15 @@ pub struct Workflow {
     pub file: String,
     /// GitHub の `state` (`active`・`disabled_manually` など)
     pub state: String,
-    /// 最後の定期の実行の時刻
-    pub last_at: Option<DateTime<FixedOffset>>,
-    /// 最後の定期の実行の結果 (`success`・`failure` など。動いている途中なら None)
-    pub conclusion: Option<String>,
+    pub created_at: Option<DateTime<FixedOffset>>,
+    pub schedule: Schedule,
+    pub last: Option<LastRun>,
+    /// 最後に本当に動いた (仕事が始まった) 時刻
+    pub last_real: Option<DateTime<FixedOffset>>,
+    /// 最後に成功した時刻
+    pub last_success: Option<DateTime<FixedOffset>>,
+    /// 枠切れで落ち始めた時刻
+    pub quota_since: Option<DateTime<FixedOffset>>,
 }
 
 /// GitHub を 1 回読んだ結果
@@ -444,17 +642,146 @@ pub struct GithubSnap {
     pub partial: bool,
 }
 
-/// 止めてあると分かっているか (`持ち主/名前:ファイル名` か `ファイル名` で書く)
-fn expected_off(cfg: &GithubConfig, w: &Workflow) -> bool {
-    cfg.expected_off.contains(&w.file)
-        || cfg.expected_off.contains(&format!("{}:{}", w.repo, w.file))
+impl GithubSnap {
+    /// 何も読めなかった (少し後で読み直す)
+    fn nothing(&self) -> bool {
+        self.workflows.is_empty() && !self.errors.is_empty()
+    }
 }
 
-/// GitHub Actions の行
+fn md(t: DateTime<FixedOffset>) -> String {
+    t.with_timezone(&jst()).format("%m/%d %H:%M").to_string()
+}
+
+/// ワークフロー 1 つの状態 (状態, 最後の時刻, 日数, 補足)
+fn judge(
+    cfg: &WatchConfig,
+    g: &GithubConfig,
+    w: &Workflow,
+    now: DateTime<FixedOffset>,
+    cal: &BusinessCalendar,
+) -> (
+    WatchState,
+    Option<DateTime<FixedOffset>>,
+    Option<u32>,
+    String,
+) {
+    let last_at = w.last.as_ref().map(|l| l.at);
+    let key = format!("{}:{}", w.repo, w.file);
+    if let Some(why) = cfg.off(&[&w.file, &key]) {
+        return (WatchState::ExpectedOff, last_at, None, why);
+    }
+    let days = |t: Option<DateTime<FixedOffset>>| t.map(|t| days_since(t, now));
+    let interval = g
+        .dispatched
+        .iter()
+        .find(|i| i.name == w.file || i.name == key);
+    // 60 日動きが無いと GitHub が自動で止める。だれも止めていないので「止まっている」
+    if w.state == "disabled_inactivity" {
+        return (
+            WatchState::Stopped,
+            last_at,
+            days(last_at),
+            "GitHub が自動で止めました（60 日動きが無いため）".into(),
+        );
+    }
+    if w.state != "active" {
+        return (
+            WatchState::ExpectedOff,
+            last_at,
+            None,
+            "GitHub の画面で止めてあります".into(),
+        );
+    }
+    if w.schedule.crons.is_empty() && interval.is_none() {
+        return (
+            WatchState::ExpectedOff,
+            last_at,
+            None,
+            "定期の設定をコメントにして止めてあります".into(),
+        );
+    }
+    let due = match last_due(
+        &w.schedule.crons,
+        (now - chrono::Duration::hours(i64::from(g.grace_hours))).to_utc(),
+    ) {
+        Ok(d) => d.map(|d| d.with_timezone(&jst())),
+        Err(()) => {
+            return (
+                WatchState::Unseen,
+                last_at,
+                None,
+                "定期の設定（cron）を読めませんでした".into(),
+            )
+        }
+    };
+    let Some(last) = &w.last else {
+        return match due {
+            Some(d) if w.created_at.is_some_and(|c| c < d) => (
+                WatchState::Stopped,
+                None,
+                days(w.created_at),
+                format!("{} に動くはずでしたが、一度も動いていません", md(d)),
+            ),
+            _ => (WatchState::Ok, None, None, "まだ最初の実行の前です".into()),
+        };
+    };
+    if let Some(d) = due.filter(|d| last.at < *d) {
+        return (
+            WatchState::Stopped,
+            last_at,
+            days(last_at),
+            format!("{} に動くはずでしたが、動いていません", md(d)),
+        );
+    }
+    if let Some(i) = interval.filter(|i| due.is_none() && i.over(last.at, now, 0, cal)) {
+        return (
+            WatchState::Stopped,
+            last_at,
+            days(last_at),
+            format!("{}より長く動いていません", i.label()),
+        );
+    }
+    if last.not_started {
+        let since = w
+            .quota_since
+            .map(|t| format!("{} から、", md(t)))
+            .unwrap_or_default();
+        return (
+            WatchState::QuotaOut,
+            w.last_real,
+            days(w.last_real),
+            format!("{since}仕事が 1 つも始まらずに落ちています"),
+        );
+    }
+    let failed = match last.conclusion.as_deref() {
+        Some("failure" | "timed_out" | "startup_failure") => true,
+        // 1 回の取り消しはよくあるので、動くはずの回に成功が 1 つも無いときだけ
+        Some("cancelled") => w
+            .last_success
+            .is_none_or(|s| due.map_or(now - s > chrono::Duration::days(2), |d| s < d)),
+        _ => false,
+    };
+    if failed {
+        return (
+            WatchState::Failed,
+            last_at,
+            days(w.last_success),
+            match w.last_success {
+                Some(s) => format!("最後に成功したのは {}", md(s)),
+                None => "成功した記録がありません".into(),
+            },
+        );
+    }
+    (WatchState::Ok, last_at, None, String::new())
+}
+
+/// GitHub Actions の行。`snap` は使ってよい新しさのものだけ (古ければ None)
 pub fn github_rows(
     cfg: &WatchConfig,
     snap: Option<&GithubSnap>,
     now: DateTime<FixedOffset>,
+    cal: &BusinessCalendar,
 ) -> Vec<WatchRow> {
     let row = |name: String, state, last_at, stopped_days, note: String| WatchRow {
         source: "GitHub Actions".into(),
@@ -484,7 +811,7 @@ pub fn github_rows(
             WatchState::Unseen,
             None,
             None,
-            "まだ読んでいません（朝の知らせの前に 1 日 1 回読みます）".into(),
+            "今日の分をまだ読めていません".into(),
         )];
     };
     let mut out: Vec<WatchRow> = s
@@ -492,46 +819,16 @@ pub fn github_rows(
         .iter()
         .map(|(repo, why)| row(repo.clone(), WatchState::Unseen, None, None, why.clone()))
         .collect();
-    let stale = chrono::Duration::days(i64::from(g.stale_days));
-    for w in &s.workflows {
-        let name = format!("{} {}", w.repo, w.name);
-        let last = w.last_at.map(iso);
-        if expected_off(g, w) || w.state != "active" {
-            out.push(row(
-                name,
-                WatchState::ExpectedOff,
-                last,
-                None,
-                "止めてあります".into(),
-            ));
-            continue;
-        }
-        let Some(at) = w.last_at else {
-            continue;
-        };
-        if now - at > stale {
-            out.push(row(
-                name,
-                WatchState::Stopped,
-                last,
-                Some(days_since(at, now)),
-                format!("{} 日より長く定期の実行がありません", g.stale_days),
-            ));
-        } else if matches!(
-            w.conclusion.as_deref(),
-            Some("failure" | "timed_out" | "startup_failure")
-        ) {
-            out.push(row(
-                name,
-                WatchState::Failed,
-                last,
-                Some(days_since(at, now)),
-                "最後の定期の実行が失敗しました".into(),
-            ));
-        } else {
-            out.push(row(name, WatchState::Ok, last, None, String::new()));
-        }
-    }
+    out.extend(s.workflows.iter().map(|w| {
+        let (state, last, days, note) = judge(cfg, g, w, now, cal);
+        row(
+            format!("{} {}", w.repo, w.name),
+            state,
+            last.map(iso),
+            days,
+            note,
+        )
+    }));
     out
 }
 
@@ -561,6 +858,90 @@ struct Gh<'a> {
 impl Gh<'_> {
     /// 1 回読む。上限を超えたら `Err("limit")`。失敗は状態の番号だけを返す
     async fn get(&mut self, path: &str) -> Result<Value, String> {
+        let text = self.text(path, "application/vnd.github+json").await?;
+        serde_json::from_str(&text).map_err(|_| "GitHub の応答を読めませんでした".to_string())
+    }
+
+    /// 実行の一覧の 1 件目
+    async fn first_run(
+        &mut self,
+        repo: &str,
+        id: u64,
+        query: &str,
+    ) -> Result<Option<Value>, String> {
+        let v = self
+            .get(&format!(
+                "/repos/{repo}/actions/workflows/{id}/runs?{query}per_page=1"
+            ))
+            .await?;
+        Ok(v["workflow_runs"].get(0).cloned())
+    }
+
+    /// 仕事が 1 つも始まらずに落ちた実行か (飛ばした仕事は数えない。仕事の一覧が空なら、枠切れとは決めない)
+    async fn not_started(&mut self, repo: &str, run: &Value) -> Result<bool, String> {
+        if !matches!(
+            run["conclusion"].as_str(),
+            Some("failure" | "startup_failure" | "cancelled")
+        ) {
+            return Ok(false);
+        }
+        let Some(id) = run["id"].as_u64() else {
+            return Ok(false);
+        };
+        let v = self
+            .get(&format!(
+                "/repos/{repo}/actions/runs/{id}/jobs?per_page=100"
+            ))
+            .await?;
+        let jobs: Vec<&Value> = v["jobs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|j| j["conclusion"] != "skipped")
+            .collect();
+        Ok(!jobs.is_empty()
+            && jobs
+                .iter()
+                .all(|j| j["steps"].as_array().is_none_or(Vec::is_empty)))
+    }
+
+    /// 枠切れで落ち始めた実行と、その前の最後に本当に動いた時刻を探す。
+    /// 最後の成功より後の実行は「動いて失敗 → 枠切れ」の順に並ぶとみて、境目を半分ずつ絞る
+    async fn quota_edge(
+        &mut self,
+        repo: &str,
+        id: u64,
+        query: &str,
+        success: Option<DateTime<FixedOffset>>,
+    ) -> Result<(Option<DateTime<FixedOffset>>, Option<DateTime<FixedOffset>>), String> {
+        let from = success
+            .map(|s| format!("created=%3E{}&", s.to_utc().format("%Y-%m-%dT%H:%M:%SZ")))
+            .unwrap_or_default();
+        let v = self
+            .get(&format!(
+                "/repos/{repo}/actions/workflows/{id}/runs?{query}{from}per_page=100"
+            ))
+            .await?;
+        let mut runs: Vec<Value> = v["workflow_runs"].as_array().cloned().unwrap_or_default();
+        runs.reverse();
+        let (mut lo, mut hi) = (0, runs.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.not_started(repo, &runs[mid]).await? {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let at = |i: usize| runs.get(i).and_then(|r| time_of(r, "created_at"));
+        // 100 件より多いときは、一番古い実行がすでに枠切れなら、始まりは分からない
+        let cut = v["total_count"].as_u64().unwrap_or(0) > runs.len() as u64;
+        let since = if lo == 0 && cut { None } else { at(lo) };
+        let real = lo.checked_sub(1).and_then(at).or(success);
+        Ok((since, real))
+    }
+
+    async fn text(&mut self, path: &str, accept: &str) -> Result<String, String> {
         if self.calls >= self.cfg.max_calls || tokio::time::Instant::now() >= self.deadline {
             return Err("limit".into());
         }
@@ -570,7 +951,7 @@ impl Gh<'_> {
             .http
             .get(&url)
             .bearer_auth(&self.cfg.token)
-            .header("Accept", "application/vnd.github+json")
+            .header("Accept", accept)
             .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", "hrhr-flow-watch")
             .timeout(GITHUB_TIMEOUT)
@@ -581,7 +962,7 @@ impl Gh<'_> {
         if !status.is_success() {
             return Err(format!("GitHub が HTTP {} を返しました", status.as_u16()));
         }
-        res.json::<Value>()
+        res.text()
             .await
             .map_err(|_| "GitHub の応答を読めませんでした".to_string())
     }
@@ -603,7 +984,89 @@ pub fn run_minutes(run: &Value) -> u32 {
         return 0;
     };
     let secs = (b - a).num_seconds().max(0);
-    ((secs + 59) / 60) as u32
+    (((secs + 59) / 60) as u32).min(MAX_RUN_MINUTES)
+}
+
+/// ワークフロー 1 つを読む。定期で動かず、止めた跡も無く、見張る設定も無いものは None
+async fn read_workflow(gh: &mut Gh<'_>, repo: &str, w: &Value) -> Result<Option<Workflow>, String> {
+    let text = |k: &str| w[k].as_str().unwrap_or_default().to_string();
+    let Some(id) = w["id"].as_u64() else {
+        return Ok(None);
+    };
+    let path = text("path");
+    let mut out = Workflow {
+        repo: repo.to_string(),
+        name: text("name"),
+        file: path.rsplit('/').next().unwrap_or_default().to_string(),
+        state: text("state"),
+        created_at: time_of(w, "created_at"),
+        schedule: Schedule::default(),
+        last: None,
+        last_real: None,
+        last_success: None,
+        quota_since: None,
+    };
+    if out.state != "active" && out.state != "disabled_inactivity" {
+        return Ok(Some(out));
+    }
+    let key = format!("{repo}:{}", out.file);
+    let dispatched = gh
+        .cfg
+        .dispatched
+        .iter()
+        .any(|i| i.name == out.file || i.name == key);
+    // GitHub が自動で作る項目 (`dynamic/...`) には yml が無い
+    if !path.starts_with(".github/workflows/") {
+        return Ok(None);
+    }
+    let yml = gh
+        .text(
+            &format!("/repos/{repo}/contents/{path}"),
+            "application/vnd.github.raw+json",
+        )
+        .await;
+    out.schedule = match yml {
+        Ok(y) => read_schedule(&y),
+        // 消したワークフローも、実行が残っていれば一覧に出る
+        Err(e) if e.contains("HTTP 404") && !dispatched => return Ok(None),
+        Err(_) if dispatched => Schedule::default(),
+        // "limit" は、そのまま返す (ほかのワークフローを読むのもやめる)
+        Err(e) if e == "limit" => return Err(e),
+        Err(e) => return Err(format!("定期の設定を読めませんでした。{e}")),
+    };
+    if out.schedule.crons.is_empty() && !dispatched {
+        return Ok(out.schedule.commented.then_some(out));
+    }
+    // 定期のものは定期の実行だけを見る (人が手で動かした回で「動いている」としない)
+    let query = if out.schedule.crons.is_empty() {
+        ""
+    } else {
+        "event=schedule&"
+    };
+    let Some(run) = gh.first_run(repo, id, query).await? else {
+        return Ok(Some(out));
+    };
+    let Some(at) = time_of(&run, "created_at") else {
+        return Ok(Some(out));
+    };
+    let conclusion = run["conclusion"].as_str().map(str::to_string);
+    out.last_success = if conclusion.as_deref() == Some("success") {
+        Some(at)
+    } else {
+        gh.first_run(repo, id, &format!("{query}status=success&"))
+            .await?
+            .and_then(|r| time_of(&r, "created_at"))
+    };
+    let not_started = gh.not_started(repo, &run).await?;
+    if not_started {
+        (out.quota_since, out.last_real) = gh.quota_edge(repo, id, query, out.last_success).await?;
+    }
+    out.last = Some(LastRun {
+        at,
+        conclusion,
+        not_started,
+    });
+    Ok(Some(out))
 }
 
 /// GitHub を読む。リポジトリ 1 つが読めなくても、ほかのリポジトリは読む
@@ -653,62 +1116,24 @@ pub async fn read_github(
             .into_iter()
             .flatten()
         {
-            let Some(id) = w.get("id").and_then(Value::as_u64) else {
-                continue;
-            };
-            let state = w
-                .get("state")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let name = w
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let file = w
-                .get("path")
-                .and_then(Value::as_str)
-                .and_then(|p| p.rsplit('/').next())
-                .unwrap_or_default()
-                .to_string();
-            // 定期 (schedule) で動いた最後の 1 回。定期で動かないワークフローは見張らない
-            let runs = match gh
-                .get(&format!(
-                    "/repos/{repo}/actions/workflows/{id}/runs?event=schedule&per_page=1"
-                ))
-                .await
-            {
-                Ok(v) => v,
+            match read_workflow(&mut gh, repo, w).await {
+                Ok(Some(w)) => snap.workflows.push(w),
+                Ok(None) => {}
                 Err(e) => {
-                    note_error(&mut snap, repo, e);
-                    break;
+                    let stop = e == "limit";
+                    let name = w["name"].as_str().unwrap_or_default();
+                    note_error(&mut snap, &format!("{repo} {name}"), e);
+                    if stop {
+                        break;
+                    }
                 }
-            };
-            let Some(last) = runs
-                .get("workflow_runs")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-            else {
-                continue;
-            };
-            snap.workflows.push(Workflow {
-                repo: repo.clone(),
-                name,
-                file,
-                state,
-                last_at: time_of(last, "created_at"),
-                conclusion: last
-                    .get("conclusion")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            });
+            }
         }
         if !private {
             continue;
         }
         // 非公開リポジトリのその月の実行時間 (1 回ごとに 1 分に切り上げて足す)
-        for page in 1..=50u32 {
+        for page in 1..=10u32 {
             let path = format!(
                 "/repos/{repo}/actions/runs?created=%3E%3D{}&per_page=100&page={page}",
                 month_start.format("%Y-%m-%d")
@@ -736,6 +1161,8 @@ pub async fn read_github(
             if runs.len() < 100 {
                 break;
             }
+            // この絞り方で GitHub が返すのは 1,000 件まで
+            snap.partial |= page == 10;
         }
     }
     snap
@@ -756,33 +1183,67 @@ fn note_error(snap: &mut GithubSnap, repo: &str, e: String) {
 
 #[derive(Default)]
 struct Cache {
+    /// 最後に**読み終えた**結果
     github: Option<GithubSnap>,
-    /// GitHub を読みに行った日 (日本時間)。同じ日は読み直さない
-    github_day: Option<NaiveDate>,
+    /// 最後に読み始めた時刻 (失敗が続くとき、続けて読まない)
+    tried: Option<DateTime<FixedOffset>>,
     mac: Option<(DateTime<FixedOffset>, Result<String, String>)>,
 }
 
 static CACHE: Mutex<Cache> = Mutex::new(Cache {
     github: None,
-    github_day: None,
+    tried: None,
     mac: None,
 });
+/// GitHub を同時に 2 つ読まない
+static READING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
     let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
     f(&mut g)
 }
 
-/// この日に GitHub を読みに行くか (1 日 1 回。読みに行くと決めたら、その日はもう読まない)
-fn take_github_turn(today: NaiveDate) -> bool {
-    cache(|c| {
-        if c.github_day == Some(today) {
-            false
-        } else {
-            c.github_day = Some(today);
-            true
+/// 使ってよい新しさ (同じ日に読み、`fresh` より古くない) の結果
+fn usable(now: DateTime<FixedOffset>, fresh: chrono::Duration) -> Option<GithubSnap> {
+    let day = |t: DateTime<FixedOffset>| t.with_timezone(&jst()).date_naive();
+    cache(|c| c.github.clone()).filter(|s| day(s.read_at) == day(now) && now - s.read_at <= fresh)
+}
+
+/// GitHub の結果。使える結果が無ければ読む。読む処理は要求と切り離し、画面を閉じても最後まで読む
+async fn github_snap(
+    cfg: &GithubConfig,
+    now: DateTime<FixedOffset>,
+    fresh: chrono::Duration,
+) -> Option<GithubSnap> {
+    let good = |now, fresh| usable(now, fresh).filter(|s| !s.nothing());
+    if let Some(s) = good(now, fresh) {
+        return Some(s);
+    }
+    let cfg = cfg.clone();
+    let read = tokio::spawn(async move {
+        let _one = READING.lock().await;
+        let soon = cache(|c| c.tried.is_some_and(|t| now - t < GITHUB_RETRY));
+        if good(now, fresh).is_some() || soon {
+            return;
         }
-    })
+        cache(|c| c.tried = Some(now));
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
+        let snap = read_github(&http, &cfg, now).await;
+        tracing::info!(
+            workflows = snap.workflows.len(),
+            errors = snap.errors.len(),
+            minutes = snap.minutes,
+            partial = snap.partial,
+            "土台の止まりの見張り: GitHub を読みました"
+        );
+        cache(|c| c.github = Some(snap));
+    });
+    let _ = tokio::time::timeout(GITHUB_BUDGET + GITHUB_TIMEOUT, read).await;
+    // 前の日・古い結果は、今日のものとして出さない
+    usable(now, fresh)
 }
 
 async fn read_mac(cfg: &MacConfig, now: DateTime<FixedOffset>) -> Result<String, String> {
@@ -810,70 +1271,94 @@ async fn read_mac(cfg: &MacConfig, now: DateTime<FixedOffset>) -> Result<String,
 }
 
 /// 見張りを 1 回確かめる。`owner` なら Mac の毎朝の回の行も出す (オーナーにだけ出す)。
-/// `may_read_github` なら、今日まだ読んでいなければ GitHub を読む (朝の知らせの前と管理者の画面)
+/// `fresh` は使ってよい GitHub の結果の古さ ([`FRESH_FOR_NOTICE`]・[`FRESH_FOR_SCREEN`])
 pub async fn check(
+    audit: Option<&AuditDb>,
     now: DateTime<FixedOffset>,
     owner: bool,
-    may_read_github: bool,
+    fresh: chrono::Duration,
 ) -> WatchResponse {
     let cfg = WatchConfig::from_env();
-    let today = now.with_timezone(&jst()).date_naive();
-    if let Some(g) = cfg.github.as_ref() {
-        if may_read_github && take_github_turn(today) {
-            let http = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_default();
-            let snap = read_github(&http, g, now).await;
-            tracing::info!(
-                workflows = snap.workflows.len(),
-                errors = snap.errors.len(),
-                minutes = snap.minutes,
-                partial = snap.partial,
-                "土台の止まりの見張り: GitHub を読みました"
-            );
-            cache(|c| c.github = Some(snap));
+    let github = async {
+        match cfg.github.as_ref() {
+            Some(g) => github_snap(g, now, fresh).await,
+            None => None,
         }
-    }
-    let github = cache(|c| c.github.clone());
-    let mac = match (owner, cfg.mac.as_ref()) {
-        (true, Some(m)) => Some(read_mac(m, now).await),
-        _ => None,
     };
-    let beats = super::heartbeat::snapshot();
+    let mac = async {
+        match (owner, cfg.mac.as_ref()) {
+            (true, Some(m)) if cfg.off(&["mac"]).is_none() => Some(read_mac(m, now).await),
+            _ => None,
+        }
+    };
+    let beats = async {
+        if cfg.heartbeats.is_empty() {
+            (Vec::new(), true)
+        } else {
+            super::heartbeat::latest(audit).await
+        }
+    };
+    let cal = async {
+        let s = super::worker::FlowState::global().settings(audit).await;
+        let (days, yearly) = super::worker::FlowState::effective(&s).holiday_set();
+        BusinessCalendar::new(days, yearly)
+    };
+    let (github, mac, (beats, records_read), cal) = tokio::join!(github, mac, beats, cal);
     compose(
         &cfg,
-        &crate::bg_retry::snapshot(),
-        &beats,
-        github.as_ref(),
-        mac.as_ref(),
+        &Seen {
+            tasks: crate::bg_retry::snapshot(),
+            beats,
+            records_read,
+            github,
+            mac,
+        },
         owner,
         now,
-        super::heartbeat::started_at(),
+        &cal,
     )
 }
 
+/// 見張りが読んだもの
+#[derive(Default)]
+pub struct Seen {
+    pub tasks: Vec<BgTaskStatus>,
+    pub beats: Vec<Beat>,
+    /// 心拍の記録を読めたか
+    pub records_read: bool,
+    pub github: Option<GithubSnap>,
+    pub mac: Option<Result<String, String>>,
+}
+
 /// 読んだものから応答を組み立てる (純粋な計算)
-#[allow(clippy::too_many_arguments)]
 pub fn compose(
     cfg: &WatchConfig,
-    tasks: &[BgTaskStatus],
-    beats: &[(String, DateTime<FixedOffset>)],
-    github: Option<&GithubSnap>,
-    mac: Option<&Result<String, String>>,
+    seen: &Seen,
     owner: bool,
     now: DateTime<FixedOffset>,
-    up_since: DateTime<FixedOffset>,
+    cal: &BusinessCalendar,
 ) -> WatchResponse {
-    let mut rows = bg_rows(tasks, now);
+    let mut rows = bg_rows(&seen.tasks, now);
     let mut hidden = 0;
     if owner {
-        rows.push(mac_row(cfg.mac.as_ref(), mac, now));
+        let mut m = mac_row(cfg.mac.as_ref(), seen.mac.as_ref(), now);
+        if let Some(why) = cfg.off(&["mac"]) {
+            m.state = WatchState::ExpectedOff;
+            m.note = why;
+        }
+        rows.push(m);
     } else {
         hidden += 1;
     }
-    rows.extend(heartbeat_rows(&cfg.heartbeats, beats, now, up_since));
-    rows.extend(github_rows(cfg, github, now));
+    let github = seen.github.as_ref();
+    rows.extend(heartbeat_rows(
+        cfg,
+        &seen.beats,
+        seen.records_read,
+        now,
+        cal,
+    ));
+    rows.extend(github_rows(cfg, github, now, cal));
     rows.push(hubspot_workflow_row());
     let actions_minutes = match (cfg.github.as_ref(), github) {
         (Some(g), Some(s)) => Some(ActionsMinutes {

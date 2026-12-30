@@ -53,4 +53,5 @@
 .flow-watch { margin-top: 28px; }
 .flow-watch-title { font-size: 15px; margin: 0 0 6px; }
 .flow-watch tr[data-state="stopped"] td:first-child,
+.flow-watch tr[data-state="quota_out"] td:first-child,
 .flow-watch tr[data-state="failed"] td:first-child { font-weight: 700; }

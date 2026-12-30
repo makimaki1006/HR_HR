@@ -238,6 +238,8 @@ enum Read {
         /// 0 件でも、読めなかったことを知らせる (0 件と言い切れない)。
         uncertain: bool,
         path: String,
+        /// 初めての日と、そのあとは週 1 回だけ並べる項目 (鍵 → 1 行)。
+        weekly: BTreeMap<String, String>,
     },
     /// 前に知らせた後で新しく入ったものだけを並べる (番号 → 1 行と前の契約の番号)。
     Listed {
@@ -449,6 +451,7 @@ fn own_links(read: Read) -> Read {
             rest,
             uncertain,
             path,
+            weekly,
         } => Read::Daily {
             items: items.iter().map(|l| own_link(l)).collect(),
             about,
@@ -457,6 +460,7 @@ fn own_links(read: Read) -> Read {
             rest: rest.iter().map(|l| own_link(l)).collect(),
             uncertain,
             path: own_link(&path),
+            weekly,
         },
         other => other,
     }
@@ -829,7 +833,8 @@ impl Worker {
                 }
                 let _task = crate::mem_watch::task("job_copy.notice_dm");
                 let narrow = needs_consultants(&self.cfg.recipients);
-                let Some(got) = collect(service, day, now, last_call, narrow).await else {
+                let Some(got) = collect(service, &self.audit, day, now, last_call, narrow).await
+                else {
                     return;
                 };
                 match self.deliver_all(day, now, &got).await {
@@ -1367,6 +1372,7 @@ impl Worker {
 /// `cs` の宛先がいなければ読まない (宛先が 0 人のときは、読む計算を一切増やさない)。
 async fn collect(
     service: &JobReadService,
+    audit: &AuditDb,
     day: NaiveDate,
     now: DateTime<Utc>,
     last_call: bool,
@@ -1471,7 +1477,12 @@ async fn collect(
     // 土台の止まりの見張り (2-14)。1 つの読み先が落ちても、ほかの欄は止めない
     let watch = match tokio::time::timeout(
         WATCH_TIMEOUT,
-        crate::flow::watch::check(now.fixed_offset(), true, true),
+        crate::flow::watch::check(
+            Some(audit),
+            now.fixed_offset(),
+            true,
+            crate::flow::watch::FRESH_FOR_NOTICE,
+        ),
     )
     .await
     {
@@ -1576,5 +1587,6 @@ fn read_mtg(a: &mtg_reminder::ReminderAnswer, day: NaiveDate, shared: &HashSet<S
         rest: meetings.rest,
         uncertain,
         path: message::REMINDER_PATH.into(),
+        weekly: BTreeMap::new(),
     }
 }

@@ -8,14 +8,16 @@
 //! - 鍵が無ければ開かない。鍵は `FLOW_HEARTBEAT_TOKEN`。`X-Api-Token` か `Authorization: Bearer` の
 //!   完全一致で比べる (比べ方は `job_gen::handlers::jobgen_auth_middleware` と同じ)
 //! - 受け取るのは名前と時刻だけ。**知らない名前・未来の時刻・大きい本文・ほかの欄は断る**
-//! - 記録はプロセス内だけ (単一インスタンス前提)。再起動すると消える
+//! - 最後の時刻を監査 DB の `flow_heartbeats` に 1 名前 1 行で持つ (再起動しても止まりに気づけるように)。
+//!   届くたびには書かず、前に書いた時から [`WRITE_EVERY`] たったときだけ書く (名前 1 つで 1 日 4 回まで)
 //! - 鍵の値・受け取った本文は、ログにもエラーの文にも出さない
 //!
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -23,13 +25,20 @@ use chrono::{DateTime, Duration, FixedOffset, Utc};
 use serde::Deserialize;
 use serde_json::json;
 
+use super::watch::{Beat, Interval};
+use crate::audit::AuditDb;
+use crate::crm::talk_review::store::blocking;
+use crate::AppState;
+
 /// 心拍の口の鍵 (未設定なら口は開かない)。
 pub const ENV_TOKEN: &str = "FLOW_HEARTBEAT_TOKEN";
 /// 受け付ける心拍の名前 (カンマ区切り)。空なら全部「知らない名前」として断る。
-/// `名前:時間` と書くと、その時間より長く心拍が無ければ「止まっている」とする (無ければ [`DEFAULT_MAX_HOURS`])
+/// `名前:時間` か `名前:時間:平日` (土日と休みの日を数えない) と書くと、その時間より長く心拍が無ければ「止まっている」とする (無ければ [`DEFAULT_MAX_HOURS`])
 pub const ENV_NAMES: &str = "FLOW_WATCH_HEARTBEAT_NAMES";
 /// 心拍がこれより長く空いたら「止まっている」とする既定 (時間。毎日 1 回の処理を思って 26 時間。仮の値)
 pub const DEFAULT_MAX_HOURS: u32 = 26;
+/// 監査 DB に書く間隔
+pub const WRITE_EVERY: Duration = Duration::hours(6);
 /// 本文の上限 (バイト)。名前と時刻だけなので小さい本文しか要らない
 pub const BODY_LIMIT: usize = 1024;
 /// 未来とみなさないずれ (秒)。GAS の時計が少しずれても止めない (仮の値)
@@ -46,40 +55,19 @@ struct Body {
 }
 
 static BEATS: Mutex<BTreeMap<String, DateTime<FixedOffset>>> = Mutex::new(BTreeMap::new());
-static STARTED: std::sync::OnceLock<DateTime<FixedOffset>> = std::sync::OnceLock::new();
+/// 監査 DB に最後に書いた時刻 (名前 → 書いた心拍の時刻)
+static WRITTEN: Mutex<BTreeMap<String, DateTime<FixedOffset>>> = Mutex::new(BTreeMap::new());
 
-/// この起動の時刻を覚える (ルーターを作るときに 1 回呼ぶ)。心拍の記録は再起動で消えるので、
-/// 「起動してから一度も心拍が無い」を見分けるのに使う
-pub fn mark_started() {
-    let _ = started_at();
-}
-
-/// この起動の時刻 (覚えていなければ今)
-pub fn started_at() -> DateTime<FixedOffset> {
-    *STARTED.get_or_init(|| Utc::now().fixed_offset())
-}
-
-/// 設定の名前と、止まっているとみなす時間 (`名前:時間`。時間が無い・読めなければ [`DEFAULT_MAX_HOURS`])
-pub fn configured(get: &dyn Fn(&str) -> Option<String>) -> Vec<(String, u32)> {
-    let mut out: Vec<(String, u32)> = Vec::new();
-    for item in get(ENV_NAMES).unwrap_or_default().split(',') {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        let (name, hours) = match item.rsplit_once(':') {
-            Some((n, h)) => (
-                n.trim(),
-                h.trim()
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|h| (1..=24 * 31).contains(h))
-                    .unwrap_or(DEFAULT_MAX_HOURS),
-            ),
-            None => (item, DEFAULT_MAX_HOURS),
-        };
-        if !name.is_empty() && !out.iter().any(|(n, _)| n == name) {
-            out.push((name.to_string(), hours));
+/// 設定の名前と、止まっているとみなす時間 (時間が無い・読めなければ [`DEFAULT_MAX_HOURS`])
+pub fn configured(get: &dyn Fn(&str) -> Option<String>) -> Vec<Interval> {
+    let mut out: Vec<Interval> = Vec::new();
+    for i in get(ENV_NAMES)
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|i| Interval::parse(i, DEFAULT_MAX_HOURS))
+    {
+        if !out.iter().any(|x| x.name == i.name) {
+            out.push(i);
         }
     }
     out
@@ -89,20 +77,84 @@ pub fn configured(get: &dyn Fn(&str) -> Option<String>) -> Vec<(String, u32)> {
 pub fn known_names() -> Vec<String> {
     configured(&|k| std::env::var(k).ok())
         .into_iter()
-        .map(|(n, _)| n)
+        .map(|i| i.name)
         .collect()
 }
 
-/// 記録された心拍 (名前 → 最後に動いた時刻)。名前の順
-pub fn snapshot() -> Vec<(String, DateTime<FixedOffset>)> {
-    let g = BEATS.lock().unwrap_or_else(|p| p.into_inner());
-    g.iter().map(|(k, v)| (k.clone(), *v)).collect()
-}
-
-/// 記録する (同じ名前なら新しい時刻に差し替える)。
+/// 記録する (同じ名前なら新しい時刻だけを残す)。
 pub fn record(name: &str, at: DateTime<FixedOffset>) {
     let mut g = BEATS.lock().unwrap_or_else(|p| p.into_inner());
-    g.insert(name.to_string(), at);
+    let e = g.entry(name.to_string()).or_insert(at);
+    *e = at.max(*e);
+}
+
+/// 前に書いた時から [`WRITE_EVERY`] たっていれば、監査 DB に 1 行書く
+async fn store(audit: &AuditDb, name: &str, at: DateTime<FixedOffset>) {
+    {
+        let g = WRITTEN.lock().unwrap_or_else(|p| p.into_inner());
+        if g.get(name).is_some_and(|w| at - *w < WRITE_EVERY) {
+            return;
+        }
+    }
+    let (n, t) = (name.to_string(), at.to_utc().to_rfc3339());
+    let wrote = blocking(audit, move |db| {
+        db.execute(
+            "INSERT INTO flow_heartbeats (name, at) VALUES (?1, ?2) \
+             ON CONFLICT(name) DO UPDATE SET at = excluded.at WHERE excluded.at > flow_heartbeats.at",
+            &[&n, &t],
+        )
+    })
+    .await;
+    match wrote {
+        Ok(()) => {
+            let mut g = WRITTEN.lock().unwrap_or_else(|p| p.into_inner());
+            g.insert(name.to_string(), at);
+        }
+        Err(e) => tracing::warn!(error = %e, "土台の止まりの見張り: 心拍を記録できませんでした"),
+    }
+}
+
+/// 名前ごとの最後の心拍 (この起動で届いたものを先に、無ければ監査 DB の記録) と、記録を読めたか
+pub async fn latest(audit: Option<&AuditDb>) -> (Vec<Beat>, bool) {
+    let mut out: BTreeMap<String, Beat> = BTreeMap::new();
+    let rows = match audit {
+        Some(a) => blocking(a, |db| {
+            db.query("SELECT name, at FROM flow_heartbeats", &[])
+        })
+        .await
+        .ok(),
+        None => None,
+    };
+    for r in rows.iter().flatten() {
+        let text = |k: &str| r.get(k).and_then(serde_json::Value::as_str);
+        if let (Some(name), Some(at)) = (
+            text("name"),
+            text("at").and_then(|t| DateTime::parse_from_rfc3339(t).ok()),
+        ) {
+            out.insert(
+                name.to_string(),
+                Beat {
+                    name: name.to_string(),
+                    at,
+                    stored: true,
+                },
+            );
+        }
+    }
+    let g = BEATS.lock().unwrap_or_else(|p| p.into_inner());
+    for (name, at) in g.iter() {
+        if out.get(name).is_none_or(|b| b.at <= *at) {
+            out.insert(
+                name.clone(),
+                Beat {
+                    name: name.clone(),
+                    at: *at,
+                    stored: false,
+                },
+            );
+        }
+    }
+    (out.into_values().collect(), rows.is_some())
 }
 
 /// 鍵が合うか。`expected` が空なら、鍵が無いので開かない。
@@ -159,7 +211,7 @@ fn bad_request(why: &str) -> Response {
 /// - 鍵が合わないときは 401
 /// - 本文の形・名前・時刻が違うときは 400
 /// - 大きい本文は、ルートに付けた上限で 413
-pub async fn post(headers: HeaderMap, body: Bytes) -> Response {
+pub async fn post(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
     let expected = std::env::var(ENV_TOKEN).unwrap_or_default();
     let expected = expected.trim();
     if expected.is_empty() {
@@ -180,6 +232,9 @@ pub async fn post(headers: HeaderMap, body: Bytes) -> Response {
     match validate(&parsed, &names, Utc::now()) {
         Ok((name, at)) => {
             record(&name, at);
+            if let Some(a) = state.audit.as_ref() {
+                store(a, &name, at).await;
+            }
             tracing::info!(name = %name, "土台の止まりの見張り: 心拍を受け取りました");
             (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
         }
@@ -279,17 +334,53 @@ mod tests {
 
     #[test]
     fn 名前と止まっているとみなす時間を読む() {
-        let get =
-            |k: &str| (k == ENV_NAMES).then(|| " gas.a:2 , gas.b ,gas.c:x,, gas.a:5".to_string());
+        let get = |k: &str| {
+            (k == ENV_NAMES)
+                .then(|| " gas.a:2 , gas.b ,gas.c:x,, gas.a:5, gas.d:30:平日".to_string())
+        };
+        let got: Vec<_> = configured(&get)
+            .into_iter()
+            .map(|i| (i.name, i.hours, i.weekdays))
+            .collect();
         assert_eq!(
-            configured(&get),
-            vec![
-                ("gas.a".to_string(), 2),
-                ("gas.b".to_string(), DEFAULT_MAX_HOURS),
-                ("gas.c".to_string(), DEFAULT_MAX_HOURS),
+            got,
+            [
+                ("gas.a".to_string(), 2, false),
+                ("gas.b".to_string(), DEFAULT_MAX_HOURS, false),
+                ("gas.c".to_string(), DEFAULT_MAX_HOURS, false),
+                ("gas.d".to_string(), 30, true),
             ]
         );
         assert!(configured(&|_| None).is_empty());
+    }
+
+    /// 監査 DB には 6 時間おきに 1 行だけ書き、再起動の後も最後の時刻が分かる
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 心拍は監査dbに間を空けて書き_再起動の後も読める() {
+        let (audit, _) = crate::audit::fake_turso::start_sqlite_audit().await;
+        let t = |h: i64| {
+            DateTime::parse_from_rfc3339("2026-12-30T00:00:00+09:00").unwrap() + Duration::hours(h)
+        };
+        let name = "gas.store_test";
+        let stored = || async {
+            latest(Some(&audit))
+                .await
+                .0
+                .into_iter()
+                .find(|b| b.name == name)
+                .unwrap()
+        };
+        for h in 0..=7 {
+            store(&audit, name, t(h)).await;
+        }
+        // 0 時と 6 時の 2 回だけ書いた。この起動では届いていない (= 再起動の直後と同じ)
+        let b = stored().await;
+        assert_eq!((b.at, b.stored), (t(6), true));
+        record(name, t(8));
+        let b = stored().await;
+        assert_eq!((b.at, b.stored), (t(8), false));
+        // 記録を読めない
+        assert!(!latest(None).await.1);
     }
 
     #[test]
