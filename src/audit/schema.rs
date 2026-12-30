@@ -274,6 +274,8 @@ const TABLE_DDL: &[&str] = &[
 ];
 
 const INDEX_DDL: &[&str] = &[
+    // 案件の記録の「直した人と前の値」。流れの記録の行だけの索引なので、ほかの操作の記録の書き込みは増えない
+    "CREATE INDEX IF NOT EXISTS idx_activity_flow_record ON activity_logs(target_id, at) WHERE event_type = 'flow_record'",
     "CREATE INDEX IF NOT EXISTS idx_flow_actions_task ON flow_actions(task_key)",
     "CREATE INDEX IF NOT EXISTS idx_call_contact_marks_call_at ON call_contact_marks(call_at)",
     "CREATE INDEX IF NOT EXISTS idx_call_contact_marks_retry ON call_contact_marks(status, next_retry_at)",

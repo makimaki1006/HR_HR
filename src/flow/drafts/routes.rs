@@ -5,6 +5,7 @@
 //! - `POST /api/flow/tasks/{key}/draft/act`: 覚えている下書きの「書く・送る」を、押した人の名前で一度だけ実行する
 //! - `POST /api/flow/tasks/{key}/draft/settle`: 「分からない」の結果を、管理者が確かめて入れる
 //! - `PUT /api/flow/records/{deal_id}/{kind}`: HR_HR 側の記録
+//! - `GET /api/flow/records/{deal_id}`: 案件の記録の全部と、直した跡・作った会議 (担当と管理者だけ。行が消えた後でも開ける)
 //! - `GET /api/flow/draft-settings`・`PUT /api/flow/draft-settings/{key}`: 部品の設定
 //!
 //! ## 押したときの順番
@@ -34,6 +35,7 @@ use super::switch::FlowSwitchMode;
 use super::*;
 use crate::crm::rbac::{self, CrmAccess};
 use crate::flow::actions::{self, ActionId, ActionKind, What};
+use crate::flow::deal_records;
 use crate::flow::records::{self, SaveError};
 use crate::flow::worker::FlowState;
 
@@ -72,6 +74,7 @@ pub(crate) fn router_with(
         .route("/api/flow/tasks/{key}/draft/act", routing::post(act))
         .route("/api/flow/tasks/{key}/draft/settle", routing::post(settle))
         .route("/api/flow/tasks/{key}/draft/file", routing::get(file))
+        .route("/api/flow/records/{deal_id}", routing::get(get_records))
         .route(
             "/api/flow/records/{deal_id}/{kind}",
             routing::put(put_record),
@@ -626,7 +629,7 @@ struct RecordBody {
     base: Option<String>,
 }
 
-/// 記録を入れてよいか。取引が HubSpot にあり、見ている人が担当 (取引の担当・コンサル担当・この取引の「やること」の担当)
+/// 記録を見てよいか・入れてよいか。よければ取引の名前。取引が HubSpot にあり、見ている人が担当 (取引の担当・コンサル担当・この取引の「やること」の担当)
 /// か管理者で、求人ごとの記録なら、その求人がこの取引に結び付いているとき
 #[allow(clippy::result_large_err)]
 async fn may_record(
@@ -635,7 +638,7 @@ async fn may_record(
     v: &Viewer,
     deal_id: &str,
     sub_id: &str,
-) -> Result<(), Response> {
+) -> Result<String, Response> {
     let unreadable = |e: &HubSpotError| {
         tracing::warn!(
             error_kind = e.error_kind(),
@@ -644,14 +647,14 @@ async fn may_record(
         err(
             StatusCode::SERVICE_UNAVAILABLE,
             "hubspot_unavailable",
-            "HubSpot で取引を確かめられなかったので、残していません。少し待ってからもう一度押してください",
+            "HubSpot で取引を確かめられませんでした。何も変わっていません。少し待ってからやり直してください",
         )
     };
     let Some(client) = state.crm_hubspot() else {
         return Err(unreadable(&HubSpotError::NotConfigured));
     };
     let deal = match client
-        .get_object("deals", deal_id, &["hubspot_owner_id"])
+        .get_object("deals", deal_id, &["hubspot_owner_id", "dealname"])
         .await
     {
         Ok(d) => d,
@@ -706,7 +709,87 @@ async fn may_record(
             ));
         }
     }
-    Ok(())
+    let name = deal.properties.get("dealname").cloned().flatten();
+    Ok(name.unwrap_or_default())
+}
+
+async fn get_records(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Path(deal_id): Path<String>,
+) -> Response {
+    let v = match who(&session, &state, &ctx, false).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !records::is_id(&deal_id) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "取引の番号が正しくありません",
+        );
+    }
+    let name = match may_record(&state, &ctx, &v, &deal_id, "").await {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let body = match state.audit.as_ref() {
+        Some(a) => {
+            deal_records::load(
+                a,
+                state.crm_hubspot().as_deref(),
+                &deal_id,
+                name,
+                Utc::now(),
+            )
+            .await
+        }
+        None => Err("audit".into()),
+    };
+    match body {
+        Ok(b) => ok(b),
+        Err(_) => err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "records_unavailable",
+            "記録を読めませんでした。記録が無いとは限りません。少し待ってから開き直してください",
+        ),
+    }
+}
+
+/// 初回 MTG の日時を変えたとき、記録済みの予定日も同じ日に合わせる (予定日がまだ無ければ何もしない)。
+///
+/// 続けて別の人が日時を直していたら何もしない (先の人の分が後から動いて、予定日を戻さないように)
+pub(crate) async fn sync_first_mtg_date(
+    audit: &AuditDb,
+    deal_id: &str,
+    at: &str,
+    who: &records::Who,
+) -> Result<(), SaveError> {
+    let at = at.trim();
+    let Some(day) = records::date_time(at).map(|t| t.format("%Y-%m-%d").to_string()) else {
+        return Ok(());
+    };
+    // 予定日が同時に変わったら、日時から読み直す
+    for _ in 0..3 {
+        let now = records::of_deal(audit, deal_id)
+            .await
+            .map_err(SaveError::Unavailable)?;
+        let value = |kind: &str| now.iter().find(|r| r.kind == kind).map(|r| &r.value);
+        if value(records::FIRST_MTG_AT).is_none_or(|v| v != at) {
+            return Ok(());
+        }
+        let old = match value(records::FIRST_MTG_DATE) {
+            Some(old) if *old != day => old,
+            _ => return Ok(()),
+        };
+        let kind = records::FIRST_MTG_DATE;
+        match records::save(audit, deal_id, kind, "", &day, Some(old), who).await {
+            Err(SaveError::Conflict) => {}
+            r => return r,
+        }
+    }
+    Err(SaveError::Conflict)
 }
 
 async fn put_record(
@@ -758,6 +841,11 @@ async fn put_record(
     .await;
     match saved {
         Ok(()) => {
+            let synced = if kind == records::FIRST_MTG_AT {
+                sync_first_mtg_date(&audit, &deal_id, &body.value, &who).await
+            } else {
+                Ok(())
+            };
             // この取引の「やること」の下書きは、次に開いたときに作り直す
             let tasks = ctx.flow.snapshot().tasks;
             ctx.drafts
@@ -768,6 +856,13 @@ async fn put_record(
                         .map(|t| &t.key),
                 )
                 .await;
+            if synced.is_err() {
+                return err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "date_not_synced",
+                    "日時は入りましたが、予定日を同じ日に直せませんでした。予定日の記録を確かめてください",
+                );
+            }
             ok(json!({ "ok": true }))
         }
         Err(SaveError::Conflict) => err(

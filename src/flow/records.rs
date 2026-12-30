@@ -107,12 +107,17 @@ fn is_date(s: &str) -> bool {
     s.len() == 10 && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
-fn is_id(s: &str) -> bool {
+pub fn is_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub fn kind(name: &str) -> Option<&'static RecordKind> {
     KINDS.iter().find(|k| k.kind == name)
+}
+
+/// 記録の種類の全部
+pub fn kinds() -> &'static [RecordKind] {
+    KINDS
 }
 
 /// 決まりの表の項目名が記録を指すか
@@ -193,10 +198,14 @@ pub fn validate(
     Ok(k)
 }
 
+/// 直した跡の行の印: 跡は残したが、ほかの人が先に変えていて書けなかった
+pub const UNSAVED: &str = "unsaved";
+
 /// 記録を入れる (空の値なら取り消す。行は空の値で残し、だれがいつ取り消したかを残す)。
 ///
 /// - `base` は画面で見ていた値 (無ければ空)。今の値と違えば [`SaveError::Conflict`] で、書かない
 /// - 前と後の値を `activity_logs` に先に 1 行残す。残せなければ何も変えない
+/// - 同時に直した人がいて書けなかったら、その行に「書けなかった」の印 ([`UNSAVED`]) を付ける
 pub async fn save(
     audit: &AuditDb,
     deal_id: &str,
@@ -230,7 +239,12 @@ pub async fn save(
         if base.is_some_and(|b| b != before) {
             return Ok(false);
         }
-        let meta = json!({ "kind": kind, "sub_id": sub, "before": before, "after": value }).to_string();
+        // `op` は、書けなかったときに自分の行だけへ印を付けるため
+        let mut meta = json!({
+            "kind": kind, "sub_id": sub, "before": before, "after": value,
+            "op": crate::audit::new_uuid(),
+        });
+        let trail = meta.to_string();
         if !crate::audit::dao::insert_activity(
             &a,
             &who.account_id,
@@ -238,18 +252,30 @@ pub async fn save(
             "flow_record",
             "deal",
             &deal,
-            &meta,
+            &trail,
         ) {
             return Err("activity".into());
         }
         // 読んでから書くまでの間に別の人が変えていたら書かない
-        t.query(
+        let written = t.query(
             "INSERT INTO flow_records (deal_id, kind, sub_id, value, by_email, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
              ON CONFLICT(deal_id, kind, sub_id) DO UPDATE SET value = excluded.value, by_email = excluded.by_email, at = excluded.at \
              WHERE flow_records.value = ?7 RETURNING value",
             &[&deal, &kind, &sub, &value, &who.email, &crate::audit::now_iso8601(), &before],
         )
-        .map(|r| !r.is_empty())
+        .map(|r| !r.is_empty())?;
+        if !written {
+            meta[UNSAVED] = json!(true);
+            // 印を付けられなくても、書けなかったことの知らせ方は変えない
+            if let Err(e) = t.execute(
+                "UPDATE activity_logs SET meta = ?1 \
+                 WHERE event_type = 'flow_record' AND target_id = ?2 AND meta = ?3",
+                &[&meta.to_string(), &deal, &trail],
+            ) {
+                tracing::warn!("flow: 書けなかった記録の跡に印を付けられませんでした: {e}");
+            }
+        }
+        Ok(written)
     })
     .await
     .map_err(SaveError::Unavailable)?;
