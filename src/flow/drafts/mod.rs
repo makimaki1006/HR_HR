@@ -95,6 +95,7 @@ pub mod targets;
 // 5-3 商談の下調べ
 
 // 5-4 1on1 の材料
+pub mod one_on_one;
 
 // 5-5 応募数の見込み
 
@@ -152,6 +153,7 @@ static ALL: &[&dyn Drafter] = &[
     // 5-3 商談の下調べ
 
     // 5-4 1on1 の材料
+    &one_on_one::DRAFTER,
 
     // 5-5 応募数の見込み
 

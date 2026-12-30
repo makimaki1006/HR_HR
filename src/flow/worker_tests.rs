@@ -533,7 +533,13 @@ async fn 範囲より前の件数はproblemsに数だけ出す() {
         r.problems
     );
     // 範囲より前の記録は「やること」にしない
-    assert!(r.tasks.iter().all(|t| t.junction.starts_with("J01")), "{:?}", r.tasks);
+    assert!(
+        r.tasks
+            .iter()
+            .all(|t| ["J01", "J01b", "J05b"].contains(&t.junction.as_str())),
+        "{:?}",
+        r.tasks
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -730,7 +736,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 22);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 23);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(
