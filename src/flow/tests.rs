@@ -192,6 +192,7 @@ fn rec(id: &str, pipeline: &str, stage: &str, props: &[(&str, &str)]) -> FlowRec
             .collect(),
         newer_company_deal: None,
         weight: None,
+        key_suffix: String::new(),
     }
 }
 
@@ -276,7 +277,7 @@ fn entered(_stage: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn 既定の決まりの表は形の検査を通り35行ある() {
+fn 既定の決まりの表は形の検査を通り41行ある() {
     let cfg = FlowConfig::default_rules();
     cfg.validate().unwrap();
     let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
@@ -1929,37 +1930,66 @@ fn j06c_新規営業が自分で取ったアポは当日中に担当へ_bpoの�
     run.none("J06", &[apo("", "401")]);
     run.none("J06b", &[apo("", "401")]);
     run.none("J06c", &[bpo_apo("10", "401", "")]);
+    // 商談の日 (12/21) までは出し、翌営業日からは J08 だけ (済みを押さなくても 2 行にならない)
+    let on = "2026-12-21T18:00:00+09:00";
+    assert_eq!(run.at("J06c", on, &[apo("", "401")]).tasks.len(), 1);
+    let next = "2026-12-22T10:00:00+09:00";
+    assert!(run.at("J06c", next, &[apo("", "401")]).tasks.is_empty());
+    assert_eq!(run.at("J08", next, &[apo("", "401")]).tasks.len(), 1);
 }
 
 #[test]
-fn j08b_商談の日にメモが付いたら当日だけ出て_翌営業日からはj08() {
+fn j08b_商談の日に作られたメモがあれば当日だけ出て_同じ取引のj07を消す() {
     let run = Run::new();
-    let deal = |notes: &str| {
+    // 読み取り側が、商談の日が今日の取引だけメモを読んで答えを入れる
+    let deal = |note: Option<&str>| {
         let mut r = meeting("41", SHO, "52035886", "2026-12-16T05:00:00Z");
-        if !notes.is_empty() {
-            r.props.insert("notes_last_updated".into(), notes.into());
+        if let Some(n) = note {
+            r.props
+                .insert(super::detect::NOTE_ON_START_DAY.into(), n.into());
         }
         r
     };
-    let t = run.one("J08b", &[deal("2026-12-16T07:00:00Z")]);
+    let t = run.one("J08b", &[deal(Some("yes"))]);
     assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
     assert_eq!(t.due_on, "2026-12-16");
-    run.none("J08", &[deal("2026-12-16T07:00:00Z")]);
-    // 商談の日より前の活動・活動が無いときは出さない
-    run.none("J08b", &[deal("2026-12-15T07:00:00Z")]);
-    run.none("J08b", &[deal("")]);
+    run.none("J08", &[deal(Some("yes"))]);
+    // メモが無い・読めていないときは出さない
+    run.none("J08b", &[deal(Some("no"))]);
+    run.none("J08b", &[deal(None)]);
     // 翌営業日は J08 だけ
     let next = "2026-12-17T10:00:00+09:00";
-    assert!(run
-        .at("J08b", next, &[deal("2026-12-16T07:00:00Z")])
-        .tasks
-        .is_empty());
-    assert_eq!(
-        run.at("J08", next, &[deal("2026-12-16T07:00:00Z")])
-            .tasks
-            .len(),
-        1
-    );
+    assert!(run.at("J08b", next, &[deal(Some("yes"))]).tasks.is_empty());
+    assert_eq!(run.at("J08", next, &[deal(Some("yes"))]).tasks.len(), 1);
+    // 同じ取引に J08b が出たら、J07 (商談の前日の確認) は消す。別の取引の J07 は残す
+    let other = meeting("45", SHO, "52035886", "2026-12-16T05:00:00Z");
+    let mut tasks: Vec<FlowTask> = ["J07", "J08b"]
+        .iter()
+        .flat_map(|j| run.run(j, &[deal(Some("yes")), other.clone()]).tasks)
+        .collect();
+    assert!(tasks
+        .iter()
+        .any(|t| t.junction == "J07" && t.object_id == "41"));
+    super::worker::apply_yield_to(&run.rules, &mut tasks);
+    let left: Vec<(&str, &str)> = tasks
+        .iter()
+        .map(|t| (t.junction.as_str(), t.object_id.as_str()))
+        .collect();
+    assert_eq!(left, [("J07", "45"), ("J08b", "41")]);
+    // 表にない ID・自分の ID は yield_to に書けない
+    let mut cfg = FlowConfig::default_rules();
+    cfg.rules
+        .iter_mut()
+        .find(|r| r.id == "J07")
+        .unwrap()
+        .yield_to = vec!["J99".into()];
+    assert!(cfg.validate().is_err());
+    cfg.rules
+        .iter_mut()
+        .find(|r| r.id == "J07")
+        .unwrap()
+        .yield_to = vec!["J07".into()];
+    assert!(cfg.validate().is_err());
 }
 
 #[test]
@@ -1982,28 +2012,9 @@ fn j10c_申込書を送った日の記録から2営業日で出て_j10は消え�
     let t = run.one("J10c", &[deal("2026-12-14")]);
     assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
     assert_eq!(t.assignee_email.as_deref(), Some("fs1@example.com"));
-    // J10 は、周回が記録の入った取引を外す (hide_when_recorded)。記録を読めないときは外さない
-    assert_eq!(
-        run.rule("J10").rule.hide_when_recorded.as_deref(),
-        Some("record:order_sent")
-    );
-    let own = |deal: &str, kind: &str, value: &str| super::records::FlowRecordValue {
-        deal_id: deal.into(),
-        kind: kind.into(),
-        sub_id: String::new(),
-        value: value.into(),
-        by: String::new(),
-        at: String::new(),
-    };
-    let values = [
-        own("42", "order_sent", "2026-12-14"),
-        own("43", "order_sent", ""),
-        own("44", "first_mtg_date", "2026-12-14"),
-    ];
-    let hidden = super::worker::recorded_deals(&values, "record:order_sent");
-    assert!(hidden.contains("42"));
-    assert!(!hidden.contains("43"), "取り消した (空の) 記録では外さない");
-    assert!(!hidden.contains("44"), "別の種類の記録では外さない");
+    // J10 は記録の入った取引には出さない (周回は記録を読めたときだけ記録を付ける)
+    run.none("J10", &[deal("2026-12-14")]);
+    run.none("J10", &[deal("2026-12-11")]);
     // 12/15 に送ったものはまだ出ない
     run.none("J10c", &[deal("2026-12-15")]);
     // 送った記録が無ければ J10 のまま
@@ -2067,11 +2078,7 @@ fn j19b_初回mtgの予定日の記録があれば翌営業日から_無けれ�
     let t = run.one("J19b", &[deal("2026-12-15")]);
     assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
     assert_eq!(t.assignee_email.as_deref(), Some("cs1@example.com"));
-    // J19 は、周回が予定日の記録の入った取引を外す
-    assert_eq!(
-        run.rule("J19").rule.hide_when_recorded.as_deref(),
-        Some("record:first_mtg_date")
-    );
+    run.none("J19", &[deal("2026-12-15")]);
     // 予定日がまだ先なら出さない
     run.none("J19b", &[deal("2026-12-18")]);
     // 記録が無ければ J19 のまま

@@ -26,3 +26,6 @@
 .flow-draft-panel input[type="radio"] { width: auto; margin: 0 6px 0 0; vertical-align: middle; }
 .flow-files { margin-top: 8px; }
 .flow-files a { color: #0b5cad; text-decoration: underline; overflow-wrap: anywhere; }
+.flow-records input, .flow-records textarea { max-width: 420px; }
+.flow-records p, .flow-records form { margin: 0 0 8px; }
+.flow-records p > button { margin-top: 6px; }

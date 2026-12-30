@@ -284,6 +284,33 @@ pub async fn load(
     .await
 }
 
+/// 取引 1 件で作った会議の記録 (「やること」の行をまたいで全部。行が消えた後でも読める)
+pub async fn meetings_of(
+    audit: &AuditDb,
+    deal_id: &str,
+    drafter: &'static str,
+    now: DateTime<Utc>,
+) -> Result<Vec<FlowActionStatus>, String> {
+    let deal = deal_id.to_string();
+    blocking(audit, move |t| {
+        // key は `決まりID:取引ID:始まり`
+        let like = format!("%:{deal}:%");
+        let rows = t.query(
+            &format!(
+                "SELECT task_key, {COLS} FROM flow_actions \
+                 WHERE drafter = ?1 AND task_key LIKE ?2 ORDER BY action_key"
+            ),
+            &[&drafter, &like],
+        )?;
+        Ok(rows
+            .iter()
+            .filter(|r| text(r, "task_key").split(':').nth(1) == Some(deal.as_str()))
+            .map(|r| status_of(r, now))
+            .collect())
+    })
+    .await
+}
+
 enum Reserve {
     /// 取れた (この印を持つ 1 回だけが実行する)
     Mine(String),

@@ -467,6 +467,7 @@ fn section(lines: Vec<String>, about: String) -> Read {
         rest: lines,
         uncertain: false,
         path: SCREEN.to_string(),
+        weekly: BTreeMap::new(),
     }
 }
 
