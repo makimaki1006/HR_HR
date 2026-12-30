@@ -361,6 +361,42 @@ fn skipped_row_is_recorded_and_needs_review() {
     assert_eq!(r.verdict, Verdict::NeedsReview, "{:?}", r);
 }
 
+/// 正しい申込書 (取引と全部合う)。1 か所だけ変えた書類が「全項目一致」にならないことを確かめる元。
+const CLEAN: &str = "\
+株式会社テスト興業御中
+品目 利用期間 単価 数量
+架空プランA 2026/8/10 ～ 2027/8/9 123,000 12 か月
+小計(税別) 1,476,000
+消費税 147,600
+総計(税込) 1,623,600
+";
+
+#[test]
+fn small_differences_in_the_document_block_all_match() {
+    let verdict = |text: &str| {
+        let f = read_form_text(text, &labels());
+        first_check(&f, &base_deal(), &FirstCheckConfig::default()).verdict
+    };
+    assert_eq!(verdict(CLEAN), Verdict::AllMatch);
+    for extra in [
+        // 小計の後 (2 ページ目) に続く明細
+        "品目 利用期間 単価 数量\n架空オプション 2026/8/10 ～ 2027/8/9 45,000 12 か月\n",
+        // 備考に書かれた条件
+        "備考 初月無料。2 か月目から請求\n",
+        // 控えの宛名・金額が違う
+        "お客様控え\n株式会社テスト精機御中\n",
+        "お客様控え\n小計(税別) 900,000\n総計(税込) 990,000\n",
+        // 控えの法人名が違う
+        "法人名 株式会社テスト精機\n",
+    ] {
+        assert_ne!(
+            verdict(&format!("{CLEAN}{extra}")),
+            Verdict::AllMatch,
+            "{extra}"
+        );
+    }
+}
+
 #[test]
 fn unit_price_not_read_without_its_header() {
     // 見出しに単価の列が無ければ、合計を単価と読み違えない

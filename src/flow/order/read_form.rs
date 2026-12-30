@@ -1333,16 +1333,21 @@ fn read_lines(lines: &[String], cfg: &Labels, all: &[(FormField, String)], form:
     match header {
         Some(h) => {
             let read_unit_price = find_label_bounded(&lines[h], &cfg.line_unit_price).is_some();
+            let mut in_table = true;
             for line in lines.iter().skip(h + 1) {
+                // 2 ページ目で表の見出しが繰り返されたら、小計などで止まった後でも続きを読む
+                if is_table_header(line, cfg) {
+                    in_table = true;
+                    continue;
+                }
                 let stop = cfg
                     .line_stop
                     .iter()
                     .any(|s| find_label_bounded(line, std::slice::from_ref(s)).is_some());
                 if stop {
-                    break;
+                    in_table = false;
                 }
-                // 2 ページ目で表の見出しが繰り返されても、そこで止めずに続ける
-                if is_table_header(line, cfg) {
+                if !in_table {
                     continue;
                 }
                 match parse_row(line, cfg, all, read_unit_price) {
@@ -1514,12 +1519,27 @@ pub fn read_form_text(text: &str, labels: &FormLabels) -> OrderForm {
             problem: Some(p), ..
         } => form.unreadable.push(p),
         _ => {
-            let by_suffix = lines.iter().find(|l| {
-                cfg.addressee_suffix.iter().any(|s| l.ends_with(s.as_str()))
-                    && !has_any_label(l, &all, &cfg.extra)
-            });
-            match by_suffix {
-                Some(l) => {
+            let found: Vec<&String> = lines
+                .iter()
+                .filter(|l| {
+                    cfg.addressee_suffix.iter().any(|s| l.ends_with(s.as_str()))
+                        && !has_any_label(l, &all, &cfg.extra)
+                })
+                .collect();
+            match found.first() {
+                // 控えなどに別の宛名があるときは、どちらか決められない
+                Some(l) if found.iter().any(|x| compact(x) != compact(l)) => {
+                    form.unreadable.push(format!(
+                        "{}: 「御中」の行が 2 つ以上あり、違います（{}）",
+                        FormField::Addressee.label(),
+                        found
+                            .iter()
+                            .map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    ));
+                }
+                Some(&l) => {
                     form.addressee = Some(clean_text(l));
                     form.quotes
                         .insert(FormField::Addressee.key().to_string(), l.clone());
@@ -1548,10 +1568,10 @@ pub fn read_form_text(text: &str, labels: &FormLabels) -> OrderForm {
     let total = read_labeled(&lines, &cfg.total, FormField::Total, &cfg, &all);
     form.total = take_amount(total, FormField::Total, &mut form);
     if form.total.is_none() {
-        if let Some(line) = lines
-            .iter()
-            .find(|l| find_label_bounded(l, &cfg.total_unknown).is_some())
-        {
+        if let Some(line) = lines.iter().find(|l| {
+            find_label_bounded(l, &cfg.total_unknown).is_some()
+                && find_label_bounded(l, &cfg.total).is_none()
+        }) {
             form.unreadable.push(format!(
                 "{}: 税込か税抜か分からない見出しのため読めません（{}）",
                 FormField::Total.label(),
@@ -1561,7 +1581,23 @@ pub fn read_form_text(text: &str, labels: &FormLabels) -> OrderForm {
     }
 
     read_lines(&lines, &cfg, &all, &mut form);
+    note_conditions(&lines, &mut form);
     form
+}
+
+/// 「初月無料」「割引」などの条件は、欄の値には出ない。読んでいない行にあれば、人が見るように残す。
+fn note_conditions(lines: &[String], form: &mut OrderForm) {
+    const WORDS: [&str; 5] = ["無料", "無償", "割引", "値引", "免除"];
+    for line in lines {
+        let shown = cut_chars(line, 60);
+        if WORDS.iter().any(|w| line.contains(w))
+            && !form.lines.iter().any(|l| l.quote.as_ref() == Some(line))
+            && !form.unreadable.iter().any(|u| u.contains(shown))
+        {
+            form.unreadable
+                .push(format!("料金の条件が書かれた行があります（{shown}）"));
+        }
+    }
 }
 
 /// PDF のバイト列から文字を抜いて、同じように読む。
