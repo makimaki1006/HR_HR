@@ -1,5 +1,5 @@
 {
- "note": "流れの見張り役の既定の決まり（つなぎ目 J01〜J25 のうち 21 行）。値はすべて仮。管理画面の保存（flow_settings）で上書きする。担当の役割は空（空なら fallback に出す）。休みは土日・年末年始（12/29〜1/3）と国民の祝日・振替休日（内閣府の表の 2026・2027 年。2028 年以降は足す）",
+ "note": "流れの見張り役の既定の決まり（つなぎ目 J01〜J25 のうち 22 行）。値はすべて仮。管理画面の保存（flow_settings）で上書きする。担当の役割は空（空なら fallback に出す）。休みは土日・年末年始（12/29〜1/3）と国民の祝日・振替休日（内閣府の表の 2026・2027 年。2028 年以降は足す）",
  "cadence_minutes": 15,
  "lookback_days": 90,
  "fallback_email": "",
@@ -113,6 +113,24 @@
    "calendar": {
     "monthly_business_day": 1
    },
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "role": "管理"
+    }
+   ],
+   "can_mark_done": true
+  },
+  {
+   "id": "J01b",
+   "note": "来月の目標の案（下書き）を月の最後の営業日に出す。仮",
+   "label": "来月の目標の案",
+   "step_from": "月の終わり",
+   "action": "来月の目標の案を直して決める",
+   "kind": "calendar",
+   "calendar": "monthly_last_business_day",
    "due": {
     "business_days": 0
    },

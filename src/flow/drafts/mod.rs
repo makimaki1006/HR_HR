@@ -87,6 +87,7 @@ pub mod listing_status;
 pub mod winback;
 
 // 3-3 目標の案
+pub mod targets;
 
 // 3-5 掲載前の確認
 pub mod prepublish;
@@ -149,7 +150,7 @@ static ALL: &[&dyn Drafter] = &[
     // 2-13 再契約の先
     &winback::DRAFTER,
     // 3-3 目標の案
-
+    &targets::DRAFTER,
     // 3-5 掲載前の確認
     &prepublish::DRAFTER,
     // 4-1 返った申込書

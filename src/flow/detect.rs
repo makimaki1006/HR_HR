@@ -701,6 +701,16 @@ fn calendar_task(rule: &ResolvedRule, ctx: &DetectCtx) -> Option<FlowTask> {
                 }
             }
         }
+        CalendarSpec::MonthlyLastBusinessDay => {
+            let first = today.with_day(1)?;
+            let this = ctx.cal.month_end_from(first);
+            if this <= today {
+                this
+            } else {
+                let (y, m) = prev_month(today.year(), today.month());
+                ctx.cal.month_end_from(NaiveDate::from_ymd_opt(y, m, 1)?)
+            }
+        }
         CalendarSpec::Weekly(w) => {
             let wd: Weekday = parse_weekday(w)?;
             let back = (7 + today.weekday().num_days_from_monday() as i64
