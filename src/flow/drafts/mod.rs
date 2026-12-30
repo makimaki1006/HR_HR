@@ -174,7 +174,6 @@ static ALL: &[&dyn Drafter] = &[
 
     // 4-2 1 次チェックの照合
     &first_check::DRAFTER,
-
     // 6-2 キャンセルの承認の記録
     &cancel_approval::DRAFTER,
     // 4-3 会計ソフトのファイル
