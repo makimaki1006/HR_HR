@@ -54,13 +54,17 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J11: "call", // 失注 → 期間を空けて架電に戻る
   J06: "apo", // BPO のアポ → FS に渡す
   J06b: "apo", // FS に渡った BPO のアポ → 会議と案内を用意する
+  J06c: "apo", // 新規営業が自分で取ったアポ → 会議と案内を送る
   J07: "apo", // アポ日確定 → 商談の前日の確認
   J08: "meeting", // 商談の翌営業日、まだアポ日確定のまま
+  J08b: "meeting", // 商談の日にメモが付いた → フォローを送る
   J09: "meeting", // 商談日が来た → BPO の取引を実施処理・未実施処理へ
   J10: "order", // 商談 → A ヨミ（申込書を送る）
+  J10c: "order", // 申込書を送って 2 営業日 → 返事を確かめる
   J12: "order", // A ヨミ → 申込書を作って送る
   J13: "order", // 申込書が返る → 成約
   J14: "order", // 成約 → 計上の取引・納品管理へ
+  J14b: "order", // 成約から 1 営業日 → 計上の取引が無い
   J15: "order", // 計上: 1 次チェック待ち
   J15b: "order", // 計上: キャンセル発生
   J16: "order", // 計上済 → 請求・入金
@@ -71,6 +75,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J17b: "handover", // 担当が決まった → 初回の案内を送る
   J18: "handover", // 担当が決まった → FS から CS へ引き継ぐ
   J19: "first", // 契約開始日 → 初回 MTG
+  J19b: "first", // 初回 MTG の予定日の翌営業日 → 初回 MTG
   J20b: "listing", // 初回 MTG → 掲載前の確認
   J20: "listing", // 初回 MTG → 議事・宿題 → 求人の初稿 → 掲載
   J20c: "operation", // MTG で約束したこと（初回・定期のどちらの MTG も）
