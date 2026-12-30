@@ -28,6 +28,7 @@ export const draftViews: Record<string, View> = {
   // 2-7 引き継ぎ
 
   // 2-8 担当決定の知らせ
+  cs_assigned: view(() => import("./CsAssigned")),
 
   // 2-9 掲載の状態
 

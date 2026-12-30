@@ -57,6 +57,7 @@ pub mod sample;
 // 2-7 引き継ぎ
 
 // 2-8 担当決定の知らせ
+pub mod cs_assigned;
 
 // 2-9 掲載の状態
 pub mod listing_status;
@@ -114,7 +115,7 @@ static ALL: &[&dyn Drafter] = &[
     // 2-7 引き継ぎ
 
     // 2-8 担当決定の知らせ
-
+    &cs_assigned::DRAFTER,
     // 2-9 掲載の状態
     &listing_status::DRAFTER,
     // 2-10 応募者の報告
