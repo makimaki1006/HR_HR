@@ -3,6 +3,8 @@
 //! - `GET /api/flow/tasks?owner=me|all|<担当者ID>&junction=<J..>`: 今の「やること」(テスターと管理者だけ)
 //! - `POST /api/flow/tasks/{key}/done`: 「済み」(CSRF・`X-Requested-With`。暦の決まりと、決まりで許した行だけ)
 //! - `GET /api/flow/rules`・`PUT /api/flow/rules`: 決まりの表と役割の対応 (管理者だけ。保存の前に形とステージ名を確かめる)
+//! - `GET /api/flow/watch`: 土台の止まりの見張りの表 (管理者だけ。2-14)
+//! - `POST /api/flow/heartbeat`: GAS の心拍 (鍵つき。ログインの外。2-14)
 //!
 //! 認可は CRM と同じ (Google ログイン・会社ドメイン・無効化されていない) うえで、テスター (`CONSULTING_TESTER_EMAILS`) か管理者。
 //! `auth_middleware` の外に置き、未ログインは JSON の 401 で返す。
@@ -29,11 +31,22 @@ struct Ctx {
 }
 
 pub fn router(access: CrmAccess) -> Router<Arc<AppState>> {
+    // 心拍の「起動してから一度も無い」を見分けるため、起動の時刻を覚える
+    super::heartbeat::mark_started();
     router_with(access, FlowState::global())
 }
 
 pub(crate) fn router_with(access: CrmAccess, flow: Arc<FlowState>) -> Router<Arc<AppState>> {
     Router::new()
+        // GAS の心拍の口 (2-14)。ログインの外で、鍵 (FLOW_HEARTBEAT_TOKEN) が無ければ開かない。本文は小さいものだけ
+        .route(
+            "/api/flow/heartbeat",
+            routing::post(super::heartbeat::post).layer(axum::extract::DefaultBodyLimit::max(
+                super::heartbeat::BODY_LIMIT,
+            )),
+        )
+        // 土台の止まりの見張りの表 (2-14)。管理者だけ
+        .route("/api/flow/watch", routing::get(watch))
         .route("/api/flow/tasks", routing::get(tasks))
         .route("/api/flow/tasks/{key}/done", routing::post(done))
         .route("/api/flow/rules", routing::get(get_rules).put(put_rules))
@@ -214,6 +227,25 @@ async fn done(
         Json(json!({ "ok": true })),
     )
         .into_response()
+}
+
+/// `GET /api/flow/watch`: 土台の止まりの見張りの表 (管理者だけ)。
+/// Mac の毎朝の回の行は、オーナー (`NOTICE_DM_OWNER_EMAIL`) が開いたときだけ出す
+async fn watch(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+) -> Response {
+    let w = match admin(&session, &state, &ctx).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let owner = std::env::var("NOTICE_DM_OWNER_EMAIL")
+        .ok()
+        .is_some_and(|o| !o.trim().is_empty() && o.trim().eq_ignore_ascii_case(&w.email));
+    let now = chrono::Utc::now().with_timezone(&jst());
+    let body = super::watch::check(now, owner, true).await;
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
 #[derive(Serialize)]

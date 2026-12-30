@@ -2018,6 +2018,7 @@ fn collected() -> Collected {
             (CS_A.to_string(), "1".to_string()),
             (CS_B.to_string(), "2".to_string()),
         ]),
+        watch: Read::Plain(Vec::new()),
     }
 }
 
@@ -2048,6 +2049,10 @@ fn without_recipients_nothing_changes() {
         ),
         (Kind::Logins, Read::Logins(got.logins.clone())),
     ];
+    // オーナーには、先頭に「止まっているもの」(2-14) が足される (止まっているものが無い日は文面に出ない。
+    // 文面が変わらないことは、下の owner_message_is_identical_with_and_without_the_new_path で確かめる)
+    let mut owner_want = vec![(Kind::Watch, got.watch.clone())];
+    owner_want.extend(want.iter().cloned());
     assert_eq!(
         got.reads(
             day,
@@ -2057,12 +2062,12 @@ fn without_recipients_nothing_changes() {
                 only: None
             }
         ),
-        want
+        owner_want
     );
     assert_eq!(
         got.reads(day, now, &got.who(Role::Manager, MGR).unwrap()),
         want[..2].to_vec(),
-        "マネージャーは全員分 (ログインの欄は渡さない)"
+        "マネージャーは全員分 (ログインの欄と、止まっているものの欄は渡さない)"
     );
 }
 
@@ -2830,4 +2835,144 @@ async fn a_slow_slack_is_recorded_as_unknown_and_told_to_the_owner() {
     assert!(!w.open(day, now).await.unwrap());
     let _ = w.deliver_all(day, now, &got).await;
     assert_eq!(sent.lock().unwrap().len(), 2);
+}
+
+// ───────── 土台の止まりの見張り (2-14) ─────────
+
+fn watch_answer(rows: Vec<crate::flow::watch::WatchRow>) -> crate::flow::watch::WatchResponse {
+    crate::flow::watch::WatchResponse {
+        checked_at: "2026-12-25T08:15:00+09:00".into(),
+        rows,
+        actions_minutes: None,
+        github_read_at: None,
+        hidden_owner_only: 0,
+    }
+}
+
+fn watch_row(
+    source: &str,
+    name: &str,
+    state: crate::flow::watch::WatchState,
+    last_at: Option<&str>,
+    days: Option<u32>,
+    note: &str,
+) -> crate::flow::watch::WatchRow {
+    crate::flow::watch::WatchRow {
+        source: source.into(),
+        name: name.into(),
+        state,
+        last_at: last_at.map(String::from),
+        stopped_days: days,
+        note: note.into(),
+    }
+}
+
+/// 止まっているものは、オーナーの知らせの先頭に出る。担当・マネージャーには出ない。
+#[tokio::test]
+async fn stopped_foundations_lead_the_owner_message_only() {
+    use crate::flow::watch::WatchState;
+    let (audit, _) = start_sqlite_audit().await;
+    let (api, sent) = slack(vec![accepted()]).await;
+    let mut got = collected();
+    got.watch = watch_section::read(&watch_answer(vec![
+        watch_row(
+            "GitHub Actions",
+            "架空/自動化 前確の見張り",
+            WatchState::Stopped,
+            Some("2026-12-22T07:30:00+09:00"),
+            Some(3),
+            "2 日より長く定期の実行がありません",
+        ),
+        watch_row(
+            "GAS",
+            "心拍",
+            WatchState::NotConfigured,
+            None,
+            None,
+            "設定なし",
+        ),
+        watch_row("HR_HR", "notice", WatchState::Ok, None, None, ""),
+    ]));
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let mut w = worker_with(&audit, &api, staff_all(), &[(CS_A, Role::Cs)], false);
+    assert_eq!(w.deliver_all(day, now, &got).await.unwrap(), store::SENT);
+    let sent = sent.lock().unwrap();
+    let cs = words(&sent[0]);
+    assert!(!cs.contains("止まっているもの"), "{cs}");
+    let owner = words(&sent[1]);
+    let first = owner.find("止まっているもの").expect("欄がある");
+    assert!(
+        first < owner.find("今日の MTG").unwrap_or(usize::MAX),
+        "先頭に出る: {owner}"
+    );
+    assert!(
+        owner.contains("GitHub Actions「架空/自動化 前確の見張り」: 最後に動いたのは 12/22 07:30（3 日止まっています）"),
+        "{owner}"
+    );
+    assert!(
+        owner.contains("設定が無くて見張れていないもの: GAS「心拍」"),
+        "{owner}"
+    );
+    // 動いているものは出さない
+    assert!(!owner.contains("notice"), "{owner}");
+}
+
+/// 止まっているものも見られなかったものも無い日は、欄を出さない (設定が無いだけでは毎日知らせない)。
+#[test]
+fn quiet_foundations_are_not_shown() {
+    use crate::flow::watch::WatchState;
+    let read = watch_section::read(&watch_answer(vec![
+        watch_row(
+            "GAS",
+            "心拍",
+            WatchState::NotConfigured,
+            None,
+            None,
+            "設定なし",
+        ),
+        watch_row("HR_HR", "x", WatchState::Ok, None, None, ""),
+        watch_row(
+            "GitHub Actions",
+            "止めたもの",
+            WatchState::ExpectedOff,
+            None,
+            None,
+            "止めてあります",
+        ),
+    ]));
+    let composed = message::compose(
+        d(DAY),
+        Role::Owner,
+        &[(Kind::Watch, read)],
+        &store::Before::default(),
+        "https://app.example.com",
+    );
+    assert!(composed.text.is_none());
+}
+
+/// 見られなかったものだけの日も、欄を出す (止まっていないとは言い切れない)。
+#[test]
+fn unseen_foundations_are_shown() {
+    use crate::flow::watch::WatchState;
+    let read = watch_section::read(&watch_answer(vec![watch_row(
+        "GitHub Actions",
+        "架空/自動化",
+        WatchState::Unseen,
+        None,
+        None,
+        "GitHub が HTTP 401 を返しました",
+    )]));
+    let composed = message::compose(
+        d(DAY),
+        Role::Owner,
+        &[(Kind::Watch, read)],
+        &store::Before::default(),
+        "https://app.example.com",
+    );
+    let text = composed.text.expect("欄が出る").plain();
+    assert!(
+        text.contains("GitHub Actions「架空/自動化」（GitHub が HTTP 401 を返しました）"),
+        "{text}"
+    );
+    assert!(text.contains("止まっていないとは言い切れません"), "{text}");
 }

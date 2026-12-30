@@ -52,6 +52,7 @@ mod store;
 #[cfg(test)]
 #[path = "notice_dm/tests.rs"]
 mod tests;
+mod watch_section;
 
 const ENABLED: &str = "NOTICE_DM_ENABLED";
 const OWNER: &str = "NOTICE_DM_OWNER_EMAIL";
@@ -84,6 +85,8 @@ const MTG_TIMEOUT: Duration = Duration::from_secs(180);
 /// 行を取る前 (宛先の表などを読む間) と、Slack へ送る間に、それぞれこの上限を付ける。
 /// 前で切れたら「送れなかった」、送る間で切れたら「届いたか分からない」と記録し、どちらもオーナーに知らせる。
 const PER_RECIPIENT: Duration = Duration::from_secs(30);
+/// 土台の止まりの見張り (2-14) の上限。GitHub は全体で [`crate::flow::watch::GITHUB_BUDGET`] まで
+const WATCH_TIMEOUT: Duration = Duration::from_secs(90);
 /// 担当で絞るための対応 (取引の一覧・担当の一覧) を読む上限。
 const OWNERS_TIMEOUT: Duration = Duration::from_secs(30);
 /// 同じ会社の別の契約を見分けるための、会社の契約の一覧を読む上限。
@@ -96,6 +99,8 @@ const LISTINGS_MAX_AGE_HOURS: i64 = 48;
 /// 知らせの種類。並びが DM の並び。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
+    /// 止まっている土台 (2-14。オーナーにだけ。先頭に出す)
+    Watch,
     /// 今日の MTG の前に確かめること
     Mtg,
     /// 応募が急に減った案件 (前に知らせた後で新しく入ったものだけ)
@@ -109,6 +114,7 @@ impl Kind {
     /// 記録 (`seen`) の鍵。変えると、前に知らせたものを忘れる。
     fn key(self) -> &'static str {
         match self {
+            Kind::Watch => "watch",
             Kind::Mtg => "mtg",
             Kind::Drops => "drops",
             Kind::Logins => "logins",
@@ -117,6 +123,7 @@ impl Kind {
     }
     fn title(self) -> &'static str {
         match self {
+            Kind::Watch => "止まっているもの",
             Kind::Mtg => "今日の MTG の前に確かめること",
             Kind::Drops => "応募が急に減った案件",
             Kind::Logins => "媒体にログインできない会社",
@@ -126,7 +133,7 @@ impl Kind {
     /// その人に出してよいか。ログインの知らせと宛先については、オーナー本人にだけ出す (オーナーの決定)。
     fn for_role(self, role: Role) -> bool {
         match self {
-            Kind::Logins | Kind::Recipients => role == Role::Owner,
+            Kind::Watch | Kind::Logins | Kind::Recipients => role == Role::Owner,
             Kind::Mtg | Kind::Drops => true,
         }
     }
@@ -258,6 +265,8 @@ struct Collected {
     mtg: Result<mtg_reminder::ReminderAnswer, Read>,
     /// 媒体ごとのログインの状態 (オーナーにだけ出す)。
     logins: Vec<logins::Media>,
+    /// 止まっている土台 (2-14。オーナーにだけ出す)。
+    watch: Read,
     /// 同じ会社の別の契約を見分けるための、稼働中の契約が 2 つ以上ある会社。
     shared: HashSet<String>,
     /// 取引 ID → コンサル担当の ID。読めなかったら None。
@@ -287,6 +296,7 @@ impl Collected {
         };
         let mut out = vec![(Kind::Mtg, mtg), (Kind::Drops, drops)];
         if who.role == Role::Owner {
+            out.insert(0, (Kind::Watch, self.watch.clone()));
             out.push((Kind::Logins, Read::Logins(self.logins.clone())));
         }
         out
@@ -1458,6 +1468,16 @@ async fn collect(
     } else {
         (None, None)
     };
+    // 土台の止まりの見張り (2-14)。1 つの読み先が落ちても、ほかの欄は止めない
+    let watch = match tokio::time::timeout(
+        WATCH_TIMEOUT,
+        crate::flow::watch::check(now.fixed_offset(), true, true),
+    )
+    .await
+    {
+        Ok(w) => watch_section::read(&w),
+        Err(_) => Read::Unread("土台の止まりの見張り".into()),
+    };
     Some(Collected {
         drops,
         mtg,
@@ -1465,6 +1485,7 @@ async fn collect(
         shared,
         consultants,
         owner_ids,
+        watch,
     })
 }
 
