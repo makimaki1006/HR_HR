@@ -31,13 +31,11 @@ fn run(text: &str, amount: i64) -> Vec<FlowDraft> {
     let deal = deal(amount);
     let r = first_check(&form, &deal, &FirstCheckConfig::default());
     drafts(
-        "1",
+        "https://app.hubspot.com/contacts/1/record/0-3/1",
         &deal,
         "【申込書】株式会社架空御中",
         &form,
         &r,
-        Some("53282375".into()),
-        Some("777".into()),
     )
 }
 
@@ -46,15 +44,23 @@ fn 全部合えば移す案_違えば知らせ_読み残しがあれば人が確
     let ids = |d: &[FlowDraft]| d.iter().map(|d| d.id.clone()).collect::<Vec<_>>();
     let d = run(FORM, 1_476_000);
     assert_eq!(ids(&d), ["check", "stage"]);
-    let w = &d[1].would_write[0];
-    assert_eq!(
-        (w.property.as_str(), w.from.as_deref(), w.to.as_str()),
-        ("dealstage", Some("53282375"), "777")
+    // D99: 進めてよい案と根拠と HubSpot の入口だけ。押すボタン (書く値・スイッチ) は出さない
+    let stage = &d[1];
+    assert_eq!(stage.title, "「計上待ち」へ進めてよい案");
+    assert!(stage.would_write.is_empty() && stage.would_send.is_empty());
+    assert!(stage.switch.is_none());
+    let body = stage.body_text.as_deref().unwrap();
+    assert!(
+        body.contains("全部の項目が合っていて、読み残した文字もありません"),
+        "{body}"
     );
-    // スイッチは開けられない
+    assert!(
+        body.contains("HubSpot で取引を開き、ステージを「計上待ち」へ移してください"),
+        "{body}"
+    );
     assert_eq!(
-        WRITE_STAGES.mode_from(Some("button")),
-        switch::FlowSwitchMode::Off
+        stage.sources[0].url.as_deref(),
+        Some("https://app.hubspot.com/contacts/1/record/0-3/1")
     );
 
     let d = run(FORM, 900_000);

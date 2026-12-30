@@ -72,7 +72,11 @@ pub(super) async fn is_owner(
             .await
             .is_full();
     }
-    if COMPANY_WIDE.contains(&task.junction.as_str()) {
+    // 入金の期日を過ぎた行 (J16e) の業務管理部向けは請求・入金の額が並ぶので、4-4 と同じ範囲にする。
+    // CS 向け (`:to:cs`) は額を出さないので、ほかの営業側の行と同じ
+    if COMPANY_WIDE.contains(&task.junction.as_str())
+        || (task.junction == "J16e" && task.key.ends_with(":to:ops"))
+    {
         return task.assignee_source == AssigneeSource::Confirmed && assignee_is(task, &v.email);
     }
     assignee_is(task, &v.email) || same(flow.deal_owner_email(&task.key).as_deref(), &v.email)

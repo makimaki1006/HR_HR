@@ -1,13 +1,15 @@
 //! 4-1・4-2 返った申込書と計上の取引の照合 (J15)。
 //!
 //! CloudSign の締結済みの書類を読むだけで、CloudSign・HubSpot には何も書かない。
-//! 全部合うと「計上待ち」へ移す案、はっきり違うと FS への知らせの文を出す。キャンセルにはしない。
-//! 計上のパイプラインは今の書き込みの経路 (`crm::queue_pipelines`) の対象でないので、スイッチは開けられない形にしてある。
+//! 全部合うと「計上待ち」へ進めてよい案 (D99)、はっきり違うと FS への知らせの文を出す。キャンセルにはしない。
+//! 計上のパイプラインは今の書き込みの経路 (`crm::queue_pipelines`) の対象でないので、押すボタンは出さない。
+//! 案と根拠と、HubSpot で取引を開く入口だけを見せ、移すのは人が HubSpot でする (2026-12-30 調整役)。
+//!
+//! 申込書を探して読む所と照合の表は、返ってきた時点の確かめ (J13、`order_returned`) と共用する。
 
 use std::sync::OnceLock;
 
 use super::settings::SettingSpec;
-use super::switch::Switch;
 use super::*;
 use crate::flow::order::cloudsign::{link_keys, CloudSignClient, Document, ListQuery};
 use crate::flow::order::first_check::{
@@ -17,7 +19,6 @@ use crate::flow::order::read_form::{read_form_pdf, FormLabels, OrderForm};
 use crate::flow::order::{settings as order_settings, source};
 
 pub static DRAFTER: FirstCheck = FirstCheck;
-static WRITE_STAGES: Switch = Switch::off_only("FLOW_WRITE_STAGES");
 const NEXT_STAGE: &str = "計上待ち";
 /// 計上に入る何日前に締結した書類まで探すか (仮)
 const LOOK_BACK_DAYS: i64 = 180;
@@ -28,7 +29,7 @@ pub struct FirstCheck;
 
 /// 申込書を読んだ結果
 #[derive(Debug, Clone, PartialEq)]
-enum Found {
+pub(super) enum Found {
     Form {
         title: String,
         form: Box<OrderForm>,
@@ -39,7 +40,7 @@ enum Found {
     None(String),
 }
 
-fn cloudsign() -> Option<&'static CloudSignClient> {
+pub(super) fn cloudsign() -> Option<&'static CloudSignClient> {
     static C: OnceLock<Option<CloudSignClient>> = OnceLock::new();
     C.get_or_init(CloudSignClient::from_env).as_ref()
 }
@@ -68,20 +69,22 @@ fn same_company<'a>(docs: &'a [Document], company: &str) -> (Vec<&'a Document>, 
     }
 }
 
-/// この取引の申込書を探して読む
-async fn find_form(
+fn unread(e: impl std::fmt::Display) -> Found {
+    tracing::warn!(error = %e, "flow: CloudSign を読めませんでした");
+    Found::None("CloudSign を読めませんでした。少し待ってから作り直してください".into())
+}
+
+/// この取引の申込書を探して読む。`entered` の `back_days` 日前から後に締結した書類を見る
+pub(super) async fn find_form(
     client: &CloudSignClient,
     company: &str,
     entered: &str,
+    back_days: i64,
     labels: &FormLabels,
 ) -> Found {
     let from = chrono::DateTime::parse_from_rfc3339(entered)
         .ok()
-        .map(|t| (t - chrono::Duration::days(LOOK_BACK_DAYS)).to_rfc3339());
-    let unread = |e| {
-        tracing::warn!(error = %e, "flow: CloudSign を読めませんでした");
-        Found::None("CloudSign を読めませんでした。少し待ってから作り直してください".into())
-    };
+        .map(|t| (t - chrono::Duration::days(back_days)).to_rfc3339());
     let mut docs = Vec::new();
     for page in 1..=MAX_PAGES + 1 {
         if page > MAX_PAGES {
@@ -122,7 +125,17 @@ async fn find_form(
             ))
         }
     };
-    let doc = match client.document(&id).await {
+    read_document(client, &id, labels, other).await
+}
+
+/// 書類 1 つを読む (ID が分かっているとき)。`other` は同じ会社の、読んでいない締結済みの書類の題名
+pub(super) async fn read_document(
+    client: &CloudSignClient,
+    id: &str,
+    labels: &FormLabels,
+    other: Vec<String>,
+) -> Found {
+    let doc = match client.document(id).await {
         Ok(d) => d,
         Err(e) => return unread(e),
     };
@@ -157,7 +170,7 @@ async fn find_form(
 }
 
 /// 取引の値だけの表 (申込書を読めないとき、人が書類と見比べる)
-fn deal_only(deal: &DealValues, why: String) -> FlowDraft {
+pub(super) fn deal_only(deal: &DealValues, why: String) -> FlowDraft {
     let yen = |v: i64| format!("{} 円", crate::flow::order::billing::yen_text(v));
     let day = |d: chrono::NaiveDate| d.format("%Y-%m-%d").to_string();
     let f = |label: &str, v: Option<String>| FlowDraftField {
@@ -183,10 +196,10 @@ fn deal_only(deal: &DealValues, why: String) -> FlowDraft {
     }
 }
 
-/// 違う所を FS に知らせる文 (社内の Slack に人が貼る)
-fn notice_text(company: &str, r: &FirstCheckResult) -> String {
+/// 違う所を知らせる文 (社内の Slack に人が貼る)。`what` は「計上の取引」「取引」など
+pub(super) fn notice_text(company: &str, what: &str, r: &FirstCheckResult) -> String {
     let mut t = format!(
-        "{company} の計上の取引が、返ってきた申込書と違います。どちらが正しいか教えてください。\n"
+        "{company} の{what}が、返ってきた申込書と違います。どちらが正しいか教えてください。\n"
     );
     for row in r
         .rows
@@ -208,22 +221,14 @@ fn notice_text(company: &str, r: &FirstCheckResult) -> String {
     t.trim_end().to_string()
 }
 
-/// 照合の結果を下書きにする。`next` は「計上待ち」のステージ ID、`now` は今のステージ
-fn drafts(
-    deal_id: &str,
-    deal: &DealValues,
-    title: &str,
-    form: &OrderForm,
-    r: &FirstCheckResult,
-    now: Option<String>,
-    next: Option<String>,
-) -> Vec<FlowDraft> {
+/// 照合の表 (左が取引・右が申込書)
+pub(super) fn check_draft(title: &str, form: &OrderForm, r: &FirstCheckResult) -> FlowDraft {
     let head = match r.verdict {
         Verdict::AllMatch => "申込書と取引は、全部の項目が合っています",
         Verdict::Mismatch => "申込書と取引に、違う所があります",
         Verdict::NeedsReview => "申込書と取引を、人が確かめてください",
     };
-    let mut out = vec![FlowDraft {
+    FlowDraft {
         id: "check".into(),
         kind: FlowDraftKind::Fields,
         title: head.into(),
@@ -252,44 +257,53 @@ fn drafts(
         .collect(),
         warnings: r.problems.clone(),
         ..Default::default()
-    }];
+    }
+}
+
+/// 照合の結果を下書きにする。`hubspot_url` は取引を HubSpot で開く入口
+fn drafts(
+    hubspot_url: &str,
+    deal: &DealValues,
+    title: &str,
+    form: &OrderForm,
+    r: &FirstCheckResult,
+) -> Vec<FlowDraft> {
+    let mut out = vec![check_draft(title, form, r)];
     match r.verdict {
-        Verdict::AllMatch => {
-            let mut d = FlowDraft {
-                id: "stage".into(),
-                kind: FlowDraftKind::StageMove,
-                title: format!("「{NEXT_STAGE}」へ移す案"),
-                switch: Some(WRITE_STAGES.read()),
-                warnings: vec![
-                    "計上の取引は、HR_HR からはまだ書けません。HubSpot の画面で移してください"
-                        .into(),
-                ],
-                ..Default::default()
-            };
-            match next {
-                Some(to) => d.would_write.push(WouldWrite {
-                    label: "ステージ".into(),
-                    object: "deals".into(),
-                    id: deal_id.into(),
-                    property: "dealstage".into(),
-                    from: now,
-                    to,
-                    from_text: None,
-                    to_text: Some(NEXT_STAGE.into()),
-                    pipeline_id: Some(source::PIPELINE.into()),
-                }),
-                None => d.warnings.push(format!(
-                    "HubSpot の計上に「{NEXT_STAGE}」というステージが見つかりません"
-                )),
-            }
-            out.push(d);
-        }
+        // D99: 押すボタンは出さない。進めてよい案と根拠と、HubSpot で開く入口だけ
+        Verdict::AllMatch => out.push(FlowDraft {
+            id: "stage".into(),
+            kind: FlowDraftKind::StageMove,
+            title: format!("「{NEXT_STAGE}」へ進めてよい案"),
+            body_text: Some(format!(
+                "返ってきた申込書と計上の取引は、全部の項目が合っていて、読み残した文字もありません。\n\
+                 HubSpot で取引を開き、ステージを「{NEXT_STAGE}」へ移してください（HR_HR からは移しません）。\n\
+                 移すと、この「やること」は消えます。"
+            )),
+            fields: vec![FlowDraftField {
+                label: "ステージ".into(),
+                current: None,
+                proposed: Some(NEXT_STAGE.into()),
+                source: "申込書との照合で、全部の項目が合ったため".into(),
+            }],
+            sources: hubspot_url
+                .starts_with("https://")
+                .then(|| FlowDraftSource {
+                    label: "取引を HubSpot で開く".into(),
+                    url: Some(hubspot_url.to_string()),
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        }),
         Verdict::Mismatch => out.push(FlowDraft {
             id: "notice".into(),
             kind: FlowDraftKind::Notice,
             title: "FS への知らせ（社内の Slack に貼る文）".into(),
             body_text: Some(notice_text(
                 deal.company.as_deref().unwrap_or("（会社名が空の取引）"),
+                "計上の取引",
                 r,
             )),
             ..Default::default()
@@ -300,7 +314,7 @@ fn drafts(
 }
 
 /// 読んでいない書類 (覚書など) があれば、全部の下書きの注意に題名を並べる
-fn warn_other(drafts: &mut [FlowDraft], other: &[String]) {
+pub(super) fn warn_other(drafts: &mut [FlowDraft], other: &[String]) {
     if other.is_empty() {
         return;
     }
@@ -348,7 +362,7 @@ impl Drafter for FirstCheck {
                 (_, None) => Found::None("取引の会社名が空なので、どの申込書か探せません".into()),
                 (Some(c), Some(company)) => {
                     let labels: FormLabels = order_settings::read(ctx, &order_settings::FORM);
-                    find_form(c, company, &task.started_at, &labels).await
+                    find_form(c, company, &task.started_at, LOOK_BACK_DAYS, &labels).await
                 }
             };
             let (title, form, other) = match found {
@@ -356,13 +370,7 @@ impl Drafter for FirstCheck {
                 Found::None(why) => return Ok(vec![deal_only(&deal, why)]),
             };
             let r = first_check(&form, &deal, &order_settings::first_check(ctx));
-            let next = if r.verdict == Verdict::AllMatch {
-                source::stage_id(&source::stages(hs).await?, NEXT_STAGE)
-            } else {
-                None
-            };
-            let now = rec.properties.get("dealstage").cloned().flatten();
-            let mut out = drafts(&task.object_id, &deal, &title, &form, &r, now, next);
+            let mut out = drafts(&task.hubspot_url, &deal, &title, &form, &r);
             warn_other(&mut out, &other);
             Ok(out)
         })
