@@ -2020,6 +2020,7 @@ fn collected() -> Collected {
             (CS_B.to_string(), "2".to_string()),
         ]),
         weekly: None,
+        units: None,
     }
 }
 

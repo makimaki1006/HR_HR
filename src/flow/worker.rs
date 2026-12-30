@@ -124,6 +124,10 @@ impl Snapshot {
     }
 }
 
+/// `problems` の文の決まった部分 (朝の知らせが、件数が足りないことを見分けるのに使う)
+pub const NEVER_JUDGED: &str = "まだ一度も判定できていません";
+pub const CUT_SHORT: &str = "読み取りの上限で途中までしか数えていません";
+
 /// 今の一覧 (応答に使う)
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
@@ -509,10 +513,9 @@ impl FlowState {
                                 "「{}」: HubSpot を読めなかったので、前に読めた結果を出しています",
                                 rule.rule.label
                             ),
-                            None => format!(
-                                "「{}」: HubSpot を読めず、まだ一度も判定できていません",
-                                rule.rule.label
-                            ),
+                            None => {
+                                format!("「{}」: HubSpot を読めず、{NEVER_JUDGED}", rule.rule.label)
+                            }
                         });
                     }
                 }
@@ -793,10 +796,7 @@ impl FlowState {
             if let Some(r) = rec {
                 problems.extend(r.problems.iter().cloned());
                 if r.truncated {
-                    problems.push(format!(
-                        "「{}」: 件数が多く、読み取りの上限で途中までしか数えていません",
-                        rule.rule.label
-                    ));
+                    problems.push(format!("「{}」: 件数が多く、{CUT_SHORT}", rule.rule.label));
                 }
             }
             if out.missing_start > 0 {

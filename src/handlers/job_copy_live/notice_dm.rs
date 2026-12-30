@@ -274,6 +274,8 @@ struct Collected {
     owner_ids: Option<Vec<(String, String)>>,
     /// 週 1 の見直しで理由のある案件 (月曜だけ読む。中が None なら読めなかった)。
     weekly: Option<Option<weekly_review::Flagged>>,
+    /// 確かめた人のユニット (メール → ユニット)。`manager` の宛先があるときだけ読む。読めなかったら None。
+    units: Option<flow_section::Units>,
 }
 impl Collected {
     /// その宛先に出す読み取り結果。ログインの知らせは、オーナー以外の宛先には渡さない
@@ -311,7 +313,14 @@ impl Collected {
         email: &str,
     ) -> Vec<(Kind, Read)> {
         let mut out = self.reads(day, now, who);
-        if let Some(flow) = flow_section::read(day, now, who, email, self.weekly.as_ref()) {
+        if let Some(flow) = flow_section::read(
+            day,
+            now,
+            who,
+            email,
+            self.weekly.as_ref(),
+            self.units.as_ref(),
+        ) {
             out.insert(0, flow);
         }
         out
@@ -845,9 +854,13 @@ impl Worker {
                 }
                 let _task = crate::mem_watch::task("job_copy.notice_dm");
                 let narrow = needs_consultants(&self.cfg.recipients);
-                let Some(got) = collect(service, day, now, last_call, narrow).await else {
+                let Some(mut got) = collect(service, day, now, last_call, narrow).await else {
                     return;
                 };
+                let managers = self.cfg.recipients.iter().any(|r| r.role == Role::Manager);
+                if managers && flow_section::on() {
+                    got.units = flow_section::read_units(self.audit.clone()).await;
+                }
                 match self.deliver_all(day, now, &got).await {
                     // ほかの起動が送っている。結果は次の回に見る。
                     Ok(TAKEN) => {}
@@ -1504,6 +1517,7 @@ async fn collect(
         consultants,
         owner_ids,
         weekly,
+        units: None,
     })
 }
 
