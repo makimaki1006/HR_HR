@@ -11,6 +11,8 @@
 //! HubSpot の読み取り・周回・API は別のファイル (後の PR) で足す。`FLOW_ENABLED=1` のときだけ動く。
 
 pub mod detect;
+pub mod roles;
+pub mod roles_guess;
 pub mod rules;
 
 use serde::{Deserialize, Serialize};
