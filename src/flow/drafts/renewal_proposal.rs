@@ -82,9 +82,6 @@ impl Drafter for RenewalProposal {
                     total: None,
                     lines: Vec::new(),
                     notes: vec!["契約期間が決まらないため、費用は数えられません".into()],
-                    weeks_recorded: 0,
-                    weeks_expected: 0,
-                    broken_weeks: 0,
                 },
             };
             for line in &cost.lines {
@@ -449,9 +446,6 @@ mod tests {
             total,
             lines,
             notes: vec![],
-            weeks_recorded: 4,
-            weeks_expected: 4,
-            broken_weeks: 0,
         }
     }
 
@@ -466,6 +460,10 @@ mod tests {
             counted,
             yen: (counted > 0).then_some(100_000),
             why: vec![],
+            weeks_recorded: 4,
+            weeks_expected: 4,
+            weeks_missing: 0,
+            broken_weeks: 0,
         }
     }
 
@@ -592,7 +590,8 @@ mod tests {
         let (from, to, today) = (day("2026-04-06"), day("2026-09-27"), day("2026-12-30"));
         let cost = facts.cost_between(from, to, today);
         assert_eq!(cost.total, Some(30_000));
-        assert_eq!((cost.weeks_recorded, cost.weeks_expected), (3, 25));
+        let hrh = &cost.lines[0];
+        assert_eq!((hrh.weeks_recorded, hrh.weeks_expected), (3, 25));
         let text = cost_text(&cost);
         assert!(text.contains("記録のある 3 週分"), "{text}");
         assert!(text.contains("25 週"), "{text}");
@@ -610,7 +609,8 @@ mod tests {
         let facts = deal_with_cost_weeks(&refs);
         let (from, to, today) = (day("2026-04-06"), day("2026-09-27"), day("2026-12-30"));
         let cost = facts.cost_between(from, to, today);
-        assert_eq!((cost.weeks_recorded, cost.weeks_expected), (24, 25));
+        let hrh = &cost.lines[0];
+        assert_eq!((hrh.weeks_recorded, hrh.weeks_expected), (24, 25));
         let applications = facts.applications_between(from, to);
         assert!(per_application(&cost, &applications).is_err());
         // 抜けが無ければ出す
@@ -621,6 +621,49 @@ mod tests {
         assert!(!cost.has_missing_weeks());
         let applications = full.applications_between(from, to);
         assert_eq!(per_application(&cost, &applications), Ok(250_000 / 25));
+    }
+
+    #[test]
+    fn 媒体が2つなら_どちらかに記録の無い週があれば応募1件あたりは出さない() {
+        let (from, to, today) = (day("2026-04-06"), day("2026-09-27"), day("2026-12-30"));
+        let deal = |hrh: Vec<String>, airwork: Vec<String>| {
+            let refs: Vec<&str> = airwork.iter().map(String::as_str).collect();
+            let mut second = deal_with_cost_weeks(&refs).listings.remove(0);
+            second.id = "11".into();
+            second.media = contract_numbers::Media::Airwork;
+            let refs: Vec<&str> = hrh.iter().map(String::as_str).collect();
+            let mut facts = deal_with_cost_weeks(&refs);
+            facts.listings.push(second);
+            facts
+        };
+        let all = || mondays("2026-04-06", "2026-09-21");
+        for (hrh, airwork, text) in [
+            // HRハッカーは全部の週、AirWork は 9 月だけ
+            (
+                all(),
+                mondays("2026-09-07", "2026-09-21"),
+                "AirWorkは記録のある 3 週分（契約期間のうち今日までは 25 週。22 週の記録が無い）",
+            ),
+            // どちらも前半だけで、週の始まりの曜日が違う（足すと 26 週になる）
+            (
+                mondays("2026-04-06", "2026-06-29"),
+                mondays("2026-04-12", "2026-07-05"),
+                "HRハッカーは記録のある 13 週分（契約期間のうち今日までは 25 週。12 週の記録が無い）",
+            ),
+        ] {
+            let facts = deal(hrh, airwork);
+            let cost = facts.cost_between(from, to, today);
+            let shown = cost_text(&cost);
+            assert!(shown.contains(text), "{shown}");
+            let applications = facts.applications_between(from, to);
+            assert!(per_application(&cost, &applications).is_err(), "{shown}");
+        }
+        // 両方に全部の週があれば出す（週の始まりの曜日が媒体で違ってもよい）
+        let facts = deal(all(), mondays("2026-04-12", "2026-09-20"));
+        let cost = facts.cost_between(from, to, today);
+        assert!(!cost.has_missing_weeks(), "{}", cost.weeks_text());
+        let applications = facts.applications_between(from, to);
+        assert_eq!(per_application(&cost, &applications), Ok(490_000 / 25));
     }
 
     #[test]

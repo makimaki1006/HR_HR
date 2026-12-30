@@ -423,11 +423,11 @@ impl DealFacts {
 
     /// 媒体ごとの費用。期間にすっぽり入る週だけを足す。
     /// `today` より前に終わった週だけを「記録があるはずの週」に数え、記録のある週の数と並べる。
+    /// 週は**媒体ごと**に数える（ほかの媒体に記録のある週で、記録の無い週を隠さない）。
     pub fn cost_between(&self, from: NaiveDate, to: NaiveDate, today: NaiveDate) -> Cost {
         let mut by_media: BTreeMap<Media, CostLine> = BTreeMap::new();
-        // 記録のある週（週の始まり）と、日付が壊れて読めなかった週の数
-        let mut recorded: BTreeSet<NaiveDate> = BTreeSet::new();
-        let mut broken = 0usize;
+        // 媒体ごとの、記録のある週（週の始まり）
+        let mut recorded: BTreeMap<Media, BTreeSet<NaiveDate>> = BTreeMap::new();
         for listing in &self.listings {
             let line = by_media.entry(listing.media).or_insert_with(|| CostLine {
                 media: listing.media,
@@ -435,6 +435,10 @@ impl DealFacts {
                 counted: 0,
                 yen: Some(0),
                 why: Vec::new(),
+                weeks_recorded: 0,
+                weeks_expected: 0,
+                weeks_missing: 0,
+                broken_weeks: 0,
             });
             line.listings += 1;
             match listing.weeks.as_ref() {
@@ -443,7 +447,7 @@ impl DealFacts {
                         .push("週ごとの実績の記録が無いか読めなかった".to_string());
                 }
                 Some(weeks) => {
-                    broken += weeks.broken;
+                    line.broken_weeks += weeks.broken;
                     let inside: Vec<&Week> = weeks
                         .rows
                         .iter()
@@ -462,7 +466,10 @@ impl DealFacts {
                         *total += yen as i64;
                     }
                     line.counted += 1;
-                    recorded.extend(inside.iter().map(|w| w.start));
+                    recorded
+                        .entry(listing.media)
+                        .or_default()
+                        .extend(inside.iter().map(|w| w.start));
                 }
             }
         }
@@ -473,6 +480,11 @@ impl DealFacts {
                 line.yen = None;
             }
             line.why.dedup();
+            let expected = self.expected_weeks(line.media, from, to, today);
+            let have = recorded.remove(&line.media).unwrap_or_default();
+            line.weeks_recorded = have.len();
+            line.weeks_expected = expected.len();
+            line.weeks_missing = expected.difference(&have).count();
         }
         // 費用を読めた求人が 1 件も無いときは、合計を 0 円と出さない。
         let total = lines
@@ -487,10 +499,24 @@ impl DealFacts {
         if total.is_none() {
             notes.push("費用を読めた求人が無いため、合計は出せません".to_string());
         }
-        // 記録があるはずの週: 期間にすっぽり入り、今日より前に終わった週。
-        // 週の始まりの曜日は媒体の記録に合わせる（いちばん多い曜日。記録が無ければ月曜）。
+        Cost {
+            total,
+            lines,
+            notes,
+        }
+    }
+
+    /// 媒体の、記録があるはずの週（週の始まり）: 期間にすっぽり入り、今日より前に終わった週。
+    /// 週の始まりの曜日はその媒体の記録に合わせる（いちばん多い曜日。記録が無ければ月曜）。
+    fn expected_weeks(
+        &self,
+        media: Media,
+        from: NaiveDate,
+        to: NaiveDate,
+        today: NaiveDate,
+    ) -> BTreeSet<NaiveDate> {
         let mut by_weekday = [0usize; 7];
-        for listing in &self.listings {
+        for listing in self.listings.iter().filter(|l| l.media == media) {
             for w in listing.weeks.iter().flat_map(|weeks| weeks.rows.iter()) {
                 by_weekday[w.start.weekday().num_days_from_monday() as usize] += 1;
             }
@@ -503,19 +529,12 @@ impl DealFacts {
         while start < from {
             start = start + chrono::Days::new(7);
         }
-        let mut expected = 0usize;
+        let mut out = BTreeSet::new();
         while start + chrono::Days::new(6) <= last {
-            expected += 1;
+            out.insert(start);
             start = start + chrono::Days::new(7);
         }
-        Cost {
-            total,
-            lines,
-            notes,
-            weeks_recorded: recorded.len(),
-            weeks_expected: expected,
-            broken_weeks: broken,
-        }
+        out
     }
 
     /// 媒体ごとの表示回数・クリック数（報告書の数字の表と同じ数え方）。
@@ -643,6 +662,31 @@ pub struct CostLine {
     pub yen: Option<i64>,
     /// 足せなかった理由（重複は除いて使う）。
     pub why: Vec<String>,
+    /// 費用の記録のある週の数（その媒体のどれかの求人に記録がある週）
+    pub weeks_recorded: usize,
+    /// 記録があるはずの週の数（期間にすっぽり入り、今日より前に終わった週）
+    pub weeks_expected: usize,
+    /// 記録があるはずなのに無い週の数
+    pub weeks_missing: usize,
+    /// 日付が壊れて読めなかった週の数（その週の費用は入っていない）
+    pub broken_weeks: usize,
+}
+
+impl CostLine {
+    /// 「記録のある ○ 週分（契約期間のうち今日までは △ 週。□ 週の記録が無い）」
+    pub fn weeks_text(&self) -> String {
+        let mut inside = format!("契約期間のうち今日までは {} 週", self.weeks_expected);
+        if self.weeks_missing > 0 {
+            inside.push_str(&format!("。{} 週の記録が無い", self.weeks_missing));
+        }
+        if self.broken_weeks > 0 {
+            inside.push_str(&format!(
+                "。日付が読めない週の記録 {} 件は入っていない",
+                self.broken_weeks
+            ));
+        }
+        format!("記録のある {} 週分（{inside}）", self.weeks_recorded)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -650,33 +694,23 @@ pub struct Cost {
     pub total: Option<i64>,
     pub lines: Vec<CostLine>,
     pub notes: Vec<String>,
-    /// 費用の記録のある週の数（どれかの求人に記録がある週）
-    pub weeks_recorded: usize,
-    /// 記録があるはずの週の数（期間にすっぽり入り、今日より前に終わった週）
-    pub weeks_expected: usize,
-    /// 日付が壊れて読めなかった週の数（その週の費用は入っていない）
-    pub broken_weeks: usize,
 }
 
 impl Cost {
-    /// 「記録のある ○ 週分（契約期間のうち今日までは △ 週）」
+    /// 媒体ごとの「記録のある ○ 週分」を並べた文
     pub fn weeks_text(&self) -> String {
-        let mut text = format!(
-            "記録のある {} 週分（契約期間のうち今日までは {} 週）",
-            self.weeks_recorded, self.weeks_expected
-        );
-        if self.broken_weeks > 0 {
-            text.push_str(&format!(
-                "。日付が読めない週の記録 {} 件は入っていません",
-                self.broken_weeks
-            ));
-        }
-        text
+        self.lines
+            .iter()
+            .map(|l| format!("{}は{}", l.media.label(), l.weeks_text()))
+            .collect::<Vec<_>>()
+            .join("、")
     }
 
-    /// 記録の無い週・読めない週が 1 つでもあるか（費用は一部の週だけの額）
+    /// どれか 1 つの媒体にでも、記録の無い週・読めない週があるか（費用は一部の週だけの額）
     pub fn has_missing_weeks(&self) -> bool {
-        self.weeks_recorded < self.weeks_expected || self.broken_weeks > 0
+        self.lines
+            .iter()
+            .any(|l| l.weeks_missing > 0 || l.broken_weeks > 0)
     }
 }
 
