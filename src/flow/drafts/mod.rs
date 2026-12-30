@@ -84,10 +84,14 @@ pub mod no_live_listing;
 pub mod quiet_week;
 
 // 2-10 応募者の報告
+pub mod applicant_report;
 
 // 2-11 定期の報告書
+pub mod contract_numbers;
+pub mod regular_report;
 
 // 2-12 継続の提案
+pub mod renewal_proposal;
 
 // 2-13 再契約の先
 pub mod winback;
@@ -152,11 +156,11 @@ static ALL: &[&dyn Drafter] = &[
     &no_live_listing::DRAFTER,
     &mtg_summary::DRAFTER,
     // 2-10 応募者の報告
-
+    &applicant_report::DRAFTER,
     // 2-11 定期の報告書
-
+    &regular_report::DRAFTER,
     // 2-12 継続の提案
-
+    &renewal_proposal::DRAFTER,
     // 2-13 再契約の先
     &winback::DRAFTER,
     // 3-3 目標の案
