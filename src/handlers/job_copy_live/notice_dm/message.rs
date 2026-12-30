@@ -33,6 +33,9 @@ const READ: &str = "@read";
 const DOWN: &str = "@down";
 /// 週 1 回だけ並べる項目の間 (日)。
 const WEEK: i64 = 7;
+/// 欄を出せない理由 ([`not_shown`] に渡す)。
+pub(super) const COUNTING: &str = "まだ計算が終わっていない";
+pub(super) const NO_SHEET: &str = "読み先のシートがまだ設定されていない";
 pub(super) const REMINDER_PATH: &str = "/app/mtg-reminder?owner=all&days=1";
 
 pub(super) fn md(d: NaiveDate) -> String {
@@ -139,9 +142,9 @@ pub(super) fn compose(
     for (kind, read) in reads.iter().filter(|(k, _)| k.for_role(role)) {
         let title = kind.title();
         match read {
-            Read::Wait => sections.push(vec![unread(title)]),
+            Read::Wait => sections.push(vec![warn(&not_shown(title, COUNTING))]),
             // 比べる相手は変えない (次に読めた日に、間に入ったものも知らせる)。
-            Read::Unread(why) => sections.push(vec![unread(why)]),
+            Read::Unread(why) => sections.push(vec![warn(why)]),
             // そのまま並べる欄 (宛先について)。見出しだけ付けて、リンクは付けない。
             Read::Plain(lines) => {
                 if !lines.is_empty() {
@@ -152,7 +155,13 @@ pub(super) fn compose(
             }
             Read::Logins(media) => {
                 let mut s: Vec<String> = Vec::new();
+                // 読めなかった媒体の行。会社を並べる行が無い日は、見出し (ログインできない会社) を付けない。
+                let mut gaps: Vec<String> = Vec::new();
                 for m in media {
+                    if let logins::State::Unread(why) = &m.state {
+                        gaps.push(warn(why));
+                        continue;
+                    }
                     let last = logins::last(&before.seen, m);
                     // 全社で止まったと知らせた日 (会社ごとの状態とは別の鍵で覚える)。
                     let down_key = format!("{}@down", m.key);
@@ -178,6 +187,9 @@ pub(super) fn compose(
                 }
                 if !s.is_empty() {
                     s.insert(0, format!("*{title}*　{}", link(CHECK_PATH, "画面を開く")));
+                }
+                s.extend(gaps);
+                if !s.is_empty() {
                     sections.push(s);
                 }
             }
@@ -346,6 +358,13 @@ fn days(v: &[NaiveDate]) -> String {
         _ => v.iter().map(|d| md(*d)).collect::<Vec<_>>().join("・"),
     }
 }
+/// 欄を出せない日の 1 文。`why` は「…ため」に続く形。
+pub(super) fn not_shown(title: &str, why: &str) -> String {
+    format!("「{title}」は、{why}ため、今日は出せません。")
+}
+fn warn(text: &str) -> String {
+    format!("⚠ {}", safe(text, WHY_CHARS))
+}
 fn unread(what: &str) -> String {
     format!("⚠ 今日は、{}は読めませんでした。", safe(what, WHY_CHARS))
 }
@@ -400,7 +419,8 @@ fn login_lines(
 ) -> (Vec<String>, Option<BTreeMap<String, String>>, Down) {
     let name = m.name;
     let c = match &m.state {
-        logins::State::Unread(why) => return (vec![unread(why)], None, Down::Same),
+        // 呼ぶ側が先に分けている。
+        logins::State::Unread(_) => return (Vec::new(), None, Down::Same),
         logins::State::AllDown { companies, on } => {
             // 始めた日に 1 行だけ出す。続いている間は出さず、記録も変えない。
             if down.is_some() {
