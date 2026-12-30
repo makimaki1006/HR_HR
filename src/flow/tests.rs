@@ -1929,37 +1929,66 @@ fn j06c_新規営業が自分で取ったアポは当日中に担当へ_bpoの�
     run.none("J06", &[apo("", "401")]);
     run.none("J06b", &[apo("", "401")]);
     run.none("J06c", &[bpo_apo("10", "401", "")]);
+    // 商談の日 (12/21) までは出し、翌営業日からは J08 だけ (済みを押さなくても 2 行にならない)
+    let on = "2026-12-21T18:00:00+09:00";
+    assert_eq!(run.at("J06c", on, &[apo("", "401")]).tasks.len(), 1);
+    let next = "2026-12-22T10:00:00+09:00";
+    assert!(run.at("J06c", next, &[apo("", "401")]).tasks.is_empty());
+    assert_eq!(run.at("J08", next, &[apo("", "401")]).tasks.len(), 1);
 }
 
 #[test]
-fn j08b_商談の日にメモが付いたら当日だけ出て_翌営業日からはj08() {
+fn j08b_商談の日に作られたメモがあれば当日だけ出て_同じ取引のj07を消す() {
     let run = Run::new();
-    let deal = |notes: &str| {
+    // 読み取り側が、商談の日が今日の取引だけメモを読んで答えを入れる
+    let deal = |note: Option<&str>| {
         let mut r = meeting("41", SHO, "52035886", "2026-12-16T05:00:00Z");
-        if !notes.is_empty() {
-            r.props.insert("notes_last_updated".into(), notes.into());
+        if let Some(n) = note {
+            r.props
+                .insert(super::detect::NOTE_ON_START_DAY.into(), n.into());
         }
         r
     };
-    let t = run.one("J08b", &[deal("2026-12-16T07:00:00Z")]);
+    let t = run.one("J08b", &[deal(Some("yes"))]);
     assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
     assert_eq!(t.due_on, "2026-12-16");
-    run.none("J08", &[deal("2026-12-16T07:00:00Z")]);
-    // 商談の日より前の活動・活動が無いときは出さない
-    run.none("J08b", &[deal("2026-12-15T07:00:00Z")]);
-    run.none("J08b", &[deal("")]);
+    run.none("J08", &[deal(Some("yes"))]);
+    // メモが無い・読めていないときは出さない
+    run.none("J08b", &[deal(Some("no"))]);
+    run.none("J08b", &[deal(None)]);
     // 翌営業日は J08 だけ
     let next = "2026-12-17T10:00:00+09:00";
-    assert!(run
-        .at("J08b", next, &[deal("2026-12-16T07:00:00Z")])
-        .tasks
-        .is_empty());
-    assert_eq!(
-        run.at("J08", next, &[deal("2026-12-16T07:00:00Z")])
-            .tasks
-            .len(),
-        1
-    );
+    assert!(run.at("J08b", next, &[deal(Some("yes"))]).tasks.is_empty());
+    assert_eq!(run.at("J08", next, &[deal(Some("yes"))]).tasks.len(), 1);
+    // 同じ取引に J08b が出たら、J07 (商談の前日の確認) は消す。別の取引の J07 は残す
+    let other = meeting("45", SHO, "52035886", "2026-12-16T05:00:00Z");
+    let mut tasks: Vec<FlowTask> = ["J07", "J08b"]
+        .iter()
+        .flat_map(|j| run.run(j, &[deal(Some("yes")), other.clone()]).tasks)
+        .collect();
+    assert!(tasks
+        .iter()
+        .any(|t| t.junction == "J07" && t.object_id == "41"));
+    super::worker::apply_yield_to(&run.rules, &mut tasks);
+    let left: Vec<(&str, &str)> = tasks
+        .iter()
+        .map(|t| (t.junction.as_str(), t.object_id.as_str()))
+        .collect();
+    assert_eq!(left, [("J07", "45"), ("J08b", "41")]);
+    // 表にない ID・自分の ID は yield_to に書けない
+    let mut cfg = FlowConfig::default_rules();
+    cfg.rules
+        .iter_mut()
+        .find(|r| r.id == "J07")
+        .unwrap()
+        .yield_to = vec!["J99".into()];
+    assert!(cfg.validate().is_err());
+    cfg.rules
+        .iter_mut()
+        .find(|r| r.id == "J07")
+        .unwrap()
+        .yield_to = vec!["J07".into()];
+    assert!(cfg.validate().is_err());
 }
 
 #[test]

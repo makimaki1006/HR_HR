@@ -350,9 +350,9 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         // 時刻による条件は始まりが決まってから見る
         Condition::DateNotPassed { .. }
         | Condition::NotAfterStart { .. }
-        | Condition::AfterStart { .. }
         | Condition::NoNewerCompanyDeal
-        | Condition::NoBookingDeal => true,
+        | Condition::NoBookingDeal
+        | Condition::NoteOnStartDay => true,
     }
 }
 
@@ -385,16 +385,9 @@ fn time_conditions_hold(
                     (false, Some(d)) => d <= start,
                 })
         }
-        Condition::AfterStart { property } => {
-            r.prop(property)
-                .is_some_and(|v| match (is_date_only(v), parse_hubspot_time(v)) {
-                    (_, None) => false,
-                    (true, Some(d)) => d.date_naive() >= start.date_naive(),
-                    (false, Some(d)) => d >= start,
-                })
-        }
         Condition::NoNewerCompanyDeal => r.newer_company_deal != Some(true),
         Condition::NoBookingDeal => r.prop(BOOKING_DEAL) == Some("no"),
+        Condition::NoteOnStartDay => r.prop(NOTE_ON_START_DAY) == Some("yes"),
         _ => true,
     })
 }
@@ -402,6 +395,10 @@ fn time_conditions_hold(
 /// [`Condition::NoBookingDeal`] の答えを読み取り側が記録に入れる所 (HubSpot の項目ではない)。
 /// `"yes"` = 計上の取引が関連にある、`"no"` = 無い。調べられなかった取引には入れない
 pub const BOOKING_DEAL: &str = "flow_booking_deal";
+
+/// [`Condition::NoteOnStartDay`] の答えを読み取り側が記録に入れる所 (HubSpot の項目ではない)。
+/// `"yes"` = 始まりの日に作られたメモがある、`"no"` = 無い。始まりの日が今日でない取引には入れない
+pub const NOTE_ON_START_DAY: &str = "flow_note_on_start_day";
 
 /// 日付だけの値 (HubSpot の日付型の項目)
 fn is_date_only(v: &str) -> bool {
@@ -417,6 +414,15 @@ fn current_stage_entered(r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
 
 /// 始まりの日時。None なら読めない
 fn start_of(rule: &ResolvedRule, r: &FlowRecord, ctx: &DetectCtx) -> Option<DateTime<FixedOffset>> {
+    start_with(rule, r, ctx.cal)
+}
+
+/// 始まりの日時 (読み取り側も使う。暦だけで決まる)
+pub fn start_with(
+    rule: &ResolvedRule,
+    r: &FlowRecord,
+    cal: &BusinessCalendar,
+) -> Option<DateTime<FixedOffset>> {
     let base = read_date(&rule.rule.date_source()?, r).or_else(|| {
         rule.rule
             .start_fallback_property
@@ -430,9 +436,9 @@ fn start_of(rule: &ResolvedRule, r: &FlowRecord, ctx: &DetectCtx) -> Option<Date
             let off = rule.rule.offset?;
             let d = if off.business {
                 if off.days >= 0 {
-                    ctx.cal.add(base, off.days as u32)
+                    cal.add(base, off.days as u32)
                 } else {
-                    ctx.cal.sub(base, off.days.unsigned_abs())
+                    cal.sub(base, off.days.unsigned_abs())
                 }
             } else {
                 base + Duration::days(off.days as i64)

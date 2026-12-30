@@ -23,7 +23,7 @@ use super::rules::{
     check_properties, parse_confirmed_roles, resolve, split_role_key, Aggregate, FlowConfig,
     ObjectProperties, Pipelines, RecordSource, ResolvedRule, RuleKind,
 };
-use super::{FlowTask, FlowTasksResponse};
+use super::{FlowObjectType, FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
 use crate::hubspot::HubSpotClient;
 
@@ -781,6 +781,12 @@ impl FlowState {
                 .take(RANGE_PER_CYCLE)
                 .collect();
             for rule in stale_range {
+                // 1 周 CYCLE_SEARCH_BUDGET 回の枠の残りで数える (足りなければ次の周回で)
+                let need = read::plan(rule, p, today, &cal, cfg.lookback_days, true)
+                    .map_or(0, |x| x.searches.len()) as u32;
+                if stats.searches + need > CYCLE_SEARCH_BUDGET {
+                    break;
+                }
                 let mut s = ReadStats::default();
                 match read::count_out_of_range(
                     client,
@@ -1167,6 +1173,7 @@ impl FlowState {
         {
             super::detect::apply_holding(rule, &mut tasks, &ctx);
         }
+        apply_yield_to(&rules, &mut tasks);
         sort_tasks(&mut tasks);
         // 定義・担当者を読めて、記録を読む決まり全部を一度は読もうとしたか (担当ごとの件数は数え終わりを待たない)。
         // 読めなかった決まりは problems に出し、ほかの決まりの結果と as_of は出す
@@ -1292,6 +1299,23 @@ pub fn is_carried(t: &FlowTask, go_live: Option<chrono::NaiveDate>) -> bool {
         Err(_) => t.due_on.is_empty(),
     };
     started_before && due_before
+}
+
+/// 同じ取引に `yield_to` の決まりの「やること」が出ていれば、その決まりの行を外す (例: J08b が出たら J07 を消す)
+pub(crate) fn apply_yield_to(rules: &[ResolvedRule], tasks: &mut Vec<FlowTask>) {
+    for rule in rules.iter().filter(|r| !r.rule.yield_to.is_empty()) {
+        let shown: HashSet<(FlowObjectType, String)> = tasks
+            .iter()
+            .filter(|t| rule.rule.yield_to.contains(&t.junction) && !t.object_id.is_empty())
+            .map(|t| (t.object_type, t.object_id.clone()))
+            .collect();
+        if shown.is_empty() {
+            continue;
+        }
+        tasks.retain(|t| {
+            t.junction != rule.rule.id || !shown.contains(&(t.object_type, t.object_id.clone()))
+        });
+    }
 }
 
 /// `read_daily_at` の決まりを読み直すか: 今日のその時刻を過ぎていて、最後に読んだのがその時刻より前
