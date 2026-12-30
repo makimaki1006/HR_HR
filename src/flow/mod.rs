@@ -13,6 +13,7 @@
 pub mod actions;
 pub mod detect;
 pub mod drafts;
+pub mod maekaku;
 pub mod records;
 pub mod rules;
 
