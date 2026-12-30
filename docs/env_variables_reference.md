@@ -130,7 +130,7 @@
 
 | # | 変数 | デフォルト | 用途 | 未設定時影響 | 参照 |
 |---|------|----------|------|-------------|------|
-| 27 | `CRM_WRITES_ENABLED` | `""` (OFF) | `1` で `PATCH /api/crm/deals/{id}` を全案件で開く | 閉じている。許可リストの案件以外は 403 `writes_disabled` (HubSpot も監査 DB も触らない) | `src/crm/write.rs` |
+| 27 | `CRM_WRITES_ENABLED` | `""` (OFF) | `1` で `PATCH /api/crm/deals/{id}` を全案件で開く (CRM の画面・案件管理の初回 MTG の目標と契約の欄・「やること」のボタン)。応募の保存 `PATCH /api/crm/applicants/{id}` も開く (許可リストでは開かない) | 閉じている。許可リストの案件以外は 403 `writes_disabled` (HubSpot も監査 DB も触らない) | `src/crm/write.rs` |
 | 28 | `CRM_WRITE_DEAL_ALLOWLIST` | `""` | 栓が閉じていても書ける案件 ID (カンマ区切り)。本番で 1 件だけ試すときに使う | 空 | `src/crm/write.rs` |
 | 29 | `CRM_PENDING_MAX` | `50000` | 一時障害で再送待ち (`crm_pending_operations.status = 'pending'`) にできる件数の上限。超えたら 503 `queue_full` で何も積まない | 既定 | `src/crm/write.rs` |
 | 29b | `CRM_WRITE_RATE_PER_MIN` | `200` | 1 人あたりの保存受付の上限 (1 分あたり、最小 1)。超えたら 429 `rate_limited` で何も保存しない (再送待ちにも積まない) | 既定。0・数でない値も既定 | `src/crm/write.rs` |
@@ -723,7 +723,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `FLOW_ZOOM_CREATE` | `button` | アポの引き継ぎで Zoom の会議を作るボタン | `ZOOM_ACCOUNT_ID`・`ZOOM_CLIENT_ID`・`ZOOM_CLIENT_SECRET` と、Zoom のアプリに会議を作る・予定を読む権限 | `src/flow/drafts/apo_handover.rs` |
 | `FLOW_ZOOM_CREATE_FIRST_MTG` | `button` | 初回 MTG の Zoom の会議を作るボタン | `FLOW_ZOOM_CREATE` と同じ | `src/flow/drafts/first_meeting.rs` |
 | `FLOW_MAEKAKU_SLACK` | `button`・`auto` | 前日確認のまとめの投稿 | `FLOW_ENABLED=1`・監査 DB・Bot のトークン・投稿先のチャンネル (Bot を入れておく)。`auto` で、営業日の朝に 1 日 1 通送る (時刻は設定 `maekaku.slack_time`、既定 08:00) | `src/flow/drafts/premeeting.rs` |
-| `FLOW_MAEKAKU_AI` | `auto` (`button` では呼ばない) | 前日確認の判定に MiniMax を使う。周回が先に作るので、人が開かなくても呼ぶ | `MINIMAX_API_KEY` | `src/flow/drafts/premeeting.rs` |
+| `FLOW_MAEKAKU_AI` | `auto` (`button` では呼ばない) | 前日確認の判定に MiniMax を使う。呼ぶのは、人が下書きを開いたときと、`FLOW_MAEKAKU_SLACK=auto` の朝のまとめを作るとき | `MINIMAX_API_KEY` | `src/flow/drafts/premeeting.rs` |
 | `FLOW_MEETING_PREP_AI` | `button`・`auto` | 商談の下調べの 1 枚に MiniMax を使い、会社のサイトも読む | `MINIMAX_API_KEY` | `src/flow/drafts/meeting_prep.rs` |
 | `FLOW_ONE_ON_ONE_AI` | `auto` (`button` では呼ばない) | 1on1 の材料に MiniMax のまとめを足す | `MINIMAX_API_KEY` | `src/flow/drafts/one_on_one.rs` |
 | `FLOW_WRITE_OWNER` | なし (何を書いても `off`) | 取引の担当は書かない。案を見せるだけで、人が HubSpot で直す | - | `src/flow/drafts/apo_handover.rs` |
@@ -773,11 +773,11 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 
 #### 段 1: 読むだけ
 
-HubSpot・シート・CloudSign・GitHub を読むだけ。人には送らない。
+HubSpot・シート・CloudSign・GitHub を読むだけ。この段で新しく送る先は無い。ただし朝の知らせ (2-1) がもう動いていれば、オーナーの知らせに「やること」と見張りの結果が増える。
 
 | 順 | 入れる設定 | 入れる前に確かめること | 入れた後に確かめること | 戻し方 |
 |---|-----------|--------------------|--------------------|-------|
-| 1-1 | `FLOW_ENABLED=1`・`FLOW_FALLBACK_EMAIL` | 本番の `/health` の版が、入れたい main と同じ。監査 DB と CRM の HubSpot の鍵がある。段 2・3 の設定が入っていない。見る人が `CONSULTING_TESTER_EMAILS` に入っている (管理者は要らない) | 数分待って `/app/flow` の「○時点」が出る。管理者の `GET /api/flow/rules` の `stored` が `false` (`true` なら、前に保存した表が使われていて新しい行や欄が効かない)。画面の注意に、項目が無い・ステージが無い、が出ていない。担当ごとの架電の件数は、初めは「まだ数えていません」と出て、数え終わった次の周回から出る | 共通。「やること」が消える |
+| 1-1 | `FLOW_ENABLED=1`・`FLOW_FALLBACK_EMAIL` | 本番の `/health` の版が、入れたい main と同じ。監査 DB と CRM の HubSpot の鍵がある。段 2〜4 の設定が入っていない (AI の設定が残っていると、下書きを開いた時点で AI が動く)。見る人が `CONSULTING_TESTER_EMAILS` に入っている (管理者は要らない) | 数分待って `/app/flow` の「○時点」が出る。管理者の `GET /api/flow/rules` の `stored` が `false` (`true` なら、前に保存した表が使われていて新しい行や欄が効かない)。画面の注意に、項目が無い・ステージが無い、が出ていない。担当ごとの架電の件数は、初めは「まだ数えていません」と出て、数え終わった次の周回から出る | 共通。「やること」が消える |
 | 1-2 | (設定なし。管理画面の担当の対応表) | 1-1 が動いている | 役割とユニットの所属を人が確かめて保存する。「担当が決まっていない」の行が減る。ユニット長を確かめると 1on1 の行が出る | 画面で確かめを外す |
 | 1-3 | `CALL_RANK_ENABLED=1` | 接触の判定がたまっている | 次の朝、架電一覧の「つながりやすさ順」を選んで並ぶ | 共通。点順を選ぶと「使えない」と出る |
 | 1-4 | `FLOW_LIST_INTAKE_ASSIGN` | 担当の一覧を決める。JSON の形を手元で確かめる | `/app/list-intake` に見本のファイルを入れ、配る案に担当が入る | 共通。担当なしの件数だけになる |
@@ -798,14 +798,16 @@ HubSpot・シート・CloudSign・GitHub を読むだけ。人には送らない
 
 #### 段 3: 書き込みと会議の作成
 
-どれも人がボタンを押したときだけ動く。
+「やること」のボタンは、どれも人が押したときだけ動く。
+
+**だれが書けるか**: 管理者は全部の取引に書ける。管理者でない人は、HubSpot の「取引担当者」が本人の取引だけ。**コンサル担当 (`consultant`) になっているだけでは書けず**、「担当ではないため保存できません」で断られる。取引担当者が営業の人のままの取引では、報告書の下書き (3-2) と週 1 の見直し (3-4) を CS の人が保存できない。管理者で試すと通ってしまうので、必ず管理者でない、使う本人で試す。
 
 | 順 | 入れる設定 | 入れる前に確かめること | 入れた後に確かめること | 戻し方 |
 |---|-----------|--------------------|--------------------|-------|
-| 3-1 | `CRM_WRITE_DEAL_ALLOWLIST` に試しの取引 1 件 (`CRM_WRITES_ENABLED` が既に `1` なら要らない) | `CRM_WRITES_ENABLED` の今の値。`1` なら、3-2 を入れた時点で担当の取引の全部に書ける。HubSpot の鍵に取引の書き込みの権限がある | 3-2 で使う | 共通 |
-| 3-2 | `FLOW_WRITE_YOMI=button`・`FLOW_WRITE_STAGES=button`・`FLOW_WRITE_REPORT_DRAFT=button` を 1 つずつ | 画面の「書くはずの値」を、HubSpot の今の値と数件見比べる | 試しの取引で 1 回押し、HubSpot の変更履歴に 1 回だけ、押した人の操作として残る | 共通。書いた値は、HubSpot の変更履歴を見て人が戻す |
-| 3-3 | `CRM_WRITES_ENABLED=1` | 3-2 の試しが合っている。CRM の画面の書き込みも全部の取引で開くことを知っている | 担当の人が、自分の取引だけに書ける | 共通。CRM の画面の書き込みも止まる |
-| 3-4 | `WEEKLY_REVIEW_WRITES_ENABLED=1` | 3-3 が入っている | 1 件保存し、HubSpot の次のアクションに入る | 共通。「まだ保存されません」と出る |
+| 3-1 | `CRM_WRITE_DEAL_ALLOWLIST` に試しの取引 1 件 (`CRM_WRITES_ENABLED` が既に `1` なら要らない) | `CRM_WRITES_ENABLED` の今の値。`1` なら、3-2 を入れた時点で、上の「だれが書けるか」の取引の全部に書ける (応募の保存なども、もう開いている)。HubSpot の鍵に取引の書き込みの権限がある | 3-2 で使う | 共通 |
+| 3-2 | `FLOW_WRITE_YOMI=button`・`FLOW_WRITE_STAGES=button`・`FLOW_WRITE_REPORT_DRAFT=button` を 1 つずつ | 画面の「書くはずの値」を、HubSpot の今の値と数件見比べる。使う本人が、試しの取引の HubSpot の取引担当者かを見る | 管理者でない、使う本人が 1 回押す。HubSpot の変更履歴に 1 回だけ残り、HR_HR の操作の記録 (`crm_write`) に押した人が残る。断られたら、その人が使う取引の取引担当者を確かめ、次へ進まない | 共通。書いた値は、HubSpot の変更履歴を見て人が戻す |
+| 3-3 | `CRM_WRITES_ENABLED=1` | 3-2 の試しが合っている。**一緒に開くもの**を使う人に伝えてある: CRM の画面の取引の保存、応募の保存 (担当で絞らず、CRM を使える人はだれでも一次対応の応募に保存できる。許可リストでは開かないので、ここで初めて開く)、案件管理の初回 MTG の目標と契約の欄の保存 (ステージの移動を含む) | 管理者でない人が、取引担当者が本人の取引には書け、ほかの人の取引では断られる。応募を 1 件保存できる | 共通。一緒に開いたものも全部止まる |
+| 3-4 | `WEEKLY_REVIEW_WRITES_ENABLED=1` | 3-3 が入っている。使う本人が HubSpot の取引担当者になっている案件があるかを見る | 管理者でない、使う本人が 1 件保存し、HubSpot の次のアクションに入る | 共通。「まだ保存されません」と出る |
 | 3-5 | `FLOW_ZOOM_CREATE=button` | Zoom のアプリに、会議を作る・予定を読む権限を足す | 試しに 1 件作り、日時・ホストが合い、もう一度押しても 2 つできない | 共通。作った会議は Zoom で消す |
 | 3-6 | `FLOW_ZOOM_CREATE_FIRST_MTG=button` | 3-5 が合っている | 同じ | 同じ |
 
