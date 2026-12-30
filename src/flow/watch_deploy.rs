@@ -1,6 +1,6 @@
 //! 「本番に出ていない」の見張り (2-14)。**読むだけ**。
 //!
-//! 動いている版 (`RENDER_GIT_COMMIT`) が、main に次の版が入ってから 6 時間たっても古いままなら知らせる。
+//! 動いている版 (`RENDER_GIT_COMMIT`) が、main に次の版が入ってから 24 時間 (設定) たっても古いままなら知らせる。
 //! 2026-12-30 に、ビルドの時間切れで新しい版が出なくなったのに、だれにも知らせが来なかったため。
 //!
 //! - 公開リポジトリの commit の一覧だけを読む (鍵が無くても読める。回数の上限があるので、成功も失敗も 1 時間覚える)
@@ -12,17 +12,19 @@ use std::time::Duration;
 use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
 
-use super::watch::{days_since, md, time_of, valid_repo, WatchRow, WatchState};
+use super::watch::{days_since, md, num, time_of, valid_repo, WatchRow, WatchState};
 
 /// 見張りの表の「土台」の名前 (朝の知らせは、この名前で 1 回だけの扱いにする)
 pub const SOURCE: &str = "本番の版";
-/// main に次の版が入ってから、これだけ古いままなら知らせる
-const STALE_HOURS: i64 = 6;
+/// main に次の版が入ってから、これだけ古いままなら知らせる (時間)
+pub const ENV_DEPLOY_HOURS: &str = "FLOW_WATCH_DEPLOY_HOURS";
+/// まとめて 1 日 1〜2 回だけ本番に出す運用でも鳴らない長さ
+const DEFAULT_DEPLOY_HOURS: u32 = 24;
 /// 読み直すまでの時間
 const EVERY: chrono::Duration = chrono::Duration::hours(1);
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// 読む commit の一覧のページ数 (1 ページ 100 件)
-const PAGES: u32 = 3;
+const PAGES: u32 = 5;
 
 type Seen = (DateTime<FixedOffset>, Option<DateTime<FixedOffset>>);
 
@@ -80,7 +82,7 @@ async fn read(
     None
 }
 
-/// 見張りの 1 行。まだ 6 時間たっていない・版が新しい・読めない・本番でないときは None
+/// 見張りの 1 行。まだ待つ時間の中・版が新しい・読めない・本番でないときは None
 pub async fn check(now: DateTime<FixedOffset>) -> Option<WatchRow> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     let own = env("RENDER_GIT_COMMIT")?;
@@ -109,11 +111,17 @@ pub async fn check(now: DateTime<FixedOffset>) -> Option<WatchRow> {
             }
         }
     }?;
-    row(&own, since, now)
+    let hours = num(env(ENV_DEPLOY_HOURS), DEFAULT_DEPLOY_HOURS, 1..=24 * 14);
+    row(&own, since, hours, now)
 }
 
-fn row(own: &str, since: DateTime<FixedOffset>, now: DateTime<FixedOffset>) -> Option<WatchRow> {
-    (now - since >= chrono::Duration::hours(STALE_HOURS)).then(|| WatchRow {
+fn row(
+    own: &str,
+    since: DateTime<FixedOffset>,
+    hours: u32,
+    now: DateTime<FixedOffset>,
+) -> Option<WatchRow> {
+    (now - since >= chrono::Duration::hours(i64::from(hours))).then(|| WatchRow {
         source: SOURCE.into(),
         name: own.chars().take(8).collect(),
         state: WatchState::Stopped,
@@ -153,7 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn 次の版が_main_に入った時刻から_6_時間で知らせる() {
+    fn 次の版が_main_に入った時刻から_24_時間で知らせる() {
         let h = history();
         assert_eq!(behind_since(&h, "m2"), None);
         // 本番が old のままなら、次の版 m1 が入った時刻から数える (作業の commit の古い日付は使わない)
@@ -168,8 +176,20 @@ mod tests {
             behind_since(&h, "gone").unwrap(),
             (at("2026-12-27T00:00:00Z"), false)
         );
-        assert!(row("old", since, at("2026-12-30T10:59:00Z")).is_none());
-        let r = row("0123456789", since, at("2026-12-30T11:00:00Z")).unwrap();
+        assert!(row(
+            "old",
+            since,
+            DEFAULT_DEPLOY_HOURS,
+            at("2026-12-31T04:59:00Z")
+        )
+        .is_none());
+        let r = row(
+            "0123456789",
+            since,
+            DEFAULT_DEPLOY_HOURS,
+            at("2026-12-31T05:00:00Z"),
+        )
+        .unwrap();
         assert_eq!(
             (r.name.as_str(), r.state),
             ("01234567", WatchState::Stopped)

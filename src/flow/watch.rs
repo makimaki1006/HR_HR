@@ -19,7 +19,7 @@
 //! - GitHub Actions: 読むだけのトークン (`FLOW_GITHUB_READ_TOKEN`) で読む。読む回数に上限を付ける。
 //!   yml の `schedule` から「動くはずだった最後の時刻」を出し、それから 12 時間 (設定) たっても動いていなければ止まっている。
 //!   朝の知らせは 3 時間以内に読んだ結果だけを使う。非公開リポジトリのその月の実行時間 (1 回ごとに 1 分に切り上げ)
-//! - 本番の版: main の新しい版が 6 時間たっても本番に出ていない ([`super::watch_deploy`])
+//! - 本番の版: main の新しい版が 24 時間 (設定) たっても本番に出ていない ([`super::watch_deploy`])
 //! - HubSpot のワークフロー (成約 → 計上の取引): まだ見張らない (数え方を決めてから)
 //!
 //! トークンの値は、ログにもエラーの文にも出さない (状態の番号だけを出す)。
@@ -327,7 +327,7 @@ fn list(v: Option<String>) -> Vec<String> {
         .collect()
 }
 
-fn num(v: Option<String>, default: u32, range: std::ops::RangeInclusive<u32>) -> u32 {
+pub(super) fn num(v: Option<String>, default: u32, range: std::ops::RangeInclusive<u32>) -> u32 {
     v.and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|n| range.contains(n))
         .unwrap_or(default)
