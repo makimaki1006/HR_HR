@@ -1,3 +1,5 @@
+import { WINBACK_URL } from './winbackList';
+
 /** 既存の取引 URL とビュー条件はそのまま持ち、応募だけ別モードにする。 */
 export function applicantMode(search: string): boolean {
   const p = new URLSearchParams(search);
@@ -6,13 +8,16 @@ export function applicantMode(search: string): boolean {
 export function modeUrl(search: string, applicants: boolean): string {
   const p = new URLSearchParams(search);
   if (p.get('mode') === 'applicants') p.delete('mode');
+  p.delete('list');
   if (applicants) p.set('crmMode', 'applicants'); else { p.delete('crmMode'); p.delete('applicant'); }
   return `?${p.toString()}`;
 }
-export function CrmModeSwitch({ applicants = false }: { applicants?: boolean }) {
+/** `showWinback`: 「再契約の先」の一覧を見られる人 (管理者とテスター) だけ true */
+export function CrmModeSwitch({ applicants = false, winback = false, showWinback = false }: { applicants?: boolean; winback?: boolean; showWinback?: boolean }) {
   const search = window.location.search;
   return <nav aria-label="CRM のモード" className="crm-mode-switch">
-    <a href={modeUrl(search, false)} aria-current={!applicants ? 'page' : undefined}>取引</a>
+    <a href={modeUrl(search, false)} aria-current={!applicants && !winback ? 'page' : undefined}>取引</a>
+    {(showWinback || winback) && <a href={WINBACK_URL} aria-current={winback ? 'page' : undefined}>再契約の先</a>}
     <a href={modeUrl(search, true)} aria-current={applicants ? 'page' : undefined}>応募</a>
   </nav>;
 }

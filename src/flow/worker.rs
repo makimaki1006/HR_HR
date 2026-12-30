@@ -8,7 +8,7 @@
 //! - 範囲より前の件数は 6 時間おきに Search の total だけで数え、`problems` に出す
 //! - 単一インスタンス前提 (一覧・「済み」の印の写しはプロセス内)
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -16,10 +16,12 @@ use chrono::{DateTime, FixedOffset};
 use tokio::sync::Mutex;
 
 use super::detect::{detect, jst, sort_tasks, BusinessCalendar, DetectCtx, FlowRecord, OwnerInfo};
+use super::external::{self, ExternalPromise, PhoneRead, PromiseRead};
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
 use super::rules::{
-    parse_confirmed_roles, resolve, Aggregate, FlowConfig, Pipelines, ResolvedRule, RuleKind,
+    parse_confirmed_roles, resolve, role_key, split_role_key, Aggregate, FlowConfig, Pipelines,
+    RecordSource, ResolvedRule, RuleKind, UNIT_LEAD,
 };
 use super::{FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
@@ -45,10 +47,17 @@ pub const MARK_KEEP_DAYS: i64 = 180;
 const FIRST_DELAY: Duration = Duration::from_secs(90);
 /// 取引の担当が、これより前に読んだものなら担当とみなさない (前の担当に見せ続けないため。仮)
 const OWNER_MAX_AGE: Duration = Duration::from_secs(90 * 60);
+/// HR_HR の中の計算を読めないとき、前に受け取った分を出し続ける時間 (仮)。
+/// 過ぎたら出すのをやめる (古いメールの記録だけで「見つからない」と言い続けないため)
+const FED_KEEP: Duration = Duration::from_secs(60 * 60);
+/// 応募の報告の計算が、メールの読み直しを待つ上限 (仮)
+const REPORTS_WAIT: Duration = Duration::from_secs(45);
 /// 設定のキー
 pub const SETTINGS_KEY: &str = "config";
 /// 担当の対応表 (3-2) が確かめた役割を入れる鍵 (JSON: 役割名 → メール)
 pub const ROLES_KEY: &str = "roles";
+/// 1on1 のユニットの設定 (下書きの設定 `one_on_one_units`)
+const UNITS_KEY: &str = "draft:one_on_one_units";
 
 /// `FLOW_ENABLED` が `1` / `true` / `on` / `yes` か
 /// `now` から見た経過時間 (時計が戻ったときは 0)。周回の時刻を引数で受けるので、試験でも同じに動く
@@ -82,6 +91,8 @@ pub struct StoredSettings {
     pub confirmed_roles: Option<BTreeMap<String, String>>,
     /// 鍵 `roles` があるが読めなかった (決まりの表の roles を使っている)
     pub roles_unreadable: bool,
+    /// 名前の分かっているユニット (1on1 の設定と、担当の対応表の候補から)
+    pub units: BTreeSet<String>,
 }
 
 /// 決まり 1 つの最後に読めた記録
@@ -93,9 +104,40 @@ struct RuleRecords {
     problems: Vec<String>,
 }
 
+/// HR_HR の中の計算から受け取った記録 (読めなければ、人に見せる理由)
+/// 記録に添える注意 (集計が古いなど) も一緒に渡す
+pub type Fed = Result<(Vec<FlowRecord>, Vec<String>), String>;
+
 type Owners = Arc<HashMap<String, OwnerInfo>>;
 /// 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻)
 type OwnerCounts = HashMap<String, (Option<FlowRecord>, DateTime<FixedOffset>)>;
+
+/// 議事の約束の元 (取引の一覧とシート) を取り直してよい時 (日本時間。営業日だけ)
+const PROMISES_HOURS: std::ops::Range<u32> = 7..19;
+/// 朝の取り直しが失敗したとき、やり直してよいのはこの時より前
+const PROMISES_RETRY_UNTIL_HOUR: u32 = 9;
+/// 1 日に試す回数 (最初の 1 回 + やり直し 2 回)
+const PROMISES_MAX_TRIES: u32 = 3;
+/// やり直すまでに空ける時間
+const PROMISES_RETRY_AFTER: chrono::Duration = chrono::Duration::minutes(15);
+/// 起動してから取り直すまで待つ時間
+const PROMISES_BOOT_WAIT: Duration = Duration::from_secs(5 * 60);
+/// 電話の要約を読めない間、前の電話の約束を残す日数 (古い宿題の決まりと同じ)
+const PHONE_KEEP_DAYS: i64 = 14;
+
+/// 議事の約束 (HubSpot の Search ではなく、案件管理とコンサルKPI の手元の記録から)
+#[derive(Default)]
+struct Promises {
+    list: Vec<ExternalPromise>,
+    read_at: Option<Instant>,
+    stamp: Option<crate::handlers::job_copy_live::PromiseStamp>,
+    /// 電話の要約を読めていない (電話の約束は前に読めた分)
+    phone_unread: bool,
+    /// 最後に取り直しを始めた時刻・その日に始めた回数・全部読めたか
+    refresh: Option<(DateTime<FixedOffset>, u32, bool)>,
+    /// 直近の引き直しが失敗した理由 (人に見せる文。前に読めた一覧はそのまま使う)
+    problem: Option<String>,
+}
 
 #[derive(Default)]
 struct Inner {
@@ -144,6 +186,9 @@ pub struct FlowState {
     settings: std::sync::Mutex<Option<(Instant, StoredSettings)>>,
     /// 周回が 2 つ同時に走らない
     cycle: Mutex<()>,
+    promises: std::sync::Mutex<Promises>,
+    /// 次の周回で使う、HR_HR の中の計算から受け取った記録 ([`FlowState::feed`])
+    fed: std::sync::Mutex<HashMap<RecordSource, Fed>>,
     /// 「済み」の印を監査 DB から読めた (読めるまで周回ごとに読み直す)
     marks_loaded: std::sync::atomic::AtomicBool,
 }
@@ -158,7 +203,30 @@ impl FlowState {
             done: std::sync::RwLock::new(HashSet::new()),
             settings: std::sync::Mutex::new(None),
             cycle: Mutex::new(()),
+            promises: std::sync::Mutex::new(Promises::default()),
+            fed: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 次の周回で使う記録を渡す (HubSpot の Search で読まない決まりの分)
+    pub fn feed(&self, source: RecordSource, fed: Fed) {
+        if let Ok(mut m) = self.fed.lock() {
+            m.insert(source, fed);
+        }
+    }
+
+    /// 営業日の暦 (休みの日は決まりの表の設定)
+    pub async fn calendar(&self, audit: Option<&AuditDb>) -> BusinessCalendar {
+        let (days, yearly) = Self::effective(&self.settings(audit).await).holiday_set();
+        BusinessCalendar::new(days, yearly)
+    }
+
+    /// 今の決まりの表に、この計算を使う決まりがあるか
+    pub async fn uses(&self, source: RecordSource, audit: Option<&AuditDb>) -> bool {
+        Self::effective(&self.settings(audit).await)
+            .rules
+            .iter()
+            .any(|r| r.enabled && r.source == Some(source))
     }
 
     /// プロセスに 1 つの状態 (`FLOW_ENABLED` は最初に読んだ値)
@@ -215,6 +283,115 @@ impl FlowState {
         self.done.read().map(|d| d.clone()).unwrap_or_default()
     }
 
+    /// 議事の約束の元を取り直す回か。真を返したら、始めたものとして数える。
+    ///
+    /// - 営業日の 7〜19 時に、今日の分をまだ読んでいなければ読む (ふつうは 7 時の最初の周回。
+    ///   周回の間隔が長くても、再起動で手元の値が消えたときも、これで 1 回読む)
+    /// - 起動してから 5 分は待つ
+    /// - 読めなかったら、9 時までに 15 分以上空けて 2 回までやり直す
+    pub(crate) fn promises_refresh_due(
+        &self,
+        now: DateTime<FixedOffset>,
+        uptime: Duration,
+        cal: &BusinessCalendar,
+    ) -> bool {
+        use chrono::Timelike;
+        let now = now.with_timezone(&jst());
+        if uptime < PROMISES_BOOT_WAIT
+            || !PROMISES_HOURS.contains(&now.hour())
+            || !cal.is_business_day(now.date_naive())
+        {
+            return false;
+        }
+        let Ok(mut p) = self.promises.lock() else {
+            return false;
+        };
+        let tries = match p.refresh {
+            Some((at, tries, ok)) if at.date_naive() == now.date_naive() => {
+                if ok
+                    || tries >= PROMISES_MAX_TRIES
+                    || now.hour() >= PROMISES_RETRY_UNTIL_HOUR
+                    || now - at < PROMISES_RETRY_AFTER
+                {
+                    return false;
+                }
+                tries + 1
+            }
+            _ => 1,
+        };
+        p.refresh = Some((now, tries, false));
+        true
+    }
+
+    /// 取り直しが全部読めたことを覚える (読めなければ、朝のうちはやり直す)
+    pub(crate) fn promises_refreshed(&self) {
+        if let Ok(mut p) = self.promises.lock() {
+            if let Some(r) = &mut p.refresh {
+                r.2 = true;
+            }
+        }
+    }
+
+    /// 議事の約束を引き直す
+    async fn refresh_promises(&self, uptime: Duration, audit: Option<&AuditDb>) {
+        let _task = crate::mem_watch::task("flow.promises");
+        let now = chrono::Utc::now().with_timezone(&jst());
+        let (hd, hy) = Self::effective(&self.settings(audit).await).holiday_set();
+        let mut phone = PhoneRead::Held;
+        if self.promises_refresh_due(now, uptime, &BusinessCalendar::new(hd, hy)) {
+            let (all, read) = external::refresh().await;
+            phone = read;
+            if all {
+                self.promises_refreshed();
+            }
+            tracing::info!(all, "流れの見張り役: 議事の約束の元を取り直しました");
+        }
+        let since = self.promises.lock().ok().and_then(|p| p.stamp.clone());
+        self.set_promises(external::read(phone, since).await, now.date_naive());
+    }
+
+    /// 引き直した結果を入れる。失敗したら前の一覧を残し、理由を出す。
+    /// 電話の要約を読めなければ「無い」とせず、前の電話の約束を残す
+    pub(crate) fn set_promises(
+        &self,
+        r: Result<Option<PromiseRead>, String>,
+        today: chrono::NaiveDate,
+    ) {
+        let Ok(mut p) = self.promises.lock() else {
+            return;
+        };
+        match r {
+            // 手元の記録が変わっていない
+            Ok(None) => p.problem = None,
+            Ok(Some(r)) => {
+                let same = |a: &Option<crate::handlers::job_copy_live::PromiseStamp>| {
+                    a.as_ref().and_then(|s| s.summary)
+                };
+                p.phone_unread = match r.phone {
+                    PhoneRead::Read => false,
+                    PhoneRead::Failed => true,
+                    PhoneRead::Held => {
+                        !r.has_phone || (p.phone_unread && same(&p.stamp) == same(&r.stamp))
+                    }
+                };
+                let mut list = r.list;
+                if !r.has_phone {
+                    let from = (today - chrono::Duration::days(PHONE_KEEP_DAYS)).to_string();
+                    list.extend(
+                        std::mem::take(&mut p.list)
+                            .into_iter()
+                            .filter(|x| !x.from_minutes && x.said_on >= from),
+                    );
+                }
+                p.list = list;
+                p.stamp = r.stamp;
+                p.read_at = Some(Instant::now());
+                p.problem = None;
+            }
+            Err(why) => p.problem = Some(why),
+        }
+    }
+
     /// 保存した設定を覚え直す (管理者の保存の後)
     pub async fn set_settings(&self, s: StoredSettings) {
         if let Ok(mut g) = self.settings.lock() {
@@ -266,6 +443,22 @@ impl FlowState {
             cfg.roles.insert(role.clone(), email.trim().to_string());
         }
         cfg
+    }
+
+    /// 今このユニットのユニット長 (見せる直前に確かめるので、覚えている値でなく保存された値を読む)。
+    /// 読めなければ None (見せない側に倒す)
+    pub async fn unit_lead_now(&self, audit: Option<&AuditDb>, unit: &str) -> Option<String> {
+        let s = match audit.cloned() {
+            Some(a) => tokio::task::spawn_blocking(move || load_settings(&a))
+                .await
+                .ok()
+                .flatten()?,
+            None => self.settings(None).await,
+        };
+        if s.unreadable || s.roles_unreadable {
+            return None;
+        }
+        Self::effective(&s).roles.remove(&role_key(UNIT_LEAD, unit))
     }
 
     /// 今のパイプライン定義 (保存の前の検査に使う)
@@ -454,7 +647,9 @@ impl FlowState {
         // 決まりごとに読み直す
         if let Some(p) = &pipelines {
             for rule in rules.iter().filter(|r| {
-                r.rule.kind != RuleKind::Calendar && r.rule.aggregate != Some(Aggregate::Owner)
+                r.rule.kind != RuleKind::Calendar
+                    && r.rule.aggregate != Some(Aggregate::Owner)
+                    && r.rule.source.is_none()
             }) {
                 let every = rule
                     .rule
@@ -550,6 +745,51 @@ impl FlowState {
                     }
                 }
                 stats.add(s);
+            }
+        }
+
+        // HR_HR の中の計算から受け取る決まり。読めなかった周回は、前に受け取った分を FED_KEEP まで使う
+        let mut fed = self
+            .fed
+            .lock()
+            .map(|mut m| std::mem::take(&mut *m))
+            .unwrap_or_default();
+        for rule in &rules {
+            let Some(source) = rule.rule.source else {
+                continue;
+            };
+            match fed.remove(&source) {
+                Some(Ok((records, notes))) => {
+                    inner.records.insert(
+                        rule.rule.id.clone(),
+                        RuleRecords {
+                            at: now,
+                            records: Arc::new(records),
+                            truncated: false,
+                            problems: notes
+                                .into_iter()
+                                .map(|n| format!("「{}」: {n}", rule.rule.label))
+                                .collect(),
+                        },
+                    );
+                }
+                other => {
+                    let why = match other {
+                        Some(Err(why)) => why,
+                        _ => "まだ確かめていません".to_string(),
+                    };
+                    let old = inner.records.get(&rule.rule.id).map(|r| r.at);
+                    if old.is_some_and(|at| age(now, at) >= FED_KEEP) {
+                        inner.records.remove(&rule.rule.id);
+                    }
+                    let after = match inner.records.get(&rule.rule.id) {
+                        Some(r) => {
+                            format!("{}に確かめた結果を出しています", r.at.format("%m/%d %H:%M"))
+                        }
+                        None => "この決まりのやることは出していません".to_string(),
+                    };
+                    problems.push(format!("「{}」: {why}（{after}）", rule.rule.label));
+                }
             }
         }
 
@@ -808,13 +1048,40 @@ impl FlowState {
                 ));
             }
         }
+        if let Ok(p) = self.promises.lock() {
+            tasks.extend(external::tasks_from(
+                &p.list,
+                &external::ExternalCtx {
+                    today,
+                    cal: &cal,
+                    junction_label: external::LABEL,
+                    portal_id,
+                    fallback_email: &fallback_email(&cfg),
+                },
+            ));
+            if let Some(why) = &p.problem {
+                let old = if p.read_at.is_some() {
+                    "前に読めた分を出しています"
+                } else {
+                    "まだ出せていません"
+                };
+                problems.push(format!("「{}」: {why}（{old}）", external::LABEL));
+            }
+            if p.phone_unread {
+                problems.push(format!(
+                    "「{}」: 電話の約束を読めていません（前に読めた分があれば、それを出しています）",
+                    external::LABEL
+                ));
+            }
+        }
         sort_tasks(&mut tasks);
         // 定義・担当者と、記録を読む決まり全部を一度は読めたか (担当ごとの件数は数え終わりを待たない)
         let complete = pipelines.is_some()
             && inner.owners.is_some()
             && rules
                 .iter()
-                .filter(|r| r.rule.kind != RuleKind::Calendar)
+                // HR_HR の中の計算を待つ決まりは、読めない理由を problems に出すので待たない
+                .filter(|r| r.rule.kind != RuleKind::Calendar && r.rule.source.is_none())
                 .all(|r| inner.records.contains_key(&r.rule.id));
         inner.ever_complete |= complete;
         let ever_complete = inner.ever_complete;
@@ -886,6 +1153,7 @@ pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
     if rule.rule.kind == RuleKind::Calendar
         || rule.rule.aggregate == Some(Aggregate::ImportName)
         || rule.uses_records()
+        || rule.rule.source.is_some()
     {
         return false;
     }
@@ -907,8 +1175,13 @@ fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
     let rows = audit
         .turso()
         .query(
-            "SELECT key, value, updated_by, updated_at FROM flow_settings WHERE key IN (?1, ?2)",
-            &[&SETTINGS_KEY, &ROLES_KEY],
+            "SELECT key, value, updated_by, updated_at FROM flow_settings WHERE key IN (?1, ?2, ?3, ?4)",
+            &[
+                &SETTINGS_KEY,
+                &ROLES_KEY,
+                &super::roles::KEY_ROLE_CANDIDATES,
+                &UNITS_KEY,
+            ],
         )
         .ok()?;
     let mut out = StoredSettings::default();
@@ -934,10 +1207,54 @@ fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
                     out.roles_unreadable = true;
                 }
             },
+            UNITS_KEY => out
+                .units
+                .extend(super::drafts::one_on_one::unit_names(&s("value"))),
+            super::roles::KEY_ROLE_CANDIDATES => {
+                let m: BTreeMap<String, String> =
+                    serde_json::from_str(&s("value")).unwrap_or_default();
+                out.units.extend(
+                    m.keys()
+                        .map(|k| split_role_key(k).1.trim().to_string())
+                        .filter(|u| !u.is_empty()),
+                );
+            }
             _ => {}
         }
     }
     Some(out)
+}
+
+/// ユニット長をまだ確かめていないユニットの知らせ (管理者にだけ出す)
+pub fn unconfirmed_units(s: &StoredSettings) -> Vec<String> {
+    let cfg = FlowState::effective(s);
+    let Some(rule) = cfg.rules.iter().find(|r| r.enabled && r.for_unit_leads()) else {
+        return vec![];
+    };
+    let led: HashSet<&str> = cfg
+        .roles
+        .iter()
+        .filter(|(_, email)| !email.trim().is_empty())
+        .map(|(k, _)| split_role_key(k).1)
+        .filter(|u| !u.is_empty())
+        .collect();
+    let how = "担当の対応表で確かめると出ます";
+    if led.is_empty() && s.units.is_empty() {
+        return vec![format!(
+            "「{}」: ユニット長が未確認です（{how}）",
+            rule.label
+        )];
+    }
+    s.units
+        .iter()
+        .filter(|u| !led.contains(u.as_str()))
+        .map(|u| {
+            format!(
+                "「{}」: ユニット「{u}」のユニット長が未確認です（{how}）",
+                rule.label
+            )
+        })
+        .collect()
 }
 
 /// 設定を保存する (管理者だけ。書き込みはこのときだけ)
@@ -990,12 +1307,26 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
     let portal = crate::hubspot::deep_link::hubspot_portal_id();
     tracing::info!("流れの見張り役: 有効");
     tokio::spawn(async move {
+        let boot = Instant::now();
         tokio::time::sleep(FIRST_DELAY).await;
         loop {
             let started = Instant::now();
             let now = chrono::Utc::now().with_timezone(&jst());
+            flow.refresh_promises(boot.elapsed(), state.audit.as_ref())
+                .await;
             let stats = {
                 let _task = crate::mem_watch::task("flow.cycle");
+                let source = RecordSource::ApplicantReports;
+                if flow.uses(source, state.audit.as_ref()).await {
+                    let domains = state.config.allowed_domains.clone();
+                    let got = super::drafts::applicant_report::read(
+                        domains,
+                        REPORTS_WAIT,
+                        &flow.calendar(state.audit.as_ref()).await,
+                    )
+                    .await;
+                    flow.feed(source, got);
+                }
                 flow.run_cycle(&client, state.audit.as_ref(), now, &portal)
                     .await
             };
@@ -1024,6 +1355,13 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
                 );
             }
             let wait = Duration::from_secs(snap.cadence_minutes.max(5) as u64 * 60);
+            // 起動の直後: 次の周回を待たずに、起動から 5 分たった所で議事の約束の元を読む
+            let boot_wait = PROMISES_BOOT_WAIT.saturating_sub(boot.elapsed());
+            if !boot_wait.is_zero() {
+                tokio::time::sleep(boot_wait).await;
+                flow.refresh_promises(boot.elapsed(), state.audit.as_ref())
+                    .await;
+            }
             tokio::time::sleep(wait.saturating_sub(started.elapsed())).await;
         }
     });

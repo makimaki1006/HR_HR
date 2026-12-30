@@ -276,6 +276,7 @@ describe('担当の対応表の候補', () => {
       unit: 'FS',
       from_role: 'SV',
       from_email: 'leader@example.com',
+      from_unit: 'BPO',
     });
   });
 
@@ -346,6 +347,22 @@ describe('担当の対応表の候補', () => {
     });
     expect(calls[calls.length - 1]?.url).toContain('refresh=1');
     expect(posts(calls)).toHaveLength(0);
+  });
+
+  it('ユニット長は、ユニットの名前が無いと確かめられない', async () => {
+    const calls = stub(() => json(withRows([row({ role: 'ユニット長', unit: '' })])));
+    render(<FlowRolesPanel />);
+    const tr = await screen.findByTestId('flow-role-ユニット長-leader@example.com');
+    expect(within(tr).queryByRole('button', { name: 'このまま確かめる' })).toBeNull();
+    fireEvent.click(within(tr).getByRole('button', { name: '直す' }));
+    const form = within(tr).getByTestId('flow-roles-edit');
+    const save = within(form).getByRole<HTMLButtonElement>('button', { name: '直して確かめる' });
+    expect(save.disabled).toBe(true);
+    fireEvent.change(within(form).getByLabelText('ユニット'), { target: { value: '第1' } });
+    fireEvent.click(save);
+    await waitFor(() => {
+      expect(posts(calls)[0]?.body).toMatchObject({ role: 'ユニット長', unit: '第1', from_unit: '' });
+    });
   });
 
   it('架空の見本では、保存しない', async () => {

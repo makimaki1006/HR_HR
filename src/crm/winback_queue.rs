@@ -1,0 +1,472 @@
+//! `GET /api/crm/call-queue/winback` (架電一覧の中の「再契約の先」の一覧。D98)。
+//!
+//! - 対象: 解約済に入ってから 90 日たった取引。ステージと日数は決まりの表 (J25) から取る (`crate::flow::rules`)。
+//! - 出すだけ: 取引のステージも担当も変えない。新しい取引も作らない。この口は読むだけ。
+//! - 外すもの (`crate::flow::drafts::winback` と同じ決まり): その取引か同じ会社のほかの取引が架電禁止・ブロック。
+//!   同じ会社の契約が続いている (納品管理の続いているステージ)。解約のあとに同じ会社の取引ができている。
+//!   電話番号がどこにも無い。
+//!   同じ会社の取引を確かめられなかった取引も、架電禁止が無いと言えないので出さない (件数は返す)。
+//! - 並び: 契約の満了日の新しい順。
+//! - 見られる人: CRM の利用者のうち、管理者とテスターだけ (D10)。
+//! - HubSpot (読み取りだけ): 1 ページ 25 件につき Search 1 回・関連 4 回・取引と担当者と会社の batch read 3 回から。
+//!   60 秒覚える。保存はしない (ADR-006)。
+
+use super::*;
+use crate::flow::detect::parse_hubspot_time;
+use crate::flow::drafts::winback::{
+    blocked_reason, is_contracted, is_suspect, MAX_OTHER_DEALS, OTHER_PROPS,
+};
+use crate::flow::rules::{self, FlowConfig, NoCallStage, PipelineDef, Pipelines};
+use crate::flow::worker::FlowState;
+
+/// 決まりの表の行
+const RULE_ID: &str = "J25";
+const PAGE: u32 = 25;
+pub(super) const WINBACK_TTL: Duration = Duration::from_secs(60);
+pub(super) const WINBACK_MAX: usize = 200;
+/// HubSpot Search の決まり (グループ 5 個・合計 18 条件)
+const MAX_GROUPS: usize = 5;
+const MAX_FILTERS: usize = 18;
+/// 行に添える項目 (解約の理由)
+const REASON_PROP: &str = "kaiyaku";
+
+/// 行に添える、再契約の先としての情報
+#[derive(Debug, Clone, Serialize, TS)]
+pub struct CallQueueWinback {
+    /// 解約済に入った日 (JST、`YYYY-MM-DD`)
+    pub churned_on: Option<String>,
+    /// かける前に確かめること
+    pub notices: Vec<String>,
+}
+
+/// 何日たった取引を出しているかと、このページで一覧から外した件数
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
+pub struct WinbackSummary {
+    /// 解約済に入ってから何日たった取引を出しているか
+    pub days: u32,
+    /// その取引か同じ会社の取引が、架電禁止・ブロック
+    pub blocked: u32,
+    /// 同じ会社の契約が続いている
+    pub contracted: u32,
+    /// 解約のあとに、同じ会社の取引ができている
+    pub newer_deal: u32,
+    /// 同じ会社の取引を確かめられなかった
+    pub unread: u32,
+    pub no_phone: u32,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+pub struct WinbackListResponse {
+    pub items: Vec<CallQueueItem>,
+    /// 続きがあるときの、次の `after`
+    pub next_after: Option<u32>,
+    pub partial: CallQueuePartial,
+    pub generated_at: String,
+}
+
+/// 決まりの表から取った、対象のステージと日数
+struct Target {
+    stages: Vec<String>,
+    days: i64,
+}
+
+/// 決まりの表の行が無い・止めてあるときは、既定の表の行を使う (一覧はやることとは別に見られる)
+fn target_of(cfg: &FlowConfig, defs: &[CrmPipeline]) -> Option<Target> {
+    let find = |c: &FlowConfig| {
+        c.rules
+            .iter()
+            .find(|r| r.id == RULE_ID && r.enabled && r.offset.is_some())
+            .cloned()
+    };
+    let rule = find(cfg).or_else(|| find(&FlowConfig::default_rules()))?;
+    let days = i64::from(rule.offset.as_ref()?.days).max(0);
+    let one = FlowConfig {
+        rules: vec![rule],
+        ..cfg.clone()
+    };
+    let pipelines = Pipelines {
+        deals: defs
+            .iter()
+            .map(|p| PipelineDef {
+                id: p.id.clone(),
+                label: p.label.clone(),
+                stages: p
+                    .stages
+                    .iter()
+                    .map(|s| (s.id.clone(), s.label.clone()))
+                    .collect(),
+            })
+            .collect(),
+        applicants: Vec::new(),
+    };
+    let (resolved, _) = rules::resolve(&one, &pipelines);
+    let stages: Vec<String> = resolved
+        .first()?
+        .stages
+        .iter()
+        .map(|(_, s)| s.clone())
+        .collect();
+    (!stages.is_empty() && stages.len() <= MAX_GROUPS).then_some(Target { stages, days })
+}
+
+fn entered_prop(stage: &str) -> String {
+    format!("hs_v2_date_entered_{stage}")
+}
+
+/// `today_ms` = 今日 (JST) の日付 (UTC 0 時の値)。`days` 日前の終わりまでに入った取引を探す
+fn body(target: &Target, today_ms: i64, after: u32) -> Value {
+    const JST_MS: i64 = 9 * 60 * 60 * 1000;
+    let until = today_ms - JST_MS - (target.days - 1) * DAY_MS - 1;
+    let stop = ["bpo_3", "bpo_4", "forbidden_destination_of_call"];
+    // 条件の数に収まるときだけ、架電禁止の項目も検索で外す (どちらでも、読んだ後に必ず確かめる)
+    let with_stop = target.stages.len() * (2 + stop.len()) <= MAX_FILTERS;
+    let groups: Vec<Value> = target
+        .stages
+        .iter()
+        .map(|s| {
+            let mut fs = vec![
+                f_eq("dealstage", s),
+                f_op(&entered_prop(s), "LTE", &until.to_string()),
+            ];
+            if with_stop {
+                fs.extend(stop.iter().map(|p| f_has(p, false)));
+            }
+            json!({ "filters": fs })
+        })
+        .collect();
+    let mut props: Vec<String> = DEAL_PROPERTIES.iter().map(|p| p.to_string()).collect();
+    props.extend(["forbidden_destination_of_call", REASON_PROP].map(String::from));
+    props.extend(target.stages.iter().map(|s| entered_prop(s)));
+    let mut v = json!({
+        "filterGroups": groups,
+        "properties": props,
+        "sorts": [{"propertyName": "contract_expiration_date", "direction": "DESCENDING"}],
+        "limit": PAGE,
+    });
+    if after > 0 {
+        v["after"] = json!(after.to_string());
+    }
+    v
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Blocked,
+    Contracted,
+    NewerDeal,
+    Unread,
+    Show(Vec<String>),
+}
+
+/// 同じ会社のほかの取引。`None` は確かめられなかった
+struct Others<'a> {
+    deals: Option<Vec<&'a HubSpotRecord>>,
+    no_company: bool,
+    cut: bool,
+}
+
+/// 1 件を出すか。`entered` は解約済に入った時刻 (ミリ秒)
+fn judge(
+    deal: &HubSpotRecord,
+    entered: Option<i64>,
+    others: &Others<'_>,
+    no_call: &[NoCallStage],
+) -> Verdict {
+    if blocked_reason(&deal.properties, no_call).is_some() {
+        return Verdict::Blocked;
+    }
+    let Some(rows) = &others.deals else {
+        return Verdict::Unread;
+    };
+    if rows
+        .iter()
+        .any(|r| blocked_reason(&r.properties, no_call).is_some())
+    {
+        return Verdict::Blocked;
+    }
+    if rows.iter().any(|r| is_contracted(r)) {
+        return Verdict::Contracted;
+    }
+    let created = |r: &HubSpotRecord| {
+        nz(r, "createdate")
+            .and_then(|v| parse_hubspot_time(&v))
+            .map(|t| t.timestamp_millis())
+    };
+    if let Some(at) = entered {
+        if rows.iter().any(|r| created(r).is_some_and(|t| t > at)) {
+            return Verdict::NewerDeal;
+        }
+    }
+    let mut notices = Vec::new();
+    if rows.iter().any(|r| is_suspect(r)) {
+        notices.push(
+            "同じ会社に、担当者ブロックの疑いの取引があります。かける前に確かめてください".into(),
+        );
+    }
+    if others.no_company {
+        notices.push(
+            "取引に会社が付いていないので、同じ会社の取引が架電禁止でないかは確かめていません"
+                .into(),
+        );
+    }
+    if others.cut {
+        notices.push(format!(
+            "同じ会社の取引が多すぎて {MAX_OTHER_DEALS} 件までしか確かめていません"
+        ));
+    }
+    Verdict::Show(notices)
+}
+
+/// 取引ごとの、同じ会社のほかの取引の ID (会社ごとに [`MAX_OTHER_DEALS`] 件まで)
+#[derive(Default)]
+struct CompanyDeals {
+    ids: HashMap<String, Vec<String>>,
+    no_company: HashSet<String>,
+    cut: HashSet<String>,
+    records: HashMap<String, HubSpotRecord>,
+}
+
+async fn read_company_deals(
+    client: &HubSpotClient,
+    deals: &[String],
+) -> Result<CompanyDeals, HubSpotError> {
+    let companies = client
+        .batch_association_ids_complete("deals", "companies", deals)
+        .await?;
+    let mut all: Vec<String> = companies.values().flatten().cloned().collect();
+    all.sort();
+    all.dedup();
+    let of_company = if all.is_empty() {
+        HashMap::new()
+    } else {
+        client
+            .batch_association_ids_complete("companies", "deals", &all)
+            .await?
+    };
+    let mut out = CompanyDeals::default();
+    for id in deals {
+        let cs = companies.get(id).map(Vec::as_slice).unwrap_or(&[]);
+        if cs.is_empty() {
+            out.no_company.insert(id.clone());
+        }
+        let mut ids: Vec<String> = Vec::new();
+        for c in cs {
+            let mut ds = of_company.get(c).cloned().unwrap_or_default();
+            ds.retain(|d| d != id);
+            if ds.len() > MAX_OTHER_DEALS {
+                out.cut.insert(id.clone());
+                ds.truncate(MAX_OTHER_DEALS);
+            }
+            ids.extend(ds);
+        }
+        out.ids.insert(id.clone(), ids);
+    }
+    let mut want: Vec<String> = out.ids.values().flatten().cloned().collect();
+    want.sort();
+    want.dedup();
+    if !want.is_empty() {
+        let mut props = OTHER_PROPS.to_vec();
+        props.push("createdate");
+        for r in client.batch_read("deals", &want, &props).await? {
+            out.records.insert(r.id.clone(), r);
+        }
+    }
+    Ok(out)
+}
+
+impl CompanyDeals {
+    fn others(&self, deal: &str) -> Others<'_> {
+        Others {
+            // 返らなかった取引に架電禁止のものがあるかもしれないので、1 件でも欠けたら「確かめられない」
+            deals: self
+                .ids
+                .get(deal)
+                .and_then(|ids| ids.iter().map(|id| self.records.get(id)).collect()),
+            no_company: self.no_company.contains(deal),
+            cut: self.cut.contains(deal),
+        }
+    }
+}
+
+async fn read_page(
+    client: &HubSpotClient,
+    queue: &CallQueueState,
+    cfg: &FlowConfig,
+    after: u32,
+    now: DateTime<Utc>,
+) -> Result<WinbackListResponse, Response> {
+    let fail = |e: HubSpotError| -> Response {
+        tracing::warn!(error_kind = e.error_kind(), "winback list read failed");
+        hubspot_error_response(&e)
+    };
+    let defs = queue.pipeline_defs(client).await.map_err(fail)?;
+    let Some(target) = target_of(cfg, &defs) else {
+        return Err(error_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "pipeline_unavailable",
+        ));
+    };
+    let v = client
+        .search("deals", body(&target, jst_today_ms(now), after))
+        .await
+        .map_err(fail)?;
+    let page = parse_search(&v).map_err(fail)?;
+    let deals: Vec<HubSpotRecord> = page
+        .deals
+        .into_iter()
+        .filter(|d| !d.archived && nz(d, "dealstage").is_some_and(|s| target.stages.contains(&s)))
+        .collect();
+
+    let mut excluded = WinbackSummary {
+        days: target.days as u32,
+        ..WinbackSummary::default()
+    };
+    let mut partial = CallQueuePartial::default();
+    let mut items = Vec::new();
+    if !deals.is_empty() {
+        let ids: Vec<String> = deals.iter().map(|d| d.id.clone()).collect();
+        let (rel, company_deals) = tokio::join!(
+            load_related(client, &ids, &mut partial.failed),
+            read_company_deals(client, &ids)
+        );
+        let company_deals = company_deals.map_err(fail)?;
+        let labels = stage_label_map(&defs);
+        let portal = hubspot_portal_id();
+        for d in &deals {
+            let entered = nz(d, "dealstage")
+                .and_then(|s| nz(d, &entered_prop(&s)))
+                .and_then(|v| parse_hubspot_time(&v));
+            let notices = match judge(
+                d,
+                entered.map(|t| t.timestamp_millis()),
+                &company_deals.others(&d.id),
+                &cfg.no_call_stages,
+            ) {
+                Verdict::Show(n) => n,
+                Verdict::Blocked => {
+                    excluded.blocked += 1;
+                    continue;
+                }
+                Verdict::Contracted => {
+                    excluded.contracted += 1;
+                    continue;
+                }
+                Verdict::NewerDeal => {
+                    excluded.newer_deal += 1;
+                    continue;
+                }
+                Verdict::Unread => {
+                    excluded.unread += 1;
+                    continue;
+                }
+            };
+            let Some(mut item) = build_item_for_scope(
+                d,
+                &rel,
+                &labels,
+                &portal,
+                &mut excluded.no_phone,
+                false,
+                &[REASON_PROP.to_string()],
+            ) else {
+                continue;
+            };
+            item.winback = Some(CallQueueWinback {
+                churned_on: entered.map(|t| t.format("%Y-%m-%d").to_string()),
+                notices,
+            });
+            items.push(item);
+        }
+        partial.missing_contacts = items.iter().filter(|i| i.contact.is_none()).count() as u32;
+        partial.missing_companies = items.iter().filter(|i| i.company.is_none()).count() as u32;
+    }
+    Ok(WinbackListResponse {
+        items,
+        next_after: page
+            .next_after
+            .filter(|n| n + u64::from(PAGE) <= SEARCH_WINDOW)
+            .and_then(|n| u32::try_from(n).ok()),
+        partial: CallQueuePartial {
+            winback: Some(excluded),
+            ..partial
+        },
+        generated_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+    })
+}
+
+/// `after` (0 から) と `fresh=1` だけを受ける
+fn parse_query(raw: &str) -> Result<(u32, bool), &'static str> {
+    let url = reqwest::Url::parse(&format!("http://x/?{raw}")).map_err(|_| "query")?;
+    let (mut after, mut fresh) = (0, false);
+    for (k, v) in url.query_pairs() {
+        match k.as_ref() {
+            "after" => {
+                after = v
+                    .parse()
+                    .ok()
+                    .filter(|n: &u32| u64::from(*n) + u64::from(PAGE) <= SEARCH_WINDOW)
+                    .ok_or("after")?;
+            }
+            "fresh" if v == "1" => fresh = true,
+            _ => return Err("query"),
+        }
+    }
+    Ok((after, fresh))
+}
+
+pub(in crate::crm) async fn get_winback_list(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<CrmCtx>>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal =
+        match rbac::authorize(&session, &state, &ctx.access, Some(RecordType::Deal)).await {
+            Ok(p) => p,
+            Err(denied) => return denied.into_response(),
+        };
+    if !rbac::resolve_role(&principal).is_admin()
+        && crate::auth::consulting_testers::require(&session, &state)
+            .await
+            .is_err()
+    {
+        return error_json(StatusCode::FORBIDDEN, "winback_not_allowed");
+    }
+    let (after, fresh) = match parse_query(raw.as_deref().unwrap_or("")) {
+        Ok(v) => v,
+        Err(name) => return bad_param(name),
+    };
+    let Some(client) = state.crm_hubspot() else {
+        return error_json(StatusCode::SERVICE_UNAVAILABLE, "not_configured");
+    };
+    let now = ctx.queue.now();
+    let key = (jst_today_ms(now), after);
+    if !fresh {
+        if let Some(page) = ctx.queue.winback.get(&key) {
+            cache_hit("call_queue_winback");
+            return Json(page.as_ref().clone()).into_response();
+        }
+    }
+    cache_miss("call_queue_winback");
+    let _slot = match super::super::routes::acquire_queue_slot(&ctx, &client).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let run = async {
+        let settings = FlowState::global().settings(state.audit.as_ref()).await;
+        let cfg = FlowState::effective(&settings);
+        read_page(&client, &ctx.queue, &cfg, after, now).await
+    };
+    match tokio::time::timeout(CRM_REQUEST_DEADLINE, run).await {
+        Err(_) => timeout_response(),
+        Ok(Err(resp)) => resp,
+        Ok(Ok(page)) => {
+            // 欠けのあるページは覚えない (次の要求で読み直す)
+            let unread = page.partial.winback.as_ref().map_or(0, |w| w.unread);
+            if page.partial.failed.is_empty() && unread == 0 {
+                ctx.queue.winback.insert(key, Arc::new(page.clone()));
+            }
+            Json(page).into_response()
+        }
+    }
+}
