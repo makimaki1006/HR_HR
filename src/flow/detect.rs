@@ -509,6 +509,10 @@ pub const COMPANY_DEALS_LIMIT: usize = 100;
 /// この印がある取引は、別の契約を見る条件 (キャンセル・次の契約・同じ会社の新しい取引) を成り立つとみなし、行に注意を添える
 pub const MANY_COMPANY_DEALS: &str = "flow_many_company_deals";
 
+/// 同じ会社のほかの取引の一部が読み取りで返らず、同じ会社の新しい取引があるかを確かめられなかった取引 (`"yes"`)。
+/// 読み取り側が入れ、周回が前に確かめた結果に置き換えるか、やることから外して数える
+pub const COMPANY_UNVERIFIED: &str = "flow_company_unverified";
+
 /// [`MANY_COMPANY_DEALS`] の取引の行に添える注意
 pub const MANY_COMPANY_DEALS_NOTE: &str =
     "この会社には取引が多く付いていて、別の契約があるか確かめられません";

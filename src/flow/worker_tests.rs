@@ -460,6 +460,130 @@ async fn j25は会社の取引を読めなければ確かめずに出さず_前�
     );
 }
 
+/// D136: 同じ会社のほかの取引の一部だけが返らない回は、その取引を外して数え (朝の知らせが拾う言葉で)、
+/// 次の周回で読み直す。前に確かめた結果があれば、それで出し続ける
+#[tokio::test]
+async fn j25は一部の取引が返らなければ外して数え_前に確かめた結果があれば使う() {
+    use super::worker::NOT_VERIFIED;
+    let (client, st) = start_fake(Fake {
+        results: vec![("52016159".into(), churned_deal("94"))],
+        links: vec![
+            link("deals", "companies", "94", &[701]),
+            link("companies", "deals", "701", &[94, 95]),
+        ],
+        // 95 は関連には残っているが、読み取りで返らない
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J25").await;
+    let rows = |t: chrono::DateTime<chrono::FixedOffset>| {
+        let r = flow.response(t, |_| true);
+        let n = r.tasks.iter().filter(|t| t.junction == "J25").count();
+        (n, r.problems)
+    };
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    let (n, p) = rows(t0);
+    assert_eq!(n, 0);
+    assert!(
+        p.iter()
+            .any(|p| p.contains(NOT_VERIFIED) && p.contains("1 件")),
+        "{p:?}"
+    );
+    // 15 分後に読み直す (60 分おきの決まりでも)。95 は解約より前に作られた取引: 出る
+    st.lock().unwrap().objects = vec![(
+        ("deals".into(), "95".into()),
+        json!({"createdate": "2026-01-01T00:00:00Z"}),
+    )];
+    let t1 = t0 + chrono::Duration::minutes(15);
+    flow.run_cycle(&client, None, t1, "1234").await;
+    assert_eq!(rows(t1).0, 1);
+    // 次の読み直しでまた返らない: 前に確かめた結果で出し続ける
+    st.lock().unwrap().objects.clear();
+    let t2 = t1 + chrono::Duration::minutes(61);
+    flow.run_cycle(&client, None, t2, "1234").await;
+    let (n, p) = rows(t2);
+    assert_eq!(n, 1, "{p:?}");
+    assert!(!p.iter().any(|p| p.contains(NOT_VERIFIED)), "{p:?}");
+}
+
+/// D136: キャンセル・次の契約を見る決まりは、同じ会社の取引を一度も確かめていない取引を出さない。
+/// 一部だけ返らない回の結果は覚えに入れず、前に確かめた結果で出し続ける
+#[tokio::test]
+async fn 次の契約とキャンセルは一度も確かめていない取引を出さず_前に確かめた結果は残す() {
+    use super::worker::NOT_VERIFIED;
+    let renewed = json!({"id": "80", "properties": {
+        "dealname": "架空取引80", "pipeline": "21596025", "dealstage": "66848546",
+        "hs_v2_date_entered_current_stage": "2026-12-11T01:00:00Z", "contract_start_date": "2026-09-20"
+    }});
+    let fresh = json!({"id": "70", "properties": {
+        "dealname": "架空取引70", "pipeline": "21596025", "dealstage": "52016153",
+        "hs_v2_date_entered_current_stage": "2026-12-08T01:00:00Z", "contract_start_date": "2026-12-10"
+    }});
+    let (client, st) = start_fake(Fake {
+        results: vec![
+            ("66848546".into(), renewed),
+            ("52016153".into(), fresh),
+        ],
+        links: vec![
+            link("deals", "companies", "80", &[702]),
+            link("deals", "companies", "70", &[703]),
+            link("companies", "deals", "702", &[80]),
+            link("companies", "deals", "703", &[70, 71]),
+        ],
+        // 71 は同じ会社の計上の取引 (キャンセルでない)
+        objects: vec![(
+            ("deals".into(), "71".into()),
+            json!({"pipeline": "22417753", "dealstage": "900002", "contract_start_date": "2026-12-10"}),
+        )],
+        fail_links: Some("deals/companies".into()),
+        ..Default::default()
+    })
+    .await;
+    let flow = Arc::new(FlowState::new(true));
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = r.id == "J24c" || r.id == "J17";
+    }
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    let rows = |t: chrono::DateTime<chrono::FixedOffset>| {
+        let r = flow.response(t, |_| true);
+        let mut v: Vec<String> = r.tasks.iter().map(|t| t.junction.clone()).collect();
+        v.sort();
+        (v, r.problems)
+    };
+    // 会社の取引を一度も読めていない: どちらも出さず、件数を出す
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    let (v, p) = rows(t0);
+    assert!(v.is_empty(), "{v:?}");
+    assert_eq!(
+        p.iter().filter(|p| p.contains(NOT_VERIFIED)).count(),
+        2,
+        "{p:?}"
+    );
+    // 読めた: 次の契約が無い・キャンセルでないので、両方出る
+    st.lock().unwrap().fail_links = None;
+    let t1 = t0 + chrono::Duration::minutes(15);
+    flow.run_cycle(&client, None, t1, "1234").await;
+    assert_eq!(rows(t1).0, ["J17", "J24c"]);
+    // 61 分後に読み直す: 会社の関連を読めない・71 が返らない。前に確かめた結果で両方出し続ける
+    st.lock().unwrap().objects.clear();
+    let t2 = t1 + chrono::Duration::minutes(61);
+    flow.run_cycle(&client, None, t2, "1234").await;
+    assert_eq!(rows(t2).0, ["J17", "J24c"]);
+    st.lock().unwrap().fail_links = Some("deals/companies".into());
+    let t3 = t2 + chrono::Duration::minutes(61);
+    flow.run_cycle(&client, None, t3, "1234").await;
+    let (v, p) = rows(t3);
+    assert_eq!(v, ["J17", "J24c"], "{p:?}");
+    assert!(!p.iter().any(|p| p.contains(NOT_VERIFIED)), "{p:?}");
+}
+
 /// D134: 取引が 100 件以上付いた会社では、同じ会社の新しい取引で消さず、注意を添えて出す
 #[tokio::test]
 async fn j25は取引の多い会社では新しい取引で消さず注意を添える() {
@@ -564,18 +688,33 @@ async fn j20は公開中の求人を読み_読めなければ今の形で出す(
     let (a, _) = action(t0);
     assert_eq!(a.len(), 1);
     assert!(a[0].contains("掲載中のステージへ進める"), "{a:?}");
-    // 求人を読めない: 今の形のまま出す
+    // 求人を読めない: 前に読めた状態で出す (揺れない)
     st.lock().unwrap().fail_links = Some("deals/0-420".into());
     let t1 = t0 + chrono::Duration::minutes(15);
     flow.run_cycle(&client, None, t1, "1234").await;
     let (a, problems) = action(t1);
-    assert_eq!(a, ["求人の初稿・レビューを済ませて掲載する"]);
+    assert!(a[0].contains("掲載中のステージへ進める"), "{a:?}");
     assert!(
         problems
             .iter()
             .any(|p| p.contains("求人の公開の状態を読めなかった")),
         "{problems:?}"
     );
+    // 一度も読めていない取引は今の形のまま出す
+    let deal = st.lock().unwrap().results[0].1.clone();
+    let (client, st) = start_fake(Fake {
+        results: vec![("52016154".into(), deal)],
+        fail_links: Some("deals/0-420".into()),
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J20").await;
+    flow.run_cycle(&client, None, t0, "1234").await;
+    let a: Vec<String> = (flow.response(t0, |_| true).tasks.iter())
+        .map(|t| t.action.clone())
+        .collect();
+    assert_eq!(a, ["求人の初稿・レビューを済ませて掲載する"]);
+    drop(st);
 }
 
 /// D135: 普段の周回で Search の目安の上限 (30 回) を使い切っても、範囲より前の件数は別の枠 (1 周 6 回) で数える。
@@ -1636,17 +1775,19 @@ async fn listings_fake(req: Request<Body>) -> Json<Value> {
             link("2", &["21", "22"]),
             link("3", &["31", "32"]),
             link("4", &[]),
+            link("5", &["51", "52"]),
         ]}),
         "/crm/v3/objects/0-420/batch/read" => json!({"results": [
             listing("22", "公開中"),
             listing("32", "公開終了"),
+            listing("52", "公開前"),
         ]}),
         p => panic!("想定外: {p}"),
     })
 }
 
 #[tokio::test]
-async fn 求人ごとの記録は_公開が終わっていない求人の全部にあるときだけそろう() {
+async fn 求人ごとの記録は_これから公開する求人の全部にあるときだけそろう() {
     let base = spawn(Router::new().fallback(listings_fake)).await;
     let client = HubSpotClient::new("fake-key".into(), &base, ClientOptions::default()).unwrap();
     let has = |ids: &[&'static str]| {
@@ -1654,12 +1795,14 @@ async fn 求人ごとの記録は_公開が終わっていない求人の全部�
             .copied()
             .collect::<std::collections::HashSet<_>>()
     };
-    // 1 = 全部にある / 2 = 公開中の 1 件に無い / 3 = 無いのは終わった求人だけ / 4 = 求人が結び付いていない
+    // 1 = 全部にある / 2 = 無いのは公開中の求人だけ (D148。公開中の求人には求めない) / 3 = 無いのは終わった求人だけ /
+    // 4 = 求人が結び付いていない / 5 = これから公開する求人 (公開前) に無い
     let recorded = std::collections::HashMap::from([
         ("1", has(&["11", "12"])),
         ("2", has(&["21"])),
         ("3", has(&["31"])),
         ("4", has(&["41"])),
+        ("5", has(&["51"])),
     ]);
     let mut stats = Default::default();
     let done = super::read::complete_listing_records(&client, &recorded, &mut stats)
@@ -1667,7 +1810,7 @@ async fn 求人ごとの記録は_公開が終わっていない求人の全部�
         .unwrap();
     let mut done: Vec<_> = done.into_iter().collect();
     done.sort();
-    assert_eq!(done, ["1", "3"]);
+    assert_eq!(done, ["1", "2", "3"]);
     assert_eq!(stats.other_calls, 2);
 }
 
@@ -1726,6 +1869,8 @@ async fn 同じ会社の取引は_全部読めたものだけ確かめたとみ�
     assert!(got["2"].deals.is_none());
     assert!(got["3"].deals.is_none());
     assert!(!got["1"].many && !got["2"].many && !got["3"].many);
+    // 返らない取引がある (2) は、この回は確かめられていない。会社が無い (3) は確かめた結果
+    assert!(!got["1"].unverified && got["2"].unverified && !got["3"].unverified);
     assert_eq!(stats.searches, 0);
     // 関連の読み取りの失敗は、呼んだ側が次の周回でやり直す
     assert!(

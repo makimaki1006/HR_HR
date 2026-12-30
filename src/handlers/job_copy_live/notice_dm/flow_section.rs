@@ -20,7 +20,7 @@ use crate::audit::AuditDb;
 use crate::flow::detect::jst;
 use crate::flow::rules::{NAME_MISMATCH, NO_PROPERTY};
 use crate::flow::units::{self, Units};
-use crate::flow::worker::{FlowState, CUT_SHORT, NEVER_JUDGED, NOT_COUNTED};
+use crate::flow::worker::{FlowState, CUT_SHORT, NEVER_JUDGED, NOT_COUNTED, NOT_VERIFIED};
 use crate::flow::{AssigneeSource, FlowTask};
 use crate::handlers::job_copy_live::weekly_review::Flagged;
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
@@ -319,7 +319,8 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
         return Vec::new();
     }
     let mut out: Vec<String> = Vec::new();
-    let unread = input.unread_rules > 0 || input.problems.iter().any(|p| p.contains(NEVER_JUDGED));
+    let unread = input.unread_rules > 0
+        || (input.problems.iter()).any(|p| p.contains(NEVER_JUDGED) || p.contains(NOT_VERIFIED));
     // 一覧の状態を分ける (古い・まだ一度も確かめていない)。
     if input.as_of.trim().is_empty() {
         out.push("⚠ やることの一覧は、まだ全部を確かめ終えていません。".into());
@@ -342,13 +343,19 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
             .collect();
         (!names.is_empty()).then(|| names.join("・"))
     };
+    let not_verified = labels(NOT_VERIFIED);
     if let Some(names) = labels(NEVER_JUDGED) {
         out.push(format!(
             "⚠ まだ一度も確かめられていないものがあり、下に入っていません: {names}"
         ));
-    } else if unread && !input.as_of.trim().is_empty() {
+    } else if unread && not_verified.is_none() && !input.as_of.trim().is_empty() {
         // 名前が分からなくても、足りないことは書く (as_of が空のときは上の 1 行で足りる)
         out.push("⚠ まだ読めていない決まりがあり、下に入っていません。".into());
+    }
+    if let Some(names) = not_verified {
+        out.push(format!(
+            "⚠ 確かめ終わっていない取引があり、その分は下に入っていません: {names}"
+        ));
     }
     let stopped: Vec<String> = [NAME_MISMATCH, NO_PROPERTY]
         .into_iter()
@@ -508,9 +515,15 @@ fn about(input: &Input) -> String {
     let missing = input.as_of.trim().is_empty()
         || input.unread_rules > 0
         || input.problems.iter().any(|p| {
-            [NEVER_JUDGED, NAME_MISMATCH, NO_PROPERTY, CUT_SHORT]
-                .iter()
-                .any(|what| p.contains(what))
+            [
+                NEVER_JUDGED,
+                NAME_MISMATCH,
+                NO_PROPERTY,
+                CUT_SHORT,
+                NOT_VERIFIED,
+            ]
+            .iter()
+            .any(|what| p.contains(what))
         });
     let note = if missing {
         "（読めていない決まりがあり、件数は足りません）"
@@ -910,6 +923,24 @@ mod tests {
         );
         assert!(about(&i).ends_with("（読めていない決まりがあり、件数は足りません）"));
         assert!(about(&input(&[], Role::Cs, ME)).ends_with("今日が期限のもの 0 件"));
+    }
+
+    /// 同じ会社の取引を確かめられず外した取引がある回は、「前に読めた内容」とは書かず、抜けていることを書く
+    #[test]
+    fn deals_left_out_for_unverified_companies_are_written() {
+        let problems = vec![format!(
+            "「次の契約の取引を作る」: 同じ会社の取引を{NOT_VERIFIED}が 3 件あります（やることには出していません。次の周回で確かめます）"
+        )];
+        let i = Input {
+            partial: true,
+            problems: &problems,
+            ..input(&[], Role::Cs, ME)
+        };
+        assert_eq!(
+            lines(&i),
+            ["⚠ 確かめ終わっていない取引があり、その分は下に入っていません: 次の契約の取引を作る"]
+        );
+        assert!(about(&i).ends_with("（読めていない決まりがあり、件数は足りません）"));
     }
 
     #[test]
