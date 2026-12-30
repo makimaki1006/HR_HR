@@ -89,6 +89,8 @@ pub enum Feature {
     Crm,
     /// 質問に答える画面 (`/app/ask`)。決めたテスターだけ (`auth::consulting_testers`)。
     Ask,
+    /// やることの画面 (`/app/flow`)。テスターか管理者 (`flow_visible`)。1-1 の API と同じ条件。
+    Flow,
 }
 
 /// 環境変数の判定結果。ハンドラは `from_env()`、テストは任意の値を渡す。
@@ -100,6 +102,8 @@ pub struct NavFeatures {
     pub crm: bool,
     /// 質問に答える画面を出すか。利用者で決まるので `from_env()` では false。
     pub ask: bool,
+    /// やることの画面を出すか。利用者で決まるので `from_env()` では false (`flow_visible`)。
+    pub flow: bool,
 }
 
 impl NavFeatures {
@@ -110,6 +114,7 @@ impl NavFeatures {
             jobgen_tools: !crate::media_engine::config::gemini_api_key().is_empty(),
             crm: false,
             ask: false,
+            flow: false,
         }
     }
 
@@ -119,8 +124,15 @@ impl NavFeatures {
             Feature::JobgenTools => self.jobgen_tools,
             Feature::Crm => self.crm,
             Feature::Ask => self.ask,
+            Feature::Flow => self.flow,
         }
     }
+}
+
+/// やることの画面 (`/app/flow`) をナビに出す条件 (1 箇所)。テスターか管理者。
+/// データ (`/api/flow/tasks`) は 1-1 が同じ条件 (テスターと管理者) で返す。
+pub fn flow_visible(is_tester: bool, is_admin: bool) -> bool {
+    is_tester || is_admin
 }
 
 /// CRM をナビに出す条件 (1 箇所)。`may_open` は `/api/crm/*` の認可と同じ規則
@@ -347,6 +359,17 @@ pub const NAV_DEFS: &[NavDef] = &[
         target: "/app/job-copy",
         group: None,
         requires: None,
+        hidden: None,
+    },
+    // やること (React 画面 /app/flow)。テスターと管理者だけに出す (1-1 の `/api/flow/tasks` と同じ条件)。
+    NavDef {
+        id: "flow",
+        label: "やること",
+        title: Some("工程の順・期限の順で、自分のやることを見る（テスターと管理者だけ）"),
+        kind: NavKind::App,
+        target: "/app/flow",
+        group: None,
+        requires: Some(Feature::Flow),
         hidden: None,
     },
     // 質問に答える (React 画面 /app/ask)。テスターだけに出す。データは /api/ask/* が同じ条件で返す。
@@ -808,6 +831,15 @@ pub fn render_legacy_nav(items: &[NavItem]) -> LegacyNav {
 /// この利用者に見せるナビの機能フラグ。`/api/nav` と旧シェル (`dashboard_page`) が共用する
 /// (CRM の表示規則を 2 か所に書かない。`from_env()` だけでは crm が常に false になる)。
 pub async fn features_for_session(session: &Session, state: &Arc<AppState>) -> NavFeatures {
+    let user_email: String = session
+        .get(SESSION_USER_KEY)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let tester = crate::auth::consulting_testers::require(session, state)
+        .await
+        .is_ok();
     NavFeatures {
         crm: crate::crm::rbac::session_may_open_crm(
             session,
@@ -815,9 +847,8 @@ pub async fn features_for_session(session: &Session, state: &Arc<AppState>) -> N
             &crate::crm::rbac::CrmAccess::from_env(),
         )
         .await,
-        ask: crate::auth::consulting_testers::require(session, state)
-            .await
-            .is_ok(),
+        ask: tester,
+        flow: flow_visible(tester, is_admin(&state.config, &user_email)),
         ..NavFeatures::from_env()
     }
 }
@@ -852,6 +883,7 @@ mod tests {
             jobgen_tools,
             crm: false,
             ask: false,
+            flow: false,
         }
     }
 
@@ -1235,6 +1267,54 @@ mod tests {
                 build_nav_response("u@f-a-c.co.jp".into(), is_admin, &features(false, false));
             assert!(!ids(&denied.items).contains(&"talk-review"));
         }
+    }
+
+    #[test]
+    fn やることの画面はテスターと管理者だけに出る() {
+        // 画面が登録されていないと 404 のリンクになるので、登録を先に確かめる。
+        assert!(super::super::spa_shell::KNOWN_SCREENS.contains(&"flow"));
+        for (tester, admin) in [(false, false), (true, false), (false, true), (true, true)] {
+            let response = build_nav_response(
+                "a@example.test".into(),
+                admin,
+                &NavFeatures {
+                    ask: tester,
+                    flow: flow_visible(tester, admin),
+                    ..features(false, false)
+                },
+            );
+            let item = response.items.iter().find(|i| i.id == "flow");
+            assert_eq!(
+                item.is_some(),
+                tester || admin,
+                "tester={tester} admin={admin}"
+            );
+            if let Some(item) = item {
+                assert_eq!(item.label, "やること");
+                assert_eq!(item.kind, NavKind::App);
+                assert_eq!(item.href, "/app/flow");
+                assert!(!item.hidden);
+                assert_eq!(item.group, None);
+            }
+        }
+        // 位置: 案件管理の直後
+        let with_flow = nav_items(
+            NAV_DEFS,
+            &NavFeatures {
+                flow: true,
+                ..features(false, false)
+            },
+        );
+        let pos = |items: &[NavItem], id: &str| items.iter().position(|i| i.id == id).unwrap();
+        assert_eq!(pos(&with_flow, "flow"), pos(&with_flow, "job-copy") + 1);
+    }
+
+    #[test]
+    fn flow_visibleはテスターか管理者のときだけtrue() {
+        assert!(!flow_visible(false, false));
+        assert!(flow_visible(true, false));
+        assert!(flow_visible(false, true));
+        assert!(flow_visible(true, true));
     }
 
     #[test]

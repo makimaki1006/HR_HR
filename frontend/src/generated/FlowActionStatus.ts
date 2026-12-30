@@ -12,4 +12,20 @@ by: string, at: string,
 /**
  * 結果の短い文 (会議の URL など)
  */
-result: string, };
+result: string, 
+/**
+ * 候補から選んだ番号 (0 から)。候補でなければ null
+ */
+choice: number | null, 
+/**
+ * 選んだ案の文 (下書きを作り直した後でも、何を選んだかが分かるように)
+ */
+choice_label: string, 
+/**
+ * 「分からない」の結果を入れた管理者と時刻
+ */
+settled_by: string | null, settled_at: string | null, 
+/**
+ * いま管理者が結果を入れられる
+ */
+can_settle: boolean, };

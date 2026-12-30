@@ -253,6 +253,7 @@ impl Ctx {
             now: now.with_timezone(&jst()),
             actions: done,
             records: own,
+            unread: false,
         }
     }
 
@@ -304,6 +305,9 @@ impl Ctx {
                 built_at,
                 groups,
                 records: dc.records,
+                problems: vec![],
+                viewer_is_owner: true,
+                viewer_can_settle: false,
             },
         )
     }

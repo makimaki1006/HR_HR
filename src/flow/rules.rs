@@ -194,13 +194,16 @@ pub struct Offset {
 }
 
 /// 期限。出た日から `business_days` 営業日後 (0 = 当日)。`month_end` ならその月の最後の営業日
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Due {
     #[serde(default)]
     pub business_days: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub month_end: bool,
+    /// 期限にする日付の項目 (契約開始日など)。空の記録は `business_days` で数える
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property: Option<String>,
 }
 
 /// 担当の決め方。上から順に試し、決まらなければ fallback。
@@ -451,6 +454,7 @@ impl Rule {
         }
         props.extend(self.start_property.as_deref());
         props.extend(self.start_fallback_property.as_deref());
+        props.extend(self.due.property.as_deref());
         if let Some(DateSource::Property { property }) = &self.date {
             props.push(property);
         }
@@ -651,6 +655,9 @@ pub struct ResolvedRule {
     /// (パイプライン ID, ステージ ID)
     pub stages: BTreeSet<(String, String)>,
     pub not_stages: BTreeSet<(String, String)>,
+    /// 今のステージに入った時刻を読むステージ (`current_stage_entered` で使う)。
+    /// `stages` を書いていなければ、`pipelines` の全ステージ (`not_stages` を除く)
+    pub entered_stages: BTreeSet<(String, String)>,
 }
 
 impl ResolvedRule {
@@ -661,9 +668,10 @@ impl ResolvedRule {
         out.insert(o.pipeline_property().into());
         out.insert(o.stage_property().into());
         out.extend(o.title_property().map(String::from));
-        for (_, s) in &self.stages {
+        for (_, s) in self.stages.iter().chain(&self.entered_stages) {
             out.insert(format!("hs_v2_date_entered_{s}"));
         }
+        out.extend(self.rule.due.property.clone());
         for c in &self.rule.conditions {
             out.extend(c.property().map(String::from));
             if let Condition::SameAs { other, .. } = c {
@@ -751,10 +759,26 @@ pub fn resolve(cfg: &FlowConfig, pipelines: &Pipelines) -> (Vec<ResolvedRule>, V
             }
         }
         if miss.is_empty() {
+            let entered_stages = if rule.date_source() != Some(DateSource::CurrentStageEntered) {
+                BTreeSet::new()
+            } else if !stages.is_empty() {
+                stages.clone()
+            } else {
+                defs.iter()
+                    .filter(|p| rule.pipelines.contains(&p.id))
+                    .flat_map(|p| {
+                        p.stages
+                            .iter()
+                            .map(move |(id, _)| (p.id.clone(), id.clone()))
+                    })
+                    .filter(|k| !not_stages.contains(k))
+                    .collect()
+            };
             out.push(ResolvedRule {
                 rule: rule.clone(),
                 stages,
                 not_stages,
+                entered_stages,
             });
         } else {
             problems.push(format!(
