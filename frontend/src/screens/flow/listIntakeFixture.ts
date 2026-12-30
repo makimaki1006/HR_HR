@@ -4,7 +4,7 @@ import type { ListIntakeResponse } from "../../generated/ListIntakeResponse";
 /** 新しい・HubSpot にある・判断が要るが 1 件ずつある見本。 */
 export function buildFixtureResponse(): ListIntakeResponse {
   return {
-    limits: { max_bytes: 8388608, max_rows: 50000 },
+    limits: { max_bytes: 31457280, max_rows: 50000 },
     hubspot_source: "request",
     existing_count: 1,
     encoding: "UTF-8",
@@ -95,7 +95,7 @@ export function buildFixtureResponse(): ListIntakeResponse {
       per_assignee: [],
       unassigned: 1,
     },
-    csv: "\u{feff}会社名,所在地,電話番号,求人,配る先,担当\nサンプル測量,東京都千代田区,03-0000-0001,あり,FS,\n",
+    csv: "",
     problems: [
       "電話番号が無い会社が 1 件あります（番号なし。件数を出すだけで配る案には入れていません）",
       "配る案のうち 1 件は担当が設定されていません（設定で担当を足せます）",
@@ -106,7 +106,7 @@ export function buildFixtureResponse(): ListIntakeResponse {
 /** HubSpot と照らしていないときの見本（新しい 0 件・CSV は見出しだけ）。 */
 export function buildUncheckedResponse(): ListIntakeResponse {
   return {
-    limits: { max_bytes: 8388608, max_rows: 50000 },
+    limits: { max_bytes: 31457280, max_rows: 50000 },
     hubspot_source: "none",
     existing_count: 0,
     encoding: "Shift-JIS",
@@ -138,9 +138,9 @@ export function buildUncheckedResponse(): ListIntakeResponse {
       },
     ],
     plan: { total: 0, fs_count: 0, bpo_count: 0, per_assignee: [], unassigned: 0 },
-    csv: "\u{feff}会社名,所在地,電話番号,求人,配る先,担当\n",
+    csv: "",
     problems: [
-      "HubSpot の会社・取引と照らしていません。全ての行が「判断が要る」になり、取り込み用の CSV は空です。",
+      "HubSpot の会社・取引と照らしていません。全ての行が「判断が要る」になります。",
     ],
   };
 }

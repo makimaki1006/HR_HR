@@ -16,12 +16,14 @@
 //! - 判断が要る (`needs_review`): 片方だけ一致・同じリストの中の重なり・番号なし・照らしていない
 //!
 //! 判定の決まり (仮。`list_intake.rs` の定数と [`AssignConfig`] で変える):
-//! - 社名の正規化: NFKC → 小文字 → 法人格を先頭・末尾から外す → 支店名などを末尾から外す → 空白と区切りを消す
+//! - 社名の正規化: NFKC → 小文字 → 異体字をそろえる → 法人格を先頭・末尾から外す → 支店名などを末尾から外す
+//!   (外した後にもう一度法人格を外す) → 空白と区切りを消す
 //! - 電話番号: 数字だけにして下 9 桁 (応募の電話番号の照らしと同じ。9 桁に満たなければ比較しない)
-//! - 正規化した社名が前方一致するだけ (長さが [`MIN_PREFIX_LEN`] 以上) のときは、社名の一致とは見なさない
+//! - 正規化した社名が前方一致するだけ (長さが [`MIN_PREFIX_LEN`] 以上。長い方が支店名で終わっていれば 2 文字以上)
+//!   のときは、社名の一致とは見なさない
 //!   (必ず「判断が要る」に落とす。支店名・表記の違いで「新しい」と誤るのを避けるため)
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::Path;
 
@@ -33,8 +35,10 @@ use unicode_normalization::UnicodeNormalization;
 // 上限 (仮。環境変数で変える)
 // ---------------------------------------------------------------------------
 
-/// 受け取るファイルの大きさの上限 (仮の既定。8 MiB)。
-pub const DEFAULT_MAX_BYTES: u32 = 8 * 1024 * 1024;
+/// 受け取るファイルの大きさの上限 (30 MB、D60)。
+pub const DEFAULT_MAX_BYTES: u32 = 30 * 1024 * 1024;
+/// 口の全体の上限 (ファイル + 確かめ用の JSON + 区切りの分)。`lib.rs` のルートに張る。
+pub const BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 /// 受け取る行数の上限 (仮の既定。50,000 行)。
 pub const DEFAULT_MAX_ROWS: u32 = 50_000;
 
@@ -96,8 +100,8 @@ pub enum IntakeError {
     TooManyRows { limit: u32 },
     /// 空 (0 バイト)
     Empty,
-    /// 社名の列が見つからない (見出しは人のために出す。中身は出さない)
-    NoNameColumn { headers: Vec<String> },
+    /// 社名の列が見つからない (見出しの無いファイルでは 1 行目が中身なので、列の数だけを出す)
+    NoNameColumn { columns: usize },
     /// 形の壊れた行がある (行番号だけ)
     Unreadable { row_no: u32 },
     /// ファイルを読めなかった
@@ -128,13 +132,9 @@ impl IntakeError {
                 limit
             ),
             Self::Empty => "ファイルが空です。".to_string(),
-            Self::NoNameColumn { headers } => {
-                let shown: Vec<&str> = headers.iter().take(20).map(String::as_str).collect();
-                format!(
-                    "会社名の列が見つかりません（見出し: {}）。「会社名」「企業名」「社名」「company」のいずれかの列が必要です。",
-                    shown.join(" / ")
-                )
-            }
+            Self::NoNameColumn { columns } => format!(
+                "会社名の列が見つかりません（1 行目は {columns} 列でした）。1 行目に見出しを置き、「会社名」「企業名」「社名」「company」のいずれかの列を入れてください。"
+            ),
             Self::Unreadable { row_no } => format!(
                 "{} 行目の形が壊れているため読めませんでした。ファイルを直してからやり直してください。",
                 row_no
@@ -255,11 +255,15 @@ const JOB_HEADERS: &[&str] = &[
     "job",
 ];
 
-/// 見出しを比べる形にする (NFKC → 小文字 → 空白と下線を消す)。
+/// 見出しを比べる形にする (NFKC → 小文字 → 頭の「会社_」を外す → 空白と下線を消す)。
+///
+/// 「会社_」は HubSpot に取り込む形のファイルの見出し (`会社_会社名`・`会社_電話番号`・`会社_住所`)。
 fn header_key(raw: &str) -> String {
-    raw.nfkc()
-        .collect::<String>()
-        .to_lowercase()
+    let folded = raw.nfkc().collect::<String>().to_lowercase();
+    let folded = folded.trim();
+    folded
+        .strip_prefix("会社_")
+        .unwrap_or(folded)
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '_' && *c != '　')
         .collect()
@@ -300,7 +304,15 @@ pub fn parse_received(bytes: &[u8], limits: &IntakeLimits) -> Result<ParsedList,
     check_size(bytes.len() as u64, limits)?;
     let (decoded, encoding) = crate::handlers::survey::upload::decode_csv_bytes(bytes);
 
+    let first_line = decoded.split(|b| *b == b'\n').next().unwrap_or_default();
+    let count = |c: u8| first_line.iter().filter(|b| **b == c).count();
+    let delimiter = if count(b'\t') > count(b',') {
+        b'\t'
+    } else {
+        b','
+    };
     let mut reader = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
         .flexible(true)
         .has_headers(true)
         .from_reader(decoded.as_slice());
@@ -312,7 +324,7 @@ pub fn parse_received(bytes: &[u8], limits: &IntakeLimits) -> Result<ParsedList,
         .collect();
     let name_idx =
         find_column(&headers, NAME_HEADERS).ok_or_else(|| IntakeError::NoNameColumn {
-            headers: headers.clone(),
+            columns: headers.len(),
         })?;
     let address_idx = find_column(&headers, ADDRESS_HEADERS);
     let phone_idx = find_column(&headers, PHONE_HEADERS);
@@ -362,22 +374,58 @@ pub fn parse_received(bytes: &[u8], limits: &IntakeLimits) -> Result<ParsedList,
 // 社名の正規化と電話番号の下 9 桁
 // ---------------------------------------------------------------------------
 
-/// 法人格 (NFKC・小文字にした形)。先頭と末尾の両方で外す。
+/// 法人格 (NFKC・小文字にした形)。先頭と末尾の両方で外す。長いものを先に置く
+/// (「医療法人」を先に外すと「社団」が残るため)。
 const CORPORATE_FORMS: &[&str] = &[
     "株式会社",
     "有限会社",
     "合同会社",
     "合資会社",
     "合名会社",
+    "相互会社",
     "一般社団法人",
     "一般財団法人",
     "公益社団法人",
     "公益財団法人",
+    "社会医療法人社団",
+    "社会医療法人財団",
+    "社会医療法人",
+    "医療法人社団",
+    "医療法人財団",
+    "医療法人",
+    "社会福祉法人",
+    "準学校法人",
     "学校法人",
     "宗教法人",
-    "特定非営利活動法人",
     "認定特定非営利活動法人",
+    "特定非営利活動法人",
+    "認定npo法人",
     "npo法人",
+    "地方独立行政法人",
+    "独立行政法人",
+    "国立大学法人",
+    "農事組合法人",
+    "事業協同組合",
+    "協同組合",
+    "企業組合",
+    "社会保険労務士法人",
+    "司法書士法人",
+    "行政書士法人",
+    "税理士法人",
+    "弁護士法人",
+    "弁理士法人",
+    "監査法人",
+    "(一社)",
+    "(一財)",
+    "(公社)",
+    "(公財)",
+    "(医)",
+    "(福)",
+    "(学)",
+    "(宗)",
+    "(社)",
+    "(財)",
+    "(協)",
     "(株)",
     "(有)",
     "(合)",
@@ -399,12 +447,74 @@ const BRANCH_SUFFIXES: &[&str] = &[
     "本社",
 ];
 
-/// 空白や区切り (社名の比較では無視する)。
+/// 旧字・異体字 → よく使う字。同じ会社が 2 通りに書かれるものだけ。
+const VARIANT_CHARS: &[(char, char)] = &[
+    ('髙', '高'),
+    ('﨑', '崎'),
+    ('嵜', '崎'),
+    ('濵', '浜'),
+    ('濱', '浜'),
+    ('邉', '辺'),
+    ('邊', '辺'),
+    ('齋', '斉'),
+    ('齊', '斉'),
+    ('斎', '斉'),
+    ('澤', '沢'),
+    ('櫻', '桜'),
+    ('廣', '広'),
+    ('國', '国'),
+    ('德', '徳'),
+    ('𠮷', '吉'),
+    ('眞', '真'),
+    ('榮', '栄'),
+    ('瀧', '滝'),
+    ('藏', '蔵'),
+    ('惠', '恵'),
+    ('壽', '寿'),
+    ('圓', '円'),
+    ('龍', '竜'),
+    ('嶋', '島'),
+    ('嶌', '島'),
+    ('冨', '富'),
+    ('條', '条'),
+    ('應', '応'),
+    ('會', '会'),
+    ('學', '学'),
+    ('鐵', '鉄'),
+    ('來', '来'),
+    ('禮', '礼'),
+    ('澁', '渋'),
+    ('淺', '浅'),
+    ('豐', '豊'),
+    ('曾', '曽'),
+    ('彌', '弥'),
+    ('靜', '静'),
+    ('圖', '図'),
+    ('萬', '万'),
+    ('與', '与'),
+    ('寶', '宝'),
+    ('臺', '台'),
+    ('ヶ', 'ケ'),
+];
+
+/// 空白や区切り (社名の比較では無視する)。長音「ー」は社名の一部なので区切りにしない。
 fn is_separator(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
-            '　' | '・' | '／' | '/' | '-' | 'ー' | '－' | '、' | ',' | '.' | '．' | '「' | '」'
+            '　' | '・'
+                | '／'
+                | '/'
+                | '-'
+                | '－'
+                | '‐'
+                | '–'
+                | '、'
+                | ','
+                | '.'
+                | '．'
+                | '「'
+                | '」'
         )
 }
 
@@ -527,38 +637,117 @@ fn strip_branch(s: &str) -> &str {
     cur
 }
 
-/// 社名を比べる形にする (法人格・全角半角・空白・支店名をそろえる)。
+/// 社名を比べる形。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct NameKey {
+    name: String,
+    /// 支店名を外した (「大和横浜支店」→「大和横浜」のように、地名が残ることがある)
+    branch: bool,
+}
+
+fn name_key(raw: &str) -> NameKey {
+    let folded: String = raw
+        .nfkc()
+        .collect::<String>()
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            VARIANT_CHARS
+                .iter()
+                .find(|(from, _)| *from == c)
+                .map_or(c, |(_, to)| *to)
+        })
+        .collect();
+    let mut cur = strip_corporate_forms(&folded);
+    let mut branch = false;
+    // 「大和株式会社 東京支店」は、支店を外した後にもう一度法人格を外す
+    for _ in 0..3 {
+        let without = strip_branch(cur);
+        branch |= without != cur;
+        let next = strip_corporate_forms(without);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    NameKey {
+        name: cur.chars().filter(|c| !is_separator(*c)).collect(),
+        branch,
+    }
+}
+
+/// 社名を比べる形にする (法人格・全角半角・空白・異体字・支店名をそろえる)。
 ///
 /// 例: `株式会社サンプル測量 東京支店` → `サンプル測量`
 pub fn normalize_company_name(raw: &str) -> String {
+    name_key(raw).name
+}
+
+/// 電話番号の欄の、最初の番号の数字。国番号の `81` は国内の形 (`0` 始まり) に直す。
+///
+/// 1 つの欄に番号が 2 つある・内線が付いているときに、数字を全部つなぐと違う番号になるため。
+fn first_number(raw: &str) -> String {
     let folded: String = raw.nfkc().collect::<String>().to_lowercase();
-    let without_corp = strip_corporate_forms(&folded);
-    let without_branch = strip_branch(without_corp);
-    without_branch
-        .chars()
-        .filter(|c| !is_separator(*c))
-        .collect::<String>()
+    let main = ["内線", "ext"]
+        .iter()
+        .filter_map(|w| folded.find(w))
+        .min()
+        .map_or(folded.as_str(), |i| &folded[..i]);
+    let digits_of = |s: &str| -> String { s.chars().filter(|c| c.is_ascii_digit()).collect() };
+    let digits = main
+        .split(['/', ',', ';', '、', '・', '\n', '|'])
+        .map(digits_of)
+        .find(|d| d.len() >= 9)
+        .unwrap_or_else(|| digits_of(main));
+    let mut digits = match digits.strip_prefix("81") {
+        // `+81(0)3…` の 0 は国内の 0 と同じもの
+        Some(rest) if digits.len() >= 11 => format!("0{}", rest.trim_start_matches('0')),
+        _ => digits,
+    };
+    // 区切りなしで 2 つ並んでいるときは、最初の番号の桁数で切る
+    let len = if ["070", "080", "090", "050", "020"]
+        .iter()
+        .any(|p| digits.starts_with(p))
+    {
+        11
+    } else {
+        10
+    };
+    if digits.starts_with('0') && digits.len() > 11 {
+        digits.truncate(len);
+    }
+    digits
 }
 
 /// 電話番号の数字だけにして下 9 桁にする (全角の数字も見る)。9 桁に満たなければ `None`。
 ///
 /// 応募の電話番号の照らし (`crm::talk_review::zoom::normalize_number`) と同じ決まり。
 pub fn phone_tail9(raw: &str) -> Option<String> {
-    let digits: Vec<char> = raw.nfkc().filter(|c| c.is_ascii_digit()).collect();
-    (digits.len() >= 9).then(|| digits[digits.len() - 9..].iter().collect())
+    let digits = first_number(raw);
+    (digits.len() >= 9).then(|| digits[digits.len() - 9..].to_string())
 }
 
-/// 前方一致を「一致」と見なす最小の長さ (仮)。短い社名の誤一致を避ける。
+/// 前方一致を「判断が要る」と見なす最小の長さ (仮)。短い社名の誤一致を避ける。
 pub const MIN_PREFIX_LEN: usize = 4;
+/// 長い方が支店名で終わっていたときの最小の長さ (「大和」と「大和横浜支店」を見落とさないため)。
+const MIN_BRANCH_PREFIX_LEN: usize = 2;
 
-/// 正規化した社名が前方一致するか (短い方が [`MIN_PREFIX_LEN`] 文字以上のときだけ)。
-fn is_name_prefix(a: &str, b: &str) -> bool {
-    let (short, long) = if a.chars().count() <= b.chars().count() {
-        (a, b)
+fn min_prefix(longer_is_branch: bool) -> usize {
+    if longer_is_branch {
+        MIN_BRANCH_PREFIX_LEN
     } else {
-        (b, a)
-    };
-    short.chars().count() >= MIN_PREFIX_LEN && long.starts_with(short)
+        MIN_PREFIX_LEN
+    }
+}
+
+/// `name` の先頭にあたる短い社名の候補 (長さの下限は、支店名で終わっていたかで変わる)。
+fn shorter_prefixes(key: &NameKey) -> impl Iterator<Item = &str> {
+    let min = min_prefix(key.branch);
+    key.name
+        .char_indices()
+        .enumerate()
+        .filter(move |(n, _)| *n >= min)
+        .map(move |(_, (i, _))| &key.name[..i])
 }
 
 /// 一致した HubSpot の記録を応答に載せる上限 (仮)。代表番号は多数の記録に一致することがある。
@@ -644,6 +833,18 @@ fn record_url(kind: ExistingKind, id: &str, portal_id: &str) -> String {
     crate::hubspot::deep_link::record_url(portal_id, record, id)
 }
 
+/// 前の行に、社名が前方一致するもの (どちらが長くてもよい) があれば、その行番号。
+fn similar_in_list(seen: &BTreeMap<String, (u32, bool)>, key: &NameKey) -> Option<u32> {
+    if let Some((row, _)) = shorter_prefixes(key).find_map(|p| seen.get(p)) {
+        return Some(*row);
+    }
+    let len = key.name.chars().count();
+    seen.range(key.name.clone()..)
+        .take_while(|(other, _)| other.starts_with(&key.name))
+        .find(|(_, (_, branch))| len >= min_prefix(*branch))
+        .map(|(_, (row, _))| *row)
+}
+
 /// 受け取った行を 3 つに分ける。
 ///
 /// `existing` が `None` のときは **HubSpot と照らさない**。このときは「新しい」を作らない
@@ -656,13 +857,13 @@ pub fn classify(
     // HubSpot 側の索引 (社名の正規化 / 電話番号の下 9 桁 / 前方一致用の並び)
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     let mut by_phone: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut sorted_names: Vec<(String, usize)> = Vec::new();
+    let mut sorted_names: Vec<(String, usize, bool)> = Vec::new();
     if let Some(list) = existing {
         for (i, entry) in list.iter().enumerate() {
-            let name = normalize_company_name(&entry.name);
+            let NameKey { name, branch } = name_key(&entry.name);
             if !name.is_empty() {
                 by_name.entry(name.clone()).or_default().push(i);
-                sorted_names.push((name, i));
+                sorted_names.push((name, i, branch));
             }
             if let Some(tail) = phone_tail9(&entry.phone) {
                 by_phone.entry(tail).or_default().push(i);
@@ -672,12 +873,13 @@ pub fn classify(
     }
 
     // 同じリストの中の索引 (先頭の行だけを見る)
-    let mut seen_name: HashMap<String, u32> = HashMap::new();
+    let mut seen_name: BTreeMap<String, (u32, bool)> = BTreeMap::new();
     let mut seen_phone: HashMap<String, u32> = HashMap::new();
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let name = normalize_company_name(&row.company_name);
+        let key = name_key(&row.company_name);
+        let name = key.name.clone();
         let tail = phone_tail9(&row.phone);
         let no_phone = tail.is_none();
 
@@ -696,21 +898,20 @@ pub fn classify(
                     hit.entry(*i).or_default().push("name");
                 }
                 // 既存の社名が、受け取った社名の先頭と一致する (例: `サンプル測量` ⊂ `サンプル測量東京`)
-                let chars: Vec<char> = name.chars().collect();
-                for len in MIN_PREFIX_LEN..chars.len() {
-                    let prefix: String = chars[..len].iter().collect();
-                    for i in by_name.get(&prefix).into_iter().flatten() {
+                for prefix in shorter_prefixes(&key) {
+                    for i in by_name.get(prefix).into_iter().flatten() {
                         hit.entry(*i).or_default().push("name_prefix");
                     }
                 }
                 // 受け取った社名が、既存の社名の先頭と一致する
                 let start =
-                    sorted_names.partition_point(|(other, _)| other.as_str() < name.as_str());
-                for (other, i) in sorted_names[start..]
+                    sorted_names.partition_point(|(other, ..)| other.as_str() < name.as_str());
+                let len = name.chars().count();
+                for (other, i, branch) in sorted_names[start..]
                     .iter()
-                    .take_while(|(other, _)| other.starts_with(name.as_str()))
+                    .take_while(|(other, ..)| other.starts_with(name.as_str()))
                 {
-                    if other != &name && is_name_prefix(name.as_str(), other.as_str()) {
+                    if other != &name && len >= min_prefix(*branch) {
                         hit.entry(*i).or_default().push("name_prefix");
                     }
                 }
@@ -759,11 +960,16 @@ pub fn classify(
         let mut duplicate_of: Option<u32> = None;
         let mut duplicate_reason: Option<String> = None;
         if !name.is_empty() {
-            if let Some(first) = seen_name.get(&name) {
+            if let Some((first, _)) = seen_name.get(&name) {
                 duplicate_of = Some(*first);
                 duplicate_reason = Some(format!(
                     "同じリストの {} 行目と社名が同じ（正規化後が一致）",
                     first
+                ));
+            } else if let Some(first) = similar_in_list(&seen_name, &key) {
+                duplicate_of = Some(first);
+                duplicate_reason = Some(format!(
+                    "同じリストの {first} 行目と社名が前方一致（支店名・表記の違いの可能性）"
                 ));
             }
         }
@@ -787,7 +993,9 @@ pub fn classify(
             }
         }
         if !name.is_empty() {
-            seen_name.entry(name.clone()).or_insert(row.row_no);
+            seen_name
+                .entry(name.clone())
+                .or_insert((row.row_no, key.branch));
         }
         if let Some(t) = &tail {
             seen_phone.entry(t.clone()).or_insert(row.row_no);
@@ -1043,7 +1251,7 @@ pub fn build_plan(rows: &mut [ClassifiedRow], cfg: &AssignConfig) -> Plan {
 // ---------------------------------------------------------------------------
 
 /// 式として読まれうる先頭の文字 (CSV インジェクション対策)。
-const FORMULA_PREFIXES: [char; 6] = ['=', '+', '-', '@', '\t', '\r'];
+const FORMULA_PREFIXES: [char; 10] = ['=', '+', '-', '@', '＝', '＋', '－', '＠', '\t', '\r'];
 
 /// 先頭が `= + - @` (タブ・改行も) の値を、式として読まれないようにする。
 ///
@@ -1064,8 +1272,7 @@ pub fn guard_csv_value(value: &str) -> String {
 /// 取り込み用の CSV に書く電話番号。
 ///
 /// 受け取ったままの値が数字・ハイフン・括弧・空白だけで、数字か括弧で始まればそのまま書く。
-/// それ以外 (`+81` で始まる・全角の数字など) は数字だけにして、`81` で始まる 11 桁以上は
-/// 国内の形 (`0` 始まり) に直す。式として読まれうる先頭を残さないため。
+/// それ以外 (`+81` で始まる・全角の数字・番号が 2 つ・内線付きなど) は、最初の番号の数字だけにする。式として読まれうる先頭を残さないため。
 pub fn phone_for_csv(raw: &str) -> String {
     let folded: String = raw.nfkc().collect();
     let trimmed = folded.trim();
@@ -1076,15 +1283,10 @@ pub fn phone_for_csv(raw: &str) -> String {
         && trimmed
             .chars()
             .all(|c| c.is_ascii_digit() || matches!(c, '-' | '(' | ')' | ' '));
-    if safe {
+    if safe && trimmed.chars().filter(char::is_ascii_digit).count() == first_number(raw).len() {
         return trimmed.to_string();
     }
-    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() >= 11 && digits.starts_with("81") {
-        format!("0{}", &digits[2..])
-    } else {
-        digits
-    }
+    first_number(raw)
 }
 
 /// 取り込み用の CSV の見出し。
@@ -1167,7 +1369,7 @@ pub struct ListIntakeResponse {
     pub counts: IntakeCounts,
     pub rows: Vec<ClassifiedRow>,
     pub plan: Plan,
-    /// 取り込み用の CSV (新しい行だけ)
+    /// 取り込み用の CSV (新しい行だけ)。本物の HubSpot と照らし終わるまで空 (D60)
     pub csv: String,
     /// 人に見せる注意 (読まなかった行・上限など)
     pub problems: Vec<String>,
@@ -1214,7 +1416,9 @@ pub fn build_response(
     let mut rows = classify(&parsed.rows, existing, portal_id);
     let plan = build_plan(&mut rows, assign);
     let counts = counts_of(&rows, parsed.skipped_rows.len() as u32);
-    let csv = to_csv(&rows);
+    // 確かめ用の記録は HubSpot の一部かもしれず、そのまま取り込むと重複ができる。
+    // 本物の HubSpot と照らすまで、取り込み用の CSV は作らない (D60)
+    let csv = String::new();
 
     let mut problems = Vec::new();
     if !parsed.skipped_rows.is_empty() {
@@ -1225,9 +1429,31 @@ pub fn build_response(
     }
     if existing.is_none() {
         problems.push(
-            "HubSpot の会社・取引と照らしていません。全ての行が「判断が要る」になり、取り込み用の CSV は空です。"
+            "HubSpot の会社・取引と照らしていません。全ての行が「判断が要る」になります。"
                 .to_string(),
         );
+    }
+    let guarded: Vec<String> = rows
+        .iter()
+        .filter(|r| r.bucket == OverlapBucket::New)
+        .filter(|r| {
+            [&r.company_name, &r.address]
+                .into_iter()
+                .any(|v| guard_csv_value(v) != *v)
+        })
+        .map(|r| r.row_no.to_string())
+        .collect();
+    if !guarded.is_empty() {
+        let rest = guarded.len().saturating_sub(10);
+        problems.push(format!(
+            "式として読まれる記号で始まる値があります（{} 行目{}）。CSV にすると先頭に ' が付くので、元の値を確かめてください",
+            guarded[..guarded.len() - rest].join("・"),
+            if rest > 0 {
+                format!(" ほか {rest} 行")
+            } else {
+                String::new()
+            }
+        ));
     }
     if counts.no_phone > 0 {
         problems.push(format!(
@@ -1390,12 +1616,28 @@ pub async fn api_admin_list_intake(
     };
 
     let portal_id = crate::hubspot::deep_link::hubspot_portal_id();
-    match build_response(&bytes, existing.as_deref(), &assign, &limits, &portal_id) {
+    let size = bytes.len();
+    // 数万行の計算で、ほかの要求を待たせない。大きいファイルを同時に持たないよう 1 本ずつ
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = ONE.lock().await;
+    let built = tokio::task::spawn_blocking(move || {
+        build_response(&bytes, existing.as_deref(), &assign, &limits, &portal_id)
+    })
+    .await;
+    let Ok(built) = built else {
+        tracing::error!("list intake: worker failed ({size} bytes)");
+        return error_response(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "failed",
+            "計算の途中で失敗しました。もう一度やり直してください。",
+        );
+    };
+    match built {
         Ok(response) => {
             // 中身は出さない。出すのは大きさと件数だけ。
             tracing::info!(
                 "list intake: read {} bytes, {} rows (new {}, existing {}, needs_review {}), hubspot_source={:?}",
-                bytes.len(),
+                size,
                 response.counts.total,
                 response.counts.new,
                 response.counts.existing,
@@ -1407,7 +1649,7 @@ pub async fn api_admin_list_intake(
         Err(err) => {
             tracing::warn!(
                 "list intake: rejected ({} bytes, kind={})",
-                bytes.len(),
+                size,
                 err.kind()
             );
             let status = match err {

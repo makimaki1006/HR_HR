@@ -56,8 +56,10 @@ describe("行の絞り込み", () => {
 });
 
 describe("取り込み用の CSV", () => {
-  it("新しい行があるときだけ保存できる", () => {
-    expect(hasImportRows(buildFixtureResponse())).toBe(true);
+  it("サーバが CSV を作り、新しい行があるときだけ保存できる", () => {
+    expect(hasImportRows({ ...buildFixtureResponse(), csv: "会社名\n" })).toBe(true);
+    // 確かめ用の記録で照らしただけのときは、CSV が空
+    expect(hasImportRows(buildFixtureResponse())).toBe(false);
     expect(hasImportRows(buildUncheckedResponse())).toBe(false);
   });
 

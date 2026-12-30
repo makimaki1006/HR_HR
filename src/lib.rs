@@ -834,7 +834,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/api/admin/flow/list-intake",
             post(flow::list_intake::api_admin_list_intake)
-                .layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT_BYTES)),
+                .layer(DefaultBodyLimit::max(flow::list_intake::BODY_LIMIT_BYTES)),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

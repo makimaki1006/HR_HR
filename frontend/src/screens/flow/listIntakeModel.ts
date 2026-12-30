@@ -56,9 +56,9 @@ export function visibleRows(
   };
 }
 
-/** 取り込み用の CSV に 1 行以上入るか（新しい行があるときだけ）。 */
+/** 取り込み用の CSV があるか（本物の HubSpot と照らし終わるまで、サーバは空を返す）。 */
 export function hasImportRows(response: ListIntakeResponse): boolean {
-  return response.counts.new > 0;
+  return response.csv !== "" && response.counts.new > 0;
 }
 
 /** 取り込み用の CSV のファイル名（時刻つき。中の値は入れない）。 */

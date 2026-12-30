@@ -73,7 +73,7 @@ function json(reply: unknown, status = 200): Reply {
 }
 
 function pickFile(): void {
-  const input = screen.getByLabelText("受け取ったリスト（CSV）");
+  const input = screen.getByLabelText("受け取ったリスト（CSV・タブ区切り）");
   const file = new File(["会社名\n"], "list.csv", { type: "text/csv" });
   fireEvent.change(input, { target: { files: [file] } });
 }
@@ -148,9 +148,12 @@ describe("リストの受け取りと配る案の画面", () => {
       "https://app.hubspot.com/contacts/1234/record/0-2/1001/",
     );
 
-    // 取り込み用の CSV を保存できる（新しい行がある）
+    // 新しい行があっても、確かめ用の記録では取り込み用の CSV を保存できない
     const save = screen.getByRole("button", { name: "取り込み用の CSV を保存する" });
-    expect(save.hasAttribute("disabled")).toBe(false);
+    expect(save.hasAttribute("disabled")).toBe(true);
+    expect(document.querySelector(".li-result")?.textContent).toContain(
+      "本物の HubSpot と照らし終わるまで、取り込み用の CSV は作りません",
+    );
   });
 
   it("確かめ用の JSON を入れたら、それを送って照らした記録の件数が出る", async () => {
@@ -186,9 +189,6 @@ describe("リストの受け取りと配る案の画面", () => {
     expect(countsText()).toContain("新しい: 0");
     const save = screen.getByRole("button", { name: "取り込み用の CSV を保存する" });
     expect(save.hasAttribute("disabled")).toBe(true);
-    expect(
-      screen.getByText("新しい行が無いため、CSV は見出しだけです（保存できません）。"),
-    ).toBeTruthy();
     expect(document.querySelector(".li-result")?.textContent).toContain("Shift-JIS");
   });
 

@@ -106,12 +106,13 @@ fn 空のファイルと会社名の列が無いファイルは断る() {
     )
     .unwrap_err();
     match &err {
-        IntakeError::NoNameColumn { headers } => {
-            assert_eq!(headers, &["所在地".to_string(), "電話番号".to_string()]);
-        }
+        IntakeError::NoNameColumn { columns } => assert_eq!(*columns, 2),
         other => panic!("想定と違う: {other:?}"),
     }
     assert!(err.message().contains("会社名の列が見つかりません"));
+    // 見出しの無いファイルでは 1 行目が中身なので、文に出さない
+    let err = parse_received("サンプル測量,03-0000-0001\n".as_bytes(), &limits()).unwrap_err();
+    assert!(!err.message().contains("サンプル"), "{}", err.message());
 }
 
 #[test]
@@ -149,6 +150,28 @@ fn 見出しの別名と全角半角と空の行を読む() {
     // 空の行は数えないので、3 番目のデータ行は 3
     assert_eq!(parsed.rows[1].row_no, 3);
     assert_eq!(parsed.rows[1].has_job, Some(false));
+}
+
+#[test]
+fn hubspotに取り込む形の見出しとタブ区切りも読める() {
+    let data = "会社_会社名,会社_電話番号,会社_住所\nサンプル測量,03-0000-0001,東京都\n";
+    for text in [data.to_string(), data.replace(',', "\t")] {
+        let parsed = parse_received(text.as_bytes(), &limits()).unwrap();
+        assert_eq!(parsed.rows.len(), 1, "{text}");
+        assert_eq!(parsed.rows[0].company_name, "サンプル測量");
+        assert_eq!(parsed.rows[0].phone, "03-0000-0001");
+        assert_eq!(parsed.rows[0].address, "東京都");
+    }
+}
+
+#[test]
+fn 大きさは30mbまで受け取る() {
+    let limits = IntakeLimits::default();
+    // 2026-11-20 の取り込みのファイル (約 24.1 MB) が入る
+    assert!(check_size(24_100_000, &limits).is_ok());
+    assert!(check_size(30 * 1024 * 1024 + 1, &limits).is_err());
+    // 口の上限で先に断らない
+    assert!(BODY_LIMIT_BYTES >= DEFAULT_MAX_BYTES as usize + MAX_HUBSPOT_JSON_BYTES);
 }
 
 #[test]
@@ -215,6 +238,32 @@ fn 社名は法人格と全角半角と空白と支店名をそろえる() {
         normalize_company_name("サンプル測量"),
         normalize_company_name("サンプル工業")
     );
+    // 長音は社名の一部・支店の後の法人格・医療法人など・旧字
+    for (a, b) in [
+        (
+            "株式会社サンプルサービス",
+            "株式会社サンプルサービス東京支店",
+        ),
+        ("見本株式会社", "見本株式会社 東京支店"),
+        ("医療法人社団見本会", "見本会"),
+        ("社会福祉法人見本会", "見本会"),
+        ("税理士法人見本", "見本"),
+        ("株式会社見本高橋組", "株式会社見本髙橋組"),
+    ] {
+        assert_eq!(
+            normalize_company_name(a),
+            normalize_company_name(b),
+            "{a} / {b}"
+        );
+    }
+    assert_eq!(
+        normalize_company_name("サンプルサービス"),
+        "サンプルサービス"
+    );
+    assert_ne!(
+        normalize_company_name("見本ビーム"),
+        normalize_company_name("見本ビム")
+    );
     // 法人格を外した残りが空になっても、ほかの会社と一致しない
     assert_eq!(normalize_company_name("株式会社"), "");
 }
@@ -233,6 +282,30 @@ fn 電話番号は下9桁で比べる() {
     assert_eq!(phone_tail9("03-0000-00"), None);
     assert_eq!(phone_tail9(""), None);
     assert_eq!(phone_tail9("番号なし"), None);
+    // 番号が 2 つ・内線付き・国番号の後の (0) は、最初の番号で比べる
+    for number in [
+        "03-0000-0001 / 06-0000-0002",
+        "03-0000-0001、06-0000-0002",
+        "03-0000-0001 06-0000-0002",
+        "03-0000-0001 (内線 123)",
+        "03-0000-0001 ext.123",
+        "+81(0)3-0000-0001",
+    ] {
+        assert_eq!(
+            phone_tail9(number).as_deref(),
+            Some("300000001"),
+            "{number}"
+        );
+        assert_eq!(
+            phone_for_csv(number)
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect::<String>(),
+            "0300000001",
+            "{number}"
+        );
+    }
+    assert_eq!(phone_tail9("090-0000-0001").as_deref(), Some("000000001"));
 
     // 応募の電話番号の照らしと同じ決まり (半角の値は同じ結果)
     for number in [
@@ -435,8 +508,41 @@ fn 社名が前方一致するだけなら判断が要るにする() {
     assert!(out[0].reasons.iter().any(|r| r.contains("前方一致")));
 
     // 短い社名は前方一致と見なさない（4 文字未満）
-    assert!(!is_name_prefix("テスト", "テスト測量"));
-    assert!(is_name_prefix("サンプル測量", "サンプル測量東京"));
+    let bucket = |received: &str, known: &str| {
+        let hs = vec![existing(
+            ExistingKind::Company,
+            "1001",
+            known,
+            "092-000-0003",
+        )];
+        classify(&[row(1, received, "03-0000-0001")], Some(&hs), PORTAL)[0].bucket
+    };
+    assert_eq!(bucket("見本", "見本測量"), OverlapBucket::New);
+    // 長い方が支店名で終わっていれば、短い社名でも見落とさない
+    assert_eq!(
+        bucket("株式会社見本", "株式会社見本横浜支店"),
+        OverlapBucket::NeedsReview
+    );
+    assert_eq!(
+        bucket("株式会社見本横浜営業所", "株式会社見本"),
+        OverlapBucket::NeedsReview
+    );
+}
+
+#[test]
+fn 同じリストの中で社名が前方一致する行も判断が要るにする() {
+    for (a, b) in [
+        ("株式会社見本", "株式会社見本横浜支店"),
+        ("株式会社見本横浜支店", "株式会社見本"),
+        ("サンプル測量", "サンプル測量横浜"),
+    ] {
+        let rows = vec![row(1, a, "03-0000-0001"), row(2, b, "045-000-0002")];
+        let out = classify(&rows, Some(&[]), PORTAL);
+        assert_eq!(out[0].bucket, OverlapBucket::New, "{a}");
+        assert_eq!(out[1].bucket, OverlapBucket::NeedsReview, "{b}");
+        assert_eq!(out[1].duplicate_of, Some(1));
+        assert!(out[1].reasons[0].contains("前方一致"));
+    }
 }
 
 #[test]
@@ -643,6 +749,9 @@ fn 式として読まれうる値は先頭に印を付けて出す() {
     assert_eq!(guard_csv_value("-2"), "'-2");
     assert_eq!(guard_csv_value("@IMPORT"), "'@IMPORT");
     assert_eq!(guard_csv_value("\t=1"), "'\t=1");
+    for full in ["＝1", "＋1", "－1", "＠A"] {
+        assert_eq!(guard_csv_value(full), format!("'{full}"));
+    }
     // 先頭の空白は見て、中身は変えない
     assert_eq!(guard_csv_value("  =1"), "'  =1");
     // 安全な値はそのまま
@@ -764,8 +873,11 @@ fn 受け取った件数と配る案の合計が合う() {
     );
     // すべての行に理由が付いている
     assert!(response.rows.iter().all(|r| !r.reasons.is_empty()));
+    // 確かめ用の記録で照らしただけでは、取り込み用の CSV を作らない
+    assert_eq!(response.csv, "");
     // CSV には新しい行だけ
-    let body = &response.csv['\u{feff}'.len_utf8()..];
+    let csv = to_csv(&response.rows);
+    let body = &csv['\u{feff}'.len_utf8()..];
     assert_eq!(body.lines().count(), 1 + response.counts.new as usize);
     assert!(body.contains("テスト商事"));
     assert!(!body.contains("サンプル工業"));
@@ -791,12 +903,35 @@ fn 照らしていないときは新しい0件でcsvも空になる() {
     assert_eq!(response.counts.new, 0);
     assert_eq!(response.counts.needs_review, 1);
     assert_eq!(response.plan.total, 0);
-    let body = &response.csv['\u{feff}'.len_utf8()..];
-    assert_eq!(body.lines().count(), 1, "見出しだけ");
+    assert_eq!(response.csv, "");
     assert!(response
         .problems
         .iter()
         .any(|p| p.contains("照らしていません")));
+}
+
+#[test]
+fn 式として読まれる値のある行を知らせる() {
+    let data = csv(&[
+        "＝サンプル測量,東京都,03-0000-0001,あり",
+        "テスト商事,福岡県,092-000-0003,なし",
+    ]);
+    let response = build_response(
+        &data,
+        Some(&[]),
+        &AssignConfig::default(),
+        &limits(),
+        PORTAL,
+    )
+    .unwrap();
+    assert!(
+        response
+            .problems
+            .iter()
+            .any(|p| p.contains("式として読まれる") && p.contains("（1 行目）")),
+        "{:?}",
+        response.problems
+    );
 }
 
 #[test]

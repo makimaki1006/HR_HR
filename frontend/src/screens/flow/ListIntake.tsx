@@ -115,13 +115,13 @@ export function ListIntakeScreen() {
     <main className="li-screen">
       <h1>リストの受け取りと配る案</h1>
       <p className="li-note">
-        管理者だけの画面です。受け取ったリストを読み、HubSpot との重なりを外して、配る案と
-        取り込み用の CSV を作ります。HubSpot には何も書きません（取り込みは CSV を見て行います）。
+        管理者だけの画面です。受け取ったリストを読み、重なりを分けて、配る案を出します。
+        HubSpot には何も書きません。
       </p>
 
       <form className="li-form" onSubmit={(e) => void submit(e)}>
         <label className="li-field">
-          <span>受け取ったリスト（CSV）</span>
+          <span>受け取ったリスト（CSV・タブ区切り）</span>
           <input
             type="file"
             accept=".csv,.tsv,.txt"
@@ -166,8 +166,7 @@ export function ListIntakeScreen() {
 
           {response.hubspot_source === "none" ? (
             <p className="li-warning" role="alert">
-              HubSpot の会社・取引と照らしていません。全ての行が「判断が要る」になり、
-              取り込み用の CSV は空です。
+              HubSpot の会社・取引と照らしていません。全ての行が「判断が要る」になります。
             </p>
           ) : (
             <p className="li-warning">
@@ -249,7 +248,8 @@ export function ListIntakeScreen() {
             </p>
           ) : (
             <p className="li-note">
-              新しい行が無いため、CSV は見出しだけです（保存できません）。
+              本物の HubSpot と照らし終わるまで、取り込み用の CSV は作りません（確かめ用の記録は
+              HubSpot の一部かもしれず、そのまま取り込むと重複ができるためです）。
             </p>
           )}
           {downloadNote !== "" && <p className="li-note">{downloadNote}</p>}
@@ -293,7 +293,7 @@ export function ListIntakeScreen() {
           </div>
           {shown.hidden > 0 && (
             <p className="li-note">
-              絞り込んだ行のうち、ほか {shown.hidden} 件は表示していません（CSV には全部入っています）。
+              絞り込んだ行のうち、ほか {shown.hidden} 件は表示していません。
             </p>
           )}
           {shown.rows.length === 0 && <p className="li-note">該当する行がありません。</p>}

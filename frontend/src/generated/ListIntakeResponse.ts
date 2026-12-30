@@ -18,7 +18,7 @@ existing_count: number,
  */
 encoding: string, counts: IntakeCounts, rows: Array<ClassifiedRow>, plan: Plan, 
 /**
- * 取り込み用の CSV (新しい行だけ)
+ * 取り込み用の CSV (新しい行だけ)。本物の HubSpot と照らし終わるまで空 (D60)
  */
 csv: string, 
 /**
