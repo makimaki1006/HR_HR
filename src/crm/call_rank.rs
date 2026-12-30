@@ -408,15 +408,33 @@ fn mark_match(m: &Mark) -> Match {
     }
 }
 
-/// 発信ごとに、同じ担当者で時刻が最も近い未使用の印 (差は `window_ms` 以内) を 1 つだけ当てる。
-/// 印 1 つは 1 本の発信にしか使わない。戻り値は `dials` と同じ長さ。
+/// 発信と接触の印を突き合わせる。戻り値は `dials` と同じ長さ。
 ///
-/// 担当者の食い違い ([`Match::OwnerMismatch`]) は、同じ担当者の印が当たらなかった発信のうち、
-/// **ほかの担当者の印で、その担当者のどの発信にも当たらずに残ったもの**が近くにあるときだけにする。
-/// そのために、まず全部の発信に同じ担当者の印を当て (1 回目)、残った印だけを 2 回目で見る。
-/// ほかの人がその時刻にかけた電話の印 (その人の発信に当たる印) は数えない。同じ担当者の使い済みの印も数えない。
-/// 食い違いの印も 1 つは 1 本にだけ当てる。
+/// - **同じ人・同じ時刻の行は 1 本の電話**としてまとめ (1 本が複数の取引に結ぶとき)、結果をその行全部に写す
+/// - 同じ担当者の (電話, 印) の組を**時刻の差が小さい順**に決める。印 1 つは 1 本の電話にだけ当てる
+///   (古い順に決めると、不在の電話がすぐ後のつながった電話の印を取ってしまう)
+/// - `dials` には、表に入れるかを選ぶ**前の**発信を全部渡す (外す電話の印を、そばの別の電話が取らないように)
+/// - 担当者の食い違い ([`Match::OwnerMismatch`]) は、同じ担当者の印が当たらなかった電話のうち、
+///   ほかの担当者の印で、その人のどの電話にも当たらずに残ったものが近くにあるときだけ (これも差の小さい順に 1 対 1)
 pub fn classify(dials: &[Dial], marks: &[Mark], window_ms: i64) -> Vec<Match> {
+    // 1 本の電話 (同じ人・同じ時刻) にまとめる
+    let mut index: HashMap<(&str, i64), usize> = HashMap::new();
+    let mut calls: Vec<(&str, i64)> = Vec::new();
+    let call_of: Vec<usize> = dials
+        .iter()
+        .map(|d| {
+            *index.entry((d.owner.as_str(), d.at_ms)).or_insert_with(|| {
+                calls.push((d.owner.as_str(), d.at_ms));
+                calls.len() - 1
+            })
+        })
+        .collect();
+    let by_call = match_calls(&calls, marks, window_ms);
+    call_of.into_iter().map(|c| by_call[c]).collect()
+}
+
+/// 電話 (担当者, 時刻) ごとの結果。[`classify`] の本体
+fn match_calls(calls: &[(&str, i64)], marks: &[Mark], window_ms: i64) -> Vec<Match> {
     let mut by_owner: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, m) in marks.iter().enumerate() {
         by_owner.entry(m.owner.as_str()).or_default().push(i);
@@ -424,83 +442,62 @@ pub fn classify(dials: &[Dial], marks: &[Mark], window_ms: i64) -> Vec<Match> {
     for v in by_owner.values_mut() {
         v.sort_by_key(|&i| marks[i].at_ms);
     }
-    let mut used = vec![false; marks.len()];
-    let mut order: Vec<usize> = (0..dials.len()).collect();
-    order.sort_by(|&a, &b| {
-        dials[a]
-            .owner
-            .cmp(&dials[b].owner)
-            .then(dials[a].at_ms.cmp(&dials[b].at_ms))
-    });
-    let mut out = vec![Match::NoContact; dials.len()];
-    let mut matched = vec![false; dials.len()];
-    // 1 回目: 同じ担当者の印
-    for &di in &order {
-        let d = &dials[di];
-        let Some(cands) = by_owner.get(d.owner.as_str()) else {
+    // (差, 電話の時刻, 印の時刻, 電話, 印) の順に決める (同じ差なら古い電話・古い印から。並びは決まる)
+    let mut pairs: Vec<(i64, i64, i64, usize, usize)> = Vec::new();
+    for (ci, (owner, at)) in calls.iter().enumerate() {
+        let Some(cands) = by_owner.get(owner) else {
             continue;
         };
-        if let Some(mi) = nearest_unused(cands, marks, &used, d.at_ms, window_ms) {
-            used[mi] = true;
-            matched[di] = true;
-            out[di] = mark_match(&marks[mi]);
-        }
-    }
-    // 2 回目: 同じ担当者の印が当たらなかった発信に、ほかの担当者の残った印が近くにあれば食い違い
-    let mut others: Vec<usize> = (0..marks.len()).filter(|&i| !used[i]).collect();
-    others.sort_by_key(|&i| marks[i].at_ms);
-    let mut by_time: Vec<usize> = order.iter().copied().filter(|&di| !matched[di]).collect();
-    by_time.sort_by_key(|&di| dials[di].at_ms);
-    for di in by_time {
-        let at = dials[di].at_ms;
-        let owner = dials[di].owner.as_str();
-        let lo = others.partition_point(|&i| marks[i].at_ms < at - window_ms);
-        let mut best: Option<(i64, usize)> = None;
-        for &mi in &others[lo..] {
+        let lo = cands.partition_point(|&i| marks[i].at_ms < at - window_ms);
+        for &mi in &cands[lo..] {
             let m = &marks[mi];
             if m.at_ms > at + window_ms {
                 break;
             }
-            if used[mi] || m.owner == owner {
-                continue;
-            }
-            let diff = (m.at_ms - at).abs();
-            if best.is_none_or(|(b, _)| diff < b) {
-                best = Some((diff, mi));
-            }
-        }
-        if let Some((_, mi)) = best {
-            used[mi] = true;
-            out[di] = Match::OwnerMismatch;
+            pairs.push(((m.at_ms - at).abs(), *at, m.at_ms, ci, mi));
         }
     }
-    out
-}
-
-/// 時刻の昇順に並んだ印の番号 `cands` から、`at` に最も近い未使用の印 (差は `window_ms` 以内)
-fn nearest_unused(
-    cands: &[usize],
-    marks: &[Mark],
-    used: &[bool],
-    at: i64,
-    window_ms: i64,
-) -> Option<usize> {
-    let lo = cands.partition_point(|&i| marks[i].at_ms < at - window_ms);
-    let mut best: Option<(i64, usize)> = None;
-    for &mi in &cands[lo..] {
-        let m = &marks[mi];
-        if m.at_ms > at + window_ms {
-            break;
-        }
-        if used[mi] {
+    pairs.sort_unstable();
+    let mut out = vec![Match::NoContact; calls.len()];
+    let mut call_done = vec![false; calls.len()];
+    let mut used = vec![false; marks.len()];
+    for (_, _, _, ci, mi) in pairs {
+        if call_done[ci] || used[mi] {
             continue;
         }
-        let diff = (m.at_ms - at).abs();
-        if best.is_none_or(|(b, _)| diff < b) {
-            best = Some((diff, mi));
+        call_done[ci] = true;
+        used[mi] = true;
+        out[ci] = mark_match(&marks[mi]);
+    }
+    // 2 回目: 同じ担当者の印が当たらなかった電話と、ほかの担当者の残った印
+    let mut left: Vec<usize> = (0..marks.len()).filter(|&i| !used[i]).collect();
+    left.sort_by_key(|&i| marks[i].at_ms);
+    let mut pairs: Vec<(i64, i64, i64, usize, usize)> = Vec::new();
+    for (ci, (owner, at)) in calls.iter().enumerate() {
+        if call_done[ci] {
+            continue;
+        }
+        let lo = left.partition_point(|&i| marks[i].at_ms < at - window_ms);
+        for &mi in &left[lo..] {
+            let m = &marks[mi];
+            if m.at_ms > at + window_ms {
+                break;
+            }
+            if m.owner != *owner {
+                pairs.push(((m.at_ms - at).abs(), *at, m.at_ms, ci, mi));
+            }
         }
     }
-    best.map(|(_, mi)| mi)
+    pairs.sort_unstable();
+    for (_, _, _, ci, mi) in pairs {
+        if call_done[ci] || used[mi] {
+            continue;
+        }
+        call_done[ci] = true;
+        used[mi] = true;
+        out[ci] = Match::OwnerMismatch;
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -996,7 +993,11 @@ async fn read_calls(
     Ok(out)
 }
 
-/// 1 日分の発信を読み、取引に結び付ける (1 本が複数の取引に紐づくときは、その取引の数だけ作る)
+/// 取引に結び付かない電話の取引 ID (HubSpot の ID は 1 から)
+const NO_DEAL: u64 = 0;
+
+/// 1 日分の発信を読み、取引に結び付ける (1 本が複数の取引に紐づくときは、その取引の数だけ作る。
+/// 取引に結び付かない電話は [`NO_DEAL`] で 1 行)
 async fn read_day(client: &HubSpotClient, day: NaiveDate) -> Result<Vec<Dial>, HubSpotError> {
     let (a, b) = day_ms(day);
     let mut calls = read_calls(client, a, b).await?;
@@ -1028,6 +1029,10 @@ async fn read_day(client: &HubSpotClient, day: NaiveDate) -> Result<Vec<Dial>, H
             .filter_map(|d| d.parse::<u64>().ok())
             .collect();
         sorted.sort_unstable();
+        // 取引に結び付かない電話も残す (表には入らないが、その電話の印をそばの別の電話が取らないように)
+        if sorted.is_empty() {
+            sorted.push(NO_DEAL);
+        }
         for deal in sorted {
             out.push(Dial {
                 owner: owner.clone(),
@@ -1317,7 +1322,11 @@ async fn build(
     for day in missing {
         match read_day(&bg, day).await {
             Ok(dials) => {
-                let deals: Vec<u64> = dials.iter().map(|d| d.deal).collect();
+                let deals: Vec<u64> = dials
+                    .iter()
+                    .map(|d| d.deal)
+                    .filter(|d| *d != NO_DEAL)
+                    .collect();
                 if let Err(e) = ensure_deal_info(&bg, cfg, &deals).await {
                     tracing::warn!(
                         error_kind = e.error_kind(),
@@ -1352,13 +1361,22 @@ async fn build(
     let first_mark = first_mark_day(&marks);
     // ここからは await しない (取引の情報のロックを持ったまま表を作る)
     let deals = st.deals.lock().expect("call rank deals");
+    // 印は、表に入れる発信を選ぶ前の発信ぜんぶに当てる (外す電話の印を、そばの別の電話が取らないように)
+    let matched: HashMap<(&str, i64, u64), Match> = all
+        .iter()
+        .zip(classify(&all, &marks, CALLER_WINDOW_MS))
+        .map(|(d, m)| ((d.owner.as_str(), d.at_ms, d.deal), m))
+        .collect();
     let (dials, before_marks, repeats) = select_dials(&all, &deals, &owners, first_mark);
-    let matches = classify(&dials, &marks, CALLER_WINDOW_MS);
     let mut table = Table::default();
     let mut kept = Tally::default();
     let mut owner_mismatch = 0u32;
     let mut observed = Vec::new();
-    for (d, m) in dials.iter().zip(matches) {
+    for d in &dials {
+        let m = matched
+            .get(&(d.owner.as_str(), d.at_ms, d.deal))
+            .copied()
+            .unwrap_or(Match::NoContact);
         if m == Match::OutOfScope {
             continue;
         }
@@ -1398,6 +1416,18 @@ async fn build(
     })
 }
 
+/// 作った表を使ってよいか。表に入った発信が 0 本なら作れなかった扱いにする
+/// (前の表を残す。前の表も無ければ、架電一覧は「まだ用意できていない」と出す)。
+/// 印がまだ無い・読めた発信が無いときに、空の表で「できた」とすると、点の無い行が何も知らせずに元の順で並ぶ
+fn usable(kept: Tally, marks: usize, before_marks: u32) -> Result<(), String> {
+    if kept.dials == 0 {
+        return Err(format!(
+            "表に入る発信が 0 本でした (印 {marks} 件・印より前で外した発信 {before_marks} 本)。前の表を使い続けます"
+        ));
+    }
+    Ok(())
+}
+
 /// 表を作り直してプロセス内に置く
 pub async fn rebuild(
     client: &HubSpotClient,
@@ -1419,6 +1449,7 @@ pub async fn rebuild(
         *loading = false;
     }
     let o = result?;
+    usable(o.kept, o.marks, o.before_marks)?;
     *st.built.lock().expect("call rank built") = Some(Arc::new(Built {
         table: o.table,
         built_at: Utc::now(),
@@ -1863,6 +1894,61 @@ mod tests {
             classify(&two, &marks, 180_000),
             vec![Match::OwnerMismatch, Match::NoContact]
         );
+    }
+
+    /// レビュー PR765 (3 回目) の再現 1: 不在の電話が、すぐ後のつながった電話の印を取らない
+    #[test]
+    fn 不在の電話はすぐ後のつながった電話の印を取らない() {
+        // 同じ人。取引 1 に 0 秒 (不在)、取引 2 に 90 秒 (つながった。印は 90 秒)
+        let dials = vec![dial("o1", 1_000_000, 1), dial("o1", 1_090_000, 2)];
+        let marks = vec![mark("o1", 1_090_000, "judged", Some(true))];
+        assert_eq!(
+            classify(&dials, &marks, 180_000),
+            vec![Match::NoContact, Match::Contact]
+        );
+    }
+
+    /// レビュー PR765 (3 回目) の再現 2: 1 本の電話が 2 つの取引に結ぶときは、両方に同じ印
+    #[test]
+    fn 一本の電話が二つの取引に結ぶときは両方に同じ印() {
+        let dials = vec![dial("o1", 1_000_000, 1), dial("o1", 1_000_000, 2)];
+        let marks = vec![mark("o1", 1_000_000, "judged", Some(true))];
+        assert_eq!(
+            classify(&dials, &marks, 180_000),
+            vec![Match::Contact, Match::Contact]
+        );
+        // 食い違いも、同じ 1 本の電話の行には同じ結果
+        let marks = vec![mark("o2", 1_000_000, "judged", Some(true))];
+        assert_eq!(
+            classify(&dials, &marks, 180_000),
+            vec![Match::OwnerMismatch, Match::OwnerMismatch]
+        );
+    }
+
+    /// 表に入れない電話 (取引に結び付かない電話など) の印を、そばの別の担当者の電話が食い違いとして取らない
+    #[test]
+    fn 外す電話の印もその電話に当てる() {
+        let dials = vec![dial("o1", 1_000_000, NO_DEAL), dial("o2", 1_000_000, 5)];
+        let marks = vec![mark("o1", 1_000_000, "judged", Some(true))];
+        assert_eq!(
+            classify(&dials, &marks, 180_000),
+            vec![Match::Contact, Match::NoContact]
+        );
+    }
+
+    /// レビュー PR765 (3 回目) の再現 3: 印が 1 つも無く、表に入る発信が 0 本なら、作れなかった扱い
+    #[test]
+    fn 表に入る発信が0本なら作れなかった扱い() {
+        assert!(usable(Tally::default(), 0, 4).is_err());
+        assert!(usable(
+            Tally {
+                dials: 1,
+                contacts: 0
+            },
+            3,
+            0
+        )
+        .is_ok());
     }
 
     #[test]
