@@ -9,6 +9,7 @@
 //! - 応答の型 ([`FlowTasksResponse`] / [`FlowTask`]) はこのファイル。画面 (`/app/flow`) はこれだけを頼りに作る
 //!
 //! - [`read`]: HubSpot の Search (読むだけ)、[`worker`]: 背景の周回と今の一覧、[`routes`]: API
+//! - [`members`]: 件数だけの行に入っている取引 (開いたときだけ読む)
 //! - [`watch`]・[`heartbeat`]: 土台の止まりの見張り (2-14) と、GAS の心拍の口
 //!
 //! - [`drafts`]: 「やること」に添える下書きの共通の口、[`actions`]: 一度だけの記録、[`records`]: HR_HR 側の記録、
@@ -25,6 +26,7 @@ pub mod feeds;
 pub mod heartbeat;
 pub mod list_intake;
 pub mod maekaku;
+pub mod members;
 pub mod order;
 pub mod read;
 pub mod records;
@@ -141,6 +143,7 @@ pub struct FlowTask {
 #[cfg(test)]
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     FlowTasksResponse::export_all(cfg).expect("FlowTasksResponse");
+    members::FlowMembersResponse::export_all(cfg).expect("FlowMembersResponse");
     drafts::export_ts(cfg);
     watch::WatchResponse::export_all(cfg).expect("WatchResponse");
     deal_records::FlowDealRecords::export_all(cfg).expect("FlowDealRecords");

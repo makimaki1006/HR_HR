@@ -76,3 +76,13 @@ export const draftViews: Record<string, View> = {
   // 6-6 通しの試験の切れ目
   meeting_confirm: view(() => import("./MeetingConfirm")),
 };
+
+/** 押す所を、下書きの上にも出す部品（下まで送らずに押せるように）。 */
+export const draftTops: Record<string, View> = {
+  prepublish_check: view(() =>
+    import("./PrepublishCheck").then((m) => ({ default: m.PrepublishTop })),
+  ),
+  meeting_confirm: view(() =>
+    import("./MeetingConfirm").then((m) => ({ default: m.ConfirmRecord })),
+  ),
+};

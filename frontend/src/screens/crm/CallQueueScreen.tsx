@@ -363,7 +363,12 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   // 「次回日が来たものだけ」は今日で決まるので、日付が変わったら一覧も取り直す
   const { state: rawState, loadMore, reload } = useCallQueue(filters, mode, fetcher ?? (winback ? winbackFetch : undefined), filters.due === 'today' || groupsOf(filters).some(g => g.some(c => ['TODAY', 'BEFORE_TODAY', 'THIS_MONTH', 'LAST_N_DAYS', 'NEXT_N_DAYS'].includes(c.operator))) ? today : '');
   // 選んだ案件。モードを切り替えたら選び直す (実データの ID と架空の ID を取り違えない)
-  const [selection, setSelection] = useState<{ id: string; mode: QueueMode } | null>(null);
+  // `?deal=取引ID` (「やること」からの入口) は、一覧に無くてもその取引を開いておく
+  const [linked] = useState(() => {
+    const id = new URLSearchParams(search).get('deal');
+    return !winback && id !== null && /^\d{1,20}$/.test(id) ? { id, mode } : null;
+  });
+  const [selection, setSelection] = useState<{ id: string; mode: QueueMode } | null>(linked);
   const selectedId = selection !== null && selection.mode === mode ? selection.id : null;
   // 保存して条件から外れた案件。条件・モードを変えたら空に戻す (別の条件では合うかもしれない)。
   // 選んでいる行は、別の行を選ぶまで残す (編集の途中で消えない)。記録して次へは次の行を選ぶので、すぐ消える
@@ -375,7 +380,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   const droppedCount = [...dropped].filter(id => id !== selectedId).length;
   const leavingId = selectedId !== null && dropped.has(selectedId) ? selectedId : null;
   // 詳細を読む案件。クリックはすぐ、矢印キーは少し待ってから (selection と違う間は古い詳細を出さない)
-  const [detailSel, setDetailSel] = useState<{ id: string; mode: QueueMode } | null>(null);
+  const [detailSel, setDetailSel] = useState<{ id: string; mode: QueueMode } | null>(linked);
   const detailId = detailSel !== null && detailSel.mode === mode ? detailSel.id : null;
   const keyTimer = useRef<number | null>(null);
   // パネルの配置 (このブラウザに残す。変えても HubSpot は呼ばない)
@@ -606,11 +611,13 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
     return () => { window.clearTimeout(t); };
   }, [qDraft]);
 
-  // 条件を URL に残す (再読み込みで復元)。履歴は増やさない
+  // 条件を URL に残す (再読み込みで復元)。履歴は増やさない。
+  // 「やること」から開いた取引は、ほかの取引を選ぶまで残す (保存するビューの条件には入れない)
+  const linkedOpen = linked !== null && selectedId === linked.id ? `deal=${linked.id}` : '';
   useEffect(() => {
     if (initialSearch !== undefined || winback) return;
-    try { window.history.replaceState(null, '', viewSearch(currentQuery, selectedViewId(search), mode === 'fixture') || window.location.pathname); } catch { /* URL を書けない環境では何もしない */ }
-  }, [currentQuery, search, mode, initialSearch, winback]);
+    try { window.history.replaceState(null, '', viewSearch([currentQuery, linkedOpen].filter(Boolean).join('&'), selectedViewId(search), mode === 'fixture') || window.location.pathname); } catch { /* URL を書けない環境では何もしない */ }
+  }, [currentQuery, linkedOpen, search, mode, initialSearch, winback]);
 
   // 「条件をクリア」はパイプラインを残す (選んだパイプラインの中で条件だけ戻す)
   const hasConditions = useMemo(() => filtersKey(filters) !== filtersKey({ ...DEFAULT_FILTERS, pipeline: filters.pipeline }), [filters]);

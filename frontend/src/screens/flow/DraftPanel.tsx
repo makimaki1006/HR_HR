@@ -5,13 +5,14 @@ import { apiGet, apiPost, apiPut, ApiHttpError, type ApiError, type ApiResult } 
 import type { FlowActRequest } from "../../generated/FlowActRequest";
 import type { FlowActResponse } from "../../generated/FlowActResponse";
 import type { FlowDraft } from "../../generated/FlowDraft";
+import type { FlowDraftGroup } from "../../generated/FlowDraftGroup";
 import type { FlowDraftResponse } from "../../generated/FlowDraftResponse";
 import type { FlowSettleRequest } from "../../generated/FlowSettleRequest";
 import type { FlowTask } from "../../generated/FlowTask";
 import { formatDateTimeJst } from "../job-copy/format";
 import { DraftCard, hasContent, OWNER_ONLY, type DraftViewProps } from "./draftParts";
 import "./drafts.css";
-import { draftViews } from "./drafts";
+import { draftTops, draftViews } from "./drafts";
 
 /** 下書きは HubSpot を何回か読むので、普通の画面より長く待つ。 */
 const BUILD_TIMEOUT_MS = 60_000;
@@ -123,6 +124,15 @@ function Panel({ task }: { task: FlowTask }) {
   }
 
   const shown = (data?.groups ?? []).filter(hasContent);
+  const propsOf = (group: FlowDraftGroup, response: FlowDraftResponse): DraftViewProps => ({
+    task,
+    group,
+    response,
+    busy,
+    act: (draft, choice) => act(group.drafter, draft, choice),
+    saveRecord,
+    settle: (draftId, done, result) => settle(group.drafter, draftId, done, result),
+  });
   return (
     <div className="flow-draft-panel">
       {error !== null && <p role="alert">{error}</p>}
@@ -137,15 +147,15 @@ function Panel({ task }: { task: FlowTask }) {
           ))}
           {shown.length === 0 && <p>このやることに下書きはありません。</p>}
           {shown.map((group) => {
-            const props: DraftViewProps = {
-              task,
-              group,
-              response: data,
-              busy,
-              act: (draft, choice) => act(group.drafter, draft, choice),
-              saveRecord,
-              settle: (draftId, done, result) => settle(group.drafter, draftId, done, result),
-            };
+            const Top = draftTops[group.drafter];
+            return Top === undefined || group.error !== null || group.drafts.length === 0 ? null : (
+              <Suspense key={group.drafter} fallback={null}>
+                <Top {...propsOf(group, data)} />
+              </Suspense>
+            );
+          })}
+          {shown.map((group) => {
+            const props = propsOf(group, data);
             const View = draftViews[group.drafter];
             return (
               <section key={group.drafter} aria-label={group.label}>

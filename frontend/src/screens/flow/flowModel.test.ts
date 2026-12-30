@@ -2,17 +2,21 @@ import { describe, expect, it } from "vitest";
 import { buildFixtureResponse, FIXTURE_ROWS } from "./fixture";
 import {
   STAGES,
+  arrangeTasks,
   assigneeState,
   bucketOf,
   compareTasks,
   foldTasks,
   groupCarried,
   groupTasks,
+  hasMembers,
   isOverdue,
   junctionRank,
   stageOf,
   summarize,
+  taskAppUrl,
   unassignedOnly,
+  unconfirmedKinds,
 } from "./flowModel";
 import type { FlowTask } from "../../generated/FlowTask";
 
@@ -334,5 +338,64 @@ describe("foldTasks", () => {
     const past = Array.from({ length: 6 }, (_, i) => apo(i, i === 5 ? "2027-01-08" : "2026-12-28"));
     const [line] = foldTasks(past, TODAY_);
     expect(line?.kind === "fold" && line.fold.nextMeeting).toBe("2027-01-08");
+  });
+});
+
+describe("arrangeTasks", () => {
+  it("期限切れと今日の分を一番上に 1 つにまとめ、残りは工程の順。1 件も落とさない", () => {
+    const { tasks } = buildFixtureResponse(TODAY);
+    const groups = arrangeTasks(tasks, TODAY);
+    expect(groups.map((g) => g.label)).toEqual([
+      "期限切れと今日の分",
+      "引き継ぎ",
+      "継続",
+      "再契約",
+      "そのほか",
+    ]);
+    const [now, ...later] = groups;
+    expect(now?.tasks.map((t) => bucketOf(t, TODAY))).toEqual([
+      ...Array<string>(3).fill("overdue"),
+      ...Array<string>(3).fill("today"),
+    ]);
+    expect(later.every((g) => g.overdue === 0 && g.today === 0)).toBe(true);
+    expect(groups.reduce((sum, g) => sum + g.tasks.length, 0)).toBe(tasks.length);
+  });
+});
+
+describe("行の開き先", () => {
+  it("件数だけの行は、担当ごとの行と預かりの行だけ", () => {
+    const count = (key: string) => hasMembers(task({ junction: "J04", key, count: 3 }));
+    expect([count("J04:owner:101"), count("J03:holding:101:before")]).toEqual([true, true]);
+    expect(count("J03c:x")).toBe(false);
+    expect(hasMembers(task({ junction: "J04", key: "J04:owner:101", count: null }))).toBe(false);
+  });
+
+  it("CRM の入口だけの行は、取引が 1 件に決まればその取引を開く", () => {
+    const url = (over: Partial<FlowTask>) => taskAppUrl(task({ junction: "J07", ...over }));
+    expect(url({ app_url: "/app/crm", object_id: "12" })).toBe("/app/crm?deal=12");
+    expect(url({ app_url: "/app/crm", object_id: "" })).toBe("/app/crm");
+    expect(url({ app_url: "/app/job-copy?deal=12", object_id: "12" })).toBe("/app/job-copy?deal=12");
+    expect(url({ app_url: null, object_id: "12" })).toBeNull();
+  });
+});
+
+describe("まだ確かめられていないものの種類", () => {
+  const kinds = (problems: string[], unread_rules = 0) => unconfirmedKinds({ problems, unread_rules });
+  it("見出しごとに 1 つと数え、読めたうえでの注意は数えない", () => {
+    expect(kinds([])).toBe(0);
+    expect(
+      kinds([
+        "「甲」: まだ確かめていません（この決まりのやることは出していません）",
+        "「甲」: 件数が多く、読み取りの上限で途中までしか数えていません",
+        "「乙」: 45 日を過ぎた応募の件数はまだ確かめられていません（やることには出していません）",
+        "「丙」: 90 日より前から止まっている取引が 5 件あります（やることには出していません。12/31 07:00時点、目安）",
+        "「丁」: 前から残っている 7 日を過ぎた応募が 5 件あります（やることには出していません。12/31 07:00時点）",
+        "「済み」の印をまだ読めていません（前に済みにした行が出ていることがあります）",
+      ]),
+    ).toBe(2);
+  });
+  it("知らない書き方の注意と、注意書きに出ない読めていない決まりも数える", () => {
+    expect(kinds(["架空の知らない注意"])).toBe(1);
+    expect(kinds([], 3)).toBe(3);
   });
 });

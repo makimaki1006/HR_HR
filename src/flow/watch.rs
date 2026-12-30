@@ -505,10 +505,7 @@ pub fn heartbeat_rows(
             WatchState::NotConfigured,
             None,
             None,
-            format!(
-                "{} が無いので見張っていません（GAS に心拍の 1 行を足してから）",
-                super::heartbeat::ENV_NAMES
-            ),
+            "見張る名前が設定されていません（GAS に心拍の 1 行を足してから設定します）".into(),
         )];
     }
     cfg.heartbeats
@@ -600,7 +597,7 @@ pub fn mac_row(
             WatchState::NotConfigured,
             None,
             None,
-            format!("{ENV_MAC_SHEET}・{ENV_MAC_RANGE} が無いので見張っていません"),
+            "見るシートが設定されていないので、見張っていません".into(),
         );
     };
     match read {
@@ -818,9 +815,9 @@ pub fn github_rows(
     };
     let Some(g) = cfg.github.as_ref() else {
         let note = if cfg.github_no_repos {
-            format!("{ENV_GITHUB_REPOS} が無いので見張っていません")
+            "見るリポジトリが設定されていないので、見張っていません".into()
         } else {
-            format!("{ENV_GITHUB_TOKEN} が無いので見張っていません")
+            "GitHub を読む鍵が設定されていないので、見張っていません".into()
         };
         return vec![row(
             "ワークフロー".into(),
