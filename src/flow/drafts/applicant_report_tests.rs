@@ -55,6 +55,7 @@ fn tasks(now: &str, d: &UnreportedDeal) -> Vec<FlowTask> {
         portal_id: "1234",
         done: &Default::default(),
         default_lookback_days: 90,
+        go_live: None,
     };
     detect(rule, &[record(d).unwrap()], &ctx).tasks
 }

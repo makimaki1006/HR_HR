@@ -219,6 +219,12 @@ pub enum Condition {
     NotAfterStart { property: String },
     /// 同じ会社に、始まりの元の日 (解約) より後に作られた取引が無い。読み取り側が調べて渡す
     NoNewerCompanyDeal,
+    /// 日時の項目が始まり以降 (空は成り立たない)。日付型の項目は日で比べる。
+    /// 例: 商談の日に、取引にメモなどの活動が付いた (`notes_last_updated`)
+    AfterStart { property: String },
+    /// この取引に関連する取引に、計上のパイプラインの取引が無い。読み取り側が調べて渡す
+    /// (調べられなかった取引は成り立たないとみなし、出さない)
+    NoBookingDeal,
     /// 担当者を選ぶ項目の人が、HubSpot のこのチームのどれかにいる
     OwnerInTeam {
         property: String,
@@ -240,10 +246,12 @@ impl Condition {
             | Condition::SameAs { property, .. }
             | Condition::DateNotPassed { property, .. }
             | Condition::NotAfterStart { property }
+            | Condition::AfterStart { property }
             | Condition::OwnerInTeam { property, .. } => Some(property),
-            Condition::NoNewerCompanyDeal | Condition::AnyOf { .. } | Condition::NoneOf { .. } => {
-                None
-            }
+            Condition::NoNewerCompanyDeal
+            | Condition::NoBookingDeal
+            | Condition::AnyOf { .. }
+            | Condition::NoneOf { .. } => None,
         }
     }
 
@@ -501,6 +509,14 @@ pub struct Rule {
     /// この決まりを読み直す間隔 (分)。無ければ周回ごと。重い集計の読み取りを間引く
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_minutes: Option<u32>,
+    /// 1 日 1 回、日本時間のこの時刻 (`HH:MM`) を過ぎた最初の周回で読む (起動して一度も読んでいなければすぐ読む)。
+    /// 期限が営業日で数える決まりの検索を朝に寄せる。`refresh_minutes` とは一緒に書けない
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_daily_at: Option<String>,
+    /// この HR_HR 側の記録 (`record:...`、取引に 1 つの種類) が入った取引には出さない。
+    /// 記録を読めないときは今までどおり出す (例: 申込書を送った日の記録が入ったら J10 を消して J10c に移す)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hide_when_recorded: Option<String>,
     /// 案件管理・CRM のページ (`/app/` で始める。`{id}` を取引・応募の ID に置き換える)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_url: Option<String>,
@@ -511,6 +527,13 @@ pub struct Rule {
 }
 
 impl Rule {
+    /// `read_daily_at` の時刻 (書いていない・形が違えば None)
+    pub fn daily_read_time(&self) -> Option<chrono::NaiveTime> {
+        self.read_daily_at
+            .as_deref()
+            .and_then(|t| chrono::NaiveTime::parse_from_str(t.trim(), "%H:%M").ok())
+    }
+
     /// 担当がユニット長の決まりか (ユニットごとに 1 つ出す)
     pub fn for_unit_leads(&self) -> bool {
         self.assignee
@@ -754,6 +777,27 @@ impl Rule {
         if let Some(n) = self.refresh_minutes {
             if !(5..=1440).contains(&n) {
                 e.push(p("refresh_minutes は 5〜1440 分にしてください".into()));
+            }
+        }
+        if let Some(x) = &self.hide_when_recorded {
+            let ok = x
+                .strip_prefix(super::records::PREFIX)
+                .and_then(super::records::kind)
+                .is_some_and(|k| !k.per_listing);
+            if !ok || self.object != ObjectKind::Deal {
+                e.push(p(format!(
+                    "hide_when_recorded「{x}」は、取引に 1 つの record: の記録で書いてください"
+                )));
+            }
+        }
+        if let Some(t) = &self.read_daily_at {
+            if self.daily_read_time().is_none() {
+                e.push(p(format!("read_daily_at「{t}」は HH:MM で書いてください")));
+            }
+            if self.refresh_minutes.is_some() {
+                e.push(p(
+                    "read_daily_at と refresh_minutes は一緒に書けません".into()
+                ));
             }
         }
         if self.due.business_days > 60 {
