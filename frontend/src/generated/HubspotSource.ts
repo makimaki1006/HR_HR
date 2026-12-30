@@ -3,4 +3,4 @@
 /**
  * 照合したデータの出どころ。
  */
-export type HubspotSource = "none" | "request";
+export type HubspotSource = "none" | "request" | "hubspot";

@@ -72,6 +72,11 @@
   cursor: not-allowed;
 }
 
+.li-screen button.li-sub {
+  background: #fff;
+  color: #1e3a5f;
+}
+
 .li-error {
   margin-top: 16px;
   border: 1px solid #b91c1c;
