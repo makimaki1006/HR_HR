@@ -211,6 +211,13 @@ pub struct Candidate {
     pub note: String,
 }
 
+impl Candidate {
+    /// 名前 (法人格と拠点名を除いて同じ)・請求先コード・請求書番号のどれかで結び付いているか
+    fn linked(&self) -> bool {
+        self.name_exact || self.billing_code_matches || self.invoice_matches
+    }
+}
+
 /// 当てた金額。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Allocation {
@@ -298,6 +305,17 @@ impl MatchReport {
     pub fn deposit_state(&self, read_until: Option<NaiveDate>) -> DepositState {
         let mut pending: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut unmatched: Vec<String> = Vec::new();
+        let add = |m: &mut BTreeMap<String, Vec<String>>, deal: &str, deposit: &str| {
+            let v = m.entry(deal.to_string()).or_default();
+            if !v.iter().any(|x| x == deposit) {
+                v.push(deposit.to_string());
+            }
+        };
+        for u in &self.unpaid {
+            for id in &u.pending_deposit_ids {
+                add(&mut pending, &u.deal_id, id);
+            }
+        }
         for res in &self.results {
             // 出金など 0 円以下の行は入金ではない（これで全部の催促が止まらないように）
             if res.deposit_amount <= 0 {
@@ -306,16 +324,13 @@ impl MatchReport {
             match res.verdict {
                 Verdict::Matched => {}
                 Verdict::Review => {
-                    if res.candidates.is_empty() {
-                        // どの請求の候補か特定できていない入金も、「当たらない入金」として扱う
+                    // 名前・請求先コード・請求書番号のどれでも結び付かない入金 (金額がたまたま合う・名前が少し似ているだけ) は、
+                    // 候補に出ていない会社の入金かもしれないので、「当たらない入金」にも数える
+                    if !res.candidates.iter().any(Candidate::linked) {
                         unmatched.push(res.deposit_id.clone());
-                    } else {
-                        for c in &res.candidates {
-                            let v = pending.entry(c.deal_id.clone()).or_default();
-                            if !v.contains(&res.deposit_id) {
-                                v.push(res.deposit_id.clone());
-                            }
-                        }
+                    }
+                    for c in &res.candidates {
+                        add(&mut pending, &c.deal_id, &res.deposit_id);
                     }
                 }
                 Verdict::Unmatched => unmatched.push(res.deposit_id.clone()),
@@ -746,7 +761,9 @@ pub fn match_deposits(
                 && !exhausted_recs.contains(ri)
                 && sols[0]
                     .iter()
-                    .all(|di| claims.get(di).copied().unwrap_or(0) == 1);
+                    .all(|di| claims.get(di).copied().unwrap_or(0) == 1)
+                // 組の入金が、ほかの請求の支払いとも読めるなら決めない
+                && !fits_elsewhere(&sols[0], *ri, &deps, &recs, max_combination, settings);
             if !unique {
                 for sol in sols {
                     for &di in sol {
@@ -786,7 +803,7 @@ pub fn match_deposits(
             res.verdict = Verdict::Review;
             res.kind = MatchKind::MultipleCandidates;
             res.notes.push(
-                "分割入金として合計が合う組が複数あるか、探索の上限で確かめ切れませんでした。1 つには決めません"
+                "分割入金として合計が合いますが、ほかの組・ほかの請求の支払いとも読めるか、探索の上限で確かめ切れませんでした。1 つには決めません"
                     .to_string(),
             );
         }
@@ -809,6 +826,49 @@ pub fn match_deposits(
             let v = pending.entry(c.deal_id.clone()).or_default();
             if !v.contains(&res.deposit_id) {
                 v.push(res.deposit_id.clone());
+            }
+        }
+    }
+
+    // まだ決まっていない入金 (要確認・合わない)
+    let floating: Vec<(usize, Yen)> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.verdict != Verdict::Matched && r.deposit_amount > 0)
+        .map(|(i, r)| (i, r.deposit_amount))
+        .collect();
+    for r in recs.iter().filter(|r| r.remaining > 0) {
+        let mut ids: Vec<usize> = Vec::new();
+        if !readable(r) {
+            // 振込の名義 (カナ) と照らせない会社は、決まっていない入金のどれもこの会社の支払いかもしれない。
+            // 名前だけで「合った」にした同じ額の入金も、同じ読みのこの会社のものかもしれない
+            ids.extend(floating.iter().map(|(i, _)| *i));
+            ids.extend(results.iter().enumerate().filter_map(|(i, x)| {
+                (x.verdict == Verdict::Matched
+                    && x.kind == MatchKind::NameAndAmount
+                    && x.deposit_amount == r.remaining)
+                    .then_some(i)
+            }));
+        }
+        // 決まっていない入金が、この請求と同じ額か、足して同じ額になる
+        ids.extend(
+            floating
+                .iter()
+                .filter(|(_, a)| *a == r.remaining)
+                .map(|(i, _)| *i),
+        );
+        let (sols, exhausted) = subsets(&floating, r.remaining, max_combination, settings);
+        if exhausted {
+            ids.extend(floating.iter().map(|(i, _)| *i));
+        }
+        ids.extend(sols.into_iter().flatten());
+        ids.sort_unstable();
+        ids.dedup();
+        for i in ids {
+            let id = &results[i].deposit_id;
+            let v = pending.entry(r.src.deal_id.clone()).or_default();
+            if !v.contains(id) {
+                v.push(id.clone());
             }
         }
     }
@@ -836,6 +896,72 @@ pub fn match_deposits(
         last_deposit_date,
         notes,
     }
+}
+
+/// 振込の名義 (カナ) と照らせる名前か。漢字・ひらがな・英字だけの会社はカナが要る
+fn readable(r: &Rec) -> bool {
+    r.exact
+        .iter()
+        .any(|k| k.chars().all(|c| ('\u{30A1}'..='\u{30FC}').contains(&c)))
+}
+
+/// 名前・請求先コード・請求書番号のどれかで結び付くか
+fn linked(dep: &Dep, r: &Rec) -> bool {
+    same_company(&dep.exact, &r.exact)
+        || (dep.code.is_some() && dep.code == r.code)
+        || !dep.inv.is_disjoint(&r.inv)
+}
+
+/// 2 件以上で合計が `target` になる組と、探索が上限で止まったか
+fn subsets(
+    items: &[(usize, Yen)],
+    target: Yen,
+    max_len: usize,
+    settings: &MatchSettings,
+) -> (Vec<Vec<usize>>, bool) {
+    let (mut out, mut exhausted) = (Vec::new(), false);
+    if items.len() >= 2 {
+        let mut budget = settings.search_budget;
+        find_subsets(
+            items,
+            target,
+            max_len,
+            settings.max_solutions.max(1),
+            &mut budget,
+            &mut exhausted,
+            &mut out,
+        );
+    }
+    (out, exhausted)
+}
+
+/// 分割の組 `sol` (請求 `ri` に合う) の入金が、ほかの請求の支払いとも読めるか。
+/// 1 件ずつでも、組の合計でも見る。確かめ切れなければ「読める」とする
+fn fits_elsewhere(
+    sol: &[usize],
+    ri: usize,
+    deps: &[Dep],
+    recs: &[Rec],
+    max_len: usize,
+    settings: &MatchSettings,
+) -> bool {
+    let fits = |ids: &[usize]| {
+        let total: Yen = ids.iter().map(|&d| deps[d].src.amount).sum();
+        let others: Vec<(usize, Yen)> = recs
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| {
+                *i != ri && r.remaining > 0 && ids.iter().any(|&d| linked(&deps[d], r))
+            })
+            .map(|(i, r)| (i, r.remaining))
+            .collect();
+        if others.iter().any(|(_, a)| *a == total) {
+            return true;
+        }
+        let (sols, exhausted) = subsets(&others, total, max_len, settings);
+        exhausted || !sols.is_empty()
+    };
+    sol.iter().any(|d| fits(std::slice::from_ref(d))) || fits(sol)
 }
 
 /// 入金 1 件に対する候補（強い順）
@@ -2268,5 +2394,138 @@ mod tests {
         assert_eq!(rep, back);
         assert!(json.contains("\"verdict\":\"review\""));
         assert!(json.contains("\"kind\":\"fee_suspected\""));
+    }
+
+    /// 照らした結果から未入金の知らせまで通し、催促の文面が出た請求を返す
+    fn reminded(deposits: &[Deposit], receivables: &[Receivable]) -> Vec<String> {
+        use crate::flow::order::billing::{self, BillingSettings};
+        let rep = run(deposits, receivables);
+        let list: Vec<billing::Receivable> = rep
+            .unpaid
+            .iter()
+            .map(|u| billing::Receivable {
+                deal_id: u.deal_id.clone(),
+                company: u.company.clone(),
+                invoice_no: Some("T-1".into()),
+                amount: u.amount,
+                paid: u.paid,
+                due_on: day(2026, 11, 30),
+                billing_month: "2026-10".into(),
+                ..Default::default()
+            })
+            .collect();
+        billing::overdue_notices(
+            &list,
+            day(2026, 12, 10),
+            &crate::flow::detect::BusinessCalendar::default(),
+            &BillingSettings {
+                issuer: "架空の発行元".into(),
+                ..Default::default()
+            },
+            &rep.deposit_state(Some(day(2026, 12, 9))),
+        )
+        .into_iter()
+        .filter(|n| n.reminder_text.is_some())
+        .map(|n| n.deal_id)
+        .collect()
+    }
+
+    #[test]
+    fn 一件ずつ払った入金を分割の組に取らない() {
+        // 5 万・5 万・10 万の請求に、5 万が 2 回。2 件とも 5 万の支払いかもしれない
+        let recs = vec![
+            rec("1001", MIDORI, MIDORI_KANA, 50_000),
+            rec("1002", MIDORI, MIDORI_KANA, 50_000),
+            rec("1003", MIDORI, MIDORI_KANA, 100_000),
+        ];
+        let deps = vec![
+            dep("d1", day(2026, 12, 1), 50_000, "カ）テストミドリ"),
+            dep("d2", day(2026, 12, 2), 50_000, "カ）テストミドリ"),
+        ];
+        let rep = run(&deps, &recs);
+        for r in &rep.results {
+            assert_eq!(r.verdict, Verdict::Review, "{r:?}");
+            assert!(!r.candidates.is_empty(), "{r:?}");
+        }
+        assert_eq!(rep.unpaid.len(), 3);
+        assert!(reminded(&deps, &recs).is_empty());
+    }
+
+    #[test]
+    fn 分割の合計がほかの請求の組とも合えば決めない() {
+        // 5 万 + 5 万 = 10 万 だが、3 万 + 7 万 の 2 件の支払いとも読める
+        let recs = vec![
+            rec("1001", MIDORI, MIDORI_KANA, 100_000),
+            rec("1002", MIDORI, MIDORI_KANA, 30_000),
+            rec("1003", MIDORI, MIDORI_KANA, 70_000),
+        ];
+        let deps = vec![
+            dep("d1", day(2026, 12, 1), 50_000, "カ）テストミドリ"),
+            dep("d2", day(2026, 12, 2), 50_000, "カ）テストミドリ"),
+        ];
+        assert!(run(&deps, &recs)
+            .results
+            .iter()
+            .all(|r| r.verdict == Verdict::Review));
+        assert!(reminded(&deps, &recs).is_empty());
+    }
+
+    #[test]
+    fn 払った会社が候補に入らないときは催促を止める() {
+        // 払ったのは漢字でカナの無い会社。候補に挙がるのは、金額が合う・名前が少し似た別の会社だけ
+        let paid = |id: &str, amount| rec(id, "株式会社架空緑化", "", amount);
+        let cases = [
+            // 一部だけ払った
+            (vec![paid("1", 220_000)], 110_000, SORA, SORA_KANA, 110_000),
+            // 2 件をまとめて払った
+            (
+                vec![paid("1", 110_000), paid("2", 55_000)],
+                165_000,
+                SORA,
+                SORA_KANA,
+                165_000,
+            ),
+            // 手数料を引いて払った (似た名前の会社だけが候補)
+            (
+                vec![paid("1", 110_000)],
+                109_560,
+                "株式会社カクウリヨクチ",
+                "カクウリヨクチ",
+                300_000,
+            ),
+        ];
+        for (mut recs, amount, other, kana, other_amount) in cases {
+            recs.push(rec("9", other, kana, other_amount));
+            let deps = vec![dep("d1", day(2026, 12, 1), amount, "カ）カクウリヨクカ")];
+            let rep = run(&deps, &recs);
+            assert_ne!(rep.results[0].verdict, Verdict::Matched, "{amount}");
+            assert!(reminded(&deps, &recs).is_empty(), "{amount}");
+        }
+        // 入金が 1 件も無ければ、文面は出る (止めすぎていない)
+        assert_eq!(reminded(&[], &[paid("1", 110_000)]), ["1"]);
+    }
+
+    #[test]
+    fn カナの無い会社は_ほかの会社の決まっていない入金でも止める() {
+        // d1 はソラの一部入金 (名前で結び付く)。ハナミチはカナで照らせて額も違うので出る。漢字だけの会社は出さない
+        let recs = vec![
+            rec("1", "株式会社架空緑化", "", 80_000),
+            rec("2", "株式会社ハナミチ", "ハナミチ", 70_000),
+            rec("3", SORA, SORA_KANA, 200_000),
+        ];
+        let deps = vec![dep("d1", day(2026, 12, 1), 60_000, "ユ）テストソラ")];
+        assert_eq!(reminded(&deps, &recs), ["2"]);
+    }
+
+    #[test]
+    fn 宙に浮いた入金と同じ額か足して同じ額なら止める() {
+        let recs = vec![
+            rec("2", "株式会社ハナミチ", "ハナミチ", 70_000),
+            rec("3", SORA, SORA_KANA, 200_000),
+        ];
+        let sora = |id: &str, amount| dep(id, day(2026, 12, 1), amount, "ユ）テストソラ");
+        assert!(reminded(&[sora("d1", 70_000)], &recs).is_empty());
+        assert!(reminded(&[sora("d1", 40_000), sora("d2", 30_000)], &recs).is_empty());
+        assert_eq!(reminded(&[sora("d1", 40_000)], &recs), ["2"]);
     }
 }
