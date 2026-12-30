@@ -36,6 +36,18 @@ pub enum Rounding {
     Ceil,
 }
 
+/// 取引の金額の意味（**仮**）。請求書の下書きと会計ソフトのファイルで**同じ設定を使う**
+/// （片方だけ変えると、請求書と会計の金額が食い違う）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmountBasis {
+    /// 税込（仮の既定。取引の金額が税込の意味）
+    #[default]
+    Inclusive,
+    /// 税抜（取引の金額が税抜の意味）
+    Exclusive,
+}
+
 /// 税区分 1 つ。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +77,8 @@ impl TaxClass {
 pub struct MoneySettings {
     /// 端数の決まり（仮）
     pub rounding: Rounding,
+    /// 取引の金額の意味（仮: 税込）。請求書と会計ファイルで同じ設定を使う
+    pub amount_basis: AmountBasis,
     /// 税区分（キー → 名前と税率）
     pub tax_classes: BTreeMap<String, TaxClass>,
     /// 取引の税区分が空のときに使うキー
@@ -79,6 +93,7 @@ impl Default for MoneySettings {
         tax_classes.insert("taxable_10".to_string(), TaxClass::new("課税売上10%", 1000));
         Self {
             rounding: Rounding::Floor,
+            amount_basis: AmountBasis::Inclusive,
             tax_classes,
             default_tax_class: "taxable_10".to_string(),
         }
@@ -119,6 +134,34 @@ impl MoneySettings {
     /// 税込金額から税抜金額を出す
     pub fn exclusive_of(&self, inclusive: Yen, rate_bp: u32) -> Yen {
         inclusive - self.tax_in_inclusive(inclusive, rate_bp)
+    }
+
+    /// 取引の金額から（税抜, 消費税額, 税込）を出す。`amount_basis` で税込・税抜をそろえる
+    pub fn split_amount(&self, amount: Yen, rate_bp: u32) -> (Yen, Yen, Yen) {
+        match self.amount_basis {
+            AmountBasis::Inclusive => {
+                let tax = self.tax_in_inclusive(amount, rate_bp);
+                (amount - tax, tax, amount)
+            }
+            AmountBasis::Exclusive => {
+                let tax = self.tax_on_exclusive(amount, rate_bp);
+                (amount, tax, amount + tax)
+            }
+        }
+    }
+
+    /// 取引の金額が税込か税抜か未確認である注意（決まるまで出す）
+    pub fn amount_basis_note(&self) -> String {
+        match self.amount_basis {
+            AmountBasis::Inclusive => {
+                "取引の金額が税込か税抜かは未確認です（設定の amount_basis = 税込 で計算しています）"
+                    .to_string()
+            }
+            AmountBasis::Exclusive => {
+                "取引の金額が税込か税抜かは未確認です（設定の amount_basis = 税抜 で計算しています）"
+                    .to_string()
+            }
+        }
     }
 
     /// 割り算の結果を端数の決まりで丸める（負の値は符号を保ったまま）
@@ -201,5 +244,19 @@ mod tests {
         // 何も書かないときは既定
         let empty: MoneySettings = serde_json::from_str("{}").unwrap();
         assert_eq!(empty, MoneySettings::default());
+    }
+
+    #[test]
+    fn 税込と税抜は同じ設定から出す() {
+        let mut m = MoneySettings::default();
+        // 税込 110,000 → 税抜 100,000 + 税 10,000
+        assert_eq!(m.split_amount(110_000, 1000), (100_000, 10_000, 110_000));
+        // 税抜 100,000 → 税 10,000、税込 110,000
+        m.amount_basis = AmountBasis::Exclusive;
+        assert_eq!(m.split_amount(100_000, 1000), (100_000, 10_000, 110_000));
+        // 決まるまでは注意を出す
+        assert!(m.amount_basis_note().contains("税抜"));
+        m.amount_basis = AmountBasis::Inclusive;
+        assert!(m.amount_basis_note().contains("税込"));
     }
 }

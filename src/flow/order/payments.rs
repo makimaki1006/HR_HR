@@ -197,8 +197,11 @@ pub struct Candidate {
     pub company: String,
     /// 未入金の残り（円）
     pub remaining: Yen,
-    /// 名称の類似度（0〜1）
+    /// 名称の類似度（0〜1。漢字や数字を落とした形も含む。候補の並び用）
     pub name_score: f64,
+    /// 法人格と拠点名を除いて同じ（「合った」の根拠になる）
+    #[serde(default)]
+    pub name_exact: bool,
     pub amount_matches: bool,
     pub billing_code_matches: bool,
     pub invoice_matches: bool,
@@ -250,6 +253,24 @@ pub struct Unpaid {
     pub paid: Yen,
     /// 未入金
     pub remaining: Yen,
+    /// **入金の候補がある**（要確認の入金で、この請求が候補に入っているもの）。
+    /// 入金があるのに「払っていない」と催促しないための印
+    #[serde(default)]
+    pub pending_deposit_ids: Vec<String>,
+}
+
+/// 入金側の状態（未入金の知らせに渡す）。
+///
+/// 「入金が無いと言い切れるときだけ催促の文面を作る」ために、照らしの結果からこれを作って渡す。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DepositState {
+    /// 明細をいつまで読めたか（明細の最終日）。期日より後まで読めていない間は催促の文面を作らない
+    pub read_until: Option<NaiveDate>,
+    /// 要確認の入金で候補になっている請求（取引 ID → 入金 ID）
+    pub pending: BTreeMap<String, Vec<String>>,
+    /// どの請求にも当たらない入金（残っている間は、どの請求にも催促の文面を作らない）
+    pub unmatched_deposit_ids: Vec<String>,
 }
 
 /// 照らしの結果の全体。
@@ -259,6 +280,8 @@ pub struct MatchReport {
     pub results: Vec<MatchResult>,
     /// まだ入金が残っている請求
     pub unpaid: Vec<Unpaid>,
+    /// 読んだ明細の最終日（渡された入金の中で一番新しい日）
+    pub last_deposit_date: Option<NaiveDate>,
     /// 全体についての注記（探索の上限に達した等）
     pub notes: Vec<String>,
 }
@@ -266,6 +289,39 @@ pub struct MatchReport {
 impl MatchReport {
     pub fn count(&self, verdict: Verdict) -> usize {
         self.results.iter().filter(|r| r.verdict == verdict).count()
+    }
+
+    /// 未入金の知らせに渡す入金側の状態を作る。
+    ///
+    /// `read_until` は「明細をいつまで読めたか」。読み取り側が分かる値を渡す
+    /// （渡された入金の一番新しい日は `last_deposit_date` に入れてある）。
+    pub fn deposit_state(&self, read_until: Option<NaiveDate>) -> DepositState {
+        let mut pending: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut unmatched: Vec<String> = Vec::new();
+        for res in &self.results {
+            match res.verdict {
+                Verdict::Matched => {}
+                Verdict::Review => {
+                    if res.candidates.is_empty() {
+                        // どの請求の候補か特定できていない入金も、「当たらない入金」として扱う
+                        unmatched.push(res.deposit_id.clone());
+                    } else {
+                        for c in &res.candidates {
+                            let v = pending.entry(c.deal_id.clone()).or_default();
+                            if !v.contains(&res.deposit_id) {
+                                v.push(res.deposit_id.clone());
+                            }
+                        }
+                    }
+                }
+                Verdict::Unmatched => unmatched.push(res.deposit_id.clone()),
+            }
+        }
+        DepositState {
+            read_until: read_until.or(self.last_deposit_date),
+            pending,
+            unmatched_deposit_ids: unmatched,
+        }
     }
 }
 
@@ -277,6 +333,8 @@ impl MatchReport {
 struct Rec<'a> {
     src: &'a Receivable,
     keys: Vec<String>,
+    /// 「合った」の根拠に使う形（法人格と拠点名だけ外した形。漢字・数字は残す）
+    exact: BTreeSet<String>,
     inv: BTreeSet<String>,
     code: Option<String>,
     remaining: Yen,
@@ -286,6 +344,7 @@ struct Rec<'a> {
 struct Dep<'a> {
     src: &'a Deposit,
     keys: Vec<String>,
+    exact: BTreeSet<String>,
     inv: BTreeSet<String>,
     code: Option<String>,
 }
@@ -293,7 +352,10 @@ struct Dep<'a> {
 /// 入金と請求の組 1 つ（候補）
 struct Cand {
     rec: usize,
+    /// 候補を挙げるための名称の類似度（0〜1。漢字や数字を落とした形も含む）
     name: f64,
+    /// 法人格と拠点名を除いて同じ（これと金額が合うときだけ「合った」にする）
+    exact: bool,
     amount_ok: bool,
     code_ok: bool,
     inv_ok: bool,
@@ -335,12 +397,15 @@ pub fn match_deposits(
         .filter(|r| r.amount - r.paid > 0)
         .map(|r| {
             let mut keys = name_keys(&r.company);
+            let mut exact = exact_keys(&r.company);
             if let Some(k) = &r.company_kana {
                 keys.extend(name_keys(k));
+                exact.extend(exact_keys(k));
             }
             Rec {
                 src: r,
                 keys: dedup(keys),
+                exact,
                 inv: invoice_list(r.invoice_no.as_deref().unwrap_or("")),
                 code: clean_opt(r.billing_code.as_deref()),
                 remaining: r.amount - r.paid,
@@ -363,6 +428,8 @@ pub fn match_deposits(
             let mut keys = name_keys(&d.payer_name);
             keys.extend(name_keys(&payer_from_memo(&d.memo)));
             keys.extend(name_keys(&d.memo));
+            let mut exact = exact_keys(&d.payer_name);
+            exact.extend(exact_keys(&payer_from_memo(&d.memo)));
             let mut inv = extract_invoice_tokens(&d.memo);
             inv.extend(extract_invoice_tokens(&d.payer_name));
             if let Some(n) = &d.invoice_no {
@@ -371,11 +438,13 @@ pub fn match_deposits(
             Dep {
                 src: d,
                 keys: dedup(keys),
+                exact,
                 inv,
                 code: clean_opt(d.billing_code.as_deref()),
             }
         })
         .collect();
+    let last_deposit_date = deps.iter().map(|d| d.src.date).max();
 
     let mut results: Vec<MatchResult> = Vec::with_capacity(deps.len());
 
@@ -401,10 +470,8 @@ pub fn match_deposits(
 
         let inv_hits: Vec<&Cand> = cands.iter().filter(|c| c.inv_ok).collect();
         let code_hits: Vec<&Cand> = cands.iter().filter(|c| c.code_ok && c.amount_ok).collect();
-        let name_hits: Vec<&Cand> = cands
-            .iter()
-            .filter(|c| c.name >= th_match && c.amount_ok)
-            .collect();
+        // 「合った」にできるのは、法人格と拠点名を除いて同じときだけ（漢字や数字を落とした形は候補にだけ使う）
+        let name_hits: Vec<&Cand> = cands.iter().filter(|c| c.exact && c.amount_ok).collect();
 
         // 同じ強さの候補が 2 件以上あるときは、組を探す前に「候補が複数」とする
         let ties = inv_hits.len() > 1 || code_hits.len() > 1 || name_hits.len() > 1;
@@ -420,6 +487,29 @@ pub fn match_deposits(
             None
         };
 
+        // 合算入金（1 回の入金 = 複数の請求の合計）。
+        // 1 件で合うときでも、ほかに合計が合う組が無いか確かめる（1 件とも合算とも読めるなら人に渡す）
+        let pool: Vec<(usize, Yen)> = cands
+            .iter()
+            .filter(|c| (c.exact || c.code_ok || c.inv_ok) && c.diff >= 0)
+            .map(|c| (c.rec, recs[c.rec].remaining))
+            .collect();
+        let mut solutions: Vec<Vec<usize>> = Vec::new();
+        let mut combined_exhausted = false;
+        if pool.len() >= 2 {
+            let mut budget = settings.search_budget;
+            find_subsets(
+                &pool,
+                dep.src.amount,
+                max_combination,
+                max_solutions,
+                &mut budget,
+                &mut combined_exhausted,
+                &mut solutions,
+            );
+        }
+        exhausted_any |= combined_exhausted;
+
         if ties {
             result.verdict = Verdict::Review;
             result.kind = MatchKind::MultipleCandidates;
@@ -432,21 +522,56 @@ pub fn match_deposits(
             ));
         } else if let Some((kind, ri)) = single {
             let c = cands.iter().find(|c| c.rec == ri).expect("候補にある");
-            // 番号・コードが指す先と、名称が指す先が食い違っていないか
+            // 番号・コードが指す先と、**別の会社**の請求が名称で一致していないか
+            // （同じ会社のもう 1 件は矛盾ではない。2 か月分残る会社が毎回人に回らないように）
             let contradict = match kind {
-                MatchKind::InvoiceNumber => cands.iter().any(|x| x.rec != ri && x.name >= th_match),
-                MatchKind::BillingCodeAndAmount => cands
-                    .iter()
-                    .any(|x| x.rec != ri && x.name >= th_match && x.amount_ok),
+                MatchKind::InvoiceNumber => cands.iter().any(|x| {
+                    x.rec != ri
+                        && (x.exact || x.name >= th_match)
+                        && !same_company(&recs[x.rec].exact, &recs[ri].exact)
+                }),
+                MatchKind::BillingCodeAndAmount => cands.iter().any(|x| {
+                    x.rec != ri
+                        && x.exact
+                        && x.amount_ok
+                        && !same_company(&recs[x.rec].exact, &recs[ri].exact)
+                }),
                 _ => false,
             };
-            if contradict {
+            if !solutions.is_empty() || combined_exhausted {
+                result.verdict = Verdict::Review;
+                result.kind = MatchKind::MultipleCandidates;
+                result.candidates = candidates_of(&cands, &recs);
+                result.difference = c.diff;
+                for (i, g) in solutions.iter().enumerate().take(5) {
+                    result.notes.push(format!(
+                        "組 {}: {}",
+                        i + 1,
+                        g.iter()
+                            .map(|&x| recs[x].src.deal_id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" + ")
+                    ));
+                }
+                if combined_exhausted {
+                    result.notes.push(
+                        "1 件で合いますが、合計が合う組を探索の上限までで確かめ切れませんでした。1 つには決めません"
+                            .to_string(),
+                    );
+                } else {
+                    result.notes.push(format!(
+                        "{}で 1 件でも合い、合計が合う組（{} 通り）もあります。1 つには決めません",
+                        kind.label(),
+                        solutions.len()
+                    ));
+                }
+            } else if contradict {
                 result.verdict = Verdict::Review;
                 result.kind = MatchKind::MultipleCandidates;
                 result.candidates = candidates_of(&cands, &recs);
                 result.difference = c.diff;
                 result.notes.push(format!(
-                    "{}で指す先と、名称が一致する別の請求があります。どちらが正しいか確かめてください",
+                    "{}で指す先と、名称が一致する別の会社の請求があります。どちらが正しいか確かめてください",
                     kind.label()
                 ));
             } else if !c.amount_ok {
@@ -473,98 +598,83 @@ pub fn match_deposits(
                 }];
                 recs[ri].remaining -= dep.src.amount;
             }
-        } else {
-            // 合算入金（1 回の入金 = 複数の請求の合計）
-            let pool: Vec<(usize, Yen)> = cands
-                .iter()
-                .filter(|c| (c.name >= th_match || c.code_ok || c.inv_ok) && c.diff >= 0)
-                .map(|c| (c.rec, recs[c.rec].remaining))
-                .collect();
-            let mut solutions: Vec<Vec<usize>> = Vec::new();
-            if pool.len() >= 2 {
-                let mut budget = settings.search_budget;
-                let mut exhausted = false;
-                find_subsets(
-                    &pool,
-                    dep.src.amount,
-                    max_combination,
-                    max_solutions,
-                    &mut budget,
-                    &mut exhausted,
-                    &mut solutions,
-                );
-                exhausted_any |= exhausted;
+        } else if solutions.len() == 1 && !combined_exhausted {
+            let group = &solutions[0];
+            result.verdict = Verdict::Matched;
+            result.kind = MatchKind::CombinedDeposit;
+            for &ri in group {
+                let amount = recs[ri].remaining;
+                result.deal_ids.push(recs[ri].src.deal_id.clone());
+                result.allocations.push(Allocation {
+                    deal_id: recs[ri].src.deal_id.clone(),
+                    amount,
+                });
+                recs[ri].remaining -= amount;
             }
-            if solutions.len() == 1 {
-                let group = &solutions[0];
-                result.verdict = Verdict::Matched;
-                result.kind = MatchKind::CombinedDeposit;
-                for &ri in group {
-                    let amount = recs[ri].remaining;
-                    result.deal_ids.push(recs[ri].src.deal_id.clone());
-                    result.allocations.push(Allocation {
-                        deal_id: recs[ri].src.deal_id.clone(),
-                        amount,
-                    });
-                    recs[ri].remaining -= amount;
-                }
+            result.notes.push(format!(
+                "1 回の入金（{} 円）を {} 件の請求の合計に合わせました",
+                dep.src.amount,
+                group.len()
+            ));
+        } else if !solutions.is_empty() || combined_exhausted {
+            result.verdict = Verdict::Review;
+            result.kind = MatchKind::MultipleCandidates;
+            result.candidates = candidates_of(&cands, &recs);
+            for (i, g) in solutions.iter().enumerate().take(5) {
                 result.notes.push(format!(
-                    "1 回の入金（{} 円）を {} 件の請求の合計に合わせました",
-                    dep.src.amount,
-                    group.len()
+                    "組 {}: {}",
+                    i + 1,
+                    g.iter()
+                        .map(|&x| recs[x].src.deal_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" + ")
                 ));
-            } else if solutions.len() > 1 {
-                result.verdict = Verdict::Review;
-                result.kind = MatchKind::MultipleCandidates;
-                result.candidates = candidates_of(&cands, &recs);
-                for (i, g) in solutions.iter().enumerate().take(5) {
-                    result.notes.push(format!(
-                        "組 {}: {}",
-                        i + 1,
-                        g.iter()
-                            .map(|&ri| recs[ri].src.deal_id.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" + ")
-                    ));
-                }
+            }
+            if combined_exhausted {
+                result.notes.push(
+                    "合計が合う組を探索の上限までで確かめ切れませんでした。1 つには決めません"
+                        .to_string(),
+                );
+            } else {
                 result.notes.push(format!(
                     "合計が合う組が {} 通りあります。1 つには決めません",
                     solutions.len()
                 ));
-            } else if cands.is_empty() {
-                result.verdict = Verdict::Unmatched;
-                result.kind = MatchKind::NoCandidate;
-                result.notes.push("候補がありません".to_string());
-            } else if cands.len() == 1 {
-                let c = &cands[0];
-                result.verdict = Verdict::Review;
-                result.kind = if c.amount_ok && c.name >= th_candidate {
-                    MatchKind::NameDiffers
-                } else if c.amount_ok {
-                    MatchKind::AmountOnly
-                } else if c.name >= th_match && fee_like(c.diff, settings.fee_tolerance) {
-                    MatchKind::FeeSuspected
-                } else {
-                    MatchKind::AmountDiffers
-                };
-                result.candidates = candidates_of(&cands, &recs);
-                result.difference = c.diff;
-            } else {
-                result.verdict = Verdict::Review;
-                result.kind = MatchKind::MultipleCandidates;
-                result.candidates = candidates_of(&cands, &recs);
-                result.notes.push(format!(
-                    "候補が {} 件あります。1 つには決めません",
-                    cands.len()
-                ));
             }
+        } else if cands.is_empty() {
+            result.verdict = Verdict::Unmatched;
+            result.kind = MatchKind::NoCandidate;
+            result.notes.push("候補がありません".to_string());
+        } else if cands.len() == 1 {
+            let c = &cands[0];
+            result.verdict = Verdict::Review;
+            result.kind = if c.amount_ok && c.name >= th_candidate {
+                MatchKind::NameDiffers
+            } else if c.amount_ok {
+                MatchKind::AmountOnly
+            } else if (c.exact || c.name >= th_match) && fee_like(c.diff, settings.fee_tolerance) {
+                MatchKind::FeeSuspected
+            } else {
+                MatchKind::AmountDiffers
+            };
+            result.candidates = candidates_of(&cands, &recs);
+            result.difference = c.diff;
+        } else {
+            result.verdict = Verdict::Review;
+            result.kind = MatchKind::MultipleCandidates;
+            result.candidates = candidates_of(&cands, &recs);
+            result.notes.push(format!(
+                "候補が {} 件あります。1 つには決めません",
+                cands.len()
+            ));
         }
         results.push(result);
     }
 
     // 分割入金（複数の入金 = 1 件の請求）
-    // 1 件ずつでは決まらなかった入金のうち、名称が強く一致するものを組んで、請求の残額に合わせる
+    // 1 件ずつでは決まらなかった入金のうち、法人格と拠点名を除いて同じ会社のものを組んで、請求の残額に合わせる
     let mut proposals: BTreeMap<usize, Vec<Vec<usize>>> = BTreeMap::new();
+    let mut exhausted_recs: BTreeSet<usize> = BTreeSet::new();
     for (ri, r) in recs.iter().enumerate() {
         if r.remaining <= 0 {
             continue;
@@ -577,7 +687,7 @@ pub fn match_deposits(
             {
                 continue;
             }
-            if best_similarity(&dep.keys, &r.keys) < th_match {
+            if !same_company(&dep.exact, &r.exact) {
                 continue;
             }
             pool.push((di, dep.src.amount));
@@ -598,6 +708,10 @@ pub fn match_deposits(
             &mut solutions,
         );
         exhausted_any |= exhausted;
+        if exhausted {
+            // 探索が上限で止まったら、見つかった組が 1 つでも「合った」にしない
+            exhausted_recs.insert(ri);
+        }
         // 入金日の幅で絞る
         solutions.retain(|sol| {
             let dates: Vec<NaiveDate> = sol.iter().map(|&di| deps[di].src.date).collect();
@@ -623,6 +737,7 @@ pub fn match_deposits(
         let mut ambiguous: BTreeSet<usize> = BTreeSet::new();
         for (ri, sols) in &proposals {
             let unique = sols.len() == 1
+                && !exhausted_recs.contains(ri)
                 && sols[0]
                     .iter()
                     .all(|di| claims.get(di).copied().unwrap_or(0) == 1);
@@ -664,8 +779,10 @@ pub fn match_deposits(
             }
             res.verdict = Verdict::Review;
             res.kind = MatchKind::MultipleCandidates;
-            res.notes
-                .push("分割入金として合計が合う組が複数あります。1 つには決めません".to_string());
+            res.notes.push(
+                "分割入金として合計が合う組が複数あるか、探索の上限で確かめ切れませんでした。1 つには決めません"
+                    .to_string(),
+            );
         }
     }
 
@@ -674,6 +791,20 @@ pub fn match_deposits(
             "組み合わせの探索が上限に達しました。組を全部は調べていません（設定の search_budget / max_solutions）"
                 .to_string(),
         );
+    }
+
+    // 要確認の入金で候補になっている請求に印を付ける（入金があるのに「払っていない」と催促しないため）
+    let mut pending: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for res in &results {
+        if res.verdict != Verdict::Review {
+            continue;
+        }
+        for c in &res.candidates {
+            let v = pending.entry(c.deal_id.clone()).or_default();
+            if !v.contains(&res.deposit_id) {
+                v.push(res.deposit_id.clone());
+            }
+        }
     }
 
     let mut unpaid: Vec<Unpaid> = recs
@@ -688,6 +819,7 @@ pub fn match_deposits(
             amount: r.src.amount,
             paid: r.src.amount - r.remaining,
             remaining: r.remaining,
+            pending_deposit_ids: pending.get(&r.src.deal_id).cloned().unwrap_or_default(),
         })
         .collect();
     unpaid.sort_by(|a, b| a.deal_id.cmp(&b.deal_id));
@@ -695,6 +827,7 @@ pub fn match_deposits(
     MatchReport {
         results,
         unpaid,
+        last_deposit_date,
         notes,
     }
 }
@@ -707,6 +840,7 @@ fn cands_of(dep: &Dep, recs: &[Rec], th_candidate: f64) -> Vec<Cand> {
             continue;
         }
         let name = best_similarity(&dep.keys, &r.keys);
+        let exact = same_company(&dep.exact, &r.exact);
         let amount_ok = dep.src.amount == r.remaining;
         let code_ok = match (&dep.code, &r.code) {
             (Some(a), Some(b)) => a == b,
@@ -717,6 +851,7 @@ fn cands_of(dep: &Dep, recs: &[Rec], th_candidate: f64) -> Vec<Cand> {
             out.push(Cand {
                 rec: i,
                 name,
+                exact,
                 amount_ok,
                 code_ok,
                 inv_ok,
@@ -744,6 +879,7 @@ fn candidates_of(cands: &[Cand], recs: &[Rec]) -> Vec<Candidate> {
                 company: r.src.company.clone(),
                 remaining: r.remaining,
                 name_score: c.name,
+                name_exact: c.exact,
                 amount_matches: c.amount_ok,
                 billing_code_matches: c.code_ok,
                 invoice_matches: c.inv_ok,
@@ -769,8 +905,10 @@ fn candidate_note(c: &Cand) -> String {
     } else {
         parts.push(format!("{} 円多い", c.diff));
     }
-    if c.name >= 0.85 {
-        parts.push("名称が一致".to_string());
+    if c.exact {
+        parts.push("名称が一致（法人格と拠点名を除いて同じ）".to_string());
+    } else if c.name >= 0.85 {
+        parts.push("名称が近いが一致ではない".to_string());
     } else if c.name >= 0.55 {
         parts.push("名称が近い".to_string());
     } else {
@@ -1007,21 +1145,12 @@ const BRANCH_KANA: &[&str] = &[
     "ホンテン",
 ];
 
-/// 照合に使う正規化した名称の一覧（重複なし・2 文字以上）
+/// 候補を挙げるのに使う正規化した名称の一覧（重複なし・2 文字以上）。
+///
+/// 漢字や数字を落とした形も含むので、**「合った」の根拠には使わない**（[`exact_keys`] を使う）。
 pub fn name_keys(raw: &str) -> Vec<String> {
     let mut keys: BTreeSet<String> = BTreeSet::new();
-    let mut sources = vec![raw.to_string()];
-    // 空白で区切られた先頭側の語だけをつないだ形（振込人名に担当者名などが付く場合）
-    let tokens: Vec<&str> = raw.split_whitespace().collect();
-    if tokens.len() > 1 {
-        for i in 1..tokens.len() {
-            let joined = tokens[..i].join("");
-            if joined.chars().count() >= 4 {
-                sources.push(joined);
-            }
-        }
-    }
-    for src in sources {
+    for src in sources_of(raw) {
         for base in [kana_base(&src), kanji_base(&src)] {
             if base.is_empty() {
                 continue;
@@ -1058,6 +1187,140 @@ fn add_key(keys: &mut BTreeSet<String>, v: String) {
     keys.insert(v);
 }
 
+/// 名前から照合の出どころを作る（そのままの形 + 空白で区切られた先頭側の語だけをつないだ形）
+///
+/// 振込人名に担当者名などが付く場合に、先頭側の語だけで照合できるようにする。
+fn sources_of(raw: &str) -> Vec<String> {
+    let mut sources = vec![raw.to_string()];
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.len() > 1 {
+        for i in 1..tokens.len() {
+            let joined = tokens[..i].join("");
+            if joined.chars().count() >= 4 {
+                sources.push(joined);
+            }
+        }
+    }
+    sources
+}
+
+/// 法人格の略号（漢字）。**括弧が付くときだけ**外す
+const KANJI_ABBR: &[&str] = &["株", "有", "同", "合", "資", "名", "医", "社", "財"];
+
+/// 「合った」の根拠に使う形の一覧。
+///
+/// 法人格（正式名）と末尾の拠点名、**括弧の付いた略号**（「カ）」「（カ」「(株)」）だけ外す。
+/// 漢字・数字・カタカナ・英字は残す（「テスト1ゴウテン」と「テスト2ゴウテン」、「鈴木」と「佐藤」は別になる）。
+pub fn exact_keys(raw: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for src in sources_of(raw) {
+        if let Some(k) = exact_key(&src) {
+            out.insert(k);
+        }
+    }
+    out
+}
+
+/// 法人格と拠点名を除いた形（2 文字未満なら None）
+fn exact_key(raw: &str) -> Option<String> {
+    let s = nfkc_upper(raw);
+    let s: String = s.chars().map(to_large_kana).collect();
+    let s = strip_bracketed_abbr(&s);
+    let s = strip_forms(&s);
+    let s = strip_branch(&s);
+    let s = drop_punct(&s);
+    if s.chars().count() >= 2 {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+/// 2 つの会社名が、法人格と拠点名を除いて同じか
+pub fn same_company(a: &BTreeSet<String>, b: &BTreeSet<String>) -> bool {
+    !a.is_disjoint(b)
+}
+
+/// 2 つの会社名が、法人格と拠点名を除いて同じか（生の名前で比べる）
+pub fn is_same_company(a: &str, b: &str) -> bool {
+    same_company(&exact_keys(a), &exact_keys(b))
+}
+
+/// 小書きのカナを大書きに直す（シヤ⇔シャ、ツ⇔ッの揺れ）
+fn to_large_kana(c: char) -> char {
+    match c {
+        'ァ' => 'ア',
+        'ィ' => 'イ',
+        'ゥ' => 'ウ',
+        'ェ' => 'エ',
+        'ォ' => 'オ',
+        'ャ' => 'ヤ',
+        'ュ' => 'ユ',
+        'ョ' => 'ヨ',
+        'ッ' => 'ツ',
+        'ヴ' => 'ブ',
+        _ => c,
+    }
+}
+
+/// 括弧の付いた略号だけ外す（「カ）テスト」「テスト（カ」「(株)テスト」「テスト（株）」）。
+/// 括弧の無い略号（「カトウ」の先頭の「カ」）は外さない。
+fn strip_bracketed_abbr(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        // （略号） / (略号) / （略号 で終わる形
+        if matches!(c, '(' | '（') {
+            if let Some(len) = abbr_len(&chars, i + 1) {
+                let close = i + 1 + len;
+                if close < chars.len() && matches!(chars[close], ')' | '）') {
+                    i = close + 1;
+                    continue;
+                }
+                if close == chars.len() {
+                    break;
+                }
+            }
+        }
+        // 略号） / 略号)  — 先頭か、開き括弧・空白の直後だけ
+        if let Some(len) = abbr_len(&chars, i) {
+            let close = i + len;
+            if close < chars.len() && matches!(chars[close], ')' | '）') {
+                let prev_ok = i == 0 || matches!(chars[i - 1], '(' | '（' | ' ');
+                if prev_ok {
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// 位置 `at` から始まる略号（最長一致）の文字数
+fn abbr_len(chars: &[char], at: usize) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for a in KANA_ABBR.iter().chain(KANJI_ABBR.iter()) {
+        let a: Vec<char> = a.chars().collect();
+        if a.is_empty() || at + a.len() > chars.len() {
+            continue;
+        }
+        if chars[at..at + a.len()] == a[..] && best.is_none_or(|b| a.len() > b) {
+            best = Some(a.len());
+        }
+    }
+    best
+}
+
+/// 空白・括弧・記号・句読点を落とす（漢字・数字・カナ・英字は残す）
+fn drop_punct(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
 fn nfkc_upper(raw: &str) -> String {
     raw.nfkc().collect::<String>().to_uppercase()
 }
@@ -1072,19 +1335,7 @@ fn kana_base(raw: &str) -> String {
         } else {
             c
         };
-        let c = match c {
-            'ァ' => 'ア',
-            'ィ' => 'イ',
-            'ゥ' => 'ウ',
-            'ェ' => 'エ',
-            'ォ' => 'オ',
-            'ャ' => 'ヤ',
-            'ュ' => 'ユ',
-            'ョ' => 'ヨ',
-            'ッ' => 'ツ',
-            'ヴ' => 'ブ',
-            _ => c,
-        };
+        let c = to_large_kana(c);
         if c.is_ascii_uppercase() || ('\u{30A1}'..='\u{30F6}').contains(&c) {
             out.push(c);
         }
@@ -1796,6 +2047,145 @@ mod tests {
         assert_eq!(s, back);
         let empty: MatchSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(empty, MatchSettings::default());
+    }
+
+    #[test]
+    fn 別の会社の入金を合ったにしない() {
+        // レビューで挙がった 6 通り（社名はすべて架空）。どれも「合った」にしてはいけない
+        let cases = [
+            ("カトウ", "イトウ株式会社"),
+            ("カ）シマダ", "株式会社カマダ"),
+            ("スズキクリニック", "佐藤クリニック"),
+            ("鈴木サービス", "佐藤サービス"),
+            ("カ）アオイサンギョウ", "株式会社アオキサンギョウ"),
+            ("テスト1ゴウテン", "テスト2ゴウテン"),
+        ];
+        for (payer, company) in cases {
+            let recs = vec![rec("1001", company, "", 110_000)];
+            let deps = vec![dep("d1", day(2026, 12, 1), 110_000, payer)];
+            let rep = run(&deps, &recs);
+            let res = &rep.results[0];
+            assert_ne!(
+                res.verdict,
+                Verdict::Matched,
+                "{payer} → {company}: {res:?}"
+            );
+            assert!(res.deal_ids.is_empty(), "{payer} → {company}");
+            assert_eq!(rep.unpaid.len(), 1, "{payer} → {company}");
+        }
+    }
+
+    #[test]
+    fn 括弧の無い略号は外さない() {
+        // 略号は「カ）」「（カ」のように括弧が付くときだけ外す
+        assert!(is_same_company(MIDORI, "カ）テストミドリ"));
+        assert!(is_same_company(MIDORI, "(株)テストミドリ"));
+        assert!(is_same_company(MIDORI, "テストミドリ（カ"));
+        assert!(!is_same_company("カトウ", "トウ"));
+        assert!(!is_same_company("カ）トウ", "カトウ"));
+    }
+
+    #[test]
+    fn 漢字と数字を落とした形では合ったにしない() {
+        // 候補には挙がるが、「合った」にはしない
+        let recs = vec![rec("1001", "佐藤クリニック", "", 110_000)];
+        let deps = vec![dep("d1", day(2026, 12, 1), 110_000, "スズキクリニック")];
+        let rep = run(&deps, &recs);
+        assert_eq!(rep.results[0].verdict, Verdict::Review);
+        assert!(!rep.results[0].candidates.is_empty());
+        assert!(!rep.results[0].candidates[0].name_exact);
+    }
+
+    #[test]
+    fn 単独でも合算でも読める入金は1つに決めない() {
+        // 同じ会社に 10 月 100,000・11 月 100,000・12 月 200,000。200,000 円が入ると
+        // 12 月 1 件でも、10 月 + 11 月でも読める
+        let recs = vec![
+            rec("1001", MIDORI, MIDORI_KANA, 100_000),
+            rec("1002", MIDORI, MIDORI_KANA, 100_000),
+            rec("1003", MIDORI, MIDORI_KANA, 200_000),
+        ];
+        let deps = vec![dep("d1", day(2026, 12, 20), 200_000, "カ）テストミドリ")];
+        let rep = run(&deps, &recs);
+        let res = &rep.results[0];
+        assert_eq!(res.verdict, Verdict::Review, "{res:?}");
+        assert_eq!(res.kind, MatchKind::MultipleCandidates);
+        assert!(res.deal_ids.is_empty());
+        assert!(res
+            .notes
+            .iter()
+            .any(|n| n.contains("組 1") && n.contains("1001") && n.contains("1002")));
+        // どれも未入金のまま
+        assert_eq!(rep.unpaid.len(), 3);
+    }
+
+    #[test]
+    fn 探索が上限で止まったら要確認にする() {
+        let settings = MatchSettings {
+            max_solutions: 1,
+            ..MatchSettings::default()
+        };
+        // 合算: 組は 1 つだが、上限で止まったので確かめ切れない
+        let recs = vec![
+            rec("1001", MIDORI, MIDORI_KANA, 110_000),
+            rec("1002", MIDORI, MIDORI_KANA, 55_000),
+        ];
+        let deps = vec![dep("d1", day(2026, 12, 1), 165_000, "カ）テストミドリ")];
+        let rep = match_deposits(&deps, &recs, &settings);
+        assert_eq!(
+            rep.results[0].verdict,
+            Verdict::Review,
+            "{:?}",
+            rep.results[0]
+        );
+        assert!(rep.notes.iter().any(|n| n.contains("上限")));
+        assert_eq!(rep.unpaid.len(), 2);
+
+        // 分割: 同じく組は 1 つだが、上限で止まった
+        let recs = vec![rec("1003", MIDORI, MIDORI_KANA, 220_000)];
+        let deps = vec![
+            dep("d2", day(2026, 12, 1), 110_000, "カ）テストミドリ"),
+            dep("d3", day(2026, 12, 3), 110_000, "カ）テストミドリ"),
+        ];
+        let rep = match_deposits(&deps, &recs, &settings);
+        for res in &rep.results {
+            assert_eq!(res.verdict, Verdict::Review, "{res:?}");
+            assert_eq!(res.kind, MatchKind::MultipleCandidates);
+        }
+        assert_eq!(rep.unpaid.len(), 1);
+    }
+
+    #[test]
+    fn 要確認の入金の候補になっている請求に印が付く() {
+        // 手数料を引かれた形の入金があるのに、「払っていない」と催促しないための印
+        let recs = vec![rec("1001", MIDORI, MIDORI_KANA, 110_000)];
+        let deps = vec![dep("d1", day(2026, 12, 1), 109_560, "カ）テストミドリ")];
+        let rep = run(&deps, &recs);
+        assert_eq!(rep.results[0].kind, MatchKind::FeeSuspected);
+        assert_eq!(rep.unpaid.len(), 1);
+        assert_eq!(rep.unpaid[0].pending_deposit_ids, vec!["d1".to_string()]);
+
+        let state = rep.deposit_state(None);
+        assert_eq!(state.read_until, Some(day(2026, 12, 1)));
+        assert_eq!(state.pending.get("1001").map(|v| v.len()), Some(1));
+        assert!(state.unmatched_deposit_ids.is_empty());
+    }
+
+    #[test]
+    fn どの請求にも当たらない入金は_deposit_state_に出る() {
+        let recs = vec![rec("1001", MIDORI, MIDORI_KANA, 110_000)];
+        let deps = vec![dep("d1", day(2026, 12, 1), 77_777, "ヤマダ タロウ")];
+        let rep = run(&deps, &recs);
+        assert_eq!(rep.results[0].verdict, Verdict::Unmatched);
+        assert!(rep.unpaid[0].pending_deposit_ids.is_empty());
+
+        let state = rep.deposit_state(None);
+        assert_eq!(state.unmatched_deposit_ids, vec!["d1".to_string()]);
+        assert!(state.pending.is_empty());
+
+        // 読み取りの範囲を明示することもできる（渡さなければ入金の一番新しい日）
+        let state = rep.deposit_state(Some(day(2026, 12, 31)));
+        assert_eq!(state.read_until, Some(day(2026, 12, 31)));
     }
 
     #[test]

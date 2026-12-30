@@ -5,12 +5,22 @@
 //!
 //! ## 仮で決めた所（設定で変えられる）
 //!
-//! - 取引の金額は税込（`amount_basis`）。税抜なら税抜として扱う
+//! - 取引の金額は税込（`money.amount_basis`）。請求書と会計ファイルで同じ設定を使う
 //! - 期日 = 請求月の翌月末（`due_rule`）。取引に期日があればそれを使う
 //! - 発行日 = 請求月の末日（取引に発行日があればそれ）
-//! - 請求書番号 = `{month}-{seq3}`（取引に番号があればそれ）
+//! - 請求書番号は**渡されたものだけを使う**（こちらでは振らない。番号は会計ソフトか経理が決める）
+//! - 期日が休みなら次の営業日を期日として数える（`due_on_holiday` で前の営業日にもできる）
 //! - 催促は期日の翌営業日から（`grace_business_days` = 0）
 //! - 催促の文面（`reminder_template`）。社名は `{company}` の印で差し込む
+//!
+//! ## 催促の文面を作るとき（入金が無いと言い切れるときだけ）
+//!
+//! 次のどれかに当たる間は文面を作らず、「入金を確かめる」（[`OverdueAction::CheckDeposits`]）に回す。
+//!
+//! - この請求が、要確認の入金の候補に入っている
+//! - どの請求にも当たらない入金が残っている
+//! - 入金の明細を、期日より後まで読めていない（`DepositState::read_until`）
+//! - 発行元が未設定・請求書番号が無い
 
 use std::collections::BTreeSet;
 
@@ -19,18 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::flow::detect::BusinessCalendar;
 
+use super::payments::DepositState;
 use super::{MoneySettings, Yen};
-
-/// 取引の金額の意味（**仮**）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AmountBasis {
-    /// 税込（仮の既定）
-    #[default]
-    Inclusive,
-    /// 税抜
-    Exclusive,
-}
 
 /// 期日の決まり（**仮**）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,21 +48,45 @@ impl Default for DueRule {
     }
 }
 
+/// 期日が休みの日の扱い（**仮**）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DueOnHoliday {
+    /// 次の営業日を期日として数える（仮の既定。翌営業日に払う会社へ、その日の朝に催促しない）
+    #[default]
+    NextBusinessDay,
+    /// 前の営業日を期日として数える（契約による）
+    PreviousBusinessDay,
+}
+
+/// 数える期日。期日が休みなら設定に合わせて次の営業日か前の営業日
+pub fn effective_due_on(
+    due_on: NaiveDate,
+    cal: &BusinessCalendar,
+    policy: DueOnHoliday,
+) -> NaiveDate {
+    if cal.is_business_day(due_on) {
+        return due_on;
+    }
+    match policy {
+        DueOnHoliday::NextBusinessDay => cal.on_or_after(due_on),
+        DueOnHoliday::PreviousBusinessDay => cal.sub(due_on, 1),
+    }
+}
+
 /// 請求書と未入金の設定（**仮**の値はすべて設定で変えられる）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BillingSettings {
     pub money: MoneySettings,
-    /// 取引の金額の意味（仮: 税込）
-    pub amount_basis: AmountBasis,
     /// 発行元（請求書の宛先欄と文面）。空なら下書きに「未設定」と出す
     pub issuer: String,
     /// 期日の決まり（仮: 翌月末）
     pub due_rule: DueRule,
+    /// 期日が休みの日の扱い（仮: 次の営業日）
+    pub due_on_holiday: DueOnHoliday,
     /// 取引に品目が無いときの品目
     pub default_item: String,
-    /// 請求書番号の文面（`{month}` `{seq}` `{seq3}` `{deal}`）。空なら番号なし
-    pub invoice_no_template: String,
     /// 請求書のメモの文面（`{company}` `{item}` `{month}` `{deal}`）
     pub memo_template: String,
     /// 顧客あての催促の文面（人が押す。`{company}` `{contact}` `{month}` `{invoice_no}` `{due_on}`
@@ -76,11 +100,10 @@ impl Default for BillingSettings {
     fn default() -> Self {
         Self {
             money: MoneySettings::default(),
-            amount_basis: AmountBasis::default(),
             issuer: String::new(),
             due_rule: DueRule::default(),
+            due_on_holiday: DueOnHoliday::default(),
             default_item: "求人掲載料".to_string(),
-            invoice_no_template: "{month}-{seq3}".to_string(),
             memo_template: "{month}分 {item}".to_string(),
             reminder_template: "{company} 御中\n\n平素よりお世話になっております。{issuer} です。\n{month}分のご請求（請求書番号 {invoice_no}）につきまして、期日 {due_on} を {business_days} 営業日過ぎております。\n未入金の額は {remaining} 円です。\nお振り込み済みの場合は行き違いですので、ご容赦ください。\n\n{issuer}".to_string(),
             grace_business_days: 0,
@@ -107,7 +130,7 @@ pub struct InvoiceSource {
     pub issue_on: Option<NaiveDate>,
     /// 期日（任意。無ければ `due_rule`）
     pub due_on: Option<NaiveDate>,
-    /// 請求書番号（任意。無ければ `invoice_no_template`）
+    /// 請求書番号（**渡されたものだけを使う**。無ければ下書きに番号なしと出す）
     pub invoice_no: Option<String>,
     /// 品目（任意。無ければ `default_item`）
     pub item: Option<String>,
@@ -168,6 +191,16 @@ pub struct Receivable {
     pub billing_month: String,
 }
 
+/// 未入金に対して次にすること。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverdueAction {
+    /// 催促の文面を作る（入金が無いと言い切れる）
+    Reminder,
+    /// 入金を確かめてもらう（入金があるかもしれない・まだ確かめられない）
+    CheckDeposits,
+}
+
 /// 期日を過ぎた未入金 1 件。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverdueNotice {
@@ -181,11 +214,19 @@ pub struct OverdueNotice {
     pub paid: Yen,
     /// 未入金
     pub remaining: Yen,
+    /// 取引の期日
     pub due_on: NaiveDate,
+    /// 数える期日（期日が休みなら次の営業日。設定で前の営業日にもできる）
+    pub effective_due_on: NaiveDate,
     /// 期日を過ぎた営業日数
     pub overdue_business_days: u32,
-    /// 顧客あての連絡の文面（人が押す。送らない）
-    pub reminder_text: String,
+    /// 次にすること
+    pub action: OverdueAction,
+    /// 顧客あての連絡の文面（`Reminder` のときだけ。人が押す。送らない）
+    pub reminder_text: Option<String>,
+    /// 催促の文面を作らなかった理由（`CheckDeposits` のとき）
+    #[serde(default)]
+    pub hold_reasons: Vec<String>,
     /// 確かめてほしいこと
     pub warnings: Vec<String>,
 }
@@ -193,7 +234,6 @@ pub struct OverdueNotice {
 /// 請求書の下書きを作る。税区分が未登録・請求月が読めない・金額が 0 以下の取引は出さない。
 pub fn draft_invoices(sources: &[InvoiceSource], settings: &BillingSettings) -> InvoiceDrafts {
     let mut out = InvoiceDrafts::default();
-    let mut seq = 0usize;
     for s in sources {
         let label = source_label(&s.deal_id);
         let Some(month) = parse_month(&s.billing_month) else {
@@ -215,10 +255,12 @@ pub fn draft_invoices(sources: &[InvoiceSource], settings: &BillingSettings) -> 
             ));
             continue;
         };
-        seq += 1;
-        let mut warnings = Vec::new();
+        let mut warnings = vec![settings.money.amount_basis_note()];
         if settings.issuer.trim().is_empty() {
             warnings.push("発行元が未設定です（設定の issuer）".to_string());
+        }
+        if s.company.trim().is_empty() {
+            warnings.push("会社名が空です。宛先を確かめてください".to_string());
         }
         let month_label = format!("{:04}-{:02}", month.year(), month.month());
         let issue_on = s.issue_on.unwrap_or_else(|| last_day(month));
@@ -235,16 +277,7 @@ pub fn draft_invoices(sources: &[InvoiceSource], settings: &BillingSettings) -> 
         if due_on < issue_on {
             warnings.push("期日が発行日より前です".to_string());
         }
-        let (subtotal, tax, total) = match settings.amount_basis {
-            AmountBasis::Inclusive => {
-                let tax = settings.money.tax_in_inclusive(s.amount, class.rate_bp);
-                (s.amount - tax, tax, s.amount)
-            }
-            AmountBasis::Exclusive => {
-                let tax = settings.money.tax_on_exclusive(s.amount, class.rate_bp);
-                (s.amount, tax, s.amount + tax)
-            }
-        };
+        let (subtotal, tax, total) = settings.money.split_amount(s.amount, class.rate_bp);
         let item = s
             .item
             .as_deref()
@@ -252,27 +285,19 @@ pub fn draft_invoices(sources: &[InvoiceSource], settings: &BillingSettings) -> 
             .filter(|x| !x.is_empty())
             .unwrap_or(settings.default_item.as_str())
             .to_string();
-        let invoice_no = match s
+        // 請求書番号は渡されたものだけを使う（こちらでは振らない。番号は入金の照らしにも使う）
+        let invoice_no = s
             .invoice_no
             .as_deref()
             .map(str::trim)
             .filter(|x| !x.is_empty())
-        {
-            Some(n) => Some(n.to_string()),
-            None => {
-                let t = settings.invoice_no_template.trim();
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(
-                        t.replace("{month}", &month_label)
-                            .replace("{seq3}", &format!("{seq:03}"))
-                            .replace("{seq}", &seq.to_string())
-                            .replace("{deal}", s.deal_id.trim()),
-                    )
-                }
-            }
-        };
+            .map(str::to_string);
+        if invoice_no.is_none() {
+            warnings.push(
+                "請求書番号がありません。番号は会計ソフトか経理が決めたものだけを使います（こちらでは振りません）"
+                    .to_string(),
+            );
+        }
         let memo = render(
             &settings.memo_template,
             &[
@@ -321,25 +346,39 @@ pub fn draft_invoices(sources: &[InvoiceSource], settings: &BillingSettings) -> 
 /// 期日を過ぎた未入金の一覧と、顧客あての文面を作る。
 ///
 /// 期日の翌営業日から出る（`grace_business_days` で遅らせられる）。入金済みは出さない。
+/// 期日が休みなら `due_on_holiday` に沿って数える期日を決める。
+/// **催促の文面は、入金が無いと言い切れるときだけ作る**（[`DepositState`] を見る）。
 pub fn overdue_notices(
     receivables: &[Receivable],
     today: NaiveDate,
     cal: &BusinessCalendar,
     settings: &BillingSettings,
+    deposits: &DepositState,
 ) -> Vec<OverdueNotice> {
     let mut out = Vec::new();
     for r in receivables {
         let remaining = r.amount - r.paid;
-        if remaining <= 0 || today <= r.due_on {
+        if remaining <= 0 {
             continue;
         }
-        let overdue = cal.between(r.due_on, today);
+        let effective_due = effective_due_on(r.due_on, cal, settings.due_on_holiday);
+        if today <= effective_due {
+            continue;
+        }
+        let overdue = cal.between(effective_due, today);
         if overdue <= settings.grace_business_days {
             continue;
         }
         let mut warnings = Vec::new();
-        if settings.issuer.trim().is_empty() {
-            warnings.push("発行元が未設定です（設定の issuer）".to_string());
+        if effective_due != r.due_on {
+            warnings.push(format!(
+                "期日 {} が休みなので、{} を期日として数えました",
+                r.due_on.format("%Y-%m-%d"),
+                effective_due.format("%Y-%m-%d")
+            ));
+        }
+        if r.company.trim().is_empty() {
+            warnings.push("会社名が空です。宛先を確かめてください".to_string());
         }
         if r.contact_name
             .as_deref()
@@ -349,50 +388,88 @@ pub fn overdue_notices(
         {
             warnings.push("請求先の担当者名が未設定です（宛名は会社名だけ）".to_string());
         }
-        if r.invoice_no
+
+        // 催促の文面は、入金が無いと言い切れるときだけ作る
+        let mut hold_reasons = Vec::new();
+        if let Some(ids) = deposits.pending.get(&r.deal_id) {
+            if !ids.is_empty() {
+                hold_reasons.push(format!(
+                    "入金の候補があります（入金 {}）。入金を確かめてください",
+                    ids.join("、")
+                ));
+            }
+        }
+        if !deposits.unmatched_deposit_ids.is_empty() {
+            hold_reasons.push(format!(
+                "どの請求にも当たらない入金が {} 件あります（入金 {}）。どの請求の入金か確かめてください",
+                deposits.unmatched_deposit_ids.len(),
+                deposits.unmatched_deposit_ids.join("、")
+            ));
+        }
+        match deposits.read_until {
+            None => hold_reasons.push(
+                "入金の明細をいつまで読んだか分かりません。読み取りの範囲を確かめてください"
+                    .to_string(),
+            ),
+            Some(d) if d <= effective_due => hold_reasons.push(format!(
+                "入金の明細は {} までしか読めていません（期日 {} より後まで読めていません）",
+                d.format("%Y-%m-%d"),
+                effective_due.format("%Y-%m-%d")
+            )),
+            Some(_) => {}
+        }
+        if settings.issuer.trim().is_empty() {
+            hold_reasons.push("発行元が未設定です（設定の issuer）".to_string());
+        }
+        let invoice_no = r
+            .invoice_no
             .as_deref()
             .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
-            warnings.push("請求書番号がありません（文面の番号が空欄）".to_string());
+            .filter(|x| !x.is_empty())
+            .map(str::to_string);
+        if invoice_no.is_none() {
+            hold_reasons.push("請求書番号がありません".to_string());
         }
-        let invoice_no = r.invoice_no.as_deref().unwrap_or("").trim();
-        let due_on_text = r.due_on.format("%Y-%m-%d").to_string();
-        let remaining_text = yen_text(remaining);
-        let amount_text = yen_text(r.amount);
-        let overdue_text = overdue.to_string();
-        let reminder_text = render(
-            &settings.reminder_template,
-            &[
-                ("company", r.company.trim()),
-                ("contact", r.contact_name.as_deref().unwrap_or("").trim()),
-                ("month", r.billing_month.trim()),
-                ("invoice_no", invoice_no),
-                ("due_on", due_on_text.as_str()),
-                ("remaining", remaining_text.as_str()),
-                ("amount", amount_text.as_str()),
-                ("business_days", overdue_text.as_str()),
-                ("issuer", settings.issuer.trim()),
-            ],
-            &mut warnings,
-        );
+
+        let (action, reminder_text) = if hold_reasons.is_empty() {
+            let due_on_text = effective_due.format("%Y-%m-%d").to_string();
+            let remaining_text = yen_text(remaining);
+            let amount_text = yen_text(r.amount);
+            let overdue_text = overdue.to_string();
+            let text = render(
+                &settings.reminder_template,
+                &[
+                    ("company", r.company.trim()),
+                    ("contact", r.contact_name.as_deref().unwrap_or("").trim()),
+                    ("month", r.billing_month.trim()),
+                    ("invoice_no", invoice_no.as_deref().unwrap_or("")),
+                    ("due_on", due_on_text.as_str()),
+                    ("remaining", remaining_text.as_str()),
+                    ("amount", amount_text.as_str()),
+                    ("business_days", overdue_text.as_str()),
+                    ("issuer", settings.issuer.trim()),
+                ],
+                &mut warnings,
+            );
+            (OverdueAction::Reminder, Some(text))
+        } else {
+            (OverdueAction::CheckDeposits, None)
+        };
+
         out.push(OverdueNotice {
             deal_id: r.deal_id.clone(),
             company: r.company.clone(),
-            invoice_no: r
-                .invoice_no
-                .as_deref()
-                .map(str::trim)
-                .filter(|x| !x.is_empty())
-                .map(str::to_string),
+            invoice_no,
             billing_month: r.billing_month.clone(),
             amount: r.amount,
             paid: r.paid,
             remaining,
             due_on: r.due_on,
+            effective_due_on: effective_due,
             overdue_business_days: overdue,
+            action,
             reminder_text,
+            hold_reasons,
             warnings,
         });
     }
@@ -620,16 +697,27 @@ fn last_day(month: NaiveDate) -> NaiveDate {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::super::payments::DepositState;
+    use super::super::{AmountBasis, MoneySettings};
     use super::*;
-    use std::collections::BTreeSet;
+
+    // 社名はすべて架空（テスト用）
+    const MIDORI: &str = "株式会社テストミドリ";
+    const SORA: &str = "有限会社テストソラ";
 
     fn cal() -> BusinessCalendar {
-        // 土日だけの暦（休みは足さない）
+        // 土日だけの暦（12/31 と 1/1 だけ休みを足す）
         let mut days = BTreeSet::new();
         days.insert(NaiveDate::from_ymd_opt(2026, 12, 31).unwrap());
         let mut yearly = BTreeSet::new();
         yearly.insert((1, 1));
         BusinessCalendar::new(days, yearly)
+    }
+
+    fn day(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).expect("日付")
     }
 
     fn src(id: &str, company: &str, amount: Yen, month: &str) -> InvoiceSource {
@@ -649,41 +737,105 @@ mod tests {
         }
     }
 
+    /// 入金の明細を期日より後まで読めている状態
+    fn read_all() -> DepositState {
+        DepositState {
+            read_until: Some(day(2027, 1, 31)),
+            ..DepositState::default()
+        }
+    }
+
+    fn receivable(id: &str, company: &str, amount: Yen, due: (i32, u32, u32)) -> Receivable {
+        Receivable {
+            deal_id: id.to_string(),
+            company: company.to_string(),
+            contact_name: Some("テスト太郎".to_string()),
+            invoice_no: Some("T-90001".to_string()),
+            amount,
+            paid: 0,
+            due_on: day(due.0, due.1, due.2),
+            billing_month: "2026-11".to_string(),
+        }
+    }
+
     #[test]
     fn 請求書の下書きは会社_金額_期日を出す() {
-        let s = src("1001", "株式会社テストミドリ", 110_000, "2026-11");
+        let s = InvoiceSource {
+            invoice_no: Some("T-90001".to_string()),
+            ..src("1001", MIDORI, 110_000, "2026-11")
+        };
         let out = draft_invoices(&[s], &settings());
         assert_eq!(out.drafts.len(), 1);
         assert!(out.skipped.is_empty(), "{:?}", out.skipped);
         let d = &out.drafts[0];
-        assert_eq!(d.company, "株式会社テストミドリ");
+        assert_eq!(d.company, MIDORI);
         // 発行日 = 請求月の末日、期日 = 翌月末
-        assert_eq!(d.issue_on, NaiveDate::from_ymd_opt(2026, 11, 30).unwrap());
-        assert_eq!(d.due_on, NaiveDate::from_ymd_opt(2026, 12, 31).unwrap());
+        assert_eq!(d.issue_on, day(2026, 11, 30));
+        assert_eq!(d.due_on, day(2026, 12, 31));
         // 税込 110,000 = 税抜 100,000 + 税 10,000
         assert_eq!(d.subtotal, 100_000);
         assert_eq!(d.tax, 10_000);
         assert_eq!(d.total, 110_000);
         assert_eq!(d.tax_class_name, "課税売上10%");
-        assert_eq!(d.invoice_no.as_deref(), Some("2026-11-001"));
+        assert_eq!(d.invoice_no.as_deref(), Some("T-90001"));
         assert!(d.text.contains("株式会社テストミドリ 御中"));
         assert!(d.text.contains("合計（税込）: 110,000 円"));
         assert!(d.text.contains("期日: 2026-12-31"));
         // 期日は設定で計算したので、確かめてもらう
         assert!(d.warnings.iter().any(|w| w.contains("期日は設定")));
+        // 税込か税抜かは決まるまで注意を出す
+        assert!(d.warnings.iter().any(|w| w.contains("税込か税抜か")));
+    }
+
+    #[test]
+    fn 請求書番号は渡されたものだけを使う() {
+        // 番号を渡さなければ振らない（作り直すたびに番号が変わるのを避ける）
+        let sources = vec![
+            src("1001", MIDORI, 110_000, "2026-11"),
+            src("1002", SORA, 220_000, "2026-11"),
+        ];
+        let out = draft_invoices(&sources, &settings());
+        assert_eq!(out.drafts.len(), 2);
+        assert!(out.drafts.iter().all(|d| d.invoice_no.is_none()));
+        assert!(out
+            .drafts
+            .iter()
+            .all(|d| d.warnings.iter().any(|w| w.contains("請求書番号"))));
+
+        // 渡した番号はそのまま使う
+        let s = InvoiceSource {
+            invoice_no: Some("T-90002".to_string()),
+            ..src("1002", SORA, 220_000, "2026-11")
+        };
+        let out = draft_invoices(&[s], &settings());
+        assert_eq!(out.drafts[0].invoice_no.as_deref(), Some("T-90002"));
+        assert!(!out.drafts[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("請求書番号")));
+    }
+
+    #[test]
+    fn 会社名が空なら注意する() {
+        let s = InvoiceSource {
+            invoice_no: Some("T-90001".to_string()),
+            ..src("1001", "", 110_000, "2026-11")
+        };
+        let d = &draft_invoices(&[s], &settings()).drafts[0];
+        assert!(d.warnings.iter().any(|w| w.contains("会社名が空")));
     }
 
     #[test]
     fn 取引に期日と番号と品目があればそれを使う() {
         let s = InvoiceSource {
-            due_on: Some(NaiveDate::from_ymd_opt(2026, 12, 20).unwrap()),
+            due_on: Some(day(2026, 12, 20)),
             invoice_no: Some("T-90001".to_string()),
             item: Some("オプション".to_string()),
             contact_name: Some("テスト太郎".to_string()),
-            ..src("1001", "株式会社テストミドリ", 110_000, "2026-11")
+            ..src("1001", MIDORI, 110_000, "2026-11")
         };
         let d = &draft_invoices(&[s], &settings()).drafts[0];
-        assert_eq!(d.due_on, NaiveDate::from_ymd_opt(2026, 12, 20).unwrap());
+        assert_eq!(d.due_on, day(2026, 12, 20));
         assert_eq!(d.invoice_no.as_deref(), Some("T-90001"));
         assert_eq!(d.item, "オプション");
         assert!(d.text.contains("テスト太郎 様"));
@@ -693,26 +845,30 @@ mod tests {
     #[test]
     fn 税抜の金額として扱う設定では税込の合計を出す() {
         let settings = BillingSettings {
-            amount_basis: AmountBasis::Exclusive,
+            money: MoneySettings {
+                amount_basis: AmountBasis::Exclusive,
+                ..MoneySettings::default()
+            },
             ..settings()
         };
-        let d = &draft_invoices(
-            &[src("1001", "株式会社テストミドリ", 100_000, "2026-11")],
-            &settings,
-        )
-        .drafts[0];
+        let s = InvoiceSource {
+            invoice_no: Some("T-90001".to_string()),
+            ..src("1001", MIDORI, 100_000, "2026-11")
+        };
+        let d = &draft_invoices(&[s], &settings).drafts[0];
         assert_eq!(d.subtotal, 100_000);
         assert_eq!(d.tax, 10_000);
         assert_eq!(d.total, 110_000);
+        assert!(d.warnings.iter().any(|w| w.contains("税抜")));
     }
 
     #[test]
     fn 税区分が未登録_請求月が読めない_金額が0なら出さない() {
         let sources = vec![
-            src("1001", "株式会社テストミドリ", 110_000, "2026-11"),
+            src("1001", MIDORI, 110_000, "2026-11"),
             InvoiceSource {
                 tax_class: "taxable_8".to_string(),
-                ..src("1002", "有限会社テストソラ", 110_000, "2026-11")
+                ..src("1002", SORA, 110_000, "2026-11")
             },
             src("1003", "合同会社テストツキ", 110_000, "2026/11"),
             src("1004", "株式会社テストカゼ", 0, "2026-11"),
@@ -736,148 +892,207 @@ mod tests {
 
     #[test]
     fn 発行元が未設定なら警告する() {
-        let d = &draft_invoices(
-            &[src("1001", "株式会社テストミドリ", 110_000, "2026-11")],
-            &BillingSettings::default(),
-        )
-        .drafts[0];
+        let s = InvoiceSource {
+            invoice_no: Some("T-90001".to_string()),
+            ..src("1001", MIDORI, 110_000, "2026-11")
+        };
+        let d = &draft_invoices(&[s], &BillingSettings::default()).drafts[0];
         assert!(d.warnings.iter().any(|w| w.contains("発行元が未設定")));
         assert!(d.text.contains("発行元: （未設定）"));
-    }
-
-    #[test]
-    fn 複数の請求書は連番になる() {
-        let sources = vec![
-            src("1001", "株式会社テストミドリ", 110_000, "2026-11"),
-            src("1002", "有限会社テストソラ", 220_000, "2026-11"),
-        ];
-        let out = draft_invoices(&sources, &settings());
-        assert_eq!(out.drafts[0].invoice_no.as_deref(), Some("2026-11-001"));
-        assert_eq!(out.drafts[1].invoice_no.as_deref(), Some("2026-11-002"));
     }
 
     #[test]
     fn 期日は営業日の暦を使わず月末で計算する() {
         // 12 月 31 日発行 → 1 か月後の月末 = 1 月 31 日
         assert_eq!(
-            due_of(
-                NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
-                DueRule::MonthEndAfter { months: 1 }
-            ),
-            NaiveDate::from_ymd_opt(2027, 1, 31).unwrap()
+            due_of(day(2026, 12, 31), DueRule::MonthEndAfter { months: 1 }),
+            day(2027, 1, 31)
         );
         // 2 か月後
         assert_eq!(
-            due_of(
-                NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
-                DueRule::MonthEndAfter { months: 2 }
-            ),
-            NaiveDate::from_ymd_opt(2027, 1, 31).unwrap()
+            due_of(day(2026, 11, 30), DueRule::MonthEndAfter { months: 2 }),
+            day(2027, 1, 31)
         );
         // 日数で決める
         assert_eq!(
-            due_of(
-                NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
-                DueRule::DaysAfter { days: 14 }
-            ),
-            NaiveDate::from_ymd_opt(2026, 12, 14).unwrap()
+            due_of(day(2026, 11, 30), DueRule::DaysAfter { days: 14 }),
+            day(2026, 12, 14)
         );
-    }
-
-    fn receivable(id: &str, company: &str, amount: Yen, due: (i32, u32, u32)) -> Receivable {
-        Receivable {
-            deal_id: id.to_string(),
-            company: company.to_string(),
-            contact_name: Some("テスト太郎".to_string()),
-            invoice_no: Some("T-90001".to_string()),
-            amount,
-            paid: 0,
-            due_on: NaiveDate::from_ymd_opt(due.0, due.1, due.2).unwrap(),
-            billing_month: "2026-11".to_string(),
-        }
     }
 
     #[test]
     fn 期日の翌営業日から未入金が出る() {
         let cal = cal();
         // 期日 2026-12-16 (水)。12/17 (木) から出る
-        let rs = vec![receivable(
-            "1001",
-            "株式会社テストミドリ",
-            110_000,
-            (2026, 12, 16),
-        )];
-        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
-        let out = overdue_notices(&rs, today, &cal, &settings());
+        let rs = vec![receivable("1001", MIDORI, 110_000, (2026, 12, 16))];
+        let out = overdue_notices(&rs, day(2026, 12, 17), &cal, &settings(), &read_all());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].remaining, 110_000);
         assert_eq!(out[0].overdue_business_days, 1);
-        assert!(out[0].reminder_text.contains("株式会社テストミドリ 御中"));
-        assert!(out[0].reminder_text.contains("110,000 円"));
-        assert!(out[0].reminder_text.contains("2026-12-16"));
-        assert!(out[0].reminder_text.contains("請求書番号 T-90001"));
+        assert_eq!(out[0].action, OverdueAction::Reminder);
+        let text = out[0].reminder_text.as_deref().expect("文面");
+        assert!(text.contains("株式会社テストミドリ 御中"));
+        assert!(text.contains("110,000 円"));
+        assert!(text.contains("2026-12-16"));
+        assert!(text.contains("請求書番号 T-90001"));
 
         // 期日の日は出ない
-        let out = overdue_notices(
-            &rs,
-            NaiveDate::from_ymd_opt(2026, 12, 16).unwrap(),
-            &cal,
-            &settings(),
-        );
+        let out = overdue_notices(&rs, day(2026, 12, 16), &cal, &settings(), &read_all());
         assert!(out.is_empty());
         // 期日より前も出ない
-        let out = overdue_notices(
-            &rs,
-            NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
-            &cal,
-            &settings(),
-        );
+        let out = overdue_notices(&rs, day(2026, 12, 15), &cal, &settings(), &read_all());
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn 入金の候補があるときは催促の文面を作らない() {
+        let cal = cal();
+        let rs = vec![receivable("1001", MIDORI, 110_000, (2026, 12, 16))];
+        let today = day(2026, 12, 17);
+
+        // 手数料を引かれた形の入金があって、要確認で候補になっている
+        let mut pending = BTreeMap::new();
+        pending.insert("1001".to_string(), vec!["d1".to_string()]);
+        let deposits = DepositState {
+            read_until: Some(day(2026, 12, 31)),
+            pending,
+            unmatched_deposit_ids: Vec::new(),
+        };
+        let out = overdue_notices(&rs, today, &cal, &settings(), &deposits);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].action, OverdueAction::CheckDeposits);
+        assert!(out[0].reminder_text.is_none());
+        assert!(out[0]
+            .hold_reasons
+            .iter()
+            .any(|r| r.contains("入金の候補") && r.contains("d1")));
+
+        // どの請求にも当たらない入金が残っている間も作らない
+        let deposits = DepositState {
+            read_until: Some(day(2026, 12, 31)),
+            pending: BTreeMap::new(),
+            unmatched_deposit_ids: vec!["d9".to_string()],
+        };
+        let out = overdue_notices(&rs, today, &cal, &settings(), &deposits);
+        assert_eq!(out[0].action, OverdueAction::CheckDeposits);
+        assert!(out[0].reminder_text.is_none());
+        assert!(out[0]
+            .hold_reasons
+            .iter()
+            .any(|r| r.contains("当たらない入金") && r.contains("d9")));
+    }
+
+    #[test]
+    fn 明細を期日より後まで読めていなければ催促の文面を作らない() {
+        let cal = cal();
+        let rs = vec![receivable("1001", MIDORI, 110_000, (2026, 12, 16))];
+        let today = day(2026, 12, 17);
+
+        // 期日の前までしか読めていない
+        let deposits = DepositState {
+            read_until: Some(day(2026, 12, 15)),
+            ..DepositState::default()
+        };
+        let out = overdue_notices(&rs, today, &cal, &settings(), &deposits);
+        assert_eq!(out[0].action, OverdueAction::CheckDeposits);
+        assert!(out[0].reminder_text.is_none());
+        assert!(out[0]
+            .hold_reasons
+            .iter()
+            .any(|r| r.contains("までしか読めていません")));
+
+        // 期日ちょうども「後」ではない
+        let deposits = DepositState {
+            read_until: Some(day(2026, 12, 16)),
+            ..DepositState::default()
+        };
+        let out = overdue_notices(&rs, today, &cal, &settings(), &deposits);
+        assert_eq!(out[0].action, OverdueAction::CheckDeposits);
+
+        // いつまで読んだか分からない
+        let out = overdue_notices(&rs, today, &cal, &settings(), &DepositState::default());
+        assert_eq!(out[0].action, OverdueAction::CheckDeposits);
+        assert!(out[0]
+            .hold_reasons
+            .iter()
+            .any(|r| r.contains("いつまで読んだか分かりません")));
+
+        // 期日より後まで読めていれば作る
+        let deposits = DepositState {
+            read_until: Some(day(2026, 12, 17)),
+            ..DepositState::default()
+        };
+        let out = overdue_notices(&rs, today, &cal, &settings(), &deposits);
+        assert_eq!(out[0].action, OverdueAction::Reminder);
+        assert!(out[0].reminder_text.is_some());
+    }
+
+    #[test]
+    fn 期日が休みなら次の営業日を期日として数える() {
+        let cal = cal();
+        // 期日 2026-12-13 (日)。次の営業日 12/14 (月) を期日として数える
+        let rs = vec![receivable("1001", MIDORI, 110_000, (2026, 12, 13))];
+
+        // 月曜の朝は、まだ期日を過ぎていない
+        let out = overdue_notices(&rs, day(2026, 12, 14), &cal, &settings(), &read_all());
+        assert!(out.is_empty());
+
+        // 火曜の朝なら 1 営業日過ぎる
+        let out = overdue_notices(&rs, day(2026, 12, 15), &cal, &settings(), &read_all());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].due_on, day(2026, 12, 13));
+        assert_eq!(out[0].effective_due_on, day(2026, 12, 14));
+        assert_eq!(out[0].overdue_business_days, 1);
+        assert!(out[0].warnings.iter().any(|w| w.contains("休み")));
+    }
+
+    #[test]
+    fn 期日が休みでも前の営業日を期日とする設定にできる() {
+        let cal = cal();
+        let rs = vec![receivable("1001", MIDORI, 110_000, (2026, 12, 13))];
+        let settings = BillingSettings {
+            due_on_holiday: DueOnHoliday::PreviousBusinessDay,
+            ..settings()
+        };
+        // 前の営業日 12/11 (金) を期日とするので、月曜の朝でも 1 営業日過ぎる
+        let out = overdue_notices(&rs, day(2026, 12, 14), &cal, &settings, &read_all());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].effective_due_on, day(2026, 12, 11));
+        assert_eq!(out[0].overdue_business_days, 1);
     }
 
     #[test]
     fn 入金済みと一部入金は残額だけ出す() {
         let cal = cal();
-        let today = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
-        let mut paid = receivable("1001", "株式会社テストミドリ", 110_000, (2026, 12, 16));
+        let today = day(2026, 12, 25);
+        let mut paid = receivable("1001", MIDORI, 110_000, (2026, 12, 16));
         paid.paid = 110_000;
-        let mut part = receivable("1002", "有限会社テストソラ", 220_000, (2026, 12, 16));
+        let mut part = receivable("1002", SORA, 220_000, (2026, 12, 16));
         part.paid = 100_000;
-        let out = overdue_notices(&[paid, part], today, &cal, &settings());
+        let out = overdue_notices(&[paid, part], today, &cal, &settings(), &read_all());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].deal_id, "1002");
         assert_eq!(out[0].remaining, 120_000);
-        assert!(out[0].reminder_text.contains("120,000 円"));
+        assert!(out[0]
+            .reminder_text
+            .as_deref()
+            .unwrap()
+            .contains("120,000 円"));
     }
 
     #[test]
     fn 猶予を設定すると催促を遅らせる() {
         let cal = cal();
-        let rs = vec![receivable(
-            "1001",
-            "株式会社テストミドリ",
-            110_000,
-            (2026, 12, 16),
-        )];
+        let rs = vec![receivable("1001", MIDORI, 110_000, (2026, 12, 16))];
         let settings = BillingSettings {
             grace_business_days: 3,
             ..settings()
         };
         // 12/17 は 1 営業日 → 猶予 3 なので出ない
-        let out = overdue_notices(
-            &rs,
-            NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(),
-            &cal,
-            &settings,
-        );
+        let out = overdue_notices(&rs, day(2026, 12, 17), &cal, &settings, &read_all());
         assert!(out.is_empty());
         // 12/22 (月) は 4 営業日 → 出る
-        let out = overdue_notices(
-            &rs,
-            NaiveDate::from_ymd_opt(2026, 12, 22).unwrap(),
-            &cal,
-            &settings,
-        );
+        let out = overdue_notices(&rs, day(2026, 12, 22), &cal, &settings, &read_all());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].overdue_business_days, 4);
     }
@@ -887,57 +1102,56 @@ mod tests {
         let cal = cal();
         // 期日 2026-12-30 (水)。12/31 と 1/1 は休み、1/2 (土)・1/3 (日) も休み。
         // 1/5 (火) までで 1/4 (月)・1/5 (火) の 2 営業日
-        let rs = vec![receivable(
-            "1001",
-            "株式会社テストミドリ",
-            110_000,
-            (2026, 12, 30),
-        )];
-        let out = overdue_notices(
-            &rs,
-            NaiveDate::from_ymd_opt(2027, 1, 5).unwrap(),
-            &cal,
-            &settings(),
-        );
+        let rs = vec![receivable("1001", MIDORI, 110_000, (2026, 12, 30))];
+        let out = overdue_notices(&rs, day(2027, 1, 5), &cal, &settings(), &read_all());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].overdue_business_days, 2);
     }
 
     #[test]
-    fn 担当者名と請求書番号が無ければ警告する() {
+    fn 請求書番号と発行元が無ければ文面を作らない() {
+        let cal = cal();
+        let today = day(2026, 12, 17);
+        // 請求書番号が無い
+        let r = Receivable {
+            invoice_no: None,
+            ..receivable("1001", MIDORI, 110_000, (2026, 12, 16))
+        };
+        let out = overdue_notices(&[r], today, &cal, &settings(), &read_all());
+        assert_eq!(out[0].action, OverdueAction::CheckDeposits);
+        assert!(out[0].reminder_text.is_none());
+        assert!(out[0].hold_reasons.iter().any(|r| r.contains("請求書番号")));
+
+        // 発行元が未設定
+        let rs = vec![receivable("1001", MIDORI, 110_000, (2026, 12, 16))];
+        let out = overdue_notices(&rs, today, &cal, &BillingSettings::default(), &read_all());
+        assert_eq!(out[0].action, OverdueAction::CheckDeposits);
+        assert!(out[0]
+            .hold_reasons
+            .iter()
+            .any(|r| r.contains("発行元が未設定")));
+    }
+
+    #[test]
+    fn 担当者名が無ければ注意する() {
         let cal = cal();
         let r = Receivable {
             contact_name: None,
-            invoice_no: None,
-            ..receivable("1001", "株式会社テストミドリ", 110_000, (2026, 12, 16))
+            ..receivable("1001", MIDORI, 110_000, (2026, 12, 16))
         };
-        let out = overdue_notices(
-            &[r],
-            NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(),
-            &cal,
-            &settings(),
-        );
+        let out = overdue_notices(&[r], day(2026, 12, 17), &cal, &settings(), &read_all());
         assert_eq!(out.len(), 1);
         assert!(out[0].warnings.iter().any(|w| w.contains("担当者名")));
-        assert!(out[0].warnings.iter().any(|w| w.contains("請求書番号")));
-        // 番号が空でも文面が崩れない（空の括弧は消す）
-        assert!(!out[0].reminder_text.contains("（）"));
-        assert!(!out[0].reminder_text.contains("  "));
     }
 
     #[test]
     fn 未入金は過ぎた日数の多い順に並ぶ() {
         let cal = cal();
         let rs = vec![
-            receivable("1001", "株式会社テストミドリ", 110_000, (2026, 12, 16)),
-            receivable("1002", "有限会社テストソラ", 220_000, (2026, 12, 1)),
+            receivable("1001", MIDORI, 110_000, (2026, 12, 16)),
+            receivable("1002", SORA, 220_000, (2026, 12, 1)),
         ];
-        let out = overdue_notices(
-            &rs,
-            NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(),
-            &cal,
-            &settings(),
-        );
+        let out = overdue_notices(&rs, day(2026, 12, 17), &cal, &settings(), &read_all());
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].deal_id, "1002");
         assert_eq!(out[1].deal_id, "1001");
@@ -949,11 +1163,11 @@ mod tests {
             memo_template: "{month}分 {unknown}".to_string(),
             ..settings()
         };
-        let d = &draft_invoices(
-            &[src("1001", "株式会社テストミドリ", 110_000, "2026-11")],
-            &settings,
-        )
-        .drafts[0];
+        let s = InvoiceSource {
+            invoice_no: Some("T-90001".to_string()),
+            ..src("1001", MIDORI, 110_000, "2026-11")
+        };
+        let d = &draft_invoices(&[s], &settings).drafts[0];
         assert!(d.warnings.iter().any(|w| w.contains("{unknown}")));
     }
 

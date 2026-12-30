@@ -16,6 +16,8 @@
 //! - 会計: <https://biz.moneyforward.com/support/account/guide/import-books/ib01.html>
 //!
 //! 値が決まっていない列は空にして [`AccountingFile::undecided`] に出す（決まっていない列に値を入れない）。
+//! 公式の説明で「入力不要」の列（作成日時・作成者・最終更新日時・最終更新者）と、
+//! 「0 か空欄」の税額の列も、同じ一覧に理由つきで出す。
 //!
 //! ## 仮で決めた所（設定で変えられる）
 //!
@@ -23,6 +25,8 @@
 //! - 取引日 = 計上月 の末日（取引に日付があればそれ）
 //! - 経理方式 = 税込（`bookkeeping`）。税抜（内税）・税抜（別記）も選べる
 //! - 文字コード = Shift_JIS、改行 = CRLF
+//!   （会計Plus のヘルプに「Excel用（Shift-JIS）」と「その他（UTF-8）」のテンプレートがあると書いてある。
+//!   Excel で開くなら Shift_JIS。UTF-8 BOM にも切り替えられる）
 //! - 摘要の文面（`summary_template`）
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -148,6 +152,19 @@ impl Format {
         };
         let common = [
             u(
+                "借方税額手入力",
+                "税込なら空でよい（公式の指定は 0 か空欄。税抜（内税）のときだけ税額を入れる）",
+            ),
+            u(
+                "貸方税額手入力",
+                "税込なら空でよい（公式の指定は 0 か空欄。税抜（内税）のときだけ税額を入れる）",
+            ),
+            u("作成日時", "公式の説明で入力不要（取り込みに使われない）"),
+            u(
+                "最終更新日時",
+                "公式の説明で入力不要（取り込みに使われない）",
+            ),
+            u(
                 "借方補助科目",
                 "補助科目を使っているか不明（使うなら設定で科目名を入れる）",
             ),
@@ -210,8 +227,23 @@ impl Format {
                     u("貸方部門", "部門を使っているか不明"),
                     u("借方インボイス", "空欄は「適格」。経過措置の要否が不明"),
                     u("貸方インボイス", "空欄は「適格」。経過措置の要否が不明"),
+                    u(
+                        "借方税額",
+                        "公式の指定は 0 か空欄のみ。税込なら空でよい（消費税額は会計ソフトが計算する）",
+                    ),
+                    u(
+                        "貸方税額",
+                        "公式の指定は 0 か空欄のみ。税込なら空でよい（消費税額は会計ソフトが計算する）",
+                    ),
+                    u("作成者", "公式の説明で入力不要（取り込みに使われない）"),
+                    u("最終更新者", "公式の説明で入力不要（取り込みに使われない）"),
                 ];
-                v.extend(common);
+                // 33 列の形にだけある列は除く
+                v.extend(
+                    common
+                        .into_iter()
+                        .filter(|x| !x.column.ends_with("税額手入力")),
+                );
                 v
             }
         }
@@ -454,8 +486,10 @@ pub fn build(entries: &[AccountingEntry], settings: &AccountingSettings) -> Acco
         truncated: BTreeSet::new(),
         unmappable: BTreeSet::new(),
     };
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = vec![settings.money.amount_basis_note()];
     let mut months: BTreeSet<String> = BTreeSet::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut inner_tax_dropped = false;
     let mut total: Yen = 0;
     let mut tax_total: Yen = 0;
     let mut count = 0usize;
@@ -470,6 +504,18 @@ pub fn build(entries: &[AccountingEntry], settings: &AccountingSettings) -> Acco
             ));
             continue;
         };
+        let month_label = months_label(month);
+        // 同じ取引・同じ計上月は 1 件だけ出す（取り込むたびに新しい仕訳が登録され、上書きされないため）
+        let deal_key = e.deal_id.trim();
+        if !deal_key.is_empty() && !seen.insert((deal_key.to_string(), month_label.clone())) {
+            warnings.push(format!(
+                "{label}: 同じ取引・同じ計上月（{month_label}）が 2 回入っています。1 件だけ出しました"
+            ));
+            continue;
+        }
+        if e.company.trim().is_empty() {
+            warnings.push(format!("{label}: 会社名が空です。取引先を確かめてください"));
+        }
         if e.amount <= 0 {
             warnings.push(format!(
                 "{label}: 金額が {} 円（0 以下）なので出しませんでした",
@@ -510,17 +556,17 @@ pub fn build(entries: &[AccountingEntry], settings: &AccountingSettings) -> Acco
                 DatePolicy::FirstDay => month,
             },
         };
-        let tax = settings.money.tax_in_inclusive(e.amount, class.rate_bp);
-        let exclusive = e.amount - tax;
-        let summary = render(&settings.summary_template, e, &months_label(month));
-        let memo = render(&settings.memo_template, e, &months_label(month));
+        // 取引の金額が税込か税抜かは設定（money.amount_basis）でそろえる。請求書の下書きと同じ設定を使う
+        let (exclusive, tax, inclusive) = settings.money.split_amount(e.amount, class.rate_bp);
+        let summary = render(&settings.summary_template, e, &month_label);
+        let memo = render(&settings.memo_template, e, &month_label);
 
         b.begin();
         b.put_raw("取引No", no.to_string());
         b.put_raw("取引日", date.format("%Y/%m/%d").to_string());
         b.put_text("借方勘定科目", &settings.debit_account, MAX_ACCOUNT_CHARS);
         b.put_text("借方税区分", &settings.debit_tax_class, MAX_TEXT_CHARS);
-        b.put_raw("借方金額(円)", e.amount.to_string());
+        b.put_raw("借方金額(円)", inclusive.to_string());
         b.put_text("借方取引先", &e.company, 255);
         b.put_text("貸方勘定科目", &settings.credit_account, MAX_ACCOUNT_CHARS);
         b.put_text("貸方税区分", &class.name, MAX_TEXT_CHARS);
@@ -529,11 +575,16 @@ pub fn build(entries: &[AccountingEntry], settings: &AccountingSettings) -> Acco
         b.put_text("仕訳メモ", &memo, MAX_TEXT_CHARS);
         match settings.bookkeeping {
             Bookkeeping::TaxInclusive => {
-                b.put_raw("貸方金額(円)", e.amount.to_string());
+                b.put_raw("貸方金額(円)", inclusive.to_string());
             }
             Bookkeeping::TaxExclusiveInner => {
-                b.put_raw("貸方金額(円)", e.amount.to_string());
-                b.put_raw("貸方税額手入力", tax.to_string());
+                b.put_raw("貸方金額(円)", inclusive.to_string());
+                if b.has_column("貸方税額手入力") {
+                    b.put_raw("貸方税額手入力", tax.to_string());
+                } else {
+                    // 27 列の形には「貸方税額手入力」が無い。「貸方税額」は 0 か空欄だけなので入れられない
+                    inner_tax_dropped = true;
+                }
             }
             Bookkeeping::TaxExclusiveSeparate => {
                 b.put_raw("貸方金額(円)", exclusive.to_string());
@@ -552,7 +603,7 @@ pub fn build(entries: &[AccountingEntry], settings: &AccountingSettings) -> Acco
         }
         b.end();
 
-        total += e.amount;
+        total += inclusive;
         tax_total += tax;
         count += 1;
         no += 1;
@@ -591,6 +642,12 @@ pub fn build(entries: &[AccountingEntry], settings: &AccountingSettings) -> Acco
             "Shift_JIS で表せない文字があります（{}）。文字化けするので UTF-8 に切り替えてください",
             join_names(&b.unmappable)
         ));
+    }
+    if inner_tax_dropped {
+        warnings.push(
+            "この形（27 列）には税抜（内税）の消費税額を入れる列がありません（公式の指定で「貸方税額」は 0 か空欄のみ。消費税額は会計ソフトが計算します）。tax_total は確認用の計算です。33 列の形（会計Plus）か、税込に切り替えてください"
+                .to_string(),
+        );
     }
     if count == 0 {
         warnings.push("出す仕訳が 1 件もありません".to_string());
@@ -643,6 +700,11 @@ impl Builder<'_> {
 
     fn index_of(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c == name)
+    }
+
+    /// この形に、その名前の列があるか
+    fn has_column(&self, name: &str) -> bool {
+        self.index_of(name).is_some()
     }
 
     /// 数字と日付（こちらで作る値。式にはならない）
@@ -808,8 +870,13 @@ pub fn tax_class_names(money: &MoneySettings) -> BTreeMap<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::TaxClass;
+    use super::super::billing::{draft_invoices, BillingSettings, InvoiceSource};
+    use super::super::{AmountBasis, MoneySettings, TaxClass};
     use super::*;
+
+    // 社名はすべて架空（テスト用）
+    const MIDORI: &str = "株式会社テストミドリ";
+    const SORA: &str = "有限会社テストソラ";
 
     fn entry(id: &str, company: &str, amount: Yen, month: &str) -> AccountingEntry {
         AccountingEntry {
@@ -822,11 +889,19 @@ mod tests {
         }
     }
 
+    /// 税込か税抜かの注意以外の警告（決まるまで必ず出すので、数を数えるときに外す）
+    fn other_warnings(f: &AccountingFile) -> Vec<&String> {
+        f.warnings
+            .iter()
+            .filter(|w| !w.contains("税込か税抜か"))
+            .collect()
+    }
+
     #[test]
     fn 既定では_plus_の33列で_件数と合計が合う() {
         let entries = vec![
-            entry("1001", "株式会社テストミドリ", 110_000, "2026-11"),
-            entry("1002", "有限会社テストソラ", 220_000, "2026-11"),
+            entry("1001", MIDORI, 110_000, "2026-11"),
+            entry("1002", SORA, 220_000, "2026-11"),
         ];
         let f = build(&entries, &AccountingSettings::default());
         assert_eq!(f.format, Format::MfAccountingPlus);
@@ -839,7 +914,9 @@ mod tests {
         assert_eq!(f.total, 330_000);
         assert_eq!(f.tax_total, 30_000);
         assert_eq!(f.file_name, "accounting-2026-11.csv");
-        assert!(f.warnings.is_empty(), "{:?}", f.warnings);
+        assert!(other_warnings(&f).is_empty(), "{:?}", f.warnings);
+        // 税込か税抜かは決まるまで注意を出す
+        assert!(f.warnings.iter().any(|w| w.contains("税込か税抜か")));
 
         // 1 行目: 借方 = 貸方 = 金額
         let row = &f.rows[0];
@@ -868,16 +945,15 @@ mod tests {
         assert_eq!(header.len(), 33);
         assert_eq!(header[1], "取引日");
         assert_eq!(header[12], "借方金額(円)");
+        assert_eq!(header[13], "借方税額手入力");
         assert_eq!(header[24], "貸方金額(円)");
         assert_eq!(header[25], "貸方税額手入力");
         assert_eq!(header[26], "摘要");
-        // 見出しは掃除しない（式ではない）
-        assert_eq!(header[13], "借方税額手入力");
     }
 
     #[test]
     fn 未決の列は空で_一覧に出る() {
-        let entries = vec![entry("1001", "株式会社テストミドリ", 110_000, "2026-11")];
+        let entries = vec![entry("1001", MIDORI, 110_000, "2026-11")];
         let f = build(&entries, &AccountingSettings::default());
         let undecided: BTreeSet<&str> = f.undecided.iter().map(|u| u.column.as_str()).collect();
         assert!(undecided.contains("借方部門コード"));
@@ -889,7 +965,7 @@ mod tests {
                 assert_eq!(f.value(row, &u.column), Some(""), "{}", u.column);
             }
         }
-        // 値を入れていない列は、未決か「入力不要・入れないと決めた」どちらか（一覧にない列に値が無いこと）
+        // 値を入れていない列は、全部が未決の一覧に出ている
         let filled: BTreeSet<&str> = [
             "取引No",
             "取引日",
@@ -904,26 +980,53 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let decided_empty = [
-            "借方税額手入力",
-            "貸方税額手入力",
-            "借方税額",
-            "貸方税額",
-            "作成日時",
-            "作成者",
-            "最終更新日時",
-            "最終更新者",
-        ];
         for (i, col) in f.columns.iter().enumerate() {
             if filled.contains(col.as_str()) {
                 continue;
             }
             assert!(
-                undecided.contains(col.as_str()) || decided_empty.contains(&col.as_str()),
+                undecided.contains(col.as_str()),
                 "{col} が未決の一覧にありません"
             );
             assert_eq!(f.rows[0][i], "");
         }
+    }
+
+    #[test]
+    fn 税額と日時の列も未決の一覧に理由つきで出る() {
+        let f = build(&[], &AccountingSettings::default());
+        let reason = |name: &str| {
+            f.undecided
+                .iter()
+                .find(|u| u.column == name)
+                .map(|u| u.reason.clone())
+                .unwrap_or_else(|| panic!("{name} が未決にありません"))
+        };
+        assert!(reason("借方税額手入力").contains("税込なら空でよい"));
+        assert!(reason("貸方税額手入力").contains("税込なら空でよい"));
+        assert!(reason("作成日時").contains("入力不要"));
+        assert!(reason("最終更新日時").contains("入力不要"));
+
+        let f = build(
+            &[],
+            &AccountingSettings {
+                format: Format::MfAccounting,
+                ..AccountingSettings::default()
+            },
+        );
+        let reason = |name: &str| {
+            f.undecided
+                .iter()
+                .find(|u| u.column == name)
+                .map(|u| u.reason.clone())
+                .unwrap_or_else(|| panic!("{name} が未決にありません"))
+        };
+        assert!(reason("借方税額").contains("0 か空欄"));
+        assert!(reason("貸方税額").contains("0 か空欄"));
+        assert!(reason("作成者").contains("入力不要"));
+        assert!(reason("最終更新者").contains("入力不要"));
+        // 33 列の形にだけある列は、27 列の形では出さない
+        assert!(!f.undecided.iter().any(|u| u.column.ends_with("税額手入力")));
     }
 
     #[test]
@@ -932,14 +1035,14 @@ mod tests {
             format: Format::MfAccounting,
             ..AccountingSettings::default()
         };
-        let entries = vec![entry("1001", "株式会社テストミドリ", 110_000, "2026-11")];
+        let entries = vec![entry("1001", MIDORI, 110_000, "2026-11")];
         let f = build(&entries, &settings);
         assert_eq!(f.columns.len(), 27);
         assert_eq!(f.columns[26], "最終更新者");
         // 標準のほうは取引先を名称で入れられる
         let row = &f.rows[0];
-        assert_eq!(f.value(row, "借方取引先"), Some("株式会社テストミドリ"));
-        assert_eq!(f.value(row, "貸方取引先"), Some("株式会社テストミドリ"));
+        assert_eq!(f.value(row, "借方取引先"), Some(MIDORI));
+        assert_eq!(f.value(row, "貸方取引先"), Some(MIDORI));
         assert_eq!(f.value(row, "借方金額(円)"), Some("110000"));
         assert_eq!(f.value(row, "貸方金額(円)"), Some("110000"));
         assert!(f.format_source.contains("27 列"));
@@ -951,7 +1054,7 @@ mod tests {
             bookkeeping: Bookkeeping::TaxExclusiveInner,
             ..AccountingSettings::default()
         };
-        let entries = vec![entry("1001", "株式会社テストミドリ", 108_000, "2026-11")];
+        let entries = vec![entry("1001", MIDORI, 108_000, "2026-11")];
         let f = build(&entries, &settings);
         let row = &f.rows[0];
         assert_eq!(f.value(row, "借方金額(円)"), Some("108000"));
@@ -959,6 +1062,30 @@ mod tests {
         // 108,000 * 1000 / 11000 = 9818.18... → 切り捨て
         assert_eq!(f.value(row, "貸方税額手入力"), Some("9818"));
         assert_eq!(f.value(row, "借方税額手入力"), Some(""));
+        assert_eq!(f.tax_total, 9_818);
+        assert!(other_warnings(&f).is_empty(), "{:?}", f.warnings);
+    }
+
+    #[test]
+    fn 標準27列の形で税抜_内税_なら税額が消えることを注意する() {
+        let settings = AccountingSettings {
+            format: Format::MfAccounting,
+            bookkeeping: Bookkeeping::TaxExclusiveInner,
+            ..AccountingSettings::default()
+        };
+        let entries = vec![entry("1001", MIDORI, 108_000, "2026-11")];
+        let f = build(&entries, &settings);
+        // 27 列の形には「貸方税額手入力」が無いので、税額は出ない
+        assert_eq!(f.value(&f.rows[0], "貸方税額"), Some(""));
+        assert_eq!(f.value(&f.rows[0], "貸方金額(円)"), Some("108000"));
+        // 黙って消さず、注意に出す（tax_total には数えているので気づけない）
+        assert!(
+            f.warnings
+                .iter()
+                .any(|w| w.contains("消費税額を入れる列がありません")),
+            "{:?}",
+            f.warnings
+        );
         assert_eq!(f.tax_total, 9_818);
     }
 
@@ -968,7 +1095,7 @@ mod tests {
             bookkeeping: Bookkeeping::TaxExclusiveSeparate,
             ..AccountingSettings::default()
         };
-        let entries = vec![entry("1001", "株式会社テストミドリ", 108_000, "2026-11")];
+        let entries = vec![entry("1001", MIDORI, 108_000, "2026-11")];
         let f = build(&entries, &settings);
         assert_eq!(f.count, 1);
         assert_eq!(f.line_count, 2);
@@ -1003,7 +1130,7 @@ mod tests {
 
     #[test]
     fn 端数の決まりは設定1か所で効く() {
-        let entries = vec![entry("1001", "株式会社テストミドリ", 108_000, "2026-11")];
+        let entries = vec![entry("1001", MIDORI, 108_000, "2026-11")];
         let mut money = MoneySettings::default();
         money.rounding = super::super::Rounding::Ceil;
         let settings = AccountingSettings {
@@ -1013,6 +1140,73 @@ mod tests {
         };
         let f = build(&entries, &settings);
         assert_eq!(f.value(&f.rows[0], "貸方税額手入力"), Some("9819"));
+    }
+
+    #[test]
+    fn 税抜の設定では会計ファイルも税抜として計算する() {
+        // 請求書と同じ設定（money.amount_basis）を使う。片方だけ変えると金額が食い違う
+        let money = MoneySettings {
+            amount_basis: AmountBasis::Exclusive,
+            ..MoneySettings::default()
+        };
+        let settings = AccountingSettings {
+            money: money.clone(),
+            ..AccountingSettings::default()
+        };
+        let entries = vec![entry("1001", MIDORI, 100_000, "2026-11")];
+        let f = build(&entries, &settings);
+        // 税抜 100,000 → 税込 110,000
+        assert_eq!(f.value(&f.rows[0], "借方金額(円)"), Some("110000"));
+        assert_eq!(f.value(&f.rows[0], "貸方金額(円)"), Some("110000"));
+        assert_eq!(f.total, 110_000);
+        assert_eq!(f.tax_total, 10_000);
+        // 決まるまでは注意を出す
+        assert!(f.warnings.iter().any(|w| w.contains("税抜")));
+
+        // 請求書の下書きも同じ設定なら同じ金額になる
+        let drafts = draft_invoices(
+            &[InvoiceSource {
+                deal_id: "1001".to_string(),
+                company: MIDORI.to_string(),
+                amount: 100_000,
+                billing_month: "2026-11".to_string(),
+                invoice_no: Some("T-90001".to_string()),
+                ..InvoiceSource::default()
+            }],
+            &BillingSettings {
+                money,
+                issuer: "株式会社テスト請求元".to_string(),
+                ..BillingSettings::default()
+            },
+        );
+        assert_eq!(drafts.drafts[0].total, f.total);
+        assert_eq!(drafts.drafts[0].subtotal, 100_000);
+    }
+
+    #[test]
+    fn 同じ取引_同じ計上月は1件だけ出す() {
+        let entries = vec![
+            entry("1001", MIDORI, 110_000, "2026-11"),
+            entry("1001", MIDORI, 110_000, "2026-11"),
+            // 同じ取引でも計上月が違えば別
+            entry("1001", MIDORI, 110_000, "2026-12"),
+        ];
+        let f = build(&entries, &AccountingSettings::default());
+        assert_eq!(f.input_count, 3);
+        assert_eq!(f.count, 2);
+        assert_eq!(f.total, 220_000);
+        assert!(f
+            .warnings
+            .iter()
+            .any(|w| w.contains("同じ取引・同じ計上月") && w.contains("取引 1001")));
+    }
+
+    #[test]
+    fn 会社名が空なら注意する() {
+        let entries = vec![entry("1001", "", 110_000, "2026-11")];
+        let f = build(&entries, &AccountingSettings::default());
+        assert_eq!(f.count, 1);
+        assert!(f.warnings.iter().any(|w| w.contains("会社名が空")));
     }
 
     #[test]
@@ -1056,7 +1250,7 @@ mod tests {
 
     #[test]
     fn 文字コードと改行を明示する() {
-        let entries = vec![entry("1001", "株式会社テストミドリ", 110_000, "2026-11")];
+        let entries = vec![entry("1001", MIDORI, 110_000, "2026-11")];
 
         let sjis = build(&entries, &AccountingSettings::default());
         assert_eq!(sjis.encoding, Encoding::ShiftJis);
@@ -1067,7 +1261,7 @@ mod tests {
         assert!(bytes.windows(2).any(|w| w == [0x0D, 0x0A]));
         let (decoded, _, had_errors) = encoding_rs::SHIFT_JIS.decode(&bytes);
         assert!(!had_errors);
-        assert!(decoded.contains("株式会社テストミドリ"));
+        assert!(decoded.contains(MIDORI));
 
         let utf8 = build(
             &entries,
@@ -1084,7 +1278,7 @@ mod tests {
         assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
         assert!(String::from_utf8(bytes[3..].to_vec())
             .unwrap()
-            .contains("株式会社テストミドリ"));
+            .contains(MIDORI));
     }
 
     #[test]
@@ -1103,8 +1297,8 @@ mod tests {
     #[test]
     fn 出さない取引は理由つきの警告になる() {
         let entries = vec![
-            entry("1001", "株式会社テストミドリ", 110_000, "2026-11"),
-            entry("1002", "有限会社テストソラ", 0, "2026-11"),
+            entry("1001", MIDORI, 110_000, "2026-11"),
+            entry("1002", SORA, 0, "2026-11"),
             entry("1003", "合同会社テストツキ", 55_000, "2026/11"),
             AccountingEntry {
                 deal_id: "1004".to_string(),
@@ -1119,24 +1313,22 @@ mod tests {
         assert_eq!(f.input_count, 4);
         assert_eq!(f.count, 1);
         assert_eq!(f.total, 110_000);
-        assert_eq!(f.warnings.len(), 3, "{:?}", f.warnings);
-        assert!(f
-            .warnings
+        let others = other_warnings(&f);
+        assert_eq!(others.len(), 3, "{:?}", f.warnings);
+        assert!(others
             .iter()
             .any(|w| w.contains("取引 1002") && w.contains("0 以下")));
-        assert!(f
-            .warnings
+        assert!(others
             .iter()
             .any(|w| w.contains("取引 1003") && w.contains("YYYY-MM")));
-        assert!(f
-            .warnings
+        assert!(others
             .iter()
             .any(|w| w.contains("取引 1004") && w.contains("税区分")));
     }
 
     #[test]
     fn 摘要が上限を超えると切り詰めて警告する() {
-        let mut e = entry("1001", "株式会社テストミドリ", 110_000, "2026-11");
+        let mut e = entry("1001", MIDORI, 110_000, "2026-11");
         e.item = "あ".repeat(300);
         let f = build(&[e], &AccountingSettings::default());
         let summary = f.value(&f.rows[0], "摘要").unwrap();
@@ -1146,11 +1338,11 @@ mod tests {
 
     #[test]
     fn 取引日があればそれを使い_計上月と違えば警告する() {
-        let mut e = entry("1001", "株式会社テストミドリ", 110_000, "2026-11");
+        let mut e = entry("1001", MIDORI, 110_000, "2026-11");
         e.accounting_date = Some(NaiveDate::from_ymd_opt(2026, 11, 15).unwrap());
         let f = build(&[e.clone()], &AccountingSettings::default());
         assert_eq!(f.value(&f.rows[0], "取引日"), Some("2026/11/15"));
-        assert!(f.warnings.is_empty());
+        assert!(other_warnings(&f).is_empty(), "{:?}", f.warnings);
 
         e.accounting_date = Some(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap());
         let f = build(&[e], &AccountingSettings::default());
@@ -1161,8 +1353,8 @@ mod tests {
     #[test]
     fn 複数の計上月が混ざると警告する() {
         let entries = vec![
-            entry("1001", "株式会社テストミドリ", 110_000, "2026-10"),
-            entry("1002", "有限会社テストソラ", 220_000, "2026-11"),
+            entry("1001", MIDORI, 110_000, "2026-10"),
+            entry("1002", SORA, 220_000, "2026-11"),
         ];
         let f = build(&entries, &AccountingSettings::default());
         assert!(f.warnings.iter().any(|w| w.contains("計上月が 2 種類")));
@@ -1186,8 +1378,8 @@ mod tests {
             ..AccountingSettings::default()
         };
         let entries = vec![
-            entry("1001", "株式会社テストミドリ", 110_000, "2026-11"),
-            entry("1002", "有限会社テストソラ", 110_000, "2026-11"),
+            entry("1001", MIDORI, 110_000, "2026-11"),
+            entry("1002", SORA, 110_000, "2026-11"),
         ];
         let f = build(&entries, &settings);
         assert_eq!(f.count, 1);
@@ -1211,11 +1403,11 @@ mod tests {
         let entries = vec![
             AccountingEntry {
                 tax_class: "taxable_8".to_string(),
-                ..entry("1001", "株式会社テストミドリ", 108_000, "2026-11")
+                ..entry("1001", MIDORI, 108_000, "2026-11")
             },
             AccountingEntry {
                 tax_class: "exempt".to_string(),
-                ..entry("1002", "有限会社テストソラ", 108_000, "2026-11")
+                ..entry("1002", SORA, 108_000, "2026-11")
             },
         ];
         let f = build(&entries, &settings);
