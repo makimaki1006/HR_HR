@@ -787,13 +787,13 @@ pub(super) fn start_worker(service: &Arc<JobReadService>, testers: &ConsultingTe
         }
         Err(e) => {
             tracing::error!("知らせの DM: {e}ため動かしません");
-            broken();
+            broken(TASK);
             return;
         }
     };
     let Some(audit) = service.audit.clone() else {
         tracing::error!("知らせの DM: 監査 DB につながらず、送った記録を残せないため動かしません");
-        broken();
+        broken(TASK);
         return;
     };
     let sheet = env(ROUTING_SHEET)
@@ -805,7 +805,7 @@ pub(super) fn start_worker(service: &Arc<JobReadService>, testers: &ConsultingTe
         Ok(s) => Arc::new(s),
         Err(e) => {
             tracing::error!(error = %e, "知らせの DM: 宛先の表を開けないため動かしません");
-            broken();
+            broken(TASK);
             return;
         }
     };
@@ -853,8 +853,8 @@ const WAITING: &str = "waiting";
 /// 続けてこの日数届かなければ「止まっている」と出す。
 const STUCK_DAYS: u32 = 2;
 /// 動かす設定なのに、始められなかった。
-fn broken() {
-    crate::bg_retry::report(TASK, 1, 1, Some(Utc::now()), None);
+fn broken(task: &'static str) {
+    crate::bg_retry::report(task, 1, 1, Some(Utc::now()), None);
 }
 
 /// 宛先 1 人の、今日の行の状態。
@@ -927,6 +927,10 @@ struct Worker {
     roster: BTreeMap<String, String>,
     /// 宛先 1 人あたりの待ちの上限 ([`PER_RECIPIENT`]。試験では短くする)。
     per_recipient: Duration,
+    /// 状態を書く名前 ([`TASK`]・[`TASK_RECIPIENTS`])。状態の表はプロセスに 1 つなので、
+    /// 並んで走る試験どうしで書き換え合わないよう、試験では Worker ごとに変える。
+    task: &'static str,
+    task_recipients: &'static str,
 }
 
 impl Worker {
@@ -950,6 +954,8 @@ impl Worker {
             in_window: None,
             roster: BTreeMap::new(),
             per_recipient: PER_RECIPIENT,
+            task: TASK,
+            task_recipients: TASK_RECIPIENTS,
         }
     }
 
@@ -963,7 +969,7 @@ impl Worker {
                 Ok(()) => {
                     self.switched = true;
                     if phase != Phase::Missed {
-                        self.report(day).await;
+                        self.report(day, now).await;
                     }
                 }
                 Err(e) => {
@@ -989,7 +995,7 @@ impl Worker {
                 if self.open(day, now).await.is_ok() {
                     self.record_missed(day, now).await;
                     self.done = Some(day);
-                    self.report(day + Span::days(1)).await;
+                    self.report(day + Span::days(1), now).await;
                 }
             }
             Phase::Send { last_call } => {
@@ -998,7 +1004,7 @@ impl Worker {
                     // 今日の分はもう済んでいる・ほかの起動が送っている。
                     Ok(false) => {
                         if self.done == Some(day) {
-                            self.report(day + Span::days(1)).await;
+                            self.report(day + Span::days(1), now).await;
                         }
                         return;
                     }
@@ -1043,7 +1049,7 @@ impl Worker {
             Ok(status) => {
                 tracing::info!(%day, status, "知らせの DM: 今日の分を終えました");
                 self.done = Some(day);
-                self.report(day + Span::days(1)).await;
+                self.report(day + Span::days(1), now).await;
             }
             Err(e) => {
                 tracing::warn!(error = %e, "知らせの DM: まだ送れていません (1 分後にやり直します)");
@@ -1141,7 +1147,7 @@ impl Worker {
     }
 
     /// `until` より前で、最後に届いた後の届いていない日数を、管理者の口に出す。
-    async fn report(&self, until: NaiveDate) {
+    async fn report(&self, until: NaiveDate, now: DateTime<Utc>) {
         let b = match store::before(&self.audit, until, &self.cfg.owner, |d| self.end(d)).await {
             Ok(b) => b,
             Err(e) => {
@@ -1154,14 +1160,14 @@ impl Worker {
         if days > 0 {
             tracing::error!(days, "知らせの DM: 届いていない日があります");
         }
-        crate::bg_retry::report(TASK, days, STUCK_DAYS, since, b.sent_at);
+        crate::bg_retry::report(self.task, days, STUCK_DAYS, since, b.sent_at);
         // 知らせが届かなかった宛先 (次のオーナーの知らせが届くまで出す)。
-        match self.undelivered(until, Utc::now()).await {
+        match self.undelivered(until, now).await {
             Ok(missed) => {
                 let since = missed.first().map(|m| self.end(m.day));
                 let (people, note) = missed_note(missed);
-                crate::bg_retry::report(TASK_RECIPIENTS, people, 1, since, None);
-                crate::bg_retry::describe(TASK_RECIPIENTS, note);
+                crate::bg_retry::report(self.task_recipients, people, 1, since, None);
+                crate::bg_retry::describe(self.task_recipients, note);
             }
             Err(e) => {
                 tracing::warn!(error = %e, "知らせの DM: 宛先の記録を読めませんでした")

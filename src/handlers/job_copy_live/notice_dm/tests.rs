@@ -103,7 +103,16 @@ fn worker_with(
     };
     let mut w = Worker::new(cfg, audit.clone(), Arc::new(Staff(staff)));
     w.retry_wait = Duration::ZERO;
+    // 状態の表はプロセスに 1 つ。並んで走るほかの試験に書き換えられないよう、名前を分ける。
+    w.task = Box::leak(format!("{TASK} {}", w.claim).into_boxed_str());
+    w.task_recipients = Box::leak(format!("{TASK_RECIPIENTS} {}", w.claim).into_boxed_str());
     w
+}
+/// 管理者の口に出る状態 (状態, 続いている数)。
+fn shown(task: &str) -> (String, u32) {
+    let all = crate::bg_retry::snapshot();
+    let s = all.into_iter().find(|s| s.name == task).unwrap();
+    (s.state, s.failures)
 }
 fn me() -> Vec<(&'static str, &'static str)> {
     vec![(OWNER_MAIL, "U0TEST"), ("other@example.com", "U0OTHER")]
@@ -1372,22 +1381,64 @@ async fn undelivered_days_show_up_for_admins() {
     store::switch(&audit, Some(OWNER_MAIL), jst("2026-12-21T08:00"))
         .await
         .unwrap();
-    let now = || {
-        let all = crate::bg_retry::snapshot();
-        let s = all.into_iter().find(|s| s.name == TASK).unwrap();
-        (s.state, s.failures)
-    };
-    w.report(d("2026-12-22")).await;
+    let task = w.task;
+    let now = || shown(task);
+    w.report(d("2026-12-22"), jst("2026-12-22T08:00")).await;
     assert_eq!(now(), ("retrying".into(), 1));
-    w.report(d("2026-12-24")).await;
+    w.report(d("2026-12-24"), jst("2026-12-24T08:00")).await;
     assert_eq!(now(), ("stuck".into(), 3));
     w.deliver(d("2026-12-24"), jst("2026-12-24T08:45"), &listed(&["1"]))
         .await
         .unwrap();
-    w.report(d("2026-12-25")).await;
+    w.report(d("2026-12-25"), jst("2026-12-24T08:45")).await;
     assert_eq!(now(), ("ok".into(), 0));
-    broken();
+    broken(task);
     assert_eq!(now(), ("stuck".into(), 1), "始められなかったときも見える");
+}
+
+/// 3e. 並んで走るほかの Worker が今日の分を終えても、こちらの状態は変わらない。
+/// 前は試験の全部が本番と同じ名前に書いていて、書いてから読むまでの間に「ok・0 日」に変わることがあった
+/// (#819 の CI で 3c が落ちた)。
+#[tokio::test]
+async fn another_worker_finishing_does_not_change_our_state() {
+    let (audit, _) = start_sqlite_audit().await;
+    let ours = worker(&audit, "http://127.0.0.1:1", me());
+    let on = jst("2026-12-21T08:00");
+    store::switch(&audit, Some(OWNER_MAIL), on).await.unwrap();
+    ours.report(d("2026-12-22"), jst("2026-12-22T08:00")).await;
+
+    let (audit, _) = start_sqlite_audit().await;
+    let (api, _) = slack(vec![accepted()]).await;
+    let mut other = worker(&audit, &api, me());
+    other
+        .round(d(DAY), jst("2026-12-25T08:45"), collected())
+        .await;
+    assert_eq!(shown(other.task), ("ok".into(), 0), "終えた側は書いている");
+    assert_eq!(shown(ours.task), ("retrying".into(), 1));
+
+    // 本番の名前は変えていない (管理者の口・見張りの表が読む)。
+    let real = Worker::new(ours.cfg, audit, Arc::new(Staff(me())));
+    assert_eq!(
+        (real.task, real.task_recipients),
+        ("job_copy.notice_dm", "朝の知らせの宛先")
+    );
+}
+
+/// 3f. 届いていない日数は日本の日付で数える。UTC ではまだ前の日の 4 時でも、昼でも、同じ数になる。
+#[tokio::test]
+async fn undelivered_days_do_not_depend_on_the_hour() {
+    let (audit, _) = start_sqlite_audit().await;
+    let w = worker(&audit, "http://127.0.0.1:1", me());
+    let on = jst("2026-12-21T08:00");
+    store::switch(&audit, Some(OWNER_MAIL), on).await.unwrap();
+    for at in ["00:00", "04:19", "08:59", "09:00", "12:00", "23:59"] {
+        let now = jst(&format!("2026-12-24T{at}"));
+        let (day, _) = phase(now, w.cfg.time);
+        assert_eq!(day, d("2026-12-24"), "{at}");
+        w.report(day, now).await;
+        assert_eq!(shown(w.task), ("stuck".into(), 3), "{at}");
+        assert_eq!(shown(w.task_recipients), ("ok".into(), 0), "{at}");
+    }
 }
 
 /// 4. 契約の一覧を読めない日は、社数だけを書き、覚えた状態を変えない。
@@ -3149,7 +3200,10 @@ async fn recipients_failed_after_the_owner_message_lead_the_next_one() {
         let owner = || channels(&sent).iter().filter(|c| *c == "U0TEST").count();
         assert_eq!(owner(), 1, "{name}: オーナーに 2 通目は送らない");
         // 管理者の表。
-        let missed = w.undelivered(d("2026-12-26"), Utc::now()).await.unwrap();
+        let missed = w
+            .undelivered(d("2026-12-26"), jst("2026-12-25T13:00"))
+            .await
+            .unwrap();
         let what = if unknown {
             "届いたか分からない"
         } else {
@@ -3180,7 +3234,10 @@ async fn recipients_failed_after_the_owner_message_lead_the_next_one() {
                 assert!(first < last.find("今日の MTG").unwrap(), "{name} {last}");
             }
         }
-        let missed = next.undelivered(d("2026-12-30"), Utc::now()).await.unwrap();
+        let missed = next
+            .undelivered(d("2026-12-30"), jst("2026-12-29T13:00"))
+            .await
+            .unwrap();
         assert_eq!(missed_note(missed), (0, String::new()), "{name}");
     }
 }
@@ -3192,7 +3249,10 @@ async fn failures_told_on_the_day_are_not_repeated() {
     let (api, sent) = slack(vec![accepted()]).await;
     let mut w = worker_with(&audit, &api, me(), &[(CS_A, Role::Cs)], false);
     w.round(d(DAY), jst("2026-12-25T08:45"), collected()).await;
-    let missed = w.undelivered(d("2026-12-26"), Utc::now()).await.unwrap();
+    let missed = w
+        .undelivered(d("2026-12-26"), jst("2026-12-25T13:00"))
+        .await
+        .unwrap();
     assert_eq!((missed.len(), missed[0].told), (1, true));
     w.round(d("2026-12-28"), jst("2026-12-28T08:45"), collected())
         .await;
@@ -3287,7 +3347,10 @@ async fn recipients_added_after_the_window_are_not_recorded_as_missed() {
     let added = [(CS_A, Role::Cs), (CS_B, Role::Cs)];
     let mut noon = worker_with(&audit, &api, staff_all(), &added, false);
     noon.record_missed(d(DAY), jst("2026-12-25T13:00")).await;
-    let missed = noon.undelivered(d("2026-12-26"), Utc::now()).await.unwrap();
+    let missed = noon
+        .undelivered(d("2026-12-26"), jst("2026-12-25T13:00"))
+        .await
+        .unwrap();
     let to: Vec<_> = missed.iter().map(|m| m.to.as_str()).collect();
     assert_eq!(to, [CS_A]);
 }
