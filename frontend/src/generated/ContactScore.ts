@@ -5,6 +5,10 @@
  */
 export type ContactScore = { rate: number, dials: number, contacts: number, 
 /**
- * `cell` (枠そのまま) / `industry` (業種だけ) / `overall` (全体) / `blend` (枠と広い枠を合わせた)
+ * `cell` (枠そのまま) / `slot` (同じ曜日・時間帯) / `industry` (業種だけ) / `overall` (全体) / `blend` (枠と広い枠を合わせた)
  */
-basis: string, prior_dials: number, prior_contacts: number, };
+basis: string, prior_dials: number, prior_contacts: number, 
+/**
+ * 寄せた先の枠 (`slot` / `industry` / `overall`)。枠をそのまま使ったときは空
+ */
+prior_basis: string, };

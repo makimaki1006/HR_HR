@@ -12,6 +12,8 @@
 //! ```
 //!
 //! 1 行の形: `{"owner":"o1","at":"2026-10-05T01:00:00Z","deal":"123","industry":"物流","contacted":true}`
+//! `--records` では、判定が済んでいない日 (最後の日から `CALL_RANK_SETTLE_DAYS` 日以内。既定 2 日) の
+//! 発信を確かめから外す (`--live` は読み取りの側で同じ日を外している)。
 //!
 //! 終了コード: 0 = 比べられた / 1 = 実行中の失敗 / 2 = 引数か設定が足りない。
 //! 出力は合計だけ (社内の数字や社名は出さない)。
@@ -167,6 +169,16 @@ async fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        // 本番と同じ決まり: 判定が済んでいない日 (最後の日から settle_days 日以内) は確かめに入れない
+        let before = out.len();
+        let out = call_rank::drop_unsettled(out, args.cfg.settle_days);
+        if out.len() < before {
+            println!(
+                "判定が済んでいない {} 日ぶんの発信 {} 本を確かめから外した",
+                args.cfg.settle_days,
+                before - out.len()
+            );
         }
         out
     } else if args.live {

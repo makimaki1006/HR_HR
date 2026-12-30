@@ -3,8 +3,9 @@
 //! ## 点の中身
 //! 点は **業種 × 曜日 × 時間帯 の接触率**。過去 `lookback_days` (既定 90 日 = 3 か月) の発信から
 //! 枠ごとの (発信数, 接触数) を作り、いま架電する時間帯 (JST の曜日と時) の枠の率を取引ごとに返す。
-//! 件数の少ない枠はそのまま使わず、広い枠 (業種だけ → 全体) の率に寄せる。寄せ方と最低の件数は設定
-//! ([`RankConfig`])。点と一緒に「何件から出したか」を返す ([`ContactScore`])。
+//! 件数の少ない枠はそのまま使わず、広い枠の率に寄せる。寄せる順は
+//! **業種 × 曜日 × 時間帯 → 全業種の 曜日 × 時間帯 → 業種 → 全体**。寄せ方と最低の件数は設定
+//! ([`RankConfig`])。点と一緒に「何件から出したか」と寄せた先の枠を返す ([`ContactScore`])。
 //!
 //! ## 材料の確かめ (実装前にコードで確かめたこと)
 //! - **架電一覧** (`call_queue.rs`): 取引は `DEAL_PROPERTIES` の固定の項目だけで読む。業種は今は読んでいない。
@@ -28,7 +29,15 @@
 //! - 点は「いまの時間帯」の枠で出す。深夜などデータのない時間帯は全部が広い枠に寄る (点は出るが差は出ない)。
 //! - 分母は架電一覧に出るパイプライン (`queue_pipelines::QUEUE_PIPELINES`) の取引の発信だけ。
 //! - 1 本の発信が複数の取引に紐づくときは、その取引の数だけ数える (`list_coverage.rs` と同じ)。
-//! - アポ取り以外として印が付いた電話 (`out_of_scope`) は分母からも外す。
+//! - **同じ取引への電話は、取引 × 日で最初の 1 本だけ数える** (かけ方の癖が点に混ざらないように)。
+//! - **印が `out_of_scope` (アポ取り以外)・`pending` (判定待ち)・`unavailable` (取れない) の電話は分母からも外す**。
+//!   印が無い電話は「つながらなかった」のまま (つながっていない発信には印が付かないため)。
+//! - **判定が済んでいない日 (今日と昨日) の発信は表に入れない** (`CALL_RANK_SETTLE_DAYS`、既定 2 日)。
+//! - **印のある最初の日より前の発信は使わない** (接触の判定は 10 月下旬に始まったため、それより前は全部
+//!   「つながらなかった」になる)。
+//! - 毎朝の作り直しは、足りない日 (ふつうは前々日の 1 日ぶん) だけを読む。2 日目からの HubSpot の読み取りは 1 日分だけ。
+//! - 初回の 90 日分は、朝の業務時間 (8〜19 時 JST) には始めない。
+//! - 担当者の食い違い (HubSpot の Call の担当者と印の担当者が違う) は、いまは件数を [`RankStatus`] に出すだけ。
 //!
 //! ## 外に出る動き
 //! なし (HubSpot と監査 Turso の読み取りだけ。点はプロセス内に持ち、保存しない)。
@@ -92,6 +101,8 @@ pub struct RankConfig {
     pub window: usize,
     /// 作り直す時刻 (JST の時。`CALL_RANK_REBUILD_HOUR_JST`、既定 7)
     pub rebuild_hour_jst: u32,
+    /// 判定が済んでいない日数 (今日からこの日数ぶんの発信は表に入れない。`CALL_RANK_SETTLE_DAYS`、既定 2)
+    pub settle_days: i64,
 }
 
 impl Default for RankConfig {
@@ -105,6 +116,7 @@ impl Default for RankConfig {
             industry_property: "gyoukai".to_string(),
             window: 200,
             rebuild_hour_jst: 7,
+            settle_days: 2,
         }
     }
 }
@@ -152,6 +164,10 @@ impl RankConfig {
                 .and_then(|s| s.parse::<u32>().ok())
                 .filter(|n| *n <= 23)
                 .unwrap_or(d.rebuild_hour_jst),
+            settle_days: text("CALL_RANK_SETTLE_DAYS")
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|n| (0..=30).contains(n))
+                .unwrap_or(d.settle_days),
         }
     }
 }
@@ -215,6 +231,7 @@ impl Tally {
 
 /// 点をどの枠から出したか
 pub const BASIS_CELL: &str = "cell";
+pub const BASIS_SLOT: &str = "slot";
 pub const BASIS_INDUSTRY: &str = "industry";
 pub const BASIS_OVERALL: &str = "overall";
 pub const BASIS_BLEND: &str = "blend";
@@ -225,24 +242,34 @@ pub struct ContactScore {
     pub rate: f64,
     pub dials: u32,
     pub contacts: u32,
-    /// `cell` (枠そのまま) / `industry` (業種だけ) / `overall` (全体) / `blend` (枠と広い枠を合わせた)
+    /// `cell` (枠そのまま) / `slot` (同じ曜日・時間帯) / `industry` (業種だけ) / `overall` (全体) / `blend` (枠と広い枠を合わせた)
     pub basis: String,
     pub prior_dials: u32,
     pub prior_contacts: u32,
+    /// 寄せた先の枠 (`slot` / `industry` / `overall`)。枠をそのまま使ったときは空
+    pub prior_basis: String,
 }
 
 /// 枠ごとの接触率の表
 #[derive(Debug, Clone, Default)]
 pub struct Table {
+    /// 業種 × 曜日 × 時間帯
     cells: HashMap<(String, u8, u8), Tally>,
+    /// 全業種の 曜日 × 時間帯
+    slots: HashMap<(u8, u8), Tally>,
+    /// 業種
     industries: HashMap<String, Tally>,
     overall: Tally,
 }
 
 impl Table {
-    /// 1 本の発信を数える。業種が無いときは全体の枠にだけ入る
+    /// 1 本の発信を数える。業種が無くても全体と「全業種の 曜日 × 時間帯」には入る
     pub fn add(&mut self, industry: Option<&str>, slot: Slot, contacted: bool) {
         self.overall.add(contacted);
+        self.slots
+            .entry((slot.weekday, slot.bucket))
+            .or_default()
+            .add(contacted);
         let Some(ind) = industry.map(str::trim).filter(|s| !s.is_empty()) else {
             return;
         };
@@ -271,8 +298,8 @@ impl Table {
         self.overall
     }
 
-    /// 業種 × 曜日 × 時間帯の点。件数の少ない枠は広い枠 (業種 → 全体) の率に寄せる。
-    /// 全体が空なら `None` (点が作れない)
+    /// 業種 × 曜日 × 時間帯の点。件数の少ない枠は広い枠の率に寄せる。寄せる順は
+    /// 全業種の 曜日 × 時間帯 → 業種 → 全体。全体が空なら `None` (点が作れない)
     pub fn score(
         &self,
         industry: Option<&str>,
@@ -287,16 +314,6 @@ impl Table {
             .and_then(|i| self.cells.get(&(i.to_string(), slot.weekday, slot.bucket)))
             .copied()
             .unwrap_or_default();
-        let by_industry = ind
-            .and_then(|i| self.industries.get(i))
-            .copied()
-            .unwrap_or_default();
-        // 広い枠: 業種の件数が足りていれば業種、足りなければ全体
-        let (prior, prior_basis) = if by_industry.dials >= cfg.min_count {
-            (by_industry, BASIS_INDUSTRY)
-        } else {
-            (self.overall, BASIS_OVERALL)
-        };
         if cell.dials >= cfg.min_count {
             return Some(ContactScore {
                 rate: cell.rate(),
@@ -305,8 +322,26 @@ impl Table {
                 basis: BASIS_CELL.to_string(),
                 prior_dials: 0,
                 prior_contacts: 0,
+                prior_basis: String::new(),
             });
         }
+        let by_slot = self
+            .slots
+            .get(&(slot.weekday, slot.bucket))
+            .copied()
+            .unwrap_or_default();
+        let by_industry = ind
+            .and_then(|i| self.industries.get(i))
+            .copied()
+            .unwrap_or_default();
+        // 広い枠: 全業種の同じ曜日・時間帯 → 業種 → 全体 (件数が足りている順に使う)
+        let (prior, prior_basis) = if by_slot.dials >= cfg.min_count {
+            (by_slot, BASIS_SLOT)
+        } else if by_industry.dials >= cfg.min_count {
+            (by_industry, BASIS_INDUSTRY)
+        } else {
+            (self.overall, BASIS_OVERALL)
+        };
         let w = cfg.prior_weight.max(0.0);
         if w <= 0.0 {
             // 置き換える (枠の件数は参考として返す)
@@ -317,6 +352,7 @@ impl Table {
                 basis: prior_basis.to_string(),
                 prior_dials: prior.dials,
                 prior_contacts: prior.contacts,
+                prior_basis: prior_basis.to_string(),
             });
         }
         let rate = (f64::from(cell.contacts) + w * prior.rate()) / (f64::from(cell.dials) + w);
@@ -327,6 +363,7 @@ impl Table {
             basis: BASIS_BLEND.to_string(),
             prior_dials: prior.dials,
             prior_contacts: prior.contacts,
+            prior_basis: prior_basis.to_string(),
         })
     }
 }
@@ -354,22 +391,26 @@ pub struct Mark {
 pub enum Match {
     /// 接触した
     Contact,
-    /// 接触していない (判定済みで接触なし・判定待ち・取れなかった・印なし)
+    /// 接触していない (判定済みで接触なし・印なし)
     NoContact,
-    /// アポ取り以外の電話 (分母からも外す)
+    /// 接触したかどうか分からない電話 (アポ取り以外・判定待ち・取れない)。分母からも外す
     OutOfScope,
+    /// 近くに印はあるが担当者が違う (分母には入るが接触に数えない。件数だけを状態に出す)
+    OwnerMismatch,
 }
 
 fn mark_match(m: &Mark) -> Match {
     match (m.status.as_str(), m.contacted) {
-        ("out_of_scope", _) => Match::OutOfScope,
+        // アポ取り以外・判定待ち・取れない電話は、接触かどうか分からないので分母からも外す
+        ("out_of_scope" | "pending" | "unavailable", _) => Match::OutOfScope,
         ("judged", Some(true)) => Match::Contact,
         _ => Match::NoContact,
     }
 }
 
 /// 発信ごとに、同じ担当者で時刻が最も近い未使用の印 (差は `window_ms` 以内) を 1 つだけ当てる。
-/// 印 1 つは 1 本の発信にしか使わない。戻り値は `dials` と同じ長さ
+/// 印 1 つは 1 本の発信にしか使わない。同じ担当者の印が無いときは、近くに他の担当者の印があれば
+/// [`Match::OwnerMismatch`] にする。戻り値は `dials` と同じ長さ
 pub fn classify(dials: &[Dial], marks: &[Mark], window_ms: i64) -> Vec<Match> {
     let mut by_owner: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, m) in marks.iter().enumerate() {
@@ -378,6 +419,9 @@ pub fn classify(dials: &[Dial], marks: &[Mark], window_ms: i64) -> Vec<Match> {
     for v in by_owner.values_mut() {
         v.sort_by_key(|&i| marks[i].at_ms);
     }
+    // 担当者の食い違いを数えるための、全印の時刻 (昇順)
+    let mut all_times: Vec<i64> = marks.iter().map(|m| m.at_ms).collect();
+    all_times.sort_unstable();
     let mut used = vec![false; marks.len()];
     let mut order: Vec<usize> = (0..dials.len()).collect();
     order.sort_by(|&a, &b| {
@@ -389,31 +433,36 @@ pub fn classify(dials: &[Dial], marks: &[Mark], window_ms: i64) -> Vec<Match> {
     let mut out = vec![Match::NoContact; dials.len()];
     for di in order {
         let d = &dials[di];
-        let Some(cands) = by_owner.get(d.owner.as_str()) else {
-            continue;
-        };
-        let lo = cands.partition_point(|&i| marks[i].at_ms < d.at_ms - window_ms);
         let mut best: Option<(i64, usize)> = None;
-        for &mi in &cands[lo..] {
-            let m = &marks[mi];
-            if m.at_ms > d.at_ms + window_ms {
-                break;
-            }
-            if used[mi] {
-                continue;
-            }
-            let diff = (m.at_ms - d.at_ms).abs();
-            let better = match best {
-                None => true,
-                Some((b, _)) => diff < b,
-            };
-            if better {
-                best = Some((diff, mi));
+        if let Some(cands) = by_owner.get(d.owner.as_str()) {
+            let lo = cands.partition_point(|&i| marks[i].at_ms < d.at_ms - window_ms);
+            for &mi in &cands[lo..] {
+                let m = &marks[mi];
+                if m.at_ms > d.at_ms + window_ms {
+                    break;
+                }
+                if used[mi] {
+                    continue;
+                }
+                let diff = (m.at_ms - d.at_ms).abs();
+                let better = match best {
+                    None => true,
+                    Some((b, _)) => diff < b,
+                };
+                if better {
+                    best = Some((diff, mi));
+                }
             }
         }
         if let Some((_, mi)) = best {
             used[mi] = true;
             out[di] = mark_match(&marks[mi]);
+            continue;
+        }
+        // 同じ担当者の印が無い: 近くに他の担当者の印があれば食い違い
+        let lo = all_times.partition_point(|&t| t < d.at_ms - window_ms);
+        if all_times.get(lo).is_some_and(|&t| t <= d.at_ms + window_ms) {
+            out[di] = Match::OwnerMismatch;
         }
     }
     out
@@ -452,6 +501,22 @@ pub struct Observed {
     pub deal: u64,
     pub industry: Option<String>,
     pub contacted: bool,
+}
+
+/// 判定が済んでいない日 (最後の日から `settle_days` 日以内) の発信を外す。
+/// 確かめの道具が `--records` で読んだデータに、本番と同じ決まりを掛けるために使う
+pub fn drop_unsettled(observed: Vec<Observed>, settle_days: i64) -> Vec<Observed> {
+    if settle_days <= 0 || observed.is_empty() {
+        return observed;
+    }
+    let Some(last) = observed.iter().map(|o| jst_day_of(o.at_ms)).max() else {
+        return observed;
+    };
+    let limit = last - ChronoDuration::days(settle_days);
+    observed
+        .into_iter()
+        .filter(|o| jst_day_of(o.at_ms) <= limit)
+        .collect()
 }
 
 /// 確かめの道具が JSON から読む 1 本の発信 (`{"owner":"o1","at":"2026-10-05T01:00:00Z","deal":"123","industry":"物流","contacted":true}`)
@@ -528,7 +593,8 @@ impl EvalReport {
 /// いまの並び (実際にかけた時刻の順) の上位 `top_k` 本と、点の高い順の上位 `top_k` 本の接触率を比べる。
 /// 点は学習の期間の表だけから作る (確かめる期間の発信は表に入れない)。
 ///
-/// 点の並びは、その発信の (業種, 曜日, 時間帯) の枠で出す。枠の件数が足りないときは広い枠に寄る。
+/// 点の並びは、1 組 (日 × 人) につき 1 つの時刻の枠 (その組の最初の電話の時刻) で出す。本番の並びと同じく、
+/// 組の中で点が変わるのは業種だけ。枠の件数が足りないときは広い枠に寄る。
 pub fn evaluate(observed: &[Observed], cfg: &RankConfig, eval: &EvalConfig) -> Option<EvalReport> {
     let day_of = |at_ms: i64| -> NaiveDate {
         (DateTime::from_timestamp_millis(at_ms).unwrap_or_else(|| DateTime::UNIX_EPOCH)
@@ -566,15 +632,14 @@ pub fn evaluate(observed: &[Observed], cfg: &RankConfig, eval: &EvalConfig) -> O
         for o in calls.iter().take(eval.top_k) {
             baseline.add(o.contacted);
         }
+        // 本番の並びと同じく、1 組の電話には 1 つの時刻の枠 (その組の最初の電話の時刻) で点を付ける。
+        // 組の中で点が変わるのは業種だけ (電話をかける時刻は並べ替えでは変えられないため)
+        let slot = Slot::of(calls[0].at_ms, cfg.slot_hours);
         let mut with_score: Vec<(Option<f64>, i64, bool)> = calls
             .iter()
             .map(|o| {
                 let s = table
-                    .score(
-                        o.industry.as_deref(),
-                        Slot::of(o.at_ms, cfg.slot_hours),
-                        cfg,
-                    )
+                    .score(o.industry.as_deref(), slot, cfg)
                     .map(|s| s.rate);
                 (s, o.at_ms, o.contacted)
             })
@@ -638,6 +703,14 @@ struct Built {
     kept: Tally,
     /// 突き合わせた印の数
     marks: usize,
+    /// 近くに印は有るが担当者が違う発信の数
+    owner_mismatch: u32,
+    /// 印のある最初の日より前なので外した発信の数
+    before_marks: u32,
+    /// 同じ取引 × 日の 2 本目以降なので外した発信の数
+    repeats: u32,
+    /// 印のある最初の日 (JST)
+    first_mark_day: Option<NaiveDate>,
 }
 
 #[derive(Default)]
@@ -645,6 +718,8 @@ struct Store {
     days: Mutex<BTreeMap<NaiveDate, Arc<DayDials>>>,
     loading: Mutex<bool>,
     deals: Mutex<HashMap<u64, DealInfo>>,
+    /// 取引の情報が上限 (`DEAL_INFO_MAX`) を超えたか (超えても捨てずに warn を出すだけ)
+    deal_info_over_cap: std::sync::atomic::AtomicBool,
     built: Mutex<Option<Arc<Built>>>,
 }
 
@@ -672,6 +747,18 @@ pub struct RankStatus {
     pub marks: usize,
     pub days: usize,
     pub loading: bool,
+    /// 近くに印は有るが担当者が違う発信の数 (いまは数えるだけ)
+    pub owner_mismatch: u32,
+    /// 印のある最初の日より前なので外した発信の数
+    pub before_marks: u32,
+    /// 同じ取引 × 日の 2 本目以降なので外した発信の数
+    pub repeats: u32,
+    /// 印のある最初の日 (JST)
+    pub first_mark_day: Option<String>,
+    /// 覚えている取引の情報 (架電一覧の対象か・業種) の件数
+    pub deal_info: usize,
+    /// 取引の情報が上限を超えたか (超えても捨てずに続行する)
+    pub deal_info_over_cap: bool,
 }
 
 /// テスト用: プロセス内の表を、作った表に差し替える (HubSpot も Turso も読まない)
@@ -685,6 +772,10 @@ pub(crate) fn install_table_for_test(table: Table, now: DateTime<Utc>) {
         to: jst_date(now),
         kept,
         marks: 0,
+        owner_mismatch: 0,
+        before_marks: 0,
+        repeats: 0,
+        first_mark_day: None,
     }));
 }
 
@@ -699,6 +790,10 @@ pub fn status() -> RankStatus {
     let built = st.built.lock().ok().and_then(|g| g.clone());
     let days = st.days.lock().map(|g| g.len()).unwrap_or(0);
     let loading = st.loading.lock().map(|g| *g).unwrap_or(false);
+    let deal_info = st.deals.lock().map(|g| g.len()).unwrap_or(0);
+    let deal_info_over_cap = st
+        .deal_info_over_cap
+        .load(std::sync::atomic::Ordering::Relaxed);
     match built {
         Some(b) => RankStatus {
             ready: true,
@@ -715,6 +810,12 @@ pub fn status() -> RankStatus {
             marks: b.marks,
             days,
             loading,
+            owner_mismatch: b.owner_mismatch,
+            before_marks: b.before_marks,
+            repeats: b.repeats,
+            first_mark_day: b.first_mark_day.map(|d| d.to_string()),
+            deal_info,
+            deal_info_over_cap,
         },
         None => RankStatus {
             ready: false,
@@ -728,6 +829,12 @@ pub fn status() -> RankStatus {
             marks: 0,
             days,
             loading,
+            owner_mismatch: 0,
+            before_marks: 0,
+            repeats: 0,
+            first_mark_day: None,
+            deal_info,
+            deal_info_over_cap,
         },
     }
 }
@@ -941,14 +1048,42 @@ async fn ensure_deal_info(
         );
     }
     let mut g = st.deals.lock().expect("call rank deals");
+    // 作り直しの途中では捨てない (捨てると、それまでに読んだ日の取引の情報が消えて、前の日の発信が表から落ちる)。
+    // 上限を超えたら warn と件数だけを出す (いらない取引は、作り直しを始める前にまとめて消す)
     if g.len() + missing.len() > DEAL_INFO_MAX {
-        g.clear();
+        st.deal_info_over_cap
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!(
+            known = g.len(),
+            adding = missing.len(),
+            cap = DEAL_INFO_MAX,
+            "call rank: 取引の情報が上限を超えた (捨てずに続ける)"
+        );
     }
     for d in missing {
         let info = got.remove(&d).unwrap_or_default();
         g.insert(d, info);
     }
     Ok(())
+}
+
+/// もう使わない取引の情報を消す (作り直しを始める前に呼ぶ。残っている日の発信が参照する取引だけ残す)
+fn prune_deal_info() {
+    let st = store();
+    let used: HashSet<u64> = {
+        let days = st.days.lock().expect("call rank days");
+        let mut used = HashSet::new();
+        for day in days.values() {
+            for d in &day.dials {
+                used.insert(d.deal);
+            }
+        }
+        used
+    };
+    let mut deals = st.deals.lock().expect("call rank deals");
+    deals.retain(|k, _| used.contains(k));
+    st.deal_info_over_cap
+        .store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -1029,6 +1164,56 @@ fn read_marks(t: &TursoDb, from_ms: i64, to_ms: i64) -> Result<Vec<Mark>, String
 // 表を作る
 // ---------------------------------------------------------------------------
 
+/// 時刻 (エポック ms) → JST の日
+fn jst_day_of(at_ms: i64) -> NaiveDate {
+    (DateTime::from_timestamp_millis(at_ms).unwrap_or_else(|| DateTime::UNIX_EPOCH)
+        + ChronoDuration::hours(9))
+    .date_naive()
+}
+
+/// 印のある最初の日 (JST)。それより前の日の発信は、全部「つながらなかった」になるので使わない
+fn first_mark_day(marks: &[Mark]) -> Option<NaiveDate> {
+    marks.iter().map(|m| jst_day_of(m.at_ms)).min()
+}
+
+/// 表に入れる発信を選ぶ (純粋な計算)。
+/// - 印が付く人・架電一覧の取引だけ
+/// - 印のある最初の日より前の日は外す
+/// - 同じ取引 × 日の 2 本目以降は外す (かけ方の癖が点に混ざらないように)
+/// 戻り値は (時刻の古い順の選べた発信, 印より前で外した数, 繰り返しで外した数)
+fn select_dials(
+    dials: &[Dial],
+    deals: &HashMap<u64, DealInfo>,
+    owners: &HashSet<String>,
+    first_mark: Option<NaiveDate>,
+) -> (Vec<Dial>, u32, u32) {
+    let mut order: Vec<&Dial> = dials.iter().collect();
+    order.sort_by_key(|d| (d.at_ms, d.deal));
+    let mut seen: HashSet<(u64, NaiveDate)> = HashSet::new();
+    let mut out = Vec::new();
+    let mut before_marks = 0u32;
+    let mut repeats = 0u32;
+    for d in order {
+        if !owners.contains(&d.owner) {
+            continue;
+        }
+        if !deals.get(&d.deal).map(|i| i.in_queue).unwrap_or(false) {
+            continue;
+        }
+        let day = jst_day_of(d.at_ms);
+        if first_mark.is_some_and(|f| day < f) {
+            before_marks = before_marks.saturating_add(1);
+            continue;
+        }
+        if !seen.insert((d.deal, day)) {
+            repeats = repeats.saturating_add(1);
+            continue;
+        }
+        out.push(d.clone());
+    }
+    (out, before_marks, repeats)
+}
+
 /// 対象チームの人 (接触の印が付く人)。印が付かない人の発信を分母に入れると率が下がるため
 async fn covered_owners(client: &HubSpotClient) -> Result<HashSet<String>, HubSpotError> {
     let list = crate::crm::owners::fetch_all(client).await?;
@@ -1043,22 +1228,39 @@ async fn covered_owners(client: &HubSpotClient) -> Result<HashSet<String>, HubSp
 
 /// 足りない日を読み、印と突き合わせて表を作り直す。
 /// `observed` を返してほしいときは `keep_observed` を立てる (確かめの道具用)
+/// 作り直しの結果
+struct BuildOutcome {
+    table: Table,
+    observed: Vec<Observed>,
+    from: NaiveDate,
+    to: NaiveDate,
+    kept: Tally,
+    marks: usize,
+    owner_mismatch: u32,
+    before_marks: u32,
+    repeats: u32,
+    first_mark_day: Option<NaiveDate>,
+}
+
 async fn build(
     client: &HubSpotClient,
     audit: &AuditDb,
     cfg: &RankConfig,
     now: DateTime<Utc>,
     keep_observed: bool,
-) -> Result<(Table, Vec<Observed>, NaiveDate, NaiveDate, Tally, usize), String> {
-    let today = jst_date(now);
-    let first = today - ChronoDuration::days(cfg.lookback_days - 1);
+) -> Result<BuildOutcome, String> {
+    // 判定が済んでいない日 (今日と昨日) の発信は表に入れない
+    let last = jst_date(now) - ChronoDuration::days(cfg.settle_days.max(0));
+    let first = last - ChronoDuration::days(cfg.lookback_days - 1);
     let st = store();
     {
         let mut days = st.days.lock().expect("call rank days");
-        days.retain(|d, _| *d >= first);
+        days.retain(|d, _| *d >= first && *d <= last);
     }
+    // もう使わない取引の情報を、作り直しを始める前に消す (作り直しの途中では捨てない)
+    prune_deal_info();
     // 足りない日 (まだ読んでいない日・日の終わりより前に読んだ日) を新しい日から読む。
-    // 日の途中までしか読んでいない日は、翌日 2 時を過ぎてから読み直さないと取りこぼす
+    // 2 日目以降は、ふつう 1 日ぶんだけ
     let mut missing: Vec<NaiveDate> = (0..cfg.lookback_days)
         .map(|i| first + ChronoDuration::days(i))
         .filter(|d| {
@@ -1095,39 +1297,32 @@ async fn build(
             }
         }
     }
-    let days: Vec<Arc<DayDials>> = {
+    let all: Vec<Dial> = {
         let g = st.days.lock().expect("call rank days");
-        g.values().cloned().collect()
+        g.values().flat_map(|d| d.dials.iter().cloned()).collect()
     };
     let owners = covered_owners(&bg)
         .await
         .map_err(|e| format!("owners read failed: {}", e.error_kind()))?;
-    let (from_ms, to_ms) = (day_ms(first).0, day_ms(today).1);
+    let (from_ms, to_ms) = (day_ms(first).0, day_ms(last).1);
     let marks = blocking(audit, move |t| read_marks(t, from_ms, to_ms))
         .await
         .map_err(|e| format!("contact marks read failed: {e}"))?;
+    let first_mark = first_mark_day(&marks);
     // ここからは await しない (取引の情報のロックを持ったまま表を作る)
     let deals = st.deals.lock().expect("call rank deals");
-    // 分母に入れる発信: 架電一覧の取引・印が付く人
-    let mut dials: Vec<Dial> = Vec::new();
-    for day in &days {
-        for d in &day.dials {
-            if !owners.contains(&d.owner) {
-                continue;
-            }
-            if !deals.get(&d.deal).map(|i| i.in_queue).unwrap_or(false) {
-                continue;
-            }
-            dials.push(d.clone());
-        }
-    }
+    let (dials, before_marks, repeats) = select_dials(&all, &deals, &owners, first_mark);
     let matches = classify(&dials, &marks, CALLER_WINDOW_MS);
     let mut table = Table::default();
     let mut kept = Tally::default();
+    let mut owner_mismatch = 0u32;
     let mut observed = Vec::new();
     for (d, m) in dials.iter().zip(matches) {
         if m == Match::OutOfScope {
             continue;
+        }
+        if m == Match::OwnerMismatch {
+            owner_mismatch = owner_mismatch.saturating_add(1);
         }
         let contacted = m == Match::Contact;
         let industry = deals.get(&d.deal).and_then(|i| i.industry.clone());
@@ -1148,7 +1343,18 @@ async fn build(
         }
     }
     drop(deals);
-    Ok((table, observed, first, today, kept, marks.len()))
+    Ok(BuildOutcome {
+        table,
+        observed,
+        from: first,
+        to: last,
+        kept,
+        marks: marks.len(),
+        owner_mismatch,
+        before_marks,
+        repeats,
+        first_mark_day: first_mark,
+    })
 }
 
 /// 表を作り直してプロセス内に置く
@@ -1171,14 +1377,18 @@ pub async fn rebuild(
         let mut loading = st.loading.lock().expect("call rank loading");
         *loading = false;
     }
-    let (table, _, from, to, kept, marks) = result?;
+    let o = result?;
     *st.built.lock().expect("call rank built") = Some(Arc::new(Built {
-        table,
+        table: o.table,
         built_at: Utc::now(),
-        from,
-        to,
-        kept,
-        marks,
+        from: o.from,
+        to: o.to,
+        kept: o.kept,
+        marks: o.marks,
+        owner_mismatch: o.owner_mismatch,
+        before_marks: o.before_marks,
+        repeats: o.repeats,
+        first_mark_day: o.first_mark_day,
     }));
     Ok(status())
 }
@@ -1190,8 +1400,22 @@ pub async fn load_observed(
     cfg: &RankConfig,
     now: DateTime<Utc>,
 ) -> Result<Vec<Observed>, String> {
-    let (_, observed, _, _, _, _) = build(client, audit, cfg, now, true).await?;
-    Ok(observed)
+    Ok(build(client, audit, cfg, now, true).await?.observed)
+}
+
+/// 朝の業務時間 (8〜19 時 JST) なら 19 時までの時間。そうでなければ 0
+pub fn until_off_hours(now: DateTime<Utc>) -> Duration {
+    let jst = now + ChronoDuration::hours(9);
+    if !(8..19).contains(&jst.hour()) {
+        return Duration::ZERO;
+    }
+    let target = jst
+        .date_naive()
+        .and_hms_opt(19, 0, 0)
+        .expect("19:00")
+        .and_utc()
+        - ChronoDuration::hours(9);
+    (target - now).to_std().unwrap_or(Duration::ZERO)
 }
 
 /// 次の作り直しの時刻 (JST の `hour` 時) までの時間
@@ -1232,6 +1456,15 @@ pub fn spawn_worker(state: Arc<AppState>) {
         "[call rank] 架電の点の作り直しを始める"
     );
     tokio::spawn(async move {
+        // 初回の 90 日分は、朝の業務時間 (8〜19 時 JST) には始めない
+        let wait = until_off_hours(Utc::now());
+        if !wait.is_zero() {
+            tracing::info!(
+                secs = wait.as_secs(),
+                "[call rank] 初回の読み込みは 19 時を過ぎてから始める"
+            );
+            tokio::time::sleep(wait).await;
+        }
         loop {
             let mut attempt = 1u32;
             loop {
@@ -1349,11 +1582,11 @@ mod tests {
         Slot { weekday, bucket }
     }
 
-    /// JST の 2026-10-05 (月) 10:00
-    fn mon10() -> i64 {
-        chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+    /// JST の 2026-10-05 (月) の `hour` 時 `minute` 分のエポック ms
+    fn jst(day: u32, hour: u32, minute: u32) -> i64 {
+        chrono::NaiveDate::from_ymd_opt(2026, 10, day)
             .unwrap()
-            .and_hms_opt(10, 0, 0)
+            .and_hms_opt(hour, minute, 0)
             .unwrap()
             .and_utc()
             .timestamp_millis()
@@ -1366,6 +1599,7 @@ mod tests {
         assert!(!d.enabled);
         assert_eq!(d.lookback_days, 90);
         assert_eq!(d.industry_property, "gyoukai");
+        assert_eq!(d.settle_days, 2);
         let c = RankConfig::from_lookup(|k| {
             Some(match k {
                 "CALL_RANK_ENABLED" => "1".to_string(),
@@ -1376,6 +1610,7 @@ mod tests {
                 "CALL_RANK_LOOKBACK_DAYS" => "120".to_string(),
                 "CALL_RANK_WINDOW" => "1000".to_string(),
                 "CALL_RANK_REBUILD_HOUR_JST" => "24".to_string(),
+                "CALL_RANK_SETTLE_DAYS" => "99".to_string(),
                 _ => return None,
             })
         });
@@ -1387,30 +1622,28 @@ mod tests {
         assert_eq!(c.lookback_days, 120);
         assert_eq!(c.window, d.window, "上限を超える値は受け付けない");
         assert_eq!(c.rebuild_hour_jst, d.rebuild_hour_jst);
+        assert_eq!(c.settle_days, d.settle_days, "31 日以上は受け付けない");
     }
 
     #[test]
     fn 枠はjstの曜日と時になる() {
         // 2026-10-05 は月曜日。JST 10:00 = UTC 01:00
-        let s = Slot::of(mon10(), 1);
-        assert_eq!(s, slot(0, 10));
+        assert_eq!(Slot::of(jst(5, 10, 0), 1), slot(0, 10));
         // 2 時間枠なら 5 番目 (10〜11 時)
-        assert_eq!(Slot::of(mon10(), 2), slot(0, 5));
+        assert_eq!(Slot::of(jst(5, 10, 0), 2), slot(0, 5));
         // JST 0:00 は前の日の UTC 15:00
-        let jst_midnight = chrono::NaiveDate::from_ymd_opt(2026, 10, 6)
-            .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis()
-            - 9 * 3_600_000;
-        assert_eq!(Slot::of(jst_midnight, 1), slot(1, 0), "火曜の 0 時");
+        assert_eq!(Slot::of(jst(6, 0, 0), 1), slot(1, 0), "火曜の 0 時");
+        assert_eq!(
+            jst_day_of(jst(6, 0, 0)),
+            chrono::NaiveDate::from_ymd_opt(2026, 10, 6).unwrap()
+        );
     }
 
-    #[test]
-    fn 件数が足りない枠は業種と全体の率に寄せる() {
+    /// 業種 A: 月 10 時 10 本中 5 接触 / 火 14 時 15 本中 1 接触 / 金 11 時 2 本中 0 接触
+    /// 業種 B: 月 10 時 1 本中 1 接触 / 金 11 時 1 本中 1 接触
+    /// 業種なし: 水 9 時 100 本中 10 接触
+    fn sample_table() -> Table {
         let mut t = Table::default();
-        // 業種 A: 月 10 時は 10 本中 5 接触 (50%)、業種全体は 20 本中 6 接触 (30%)
         for _ in 0..5 {
             t.add(Some("A"), slot(0, 10), true);
             t.add(Some("A"), slot(0, 10), false);
@@ -1419,68 +1652,98 @@ mod tests {
             t.add(Some("A"), slot(1, 14), false);
         }
         t.add(Some("A"), slot(1, 14), true);
-        // 業種 B: 1 本だけ (枠も業種も最低件数に足りない)
+        for _ in 0..2 {
+            t.add(Some("A"), slot(4, 11), false);
+        }
         t.add(Some("B"), slot(0, 10), true);
-        // 業種なし: 100 本中 10 接触
+        t.add(Some("B"), slot(4, 11), true);
         for i in 0..100 {
             t.add(None, slot(2, 9), i < 10);
         }
+        t
+    }
+
+    #[test]
+    fn 件数の足りない枠は_同じ曜日時間帯_業種_全体_の順に寄せる() {
+        let t = sample_table();
         let c = cfg();
         // 枠の件数が足りている → 枠そのまま
         let s = t.score(Some("A"), slot(0, 10), &c).unwrap();
         assert_eq!(s.basis, BASIS_CELL);
+        assert_eq!(s.prior_basis, "");
         assert!((s.rate - 0.5).abs() < 1e-9);
         assert_eq!((s.dials, s.contacts), (10, 5));
         assert_eq!((s.prior_dials, s.prior_contacts), (0, 0));
-        // 枠が 0 本・業種は足りている → 業種の率 (25 本中 6 接触 = 24%)。枠の 0 件が混ざるので業種の率そのまま
+
+        // 枠が 0 本・同じ曜日時間帯も 0 本・業種は足りている → 業種の率 (27 本中 6 接触 = 22.2%)
         let s = t.score(Some("A"), slot(3, 15), &c).unwrap();
         assert_eq!(s.basis, BASIS_BLEND);
-        assert!((s.rate - 0.24).abs() < 1e-9, "{}", s.rate);
+        assert_eq!(s.prior_basis, BASIS_INDUSTRY);
+        assert!((s.rate - 6.0 / 27.0).abs() < 1e-9, "{}", s.rate);
         assert_eq!((s.dials, s.contacts), (0, 0));
-        assert_eq!((s.prior_dials, s.prior_contacts), (25, 6));
-        // 業種の件数が足りない → 全体の率に寄せる (枠 1 本・接触 1 なので少し上がる)
+        assert_eq!((s.prior_dials, s.prior_contacts), (27, 6));
+
+        // 枠が足りない・同じ曜日時間帯は足りている → 業種より先に、同じ曜日時間帯の率に寄せる
+        // (B の業種は 2 本しかないので、業種の率には寄らない)
         let s = t.score(Some("B"), slot(0, 10), &c).unwrap();
         assert_eq!(s.basis, BASIS_BLEND);
+        assert_eq!(s.prior_basis, BASIS_SLOT);
         assert_eq!((s.dials, s.contacts), (1, 1));
-        assert_eq!(s.prior_dials, t.overall().dials);
-        assert!(s.rate > t.overall().rate() && s.rate < 1.0);
-        // 業種なしは全体だけ
+        assert_eq!((s.prior_dials, s.prior_contacts), (11, 6));
+        assert!(
+            (s.rate - (1.0 + 10.0 * 6.0 / 11.0) / 11.0).abs() < 1e-9,
+            "{}",
+            s.rate
+        );
+
+        // 業種なしも、同じ曜日時間帯の率に寄せる
         let s = t.score(None, slot(0, 10), &c).unwrap();
-        assert_eq!(s.basis, BASIS_BLEND);
-        assert_eq!(s.prior_dials, t.overall().dials);
+        assert_eq!(s.prior_basis, BASIS_SLOT);
+        assert_eq!(s.prior_dials, 11);
+
+        // 同じ曜日時間帯の件数が足りない → 業種へ
+        let s = t.score(Some("A"), slot(4, 11), &c).unwrap();
+        assert_eq!(s.prior_basis, BASIS_INDUSTRY);
+        assert_eq!((s.dials, s.contacts), (2, 0));
+        assert_eq!((s.prior_dials, s.prior_contacts), (27, 6));
+
+        // 業種も足りない → 全体へ
+        let s = t.score(Some("B"), slot(4, 11), &c).unwrap();
+        assert_eq!(s.prior_basis, BASIS_OVERALL);
+        assert_eq!(
+            (s.prior_dials, s.prior_contacts),
+            (t.overall().dials, t.overall().contacts)
+        );
+
         // 表が空なら点は無い
         assert!(Table::default().score(Some("A"), slot(0, 10), &c).is_none());
     }
 
     #[test]
     fn 寄せる強さが0なら広い枠の率に置き換える() {
-        let mut t = Table::default();
-        for _ in 0..20 {
-            t.add(Some("A"), slot(0, 10), true);
-        }
-        for _ in 0..20 {
-            t.add(Some("A"), slot(1, 10), false);
-        }
+        let t = sample_table();
         let c = RankConfig {
             min_count: 5,
             prior_weight: 0.0,
             ..RankConfig::default()
         };
+        // 枠の件数が足りている → 枠そのまま
         let s = t.score(Some("A"), slot(0, 10), &c).unwrap();
         assert_eq!(s.basis, BASIS_CELL);
-        // 枠の件数が足りない (0 本) → 業種の率 50% に置き換える
-        let s = t.score(Some("A"), slot(2, 10), &c).unwrap();
+        // 枠の件数が足りない (0 本) → 業種の率 (27 本中 6 接触) に置き換える
+        let s = t.score(Some("A"), slot(3, 15), &c).unwrap();
         assert_eq!(s.basis, BASIS_INDUSTRY);
-        assert!((s.rate - 0.5).abs() < 1e-9);
+        assert_eq!(s.prior_basis, BASIS_INDUSTRY);
+        assert!((s.rate - 6.0 / 27.0).abs() < 1e-9);
         assert_eq!((s.dials, s.contacts), (0, 0));
-        assert_eq!((s.prior_dials, s.prior_contacts), (40, 20));
+        assert_eq!((s.prior_dials, s.prior_contacts), (27, 6));
     }
 
-    fn dial(owner: &str, at_ms: i64) -> Dial {
+    fn dial(owner: &str, at_ms: i64, deal: u64) -> Dial {
         Dial {
             owner: owner.to_string(),
             at_ms,
-            deal: 1,
+            deal,
         }
     }
     fn mark(owner: &str, at_ms: i64, status: &str, contacted: Option<bool>) -> Mark {
@@ -1495,10 +1758,10 @@ mod tests {
     #[test]
     fn 印は同じ担当者で時刻の近いものに1つだけ当たる() {
         let dials = vec![
-            dial("o1", 1_000_000),
-            dial("o1", 1_060_000),
-            dial("o2", 1_000_000),
-            dial("o1", 5_000_000),
+            dial("o1", 1_000_000, 1),
+            dial("o1", 1_060_000, 1),
+            dial("o2", 1_000_000, 1),
+            dial("o1", 5_000_000, 1),
         ];
         let marks = vec![
             mark("o1", 1_010_000, "judged", Some(true)),
@@ -1517,26 +1780,41 @@ mod tests {
             ]
         );
         // 同じ印は 2 本の発信には当たらない (1 本目に使われたら 2 本目は印なし)
-        let dials = vec![dial("o1", 1_000_000), dial("o1", 1_010_000)];
+        let dials = vec![dial("o1", 1_000_000, 1), dial("o1", 1_010_000, 1)];
         let marks = vec![mark("o1", 1_005_000, "judged", Some(true))];
         assert_eq!(
             classify(&dials, &marks, 180_000),
             vec![Match::Contact, Match::NoContact]
         );
         // 3 分を超える印には当たらない
-        let dials = vec![dial("o1", 1_000_000)];
+        let dials = vec![dial("o1", 1_000_000, 1)];
         let marks = vec![mark("o1", 1_000_000 + 180_001, "judged", Some(true))];
         assert_eq!(classify(&dials, &marks, 180_000), vec![Match::NoContact]);
-        // 判定待ち・取れなかった印は接触に数えない
-        for status in ["pending", "unavailable"] {
+    }
+
+    #[test]
+    fn 判定待ちと取れない印は分母からも外し_担当者の食い違いは数える() {
+        let dials = vec![dial("o1", 1_000_000, 1)];
+        // 判定待ち・取れない電話は、接触かどうか分からないので分母からも外す
+        for status in ["pending", "unavailable", "out_of_scope"] {
             let marks = vec![mark("o1", 1_000_000, status, None)];
-            assert_eq!(classify(&dials, &marks, 180_000), vec![Match::NoContact]);
+            assert_eq!(
+                classify(&dials, &marks, 180_000),
+                vec![Match::OutOfScope],
+                "{status}"
+            );
         }
+        // 近くに他の担当者の印だけがあるときは食い違い (分母には入るが接触に数えない)
+        let marks = vec![mark("o2", 1_000_000, "judged", Some(true))];
+        assert_eq!(
+            classify(&dials, &marks, 180_000),
+            vec![Match::OwnerMismatch]
+        );
     }
 
     #[test]
     fn 複数の印から最も近いものに当たる() {
-        let dials = vec![dial("o1", 1_000_000)];
+        let dials = vec![dial("o1", 1_000_000, 1)];
         let marks = vec![
             mark("o1", 1_090_000, "judged", Some(false)),
             mark("o1", 1_010_000, "judged", Some(true)),
@@ -1544,9 +1822,41 @@ mod tests {
         assert_eq!(classify(&dials, &marks, 180_000), vec![Match::Contact]);
     }
 
-    fn obs(owner: &str, day: u32, hour: u32, industry: Option<&str>, contacted: bool) -> Observed {
-        obs_at(owner, day, hour, 0, industry, contacted)
+    #[test]
+    fn 表に入れる発信を選ぶ() {
+        let mut deals = HashMap::new();
+        deals.insert(
+            1,
+            DealInfo {
+                in_queue: true,
+                industry: Some("A".to_string()),
+            },
+        );
+        deals.insert(2, DealInfo::default());
+        let owners: HashSet<String> = ["o1".to_string()].into_iter().collect();
+        let dials = vec![
+            dial("o1", jst(5, 11, 0), 1), // 同じ取引 × 日の 2 本目 → 外す
+            dial("o1", jst(5, 10, 0), 1), // 入れる
+            dial("o1", jst(6, 10, 0), 1), // 別の日 → 入れる
+            dial("o2", jst(5, 12, 0), 1), // 印が付かない人 → 外す
+            dial("o1", jst(5, 13, 0), 2), // 架電一覧の取引でない → 外す
+            dial("o1", jst(4, 10, 0), 1), // 印のある最初の日より前 → 外す
+        ];
+        let first_mark = chrono::NaiveDate::from_ymd_opt(2026, 10, 5).unwrap();
+        let (got, before_marks, repeats) = select_dials(&dials, &deals, &owners, Some(first_mark));
+        assert_eq!(before_marks, 1);
+        assert_eq!(repeats, 1);
+        // 時刻の古い順。同じ取引 × 日は最初の 1 本だけ
+        assert_eq!(
+            got.iter().map(|d| d.at_ms).collect::<Vec<_>>(),
+            vec![jst(5, 10, 0), jst(6, 10, 0)]
+        );
+        // 印が無ければ全部入る
+        let (all, before, repeats) = select_dials(&dials, &deals, &owners, None);
+        assert_eq!((before, repeats), (0, 1));
+        assert_eq!(all.len(), 2);
     }
+
     fn obs_at(
         owner: &str,
         day: u32,
@@ -1555,16 +1865,9 @@ mod tests {
         industry: Option<&str>,
         contacted: bool,
     ) -> Observed {
-        let at = chrono::NaiveDate::from_ymd_opt(2026, 10, day)
-            .unwrap()
-            .and_hms_opt(hour, minute, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis()
-            - 9 * 3_600_000;
         Observed {
             owner: owner.to_string(),
-            at_ms: at,
+            at_ms: jst(day, hour, minute),
             deal: u64::from(day) * 10_000 + u64::from(hour) * 100 + u64::from(minute),
             industry: industry.map(str::to_string),
             contacted,
@@ -1573,11 +1876,11 @@ mod tests {
 
     #[test]
     fn 確かめは学習と確かめる期間を分け点の並びと実際にかけた順を比べる() {
-        // 学習: 業種 A は朝につながりやすい (9 時は 10 本中 8)、業種 B はつながりにくい (10 本中 1)
+        // 学習: 業種 A は 9 時につながりやすい (10 本中 8)、業種 B はつながりにくい (10 本中 1)
         let mut all = Vec::new();
         for i in 0..10 {
-            all.push(obs("o1", 1, 9, Some("A"), i < 8));
-            all.push(obs("o1", 1, 9, Some("B"), i < 1));
+            all.push(obs_at("o1", 1, 9, i, Some("A"), i < 8));
+            all.push(obs_at("o1", 1, 9, 20 + i, Some("B"), i < 1));
         }
         // 確かめる日 (10/15): 実際は B 6 本 → A 6 本の順にかけた (分は 0〜5 と 6〜11)。点の並びなら A が先に来る
         for i in 0..6u32 {
@@ -1625,11 +1928,57 @@ mod tests {
     }
 
     #[test]
+    fn 確かめでは_1組の電話に1つの時刻の枠で点を付ける() {
+        // 学習: 業種 A は 9 時につながりにくく 10 時につながりやすい。業種 B は逆
+        let mut all = Vec::new();
+        for i in 0..10u32 {
+            all.push(obs_at("o1", 1, 9, i, Some("A"), i < 1));
+            all.push(obs_at("o1", 1, 10, i, Some("A"), i < 9));
+            all.push(obs_at("o1", 1, 9, 20 + i, Some("B"), i < 9));
+            all.push(obs_at("o1", 1, 10, 20 + i, Some("B"), i < 1));
+        }
+        // 確かめる日: 同じ組に 9 時と 10 時の電話が混ざる。B は 2 本とも接触、A は 2 本とも非接触
+        all.push(obs_at("o1", 15, 9, 0, Some("B"), true));
+        all.push(obs_at("o1", 15, 9, 1, Some("A"), false));
+        all.push(obs_at("o1", 15, 10, 0, Some("B"), true));
+        all.push(obs_at("o1", 15, 10, 1, Some("A"), false));
+        let c = RankConfig {
+            min_count: 5,
+            prior_weight: 10.0,
+            ..RankConfig::default()
+        };
+        let e = EvalConfig {
+            eval_days: 1,
+            top_k: 2,
+            min_calls: 4,
+        };
+        let r = evaluate(&all, &c, &e).unwrap();
+        assert_eq!(r.groups, 1);
+        // 実際にかけた順の上位 2 本 = B (9 時) と A (9 時) → 接触 1
+        assert_eq!(
+            r.baseline,
+            Tally {
+                dials: 2,
+                contacts: 1
+            }
+        );
+        // 組の時刻 (最初の電話の 9 時) の枠で点を付けるので、9 時につながりやすい B が 2 本とも先に来る → 接触 2。
+        // 電話ごとの時刻で点を付けると「10 時につながりやすい A (10 時)」が混ざって 1 になる (本番で取れない差)
+        assert_eq!(
+            r.scored,
+            Tally {
+                dials: 2,
+                contacts: 2
+            }
+        );
+    }
+
+    #[test]
     fn 確かめる期間の本数が足りない組は比べない() {
         let all = vec![
-            obs("o1", 1, 9, Some("A"), true),
-            obs("o1", 2, 9, Some("A"), false),
-            obs("o1", 2, 9, Some("A"), true),
+            obs_at("o1", 1, 9, 0, Some("A"), true),
+            obs_at("o1", 2, 9, 0, Some("A"), false),
+            obs_at("o1", 2, 9, 1, Some("A"), true),
         ];
         let r = evaluate(
             &all,
@@ -1649,7 +1998,7 @@ mod tests {
     }
 
     #[test]
-    fn 次の作り直しまでの時間はjstの時刻で決まる() {
+    fn 次の作り直しの時間と_初回の読み込みを避ける時間() {
         // JST 2026-10-05 06:00 (= UTC 2026-10-04 21:00) → 7 時まで 1 時間
         let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 4)
             .unwrap()
@@ -1664,5 +2013,25 @@ mod tests {
             .unwrap()
             .and_utc();
         assert_eq!(until_next_rebuild(now, 7), Duration::from_secs(23 * 3_600));
+        // 朝の業務時間 (8〜19 時 JST) は 19 時まで待つ
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 4)
+            .unwrap()
+            .and_hms_opt(23, 0, 0)
+            .unwrap()
+            .and_utc();
+        assert_eq!(until_off_hours(now), Duration::from_secs(11 * 3_600));
+        // 19 時ちょうど (UTC 10:00) と 7 時 (UTC 22:00) は待たない
+        let jst19 = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_utc();
+        assert_eq!(until_off_hours(jst19), Duration::ZERO, "19 時");
+        let jst7 = chrono::NaiveDate::from_ymd_opt(2026, 10, 4)
+            .unwrap()
+            .and_hms_opt(22, 0, 0)
+            .unwrap()
+            .and_utc();
+        assert_eq!(until_off_hours(jst7), Duration::ZERO, "7 時");
     }
 }

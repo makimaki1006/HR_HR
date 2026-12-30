@@ -1943,17 +1943,34 @@ async fn prepare(
         params.all_deals = true;
         params.stages.clear();
         params.custom_sort = None;
+        // ステージの内訳は並びを使わない (点順の門に掛からないように既定に戻す)
+        params.sort = SortKey::Default;
     }
     // 3) 役割。担当者の指定は誰でも自由 (全員分・担当なし・他人も可)。未指定のときの既定だけ役割で変わる
     let role = rbac::resolve_role(&principal);
-    // つながりやすさの点順は、いまはテスターと管理者だけ (既定の並びは変えない)
-    if params.sort == SortKey::ContactScore
-        && !role.is_admin()
-        && crate::auth::consulting_testers::require(session, state)
-            .await
-            .is_err()
-    {
-        return Err(error_json(StatusCode::FORBIDDEN, "score_sort_not_allowed"));
+    // つながりやすさの点順は、いまはテスターと管理者だけ (既定の並びは変えない)。
+    // 「すべての取引」では出さない (架電禁止・ブロックの取引も点で上に来るため)。
+    // 点がまだ作れていないときは、HubSpot から枠を読む前に断る
+    if params.sort == SortKey::ContactScore {
+        if params.all_deals {
+            return Err(error_json(
+                StatusCode::BAD_REQUEST,
+                "score_sort_not_allowed",
+            ));
+        }
+        if !role.is_admin()
+            && crate::auth::consulting_testers::require(session, state)
+                .await
+                .is_err()
+        {
+            return Err(error_json(StatusCode::FORBIDDEN, "score_sort_not_allowed"));
+        }
+        if super::call_rank::table().is_none() {
+            return Err(error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "score_not_ready",
+            ));
+        }
     }
     let owner = effective_owner(&params.owner, role);
     let email = principal.email.clone().unwrap_or_default();

@@ -4088,12 +4088,21 @@ async fn 点順はテスターと管理者だけ_点が無ければ503_点があ
         (StatusCode::SERVICE_UNAVAILABLE, Some("score_not_ready"))
     );
 
-    // 3) 管理者も、点がまだ作れていなければ 503
+    // 3) 管理者も、点がまだ作れていなければ 503。HubSpot を読む前に断る
     let (s, v) = e.admin_get("?sort=contact_score_desc").await;
     assert_eq!(
         (s, kind(&v)),
         (StatusCode::SERVICE_UNAVAILABLE, Some("score_not_ready"))
     );
+    assert!(e.calls().is_empty(), "HubSpot を呼んだ: {:?}", e.calls());
+
+    // 3-2) 「すべての取引」では点順を出さない (架電禁止・ブロックの取引が点で上に来るため)
+    let (s, v) = e.admin_get("?scope=all&sort=contact_score_desc").await;
+    assert_eq!(
+        (s, kind(&v)),
+        (StatusCode::BAD_REQUEST, Some("score_sort_not_allowed"))
+    );
+    assert!(e.calls().is_empty(), "HubSpot を呼んだ: {:?}", e.calls());
 
     // 4) 点が入っていれば、点の高い順に並べ、点と件数を返す
     //    業種「物流」は 60 本中 60 接触、「製造」は 60 本中 0 接触 (いずれも別の曜日・時間帯の枠)

@@ -232,12 +232,13 @@ export const UNSAVED_RECORDED_TITLE = 'HubSpot には保存しました。この
 
 
 /** 行は props が同じなら描き直さない (架電結果を 1 文字打つたび・矢印キーで 1 行動くたびに全行を描き直さない) */
-/** 点の補足 (title)。何件から出したかと、件数が少ない枠を広い枠に寄せたか */
+/** 点の補足 (title)。何件から出したかと、件数が少ない枠をどの広い枠に寄せたか */
 function scoreNote(s: NonNullable<CallQueueItem['contact_score']>): string {
   const cell = `この枠 ${String(s.dials)} 件中 ${String(s.contacts)} 接触`;
   if (s.basis === 'cell') return `${cell}から出した点`;
-  const wide = s.basis === 'industry' ? '業種全体' : s.basis === 'overall' ? '全体' : '広い枠';
-  return `${cell}。件数が少ないので${wide} (${String(s.prior_dials)} 件中 ${String(s.prior_contacts)} 接触) の率に寄せた点`;
+  const wide = s.prior_basis === 'slot' ? '同じ曜日・時間帯' : s.prior_basis === 'industry' ? '業種全体' : '全体';
+  const how = s.basis === 'blend' ? 'の率に寄せた点' : 'の率に置き換えた点';
+  return `${cell}。件数が少ないので${wide} (${String(s.prior_dials)} 件中 ${String(s.prior_contacts)} 接触) ${how}`;
 }
 
 const QueueRow = memo(function QueueRow({ item, ownerName, selected, focusable, recorded, leaving, unsaved, stopLabel, onSelect, onHoverStart, onHoverEnd, catalogIndex }: {

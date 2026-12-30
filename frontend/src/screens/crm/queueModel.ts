@@ -299,6 +299,7 @@ export function errorMessage(kind: string | null, status: number | null): string
     case 'not_configured': return 'HubSpot への接続が設定されていません。管理者に連絡してください。';
     case 'cursor_mismatch': return '続きの読み込みに使う情報が古くなりました。最初から読み直してください。';
     case 'score_not_ready': return 'つながりやすさの点をまだ用意できていません(毎朝の更新で用意されます)。しばらく待ってから再試行してください。';
+    case 'score_sort_not_allowed': return 'つながりやすさの順は、架電対象のときだけ使えます。';
     case 'condition_limit': return LIMIT_MESSAGE;
     case 'invalid_conditions': return '追加条件を使えません。項目・値を確認し、追加条件・担当者・日付の指定を減らして再試行してください。';
     case 'invalid_param': return '条件の指定が正しくないため取得できませんでした。条件を見直してください。';
