@@ -35,7 +35,7 @@ impl Drafter for MtgPromise {
             }
             let service = deal_access::registered()
                 .ok_or_else(|| DraftError("案件管理の読み取りがまだ始まっていません".into()))?;
-            let promises = mtg_promises(&service, Some(&task.object_id))
+            let read = mtg_promises(&service, Some(&task.object_id), None)
                 .await
                 .map_err(|e| {
                     DraftError(match e {
@@ -48,12 +48,15 @@ impl Drafter for MtgPromise {
                         }
                     })
                 })?;
-            Ok(vec![draft_of(&promises, task)])
+            let (promises, stamp) =
+                read.ok_or_else(|| DraftError("記録を読めませんでした".into()))?;
+            Ok(vec![draft_of(&promises, stamp.summary.is_some(), task)])
         })
     }
 }
 
-fn draft_of(promises: &[ExternalPromise], task: &FlowTask) -> FlowDraft {
+/// `phone_read` は、電話の要約が手元にあるか
+fn draft_of(promises: &[ExternalPromise], phone_read: bool, task: &FlowTask) -> FlowDraft {
     let page = FlowDraftSource {
         label: "MTG の前の確かめ".into(),
         url: Some("/app/mtg-reminder".into()),
@@ -63,10 +66,13 @@ fn draft_of(promises: &[ExternalPromise], task: &FlowTask) -> FlowDraft {
         return FlowDraft {
             id: "promise".into(),
             title: "約束の中身".into(),
-            warnings: vec![
+            warnings: vec![if phone_read {
                 "この約束が、いまの記録に見つかりません（新しい議事が入ったか、文が直された可能性があります）"
-                    .into(),
-            ],
+                    .into()
+            } else {
+                "この約束の中身を出せません。電話の約束を読めていないため、記録に無いとは限りません"
+                    .into()
+            }],
             sources: vec![page],
             ..Default::default()
         };
@@ -138,6 +144,7 @@ mod tests {
             link_label: "Zoom の録画".into(),
             stale: None,
             assignee: None,
+            as_of: None,
         };
         let cal = BusinessCalendar::default();
         let tasks = tasks_from(
@@ -150,7 +157,7 @@ mod tests {
                 fallback_email: "",
             },
         );
-        let d = draft_of(std::slice::from_ref(&p), &tasks[0]);
+        let d = draft_of(std::slice::from_ref(&p), true, &tasks[0]);
         assert_eq!(d.body_text.as_deref(), Some("求人票を直す"));
         assert_eq!(d.audience, FlowAudience::Owner);
         assert!(d.sources.iter().all(|s| s.audience == FlowAudience::Owner));
@@ -158,8 +165,10 @@ mod tests {
         assert!(d.warnings[0].contains("確かめてから"));
         assert!(d.would_write.is_empty() && d.would_send.is_empty());
         // 記録が変わって見つからないときは、推測で別の約束を出さない
-        let gone = draft_of(&[], &tasks[0]);
+        let gone = draft_of(&[], true, &tasks[0]);
         assert!(gone.body_text.is_none());
         assert!(gone.warnings[0].contains("見つかりません"));
+        let unread = draft_of(&[], false, &tasks[0]);
+        assert!(unread.warnings[0].contains("電話の約束を読めていない"));
     }
 }

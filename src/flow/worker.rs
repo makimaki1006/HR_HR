@@ -16,7 +16,7 @@ use chrono::{DateTime, FixedOffset};
 use tokio::sync::Mutex;
 
 use super::detect::{detect, jst, sort_tasks, BusinessCalendar, DetectCtx, FlowRecord, OwnerInfo};
-use super::external::{self, ExternalPromise};
+use super::external::{self, ExternalPromise, PhoneRead, PromiseRead};
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
 use super::rules::{
@@ -98,14 +98,21 @@ type Owners = Arc<HashMap<String, OwnerInfo>>;
 /// 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻)
 type OwnerCounts = HashMap<String, (Option<FlowRecord>, DateTime<FixedOffset>)>;
 
-/// 議事の約束を引き直す間隔
-const PROMISES_TTL: Duration = Duration::from_secs(60 * 60);
+/// 議事の約束の元 (取引の一覧とシート) を取り直す時 (日本時間の 7 時台。営業日に 1 回だけ、朝の知らせの前)
+const PROMISES_REFRESH_HOUR: u32 = 7;
+/// 電話の要約を読めない間、前の電話の約束を残す日数 (古い宿題の決まりと同じ)
+const PHONE_KEEP_DAYS: i64 = 14;
 
 /// 議事の約束 (HubSpot の Search ではなく、案件管理とコンサルKPI の手元の記録から)
 #[derive(Default)]
 struct Promises {
     list: Vec<ExternalPromise>,
     read_at: Option<Instant>,
+    stamp: Option<crate::handlers::job_copy_live::PromiseStamp>,
+    /// 電話の要約を読めていない (電話の約束は前に読めた分)
+    phone_unread: bool,
+    /// 最後に取り直した日
+    refreshed_on: Option<chrono::NaiveDate>,
     /// 直近の引き直しが失敗した理由 (人に見せる文。前に読めた一覧はそのまま使う)
     problem: Option<String>,
 }
@@ -230,26 +237,73 @@ impl FlowState {
         self.done.read().map(|d| d.clone()).unwrap_or_default()
     }
 
-    /// 議事の約束を引き直す時刻か
-    fn promises_due(&self) -> bool {
-        self.promises.lock().is_ok_and(|p| {
-            p.problem.is_some() || p.read_at.is_none_or(|t| t.elapsed() >= PROMISES_TTL)
-        })
+    /// 議事の約束の元を取り直す回か: 営業日の 7 時台の 1 回だけ。真を返したら、その日はもう取り直さない
+    pub(crate) fn promises_refresh_due(
+        &self,
+        now: DateTime<FixedOffset>,
+        cal: &BusinessCalendar,
+    ) -> bool {
+        use chrono::Timelike;
+        let now = now.with_timezone(&jst());
+        let today = now.date_naive();
+        if now.hour() != PROMISES_REFRESH_HOUR || !cal.is_business_day(today) {
+            return false;
+        }
+        self.promises
+            .lock()
+            .is_ok_and(|mut p| p.refreshed_on.replace(today) != Some(today))
     }
 
-    /// 引き直した結果を入れる。失敗したら前の一覧を残し、理由を出す
-    pub(crate) fn set_promises(&self, r: Result<Vec<ExternalPromise>, String>) {
-        if let Ok(mut p) = self.promises.lock() {
-            match r {
-                Ok(list) => {
-                    *p = Promises {
-                        list,
-                        read_at: Some(Instant::now()),
-                        problem: None,
+    /// 議事の約束を引き直す
+    async fn refresh_promises(&self, now: DateTime<FixedOffset>, audit: Option<&AuditDb>) {
+        let (hd, hy) = Self::effective(&self.settings(audit).await).holiday_set();
+        let refresh = self.promises_refresh_due(now, &BusinessCalendar::new(hd, hy));
+        let since = self.promises.lock().ok().and_then(|p| p.stamp.clone());
+        self.set_promises(
+            external::read(refresh, since).await,
+            now.with_timezone(&jst()).date_naive(),
+        );
+    }
+
+    /// 引き直した結果を入れる。失敗したら前の一覧を残し、理由を出す。
+    /// 電話の要約を読めなければ「無い」とせず、前の電話の約束を残す
+    pub(crate) fn set_promises(
+        &self,
+        r: Result<Option<PromiseRead>, String>,
+        today: chrono::NaiveDate,
+    ) {
+        let Ok(mut p) = self.promises.lock() else {
+            return;
+        };
+        match r {
+            // 手元の記録が変わっていない
+            Ok(None) => p.problem = None,
+            Ok(Some(r)) => {
+                let same = |a: &Option<crate::handlers::job_copy_live::PromiseStamp>| {
+                    a.as_ref().and_then(|s| s.summary)
+                };
+                p.phone_unread = match r.phone {
+                    PhoneRead::Read => false,
+                    PhoneRead::Failed => true,
+                    PhoneRead::Held => {
+                        !r.has_phone || (p.phone_unread && same(&p.stamp) == same(&r.stamp))
                     }
+                };
+                let mut list = r.list;
+                if !r.has_phone {
+                    let from = (today - chrono::Duration::days(PHONE_KEEP_DAYS)).to_string();
+                    list.extend(
+                        std::mem::take(&mut p.list)
+                            .into_iter()
+                            .filter(|x| !x.from_minutes && x.said_on >= from),
+                    );
                 }
-                Err(why) => p.problem = Some(why),
+                p.list = list;
+                p.stamp = r.stamp;
+                p.read_at = Some(Instant::now());
+                p.problem = None;
             }
+            Err(why) => p.problem = Some(why),
         }
     }
 
@@ -865,6 +919,12 @@ impl FlowState {
                 };
                 problems.push(format!("「{}」: {why}（{old}）", external::LABEL));
             }
+            if p.phone_unread {
+                problems.push(format!(
+                    "「{}」: 電話の約束を読めていません（前に読めた分があれば、それを出しています）",
+                    external::LABEL
+                ));
+            }
         }
         sort_tasks(&mut tasks);
         // 定義・担当者と、記録を読む決まり全部を一度は読めたか (担当ごとの件数は数え終わりを待たない)
@@ -1052,9 +1112,9 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
         loop {
             let started = Instant::now();
             let now = chrono::Utc::now().with_timezone(&jst());
-            if flow.promises_due() {
+            {
                 let _task = crate::mem_watch::task("flow.promises");
-                flow.set_promises(external::read().await);
+                flow.refresh_promises(now, state.audit.as_ref()).await;
             }
             let stats = {
                 let _task = crate::mem_watch::task("flow.cycle");

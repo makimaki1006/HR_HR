@@ -1438,24 +1438,72 @@ pub(crate) fn promises_of(card: &DealCard) -> Vec<crate::flow::external::Externa
             link_label: i.link_label.clone(),
             stale: i.stale.clone(),
             assignee: None,
+            as_of: None,
         })
         .collect()
 }
 
+/// 手元の記録の時刻（変わっていなければ、組み立て直さない）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PromiseStamp {
+    deals: std::time::Instant,
+    sheets: [std::time::Instant; 4],
+    /// 電話の要約（手元に無ければ None）
+    pub(crate) summary: Option<std::time::Instant>,
+    today: NaiveDate,
+}
+
+/// 営業日の朝の 1 回だけ: 取引の一覧とシートを取り直す。電話の要約を読めたかを返す。
+pub(crate) async fn refresh_promise_sources(service: &JobReadService) -> bool {
+    let sheets = async {
+        match crate::handlers::call_quality::routes::cq_state() {
+            Ok(cq) => cs::refresh_for_morning(&cq.client, &cq.store).await,
+            Err(_) => false,
+        }
+    };
+    tokio::join!(owner_todo::refresh_and_wait(service), sheets).1
+}
+
 /// 約束の一覧（`only` があればその取引だけ）。画面と同じ記録・同じ組み立てから作る。
 ///
-/// Zoom の予定は見ない（約束には要らない）。コンサルKPI のシートは手元の値を使い、「見ている人がいる」とは
-/// 伝えない（見張り役の周回が、夜・休日の取り直しを起こさないため）。
+/// **手元の値だけを使い、期限を過ぎていても取りに行かない**（取り直しは [`refresh_promise_sources`] と、
+/// 人が画面を開いたとき）。`since` と同じ時刻の記録なら、組み立てずに `None` を返す。
+/// 電話の要約が手元に無いときは議事の分だけを返し、`PromiseStamp::summary` を `None` にする
+/// （「電話の約束は無い」とは限らない）。
 pub(crate) async fn promises(
     service: &JobReadService,
     only: Option<&str>,
-) -> Result<Vec<crate::flow::external::ExternalPromise>, ToolError> {
+    since: Option<&PromiseStamp>,
+) -> Result<Option<(Vec<crate::flow::external::ExternalPromise>, PromiseStamp)>, ToolError> {
     let today = today();
-    let view = owner_todo::view(service).await;
-    let Some(snapshot) = view.snapshot.filter(|s| s.complete) else {
+    let Some((read_at, snapshot)) = owner_todo::held(service).await.filter(|(_, s)| s.complete)
+    else {
         return Err(ToolError::Preparing);
     };
-    let owners = owner_todo::owners(service).await?;
+    let Some(owners) = owner_todo::held_owners(service).await else {
+        return Err(ToolError::Preparing);
+    };
+    let cq = crate::handlers::call_quality::routes::cq_state()
+        .map_err(|_| ToolError::Cannot("コンサルKPI のシートが設定されていません".into()))?;
+    let sheets = cs::held(&cq.store)
+        .await
+        .ok_or_else(|| ToolError::Cannot("コンサルKPI のシートがまだ手元にありません".into()))?;
+    let summary = cs::held_call_summary(&cq.store).await;
+    let stamp = PromiseStamp {
+        deals: read_at,
+        sheets: [
+            &sheets.mtg,
+            &sheets.call,
+            &sheets.mail_history,
+            &sheets.zoom_mtg,
+        ]
+        .map(|s| s.fetched_at),
+        summary: summary.as_ref().map(|s| s.fetched_at),
+        today,
+    };
+    if since == Some(&stamp) {
+        return Ok(None);
+    }
     let deals: Vec<DealIn> = snapshot
         .deals
         .iter()
@@ -1467,7 +1515,7 @@ pub(crate) async fn promises(
         })
         .collect();
     if deals.is_empty() {
-        return Ok(vec![]);
+        return Ok(Some((vec![], stamp)));
     }
     let assigned: BTreeSet<&str> = snapshot
         .deals
@@ -1493,14 +1541,10 @@ pub(crate) async fn promises(
         .filter(|o| assigned.contains(o.id.as_str()))
         .map(|o| o.name.clone())
         .collect();
-    let cq = crate::handlers::call_quality::routes::cq_state()
-        .map_err(|_| ToolError::Cannot("コンサルKPI のシートが設定されていません".into()))?;
-    let sheets = cs::load(&cq.client, &cq.store)
-        .await
-        .map_err(|_| ToolError::Cannot("コンサルKPI のシートを読めませんでした".into()))?;
-    let summary = cs::load_call_summary(&cq.client, &cq.store, false).await;
     let listing = listing_changes(service).await;
-    tokio::task::spawn_blocking(move || {
+    let minutes_at = read_time(sheets.mtg.fetched_at);
+    let calls_at = stamp.summary.map(read_time);
+    let list = tokio::task::spawn_blocking(move || {
         let internal = internal_of(&staff, &sheets);
         deals
             .iter()
@@ -1516,13 +1560,27 @@ pub(crate) async fn promises(
                 ));
                 for p in &mut found {
                     p.assignee = consultant_of.get(&d.id).cloned();
+                    p.as_of = if p.from_minutes {
+                        Some(minutes_at.clone())
+                    } else {
+                        calls_at.clone()
+                    };
                 }
                 found
             })
             .collect()
     })
     .await
-    .map_err(|_| ToolError::Cannot("取引の記録を組み立てられませんでした".into()))
+    .map_err(|_| ToolError::Cannot("取引の記録を組み立てられませんでした".into()))?;
+    Ok(Some((list, stamp)))
+}
+
+/// 記録を読んだ時刻（日本時間、`MM/DD HH:MM`）。
+fn read_time(at: std::time::Instant) -> String {
+    let ago = chrono::Duration::from_std(at.elapsed()).unwrap_or_default();
+    (Utc::now() + chrono::Duration::hours(9) - ago)
+        .format("%m/%d %H:%M")
+        .to_string()
 }
 
 /// 直近 7 日に変わった求人（取引 → (日, 求人名, 項目)）。集計が無ければ None。読み直しは始めない。

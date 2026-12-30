@@ -836,6 +836,40 @@ pub async fn load(client: &SheetsClient, store: &SheetStore) -> Result<Sheets> {
     load_with_refresh(client, store, &[]).await
 }
 
+/// 手元の値だけで答える。**期限を過ぎていても取りに行かない** (見張り役の周回が、夜・休日にシートを読まないため)。
+/// 起動してからまだ一度も読めていない枚があれば `None`。
+pub(crate) async fn held(store: &SheetStore) -> Option<Sheets> {
+    let or_empty = |d: Option<Arc<SheetData>>| d.unwrap_or_else(empty_history_sheet);
+    Some(Sheets {
+        pending_recordings: store.latest(SHEET_PENDING_RECORDINGS).await,
+        deal: store.latest(SHEET_DEAL).await?,
+        call: store.latest(SHEET_CALL).await?,
+        mtg: store.latest(SHEET_MTG).await?,
+        history: store.latest(SHEET_HISTORY).await?,
+        customer: store.latest(SHEET_CUSTOMER).await?,
+        mail_mtg: store.latest(SHEET_MAIL_MTG).await?,
+        mail_history: or_empty(store.latest(SHEET_MAIL_HISTORY).await),
+        zoom_mtg: or_empty(store.latest(SHEET_ZOOM_MTG).await),
+        zoom_stale: store.fresh(SHEET_ZOOM_MTG).await.is_none(),
+        handover: store.latest(SHEET_HANDOVER).await?,
+        owner_hist: store.latest(SHEET_OWNER_HIST).await?,
+        meta: or_empty(store.latest(SHEET_META).await),
+        all_cached: true,
+    })
+}
+
+/// 手元の `CS_通話要約`。期限を過ぎていても取りに行かない。
+pub(crate) async fn held_call_summary(store: &SheetStore) -> Option<Arc<SheetData>> {
+    store.latest(SHEET_CALL_SUMMARY).await
+}
+
+/// 見張り役が営業日の朝に 1 回だけ呼ぶ取り直し。電話の要約を読めたかを返す。
+/// 直近 1 周期に取り直していればシートは読まない。「見ている人がいる」とは数えない。
+pub(crate) async fn refresh_for_morning(client: &SheetsClient, store: &SheetStore) -> bool {
+    run_pass(Pass::Periodic, Some(prefetch_interval())).await;
+    load_call_summary(client, store, false).await.is_some()
+}
+
 /// `refresh` に並べたシートだけを取り直して読む (画面の「読み直す」)。
 /// 先に捨てずに取ってから差し替えるので、取り直しに失敗しても手元の値は消えない。
 pub async fn load_with_refresh(

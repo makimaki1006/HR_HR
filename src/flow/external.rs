@@ -13,8 +13,9 @@
 //!   (`drafts::mtg_promise`) で、担当と管理者だけに見せる (D53)
 //! - 受け取る文は、部品の側で `mask_names` を通した伏せ済みの文だけ
 //!
-//! 周回 (`worker`) が 1 時間に 1 回一覧を引き直し、毎回の「やること」に足す。HubSpot は読まない
-//! (案件管理が持っている取引の一覧と、コンサルKPI のシートの手元の値を使う)。
+//! 周回 (`worker`) は手元の値 (案件管理が持っている取引の一覧と、コンサルKPI のシート) だけを使い、
+//! 期限を過ぎていても取りに行かない。取り直すのは営業日の朝 7 時台の 1 回だけ (朝の知らせの前。
+//! 取引の全件の検索と担当者の一覧、シート 13 枚)。人が画面を開いて手元の値が新しくなれば、次の周回でそれを使う。
 
 use chrono::NaiveDate;
 use sha2::{Digest, Sha256};
@@ -26,6 +27,7 @@ pub const LABEL: &str = "議事の約束";
 
 use super::detect::BusinessCalendar;
 use super::{AssigneeSource, FlowObjectType, FlowTask};
+use crate::handlers::job_copy_live::PromiseStamp;
 
 /// だれがやるか（MTG の前の知らせの「だれ」）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +76,8 @@ pub struct ExternalPromise {
     pub stale: Option<String>,
     /// 取引のコンサル担当（メール, 名前）。決まらなければ None
     pub assignee: Option<(String, String)>,
+    /// 元の記録を読んだ時刻（`MM/DD HH:MM`）
+    pub as_of: Option<String>,
 }
 
 impl ExternalPromise {
@@ -120,16 +124,61 @@ pub(crate) fn short_hash(s: &str) -> String {
     h.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
-/// 稼働中の取引の約束を引く（周回から）。失敗は人に見せる文で返す
-pub(crate) async fn read() -> Result<Vec<ExternalPromise>, String> {
-    use crate::handlers::job_copy_live::{deal_access, mtg_promises, ToolError};
+/// 電話の要約（電話の約束の元）を読めたか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PhoneRead {
+    /// 取り直して読めた
+    Read,
+    /// 取り直したが読めなかった
+    Failed,
+    /// 取り直していない（手元の値）
+    Held,
+}
+
+/// 引き直した結果。
+pub(crate) struct PromiseRead {
+    pub list: Vec<ExternalPromise>,
+    pub stamp: Option<PromiseStamp>,
+    pub phone: PhoneRead,
+    /// 手元に電話の要約があるか（無ければ `list` に電話の約束は入っていない）
+    pub has_phone: bool,
+}
+
+/// 稼働中の取引の約束を引く（周回から）。失敗は人に見せる文で返す。
+/// 手元の記録が `since` から変わっていなければ `None`。`refresh` は営業日の朝の 1 回だけ真にする
+pub(crate) async fn read(
+    refresh: bool,
+    since: Option<PromiseStamp>,
+) -> Result<Option<PromiseRead>, String> {
+    use crate::handlers::job_copy_live::{
+        deal_access, mtg_promises, refresh_promise_sources, ToolError,
+    };
+    /// 朝の取り直しを待つ上限。過ぎたら手元の値で出す
+    const REFRESH_LIMIT: std::time::Duration = std::time::Duration::from_secs(150);
     /// 数百件の取引の記録を組み立てるので、周回を長く止めないための上限
-    const LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
     let Some(service) = deal_access::registered() else {
         return Err("案件管理の読み取りが始まっていません".into());
     };
-    match tokio::time::timeout(LIMIT, mtg_promises(&service, None)).await {
-        Ok(Ok(list)) => Ok(list.into_iter().filter(ExternalPromise::is_task).collect()),
+    let mut phone = PhoneRead::Held;
+    if refresh {
+        let ok = tokio::time::timeout(REFRESH_LIMIT, refresh_promise_sources(&service)).await;
+        phone = if ok == Ok(true) {
+            PhoneRead::Read
+        } else {
+            PhoneRead::Failed
+        };
+    }
+    // 取り直した回は、結果 (電話の要約を読めたか) を必ず伝える
+    let since = since.filter(|_| !refresh);
+    match tokio::time::timeout(LIMIT, mtg_promises(&service, None, since.as_ref())).await {
+        Ok(Ok(None)) => Ok(None),
+        Ok(Ok(Some((list, stamp)))) => Ok(Some(PromiseRead {
+            list: list.into_iter().filter(ExternalPromise::is_task).collect(),
+            phone,
+            has_phone: stamp.summary.is_some(),
+            stamp: Some(stamp),
+        })),
         Ok(Err(ToolError::Preparing)) => Err("案件の一覧を準備しています".into()),
         Ok(Err(ToolError::Cannot(why))) => Err(why),
         Ok(Err(ToolError::Read(_))) => Err("案件の記録を読めませんでした".into()),
@@ -139,9 +188,11 @@ pub(crate) async fn read() -> Result<Vec<ExternalPromise>, String> {
 
 /// 約束の一覧を「やること」にする（純粋関数。HubSpot も時計も読まない）。
 pub fn tasks_from(promises: &[ExternalPromise], ctx: &ExternalCtx) -> Vec<FlowTask> {
+    let mut seen = std::collections::HashSet::new();
     promises
         .iter()
-        .filter(|p| p.is_task())
+        // 同じ取引・同じ日の同じ文は 1 つにまとめる (番号が同じで「済み」も両方に効くため)
+        .filter(|p| p.is_task() && seen.insert(p.key()))
         .filter_map(|p| task_of(p, ctx))
         .collect()
 }
@@ -173,12 +224,17 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
     } else {
         ""
     };
+    let as_of = p
+        .as_of
+        .as_ref()
+        .map(|t| format!("。{t} に読んだ記録"))
+        .unwrap_or_default();
     Some(FlowTask {
         key: p.key(),
         junction: JUNCTION.to_string(),
         junction_label: ctx.junction_label.to_string(),
         step_from: p.origin(),
-        action: format!("約束したことを期限までにする（中身は下書きの欄{recorded}）"),
+        action: format!("約束したことを期限までにする（中身は下書きの欄{recorded}{as_of}）"),
         assignee_email: email,
         assignee_name: name,
         assignee_missing: missing,
@@ -237,6 +293,7 @@ mod tests {
             link_label: String::new(),
             stale: None,
             assignee: None,
+            as_of: None,
             deal_id: over.deal_id.unwrap_or_else(|| "7001".into()),
             deal_name: "架空取引".into(),
             text,

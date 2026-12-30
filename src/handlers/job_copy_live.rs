@@ -68,7 +68,10 @@ mod listing_retry;
 mod listing_status;
 mod listings;
 // 5-5 の下書き（質問の画面と同じ計算）と、3-4 の議事の約束が使う
-pub(crate) use listings::tools::{mtg_reminder::promises as mtg_promises, similar, ToolError};
+pub(crate) use listings::tools::{
+    mtg_reminder::{promises as mtg_promises, refresh_promise_sources, PromiseStamp},
+    similar, ToolError,
+};
 mod manual_edit;
 /// 決まった時刻に、知らせを Slack の DM で届ける (既定 OFF)。
 mod notice_dm;
