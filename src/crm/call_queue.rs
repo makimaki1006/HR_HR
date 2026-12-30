@@ -1965,7 +1965,7 @@ async fn prepare(
         {
             return Err(error_json(StatusCode::FORBIDDEN, "score_sort_not_allowed"));
         }
-        if super::call_rank::table().is_none() {
+        if !super::call_rank::ready() {
             return Err(error_json(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "score_not_ready",

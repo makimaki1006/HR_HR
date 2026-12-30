@@ -728,9 +728,14 @@ fn store() -> &'static Store {
     S.get_or_init(Store::default)
 }
 
-/// いま使える表 (作れていなければ `None`)
-pub fn table() -> Option<Arc<Built>> {
+/// いま使える表 (作れていなければ `None`)。表の中身は `call_rank` の外に出さない
+fn table() -> Option<Arc<Built>> {
     store().built.lock().ok()?.clone()
+}
+
+/// 点の表が作れているか (架電一覧が、HubSpot を読む前に確かめる)
+pub fn ready() -> bool {
+    table().is_some()
 }
 
 /// 表の状態 (管理画面・確かめ用)
