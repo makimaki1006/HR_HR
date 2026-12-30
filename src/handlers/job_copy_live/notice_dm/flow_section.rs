@@ -3,14 +3,15 @@
 //! - 入力は 1-1 の今の一覧 (周回の結果) だけ。HubSpot は読み直さない。
 //! - `manager` には、自分の分と、自分がユニット長のユニットの人ごとの期限切れの件数だけ
 //!   (取引の名前は出さない。D96)。所属の確かめ直しが要る人は入れず、人数だけを出す (D106)。
-//! - 宛先の人の分だけ (`assignee_source` が confirmed か取引の項目で決まったもの)。
-//!   オーナーには、候補・空の役割の分もまとめて「担当が確かめられていないやること N 件」と出す。
-//! - 期限を過ぎたもの → 今日が期限のもの、の順。種類 (つなぎ目) ごとに並べ、同じ種類が 5 件を超えたら
+//! - オーナーには件数だけ (D142。[`owner_lines`]): 期限切れ・今日が期限・担当が決まっていない、の 3 行、
+//!   多い種類の上から 5 つ、期限切れの多い人の上から 5 人。会社名は並べず、画面で見る。
+//! - ほかの宛先には、その人の分だけ (`assignee_source` が confirmed か取引の項目で決まったもの)。
+//!   期限を過ぎたもの → 今日が期限のもの、の順。種類 (つなぎ目) ごとに並べ、同じ種類が 5 件を超えたら
 //!   「○○ が N 件」の 1 行にまとめる (画面のたたみ方と同じ数。D117)。
 //! - 一覧が古い・まだ一度も確かめていない・`FLOW_ENABLED` が無い、の 3 つを分ける。
 //!   `FLOW_ENABLED` が無いときは欄そのものを出さない (今の文面を 1 字も変えない)。
-//! - 数えるのは応答の `tasks` だけ。動かし始める日より前から残っているもの (`carried`) は入れない
-//!   (分けるのは見張り役の側。日は決まりの表の `go_live_date`)。
+//! - 数えるのは応答の `tasks` だけ。動かし始める日より前から残っているもの (`carried`) は入れず、
+//!   オーナーにだけ件数を 1 行で書く (分けるのは見張り役の側。日は決まりの表の `go_live_date`)。
 //! - 月曜だけ、週 1 の見直しで理由のある案件の件数を添える (画面と同じ計算)。
 //! - 取引名は今の知らせと同じ範囲 (60 字まで・Slack の飾りを効かない形)。応募者の名前は出さない
 //!   (1-1 の `title` が「応募」と番号だけ)。
@@ -30,6 +31,8 @@ use std::collections::BTreeMap;
 const FOLD_OVER: usize = 5;
 /// 1 通に出す行数の上限 (仮)。
 const MAX_ROWS: usize = 30;
+/// 多い種類・期限切れの多い人を、上から何行出すか (D142)。
+const TOP: usize = 5;
 /// 欄を止める設定 (`NOTICE_DM_FLOW_SECTION=0`)。
 const SECTION_ENV: &str = "NOTICE_DM_FLOW_SECTION";
 /// 行数の上限を変える設定 (仮)。
@@ -129,6 +132,8 @@ pub(super) struct Input<'a> {
     /// 確かめたユニットの所属。`manager` にだけ使う。読めなかったら `None`。
     pub(super) units: Option<&'a Units>,
     pub(super) tasks: &'a [FlowTask],
+    /// 動かし始める日より前から残っているものの件数 (数え方は画面と同じ)。オーナーにだけ書く。
+    pub(super) carried: u32,
     pub(super) role: Role,
     /// 宛先のメール。
     pub(super) email: &'a str,
@@ -186,7 +191,7 @@ fn unit_lines(input: &Input) -> Vec<String> {
         return vec!["⚠ ユニットの所属を読めなかったため、自分の分だけを出しています。".into()];
     };
     let today = input.day.to_string();
-    let mut people: Vec<(String, usize)> = units
+    let people: Vec<(String, usize)> = units
         .people_of_lead(input.email)
         .into_iter()
         .filter_map(|email| {
@@ -207,16 +212,116 @@ fn unit_lines(input: &Input) -> Vec<String> {
     if people.is_empty() && rechecks == 0 {
         return Vec::new();
     }
-    people.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut out = vec!["*ユニットの人の期限切れ*".to_string()];
-    out.extend(
-        people
-            .iter()
-            .map(|(name, n)| format!("・{} {n} 件", escape(name))),
-    );
+    out.extend(top_people(people));
     if rechecks > 0 {
         out.push(format!(
             "所属の確かめ直しが {rechecks} 人（件数に入っていません）"
+        ));
+    }
+    out
+}
+
+/// 期限切れの多い人を上から [`TOP`] 人と、残りの人数。
+fn top_people(mut people: Vec<(String, usize)>) -> Vec<String> {
+    people.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut out: Vec<String> = people
+        .iter()
+        .take(TOP)
+        .map(|(name, n)| format!("・{} {n} 件", escape(name)))
+        .collect();
+    let rest = people.get(TOP..).unwrap_or_default();
+    if !rest.is_empty() {
+        let n: usize = rest.iter().map(|(_, n)| n).sum();
+        out.push(format!("ほか {} 人（{n} 件）", rest.len()));
+    }
+    out
+}
+
+/// 読めていない・止めている・数え終わっていない決まりがあり、件数が足りないか。
+fn is_short(input: &Input) -> bool {
+    input.as_of.trim().is_empty()
+        || input.unread_rules > 0
+        || input.problems.iter().any(|p| {
+            [NEVER_JUDGED, NAME_MISMATCH, NO_PROPERTY, CUT_SHORT]
+                .iter()
+                .any(|what| p.contains(what))
+        })
+}
+
+/// オーナーの欄 (D142)。先頭 3 行は件数、次に多い種類と多い人。会社名は出さない。
+/// 期限切れの数え方は画面と同じ (休みの間に期限が来たものも入れる)。
+fn owner_lines(input: &Input) -> Vec<String> {
+    let today = input.day.to_string();
+    let scope: Vec<&FlowTask> = input
+        .tasks
+        .iter()
+        .filter(|t| is_late(t, &today) || t.due_on == today)
+        .collect();
+    let short = is_short(input);
+    // 担当ごとの件数を数えている間は、そのことを最後の行に書く (1 行目には書かない)
+    let counting = input.problems.iter().any(|p| p.contains(NOT_COUNTED));
+    if scope.is_empty() && !short && !counting {
+        return Vec::new();
+    }
+    let late = |rows: &[&FlowTask]| rows.iter().filter(|t| is_late(t, &today)).count();
+    let (known, unknown): (Vec<&FlowTask>, Vec<&FlowTask>) =
+        scope.iter().copied().partition(|t| is_confirmed(t));
+    let overdue = late(&known);
+    let mut out = vec![
+        format!(
+            "期限切れ {overdue} 件{}",
+            if short {
+                "（まだ読めていないものがあり、どの件数も実際より少ないことがあります）"
+            } else {
+                ""
+            }
+        ),
+        format!("今日が期限 {} 件", known.len() - overdue),
+        format!(
+            "担当が決まっていない {} 件{}",
+            unknown.len(),
+            match (unknown.len(), late(&unknown)) {
+                (0, _) => String::new(),
+                (_, 0) => "（上の 2 つには入れていません）".into(),
+                (_, n) => format!("（うち期限切れ {n} 件。上の 2 つには入れていません）"),
+            }
+        ),
+    ];
+    let mut kinds: Vec<(String, usize, usize)> = kinds(&scope)
+        .into_iter()
+        .map(|(label, rows)| (label, rows.len(), late(&rows)))
+        .collect();
+    kinds.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)).then_with(|| a.0.cmp(&b.0)));
+    if !kinds.is_empty() {
+        out.push("*多い種類*".into());
+        out.extend(kinds.iter().take(TOP).map(|(label, n, late)| {
+            let late = match late {
+                0 => String::new(),
+                late => format!("（うち期限切れ {late} 件）"),
+            };
+            format!("・{} {n} 件{late}", escape(label))
+        }));
+        let rest = kinds.get(TOP..).unwrap_or_default();
+        if !rest.is_empty() {
+            let n: usize = rest.iter().map(|k| k.1).sum();
+            out.push(format!("ほか {} 種類（{n} 件）", rest.len()));
+        }
+    }
+    let mut people: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    for t in known.iter().filter(|t| is_late(t, &today)) {
+        let email = t.assignee_email.as_deref().unwrap_or("").to_lowercase();
+        let name = person_name(t, &email).to_string();
+        people.entry(email).or_insert((name, 0)).1 += 1;
+    }
+    if !people.is_empty() {
+        out.push("*期限切れの多い人*".into());
+        out.extend(top_people(people.into_values().collect()));
+    }
+    if input.carried > 0 {
+        out.push(format!(
+            "このほか、見張り役を動かし始める前から残っているものが {} 件あります（上の件数には入れていません）。",
+            input.carried
         ));
     }
     out
@@ -256,18 +361,18 @@ fn sorted<'a>(mut tasks: Vec<&'a FlowTask>) -> Vec<&'a FlowTask> {
     tasks
 }
 
-/// 1 行 = つなぎ目の見出し・取引名・過ぎた日数・画面へのリンク。
+/// 1 行 = 取引名・過ぎた日数・画面へのリンク。種類の名前と「今日が期限」は、すぐ上の見出しにある。
 fn row(t: &FlowTask, today: &str) -> String {
     let days = if t.overdue_days > 0 {
-        format!("{} 日超過", t.overdue_days)
+        format!("（{} 日超過）", t.overdue_days)
     } else if t.due_on.as_str() < today {
         // 休みの間に期限が来たもの (過ぎた日数は営業日で数えるので 0)
         t.due_on
             .parse::<NaiveDate>()
-            .map(|d| format!("期限は {}", md(d)))
-            .unwrap_or_else(|_| "期限切れ".into())
+            .map(|d| format!("（期限は {}）", md(d)))
+            .unwrap_or_else(|_| "（期限切れ）".into())
     } else {
-        "今日が期限".to_string()
+        String::new()
     };
     let count = t.count.map(|n| format!(" {n} 件")).unwrap_or_default();
     let url = t
@@ -275,12 +380,7 @@ fn row(t: &FlowTask, today: &str) -> String {
         .as_deref()
         .filter(|u| u.starts_with('/'))
         .unwrap_or(SCREEN);
-    format!(
-        "・{}／{}{count}（{days}）　{}",
-        escape(&t.junction_label),
-        escape(&t.title),
-        link(url, "開く")
-    )
+    format!("・{}{count}{days}　{}", escape(&t.title), link(url, "開く"))
 }
 
 /// 同じ種類が多いときの 1 行。担当ごとに件数をまとめた行は、中の件数の合計も添える。
@@ -319,6 +419,10 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
         return Vec::new();
     }
     let mut out: Vec<String> = Vec::new();
+    let owner = input.role == Role::Owner;
+    // 件数に入っていないもののことわり。オーナーには件数の後ろ、ほかの宛先には前に置く
+    let mut notes: Vec<String> = Vec::new();
+    let place = if owner { "上の件数" } else { "下" };
     let unread = input.unread_rules > 0 || input.problems.iter().any(|p| p.contains(NEVER_JUDGED));
     // 一覧の状態を分ける (古い・まだ一度も確かめていない)。
     if input.as_of.trim().is_empty() {
@@ -330,7 +434,7 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
         ));
     } else if input.partial && !unread {
         // まだ一度も読めていない決まりがあるときは、下でそう書く
-        out.push("⚠ 一部を読めなかったため、その分は前に読めた内容です。".into());
+        notes.push("⚠ 一部を読めなかったため、その分は前に読めた内容です。".into());
     }
     // 数えられていない決まりがあるときは、件数が足りないことを書く (0 件と読ませない)
     let labels = |what: &str| {
@@ -343,45 +447,44 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
         (!names.is_empty()).then(|| names.join("・"))
     };
     if let Some(names) = labels(NEVER_JUDGED) {
-        out.push(format!(
-            "⚠ まだ一度も確かめられていないものがあり、下に入っていません: {names}"
+        notes.push(format!(
+            "⚠ まだ一度も確かめられていないものがあり、{place}に入っていません: {names}"
         ));
     } else if unread && !input.as_of.trim().is_empty() {
         // 名前が分からなくても、足りないことは書く (as_of が空のときは上の 1 行で足りる)
-        out.push("⚠ まだ読めていない決まりがあり、下に入っていません。".into());
+        notes.push(format!(
+            "⚠ まだ読めていない決まりがあり、{place}に入っていません。"
+        ));
     }
     let stopped: Vec<String> = [NAME_MISMATCH, NO_PROPERTY]
         .into_iter()
         .filter_map(labels)
         .collect();
     if !stopped.is_empty() {
-        out.push(format!(
-            "⚠ 判定を止めていて、下に入っていないもの: {}",
+        notes.push(format!(
+            "⚠ 判定を止めていて、{place}に入っていないもの: {}",
             stopped.join("・")
         ));
     }
     if let Some(names) = labels(CUT_SHORT) {
-        out.push(format!("⚠ 件数が多く途中までしか数えていないもの: {names}"));
+        notes.push(format!("⚠ 件数が多く途中までしか数えていないもの: {names}"));
     }
-    if let Some(names) = labels(NOT_COUNTED) {
-        out.push(format!("⚠ まだ数え終わっていないもの: {names}"));
+    // 担当ごとの件数は、起動の直後など数分だけ数え終わっていない。1 行目には置かず、最後に書く
+    let counting = labels(NOT_COUNTED).map(|names| {
+        format!("⚠ 担当ごとの件数をまだ数えている途中で、上の件数に入っていないもの: {names}")
+    });
+    if owner {
+        out.extend(owner_lines(input));
+        out.extend(notes);
+        out.extend(counting);
+        return out;
     }
+    out.extend(notes);
     let today = input.day.to_string();
     // 期限を過ぎた・今日が期限のものだけを数える (この欄に出す範囲と同じ。仮)
     // 日付は YYYY-MM-DD なので、文字のまま比べられる
     let in_scope =
         |t: &&FlowTask| t.overdue_days > 0 || (!t.due_on.is_empty() && t.due_on <= today);
-    if input.role == Role::Owner {
-        let unconfirmed = input
-            .tasks
-            .iter()
-            .filter(in_scope)
-            .filter(|t| !is_confirmed(t))
-            .count();
-        if unconfirmed > 0 {
-            out.push(format!("担当が確かめられていないやること {unconfirmed} 件"));
-        }
-    }
     let mine: Vec<&FlowTask> = input
         .tasks
         .iter()
@@ -445,6 +548,12 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
         out.push(format!("ほか {hidden} 件は画面で見られます。"));
     }
     out.extend(unit_lines(input));
+    if let Some(counting) = counting {
+        if out.iter().all(|l| l.starts_with('⚠')) {
+            out.push("いま分かっている分には、期限切れ・今日が期限のものはありません。".into());
+        }
+        out.push(counting);
+    }
     out
 }
 
@@ -478,6 +587,7 @@ pub(super) fn read(
         unread_rules: response.unread_rules,
         units,
         tasks: &response.tasks,
+        carried: response.carried.iter().map(|t| t.count.unwrap_or(1)).sum(),
         role: who.role,
         email,
         day,
@@ -505,14 +615,7 @@ fn about(input: &Input) -> String {
             due += 1;
         }
     }
-    let missing = input.as_of.trim().is_empty()
-        || input.unread_rules > 0
-        || input.problems.iter().any(|p| {
-            [NEVER_JUDGED, NAME_MISMATCH, NO_PROPERTY, CUT_SHORT]
-                .iter()
-                .any(|what| p.contains(what))
-        });
-    let note = if missing {
+    let note = if is_short(input) {
         "（読めていない決まりがあり、件数は足りません）"
     } else {
         ""
@@ -587,6 +690,7 @@ mod tests {
             unread_rules: 0,
             units: None,
             tasks,
+            carried: 0,
             role,
             email,
             day: NaiveDate::from_ymd_opt(2026, 12, 30).unwrap(),
@@ -628,18 +732,19 @@ mod tests {
         );
         assert_eq!(out[2], "*今日が期限のもの*（1 件）");
         assert_eq!(out[3], "満了 90 日前（1 件）");
-        assert!(out[4].contains("架空の運輸（今日が期限）"), "{}", out[4]);
+        // 種類の名前と「今日が期限」は、見出しにあるので繰り返さない
+        assert!(out[4].starts_with("・架空の運輸　<"), "{}", out[4]);
         assert_eq!(out.len(), 5);
         // 5 件ちょうどなら 1 件ずつ
         let five = lines(&input(&tasks[..5], Role::Cs, ME));
         assert_eq!(five[1], "BPO がアポを取った（5 件）");
-        assert!(five[2].starts_with("・BPO がアポを取った／架空の採用支援0（6 日超過）　<"));
+        assert!(five[2].starts_with("・架空の採用支援0（6 日超過）　<"));
         assert_eq!(five.len(), 1 + 1 + 5);
         // 担当ごとに件数をまとめた行が多いときは、中の件数の合計も出す
         for t in &mut tasks[..6] {
             t.count = Some(10);
         }
-        let folded = lines(&input(&tasks[..6], Role::Owner, ME));
+        let folded = lines(&input(&tasks[..6], Role::Cs, ME));
         assert!(
             folded[1].starts_with("・BPO がアポを取った が 6 件（中の件数の合計 60 件）　<"),
             "{}",
@@ -694,9 +799,16 @@ mod tests {
         assert!(!mine.iter().any(|l| l.contains("行き先なしの案件")));
         // オーナーには、候補・空の役割の分の件数が出る。
         let owner = lines(&input(&tasks, Role::Owner, "owner@example.test"));
-        assert_eq!(owner[0], "担当が確かめられていないやること 2 件");
-        assert!(owner.iter().any(|l| l.contains("自分の案件")));
-        assert!(owner.iter().any(|l| l.contains("他人の案件")));
+        assert_eq!(
+            owner[..3],
+            [
+                "期限切れ 2 件",
+                "今日が期限 0 件",
+                "担当が決まっていない 2 件（うち期限切れ 2 件。上の 2 つには入れていません）"
+            ]
+        );
+        // 取引の名前は出さない (D142)
+        assert!(!owner.iter().any(|l| l.contains("案件")), "{owner:?}");
         // manager は、ユニット長でなければ自分の分だけ
         let manager = |units: Option<&Units>| {
             lines(&Input {
@@ -747,7 +859,16 @@ mod tests {
             ),
         ];
         let owner = lines(&input(&tasks, Role::Owner, "owner@example.test"));
-        assert_eq!(owner, ["担当が確かめられていないやること 1 件"]);
+        assert_eq!(
+            owner,
+            [
+                "期限切れ 0 件",
+                "今日が期限 0 件",
+                "担当が決まっていない 1 件（うち期限切れ 1 件。上の 2 つには入れていません）",
+                "*多い種類*",
+                "・BPO がアポを取った 1 件（うち期限切れ 1 件）",
+            ]
+        );
     }
 
     #[test]
@@ -890,11 +1011,12 @@ mod tests {
             ..input(&[], Role::Cs, ME)
         };
         let out = lines(&i);
-        assert_eq!(out.len(), 4, "{out:?}");
+        assert_eq!(out.len(), 5, "{out:?}");
         assert!(out[0].ends_with(": 架空のつなぎ目"));
         assert!(out[1].ends_with(": 止めたつなぎ目"));
         assert!(out[2].ends_with(": 別のつなぎ目"));
-        assert_eq!(out[3], "⚠ まだ数え終わっていないもの: 数える前のつなぎ目");
+        assert!(out[4].starts_with("⚠ 担当ごとの件数をまだ数えている途中"));
+        assert!(out[4].ends_with(": 数える前のつなぎ目"), "{}", out[4]);
     }
 
     #[test]
@@ -1009,6 +1131,136 @@ mod tests {
         assert!(weekly_line(Some(&part), &all)
             .unwrap()
             .contains("応募の減り方はまだ入っていません"));
+    }
+
+    /// `n` 件。担当は `email`、期限は 12/22 (6 日超過) か今日。
+    fn many(junction: &str, label: &str, n: usize, late: bool, email: &str) -> Vec<FlowTask> {
+        (0..n)
+            .map(|i| {
+                let (due, over) = if late { ("2026-12-22", 6) } else { (DAY, 0) };
+                let title = format!("架空の会社{email}{i}");
+                let source = AssigneeSource::DealField;
+                let mut t = task(junction, label, &title, due, over, Some(email), source);
+                t.assignee_name = Some(format!("担当 {}", email.split('@').next().unwrap()));
+                t
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_owner_gets_counts_and_the_top_five_and_no_company_names() {
+        let mut tasks = Vec::new();
+        for (i, n) in [9, 8, 7, 6, 5, 4, 3].into_iter().enumerate() {
+            let (junction, label) = (format!("J{i}"), format!("種類{i}"));
+            tasks.extend(many(
+                &junction,
+                &label,
+                n,
+                i % 2 == 0,
+                &format!("p{i}@example.test"),
+            ));
+        }
+        tasks.extend(many("J0", "種類0", 1, true, "p1@example.test"));
+        tasks.extend(many("J0", "種類0", 1, true, "p3@example.test"));
+        tasks.extend(many("J0", "種類0", 1, true, "p5@example.test"));
+        // 先の期限のものは数えない
+        let mut later = many("J9", "種類9", 30, false, ME);
+        later
+            .iter_mut()
+            .for_each(|t| t.due_on = "2027-01-10".into());
+        tasks.extend(later);
+        let i = Input {
+            carried: 12,
+            ..input(&tasks, Role::Owner, "owner@example.test")
+        };
+        let out = lines(&i);
+        assert_eq!(
+            out,
+            [
+                "期限切れ 27 件",
+                "今日が期限 18 件",
+                "担当が決まっていない 0 件",
+                "*多い種類*",
+                "・種類0 12 件（うち期限切れ 12 件）",
+                "・種類1 8 件",
+                "・種類2 7 件（うち期限切れ 7 件）",
+                "・種類3 6 件",
+                "・種類4 5 件（うち期限切れ 5 件）",
+                "ほか 2 種類（7 件）",
+                "*期限切れの多い人*",
+                "・担当 p0 9 件",
+                "・担当 p2 7 件",
+                "・担当 p4 5 件",
+                "・担当 p6 3 件",
+                "・担当 p1 1 件",
+                "ほか 2 人（2 件）",
+                "このほか、見張り役を動かし始める前から残っているものが 12 件あります（上の件数には入れていません）。",
+            ]
+        );
+        // 出すことが無い日は、前から残っているものだけで知らせない
+        let quiet = Input { tasks: &[], ..i };
+        assert!(lines(&quiet).is_empty());
+    }
+
+    #[test]
+    fn a_holiday_due_date_is_late_for_the_owner_like_on_the_screen() {
+        let mut tasks = many("J1", "種類1", 2, false, ME);
+        tasks[0].due_on = "2026-12-27".into();
+        let out = lines(&input(&tasks, Role::Owner, "owner@example.test"));
+        assert_eq!(out[..2], ["期限切れ 1 件", "今日が期限 1 件"]);
+    }
+
+    #[test]
+    fn unfinished_counts_never_come_first() {
+        let problems = vec![format!(
+            "「架空の架電」: 担当者 5 人のうち 2 人は{NOT_COUNTED}"
+        )];
+        let tasks = many("J1", "種類1", 1, true, ME);
+        for role in [Role::Owner, Role::Manager, Role::Cs] {
+            for tasks in [&tasks[..], &[]] {
+                let out = lines(&Input {
+                    problems: &problems,
+                    ..input(tasks, role, ME)
+                });
+                assert!(!out[0].contains("数え"), "{role:?} {out:?}");
+                assert!(out.len() > 1, "{role:?} {out:?}");
+                assert!(out.last().unwrap().ends_with(": 架空の架電"), "{out:?}");
+            }
+        }
+        // 一度も読めていない決まりがある日は、オーナーの 1 行目に件数が足りないことも書く
+        let problems = vec![format!("「架空のつなぎ目」: {NEVER_JUDGED}")];
+        let out = lines(&Input {
+            problems: &problems,
+            ..input(&tasks, Role::Owner, ME)
+        });
+        assert!(out[0].starts_with("期限切れ 1 件（まだ読めていないもの"));
+    }
+
+    #[test]
+    fn a_unit_lead_sees_five_people_and_the_rest_as_a_number() {
+        let mut tasks = Vec::new();
+        let mails: Vec<String> = (1..=7).map(|i| format!("p{i}@example.test")).collect();
+        for (i, mail) in mails.iter().enumerate() {
+            tasks.extend(many("J1", "種類1", i + 1, true, mail));
+        }
+        let people: Vec<(&str, &str)> = mails.iter().map(|m| (m.as_str(), "A")).collect();
+        let units = Units::for_test(&people, &[("A", ME)], &[]);
+        let out = lines(&Input {
+            units: Some(&units),
+            ..input(&tasks, Role::Manager, ME)
+        });
+        assert_eq!(
+            out,
+            [
+                "*ユニットの人の期限切れ*",
+                "・担当 p7 7 件",
+                "・担当 p6 6 件",
+                "・担当 p5 5 件",
+                "・担当 p4 4 件",
+                "・担当 p3 3 件",
+                "ほか 2 人（3 件）",
+            ]
+        );
     }
 
     #[test]

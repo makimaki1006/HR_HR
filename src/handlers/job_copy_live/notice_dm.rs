@@ -231,7 +231,7 @@ fn parse_recipients(text: &str, owner: &str) -> Result<Vec<Recipient>, &'static 
 enum Read {
     /// まだ計算が終わっていない。
     Wait,
-    /// 読めなかった・古すぎる。理由は「○○」の形 (「…は読めませんでした」と続ける)。
+    /// 読めなかった・古すぎる。そのまま出す 1 文 ([`message::not_shown`])。
     Unread(String),
     /// 毎日そのまま並べる。
     Daily {
@@ -534,7 +534,7 @@ fn preview_line(email: &str, role: Role, reads: &[(Kind, Read)], would_send: boo
             Read::Daily { about, .. } => format!("{name} {about}"),
             Read::Listed { now, .. } => format!("{name} {} 件", now.len()),
             Read::Wait => format!("{name} は計算が終わっていません"),
-            Read::Unread(_) => format!("{name} は読めませんでした"),
+            Read::Unread(_) => format!("{name} は出せません"),
             _ => continue,
         });
     }
@@ -1425,11 +1425,6 @@ async fn collect(
     last_call: bool,
     narrow: bool,
 ) -> Option<Collected> {
-    let settle = |read: Read, what: &str| match read {
-        Read::Wait if last_call => Some(Read::Unread(format!("{what}（計算が終わっていません）"))),
-        Read::Wait => None,
-        r => Some(r),
-    };
     // 待つことの多い方を先に見る。同じ会社の別の契約を見分けるための一覧も、同時に読む。
     let (drops, shared) = tokio::join!(
         tokio::time::timeout(DROPS_TIMEOUT, proactive::current(service)),
@@ -1451,7 +1446,7 @@ async fn collect(
     let drops = raw_drops
         .as_ref()
         .map_or(Read::Wait, |r| read_drops(r, day, now, &shared));
-    let drops = settle(drops, Kind::Drops.title())?;
+    let drops = settle(drops, Kind::Drops, message::COUNTING, last_call)?;
     // 読めたときだけ、宛先ごとに抜き直すための元を持つ。
     let drops = match (&raw_drops, &drops) {
         (Some(r), Read::Listed { .. }) => Ok((**r).clone()),
@@ -1468,18 +1463,19 @@ async fn collect(
     if retry && !last_call {
         return None;
     }
-    let raw_mtg = match mtg {
-        Ok(Ok(answer)) => Some(answer),
-        Err(_) | Ok(Err(ToolError::Preparing)) => None,
+    let (raw_mtg, why) = match mtg {
+        Ok(Ok(answer)) => (Some(answer), ""),
+        Err(_) => (None, message::COUNTING),
         Ok(Err(e)) => {
             tracing::warn!(error = ?e, "知らせの DM: MTG の記録を読めませんでした");
-            None
+            let no_sheet = crate::handlers::call_quality::routes::cq_state().is_err();
+            (None, mtg_why(&e, no_sheet))
         }
     };
     let mtg = raw_mtg
         .as_ref()
         .map_or(Read::Wait, |a| read_mtg(a, day, &shared));
-    let mtg = settle(mtg, Kind::Mtg.title())?;
+    let mtg = settle(mtg, Kind::Mtg, why, last_call)?;
     let mtg = match raw_mtg {
         Some(answer) => Ok(answer),
         None => Err(mtg),
@@ -1545,7 +1541,10 @@ async fn collect(
     .await
     {
         Ok(w) => watch_section::read(&w),
-        Err(_) => Read::Unread("土台の止まりの見張り".into()),
+        Err(_) => Read::Unread(message::not_shown(
+            Kind::Watch.title(),
+            "見に行く処理が時間内に終わらなかった",
+        )),
     };
     Some(Collected {
         drops,
@@ -1558,6 +1557,27 @@ async fn collect(
         units: None,
         watch,
     })
+}
+
+/// まだ読めていない欄を、待つ (None) か、出せない理由の 1 文にするか。
+/// 設定が無いときは、待っても変わらないので待たない。
+fn settle(read: Read, kind: Kind, why: &str, last_call: bool) -> Option<Read> {
+    match read {
+        Read::Wait if last_call || why == message::NO_SHEET => {
+            Some(Read::Unread(message::not_shown(kind.title(), why)))
+        }
+        Read::Wait => None,
+        r => Some(r),
+    }
+}
+
+/// MTG の欄を出せない理由。準備中・設定が無い・読めなかった、を分ける。
+fn mtg_why(e: &ToolError, no_sheet: bool) -> &'static str {
+    match e {
+        ToolError::Preparing => message::COUNTING,
+        _ if no_sheet => message::NO_SHEET,
+        _ => "元の記録を読めなかった",
+    }
 }
 
 /// 「応募が急に減った案件」の画面の結果から。
@@ -1582,15 +1602,15 @@ fn read_drops(
     match r.recent_to {
         Some(to) if (day - to).num_days() <= WEEKS_MAX_AGE_DAYS => {}
         Some(to) => {
-            return Read::Unread(format!(
-                "{what}（媒体の週の数字が {} までしかありません）",
-                message::md(to)
+            return Read::Unread(message::not_shown(
+                what,
+                &format!("媒体の週の数字が {} までしか届いていない", message::md(to)),
             ))
         }
-        None => return Read::Unread(format!("{what}（媒体の週の数字がありません）")),
+        None => return Read::Unread(message::not_shown(what, "媒体の週の数字がまだ無い")),
     }
     if age(&r.listings_at).is_none_or(|a| a.num_hours() >= LISTINGS_MAX_AGE_HOURS) {
-        return Read::Unread(format!("{what}（求人の一覧が古いままです）"));
+        return Read::Unread(message::not_shown(what, "求人の一覧が古いままの"));
     }
     Read::Listed {
         now: message::drops(r, shared),
