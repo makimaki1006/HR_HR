@@ -1241,7 +1241,7 @@
   },
   {
    "id": "J21",
-   "note": "R11・D88。一次対応の未完了のステージ (crm::applicants の OPEN_STAGES の 8 つと、表に抜けていた「対応開始」)。ステージに入った時刻が無ければ作成日。仮",
+   "note": "R11・D88。一次対応の未完了のステージ (crm::applicants の OPEN_STAGES の 8 つと、表に抜けていた「対応開始」)。応募の作成日から数え、7 日で一覧から外す。外した分は件数だけを出す。動かし始める日より前の応募も 7 日以内なら出し、期限は動かし始める日にする (D131)。仮",
    "label": "応募の一次対応",
    "step_from": "応募が来た",
    "action": "応募者に一次対応の連絡をする",
@@ -1292,7 +1292,9 @@
      "value": "必要"
     }
    ],
-   "start_fallback_property": "hs_createdate",
+   "start_property": "hs_createdate",
+   "lookback_days": 7,
+   "old_as_count": "HubSpot の段階が一次対応のまま",
    "due": {
     "business_days": 1
    },

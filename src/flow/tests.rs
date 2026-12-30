@@ -1183,7 +1183,7 @@ fn j21_一次対応が要る未完了の応募_名前は出さない() {
         t.app_url.as_deref(),
         Some("/app/crm?crmMode=applicants&applicant=500")
     );
-    // ステージに入った時刻が無いので作成日から
+    // 応募の作成日から数える
     assert_eq!(t.started_at, "2026-12-15T10:00:00+09:00");
     run.none("J21", &[app("999", "必要")]);
     run.none("J21", &[app("1343099551", "不要")]);
@@ -1824,7 +1824,12 @@ fn 使う項目がhubspotに無い決まりだけを止め_応募は作成日か
         deals: all(ObjectKind::Deal),
         applicants: apps,
     };
-    let (kept, problems) = check_properties(run.rules.clone(), &props);
+    let mut rules = run.rules.clone();
+    for r in rules.iter_mut().filter(|r| r.rule.id == "J21") {
+        // 既定の J21 は作成日から数えるので、ステージに入った日から数える形にして確かめる
+        r.rule.start_property = None;
+    }
+    let (kept, problems) = check_properties(rules, &props);
     let j21 = kept
         .iter()
         .find(|r| r.rule.id == "J21")
@@ -1854,6 +1859,44 @@ fn 使う項目がhubspotに無い決まりだけを止め_応募は作成日か
         kept.iter().any(|r| r.rule.id == "J07"),
         "日付の項目で数える決まりは残す"
     );
+}
+
+#[test]
+fn j21_応募から7日を過ぎた分は件数だけにし_7日以内は動かし始める日より前でも出す() {
+    let app = |id: &str, created: &str| {
+        rec(
+            id,
+            APP,
+            "1343099551",
+            &[("ichijitaiounoumu", "必要"), ("hs_createdate", created)],
+        )
+    };
+    let recs = [
+        app("1", "2026-12-08T14:59:00Z"),
+        app("2", "2026-12-08T15:01:00Z"),
+        app("3", "2026-12-15T01:00:00Z"),
+    ];
+    let ids = |out: &RuleOutput| -> Vec<String> {
+        out.tasks.iter().map(|t| t.object_id.clone()).collect()
+    };
+    // 12/16 の 7 日前は 12/09 (日本時間)
+    let mut run = Run::new();
+    let out = run.run("J21", &recs);
+    assert_eq!(ids(&out), ["2", "3"]);
+    assert_eq!(out.out_of_range, 1);
+    // 動かし始める日より前の応募も、7 日以内なら畳まずに出し、期限は動かし始める日にする
+    run.go_live = NaiveDate::from_ymd_opt(2026, 12, 18);
+    let out = run.run("J21", &recs);
+    assert_eq!(ids(&out), ["2", "3"]);
+    assert_eq!(out.out_of_range, 1);
+    for t in &out.tasks {
+        assert_eq!((t.due_on.as_str(), t.overdue_days), ("2026-12-18", 0));
+        assert!(!super::worker::is_carried(t, run.go_live));
+    }
+    // 期限が動かし始める日より後なら、そのまま (応募の翌営業日)
+    run.go_live = NaiveDate::from_ymd_opt(2026, 12, 15);
+    let out = run.run("J21", &recs[2..]);
+    assert_eq!(out.tasks[0].due_on, "2026-12-16");
 }
 
 #[test]

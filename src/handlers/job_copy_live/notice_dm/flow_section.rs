@@ -881,6 +881,9 @@ mod tests {
             format!("「数える前のつなぎ目」: 担当者 5 人のうち 2 人は{NOT_COUNTED}"),
             format!("「止めたつなぎ目」: {NO_PROPERTY}（HubSpot に無い項目が 1 個あります）"),
             "「関係の無いこと」: 範囲より前が 3 件あります".to_string(),
+            // 古い応募の件数 (D131) は、知らせに混ぜない
+            "「応募の一次対応」: 一次対応のまま 7 日を過ぎた応募が 3 件あります".to_string(),
+            "「応募の一次対応」: 7 日を過ぎた応募の件数はまだ確かめられていません".to_string(),
         ];
         let i = Input {
             problems: &problems,

@@ -811,7 +811,7 @@ impl FlowState {
             if dirty {
                 inner.range.clear();
             }
-            let stale_range: Vec<&ResolvedRule> = rules
+            let mut stale_range: Vec<&ResolvedRule> = rules
                 .iter()
                 .filter(|r| counts_out_of_range(r))
                 .filter(|r| {
@@ -820,8 +820,10 @@ impl FlowState {
                         .get(&r.rule.id)
                         .is_none_or(|(_, at)| age(now, *at) >= RANGE_TTL)
                 })
-                .take(RANGE_PER_CYCLE)
                 .collect();
+            // 古い分を件数だけで出す決まり (J21) を先に数える
+            stale_range.sort_by_key(|r| r.rule.old_as_count.is_none());
+            stale_range.truncate(RANGE_PER_CYCLE);
             for rule in stale_range {
                 // 1 周 CYCLE_SEARCH_BUDGET 回の枠の残りで数える (足りなければ次の周回で)
                 let need = read::plan(rule, p, today, &cal, cfg.lookback_days, true)
@@ -1255,6 +1257,16 @@ impl FlowState {
             }
         }
         for rule in &rules {
+            if let Some(head) = &rule.rule.old_as_count {
+                let days = rule.rule.lookback_days.unwrap_or(cfg.lookback_days);
+                problems.extend(old_count_line(
+                    rule,
+                    head,
+                    days,
+                    inner.range.get(&rule.rule.id),
+                ));
+                continue;
+            }
             if let Some((n, at)) = inner.range.get(&rule.rule.id).filter(|(n, _)| *n > 0) {
                 let days = rule.rule.lookback_days.unwrap_or(cfg.lookback_days);
                 problems.push(format!(
@@ -1507,6 +1519,31 @@ pub(crate) fn daily_read_due(
     let now = now.with_timezone(&jst()).naive_local();
     let mark = now.date().and_time(at);
     now >= mark && last.with_timezone(&jst()).naive_local() < mark
+}
+
+/// `old_as_count` の決まりの、1 件ずつ出さない分の件数の文 (D131)。
+/// 数えた値が無ければ、無いとは読ませず、確かめられていないと書く (朝の知らせが拾う [`NOT_COUNTED`] などの言葉は使わない)
+fn old_count_line(
+    rule: &ResolvedRule,
+    head: &str,
+    days: u32,
+    counted: Option<&(u64, DateTime<FixedOffset>)>,
+) -> Option<String> {
+    let noun = match rule.rule.object {
+        super::rules::ObjectKind::Applicant => "応募",
+        super::rules::ObjectKind::Deal => "取引",
+    };
+    let label = &rule.rule.label;
+    match counted {
+        Some((0, _)) => None,
+        Some((n, at)) => Some(format!(
+            "「{label}」: {head} {days} 日を過ぎた{noun}が {n} 件あります（やることには出していません。{}時点）",
+            at.format("%m/%d %H:%M")
+        )),
+        None => Some(format!(
+            "「{label}」: {days} 日を過ぎた{noun}の件数はまだ確かめられていません（やることには出していません）"
+        )),
+    }
 }
 
 /// 範囲より前の件数を数える決まりか (取り込みの集計と、元の日が過ぎたら消える決まりは数えない)

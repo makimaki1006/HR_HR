@@ -599,6 +599,11 @@ pub struct Rule {
     /// 無ければ動かし始める日
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_due_business_days_before: Option<u32>,
+    /// 古い分 (`lookback_days` より前) を件数だけにする決まりの、件数の文の頭 (例「一次対応のまま」)。
+    /// 書くと、範囲の中の分は動かし始める日 (`go_live_date`) より前に始まっていても
+    /// 「前から残っているもの」に畳まずに出し、期限は動かし始める日に直して見せる (D131)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_as_count: Option<String>,
 }
 
 impl Rule {
@@ -918,6 +923,17 @@ impl Rule {
         if let Some(n) = self.lookback_days {
             if !(1..=3650).contains(&n) {
                 e.push(p("lookback_days は 1〜3650 日にしてください".into()));
+            }
+        }
+        if let Some(x) = &self.old_as_count {
+            if x.trim().is_empty() || x.chars().count() > 40 {
+                e.push(p("old_as_count は 1〜40 字で書いてください".into()));
+            }
+            if self.kind == RuleKind::Calendar || self.source.is_some() || self.aggregate.is_some()
+            {
+                e.push(p(
+                    "old_as_count は、HubSpot を検索して 1 件ずつ出す決まりにだけ書けます".into(),
+                ));
             }
         }
         if let Some(n) = self.refresh_minutes {

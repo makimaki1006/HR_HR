@@ -746,9 +746,13 @@ fn day_of(r: &FlowRecord, property: &str) -> Option<NaiveDate> {
 }
 
 /// 決まりの `keep_if_on_or_after_go_live` の日付が動かし始める日以降なら、見せる期限の下限を返す
-/// (D116・D117: 動かし始める日と「その日付の n 営業日前」の遅い方)。畳んでよい行は無し
+/// (D116・D117: 動かし始める日と「その日付の n 営業日前」の遅い方)。畳んでよい行は無し。
+/// 古い分を件数だけにする決まり (`old_as_count`) は、範囲の中の分をいつも出す (D131)
 fn kept_due(rule: &ResolvedRule, r: Option<&FlowRecord>, ctx: &DetectCtx) -> Option<NaiveDate> {
     let g = ctx.go_live?;
+    if rule.rule.old_as_count.is_some() {
+        return Some(g);
+    }
     let day = day_of(r?, rule.rule.keep_if_on_or_after_go_live.as_deref()?)?;
     if day < g {
         return None;
