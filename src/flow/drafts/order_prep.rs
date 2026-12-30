@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
 
 use super::meeting_followup::meeting_note::{
-    self, months, note_vs_deal, prop, yen, ymd, DealValues,
+    self, compare_note, months, prop, yen, ymd, DealValues,
 };
 use super::settings::SettingSpec;
 use super::*;
@@ -23,7 +23,7 @@ use crate::flow::FlowObjectType;
 pub static DRAFTER: OrderPrep = OrderPrep;
 
 /// 取引から読む項目 (内部名は `crm::stage_rule_property_defs.json` で確かめたもの)
-const DEAL_PROPS: [&str; 10] = [
+const DEAL_PROPS: [&str; 12] = [
     "dealname",
     "company_name",
     "contract_plan",
@@ -34,6 +34,8 @@ const DEAL_PROPS: [&str; 10] = [
     "invoice_mail_address_1",
     "postcode_invoice",
     "mailing_address",
+    "scheduled_business_meeting_date",
+    "bpo_23",
 ];
 
 static SELFCHECK_URL: SettingSpec = SettingSpec {
@@ -91,7 +93,8 @@ impl Drafter for OrderPrep {
             // --- 社名 (取引の項目) と会社の名前
             let company_name = prop(&deal, "company_name");
             // 照らせなかったもの。1 つでもあれば「問題なし」とは言わない
-            let mut unchecked: Vec<&str> = Vec::new();
+            let mut unchecked: Vec<String> = Vec::new();
+            let mut compared: Vec<String> = Vec::new();
             let (companies, no_company) = match company_names(ctx, &task.object_id).await {
                 Ok(v) if v.is_empty() => {
                     warnings.push(
@@ -105,8 +108,10 @@ impl Drafter for OrderPrep {
                     (Vec::new(), "読めませんでした")
                 }
             };
-            if companies.is_empty() {
-                unchecked.push("会社の名前");
+            if companies.is_empty() || company_name.is_none() {
+                unchecked.push("会社の名前".into());
+            } else {
+                compared.push("会社の名前".into());
             }
             let mut company_check = no_company.to_string();
             match company_name {
@@ -340,15 +345,25 @@ impl Drafter for OrderPrep {
             fields.push(sent_field(ctx));
 
             // --- 商談メモ (取引の値と違うところがあれば両方を出す)
-            let read = meeting_note::read(ctx, &task.object_id).await;
+            // 今の取引の商談の日 (無ければ今日) の 180 日前より古いメモとは照らさない (D145)
+            let since = prop(&deal, "scheduled_business_meeting_date")
+                .or_else(|| prop(&deal, "bpo_23"))
+                .and_then(parse_hubspot_time)
+                .map_or(read_on, |t| t.date_naive())
+                - chrono::Duration::days(meeting_note::NOTE_MAX_AGE_DAYS);
+            let read = meeting_note::read_since(ctx, &task.object_id, since).await;
             let mut sources = vec![FlowDraftSource {
                 label: "取引（HubSpot）".into(),
                 url: url.map(str::to_string),
                 ..Default::default()
             }];
+            // メモはあるのに、使える日のものが無い
+            if read.note.is_none() && !read.failed && read.memos > 0 {
+                warnings.push("照らせる新しい商談メモがありません".into());
+            }
             warnings.extend(read.warnings.iter().cloned());
             if let Some(note) = read.note.as_ref() {
-                let diff = note_vs_deal(
+                let check = compare_note(
                     note,
                     &DealValues {
                         amount: prop(&deal, "amount"),
@@ -356,11 +371,18 @@ impl Drafter for OrderPrep {
                         period: prop(&deal, "contract_period"),
                     },
                 );
-                different += diff.len();
-                warnings.extend(diff);
+                different += check.diff.len();
+                warnings.extend(check.diff);
+                compared.extend(check.compared.iter().map(|i| format!("商談メモの{i}")));
+                unchecked.extend(check.skipped.iter().map(|(i, _)| format!("商談メモの{i}")));
+                warnings.extend(
+                    check.skipped.iter().map(|(item, why)| {
+                        format!("商談メモの{item}は取引と比べていません（{why}）")
+                    }),
+                );
                 sources.extend(note.sources(url, &["teian_naiyou"]));
             } else {
-                unchecked.push("商談メモ");
+                unchecked.push("商談メモ".into());
             }
 
             // --- 申込書セルフチェックの画面への入口
@@ -373,10 +395,16 @@ impl Drafter for OrderPrep {
                     format!("読めた範囲では、抜け・形の誤りはありません（読んだ日 {read_on}）")
                 }
             } else {
-                format!(
-                    "抜け {missing} 件・形の誤り {malformed} 件・食い違い {different} 件（読んだ日 {read_on}）"
-                )
+                let diff = if compared.is_empty() {
+                    "食い違いは照らしていません".to_string()
+                } else {
+                    format!("食い違い {different} 件")
+                };
+                format!("抜け {missing} 件・形の誤り {malformed} 件・{diff}（読んだ日 {read_on}）")
             };
+            if !compared.is_empty() {
+                body.push_str(&format!("\n照らしたもの: {}", compared.join("・")));
+            }
             if !unchecked.is_empty() {
                 body.push_str(&format!(
                     "\n照らしていないもの: {}（理由は下の注意）",
@@ -767,7 +795,7 @@ mod tests {
         );
         assert_eq!(
             d.body_text.as_deref(),
-            Some("抜け・形の誤り・食い違いはありません（読んだ日 2026-12-15）")
+            Some("抜け・形の誤り・食い違いはありません（読んだ日 2026-12-15）\n照らしたもの: 会社の名前・商談メモの金額・商談メモの契約期間・商談メモの契約開始日")
         );
         // 取引・会社・メモを読むだけ
         assert_eq!(
@@ -827,7 +855,7 @@ mod tests {
         assert!(w.contains("取引にメモがありません"), "{w}");
         assert_eq!(
             d.body_text.as_deref(),
-            Some("抜け 2 件・形の誤り 4 件・食い違い 0 件（読んだ日 2026-12-15）\n照らしていないもの: 商談メモ（理由は下の注意）")
+            Some("抜け 2 件・形の誤り 4 件・食い違い 0 件（読んだ日 2026-12-15）\n照らしたもの: 会社の名前\n照らしていないもの: 商談メモ（理由は下の注意）")
         );
     }
 
@@ -860,11 +888,134 @@ mod tests {
         );
         assert_eq!(
             d.body_text.as_deref(),
-            Some("抜け 0 件・形の誤り 0 件・食い違い 4 件（読んだ日 2026-12-15）")
+            Some("抜け 0 件・形の誤り 0 件・食い違い 4 件（読んだ日 2026-12-15）\n照らしたもの: 会社の名前・商談メモの金額・商談メモの契約期間・商談メモの契約開始日")
         );
         // メモの原文も根拠に出す
         assert!(d.sources.iter().any(|s| s.label == "商談メモ「提案内容」"
             && s.quote.as_deref() == Some("月額30万円プラン、6か月契約。契約開始は2月1日")));
+    }
+
+    /// メモが読めても、比べる値が無ければ照らしたことにしない
+    #[tokio::test]
+    async fn 商談メモと比べた項目と比べられなかった項目を分けて書く() {
+        for (teian, start, compared, skipped) in [
+            ("", "2027-01-15", "", "金額・契約期間・契約開始日"),
+            (
+                "採用の進め方を提案",
+                "2027-01-15",
+                "",
+                "金額・契約期間・契約開始日",
+            ),
+            (
+                "月額24万円プラン",
+                "2027-01-15",
+                "金額",
+                "契約期間・契約開始日",
+            ),
+            // 取引の側が日付として読めない
+            (
+                "月額24万円、12か月契約。契約開始は1月15日",
+                "未定",
+                "金額・契約期間",
+                "契約開始日",
+            ),
+        ] {
+            let (drafts, _) = build_with(routes(
+                deal_props(&[("contract_start_date", json!(start))]),
+                &["株式会社サンプル物流"],
+                Some(&note_html(teian)),
+            ))
+            .await;
+            let d = &drafts[0];
+            let body = d.body_text.clone().unwrap();
+            let list = |items: &str| -> String {
+                let names = items.split('・').filter(|i| !i.is_empty());
+                names
+                    .map(|i| format!("商談メモの{i}"))
+                    .collect::<Vec<_>>()
+                    .join("・")
+            };
+            assert!(!body.contains("食い違いはありません"), "{body}");
+            assert!(
+                body.contains(&format!("照らしていないもの: {}（", list(skipped))),
+                "{teian}: {body}"
+            );
+            let done = [String::from("会社の名前"), list(compared)];
+            let done = done
+                .iter()
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .collect::<Vec<_>>();
+            assert!(
+                body.contains(&format!("照らしたもの: {}\n", done.join("・"))),
+                "{teian}: {body}"
+            );
+            let w = d.warnings.join("／");
+            for item in skipped.split('・') {
+                assert!(
+                    w.contains(&format!("商談メモの{item}は取引と比べていません")),
+                    "{w}"
+                );
+            }
+        }
+        // 会社ともメモとも照らせていなければ、件数も書かない
+        let (drafts, _) = build_with(routes(
+            deal_props(&[("contract_plan", Value::Null)]),
+            &[],
+            None,
+        ))
+        .await;
+        let body = drafts[0].body_text.clone().unwrap();
+        assert!(body.contains("食い違いは照らしていません"), "{body}");
+        assert!(
+            !body.contains("食い違い 0 件") && !body.contains("照らしたもの"),
+            "{body}"
+        );
+    }
+
+    /// D145。商談メモの商談日は 2026-12-09、読む日は 2026-12-15
+    #[tokio::test]
+    async fn 古い商談メモとは照らさず食い違いが無いとも書かない() {
+        let same = "月額24万円プラン、12か月契約。契約開始は1月15日";
+        let other = "月額30万円プラン、6か月契約。契約開始は2月1日";
+        for (key, met, used) in [
+            ("scheduled_business_meeting_date", "2027-06-07", true),
+            ("scheduled_business_meeting_date", "2027-06-08", false),
+            ("bpo_23", "2027-06-08", false),
+        ] {
+            for teian in [same, other] {
+                let (drafts, _) = build_with(routes(
+                    deal_props(&[(key, json!(met))]),
+                    &["株式会社サンプル物流"],
+                    Some(&note_html(teian)),
+                ))
+                .await;
+                let d = &drafts[0];
+                let (body, w) = (d.body_text.clone().unwrap(), d.warnings.join("／"));
+                assert_eq!(w.contains("違います"), used && teian == other, "{met} {w}");
+                assert_eq!(
+                    w.contains("照らせる新しい商談メモがありません"),
+                    !used,
+                    "{w}"
+                );
+                if !used {
+                    assert!(!body.contains("食い違い"), "{body}");
+                    assert!(body.contains("照らしていないもの: 商談メモ"), "{body}");
+                    let shown = serde_json::to_string(&d.sources).unwrap();
+                    assert!(!shown.contains("万円プラン"), "{shown}");
+                }
+            }
+        }
+        // 商談の日が空なら、今日から数える
+        let mut r = routes(deal_props(&[]), &["株式会社サンプル物流"], None);
+        r.retain(|(path, _)| !path.ends_with("/associations/notes"));
+        r.push(notes_assoc("900", &["1"]));
+        let old = note_html(other).replace("2026-12-09", "2025-05-09");
+        r.push(notes_batch(&[("1", &old, "2025-05-09T01:00:00Z")]));
+        let (drafts, _) = build_with(r).await;
+        let w = drafts[0].warnings.join("／");
+        assert!(w.contains("2025 年 5 月の商談メモしかありません"), "{w}");
+        assert!(!w.contains("違います"), "{w}");
     }
 
     #[tokio::test]
@@ -935,7 +1086,7 @@ mod tests {
         assert_eq!(check_of(d, "契約期間"), "要確認（数として読めない）");
         assert_eq!(
             d.body_text.as_deref(),
-            Some("抜け 0 件・形の誤り 3 件・食い違い 0 件（読んだ日 2026-12-15）")
+            Some("抜け 0 件・形の誤り 3 件・食い違い 0 件（読んだ日 2026-12-15）\n照らしたもの: 会社の名前\n照らしていないもの: 商談メモの金額・商談メモの契約期間・商談メモの契約開始日（理由は下の注意）")
         );
     }
 
