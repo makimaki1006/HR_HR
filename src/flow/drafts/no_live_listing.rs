@@ -118,7 +118,7 @@ fn last_end(listings: &[Listing], now: DateTime<FixedOffset>) -> Result<NaiveDat
         ));
     }
     ended()
-        .filter_map(entered_day)
+        .filter_map(|l| entered_day(l))
         .max()
         .ok_or_else(|| {
             "掲載が終わった日の記録がありません（求人票が無いか、まだ一度も公開していません）。メールの文は作っていません。"
