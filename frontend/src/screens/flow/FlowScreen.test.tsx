@@ -1,0 +1,411 @@
+// @vitest-environment happy-dom
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildEmptyResponse, buildFixtureResponse } from "./fixture";
+import { FlowScreen } from "./FlowScreen";
+import type { FlowTask, FlowTasksResponse } from "./types";
+
+const NAV_DEFAULT = {
+  user_email: "synthetic@example.test",
+  is_admin: false,
+  consulting_tester: true,
+  header_links: [],
+  items: [],
+  groups: [],
+};
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+interface Stub {
+  /** `/api/flow/tasks` を読んだ回数と URL。 */
+  calls: string[];
+  /** 「済み」で押した URL。 */
+  doneCalls: string[];
+}
+
+function installFetch(
+  tasks: (url: string) => Response,
+  nav: unknown = NAV_DEFAULT,
+  done: () => Response = () =>
+    new Response("OK", { status: 200, headers: { "Content-Type": "text/plain" } }),
+): Stub {
+  const calls: string[] = [];
+  const doneCalls: string[] = [];
+  const fetcher = vi.fn((input: unknown): Promise<Response> => {
+    const url = typeof input === "string" ? input : String(input);
+    if (url.startsWith("/api/nav")) return Promise.resolve(jsonResponse(nav));
+    if (url.endsWith("/done")) {
+      doneCalls.push(url);
+      return Promise.resolve(done());
+    }
+    calls.push(url);
+    return Promise.resolve(tasks(url));
+  });
+  vi.stubGlobal("fetch", fetcher);
+  return { calls, doneCalls };
+}
+
+function row(index: number, junction: string, dueOn: string): FlowTask {
+  return {
+    key: `${junction}:${String(index)}`,
+    junction,
+    junction_label: "合成の見出し",
+    step_from: "合成の前の工程",
+    action: `合成のやること ${String(index)}`,
+    assignee_email: "synthetic@example.test",
+    assignee_name: "合成担当",
+    assignee_missing: false,
+    object_type: "deal",
+    object_id: String(index),
+    title: `合成案件 ${String(index)}`,
+    started_at: "2026-12-01T09:00:00+09:00",
+    due_on: dueOn,
+    overdue_days: 0,
+    count: null,
+    can_mark_done: false,
+    hubspot_url: "https://app.hubspot.com/contacts/0/record/0-3/1",
+    app_url: "/app/job-copy?deal=1",
+  };
+}
+
+function groupOf(stage: string): HTMLDetailsElement | undefined {
+  const groups = document.querySelectorAll<HTMLDetailsElement>("details.flow-group");
+  return [...groups].find(
+    (el) => el.querySelector(".flow-stage")?.textContent === stage,
+  );
+}
+
+function at<T>(items: readonly T[], index: number): T {
+  const item = items[index];
+  if (item === undefined) throw new Error("要素が無い");
+  return item;
+}
+
+function setUrl(query: string): void {
+  window.history.replaceState(null, "", `/app/flow${query}`);
+}
+
+function stageLabels(): (string | null)[] {
+  return [...document.querySelectorAll(".flow-stage")].map((el) => el.textContent);
+}
+
+function actionsOf(stage: string): (string | null)[] {
+  const group = [...document.querySelectorAll(".flow-group")].find(
+    (el) => el.querySelector(".flow-stage")?.textContent === stage,
+  );
+  return [...(group?.querySelectorAll("tbody th .flow-action") ?? [])].map(
+    (el) => el.textContent,
+  );
+}
+
+const STAGE_ORDER = [
+  "架電",
+  "アポ",
+  "受注",
+  "引き継ぎ",
+  "初回",
+  "応募",
+  "継続",
+  "再契約",
+  "そのほか",
+];
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  Reflect.deleteProperty(document, "visibilityState");
+});
+
+describe("見本（?mode=fixture）", () => {
+  it("工程の順に並び、期限を過ぎた行が先頭、「済み」は押せる行だけに出る", async () => {
+    setUrl("?mode=fixture");
+    const stub = installFetch(() => jsonResponse(buildFixtureResponse()));
+    render(<FlowScreen />);
+    await screen.findByText("架電を始める（番号が空の先は調べる）");
+
+    // 見本では API を読まない
+    expect(stub.calls).toEqual([]);
+    // 見本だと分かる文面を出す（本物のデータと取り違えない）
+    expect(screen.getByText(/架空の 10 行で表示しています/)).toBeTruthy();
+
+    // 工程の順（表に無い番号 J26 は最後の「そのほか」）
+    expect(stageLabels()).toEqual(STAGE_ORDER);
+
+    // 行数が少ない（仮: 20 行まで）ので、畳んだ工程も全部開く
+    expect(
+      [...document.querySelectorAll<HTMLDetailsElement>("details.flow-group")].every(
+        (el) => el.open,
+      ),
+    ).toBe(true);
+
+    // 期限を過ぎた行が先頭: アポは J06（期限を過ぎた）→ J07（今日）
+    expect(actionsOf("アポ")).toEqual([
+      "FS へ担当を替え、会議と案内を用意する",
+      "明日の商談の前確の電話をする",
+    ]);
+
+    // 集計
+    const summary = document.querySelector(".jc-snapshot-summary");
+    expect(summary?.textContent).toContain("期限を過ぎた 3 件");
+    expect(summary?.textContent).toContain("今日 3 件");
+    expect(summary?.textContent).toContain("あと 4 件");
+
+    // 「済み」は can_mark_done の行だけ（見本は 2 行）
+    const doneButtons = screen.getAllByRole("button", { name: "済み" });
+    expect(doneButtons).toHaveLength(2);
+    const handoverRow = screen
+      .getByText("引き継ぎの 4 行を渡す")
+      .closest("tr") as HTMLElement;
+    expect(within(handoverRow).getByRole("button", { name: "済み" })).toBeTruthy();
+    const callRow = screen
+      .getByText("架電を始める（番号が空の先は調べる）")
+      .closest("tr") as HTMLElement;
+    expect(within(callRow).queryByRole("button", { name: "済み" })).toBeNull();
+
+    // 印は文字と記号つき（色だけに頼らない）
+    expect(screen.getAllByText("▲ 期限を過ぎた").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("◆ 今日").length).toBeGreaterThan(0);
+
+    // リンク: HubSpot は新しいタブ、案件管理・CRM の該当ページへ
+    const hubspotLinks = screen.getAllByRole("link", { name: /HubSpot で開く/ });
+    expect(hubspotLinks).toHaveLength(10);
+    expect(hubspotLinks[0]?.getAttribute("target")).toBe("_blank");
+    expect(screen.getAllByRole("link", { name: "案件管理で開く" })).toHaveLength(9);
+    expect(screen.getAllByRole("link", { name: "該当ページで開く" })).toHaveLength(1);
+
+    // 応募の行に名前は出さない
+    expect(screen.getByText("応募 900006")).toBeTruthy();
+
+    // 新しいデータでは無いので、stale・problems の行は出さない
+    expect(screen.queryByText(/最後に確かめたのは/)).toBeNull();
+  });
+});
+
+describe("API を読む", () => {
+  it("1-1 の応答でも同じ並びになる", async () => {
+    setUrl("");
+    const stub = installFetch(() => jsonResponse(buildFixtureResponse()));
+    render(<FlowScreen />);
+    await screen.findByText("架電を始める（番号が空の先は調べる）");
+    expect(stub.calls).toEqual(["/api/flow/tasks?owner=me"]);
+    expect(stageLabels()).toEqual(STAGE_ORDER);
+    expect(actionsOf("アポ")).toEqual([
+      "FS へ担当を替え、会議と案内を用意する",
+      "明日の商談の前確の電話をする",
+    ]);
+    expect(screen.queryByText(/架空の 10 行で表示しています/)).toBeNull();
+  });
+
+
+  it("行数が多いときは、期限を過ぎた・今日がある工程だけ開く", async () => {
+    setUrl("");
+    const base: FlowTasksResponse = buildFixtureResponse();
+    const filler = Array.from({ length: 21 }, (_, index) =>
+      row(1000 + index, "J01", "2099-01-01"),
+    );
+    installFetch(() => jsonResponse({ ...base, tasks: [...base.tasks, ...filler] }));
+    render(<FlowScreen />);
+    await screen.findByText("架電を始める（番号が空の先は調べる）");
+    // 期限を過ぎた行がある工程は開く
+    expect(groupOf("架電")?.open).toBe(true);
+    // あとだけの工程は畳んだまま
+    expect(groupOf("リスト")?.open).toBe(false);
+  });
+
+  it("やること 0 件は「読めなかった」と別に出す", async () => {
+    setUrl("");
+    installFetch(() => jsonResponse(buildEmptyResponse()));
+    render(<FlowScreen />);
+    expect(
+      await screen.findByText("いま、やることはありません（0 件）。"),
+    ).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/読み込めませんでした/)).toBeNull();
+    expect(screen.queryByText(/まだ動いていません/)).toBeNull();
+    const summary = document.querySelector(".jc-snapshot-summary");
+    expect(summary?.textContent).toContain("期限を過ぎた 0 件");
+  });
+
+  it("読めなかったときはエラーとして出し、0 件とは区別する", async () => {
+    setUrl("");
+    const stub = installFetch(() => jsonResponse({ message: "boom" }, 500));
+    render(<FlowScreen />);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("読み込めませんでした");
+    expect(screen.queryByText(/0 件/)).toBeNull();
+    expect(screen.queryByText(/まだ動いていません/)).toBeNull();
+    // 読み直すと API をもう一度読む
+    const retryButtons = screen.getAllByRole("button", { name: "読み直す" });
+    fireEvent.click(at(retryButtons, retryButtons.length - 1));
+    await waitFor(() => { expect(stub.calls).toHaveLength(2); });
+  });
+
+  it("API がまだ無い（404）ときは「まだ動いていません」（エラーにしない）", async () => {
+    setUrl("");
+    installFetch(() => new Response("Not Found", { status: 404 }));
+    render(<FlowScreen />);
+    expect(await screen.findByText(/まだ動いていません/)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/読み込めませんでした/)).toBeNull();
+    expect(screen.queryByText(/0 件/)).toBeNull();
+  });
+
+  it("enabled=false のときは「まだ動いていません」（行は出さない）", async () => {
+    setUrl("");
+    installFetch(() =>
+      jsonResponse({ ...buildFixtureResponse(), enabled: false }),
+    );
+    render(<FlowScreen />);
+    expect(await screen.findByText(/まだ動いていません/)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText("架電を始める（番号が空の先は調べる）")).toBeNull();
+  });
+
+  it("テスターでない人が開いたときは proactive と同じ文面（エラーにしない）", async () => {
+    setUrl("");
+    installFetch(() =>
+      jsonResponse(
+        { status: "error", code: "consulting_tester_only", message: "…" },
+        403,
+      ),
+    );
+    render(<FlowScreen />);
+    expect(
+      await screen.findByText("この画面は、いまは決まった人だけが使えます。"),
+    ).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/読み込めませんでした/)).toBeNull();
+    expect(screen.queryByText(/まだ動いていません/)).toBeNull();
+  });
+
+  it("403 でも、テスター以外の理由なら権限の文面", async () => {
+    setUrl("");
+    installFetch(() => jsonResponse({ status: "error" }, 403));
+    render(<FlowScreen />);
+    expect(await screen.findByText("この画面を見る権限がありません。")).toBeTruthy();
+    expect(screen.queryByText(/読み込めませんでした/)).toBeNull();
+  });
+
+  it("stale・problems があるときは上に 1 行出す", async () => {
+    setUrl("");
+    installFetch(() =>
+      jsonResponse({
+        ...buildFixtureResponse(),
+        stale: true,
+        problems: ["ステージ名「A」が HubSpot にありません"],
+      }),
+    );
+    render(<FlowScreen />);
+    expect(await screen.findByText(/最後に確かめたのは/)).toBeTruthy();
+    expect(screen.getByText(/2 周回より古い内容/)).toBeTruthy();
+    expect(
+      screen.getByText("ステージ名「A」が HubSpot にありません"),
+    ).toBeTruthy();
+  });
+
+  it("タブが隠れている間は読まず、見えたときに読む", async () => {
+    setUrl("");
+    let state = "hidden";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => state,
+    });
+    const stub = installFetch(() => jsonResponse(buildFixtureResponse()));
+    render(<FlowScreen />);
+    expect(await screen.findByRole("status")).toBeTruthy();
+    expect(stub.calls).toHaveLength(0);
+    state = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(
+      await screen.findByText("架電を始める（番号が空の先は調べる）"),
+    ).toBeTruthy();
+    expect(stub.calls).toHaveLength(1);
+  });
+});
+
+describe("管理者の切り替え", () => {
+  it("管理者には「全員」「担当が決まっていない」が出る", async () => {
+    setUrl("");
+    const stub = installFetch(() => jsonResponse(buildFixtureResponse()), {
+      ...NAV_DEFAULT,
+      is_admin: true,
+    });
+    render(<FlowScreen />);
+    await screen.findByText("架電を始める（番号が空の先は調べる）");
+    // 自分の範囲では担当列を出さない
+    expect(screen.queryByRole("columnheader", { name: "担当" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "全員" }));
+    await waitFor(() => {
+      expect(stub.calls).toContain("/api/flow/tasks?owner=all");
+    });
+    expect(
+      (await screen.findAllByRole("columnheader", { name: "担当" })).length,
+    ).toBeGreaterThan(0);
+    expect(screen.getAllByText("合成担当A").length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "担当が決まっていない" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByText("架電を始める（番号が空の先は調べる）"),
+      ).toBeNull();
+    });
+    expect(
+      screen.getByText("前の成果と解約の理由を添えて FS に回す"),
+    ).toBeTruthy();
+    expect(screen.getAllByText("担当が決まっていない").length).toBeGreaterThan(0);
+  });
+
+  it("管理者でない人には切り替えが出ない", async () => {
+    setUrl("");
+    installFetch(() => jsonResponse(buildFixtureResponse()));
+    render(<FlowScreen />);
+    await screen.findByText("架電を始める（番号が空の先は調べる）");
+    expect(screen.queryByRole("button", { name: "全員" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "担当が決まっていない" })).toBeNull();
+  });
+});
+
+describe("済み", () => {
+  it("押すと API に POST して、その行が消える", async () => {
+    setUrl("");
+    const stub = installFetch(() => jsonResponse(buildFixtureResponse()));
+    render(<FlowScreen />);
+    const buttons = await screen.findAllByRole("button", { name: "済み" });
+    expect(buttons).toHaveLength(2);
+    fireEvent.click(at(buttons, 0));
+    await waitFor(() => { expect(stub.doneCalls).toHaveLength(1); });
+    expect(stub.doneCalls[0]).toMatch(/^\/api\/flow\/tasks\/.+\/done$/);
+    await waitFor(() => {
+      expect(screen.getAllByRole("button", { name: "済み" })).toHaveLength(1);
+    });
+  });
+
+  it("API が断ったら理由を出し、行は残す", async () => {
+    setUrl("");
+    const stub = installFetch(
+      () => jsonResponse(buildFixtureResponse()),
+      NAV_DEFAULT,
+      () => jsonResponse({ status: "error" }, 500),
+    );
+    render(<FlowScreen />);
+    const buttons = await screen.findAllByRole("button", { name: "済み" });
+    fireEvent.click(at(buttons, 0));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("済みにできませんでした");
+    expect(stub.doneCalls).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "済み" })).toHaveLength(2);
+  });
+});

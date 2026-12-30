@@ -1,0 +1,215 @@
+import { describe, expect, it } from "vitest";
+import { buildFixtureResponse, FIXTURE_ROWS } from "./fixture";
+import {
+  STAGES,
+  bucketOf,
+  compareTasks,
+  groupTasks,
+  isOverdue,
+  junctionRank,
+  stageOf,
+  summarize,
+  unassignedOnly,
+} from "./flowModel";
+import type { FlowTask } from "./types";
+
+const TODAY = "2026-12-30";
+
+function task(over: Partial<FlowTask> & { junction: string }): FlowTask {
+  const base: FlowTask = {
+    key: `${over.junction}:${over.object_id ?? "1"}:${over.started_at ?? "2026-12-01T09:00:00+09:00"}`,
+    junction: over.junction,
+    junction_label: "見出し",
+    step_from: "前の工程",
+    action: "やること",
+    assignee_email: "synthetic@example.test",
+    assignee_name: "合成担当",
+    assignee_missing: false,
+    object_type: "deal",
+    object_id: "1",
+    title: "合成案件",
+    started_at: "2026-12-01T09:00:00+09:00",
+    due_on: TODAY,
+    overdue_days: 0,
+    count: null,
+    can_mark_done: false,
+    hubspot_url: "https://app.hubspot.com/contacts/0/record/0-3/1",
+    app_url: "/app/job-copy?deal=1",
+  };
+  return { ...base, ...over };
+}
+
+describe("工程の順", () => {
+  it("工程は仕様の並び（リスト → 架電 → … → 再契約）で、そのほかが最後", () => {
+    expect(STAGES.map((stage) => stage.label)).toEqual([
+      "リスト",
+      "架電",
+      "アポ",
+      "商談",
+      "受注",
+      "引き継ぎ",
+      "初回",
+      "掲載",
+      "応募",
+      "運用",
+      "継続",
+      "再契約",
+      "そのほか",
+    ]);
+    expect(STAGES[STAGES.length - 1]?.id).toBe("other");
+  });
+
+  it("J01〜J25 と J15b はすべて工程が決まる（そのほかに落ちない）", () => {
+    const numbers = [
+      ...Array.from({ length: 25 }, (_, index) => `J${String(index + 1).padStart(2, "0")}`),
+      "J15b",
+    ];
+    for (const junction of numbers) {
+      expect(stageOf(junction), junction).not.toBe("other");
+    }
+    // 具体値（つなぎ目.md の表から）
+    expect(stageOf("J01")).toBe("list");
+    expect(stageOf("J04")).toBe("call");
+    expect(stageOf("J06")).toBe("apo");
+    expect(stageOf("J09")).toBe("meeting");
+    expect(stageOf("J15")).toBe("order");
+    expect(stageOf("J15b")).toBe("order");
+    expect(stageOf("J18")).toBe("handover");
+    expect(stageOf("J19")).toBe("first");
+    expect(stageOf("J20")).toBe("listing");
+    expect(stageOf("J21")).toBe("applicant");
+    expect(stageOf("J22")).toBe("operation");
+    expect(stageOf("J24")).toBe("renewal");
+    expect(stageOf("J25")).toBe("recontract");
+  });
+
+  it("知らない番号は「そのほか」に出る（落とさない）", () => {
+    for (const junction of ["J26", "J27", "J99", "J0", "J1", "j06", "J06 ", " J06", "", "J15c", "X01"]) {
+      expect(stageOf(junction), junction).toBe("other");
+    }
+  });
+
+  it("同じ工程の中は J15 → J15b → J16 の順に並ぶ", () => {
+    expect(junctionRank("J15")).toBeLessThan(junctionRank("J15b"));
+    expect(junctionRank("J15b")).toBeLessThan(junctionRank("J16"));
+    expect(junctionRank("J01")).toBeLessThan(junctionRank("J02"));
+    // 読めない番号は最後
+    expect(junctionRank("JX1")).toBe(Number.MAX_SAFE_INTEGER);
+    expect(junctionRank("")).toBe(Number.MAX_SAFE_INTEGER);
+  });
+});
+
+describe("期限の区切り", () => {
+  it("期限を過ぎた・今日・あとで全件を分ける", () => {
+    const tasks = [
+      task({ junction: "J04", due_on: "2026-12-27", overdue_days: 2 }),
+      task({ junction: "J06", due_on: TODAY, overdue_days: 0 }),
+      task({ junction: "J07", due_on: "2026-12-31", overdue_days: 0 }),
+    ];
+    expect(tasks.map((t) => bucketOf(t, TODAY))).toEqual(["overdue", "today", "later"]);
+    expect(summarize(tasks, TODAY)).toEqual({ overdue: 1, today: 1, later: 1 });
+  });
+
+  it("営業日で 0 日でも、期限の日が今日より前なら「期限を過ぎた」", () => {
+    const weekend = task({ junction: "J04", due_on: "2026-12-29", overdue_days: 0 });
+    expect(isOverdue(weekend, TODAY)).toBe(true);
+    expect(bucketOf(weekend, TODAY)).toBe("overdue");
+    const today = task({ junction: "J04", due_on: TODAY, overdue_days: 0 });
+    expect(isOverdue(today, TODAY)).toBe(false);
+  });
+
+  it("期限が読めない行は overdue_days だけで決める", () => {
+    const unreadable = task({ junction: "J04", due_on: "", overdue_days: 0 });
+    expect(isOverdue(unreadable, TODAY)).toBe(false);
+    expect(bucketOf(unreadable, TODAY)).toBe("later");
+  });
+});
+
+describe("見本（架空の 10 行）", () => {
+  const fixture = buildFixtureResponse(TODAY);
+
+  it("10 行で、期限を過ぎた 3 件・今日 3 件・あと 4 件", () => {
+    expect(fixture.tasks).toHaveLength(FIXTURE_ROWS);
+    expect(summarize(fixture.tasks, TODAY)).toEqual({ overdue: 3, today: 3, later: 4 });
+    expect(fixture.enabled).toBe(true);
+    expect(fixture.stale).toBe(false);
+    expect(fixture.problems).toEqual([]);
+  });
+
+  it("工程の順に並び、1 件も落とさない", () => {
+    const groups = groupTasks(fixture.tasks, TODAY);
+    expect(groups.map((group) => group.label)).toEqual([
+      "架電",
+      "アポ",
+      "受注",
+      "引き継ぎ",
+      "初回",
+      "応募",
+      "継続",
+      "再契約",
+      "そのほか",
+    ]);
+    const total = groups.reduce((sum, group) => sum + group.tasks.length, 0);
+    expect(total).toBe(fixture.tasks.length);
+    // 表に無い番号（J26）は最後の「そのほか」に出る
+    const other = groups[groups.length - 1];
+    expect(other?.stage).toBe("other");
+    expect(other?.tasks.map((t) => t.junction)).toEqual(["J26"]);
+  });
+
+  it("どの工程でも、期限を過ぎた行が先頭に来る", () => {
+    const groups = groupTasks(fixture.tasks, TODAY);
+    for (const group of groups) {
+      const buckets = group.tasks.map((t) => bucketOf(t, TODAY));
+      const firstNonOverdue = buckets.findIndex((bucket) => bucket !== "overdue");
+      if (firstNonOverdue >= 0) {
+        expect(buckets.slice(firstNonOverdue).includes("overdue")).toBe(false);
+      }
+      const firstLater = buckets.indexOf("later");
+      if (firstLater >= 0) {
+        expect(buckets.slice(firstLater).every((bucket) => bucket === "later")).toBe(true);
+      }
+    }
+    // 具体値: アポは J06（期限を過ぎた）→ J07（今日）
+    const apo = groups.find((group) => group.stage === "apo");
+    expect(apo?.tasks.map((t) => t.junction)).toEqual(["J06", "J07"]);
+    expect(apo?.overdue).toBe(1);
+    expect(apo?.today).toBe(1);
+  });
+
+  it("同じ期限の日なら、つなぎ目の番号順に並ぶ", () => {
+    const sameDay = [
+      task({ junction: "J16", due_on: "2027-01-05", key: "J16:1" }),
+      task({ junction: "J15b", due_on: "2027-01-05", key: "J15b:1" }),
+      task({ junction: "J15", due_on: "2027-01-05", key: "J15:1" }),
+    ];
+    const sorted = [...sameDay].sort((a, b) => compareTasks(a, b, TODAY));
+    expect(sorted.map((t) => t.junction)).toEqual(["J15", "J15b", "J16"]);
+    const groups = groupTasks(sameDay, TODAY);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.tasks.map((t) => t.junction)).toEqual(["J15", "J15b", "J16"]);
+  });
+
+  it("「済み」が押せるのは can_mark_done の行だけ（見本は 2 行）", () => {
+    const can = fixture.tasks.filter((t) => t.can_mark_done);
+    expect(can.map((t) => t.junction)).toEqual(["J18", "J25"]);
+  });
+
+  it("担当が決まっていない行だけを抜き出せる", () => {
+    const missing = unassignedOnly(fixture.tasks);
+    expect(missing).toHaveLength(1);
+    expect(missing[0]?.junction).toBe("J25");
+    expect(missing[0]?.assignee_missing).toBe(true);
+  });
+
+  it("見本は全部架空（応募の行に名前は無い）", () => {
+    const applicant = fixture.tasks.find((t) => t.object_type === "applicant");
+    expect(applicant?.title).toBe("応募 900006");
+    for (const t of fixture.tasks) {
+      expect(t.hubspot_url).toContain("/contacts/0/");
+      expect(t.assignee_email ?? "").toMatch(/@example\.test$/);
+      if (t.object_type === "deal") expect(t.title).toContain("合成");
+      else expect(t.title).toMatch(/^応募 \d+$/);
+    }
+  });
+});
