@@ -927,7 +927,7 @@ impl Drafter for Premeeting {
                 url: Some(task.hubspot_url.clone()),
                 ..Default::default()
             }];
-            // 同じ「やること」で作った会議 (2-2) があれば、その URL を使う
+            // この商談の会議を (別の行からでも) 作ってあれば、その URL を使う
             let made_url = minutes
                 .and_then(|m| {
                     let at = meeting.and_hms_opt(0, 0, 0)? + Duration::minutes(m);
@@ -1632,7 +1632,7 @@ mod tests {
         assert!(!body.contains("12月17日（木）10:00"), "{body}");
         assert!(!body.contains("別の予定"), "{body}");
         assert!(warned(d, "Zoom の予定だけで見ています"));
-        // この「やること」で作った会議の URL を、メールの URL より先に使う
+        // この商談のために作った会議の URL を、メールの URL より先に使う
         assert!(body.contains("https://example.zoom.us/j/777"), "{body}");
     }
 
