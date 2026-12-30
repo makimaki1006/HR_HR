@@ -136,7 +136,6 @@ static ALL: &[&dyn Drafter] = &[
 
     // 3-3 目標の案
     &targets::DRAFTER,
-
     // 3-5 掲載前の確認
 
     // 4-1 返った申込書

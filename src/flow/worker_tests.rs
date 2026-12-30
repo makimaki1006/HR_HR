@@ -533,7 +533,11 @@ async fn 範囲より前の件数はproblemsに数だけ出す() {
         r.problems
     );
     // 範囲より前の記録は「やること」にしない
-    assert!(r.tasks.iter().all(|t| t.junction.starts_with("J01")), "{:?}", r.tasks);
+    assert!(
+        r.tasks.iter().all(|t| t.junction.starts_with("J01")),
+        "{:?}",
+        r.tasks
+    );
 }
 
 // ---------------------------------------------------------------------------
