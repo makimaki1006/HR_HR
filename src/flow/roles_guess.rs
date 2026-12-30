@@ -501,6 +501,21 @@ fn non_empty(s: Option<&str>) -> Option<&str> {
     s.map(trim).filter(|s| !s.is_empty())
 }
 
+/// 割り当てに使えるメールアドレスの形か (空・@ の無いもの・ドメインに点が無いものは使えない)
+fn usable_email(s: &str) -> bool {
+    let s = trim(s);
+    match s.split_once('@') {
+        Some((a, b)) => {
+            !a.is_empty()
+                && b.contains('.')
+                && !b.contains('@')
+                && !s.contains(' ')
+                && s.len() <= 320
+        }
+        None => false,
+    }
+}
+
 fn role_order(role: &str) -> usize {
     TARGET_ROLES
         .iter()
@@ -584,7 +599,7 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
             by_email.entry(e).or_insert(o);
         }
     }
-    let eligible = |o: &OwnerFact| !o.archived && !trim(&o.email).is_empty();
+    let eligible = |o: &OwnerFact| !o.archived && usable_email(&o.email);
 
     // --- 候補にできない人 (外した理由を残す)
     let mut excluded = Vec::new();
@@ -600,6 +615,12 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
                 email: String::new(),
                 name: o.name.clone(),
                 reason: "メールアドレスが無いため、割り当てに使えません".to_string(),
+            });
+        } else if !usable_email(&o.email) {
+            excluded.push(ExcludedPerson {
+                email: trim(&o.email).to_string(),
+                name: o.name.clone(),
+                reason: "メールアドレスの形が使えないため、割り当てに使えません".to_string(),
             });
         }
     }
@@ -1421,6 +1442,21 @@ mod tests {
             j.confirmed[0].email, "retired@example.com",
             "確かめた対応は変わらない"
         );
+    }
+
+    #[test]
+    fn メールアドレスの形が使えない担当者は候補にせず理由を残す() {
+        let mut i = input();
+        i.owners.push(owner("9", "broken", &["BPO_リクロジ"]));
+        i.owner_changes = bulk_changes("9", "2", "3", 12, 20);
+        let out = guess(&i);
+        assert!(!out.rows.iter().any(|r| r.email == "broken"));
+        let ex = out
+            .excluded
+            .iter()
+            .find(|p| p.email == "broken")
+            .expect("外した一覧");
+        assert!(ex.reason.contains("メールアドレスの形"));
     }
 
     // --- 候補の決まり ---

@@ -71,7 +71,7 @@ const MAX_DECISIONS: usize = 500;
 /// 候補の計算を覚えておく時間 (同じ画面を何度も開いても HubSpot を読み直さない)
 const CACHE_TTL: Duration = Duration::from_secs(600);
 
-/// 一括操作の記録 (sourceType)。 consulted 側の担当履歴と同じ一覧。
+/// 一括操作の記録 (sourceType)。コンサル側の担当履歴 (`consulting_sync::history`) と同じ一覧。
 const BULK_SOURCE_TYPES: [&str; 7] = [
     "CRM_UI_BULK_ACTION",
     "BULK_ACTION",
@@ -285,7 +285,7 @@ pub fn apply_decision(
     if !TARGET_ROLES.contains(&role.as_str()) {
         return Err(DecideError::UnknownRole(role));
     }
-    if !looks_like_email(&email) {
+    if email.is_empty() {
         return Err(DecideError::BadEmail);
     }
     let mut next = state.clone();
@@ -293,6 +293,9 @@ pub fn apply_decision(
         "confirm" => {
             if !KNOWN_ROLES.contains(&role.as_str()) {
                 return Err(DecideError::RoleNotSupported(role));
+            }
+            if !looks_like_email(&email) {
+                return Err(DecideError::BadEmail);
             }
             if let Some(cur) = next.confirmed.get(&role) {
                 if !cur.trim().eq_ignore_ascii_case(&email) {
@@ -308,6 +311,9 @@ pub fn apply_decision(
             if !KNOWN_ROLES.contains(&role.as_str()) {
                 return Err(DecideError::RoleNotSupported(role));
             }
+            if !looks_like_email(&email) {
+                return Err(DecideError::BadEmail);
+            }
             match next.confirmed.get(&role) {
                 Some(cur) if cur.trim().eq_ignore_ascii_case(&email) => {
                     next.confirmed.remove(&role);
@@ -315,6 +321,7 @@ pub fn apply_decision(
                 _ => return Err(DecideError::NotConfirmed { role, email }),
             }
         }
+        // 外す・戻すは候補の表の印なので、メールアドレスの形は問わない (確かめた対応には触らない)
         "dismiss" | "restore" => {}
         other => return Err(DecideError::BadAction(other.to_string())),
     }
@@ -1592,6 +1599,15 @@ mod tests {
                 .expect_err("弾く");
             assert_eq!(e, DecideError::BadEmail, "{bad:?}");
         }
+        // 外す・戻すは候補の表の印なので、メールアドレスの形は問わない (確かめた対応には触らない)
+        let next = apply_decision(&state, &req("SV", "not-an-email", "dismiss"), "o", "t", &[])
+            .expect("通る");
+        assert!(next.confirmed.is_empty());
+        assert_eq!(next.decisions.len(), 1);
+        // 空のメールはどの操作でも弾く
+        let e =
+            apply_decision(&state, &req("SV", "  ", "dismiss"), "o", "t", &[]).expect_err("弾く");
+        assert_eq!(e, DecideError::BadEmail);
         let e = apply_decision(
             &state,
             &req("社長", "a@example.com", "confirm"),
