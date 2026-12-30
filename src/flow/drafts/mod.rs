@@ -66,8 +66,10 @@ pub mod sample;
 // 2-7 引き継ぎ
 
 // 2-8 担当決定の知らせ
+pub mod cs_assigned;
 
 // 2-9 掲載の状態
+pub mod listing_status;
 
 // 2-10 応募者の報告
 
@@ -80,6 +82,7 @@ pub mod sample;
 // 3-3 目標の案
 
 // 3-5 掲載前の確認
+pub mod prepublish;
 
 // 4-1 返った申込書
 
@@ -127,9 +130,9 @@ static ALL: &[&dyn Drafter] = &[
     // 2-7 引き継ぎ
 
     // 2-8 担当決定の知らせ
-
+    &cs_assigned::DRAFTER,
     // 2-9 掲載の状態
-
+    &listing_status::DRAFTER,
     // 2-10 応募者の報告
 
     // 2-11 定期の報告書
@@ -141,7 +144,7 @@ static ALL: &[&dyn Drafter] = &[
     // 3-3 目標の案
 
     // 3-5 掲載前の確認
-
+    &prepublish::DRAFTER,
     // 4-1 返った申込書
 
     // 4-2 1 次チェックの照合
