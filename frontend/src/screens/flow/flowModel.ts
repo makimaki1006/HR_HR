@@ -71,6 +71,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J21: "applicant", // 掲載 → 応募 → 一次対応
   J21b: "applicant", // 応募 → 顧客への報告
   J22: "operation", // 運用 → 定期 MTG
+  J22d: "operation", // 定期 MTG の予定日の 2 営業日前
   J23: "renewal", // 満了 90 日前 → 継続の情報
   J24: "renewal", // 満了 60 日前 → 継続 MTG
   J25: "recontract", // 解約 → 3 か月 → FS の架電リストへ戻す
