@@ -870,6 +870,9 @@ pub async fn count_for_owner(
                 base: sp.base.clone(),
                 groups: vec![g.clone()],
             };
+            // 担当を名指しするので「担当が空でない」は要らない (HubSpot の条件は 1 まとまり 6 個まで)
+            one.base
+                .retain(|x| x["propertyName"] != owner_property || x["operator"] != "HAS_PROPERTY");
             one.base.push(f(owner_property, "EQ", owner_id));
             for (lo, into) in [(Some(p.lo_ms), &mut all), (split_ms, &mut fresh)] {
                 let Some(lo) = lo else { continue };

@@ -425,8 +425,22 @@ impl World {
             ("GET", ["crm", "v3", "pipelines", "deals"]) => pipelines_json(&defs().deals),
             ("GET", ["crm", "v3", "pipelines", "0-421"]) => pipelines_json(&defs().applicants),
             ("GET", ["crm", "v3", "properties", k]) => {
-                let (_, list) = PROPERTIES.iter().find(|(x, _)| *x == kind(k))?;
-                json!({"results": list.split_whitespace().map(|n| json!({"name": n, "label": n, "type": "string", "fieldType": "text", "options": []})).collect::<Vec<_>>()})
+                let (x, list) = PROPERTIES.iter().find(|(x, _)| *x == kind(k))?;
+                // 使ったことのあるステージには、入った時刻の項目がある
+                let d = defs();
+                let pipes = match *x {
+                    "deals" => d.deals,
+                    _ => vec![],
+                };
+                let entered: Vec<String> = pipes
+                    .iter()
+                    .flat_map(|p| &p.stages)
+                    .map(|(id, _)| format!("hs_v2_date_entered_{id}"))
+                    .collect();
+                let all = list
+                    .split_whitespace()
+                    .chain(entered.iter().map(String::as_str));
+                json!({"results": all.map(|n| json!({"name": n, "label": n, "type": "string", "fieldType": "text", "options": []})).collect::<Vec<_>>()})
             }
             ("GET", ["crm", "v3", "owners"]) => {
                 let archived = query.contains("archived=true");
@@ -1557,7 +1571,7 @@ async fn stuck(c: &mut Chain) {
         "2027-11-22T09:00",
         NOU,
         "52016153",
-        &[owner, ("contract_start_date", "2027-11-17")],
+        &[owner, ("contract_start_date", "2027-12-01")],
     );
     // 11/23 は休み。次の契約は、CS の担当決めから始まる
     c.step(
