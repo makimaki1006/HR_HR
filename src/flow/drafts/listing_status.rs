@@ -681,6 +681,7 @@ pub fn assemble(task: &FlowTask, input: &Inputs) -> Vec<FlowDraft> {
             url: Some(format!("/app/job-copy?deal={}", task.object_id)),
             quote: None,
             at: None,
+            audience: FlowAudience::Owner,
         },
         FlowDraftSource {
             label: "取引（HubSpot）".into(),
@@ -691,6 +692,7 @@ pub fn assemble(task: &FlowTask, input: &Inputs) -> Vec<FlowDraft> {
             )),
             quote: None,
             at: None,
+            audience: FlowAudience::Owner,
         },
     ];
     // 転載案の画面は、案のある求人を 1 つだけ示す（求人ごとに開く）
@@ -708,6 +710,7 @@ pub fn assemble(task: &FlowTask, input: &Inputs) -> Vec<FlowDraft> {
             )),
             quote: None,
             at: None,
+            audience: FlowAudience::Owner,
         });
     }
     for l in input.listings.iter().take(MAX_LISTING_SOURCES) {
@@ -726,6 +729,7 @@ pub fn assemble(task: &FlowTask, input: &Inputs) -> Vec<FlowDraft> {
             url: Some(listing_url(&portal, &l.id)),
             quote: None,
             at: None,
+            audience: FlowAudience::Owner,
         });
     }
     if input.listings.len() > MAX_LISTING_SOURCES {

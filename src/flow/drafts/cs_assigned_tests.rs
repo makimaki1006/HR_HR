@@ -73,6 +73,7 @@ fn inputs(zoom: ZoomState) -> Inputs {
         owner_name: Some("担当 一郎".into()),
         zoom,
         record: None,
+        records_unread: false,
         now: at("2026-12-14T09:00:00+09:00"),
     }
 }
@@ -494,6 +495,22 @@ fn 候補日つきの下書きと予定日の記録の欄を出す() {
     );
     assert!(record.warnings.is_empty());
     assert!(record.would_write.is_empty() && record.switch.is_none());
+}
+
+#[test]
+fn 記録を読めなかったときは予定日を未入力と言わない() {
+    let mut input = inputs(ZoomState::NotConfigured);
+    input.records_unread = true;
+    let out = assemble(&task(), &input, &defaults());
+    let record = &out[1];
+    assert_eq!(
+        field(record, "初回 MTG の予定日").current.as_deref(),
+        Some("読めませんでした")
+    );
+    assert_eq!(
+        record.warnings,
+        vec!["HR_HR 側の記録を読めませんでした。予定日が入っていないとは限りません。".to_string()]
+    );
 }
 
 #[test]

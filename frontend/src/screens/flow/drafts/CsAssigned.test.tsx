@@ -16,28 +16,30 @@ const task: FlowTask = {
   can_mark_done: false, hubspot_url: 'https://app.hubspot.com/contacts/1/record/0-3/9001/', app_url: '/app/job-copy?deal=9001',
 };
 const draft = (over: Partial<FlowDraft> = {}): FlowDraft => ({
-  id: 'mail', kind: 'mail', title: '担当決定の知らせ（顧客あての下書き。表示とコピーだけ）',
+  id: 'mail', kind: 'mail', audience: 'owner', hidden_sources: 0, files: [], title: '担当決定の知らせ（顧客あての下書き。表示とコピーだけ）',
   body_text: '合成会社 御中\n\nお世話になっております。', mail: { to: ['customer@example.test'], cc: [], subject: '担当のご挨拶' },
   fields: [], sources: [], warnings: ['空いている枠は Zoom の予定だけで見ています。'], would_write: [], would_send: [],
   choose: 'all', switch: null, built_at: '2026-12-15T01:00:00Z', ...over,
 });
 const group = (drafts: FlowDraft[]): FlowDraftGroup => ({
-  drafter: 'cs_assigned', label: '担当決定の知らせと初回 MTG の候補日', error: null, drafts, actions: [],
+  drafter: 'cs_assigned', label: '担当決定の知らせと初回 MTG の候補日', error: null, drafts, hidden_drafts: 0, actions: [],
 });
-const response = (records: FlowRecordValue[] = []): FlowDraftResponse => ({
-  key: task.key, built_at: '2026-12-15T01:00:00Z', groups: [], records,
+const response = (records: FlowRecordValue[] = [], viewerIsOwner = true): FlowDraftResponse => ({
+  key: task.key, built_at: '2026-12-15T01:00:00Z', groups: [], records, problems: [], viewer_is_owner: viewerIsOwner,
+  viewer_can_settle: false,
 });
 const record: FlowRecordValue = {
   deal_id: '9001', kind: 'first_mtg_date', sub_id: '', value: '2026-12-20', by: 'cs@example.test', at: '2026-12-20T01:00:00Z',
 };
 const saveRecord = () => vi.fn<(kind: string, value: string, subId?: string) => Promise<boolean>>();
 const act = () => vi.fn<(draft: FlowDraft, choice: number | null) => Promise<void>>();
+const settle = () => vi.fn<(draftId: string, done: boolean, result: string) => Promise<void>>();
 
 afterEach(() => { cleanup(); });
 
 it('下書きは表示とコピーだけで、予定日は記録になる', async () => {
   const save = saveRecord().mockResolvedValue(true);
-  render(<CsAssigned task={task} group={group([draft()])} response={response()} busy={false} act={act()} saveRecord={save} />);
+  render(<CsAssigned task={task} group={group([draft()])} response={response()} busy={false} act={act()} settle={settle()} saveRecord={save} />);
   expect(screen.getByText('担当決定の知らせ（顧客あての下書き。表示とコピーだけ）')).toBeTruthy();
   expect(screen.getByText('customer@example.test')).toBeTruthy();
   expect(screen.getByText('空いている枠は Zoom の予定だけで見ています。')).toBeTruthy();
@@ -58,13 +60,13 @@ it('下書きは表示とコピーだけで、予定日は記録になる', asyn
 });
 
 it('いまの記録を人と時刻つきで出す', () => {
-  render(<CsAssigned task={task} group={group([draft()])} response={response([record])} busy={false} act={act()} saveRecord={saveRecord()} />);
+  render(<CsAssigned task={task} group={group([draft()])} response={response([record])} busy={false} act={act()} settle={settle()} saveRecord={saveRecord()} />);
   expect(screen.getByText(/いまの記録: 2026-12-20（cs@example\.test・2026\/12\/20 10:00）/)).toBeTruthy();
 });
 
 it('記録を入れられなかったときは知らせない（親が理由を出す）', async () => {
   const save = saveRecord().mockResolvedValue(false);
-  render(<CsAssigned task={task} group={group([draft()])} response={response()} busy={false} act={act()} saveRecord={save} />);
+  render(<CsAssigned task={task} group={group([draft()])} response={response()} busy={false} act={act()} settle={settle()} saveRecord={save} />);
   fireEvent.change(screen.getByLabelText('予定日'), { target: { value: '2026-12-22' } });
   fireEvent.click(screen.getByRole('button', { name: '記録する' }));
   await waitFor(() => { expect(save).toHaveBeenCalledTimes(1); });
@@ -74,6 +76,11 @@ it('記録を入れられなかったときは知らせない（親が理由を�
 });
 
 it('記録の欄は HubSpot に書かない説明を出す', () => {
-  render(<CsAssigned task={task} group={group([draft({ id: 'record', kind: 'fields', title: '初回 MTG の予定日の記録', body_text: null, mail: null })])} response={response()} busy={false} act={act()} saveRecord={saveRecord()} />);
+  render(<CsAssigned task={task} group={group([draft({ id: 'record', kind: 'fields', title: '初回 MTG の予定日の記録', body_text: null, mail: null })])} response={response()} busy={false} act={act()} settle={settle()} saveRecord={saveRecord()} />);
   expect(screen.getByText('顧客と決めた日を入れてください（HR_HR の記録。HubSpot には書きません）。')).toBeTruthy();
+});
+
+it('担当でない人には予定日の欄を出さない', () => {
+  render(<CsAssigned task={task} group={group([draft()])} response={response([], false)} busy={false} act={act()} settle={settle()} saveRecord={saveRecord()} />);
+  expect(screen.queryByRole('button', { name: '記録する' })).toBeNull();
 });

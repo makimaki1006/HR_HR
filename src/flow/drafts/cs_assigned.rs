@@ -160,6 +160,7 @@ impl Drafter for CsAssigned {
                     .iter()
                     .find(|r| r.kind == FIRST_MTG_DATE && r.sub_id.is_empty())
                     .cloned(),
+                records_unread: ctx.unread,
                 now: ctx.now,
             };
             Ok(assemble(task, &input, &settings))
@@ -612,6 +613,8 @@ pub struct Inputs {
     pub zoom: ZoomState,
     /// 初回 MTG の予定日の記録（HR_HR 側）
     pub record: Option<FlowRecordValue>,
+    /// HR_HR 側の記録を読めなかった（`record` が None でも「未入力」とは言えない）
+    pub records_unread: bool,
     pub now: DateTime<FixedOffset>,
 }
 
@@ -766,6 +769,7 @@ pub fn assemble(task: &FlowTask, input: &Inputs, settings: &Resolved) -> Vec<Flo
                 )),
                 quote: None,
                 at: None,
+                audience: FlowAudience::Owner,
             },
             FlowDraftSource {
                 label: "担当の Zoom の「これからの会議」".into(),
@@ -776,6 +780,7 @@ pub fn assemble(task: &FlowTask, input: &Inputs, settings: &Resolved) -> Vec<Flo
                         .now
                         .to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
                 ),
+                audience: FlowAudience::Owner,
             },
         ],
         warnings,
@@ -783,6 +788,13 @@ pub fn assemble(task: &FlowTask, input: &Inputs, settings: &Resolved) -> Vec<Flo
     };
 
     let (record_state, record_warning) = match &input.record {
+        None if input.records_unread => (
+            "読めませんでした".to_string(),
+            Some(
+                "HR_HR 側の記録を読めませんでした。予定日が入っていないとは限りません。"
+                    .to_string(),
+            ),
+        ),
         None => ("未入力".to_string(), None),
         Some(r) => match parse_day(&r.value) {
             Some(_) => (format!("{}（{}・{}）", r.value, r.by, r.at), None),
