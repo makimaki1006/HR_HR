@@ -54,20 +54,28 @@ use switch::FlowSwitch;
 pub mod sample;
 
 // 2-2 BPO のアポを FS に渡す
+pub mod apo_handover;
 
 // 2-3 前日の確認
+pub mod premeeting;
 
 // 2-4 BPO の取引の実施・未実施
+pub mod bpo_outcome;
 
 // 2-5 商談の後のヨミ・次の期限・フォローの文
+pub mod meeting_followup;
 
 // 2-6 申込書の準備
+pub mod order_prep;
 
 // 2-7 引き継ぎ
+pub mod handover;
 
 // 2-8 担当決定の知らせ
+pub mod cs_assigned;
 
 // 2-9 掲載の状態
+pub mod listing_status;
 
 // 2-10 応募者の報告
 
@@ -76,10 +84,12 @@ pub mod sample;
 // 2-12 継続の提案
 
 // 2-13 再契約の先
+pub mod winback;
 
 // 3-3 目標の案
 
 // 3-5 掲載前の確認
+pub mod prepublish;
 
 // 4-1 返った申込書
 
@@ -92,14 +102,20 @@ pub mod sample;
 // 5-2 架電の順
 
 // 5-3 商談の下調べ
+pub mod meeting_prep;
 
 // 5-4 1on1 の材料
 
+// 3-4 議事の約束
+pub mod mtg_promise;
+
 // 5-5 応募数の見込み
+pub mod listing_forecast;
 
 // 5-6 リストの受け取り
 
 // 5-7 応募者への連絡
+pub mod applicant_first;
 
 // ---------------------------------------------------------------------------
 // 登録 2: 部品 (自分の番号の行のすぐ下に `&名前::DRAFTER,` を 1 行)
@@ -110,21 +126,21 @@ static ALL: &[&dyn Drafter] = &[
     #[cfg(test)]
     &sample::DRAFTER,
     // 2-2 BPO のアポを FS に渡す
-
+    &apo_handover::DRAFTER,
     // 2-3 前日の確認
-
+    &premeeting::DRAFTER,
     // 2-4 BPO の取引の実施・未実施
-
+    &bpo_outcome::DRAFTER,
     // 2-5 商談の後のヨミ・次の期限・フォローの文
-
+    &meeting_followup::DRAFTER,
     // 2-6 申込書の準備
-
+    &order_prep::DRAFTER,
     // 2-7 引き継ぎ
-
+    &handover::DRAFTER,
     // 2-8 担当決定の知らせ
-
+    &cs_assigned::DRAFTER,
     // 2-9 掲載の状態
-
+    &listing_status::DRAFTER,
     // 2-10 応募者の報告
 
     // 2-11 定期の報告書
@@ -132,11 +148,11 @@ static ALL: &[&dyn Drafter] = &[
     // 2-12 継続の提案
 
     // 2-13 再契約の先
-
+    &winback::DRAFTER,
     // 3-3 目標の案
 
     // 3-5 掲載前の確認
-
+    &prepublish::DRAFTER,
     // 4-1 返った申込書
 
     // 4-2 1 次チェックの照合
@@ -148,14 +164,17 @@ static ALL: &[&dyn Drafter] = &[
     // 5-2 架電の順
 
     // 5-3 商談の下調べ
-
+    &meeting_prep::DRAFTER,
     // 5-4 1on1 の材料
 
+    // 3-4 議事の約束
+    &mtg_promise::DRAFTER,
     // 5-5 応募数の見込み
-
+    &listing_forecast::DRAFTER,
     // 5-6 リストの受け取り
 
     // 5-7 応募者への連絡
+    &applicant_first::DRAFTER,
 ];
 
 pub fn all() -> &'static [&'static dyn Drafter] {

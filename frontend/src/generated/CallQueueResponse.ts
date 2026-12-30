@@ -11,6 +11,7 @@ export type CallQueueResponse = { items: Array<CallQueueItem>, next_cursor: stri
  */
 total: number | null, 
 /**
- * HubSpot Search の 1 万件上限に達して、これより先を取れないとき true
+ * HubSpot Search の 1 万件上限に達して、これより先を取れないとき true。
+ * 点順 (`sort=contact_score_desc`) では、読む枠 (`CALL_RANK_WINDOW` 件) で止まり、枠の外に続きがあるときも true
  */
 truncated: boolean, scope: CallQueueScope, partial: CallQueuePartial, generated_at: string, };

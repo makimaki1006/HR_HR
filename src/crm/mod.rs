@@ -27,6 +27,7 @@ pub mod applicant_calendar;
 pub mod applicants;
 pub mod assoc_labels;
 pub mod call_queue;
+pub mod call_rank;
 pub mod caller_metrics;
 pub mod caller_metrics_month;
 pub mod clock;

@@ -3,6 +3,7 @@ import type { CallQueueCompany } from "./CallQueueCompany";
 import type { CallQueueContact } from "./CallQueueContact";
 import type { CallQueueDeepLinks } from "./CallQueueDeepLinks";
 import type { CallQueueStop } from "./CallQueueStop";
+import type { ContactScore } from "./ContactScore";
 import type { QueueExtraValue } from "./QueueExtraValue";
 
 export type CallQueueItem = { deal_id: string, deal_name: string | null, stage_id: string, 
@@ -22,4 +23,9 @@ phone_source: string | null, deep_links: CallQueueDeepLinks,
  * 詳細条件・項目での並べ替えに使った項目の値 (並べ替えの項目が先、最大 4)。
  * 使った項目が無いときは省く。値は HubSpot の文字列のまま (無い・空は null)
  */
-extra?: Array<QueueExtraValue>, };
+extra?: Array<QueueExtraValue>, 
+/**
+ * つながりやすさの点 (`sort=contact_score_desc` のときだけ付く。`call_rank.rs`)。
+ * 点と一緒に、枠の件数と寄せた先の件数を返す
+ */
+contact_score?: ContactScore, };

@@ -427,6 +427,8 @@ async fn main() {
     rust_dashboard::crm::apo_judge::spawn_worker(state.clone());
     // 応募の日付を管理用カレンダーに載せる (APPLICANT_CALENDAR_ENABLED=1 のときだけ。ADR-037)
     rust_dashboard::crm::applicant_calendar::spawn_worker(state.clone());
+    // 架電の点の作り直し (CALL_RANK_ENABLED=1 のときだけ。毎朝 7:00。読むだけで、点はプロセス内に持つ)
+    rust_dashboard::crm::call_rank::spawn_worker(state.clone());
     // 商談後メモの自動投稿 (GAS から移したもの。DEAL_NOTE_ENABLED=1 のときだけ。既定は読むだけ)
     rust_dashboard::deal_note::spawn_worker(state.clone());
     // 流れの見張り役 (FLOW_ENABLED=1 のときだけ。読むだけ)

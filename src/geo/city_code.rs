@@ -46,6 +46,11 @@ pub fn city_name_to_code(pref_name: &str, city_name: &str) -> Option<u32> {
         .copied()
 }
 
+/// 全国の市区町村名 (政令市の区は「横浜市鶴見区」の形)
+pub fn all_city_names() -> impl Iterator<Item = &'static str> {
+    map().keys().map(|(_, name)| name.as_str())
+}
+
 /// 都道府県名から、その都道府県の市区町村名と citycode を citycode 順に返す (ハローワーク DB が無いときの選択肢)
 pub fn cities_of(pref_name: &str) -> Vec<(String, u32)> {
     let Some(prefcode) = pref_name_to_code().get(pref_name).map(|c| c.to_string()) else {

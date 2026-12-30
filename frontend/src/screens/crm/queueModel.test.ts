@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_FILTERS, QUEUE_PAGE_SIZE, formatCount, queueCountText, dateValue, errorMessage, filtersKey, isValidDate, mergeItems, normalizeStages, parseFilters,
-  queueApiPath, scopeMatches, screenSearch, unauthorizedMessage, validateFilters, withPipeline,
+  queueApiPath, scopeMatches, screenSearch, sortsFor, unauthorizedMessage, validateFilters, withPipeline,
 } from './queueModel';
 import { DEFAULT_PIPELINE_ID, FIXTURE_PIPELINE_ID, LIVE_PIPELINES, eligibleStageIds, withLabels } from './queuePipelines';
 import type { QueueFilters } from './queueModel';
@@ -59,6 +59,23 @@ describe('URL <-> filters', () => {
     const path = queueApiPath(f({ stages: ['1095387442', '1095387445'], nextFrom: '2026-10-01', sort: 'next_call_asc' }), null);
     expect(path).toBe('/api/crm/call-queue?stage=1095387442&stage=1095387445&sort=next_call_asc&next_from=2026-10-01&limit=50');
     expect(queueApiPath(DEFAULT_FILTERS, 'abc.def')).toBe('/api/crm/call-queue?limit=50&cursor=abc.def');
+  });
+});
+
+describe('つながりやすさの点順 (作る順番 5-2)', () => {
+  it('選択肢に出るのはテスターと管理者のときだけ。URL からは読める', () => {
+    expect(sortsFor(DEFAULT_FILTERS).some(s => s.value === 'contact_score_desc')).toBe(false);
+    expect(sortsFor(DEFAULT_FILTERS, true).at(-1)).toEqual({ value: 'contact_score_desc', label: 'つながりやすさ順' });
+    // すべての取引のときは出さない
+    expect(sortsFor(f({ target: 'all' }), true).some(s => s.value === 'contact_score_desc')).toBe(false);
+    const ranked = f({ sort: 'contact_score_desc' });
+    expect(parseFilters('?sort=contact_score_desc').sort).toBe('contact_score_desc');
+    expect(screenSearch(ranked, 'live')).toBe('?sort=contact_score_desc');
+    expect(scopeMatches(makeResponse(ranked, []).scope, ranked)).toBe(true);
+  });
+  it('点がまだのときと、使えない人のときの文言', () => {
+    expect(errorMessage('score_not_ready', 503)).toContain('まだ用意できていません');
+    expect(unauthorizedMessage('score_sort_not_allowed', 403)).toContain('テスターと管理者');
   });
 });
 
