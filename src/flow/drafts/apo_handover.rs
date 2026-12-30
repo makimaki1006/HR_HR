@@ -37,8 +37,9 @@ pub static DRAFTER: ApoHandover = ApoHandover::new();
 
 /// 会議を作るスイッチ (既定 off。`button` まで。`auto` は開けない)
 pub static CREATE_ZOOM: Switch = Switch::button("FLOW_ZOOM_CREATE");
-/// 担当の書き込みのスイッチの名前 (値は読まない。常に off)
-pub const OWNER_SWITCH_NAME: &str = "FLOW_WRITE_OWNER";
+/// 取引の担当の書き込みのスイッチ。**開けられない** (環境変数に何を書いても off)。
+/// 案と理由を見せるだけで、人が HubSpot で直す
+pub static WRITE_OWNER: Switch = Switch::off_only("FLOW_WRITE_OWNER");
 
 /// 会議の長さ (分)
 pub static ZOOM_MINUTES: SettingSpec = SettingSpec {
@@ -91,14 +92,6 @@ const MAX_OWNER_PAGES: usize = 5;
 const COUNT_LIMIT: usize = 200;
 /// 宛先として読むコンタクトの件数の上限
 const MAX_CONTACTS: usize = 10;
-
-/// 担当の書き込みのスイッチ。**常に off** (環境変数を読まない)
-pub(crate) fn owner_write_switch(name: &str) -> FlowSwitch {
-    FlowSwitch {
-        name: name.to_string(),
-        mode: FlowSwitchMode::Off,
-    }
-}
 
 /// 担当の書き込みを HR_HR からしない理由 (画面に出す文)
 pub(crate) const OWNER_WRITE_REASON: &str = "HR_HR からは書きません。いまの HR_HR の決まりでは、\
@@ -264,12 +257,23 @@ pub(crate) async fn read_owners(hs: &HubSpotClient) -> Result<(Vec<OwnerRow>, bo
     Ok((out, true))
 }
 
+/// その日の商談の件数の状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DayCounts {
+    /// 数えて候補に添えた
+    Shown,
+    /// 数えようとしたが読めなかった
+    Unreadable,
+    /// 数えていない (この下書きでは数える対象の日が無い)
+    NotCounted,
+}
+
 /// 選んだ理由の文 (必ず付ける)。空いている枠は見ないことを明記する
-pub(crate) fn reason_text(basis: FsBasis, counts_shown: bool) -> String {
-    let counts = if counts_shown {
-        "その日の商談の件数は参考で添えていますが、件数では選んでいません。"
-    } else {
-        "その日の商談の件数は読めませんでした。"
+pub(crate) fn reason_text(basis: FsBasis, counts: DayCounts) -> String {
+    let counts = match counts {
+        DayCounts::Shown => "その日の商談の件数は参考で添えていますが、件数では選んでいません。",
+        DayCounts::Unreadable => "その日の商談の件数は読めませんでした。",
+        DayCounts::NotCounted => "その日の商談の件数は数えていません。",
     };
     match basis {
         FsBasis::Rule => format!(
@@ -401,13 +405,13 @@ pub(crate) async fn plan_fs(
     };
 
     // その日の商談の件数 (参考)。読めなければ警告だけ
-    let mut counts_shown = false;
+    let mut counts_note = DayCounts::NotCounted;
     if let Some(scope) = scope {
         if !candidates.is_empty() {
             let ids: Vec<String> = candidates.iter().map(|c| c.id.clone()).collect();
             match meetings_on(hs, &scope, &ids).await {
                 Ok((counts, cut)) => {
-                    counts_shown = true;
+                    counts_note = DayCounts::Shown;
                     for c in candidates.iter_mut() {
                         c.meetings = counts.get(&c.id).copied().or(Some(0));
                     }
@@ -417,17 +421,23 @@ pub(crate) async fn plan_fs(
                         ));
                     }
                 }
-                Err(_) => warnings.push(
-                    "その日の商談の件数は読めませんでした（候補の件数は空のままです）".to_string(),
-                ),
+                Err(_) => {
+                    counts_note = DayCounts::Unreadable;
+                    warnings.push(
+                        "その日の商談の件数は読めませんでした（候補の件数は空のままです）"
+                            .to_string(),
+                    )
+                }
             }
         }
     }
+    // 候補は名前の順に並べる (HubSpot の返す順のままにしない)
+    candidates.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
 
     Ok(FsPlan {
         chosen,
         basis,
-        reason: reason_text(basis, counts_shown),
+        reason: reason_text(basis, counts_note),
         candidates,
         warnings,
         owners: owners_map,
@@ -438,7 +448,7 @@ pub(crate) async fn plan_fs(
 pub(crate) fn candidates_text(plan: &FsPlan) -> String {
     let mut out = String::new();
     out.push_str(&plan.reason);
-    out.push_str("\n\n候補（五十音順に並んでいます。選ぶのは人です）:\n");
+    out.push_str("\n\n候補（名前順に並んでいます。選ぶのは人です）:\n");
     if plan.candidates.is_empty() {
         out.push_str("（候補がいません）\n");
     }
@@ -627,7 +637,7 @@ impl Drafter for ApoHandover {
                 warnings: owner_warnings,
                 would_write: owner_write,
                 sources: vec![source_deal.clone()],
-                switch: Some(owner_write_switch(OWNER_SWITCH_NAME)),
+                switch: Some(WRITE_OWNER.read()),
                 ..Default::default()
             };
 
@@ -1112,16 +1122,12 @@ mod tests {
     }
 
     #[test]
-    fn 担当の書き込みのスイッチは常にoff() {
-        // 環境変数を読まないので、何を入れても off
-        assert_eq!(
-            owner_write_switch(OWNER_SWITCH_NAME).mode,
-            FlowSwitchMode::Off
-        );
-        assert_eq!(
-            owner_write_switch("FLOW_REASSIGN_FS").mode,
-            FlowSwitchMode::Off
-        );
+    fn 担当の書き込みのスイッチは開かない() {
+        // 環境変数に何を書いても off (取引の担当は HR_HR から書かない)
+        assert_eq!(WRITE_OWNER.mode_from(None), FlowSwitchMode::Off);
+        assert_eq!(WRITE_OWNER.mode_from(Some("off")), FlowSwitchMode::Off);
+        assert_eq!(WRITE_OWNER.mode_from(Some("button")), FlowSwitchMode::Off);
+        assert_eq!(WRITE_OWNER.mode_from(Some("auto")), FlowSwitchMode::Off);
         assert_eq!(CREATE_ZOOM.mode_from(None), FlowSwitchMode::Off);
         assert_eq!(CREATE_ZOOM.mode_from(Some("off")), FlowSwitchMode::Off);
         assert_eq!(
@@ -1134,12 +1140,13 @@ mod tests {
 
     #[test]
     fn 理由の文は空いている枠を見ていないと書く() {
-        let rule = reason_text(FsBasis::Rule, true);
+        let rule = reason_text(FsBasis::Rule, DayCounts::Shown);
         assert!(rule.contains("決まり"), "{rule}");
         assert!(rule.contains("空いている枠は見ていません"), "{rule}");
-        let none = reason_text(FsBasis::CandidatesOnly, false);
+        let none = reason_text(FsBasis::CandidatesOnly, DayCounts::NotCounted);
         assert!(none.contains("1 人には決めていません"), "{none}");
         assert!(none.contains("空いている枠は見ていません"), "{none}");
+        assert!(none.contains("数えていません"), "{none}");
     }
 
     /// 理由の文が合っていること (取引担当の書き込みは「案件差戻」へ移すときだけ)

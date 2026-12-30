@@ -17,8 +17,9 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use serde_json::Value;
 
-use super::apo_handover::{candidates_text, owner_write_switch, plan_fs, OWNER_WRITE_REASON};
+use super::apo_handover::{candidates_text, plan_fs, OWNER_WRITE_REASON};
 use super::settings::{SettingSpec, FS_ASSIGN};
+use super::switch::Switch;
 use super::*;
 use crate::crm::queue_pipelines::{find_pipeline, StageRule};
 use crate::flow::detect::parse_hubspot_time;
@@ -29,6 +30,8 @@ pub static DRAFTER: Winback = Winback;
 
 /// 担当の書き込みのスイッチの名前 (値は読まない。常に off)
 pub const REASSIGN_SWITCH_NAME: &str = "FLOW_REASSIGN_FS";
+/// 取引の担当の書き込みのスイッチ。**開けられない** (案を見せるだけ。人が HubSpot で直す)
+pub static REASSIGN_FS: Switch = Switch::off_only(REASSIGN_SWITCH_NAME);
 
 /// 取引から読む項目
 const DEAL_PROPS: &[&str] = &[
@@ -392,7 +395,7 @@ impl Drafter for Winback {
                 warnings: owner_warnings,
                 would_write: owner_write,
                 sources: vec![source_deal],
-                switch: Some(owner_write_switch(REASSIGN_SWITCH_NAME)),
+                switch: Some(REASSIGN_FS.read()),
                 ..Default::default()
             };
 
