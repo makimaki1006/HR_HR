@@ -541,6 +541,16 @@ pub fn purge_old_activity(audit: &AuditDb) -> Result<(), String> {
         "DELETE FROM notice_dm_sends WHERE day < ?1 AND recipient <> '#switch'",
         &[&cutoff],
     )?;
+    audit
+        .turso()
+        .execute("DELETE FROM flow_actions WHERE updated_at < ?1", &[&cutoff])?;
+    let marks_cutoff = (chrono::Utc::now()
+        - chrono::Duration::days(crate::flow::worker::MARK_KEEP_DAYS))
+    .to_rfc3339();
+    audit.turso().execute(
+        "DELETE FROM flow_task_marks WHERE marked_at < ?1",
+        &[&marks_cutoff],
+    )?;
     crate::crm::email::tracking::purge_old_tracking(audit.turso(), cutoff_at.timestamp_millis())?;
     tracing::info!(cutoff = %cutoff, "purged activity/sessions/email tracking older than 1 year");
     Ok(())

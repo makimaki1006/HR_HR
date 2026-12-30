@@ -880,6 +880,9 @@ pub fn match_deposits(
                 ids.extend(pool.iter().take(5).map(|(i, _)| *i));
             }
         }
+        ids.extend(paid_with_other_company(
+            ri, &pool, &others, &floating, &results, &recs, settings,
+        ));
         ids.sort_unstable();
         ids.dedup();
         for i in ids {
@@ -931,6 +934,81 @@ fn may_be_from(dep: &Dep, ri: usize, recs: &[Rec], th_candidate: f64) -> bool {
         || linked(dep, r)
         || best_similarity(&dep.keys, &r.keys) >= th_candidate
         || !recs.iter().any(|o| same_company(&dep.exact, &o.exact))
+}
+
+/// ほかの会社の名義で、その会社の請求とまとめて払われたかもしれない入金 (親会社・グループ会社の一括払い)。
+/// 名義の会社の候補がある、まだ決まっていない入金だけを見る
+fn paid_with_other_company(
+    ri: usize,
+    pool: &[(usize, Yen)],
+    others: &[Yen],
+    floating: &[(usize, Yen)],
+    results: &[MatchResult],
+    recs: &[Rec],
+    settings: &MatchSettings,
+) -> Vec<usize> {
+    let r = &recs[ri];
+    let target = r.src.amount - r.src.paid;
+    let fee = settings.fee_tolerance.max(0);
+    let floats: Vec<(usize, Yen)> = pool
+        .iter()
+        .copied()
+        .filter(|x| floating.contains(x))
+        .collect();
+    // 入金 `i` の候補の会社 (この請求の会社を除く) の請求
+    let theirs = |i: usize| -> BTreeSet<usize> {
+        (0..recs.len())
+            .filter(|&o| !same_company(&recs[o].exact, &r.exact))
+            .filter(|&o| {
+                results[i].candidates.iter().any(|c| {
+                    recs.iter().any(|k| {
+                        k.src.deal_id == c.deal_id && same_company(&k.exact, &recs[o].exact)
+                    })
+                })
+            })
+            .collect()
+    };
+    let owed = |s: &BTreeSet<usize>| -> Vec<Yen> {
+        s.iter()
+            .map(|&o| recs[o].src.amount - recs[o].src.paid)
+            .collect()
+    };
+    let mut ids = Vec::new();
+    // 足し合わせると、この請求と候補の会社の請求の合計になる
+    let all: BTreeSet<usize> = floats.iter().flat_map(|(i, _)| theirs(*i)).collect();
+    if !all.is_empty() {
+        let room = floats.iter().map(|(_, a)| a).sum::<Yen>() + fee * floats.len() as Yen - target;
+        let mut with = others.to_vec();
+        with.extend(owed(&all));
+        // 足すだけで入金を超える請求は、一緒には払えない
+        with.retain(|o| *o <= room);
+        match could_pay(target, &floats, &with, fee, settings.search_budget) {
+            CouldPay::No => {}
+            CouldPay::Yes(found) => ids.extend(found),
+            CouldPay::TooMany => ids.extend(floats.iter().take(5).map(|(i, _)| *i)),
+        }
+    }
+    // 候補の会社の請求だけでは説明できない余りがあり、その中にこの請求が入る (3 社分をまとめたときなど)
+    for (i, amount) in &floats {
+        let owed = owed(&theirs(*i));
+        let Some(least) = owed.iter().min() else {
+            continue;
+        };
+        let explained = || {
+            (0..owed.len()).any(|k| {
+                let one = [(*i, *amount)];
+                let budget = settings.search_budget;
+                matches!(
+                    could_pay(owed[k], &one, &owed[k + 1..], fee, budget),
+                    CouldPay::Yes(_)
+                )
+            })
+        };
+        if target + least <= amount + fee && !explained() {
+            ids.push(*i);
+        }
+    }
+    ids
 }
 
 /// 入金の足し合わせが請求の額になるか
@@ -2677,6 +2755,46 @@ mod tests {
     }
 
     #[test]
+    fn 別の会社の名義でまとめて払った分には催促しない() {
+        let sora = |id: &str, amount| rec(id, SORA, SORA_KANA, amount);
+        let hana = |id: &str, amount| rec(id, "株式会社ハナミチ", "ハナミチ", amount);
+        let paid = |id: &str, amount| dep(id, day(2026, 12, 1), amount, "ユ）テストソラ");
+        // ソラの名義で、ソラとハナミチの 2 社分 (手数料を引いた形・同じ額どうしも)
+        for (s, h, amount) in [
+            (110_000, 330_000, 440_000),
+            (110_000, 330_000, 439_560),
+            (330_000, 330_000, 660_000),
+        ] {
+            let recs = [sora("s", s), hana("h", h)];
+            assert!(
+                reminded(&[paid("d1", amount)], &recs).is_empty(),
+                "{amount}"
+            );
+        }
+        // 2 回に分けて払っても同じ
+        let recs = [sora("s", 110_000), hana("h", 330_000)];
+        assert!(reminded(&[paid("d1", 200_000), paid("d2", 240_000)], &recs).is_empty());
+        // 3 社分
+        let recs = [
+            sora("s", 110_000),
+            hana("h", 330_000),
+            rec("m", MIDORI, MIDORI_KANA, 220_000),
+        ];
+        assert!(reminded(&[paid("d1", 660_000)], &recs).is_empty());
+        // ソラの払い過ぎの余りにハナミチの請求が入らなければ、ハナミチの分は払われていない
+        let recs = [sora("s", 110_000), hana("h", 330_000)];
+        assert_eq!(reminded(&[paid("d1", 150_000)], &recs), ["h"]);
+        // ソラの請求どうしのまとめ払いで説明できるときも、ハナミチには出す
+        let recs = [
+            sora("s1", 110_000),
+            sora("s2", 220_000),
+            sora("s3", 330_000),
+            hana("h", 70_000),
+        ];
+        assert_eq!(reminded(&[paid("d1", 330_000)], &recs), ["h"]);
+    }
+
+    #[test]
     fn 数えきれないときは催促しない() {
         let recs = vec![rec("1", MIDORI, MIDORI_KANA, 999_999_999)];
         let deps: Vec<Deposit> = (0..40)
@@ -2713,6 +2831,8 @@ mod tests {
         let mut shown = 0;
         for round in 0..3_000 {
             let (mut recs, mut deps, mut paid) = (vec![], vec![], vec![]);
+            // 会社ごとの、払っていない請求の 1 件目 (番号, 額, 名義)
+            let mut open: Vec<(String, Yen, &str)> = vec![];
             for (c, (company, kana, payer)) in names.iter().enumerate().take(1 + next(3)) {
                 let amounts: Vec<Yen> = (0..1 + next(3))
                     .map(|_| 55_000 * (1 + next(6)) as Yen)
@@ -2734,7 +2854,12 @@ mod tests {
                     let fee = [0, 440, 880][next(3)];
                     match next(4) {
                         // 払っていない
-                        0 => {}
+                        0 => {
+                            let id = format!("{c}{k}");
+                            if !open.iter().any(|o| o.2 == names[c].2) {
+                                open.push((id, amounts[k], names[c].2));
+                            }
+                        }
                         1 => {
                             pay(amounts[k] - fee);
                             paid.push(format!("{c}{k}"));
@@ -2759,6 +2884,23 @@ mod tests {
                     }
                     k += 1;
                 }
+            }
+            // 残った会社の分を、1 社の名義でまとめて払う。合計が、名義の会社の請求 (か、その足し算) と
+            // 同じ額になる形は作らない (名義も額も合うので、その請求の入金と見分けられない)
+            let full = open.iter().map(|o| o.1).sum::<Yen>();
+            let own_sum = open.first().is_some_and(|o| {
+                recs.iter()
+                    .filter(|r| r.deal_id[..1] == o.0[..1])
+                    .fold(vec![0], |sums: Vec<Yen>, r| {
+                        let more: Vec<Yen> = sums.iter().map(|s| s + r.amount).collect();
+                        [sums, more].concat()
+                    })
+                    .contains(&full)
+            });
+            if open.len() >= 2 && !own_sum && next(2) == 0 {
+                let total = full - [0, 440][next(2)];
+                deps.push(dep("x", day(2026, 12, 2), total, open[0].2));
+                paid.extend(open.into_iter().map(|o| o.0));
             }
             let out = reminded(&deps, &recs);
             shown += out.len();

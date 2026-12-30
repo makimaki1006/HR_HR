@@ -1,0 +1,179 @@
+/* リストの受け取りと配る案 (/app/list-intake)。色は案件管理と同じ系統の濃紺と灰。 */
+
+.li-screen {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 24px 16px 64px;
+  color: #1f2937;
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+.li-screen h1 {
+  font-size: 20px;
+  font-weight: 700;
+  margin: 0 0 8px;
+}
+
+.li-screen h2 {
+  font-size: 16px;
+  font-weight: 700;
+  margin: 24px 0 8px;
+}
+
+.li-note {
+  color: #4b5563;
+  margin: 0 0 12px;
+}
+
+.li-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: flex-start;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  padding: 16px;
+  background: #fff;
+}
+
+.li-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.li-check {
+  width: 100%;
+  border: 1px dashed #d1d5db;
+  border-radius: 6px;
+  padding: 8px 12px;
+  background: #f9fafb;
+}
+
+.li-check textarea {
+  width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+.li-screen button {
+  border: 1px solid #1e3a5f;
+  background: #1e3a5f;
+  color: #fff;
+  border-radius: 6px;
+  padding: 6px 14px;
+  cursor: pointer;
+}
+
+.li-screen button:disabled {
+  background: #9ca3af;
+  border-color: #9ca3af;
+  cursor: not-allowed;
+}
+
+.li-error {
+  margin-top: 16px;
+  border: 1px solid #b91c1c;
+  background: #fef2f2;
+  color: #7f1d1d;
+  border-radius: 6px;
+  padding: 8px 12px;
+}
+
+.li-warning {
+  margin: 12px 0;
+  border: 1px solid #b45309;
+  background: #fffbeb;
+  color: #78350f;
+  border-radius: 6px;
+  padding: 8px 12px;
+}
+
+.li-counts,
+.li-problems,
+.li-assignees {
+  margin: 8px 0;
+  padding-left: 20px;
+}
+
+.li-filters {
+  display: flex;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.li-filters button {
+  background: #fff;
+  color: #1e3a5f;
+}
+
+.li-filters button[aria-pressed="true"] {
+  background: #1e3a5f;
+  color: #fff;
+}
+
+.li-table-wrap {
+  overflow-x: auto;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+}
+
+.li-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: #fff;
+}
+
+.li-table th,
+.li-table td {
+  border-bottom: 1px solid #e5e7eb;
+  padding: 8px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.li-table th {
+  background: #f3f4f6;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.li-num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.li-bucket {
+  display: inline-block;
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 12px;
+  white-space: nowrap;
+  border: 1px solid #d1d5db;
+}
+
+/* 色だけに頼らない: 区分は文字でも出す。 */
+.li-bucket-new {
+  border-color: #166534;
+  color: #14532d;
+  background: #f0fdf4;
+}
+
+.li-bucket-existing {
+  border-color: #1e3a5f;
+  color: #1e3a5f;
+  background: #eff6ff;
+}
+
+.li-bucket-needs_review {
+  border-color: #b45309;
+  color: #78350f;
+  background: #fffbeb;
+}
+
+.li-reasons,
+.li-matched {
+  margin: 0;
+  padding-left: 16px;
+}
