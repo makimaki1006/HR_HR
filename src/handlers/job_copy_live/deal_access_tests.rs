@@ -115,3 +115,29 @@ async fn an_undecidable_owner_is_not_let_in() {
         DealAccess::Limited
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consultant_is_someone_with_a_running_contract() {
+    let owners = [
+        ("11", "見本 花子", "hanako@example.test"),
+        ("12", "見本 太郎", "taro@example.test"),
+    ];
+    let view = view_of(&owners, "11").await;
+    let mut snapshot = view.snapshot.as_deref().unwrap().clone();
+    let now = view.read_at.unwrap();
+    assert_eq!(consults(&snapshot, now, "Hanako@example.test"), Some(true));
+    assert_eq!(consults(&snapshot, now, "taro@example.test"), Some(false));
+    // まだ全件を読めていない・古すぎるときは、担当でないとは言わない。
+    let old = Instant::now().checked_sub(MAX_AGE).unwrap();
+    assert_eq!(consults(&snapshot, old, "taro@example.test"), None);
+    snapshot.complete = false;
+    assert_eq!(consults(&snapshot, now, "taro@example.test"), None);
+    snapshot.complete = true;
+    // 終わった契約だけの人は数えない。
+    let deal = snapshot.deals.get_mut(DEAL).unwrap();
+    deal.record.properties.insert(
+        "dealstage".into(),
+        Some(owner_todo::ENDED_STAGES[0].to_string()),
+    );
+    assert_eq!(consults(&snapshot, now, "hanako@example.test"), Some(false));
+}

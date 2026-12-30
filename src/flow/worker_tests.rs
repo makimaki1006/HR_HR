@@ -1011,17 +1011,24 @@ async fn 注意書きは本人の仕事の種類の分だけ返す() {
         "{all}"
     );
 
-    // 架電の行を持つ人: 架電の注意だけ。コンサル担当・ほかの役割の注意は出さない
+    // 架電の行を持つ人: 架電の注意は出し、ほかの役割の注意は出さない。
+    // コンサル担当かをまだ確かめられない (試験では案件管理の控えが無い) 間は、コンサル担当の注意も隠さない
     flow.set_tasks_for_test(vec![count_row("J11:owner:101", "J11", TESTER)]);
     let mine = problems(TESTER).await;
     assert!(mine.contains(sales), "{mine}");
-    assert!(!mine.contains(cs) && !mine.contains(head), "{mine}");
+    assert!(mine.contains(cs) && !mine.contains(head), "{mine}");
 
     // コンサルの行を持つ人
     flow.set_tasks_for_test(vec![count_row("J22:9:1", "J22", TESTER)]);
     let mine = problems(TESTER).await;
     assert!(mine.contains(cs), "{mine}");
     assert!(!mine.contains(sales) && !mine.contains(head), "{mine}");
+
+    // その行を「済み」にして出す行が 0 件になったら、取引の担当の注意も返す
+    flow.mark_done_local("J22:9:1");
+    let mine = problems(TESTER).await;
+    assert!(mine.contains(cs) && mine.contains(sales), "{mine}");
+    assert!(!mine.contains(head), "{mine}");
 
     // 行も役割も無い人は仕事の種類が分からないので、役割だけの決まりのほかは出す
     flow.set_tasks_for_test(vec![]);
@@ -1039,17 +1046,18 @@ async fn 役割を持つ人は自分の行が無くても読めていない決�
     flow.run_cycle(&client, None, at(NOW), "1234").await;
     let mut cfg = config();
     cfg.roles.insert("ユニット長:第1".into(), TESTER.into());
-    let concerns = |mine: Vec<crate::flow::FlowTask>| {
+    let concerns = |mine: Vec<crate::flow::FlowTask>, consultant: Option<bool>| {
         let mine: Vec<&crate::flow::FlowTask> = mine.iter().collect();
         super::routes::concerns(
             "「7 日応募が無い」: まだ確かめていません",
             &cfg,
             &mine,
             TESTER,
+            consultant,
         )
     };
     // コンサル担当の行がたまたま 0 件
-    assert!(concerns(vec![]));
+    assert!(concerns(vec![], Some(false)));
     // 役割だけで担当が決まる行しか無いとき (項目が 1 つも分からない)
     let role_only = cfg
         .rules
@@ -1061,9 +1069,16 @@ async fn 役割を持つ人は自分の行が無くても読めていない決�
                     .all(|a| matches!(a, super::rules::Assignee::Role(_)))
         })
         .expect("役割だけの決まり");
-    assert!(concerns(vec![count_row("role:1", &role_only.id, TESTER)]));
-    // 架電の行を持つ人には、今までどおり出さない
-    assert!(!concerns(vec![count_row("J11:owner:101", "J11", TESTER)]));
+    assert!(concerns(
+        vec![count_row("role:1", &role_only.id, TESTER)],
+        Some(false)
+    ));
+    // 架電の行だけを持ち、コンサル担当でないと分かっている人には、今までどおり出さない
+    let sales = || vec![count_row("J11:owner:101", "J11", TESTER)];
+    assert!(!concerns(sales(), Some(false)));
+    // 両方の仕事を持つ人と、コンサル担当かまだ分からない人には出す
+    assert!(concerns(sales(), Some(true)));
+    assert!(concerns(sales(), None));
 }
 
 #[tokio::test]

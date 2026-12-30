@@ -318,6 +318,30 @@ describe("API を読む", () => {
     expect(screen.queryByText("いま、やることはありません（0 件）。")).toBeNull();
   });
 
+  it("内容が古いときの 0 件は、いつの時点かを書き、「いま」と言わない", async () => {
+    setUrl("");
+    const old = { ...buildEmptyResponse(), as_of: "2027-01-03T18:00:00+09:00", stale: true };
+    const zero = () => document.querySelector(".flow-zero")?.textContent;
+    let body: object = old;
+    installFetch(() => jsonResponse(body));
+    const first = render(<FlowScreen />);
+    await waitFor(() => {
+      expect(zero()).toBe(
+        "2027/01/03 18:00 の時点では、やることはありません（0 件）。そのあとに増えた分は、まだ確かめていません。",
+      );
+    });
+    first.unmount();
+    // 確かめられていないものもあるとき
+    body = { ...old, unread_rules: 1 };
+    const second = render(<FlowScreen />);
+    await waitFor(() => { expect(zero()).toContain("（1 種類）。2027/01/03 18:00 の時点では、出せるやることは 0 件"); });
+    second.unmount();
+    // 前から残っているものだけのとき
+    body = { ...old, carried: [{ ...buildFixtureResponse().tasks[0], key: "J04:owner:1:before" }] };
+    render(<FlowScreen />);
+    await waitFor(() => { expect(zero()).toContain("2027/01/03 18:00 の時点では、新しく始まったやることは 0 件"); });
+  });
+
   it("やること 0 件は「読めなかった」と別に出す", async () => {
     setUrl("");
     installFetch(() => jsonResponse(buildEmptyResponse()));
