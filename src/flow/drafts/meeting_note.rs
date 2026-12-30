@@ -110,6 +110,7 @@ impl MeetingNote {
             url: url.clone(),
             quote: self.header.clone(),
             at: Some(self.at_text.clone()),
+            ..Default::default()
         }];
         for key in keys {
             let Some(f) = self.fields.get(key) else {
@@ -127,6 +128,7 @@ impl MeetingNote {
                 url: url.clone(),
                 quote: Some(clip(&quote, 200)),
                 at: Some(self.at_text.clone()),
+                ..Default::default()
             });
         }
         out
@@ -149,8 +151,13 @@ pub struct NoteRead {
 // 読み取り
 // ---------------------------------------------------------------------------
 
-/// 取引のメモから商談メモを読む。**HubSpot が読めなくても失敗にしない** (「読めなかった」として返す)。
+/// 取引の一番新しい商談メモを読む。**HubSpot が読めなくても失敗にしない** (「読めなかった」として返す)。
 pub async fn read(ctx: &DraftCtx, deal_id: &str) -> NoteRead {
+    read_of(ctx, deal_id, None).await
+}
+
+/// `held` (商談日) があれば、その日の商談のメモだけを使う (前の商談のメモを今回の材料にしない)。
+pub async fn read_of(ctx: &DraftCtx, deal_id: &str, held: Option<NaiveDate>) -> NoteRead {
     let mut out = NoteRead::default();
     let hs = match ctx.hubspot() {
         Ok(hs) => hs,
@@ -206,6 +213,21 @@ pub async fn read(ctx: &DraftCtx, deal_id: &str) -> NoteRead {
     }
     // 新しい順 (日時が読めないものは後ろ)
     memos.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.note_id.cmp(&a.note_id)));
+    if let Some(day) = held {
+        let newest = memos[0].meeting_at;
+        memos.retain(|m| m.meeting_at == Some(day));
+        if memos.is_empty() {
+            out.warnings.push(match newest {
+                Some(d) => format!(
+                    "この商談（{day}）のメモはありません。ほかの商談のメモ（一番新しいものは {d}）はありますが、使っていません"
+                ),
+                None => format!(
+                    "この商談（{day}）のメモはありません。商談日の分からないメモはありますが、使っていません"
+                ),
+            });
+            return out;
+        }
+    }
     if memos.len() > 1 {
         let list: Vec<String> = memos
             .iter()
@@ -439,7 +461,10 @@ fn from_lines(lines: &[String]) -> Option<Parsed> {
             current = None;
             continue;
         }
-        if let Some((key, label, kind, rest)) = match_label(line) {
+        // 同じ項目の 2 回目は、箇条書きの中の「人数：2名」などなので、いまの項目の続きとして読む
+        if let Some((key, label, kind, rest)) =
+            match_label(line).filter(|(key, ..)| !fields.contains_key(key))
+        {
             let mut f = NoteField {
                 key,
                 label,
@@ -611,114 +636,164 @@ static ABS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(\d{4})\s*[年/-]\s*(\d{1,2})\s*[月/-]\s*(\d{1,2})\s*日?").unwrap()
 });
 static MD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日").unwrap());
-static MD_SLASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d{1,2})/(\d{1,2})").unwrap());
+    LazyLock::new(|| Regex::new(r"(来年\s*の?\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日").unwrap());
+static MD_SLASH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(来年\s*の?\s*)?(\d{1,2})/(\d{1,2})").unwrap());
 static M_EDGE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(\d{1,2})\s*月\s*(末|月初|頭|始め)").unwrap());
-static REL_DAY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(今日|本日|当日|明後日|明日)").unwrap());
-static WEEKDAY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(再来週|来週|翌週|次の週|今週)?\s*(月|火|水|木|金|土|日)\s*曜\s*日?").unwrap()
-});
-static MONTH_WORD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(来月|翌月|今月|\d{1,2}\s*月)").unwrap());
+    LazyLock::new(|| Regex::new(r"(来年\s*の?\s*)?(\d{1,2})\s*月\s*(末|月初|頭|始め)").unwrap());
 static MONTH_DAY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(来月|翌月|今月)\s*(\d{1,2})\s*日").unwrap());
+    LazyLock::new(|| Regex::new(r"(再来月|来月|翌月|今月)\s*の?\s*(\d{1,2})\s*日").unwrap());
 static MONTH_EDGE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(来月|翌月|今月)\s*(末|月初|頭|始め)").unwrap());
+    LazyLock::new(|| Regex::new(r"(再来月|来月|翌月|今月)\s*の?\s*(末|月初|頭|始め)").unwrap());
+static WEEKDAY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:(再来週|さ来週|来々週|来週|翌週|次週|次の週|今週)\s*の?\s*)?(月|火|水|木|金|土|日)\s*曜\s*日?",
+    )
+    .unwrap()
+});
 static HALF_YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"半年\s*(後|以内|まで)").unwrap());
 static OFFSET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(\d{1,3})\s*(日|週間|か月|ヶ月|カ月|ケ月|箇月|年)\s*(後|以内|まで)").unwrap()
+    Regex::new(r"(\d{1,3})\s*(日|週間|か月|ヶ月|カ月|ケ月|箇月|年)\s*(後|以内)").unwrap()
+});
+static REL_DAY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(今日|本日|当日|明後日|明日)").unwrap());
+/// 月の書かれていない「5日」(「5日間」「3日前」などは除く)
+static BARE_DAY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\d{1,2}\s*日(?:\s*(間|前|目|ほど|程))?").unwrap());
+static MONTH_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(再来月|来月|翌月|今月|\d{1,2}\s*月)").unwrap());
+/// 時刻 (「10時〜11時」「14:00以降」など)。日付の幅と取り違えないように先に外す
+static TIME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:\d{1,2}\s*[~〜]\s*)?\d{1,2}(?::\d{2}|\s*時(?:半|\s*\d{1,2}\s*分)?)(?:\s*(?:~|〜|-|から|より|以降|以後|頃|ごろ|まで|くらい|ぐらい|前後|あたり|か))*",
+    )
+    .unwrap()
+});
+/// 日付のすぐ後ろにあると、1 日に決まらない言葉
+static VAGUE_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*(?:\([^)]{0,8}\))?\s*(?:の\s*)?(週|以降|以後|から|より|~|〜|あたり|辺り|頃|ごろ|前後|くらい|ぐらい|か|または|もしくは)",
+    )
+    .unwrap()
 });
 
-/// メモに書かれた日付の文を、基準の日 (`base_label` は「商談日 2026-12-09」など) から数えて日付に直す。
-/// 1 つに決まらない文は直さない (原文のまま出す)。
-pub fn resolve_when(raw: &str, base: NaiveDate, base_label: &str) -> When {
-    let s: String = raw.nfkc().collect();
-    let s = s.trim();
-    if s.is_empty() {
-        return When {
-            date: None,
-            how: "メモに日付の文がありません".into(),
-        };
+/// 文の中で見つかった日付 1 つ
+struct Hit {
+    /// 文の中の位置 (バイト)
+    start: usize,
+    end: usize,
+    date: NaiveDate,
+    how: String,
+    kind: HitKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HitKind {
+    Day,
+    /// 週の書かれていない曜日 (「12月17日 木曜」の「木曜」も)
+    Weekday(Weekday),
+    /// 今日・本日・当日
+    Today,
+}
+
+/// 見つけた所を同じ長さの印で埋める (位置を変えずに、後の決まりが読み直さないように)
+fn blank(text: &mut String, start: usize, end: usize) {
+    text.replace_range(start..end, &"\u{1}".repeat(end - start));
+}
+
+fn scan(
+    re: &Regex,
+    text: &mut String,
+    hits: &mut Vec<Hit>,
+    read: impl Fn(&regex::Captures) -> Option<(NaiveDate, String, HitKind)>,
+) {
+    let before = text.clone();
+    for c in re.captures_iter(&before) {
+        let m = c.get(0).expect("全体");
+        if let Some((date, how, kind)) = read(&c) {
+            hits.push(Hit {
+                start: m.start(),
+                end: m.end(),
+                date,
+                how: format!("{how}{date}（{}）", weekday_ja(date)),
+                kind,
+            });
+        }
+        blank(text, m.start(), m.end());
     }
-    let done = |date: NaiveDate, how: String| When {
-        date: Some(date),
-        how,
+}
+
+/// 文の中の日付を全部拾う。返り値は (見つかった日付, 拾った所を埋めた残りの文)
+fn find_dates(s: &str, base: NaiveDate, base_label: &str) -> (Vec<Hit>, String) {
+    let mut text = s.to_string();
+    for m in TIME.find_iter(s) {
+        blank(&mut text, m.start(), m.end());
+    }
+    let mut hits = Vec::new();
+    let num = |c: &regex::Captures, i: usize| c.get(i).and_then(|m| m.as_str().parse::<u32>().ok());
+    let day = |date: Option<NaiveDate>, how: String| Some((date?, how, HitKind::Day));
+    let counted = |c: &regex::Captures| format!("「{}」＝ {base_label} から数えて ", c[0].trim());
+    let next_year = |c: &regex::Captures| c.get(1).is_some();
+    let filled = |c: &regex::Captures, what: &str| {
+        if next_year(c) {
+            counted(c)
+        } else {
+            format!("{what}だけなので、{base_label} 以降でいちばん近い年を補って ")
+        }
     };
-    if let Some(c) = ABS.captures(s) {
-        let y = c[1].parse().ok();
-        let m = c[2].parse().ok();
-        let d = c[3].parse().ok();
-        if let Some(date) = y
-            .zip(m)
-            .zip(d)
-            .and_then(|((y, m), d)| NaiveDate::from_ymd_opt(y, m, d))
-        {
-            return done(
-                date,
-                format!("メモに書かれた日付 {}（{}）", date, weekday_ja(date)),
-            );
-        }
-    }
+    let month_of = |word: &str| {
+        first_of_month(match word {
+            "今月" => base,
+            "再来月" => add_months(base, 2),
+            _ => add_months(base, 1),
+        })
+    };
+
+    scan(&ABS, &mut text, &mut hits, |c| {
+        let year = c[1].parse().ok()?;
+        day(
+            NaiveDate::from_ymd_opt(year, num(c, 2)?, num(c, 3)?),
+            "メモに書かれた日付 ".into(),
+        )
+    });
     for re in [&MD, &MD_SLASH] {
-        if let Some(c) = re.captures(s) {
-            let m = c[1].parse().ok();
-            let d = c[2].parse().ok();
-            if let Some(date) = m.zip(d).and_then(|(m, d)| infer_year(base, m, d)) {
-                return done(
-                    date,
-                    format!(
-                        "月日だけなので、{base_label} 以降でいちばん近い年を補って {}（{}）",
-                        date,
-                        weekday_ja(date)
-                    ),
-                );
-            }
-        }
+        scan(re, &mut text, &mut hits, |c| {
+            let (m, d) = (num(c, 2)?, num(c, 3)?);
+            let date = if next_year(c) {
+                NaiveDate::from_ymd_opt(base.year() + 1, m, d)
+            } else {
+                infer_year(base, m, d)
+            };
+            day(date, filled(c, "月日"))
+        });
     }
-    if let Some(c) = M_EDGE.captures(s) {
-        if let Some(m) = c[1].parse::<u32>().ok().filter(|m| (1..=12).contains(m)) {
-            if let Some(year) = infer_month(base, m) {
-                let date = if &c[2] == "末" {
-                    last_day_of(year, m)
-                } else {
-                    NaiveDate::from_ymd_opt(year, m, 1)
-                };
-                if let Some(date) = date {
-                    return done(
-                        date,
-                        format!(
-                            "月だけなので、{base_label} 以降でいちばん近い年を補って {}（{}）",
-                            date,
-                            weekday_ja(date)
-                        ),
-                    );
-                }
-            }
-        }
-    }
-    if let Some(c) = REL_DAY.captures(s) {
-        let days = match &c[1] {
-            "明日" => 1,
-            "明後日" => 2,
-            _ => 0,
+    scan(&M_EDGE, &mut text, &mut hits, |c| {
+        let m = num(c, 2)?;
+        let year = if next_year(c) {
+            base.year() + 1
+        } else {
+            infer_month(base, m)?
         };
-        let date = base + Duration::days(days);
-        return done(
-            date,
-            format!(
-                "「{}」＝ {base_label} から数えて {}（{}）",
-                &c[1],
-                date,
-                weekday_ja(date)
-            ),
-        );
-    }
-    // 「来月の火曜」のように月と曜日が混ざるときは特定できない
-    let month_word = MONTH_WORD.is_match(s);
-    if let Some(c) = WEEKDAY.captures(s) {
-        let prefix = c.get(1).map(|m| m.as_str()).unwrap_or("");
+        let date = if &c[3] == "末" {
+            last_day_of(year, m)
+        } else {
+            NaiveDate::from_ymd_opt(year, m, 1)
+        };
+        day(date, filled(c, "月"))
+    });
+    scan(&MONTH_DAY, &mut text, &mut hits, |c| {
+        day(month_of(&c[1]).with_day(num(c, 2)?), counted(c))
+    });
+    scan(&MONTH_EDGE, &mut text, &mut hits, |c| {
+        let first = month_of(&c[1]);
+        let date = if &c[2] == "末" {
+            last_day_of(first.year(), first.month())
+        } else {
+            Some(first)
+        };
+        day(date, counted(c))
+    });
+    scan(&WEEKDAY, &mut text, &mut hits, |c| {
         let wd = match &c[2] {
             "月" => Weekday::Mon,
             "火" => Weekday::Tue,
@@ -728,130 +803,125 @@ pub fn resolve_when(raw: &str, base: NaiveDate, base_label: &str) -> When {
             "土" => Weekday::Sat,
             _ => Weekday::Sun,
         };
-        if !(prefix.is_empty() && month_word) {
-            let hit = c[0].trim();
-            let date = if prefix.is_empty() {
-                let base_idx = base.weekday().num_days_from_monday() as i64;
-                let wd_idx = wd.num_days_from_monday() as i64;
-                let mut diff = (wd_idx - base_idx).rem_euclid(7);
-                if diff == 0 {
-                    diff = 7;
-                }
-                base + Duration::days(diff)
-            } else {
-                let offset = match prefix {
-                    "今週" => 0,
-                    "再来週" => 14,
-                    _ => 7,
-                };
-                let monday = base - Duration::days(base.weekday().num_days_from_monday() as i64);
-                monday + Duration::days(offset + wd.num_days_from_monday() as i64)
+        let wd_idx = i64::from(wd.num_days_from_monday());
+        let base_idx = i64::from(base.weekday().num_days_from_monday());
+        let Some(week) = c.get(1) else {
+            let diff = match (wd_idx - base_idx).rem_euclid(7) {
+                0 => 7,
+                n => n,
             };
-            let how = if prefix.is_empty() {
+            return Some((
+                base + Duration::days(diff),
                 format!(
-                    "曜日だけなので、{base_label} より後のいちばん近い{}曜は {}（{}）",
-                    &c[2],
-                    date,
-                    weekday_ja(date)
-                )
-            } else {
-                format!(
-                    "「{hit}」＝ {base_label} の週（月曜始まり）から数えて {}（{}）",
-                    date,
-                    weekday_ja(date)
-                )
-            };
-            return done(date, how);
-        }
-    }
-    let month_base = |s: &str| {
-        if s == "今月" {
-            first_of_month(base)
-        } else {
-            first_of_month(add_months(base, 1))
-        }
-    };
-    if let Some(c) = MONTH_DAY.captures(s) {
-        let mb = month_base(&c[1]);
-        if let Some(date) = c[2]
-            .parse::<u32>()
-            .ok()
-            .and_then(|d| NaiveDate::from_ymd_opt(mb.year(), mb.month(), d))
-        {
-            return done(
-                date,
-                format!(
-                    "「{}」＝ {base_label} から数えて {}（{}）",
-                    c[0].trim(),
-                    date,
-                    weekday_ja(date)
+                    "曜日だけなので、{base_label} より後のいちばん近い{}曜は ",
+                    &c[2]
                 ),
-            );
-        }
-    }
-    if let Some(c) = MONTH_EDGE.captures(s) {
-        let mb = month_base(&c[1]);
-        let date = if &c[2] == "末" {
-            last_day_of(mb.year(), mb.month())
-        } else {
-            Some(mb)
+                HitKind::Weekday(wd),
+            ));
         };
-        if let Some(date) = date {
-            return done(
-                date,
-                format!(
-                    "「{}」＝ {base_label} から数えて {}（{}）",
-                    c[0].trim(),
-                    date,
-                    weekday_ja(date)
-                ),
-            );
-        }
-    }
-    if let Some(c) = HALF_YEAR.captures(s) {
-        let date = add_months(base, 6);
-        return done(
-            date,
+        let offset = match week.as_str() {
+            "今週" => 0,
+            "再来週" | "さ来週" | "来々週" => 14,
+            _ => 7,
+        };
+        day(
+            Some(base + Duration::days(offset + wd_idx - base_idx)),
             format!(
-                "「{}」＝ {base_label} から数えて {}（{}）",
-                c[0].trim(),
-                date,
-                weekday_ja(date)
+                "「{}」＝ {base_label} の週（月曜始まり）から数えて ",
+                c[0].trim()
             ),
-        );
+        )
+    });
+    scan(&HALF_YEAR, &mut text, &mut hits, |c| {
+        day(Some(add_months(base, 6)), counted(c))
+    });
+    scan(&OFFSET, &mut text, &mut hits, |c| {
+        let n = num(c, 1)?;
+        let date = match &c[2] {
+            "日" => base + Duration::days(i64::from(n)),
+            "週間" => base + Duration::days(i64::from(n) * 7),
+            "年" => add_months(base, n * 12),
+            _ => add_months(base, n),
+        };
+        day(Some(date), counted(c))
+    });
+    scan(&REL_DAY, &mut text, &mut hits, |c| {
+        let (days, kind) = match &c[1] {
+            "明日" => (1, HitKind::Day),
+            "明後日" => (2, HitKind::Day),
+            _ => (0, HitKind::Today),
+        };
+        Some((base + Duration::days(days), counted(c), kind))
+    });
+    (hits, text)
+}
+
+/// メモに書かれた日付の文を、基準の日 (`base_label` は「商談日 2026-12-09」など) から数えて日付に直す。
+/// 1 つに決まらない文 (日付が 2 つ以上・「か」「〜」「あたり」「以降」など) は直さない (原文のまま出す)。
+pub fn resolve_when(raw: &str, base: NaiveDate, base_label: &str) -> When {
+    let s: String = raw.nfkc().collect();
+    let s = s.trim();
+    if s.is_empty() {
+        return When {
+            date: None,
+            how: "メモに日付の文がありません".into(),
+        };
     }
-    if let Some(c) = OFFSET.captures(s) {
-        if let Ok(n) = c[1].parse::<i64>() {
-            let date = match &c[2] {
-                "日" => base + Duration::days(n),
-                "週間" => base + Duration::days(n * 7),
-                "年" => add_months(base, (n * 12).max(0) as u32),
-                _ => add_months(base, n.max(0) as u32),
-            };
-            return done(
-                date,
-                format!(
-                    "「{}」＝ {base_label} から数えて {}（{}）",
-                    c[0].trim(),
-                    date,
-                    weekday_ja(date)
-                ),
-            );
-        }
-    }
-    let why = if month_word && s.contains('曜') {
-        "月と曜日が混ざっていて、どの日か特定できません"
-    } else if s.contains("週") {
-        "週のどの日か書かれていません"
-    } else if month_word {
-        "月のどの日か書かれていません"
-    } else {
-        "1 つに決まる日付が書かれていません"
-    };
-    When {
+    let (mut hits, rest) = find_dates(s, base, base_label);
+    let not = |why: &str| When {
         date: None,
         how: format!("日付に直せませんでした（{why}）"),
+    };
+    // 「本日の御礼、来週木曜に再訪」の「本日」は、ほかに日付があれば数えない
+    if hits.iter().any(|h| h.kind != HitKind::Today) {
+        hits.retain(|h| h.kind != HitKind::Today);
     }
+    // 「12月17日 木曜」の「木曜」は、日付と合っていれば数えない
+    let mut days: Vec<NaiveDate> = hits
+        .iter()
+        .filter(|h| h.kind == HitKind::Day)
+        .map(|h| h.date)
+        .collect();
+    days.dedup();
+    if let [d] = days[..] {
+        hits.retain(|h| h.kind != HitKind::Weekday(d.weekday()));
+    }
+    let loose_month = MONTH_WORD.is_match(&rest);
+    let Some(first) = hits.first() else {
+        return not(if s.contains('週') {
+            "週のどの日か書かれていません"
+        } else if loose_month {
+            "月のどの日か書かれていません"
+        } else if has_bare_day(&rest) {
+            "何月の日付か書かれていません"
+        } else {
+            "1 つに決まる日付が書かれていません"
+        });
+    };
+    if hits.iter().any(|h| h.date != first.date) || has_bare_day(&rest) {
+        return not("日付が 2 つ以上あり、1 つに決まりません");
+    }
+    if loose_month {
+        return not(if matches!(first.kind, HitKind::Weekday(_)) {
+            "月と曜日が混ざっていて、どの日か特定できません"
+        } else {
+            "ほかの月も書かれていて、1 つに決まりません"
+        });
+    }
+    let vague = hits.iter().any(|h| {
+        VAGUE_AFTER.is_match(&rest[h.end..]) || rest[..h.start].trim_end().ends_with(['~', '〜'])
+    });
+    if vague {
+        return not("幅のある書き方で、1 日に決まりません");
+    }
+    When {
+        date: Some(first.date),
+        how: first.how.clone(),
+    }
+}
+
+fn has_bare_day(rest: &str) -> bool {
+    BARE_DAY.captures_iter(rest).any(|c| c.get(1).is_none())
 }
 
 /// 相対の文を数える基準の日。商談日が読めていれば商談日、読めなければ読んだ日
@@ -939,7 +1009,8 @@ pub struct DealValues<'a> {
     pub period: Option<&'a str>,
 }
 
-static AMOUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d[\d,]*)\s*(万)?\s*円").unwrap());
+static AMOUNT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\d[\d,]*(?:\.\d+)?)\s*(万)?\s*円").unwrap());
 static PERIOD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(\d+(?:\.\d+)?)\s*(か月|ヶ月|カ月|ケ月|箇月|年)").unwrap());
 static START_A: LazyLock<Regex> = LazyLock::new(|| {
@@ -1433,6 +1504,58 @@ mod tests {
     }
 
     #[test]
+    fn 箇条書きの中の見出しに似た行で元の項目を上書きしない() {
+        let html = new_html().replace(
+            "月額30万円プラン、6か月契約",
+            "月額30万円プラン</p><p>人数：5名分</p><p>6か月契約",
+        );
+        let p = parse_body(&html).expect("商談メモ");
+        assert_eq!(p.fields["ninzuu"].text, "2名");
+        assert_eq!(
+            p.fields["teian_naiyou"].text,
+            "月額30万円プラン／人数：5名分／6か月契約"
+        );
+    }
+
+    #[test]
+    fn 小数の万円を読む() {
+        let mut out = stage2();
+        out.insert("teian_naiyou".into(), json!("1.5万円のオプション"));
+        let note = note_from(parse_body(&serde_json::to_string(&out).unwrap()).unwrap());
+        let deal = |amount| DealValues {
+            amount: Some(amount),
+            ..Default::default()
+        };
+        assert!(note_vs_deal(&note, &deal("15000")).is_empty());
+        let w = note_vs_deal(&note, &deal("50000"));
+        assert!(w[0].contains("¥15,000"), "{w:?}");
+    }
+
+    #[tokio::test]
+    async fn 別の日の商談のメモは使わない() {
+        let routes = || {
+            vec![
+                notes_assoc("900", &["1"]),
+                notes_batch(&[("1", &new_html(), "2026-12-09T01:00:00Z")]),
+            ]
+        };
+        let (hs, _) = spawn(routes()).await;
+        let ctx = DraftCtx::for_test(Some(hs), None);
+        let r = read_of(&ctx, "900", NaiveDate::from_ymd_opt(2026, 12, 9)).await;
+        assert!(r.note.is_some());
+        let (hs, _) = spawn(routes()).await;
+        let ctx = DraftCtx::for_test(Some(hs), None);
+        let r = read_of(&ctx, "900", NaiveDate::from_ymd_opt(2026, 12, 14)).await;
+        assert!(r.note.is_none() && !r.failed);
+        assert!(
+            r.warnings[0].contains("この商談（2026-12-14）のメモはありません")
+                && r.warnings[0].contains("2026-12-09"),
+            "{:?}",
+            r.warnings
+        );
+    }
+
+    #[test]
     fn 古い版の形を見分ける() {
         // 見出しが「担当」で、AI所感が無い
         let html = "<p><b>商談日時 2026-12-09 10:00／60分／担当 担当1／顧客 株式会社サンプル物流</b></p>\
@@ -1546,7 +1669,39 @@ AI所感：決裁者まで話が進んだ";
         assert_eq!(d("3か月後"), NaiveDate::from_ymd_opt(2027, 3, 9));
         assert_eq!(d("半年以内"), NaiveDate::from_ymd_opt(2027, 6, 9));
         assert_eq!(d("2週間後"), NaiveDate::from_ymd_opt(2026, 12, 23));
+        assert_eq!(d("来週の木曜10時"), NaiveDate::from_ymd_opt(2026, 12, 17));
+        assert_eq!(d("再来週の火曜"), NaiveDate::from_ymd_opt(2026, 12, 22));
+        assert_eq!(d("次週木曜"), NaiveDate::from_ymd_opt(2026, 12, 17));
+        assert_eq!(d("再来月10日"), NaiveDate::from_ymd_opt(2027, 2, 10));
+        assert_eq!(d("来年4月10日"), NaiveDate::from_ymd_opt(2027, 4, 10));
+        // 時刻の幅・曜日の添え書き・同じ日の言い直しは 1 つに決まる
+        for same in [
+            "12月17日（木）10時〜11時",
+            "12/17 木曜 14:00以降",
+            "来週木曜（12/17）10時から",
+            "本日の御礼。来週木曜10時",
+        ] {
+            assert_eq!(d(same), NaiveDate::from_ymd_opt(2026, 12, 17), "{same}");
+        }
         // 1 つに決まらない文は直さない
+        for vague in [
+            "来週月曜か火曜",
+            "12/15〜12/18の間",
+            "1月22日か23日",
+            "年明け4日に資料を提出し、5日までには回答",
+            "5日まで",
+            "来年2月に再度打ち合わせ。契約開始は3月が望ましく、3月頭から",
+            "1月4日まで（資料送付）、1月29日（幹部会）",
+            "12/15以降",
+            "12月20日あたり",
+            "12月20日(日)頃",
+            "〜12/18",
+            "12/14の週",
+            "12月17日 金曜",
+            "来週木曜、または1月",
+        ] {
+            assert_eq!(d(vague), None, "{vague}");
+        }
         assert_eq!(d("来週中"), None);
         assert_eq!(d("お盆明け"), None);
         assert_eq!(d("来月の火曜"), None);

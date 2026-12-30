@@ -43,6 +43,9 @@ const NOTE_KEYS: [&str; 8] = [
 ];
 
 const EMPTY: &str = "（記載なし）";
+/// 商談メモが無い・読めなかったときに、メモから入れる所に出す文
+const NO_NOTE: &str = "（商談メモなし）";
+const UNREAD: &str = "（商談メモを読めませんでした）";
 
 const DEFAULT_TEMPLATE: &str = "【引き継ぎ】{取引名}\n\
 1. 求人の中身：{職種}／{人数}／{募集背景}／{いつまで}／{採用手法}／{反響}\n\
@@ -84,16 +87,14 @@ impl Drafter for Handover {
             }
             let read_on = ctx.now.date_naive();
             let read = meeting_note::read(ctx, &task.object_id).await;
-            let Some(note) = read.note.as_ref() else {
-                // メモが無い・読めなかった: 推測で埋めず、理由だけ出す
-                return Ok(vec![FlowDraft {
-                    id: "none".into(),
-                    kind: FlowDraftKind::Doc,
-                    title: "引き継ぎの 4 行".into(),
-                    warnings: read.warnings.clone(),
-                    ..Default::default()
-                }]);
+            // メモが無い・読めなかったときも、取引の値の行は出す (メモの所は推測で埋めない)
+            let note = read.note.as_ref();
+            let empty = match note {
+                Some(_) => EMPTY,
+                None if read.failed => UNREAD,
+                None => NO_NOTE,
             };
+            let note_text = |key: &str| note.map(|n| n.text(key).trim()).unwrap_or_default();
             let deal = ctx
                 .hubspot()?
                 .get_object("deals", &task.object_id, &DEAL_PROPS)
@@ -109,7 +110,7 @@ impl Drafter for Handover {
             for (label, value) in [("プラン", plan), ("金額", amount), ("契約開始日", start)]
             {
                 if value.is_none() {
-                    warnings.push(format!("取引の{label}が空です（{}）", note.origin()));
+                    warnings.push(format!("取引の{label}が空です"));
                 }
             }
             let consultant = match prop(&deal, "consultant") {
@@ -127,34 +128,39 @@ impl Drafter for Handover {
             };
 
             // --- いつまで・次回 (相対の文は商談日から数える)
-            let (base, base_label) = date_base(note, read_on);
-            let raw_itsumade = note.text("itsumade");
+            let (base, base_label) = match note {
+                Some(n) => date_base(n, read_on),
+                None => (read_on, String::new()),
+            };
+            let raw_itsumade = note_text("itsumade");
             let itsumade = resolve_when(raw_itsumade, base, &base_label);
-            let raw_next = note.text("next_datetime");
+            let raw_next = note_text("next_datetime");
             let next = resolve_when(raw_next, base, &base_label);
 
-            for key in NOTE_KEYS {
-                if note.text(key).trim().is_empty() {
-                    warnings.push(format!("商談メモの「{}」が空です", field_label(key)));
+            if let Some(note) = note {
+                for key in NOTE_KEYS {
+                    if note_text(key).is_empty() {
+                        warnings.push(format!("商談メモの「{}」が空です", field_label(key)));
+                    }
                 }
+                warnings.extend(note_vs_deal(
+                    note,
+                    &DealValues {
+                        amount,
+                        start,
+                        period,
+                    },
+                ));
             }
-            warnings.extend(note_vs_deal(
-                note,
-                &DealValues {
-                    amount,
-                    start,
-                    period,
-                },
-            ));
 
             // --- 4 行 + 約束したこと
             let deal_name = prop(&deal, "dealname")
                 .unwrap_or(task.title.as_str())
                 .to_string();
             let text = |key: &str| {
-                let t = note.text(key).trim();
+                let t = note_text(key);
                 if t.is_empty() {
-                    EMPTY.to_string()
+                    empty.to_string()
                 } else {
                     t.to_string()
                 }
@@ -165,18 +171,16 @@ impl Drafter for Handover {
             let saiyou = text("saiyou_shuhou");
             let hankyou = text("hankyou");
             let kadai = text("kadai");
-            let itsumade_body = body_date(raw_itsumade, &itsumade, read_on);
-            let next_body = body_date(raw_next, &next, read_on);
+            let itsumade_body = body_date(raw_itsumade, &itsumade).unwrap_or_else(|| empty.into());
+            let next_body = body_date(raw_next, &next);
             let plan_s = plan.map(str::to_string).unwrap_or_else(|| EMPTY.into());
             let amount_s = amount.map(yen).unwrap_or_else(|| EMPTY.into());
             let start_s = start.map(ymd).unwrap_or_else(|| EMPTY.into());
-            let next_action = note.text("next_action").trim();
-            let yakusoku = if next_action.is_empty() {
-                EMPTY.to_string()
-            } else if next_body == EMPTY {
-                next_action.to_string()
-            } else {
-                format!("{next_action}（次回 {next_body}）")
+            let next_action = note_text("next_action");
+            let yakusoku = match next_body {
+                _ if next_action.is_empty() => empty.to_string(),
+                None => next_action.to_string(),
+                Some(next) => format!("{next_action}（次回 {next}）"),
             };
             let values: Vec<(&str, &str)> = vec![
                 ("取引名", &deal_name),
@@ -193,11 +197,8 @@ impl Drafter for Handover {
                 ("約束したこと", &yakusoku),
             ];
             let tmpl = ctx.setting(&TEMPLATE);
-            let mut body = fill(tmpl.as_str().unwrap_or(DEFAULT_TEMPLATE), &values);
-            body.push_str(&format!(
-                "\n出典: {}／取引の値（読んだ日 {read_on}）",
-                note.origin()
-            ));
+            // そのまま貼れるように、出典と読んだ日は本文に入れない (根拠の欄に出す)
+            let body = fill(tmpl.as_str().unwrap_or(DEFAULT_TEMPLATE), &values);
 
             let date_field = |label: &str, raw: &str, when: &When| FlowDraftField {
                 label: label.to_string(),
@@ -209,18 +210,21 @@ impl Drafter for Handover {
                     when_text(raw, when, read_on)
                 },
             };
-            let mut sources = note.sources(url, &NOTE_KEYS);
+            let mut sources = note.map(|n| n.sources(url, &NOTE_KEYS)).unwrap_or_default();
             sources.push(FlowDraftSource {
                 label: "取引（HubSpot）".into(),
                 url: url.map(str::to_string),
-                quote: None,
-                at: None,
+                at: Some(format!("読んだ日 {read_on}")),
+                ..Default::default()
             });
 
             Ok(vec![FlowDraft {
                 id: "handover".into(),
                 kind: FlowDraftKind::Doc,
-                title: format!("引き継ぎの 4 行（{}）", note.at_text),
+                title: match note {
+                    Some(n) => format!("引き継ぎの 4 行（{}）", n.at_text),
+                    None => "引き継ぎの 4 行（取引の値だけ）".into(),
+                },
                 body_text: Some(body),
                 fields: vec![
                     FlowDraftField {
@@ -246,16 +250,16 @@ impl Drafter for Handover {
     }
 }
 
-/// 本文に入れる日付の文 (原文 + 直せた日付 + 読んだ日)。原文が無ければ「記載なし」
-fn body_date(raw: &str, when: &When, read_on: chrono::NaiveDate) -> String {
+/// 本文に入れる日付の文 (原文 + 直せた日付)。原文が無ければ `None`
+fn body_date(raw: &str, when: &When) -> Option<String> {
     let t = raw.trim();
     if t.is_empty() {
-        return EMPTY.to_string();
+        return None;
     }
-    match when.date {
-        Some(d) => format!("{t}（{d}／読んだ日 {read_on}）"),
+    Some(match when.date {
+        Some(d) => format!("{t}（{d}）"),
         None => t.to_string(),
-    }
+    })
 }
 
 /// 担当者の名前 (姓 名)。読めなければ `None`
@@ -416,12 +420,11 @@ mod tests {
         assert_eq!(
             body,
             "【引き継ぎ】架空取引900\n\
-1. 求人の中身：物流管理／2名／欠員補充／3月末までに（2027-03-31／読んだ日 2026-12-15）／Indeed／月1件ほど\n\
+1. 求人の中身：物流管理／2名／欠員補充／3月末までに（2027-03-31）／Indeed／月1件ほど\n\
 2. プランと金額：basic／¥240,000\n\
 3. 契約開始日：2027-01-15\n\
 4. 困りごと：応募の母数が足りない\n\
-約束したこと：見積書を送って部長に説明する（次回 来週木曜10時（2026-12-17／読んだ日 2026-12-15））\n\
-出典: 商談メモ 2026-12-09 10:00（HubSpot のメモ ID 1）／取引の値（読んだ日 2026-12-15）"
+約束したこと：見積書を送って部長に説明する（次回 来週木曜10時（2026-12-17））"
         );
         // 引き継ぎ先と日付の欄
         assert_eq!(d.fields[0].current.as_deref(), Some("担当 コンサル1"));
@@ -441,7 +444,9 @@ mod tests {
             .iter()
             .any(|s| s.label == "商談メモ「募集職種」"
                 && s.at.as_deref() == Some("2026-12-09 10:00")));
-        assert!(d.sources.iter().any(|s| s.label == "取引（HubSpot）"));
+        assert!(d.sources.iter().any(
+            |s| s.label == "取引（HubSpot）" && s.at.as_deref() == Some("読んだ日 2026-12-15")
+        ));
         // メモと取引が同じなら警告は無い
         assert!(d.warnings.is_empty(), "{:?}", d.warnings);
         // 読むだけ (メモの関連・本文・取引・担当者)
@@ -534,22 +539,36 @@ mod tests {
 
     #[tokio::test]
     async fn メモが無いときと読めなかったとき() {
-        let (drafts, _) = build_with(vec![notes_assoc("900", &[])]).await;
-        assert_eq!(drafts.len(), 1);
-        assert_eq!(drafts[0].id, "none");
-        assert!(drafts[0].body_text.is_none());
-        assert!(drafts[0].fields.is_empty());
-        assert_eq!(
-            drafts[0].warnings,
-            vec!["取引にメモがありません".to_string()]
-        );
+        let with = |notes: (String, Value)| {
+            vec![
+                notes,
+                deal("900", deal_props(&[])),
+                owner("201", "担当", "コンサル1"),
+            ]
+        };
+        // メモが無くても、取引の値の行は出す
+        let (drafts, _) = build_with(with(notes_assoc("900", &[]))).await;
+        let d = &drafts[0];
+        assert_eq!(d.id, "handover");
+        assert_eq!(d.title, "引き継ぎの 4 行（取引の値だけ）");
+        let body = d.body_text.as_deref().unwrap_or_default();
+        assert!(body.contains("2. プランと金額：basic／¥240,000"), "{body}");
+        assert!(body.contains("3. 契約開始日：2027-01-15"), "{body}");
+        assert!(body.contains("4. 困りごと：（商談メモなし）"), "{body}");
+        assert_eq!(d.warnings, vec!["取引にメモがありません".to_string()]);
 
-        let (drafts, _) = build_with(vec![(
+        let (drafts, _) = build_with(with((
             "/crm/v4/objects/deals/900/associations/notes".to_string(),
             json!({"status": "error"}),
-        )])
+        )))
         .await;
-        assert!(drafts[0].warnings[0].contains("商談メモを読めませんでした"));
+        let d = &drafts[0];
+        assert!(d.warnings[0].contains("商談メモを読めませんでした"));
+        let body = d.body_text.as_deref().unwrap_or_default();
+        assert!(
+            body.contains("困りごと：（商談メモを読めませんでした）"),
+            "{body}"
+        );
     }
 
     #[tokio::test]
@@ -611,11 +630,9 @@ mod tests {
         ctx.stored_settings = Arc::new(stored);
         let drafts = DRAFTER.build(&task(), &ctx).await.expect("下書き");
         let body = drafts[0].body_text.clone().unwrap_or_default();
-        assert!(
-            body.starts_with(
-                "架空取引900：物流管理／¥240,000／2027-01-15／応募の母数が足りない／見積書を送って部長に説明する（次回 来週木曜10時（2026-12-17／読んだ日 2026-12-15））／{知らない名前}\n出典: "
-            ),
-            "{body}"
+        assert_eq!(
+            body,
+                "架空取引900：物流管理／¥240,000／2027-01-15／応募の母数が足りない／見積書を送って部長に説明する（次回 来週木曜10時（2026-12-17））／{知らない名前}"
         );
     }
 }

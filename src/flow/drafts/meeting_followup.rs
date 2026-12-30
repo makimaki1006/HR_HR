@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use super::settings::{check_text, fill, SettingSpec};
 use super::switch::Switch;
 use super::*;
+use crate::flow::detect::parse_hubspot_time;
 use crate::flow::FlowObjectType;
 use crate::hubspot::HubSpotRecord;
 use meeting_note::{
@@ -43,6 +44,8 @@ const YOMI_STAGES: [(&str, &str); 4] = [
     ("C", "52035889"),
     ("D", "52035888"),
 ];
+/// 商談の日 (J08 の始まりの元。`default_rules.json` と同じ項目)
+const HELD_ON: &str = "scheduled_business_meeting_date";
 /// ヨミの判定に使う〇×の項目 (段 2 のキー)
 const MARK_KEYS: [&str; 6] = [
     "d_iine",
@@ -61,14 +64,14 @@ const DEFAULT_MAIL: &str = "{挨拶}\n\n\
 次のステップとして、{次の約束} を予定しております（{次回日時}）。\n\n\
 引き続きよろしくお願いいたします。";
 
+/// 既定は D と C だけ。商談メモに A (契約手続き中)・B (決裁者との価値合意) を決める項目は無いので、人が選ぶ。
 static YOMI_RULES: SettingSpec = SettingSpec {
     key: "yomi_rules",
     label: "ヨミの区分の案の決まり",
     default: || {
         json!({
-            "A": ["c_kessaisha", "c_kessai_flow", "d_hiyou_ng_nashi"],
-            "B": ["c_kessaisha", "c_kessai_flow"],
-            "C": [],
+            "C": ["d_iine", "d_hiyou_ng_nashi", "c_kessai_flow", "c_kessaisha", "c_genjou", "c_kyougou"],
+            "D": ["d_iine", "d_hiyou_ng_nashi"],
             "require_any_maru": true
         })
     },
@@ -143,7 +146,31 @@ impl Drafter for MeetingFollowup {
                 return Ok(vec![]);
             }
             let read_on = ctx.now.date_naive();
-            let read = meeting_note::read(ctx, &task.object_id).await;
+            let mut deal_props: Vec<String> = [
+                "dealname",
+                "company_name",
+                "dealstage",
+                "pipeline",
+                "date_of_next_action",
+                HELD_ON,
+            ]
+            .map(String::from)
+            .to_vec();
+            for (_, stage_id) in YOMI_STAGES {
+                deal_props.extend(crate::crm::stage_rules::rules().required(stage_id));
+            }
+            deal_props.sort();
+            deal_props.dedup();
+            let deal_props: Vec<&str> = deal_props.iter().map(String::as_str).collect();
+            let deal = ctx
+                .hubspot()?
+                .get_object("deals", &task.object_id, &deal_props)
+                .await?;
+            // この「やること」の商談の日。前の商談のメモを、今回の材料にしない
+            let held_on = prop(&deal, HELD_ON)
+                .and_then(parse_hubspot_time)
+                .map(|d| d.date_naive());
+            let read = meeting_note::read_of(ctx, &task.object_id, held_on).await;
             let Some(note) = read.note.as_ref() else {
                 // メモが無い・読めなかった: 推測で埋めず、理由だけ出す
                 return Ok(vec![FlowDraft {
@@ -164,22 +191,10 @@ impl Drafter for MeetingFollowup {
                 Proposal::Candidate(y) => crate::crm::stage_rules::rules().required(&y.stage_id),
                 Proposal::None(_) => Vec::new(),
             };
-            let mut deal_props: Vec<&str> = vec![
-                "dealname",
-                "company_name",
-                "dealstage",
-                "pipeline",
-                "date_of_next_action",
-            ];
-            deal_props.extend(required.iter().map(String::as_str));
             let (defs, defs_error) = match stage_definitions(ctx).await {
                 Ok(d) => (d, None),
                 Err(e) => (BTreeMap::new(), Some(e.0)),
             };
-            let deal = ctx
-                .hubspot()?
-                .get_object("deals", &task.object_id, &deal_props)
-                .await?;
 
             // --- 次の期限
             let raw_next = note.text("next_datetime");
@@ -199,6 +214,11 @@ impl Drafter for MeetingFollowup {
             let mut warnings = read.warnings.clone();
             match &proposed_next {
                 Some(to) if current_next.as_deref() != Some(to.as_str()) => {
+                    if when.date.is_some_and(|d| d < read_on) {
+                        warnings.push(format!(
+                            "次回アクション日の案 {to} は、今日（{read_on}）より前です。書く前に確かめてください"
+                        ));
+                    }
                     will_write.insert("date_of_next_action", to.clone());
                     writes.push(WouldWrite {
                         label: "次回アクション日".into(),
@@ -288,6 +308,13 @@ impl Drafter for MeetingFollowup {
                     warnings.push(format!("ヨミの区分の案を作りませんでした（{why}）"));
                 }
             }
+            if held_on.is_none() && !writes.is_empty() {
+                writes.clear();
+                warnings.push(
+                    "取引の商談予定日が空で、この商談のメモか確かめられないため、書く案は出しません"
+                        .into(),
+                );
+            }
             let next_source = if raw_next.trim().is_empty() {
                 "商談メモに「次回アクション日時」がありません".to_string()
             } else {
@@ -310,17 +337,21 @@ impl Drafter for MeetingFollowup {
                     .into(),
             );
             let emails = match contact_emails(ctx, &task.object_id).await {
-                Ok(v) => v,
+                Ok(v) => {
+                    if v.is_empty() {
+                        mail_warnings.push(
+                            "宛先が分かりません（取引に紐づくコンタクトのメールがありません）"
+                                .into(),
+                        );
+                    }
+                    v
+                }
                 Err(e) => {
                     mail_warnings.push(format!("宛先を読めませんでした（{}）", e.0));
                     Vec::new()
                 }
             };
-            if emails.is_empty() {
-                mail_warnings.push(
-                    "宛先が分かりません（取引に紐づくコンタクトのメールがありません）".into(),
-                );
-            } else if emails.len() > 1 {
+            if emails.len() > 1 {
                 mail_warnings.push(format!(
                     "宛先は取引に紐づくコンタクトのメール {} 件です。送る前に確かめてください",
                     emails.len()
@@ -628,8 +659,8 @@ mod tests {
             "d_hiyou_ng_nashi": {"mark": "〇", "naiyou": "費用の話は出ていない", "quote": "予算は取れそう"},
             "c_kessai_flow": {"mark": "〇", "naiyou": "部長決裁", "quote": "部長が見ます"},
             "c_kessaisha": {"mark": "〇", "naiyou": "部長", "quote": "部長の決裁です"},
-            "c_genjou": {"mark": "不明", "naiyou": "", "quote": ""},
-            "c_kyougou": {"mark": "×", "naiyou": "他社の話が出た", "quote": "他社も見てる"},
+            "c_genjou": {"mark": "〇", "naiyou": "Indeed を使用中", "quote": "Indeed を出してます"},
+            "c_kyougou": {"mark": "〇", "naiyou": "他社の話が出た", "quote": "他社も見てる"},
             "next_datetime": "来週木曜10時",
             "next_action": "見積書を送って部長に説明する",
             "teian_naiyou": "月額30万円プラン、6か月契約",
@@ -663,12 +694,15 @@ mod tests {
         )
     }
 
-    /// A ヨミの必須項目を全部埋めた取引 (架空の値)
+    /// ヨミの必須項目を全部埋めた取引 (架空の値)
     fn deal_props(over: &[(&str, Value)]) -> Value {
         let mut m = Map::new();
-        for name in crate::crm::stage_rules::rules().required("52035891") {
-            m.insert(name, json!("1"));
+        for (_, stage_id) in YOMI_STAGES {
+            for name in crate::crm::stage_rules::rules().required(stage_id) {
+                m.insert(name, json!("1"));
+            }
         }
+        m.insert(HELD_ON.into(), json!("2026-12-09T01:00:00Z"));
         m.insert("dealname".into(), json!("架空取引900"));
         m.insert("company_name".into(), json!("株式会社サンプル物流"));
         m.insert("dealstage".into(), json!("52035886"));
@@ -734,14 +768,14 @@ mod tests {
             ["yomi", "mail"]
         );
 
-        // ヨミ: A の候補。必須項目がそろっているので、ステージと次回日を 1 回で書く案を出す
+        // ヨミ: C の候補。必須項目がそろっているので、ステージと次回日を 1 回で書く案を出す
         let yomi = by_id(&drafts, "yomi");
         assert_eq!(yomi.kind, FlowDraftKind::StageMove);
         assert_eq!(yomi.title, "ヨミの区分と次の期限（2026-12-09 10:00）");
         assert_eq!(yomi.fields[0].current.as_deref(), Some("アポ日確定"));
         assert_eq!(
             yomi.fields[0].proposed.as_deref(),
-            Some("A の候補（Aヨミ：90％（契約手続き中））")
+            Some("C の候補（Cヨミ：30％（決定者との価値合意））")
         );
         assert!(
             yomi.fields[0].source.contains("決裁者が明確：〇"),
@@ -754,9 +788,12 @@ mod tests {
         assert_eq!(w.object, "deals");
         assert_eq!(w.id, "900");
         assert_eq!(w.from.as_deref(), Some("52035886"));
-        assert_eq!(w.to, "52035891");
+        assert_eq!(w.to, "52035889");
         assert_eq!(w.pipeline_id.as_deref(), Some("21724969"));
-        assert_eq!(w.to_text.as_deref(), Some("Aヨミ：90％（契約手続き中）"));
+        assert_eq!(
+            w.to_text.as_deref(),
+            Some("Cヨミ：30％（決定者との価値合意）")
+        );
         let sw = yomi.switch.as_ref().expect("スイッチ");
         assert_eq!(sw.name, "FLOW_WRITE_YOMI");
         assert_eq!(sw.mode, FlowSwitchMode::Off);
@@ -812,14 +849,14 @@ mod tests {
             );
         }
 
-        // 読むだけ (メモの関連・本文・ステージの定義・取引・コンタクトの関連・メール)
+        // 読むだけ (取引・メモの関連・本文・ステージの定義・コンタクトの関連・メール)
         assert_eq!(
             fake.calls(),
             vec![
+                "/crm/v3/objects/deals/900".to_string(),
                 "/crm/v4/objects/deals/900/associations/notes".to_string(),
                 "/crm/v3/objects/notes/batch/read".to_string(),
                 "/crm/v3/pipelines/deals".to_string(),
-                "/crm/v3/objects/deals/900".to_string(),
                 "/crm/v4/objects/deals/900/associations/contacts".to_string(),
                 "/crm/v3/objects/contacts/batch/read".to_string(),
             ]
@@ -895,7 +932,7 @@ mod tests {
     async fn すでに同じヨミなら書かない() {
         let (drafts, _) = build_with(one_note_routes(
             &note_html(&[]),
-            deal_props(&[("dealstage", json!("52035891"))]),
+            deal_props(&[("dealstage", json!("52035889"))]),
             &["customer@example.com"],
         ))
         .await;
@@ -926,8 +963,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 別の日の商談のメモでは下書きを作らない() {
+        let (drafts, _) = build_with(one_note_routes(
+            &note_html(&[]),
+            deal_props(&[(HELD_ON, json!("2026-12-14T01:00:00Z"))]),
+            &["customer@example.com"],
+        ))
+        .await;
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].id, "none");
+        assert!(drafts[0].would_write.is_empty() && drafts[0].mail.is_none());
+        assert!(drafts[0].warnings[0].contains("この商談（2026-12-14）のメモはありません"));
+    }
+
+    #[tokio::test]
+    async fn 商談予定日が空なら書く案は出さない() {
+        let (drafts, _) = build_with(one_note_routes(
+            &note_html(&[]),
+            deal_props(&[(HELD_ON, Value::Null)]),
+            &["customer@example.com"],
+        ))
+        .await;
+        let yomi = by_id(&drafts, "yomi");
+        assert!(yomi.would_write.is_empty());
+        assert!(yomi.warnings.iter().any(|w| w.contains("商談予定日が空で")));
+    }
+
+    #[tokio::test]
+    async fn 過ぎた次回日には注意を添える() {
+        let (drafts, _) = build_with(one_note_routes(
+            &note_html(&[("next_datetime", json!("12月11日"))]),
+            deal_props(&[]),
+            &["customer@example.com"],
+        ))
+        .await;
+        let w = by_id(&drafts, "yomi").warnings.join("／");
+        assert!(
+            w.contains("2026-12-11 は、今日（2026-12-15）より前です"),
+            "{w}"
+        );
+    }
+
+    #[tokio::test]
+    async fn 宛先を読めなかったときは無いとは言わない() {
+        let mut routes = one_note_routes(&note_html(&[]), deal_props(&[]), &[]);
+        for r in routes.iter_mut() {
+            if r.0.ends_with("/associations/contacts") {
+                r.1 = Value::Null;
+            }
+        }
+        let (drafts, _) = build_with(routes).await;
+        let w = by_id(&drafts, "mail").warnings.join("／");
+        assert!(w.contains("宛先を読めませんでした"), "{w}");
+        assert!(!w.contains("メールがありません"), "{w}");
+    }
+
+    #[tokio::test]
     async fn メモが無いときは空のまま理由を出す() {
-        let (drafts, _) = build_with(vec![notes_assoc("900", &[])]).await;
+        let (drafts, _) =
+            build_with(vec![deal("900", deal_props(&[])), notes_assoc("900", &[])]).await;
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].id, "none");
         assert!(drafts[0].fields.is_empty());
@@ -941,9 +1035,10 @@ mod tests {
 
     #[tokio::test]
     async fn メモを読めなかったときは読めなかったと出す() {
-        let (drafts, _) = build_with(vec![broken(
-            "/crm/v4/objects/deals/900/associations/notes".to_string(),
-        )])
+        let (drafts, _) = build_with(vec![
+            deal("900", deal_props(&[])),
+            broken("/crm/v4/objects/deals/900/associations/notes".to_string()),
+        ])
         .await;
         assert_eq!(drafts.len(), 1);
         assert!(drafts[0].warnings[0].contains("商談メモを読めませんでした"));
@@ -994,7 +1089,7 @@ mod tests {
         // 読めた項目だけで作る
         assert_eq!(
             by_id(&drafts, "yomi").fields[0].proposed.as_deref(),
-            Some("A の候補（Aヨミ：90％（契約手続き中））")
+            Some("D の候補（Dヨミ：10％（担当者との価値合意））")
         );
         assert!(by_id(&drafts, "mail")
             .warnings
@@ -1014,20 +1109,21 @@ mod tests {
             Proposal::Candidate(y) => Some(y.key),
             Proposal::None(_) => None,
         };
-        // 決裁者・決裁の流れ・費用 NG なしがそろえば A
-        assert_eq!(key(&propose_yomi(&note_of(&[]), &rules)), Some("A"));
-        // 費用 NG なしが × なら B
-        let b = note_of(&[(
+        // D 項目も C 項目も全部〇なら C。全部〇でも A・B は出さない
+        assert_eq!(key(&propose_yomi(&note_of(&[]), &rules)), Some("C"));
+        assert!(rules.get("A").is_none() && rules.get("B").is_none());
+        // C 項目が 1 つでも欠ければ D
+        let d = note_of(&[(
+            "c_genjou",
+            json!({"mark": "不明", "naiyou": "", "quote": ""}),
+        )]);
+        assert_eq!(key(&propose_yomi(&d, &rules)), Some("D"));
+        // D 項目が欠ければ案を作らない
+        let ng = note_of(&[(
             "d_hiyou_ng_nashi",
             json!({"mark": "×", "naiyou": "高いと言われた", "quote": "高い"}),
         )]);
-        assert_eq!(key(&propose_yomi(&b, &rules)), Some("B"));
-        // 決裁者が不明なら C
-        let c = note_of(&[(
-            "c_kessaisha",
-            json!({"mark": "不明", "naiyou": "", "quote": ""}),
-        )]);
-        assert_eq!(key(&propose_yomi(&c, &rules)), Some("C"));
+        assert_eq!(key(&propose_yomi(&ng, &rules)), None);
         // 〇が 1 つも無ければ案を作らない
         let none = note_of(&[
             ("d_iine", json!({"mark": "不明", "naiyou": "", "quote": ""})),
@@ -1054,8 +1150,8 @@ mod tests {
         ]);
         assert_eq!(key(&propose_yomi(&none, &rules)), None);
         // 設定を変えれば候補も変わる
-        let custom = json!({"A": ["c_kessaisha", "c_kessai_flow", "d_hiyou_ng_nashi", "c_genjou"], "C": [], "require_any_maru": true});
-        assert_eq!(key(&propose_yomi(&note_of(&[]), &custom)), Some("C"));
+        let custom = json!({"B": ["c_kessaisha"], "C": [], "require_any_maru": true});
+        assert_eq!(key(&propose_yomi(&note_of(&[]), &custom)), Some("B"));
         // 形が合わない設定は既定に戻る
         assert!(check_yomi_rules(&json!({"A": ["unknown_key"]})).is_err());
         assert!(check_yomi_rules(&json!({"Z": []})).is_err());

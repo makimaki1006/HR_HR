@@ -89,28 +89,39 @@ impl Drafter for OrderPrep {
 
             // --- 社名 (取引の項目) と会社の名前
             let company_name = prop(&deal, "company_name");
-            let companies = match company_names(ctx, &task.object_id).await {
-                Ok(v) => v,
+            // 照らせなかったもの。1 つでもあれば「問題なし」とは言わない
+            let mut unchecked: Vec<&str> = Vec::new();
+            let (companies, no_company) = match company_names(ctx, &task.object_id).await {
+                Ok(v) if v.is_empty() => {
+                    warnings.push(
+                        "取引に紐づく会社がありません（社名と会社の名前の照合はできません）".into(),
+                    );
+                    (v, "取引に紐づく会社がありません")
+                }
+                Ok(v) => (v, ""),
                 Err(e) => {
                     warnings.push(format!("会社の名前を読めませんでした（{}）", e.0));
-                    Vec::new()
+                    (Vec::new(), "読めませんでした")
                 }
             };
-            let mut company_check = "取引に紐づく会社がありません".to_string();
             if companies.is_empty() {
-                warnings.push(
-                    "取引に紐づく会社がありません（社名と会社の名前の照合はできません）".into(),
-                );
+                unchecked.push("会社の名前");
             }
+            let mut company_check = no_company.to_string();
             match company_name {
                 None => {
                     missing += 1;
+                    if !companies.is_empty() {
+                        company_check = "取引の社名が空のため照らしていません".into();
+                    }
                     warnings.push("社名（取引の項目 company_name）が空です".into());
                     fields.push(field("社名", None, "抜け（空）", "取引の項目 company_name"));
                 }
                 Some(name) => {
                     let (check, diff) = compare_company(name, &companies);
-                    company_check = check;
+                    if !companies.is_empty() {
+                        company_check = check;
+                    }
                     if !diff.is_empty() {
                         different += 1;
                         let quoted: Vec<String> = diff.iter().map(|c| format!("「{c}」")).collect();
@@ -166,24 +177,22 @@ impl Drafter for OrderPrep {
                     fields.push(field("金額", None, "抜け（空）", "取引の項目 amount"));
                 }
                 Some(v) => {
-                    let bad = v.parse::<f64>().is_ok_and(|n| n <= 0.0);
-                    if bad {
-                        malformed += 1;
-                        warnings.push(format!(
-                            "金額が 0 以下です（{}）。申込書に入れる前に確かめてください",
-                            yen(v)
-                        ));
-                    }
-                    fields.push(field(
-                        "金額",
-                        Some(yen(v)),
-                        if bad {
+                    let check = match number(v) {
+                        None => {
+                            warnings.push(format!("金額を数として読めません（「{v}」）"));
+                            "要確認（数として読めない）"
+                        }
+                        Some(n) if n <= 0.0 => {
+                            warnings.push(format!(
+                                "金額が 0 以下です（{}）。申込書に入れる前に確かめてください",
+                                yen(v)
+                            ));
                             "要確認（金額が 0 以下）"
-                        } else {
-                            "OK"
-                        },
-                        "取引の項目 amount",
-                    ));
+                        }
+                        Some(_) => "OK",
+                    };
+                    malformed += usize::from(check != "OK");
+                    fields.push(field("金額", Some(yen(v)), check, "取引の項目 amount"));
                 }
             }
 
@@ -200,24 +209,24 @@ impl Drafter for OrderPrep {
                     ));
                 }
                 Some(v) => {
-                    let date = parse_hubspot_time(v).map(|d| d.date_naive());
-                    let past = date.is_some_and(|d| d < read_on);
-                    if past {
-                        malformed += 1;
-                        warnings.push(format!(
-                            "契約開始日 {} は今日（{}）より前です。申込書に入れる前に確かめてください",
-                            ymd(v),
-                            read_on
-                        ));
-                    }
+                    let check = match parse_hubspot_time(v).map(|d| d.date_naive()) {
+                        None => {
+                            warnings.push(format!("契約開始日を日付として読めません（「{v}」）"));
+                            "要確認（日付として読めない）"
+                        }
+                        Some(d) if d < read_on => {
+                            warnings.push(format!(
+                                "契約開始日 {d} は今日（{read_on}）より前です。申込書に入れる前に確かめてください"
+                            ));
+                            "要確認（今日より前）"
+                        }
+                        Some(_) => "OK",
+                    };
+                    malformed += usize::from(check != "OK");
                     fields.push(field(
                         "契約開始日",
                         Some(ymd(v)),
-                        if past {
-                            "要確認（今日より前）"
-                        } else {
-                            "OK"
-                        },
+                        check,
                         "取引の項目 contract_start_date",
                     ));
                 }
@@ -236,18 +245,25 @@ impl Drafter for OrderPrep {
                     ));
                 }
                 Some(v) => {
-                    let bad = v.parse::<f64>().is_ok_and(|n| n <= 0.0);
-                    if bad {
-                        malformed += 1;
-                        warnings.push(format!(
-                            "契約期間が 0 か月以下です（{}）。申込書に入れる前に確かめてください",
-                            months(v)
-                        ));
-                    }
+                    let check = match number(v) {
+                        None => {
+                            warnings.push(format!("契約期間を数として読めません（「{v}」）"));
+                            "要確認（数として読めない）"
+                        }
+                        Some(n) if n <= 0.0 => {
+                            warnings.push(format!(
+                                "契約期間が 0 か月以下です（{}）。申込書に入れる前に確かめてください",
+                                months(v)
+                            ));
+                            "要確認（0 以下）"
+                        }
+                        Some(_) => "OK",
+                    };
+                    malformed += usize::from(check != "OK");
                     fields.push(field(
                         "契約期間",
                         Some(months(v)),
-                        if bad { "要確認（0 以下）" } else { "OK" },
+                        check,
                         "取引の項目 contract_period",
                     ));
                 }
@@ -324,8 +340,7 @@ impl Drafter for OrderPrep {
             let mut sources = vec![FlowDraftSource {
                 label: "取引（HubSpot）".into(),
                 url: url.map(str::to_string),
-                quote: None,
-                at: None,
+                ..Default::default()
             }];
             warnings.extend(read.warnings.iter().cloned());
             if let Some(note) = read.note.as_ref() {
@@ -340,18 +355,30 @@ impl Drafter for OrderPrep {
                 different += diff.len();
                 warnings.extend(diff);
                 sources.extend(note.sources(url, &["teian_naiyou"]));
+            } else {
+                unchecked.push("商談メモ");
             }
 
             // --- 申込書セルフチェックの画面への入口
             let selfcheck = ctx.setting(&SELFCHECK_URL);
             let selfcheck = selfcheck.as_str().unwrap_or("").trim().to_string();
             let mut body = if missing + malformed + different == 0 {
-                format!("抜け・形の誤り・食い違いはありません（読んだ日 {read_on}）")
+                if unchecked.is_empty() {
+                    format!("抜け・形の誤り・食い違いはありません（読んだ日 {read_on}）")
+                } else {
+                    format!("読めた範囲では、抜け・形の誤りはありません（読んだ日 {read_on}）")
+                }
             } else {
                 format!(
                     "抜け {missing} 件・形の誤り {malformed} 件・食い違い {different} 件（読んだ日 {read_on}）"
                 )
             };
+            if !unchecked.is_empty() {
+                body.push_str(&format!(
+                    "\n照らしていないもの: {}（理由は下の注意）",
+                    unchecked.join("・")
+                ));
+            }
             if selfcheck.is_empty() {
                 warnings.push(
                     "申込書セルフチェックの画面の URL が設定されていません（設定 order_prep.selfcheck_url）"
@@ -365,8 +392,7 @@ impl Drafter for OrderPrep {
                     FlowDraftSource {
                         label: "申込書セルフチェックの画面".into(),
                         url: Some(selfcheck.clone()),
-                        quote: None,
-                        at: None,
+                        ..Default::default()
                     },
                 );
             }
@@ -383,6 +409,10 @@ impl Drafter for OrderPrep {
             }])
         })
     }
+}
+
+fn number(v: &str) -> Option<f64> {
+    v.trim().parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
 fn field(label: &str, current: Option<String>, check: &str, source: &str) -> FlowDraftField {
@@ -712,7 +742,7 @@ mod tests {
         assert!(w.contains("取引にメモがありません"), "{w}");
         assert_eq!(
             d.body_text.as_deref(),
-            Some("抜け 2 件・形の誤り 4 件・食い違い 0 件（読んだ日 2026-12-15）")
+            Some("抜け 2 件・形の誤り 4 件・食い違い 0 件（読んだ日 2026-12-15）\n照らしていないもの: 商談メモ（理由は下の注意）")
         );
     }
 
@@ -788,6 +818,40 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("会社の名前を読めませんでした")));
+        // 読めなかったのに「会社が無い」「問題なし」と言わない
+        assert_eq!(check_of(&drafts[0], "会社の名前"), "読めませんでした");
+        assert!(!drafts[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("紐づく会社がありません")));
+        let body = drafts[0].body_text.clone().unwrap_or_default();
+        assert!(!body.contains("食い違いはありません"), "{body}");
+        assert!(
+            body.contains("照らしていないもの: 会社の名前・商談メモ"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn 数や日付として読めない値は要確認にする() {
+        let (drafts, _) = build_with(routes(
+            deal_props(&[
+                ("amount", json!("24万")),
+                ("contract_start_date", json!("来月")),
+                ("contract_period", json!("一年")),
+            ]),
+            &["株式会社サンプル物流"],
+            Some(&note_html("月額プラン")),
+        ))
+        .await;
+        let d = &drafts[0];
+        assert_eq!(check_of(d, "金額"), "要確認（数として読めない）");
+        assert_eq!(check_of(d, "契約開始日"), "要確認（日付として読めない）");
+        assert_eq!(check_of(d, "契約期間"), "要確認（数として読めない）");
+        assert_eq!(
+            d.body_text.as_deref(),
+            Some("抜け 0 件・形の誤り 3 件・食い違い 0 件（読んだ日 2026-12-15）")
+        );
     }
 
     #[tokio::test]

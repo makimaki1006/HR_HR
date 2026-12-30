@@ -50,6 +50,7 @@
 | 15j | `WEEKLY_REVIEW_SETTINGS` | - | 週 1 の案件の見直しの設定の JSON (理由ごとの点数としきい値・1 人あたりに最初に出す件数。値は仮)。例 `{"mtg_gap_days":30,"mtg_gap_points":3,"contact_gap_days":30,"contact_gap_points":2,"expiry_days":90,"expiry_near_days":30,"expiry_mid_days":60,"expiry_near_points":4,"expiry_mid_points":3,"expiry_far_points":1,"expired_points":4,"negative_renewal_points":4,"applications_drop_points":3,"applications_few_points":2,"nps_low_flag_points":4,"no_contact_flag_points":4,"flag_points":1,"max_per_consultant":10}`。応募の減り方のしきい値は既存の計算 (`proactive`) のものを使う。**知らない名前は無視して読み進め、画面の注意書きに出す** (例: 前の版の `expiry_points`) | 既定値 (左の例と同じ) | `src/handlers/job_copy_live/weekly_review.rs` |
 | 15k | `FLOW_ENABLED` | - | `1` で、流れの見張り役が HubSpot を読み (読むだけ)、つなぎ目の「やること」を作る (ADR-051)。周回の間隔は決まりの表の `cadence_minutes` (既定 15 分)。監査 DB があれば決まりの表と「済み」の印を読み書きする。変更後は再起動 | **HubSpot を 1 回も読まない**。`GET /api/flow/tasks` は `enabled: false` | `src/flow/worker.rs` |
 | 15l | `FLOW_FALLBACK_EMAIL` | - | 担当が決まらない行の行き先のメール。決まりの表の `fallback_email` より先に使う | 決まりの表の値 (空なら行き先なしで「担当がいない」と出す) | `src/flow/worker.rs` |
+| 15m | `FLOW_WRITE_YOMI` | `off` | 商談メモから出した案（ヨミのステージ・次回アクション日）を HubSpot の取引に書くボタン。`button` で、押した人の名前で CRM の書き込みの経路を通して書く（`CRM_WRITES_ENABLED` も要る）。変更後は再起動 | 案は見せるが、書くボタンは出ない | `src/flow/drafts/meeting_followup.rs` |
 
 ---
 
