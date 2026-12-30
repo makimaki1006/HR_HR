@@ -618,7 +618,7 @@ pub struct Inputs {
     pub now: DateTime<FixedOffset>,
 }
 
-fn parse_day(v: &str) -> Option<NaiveDate> {
+pub(super) fn parse_day(v: &str) -> Option<NaiveDate> {
     let v = v.trim();
     if let Ok(d) = NaiveDate::parse_from_str(v, "%Y-%m-%d") {
         return Some(d);
@@ -829,7 +829,7 @@ pub fn assemble(task: &FlowTask, input: &Inputs, settings: &Resolved) -> Vec<Flo
 // ---------------------------------------------------------------------------
 
 /// 取引に結び付いた会社（1 件目）の名前。
-async fn first_company(
+pub(super) async fn first_company(
     hubspot: &HubSpotClient,
     assoc: &BTreeMap<String, (Vec<AssociationRef>, bool)>,
 ) -> Result<Option<String>, DraftError> {
@@ -849,7 +849,7 @@ async fn first_company(
 }
 
 /// 取引に結び付いたコンタクトのメール（重複なし・上限あり）。
-async fn contact_emails(
+pub(super) async fn contact_emails(
     hubspot: &HubSpotClient,
     assoc: &BTreeMap<String, (Vec<AssociationRef>, bool)>,
 ) -> Result<(Vec<String>, bool), DraftError> {
@@ -877,7 +877,7 @@ async fn contact_emails(
 
 /// HubSpot の担当者の JSON から氏名（姓 + 名。求人・アポへ写す担当名と同じ
 /// `consultant_webhook::owner_display_name` の形）。
-fn owner_name_of(v: &Value) -> Option<String> {
+pub(super) fn owner_name_of(v: &Value) -> Option<String> {
     let name = crate::hubspot::consultant_webhook::owner_display_name(
         v["lastName"].as_str().unwrap_or(""),
         v["firstName"].as_str().unwrap_or(""),

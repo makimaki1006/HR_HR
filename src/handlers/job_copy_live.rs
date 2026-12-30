@@ -124,6 +124,9 @@ fn valid_id(id: &str) -> Result<(), ReadError> {
     Ok(())
 }
 
+/// 議事の文の名前・会議番号を伏せる決まり（MTG の前の知らせと同じ、ADR-048）。流れの見張り役のまとめのメールが使う。
+pub(crate) use listings::tools::mtg_reminder::{mask_names, Internal as MeetingInternal};
+
 const OPTION_LABELS_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const OPTION_LABELS_RETRY: Duration = Duration::from_secs(10 * 60);
 /// How long the application response waits for a running definition read after every other read
