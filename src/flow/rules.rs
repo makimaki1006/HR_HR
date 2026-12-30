@@ -553,6 +553,10 @@ pub struct Rule {
     /// 前から残っているものに畳まずに出し、期限は動かし始める日に直して見せる (D116)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_if_on_or_after_go_live: Option<String>,
+    /// `keep_if_on_or_after_go_live` で出すときの期限を、動かし始める日と「その日付の n 営業日前」の遅い方にする (D117)。
+    /// 無ければ動かし始める日
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_due_business_days_before: Option<u32>,
 }
 
 impl Rule {

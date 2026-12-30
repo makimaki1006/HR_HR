@@ -717,6 +717,7 @@ fn 商談日が動かし始める日以降の前確は畳まず_期限を動か�
     let t = &out.tasks[0];
     assert_eq!(t.started_at, "2026-12-28T00:00:00+09:00");
     assert_eq!(t.due_on, "2027-01-04");
+    assert_eq!(t.meeting_on.as_deref(), Some("2027-01-04"));
     assert_eq!(t.overdue_days, 0);
     assert!(!t.key.ends_with(super::detect::CARRIED_SUFFIX));
     assert!(!super::worker::is_carried(t, run.go_live));
@@ -744,7 +745,28 @@ fn 商談日が動かし始める日以降の前確は畳まず_期限を動か�
     );
     assert_eq!(out.tasks.len(), 1, "{:?}", out.tasks);
     assert_eq!(out.tasks[0].due_on, "2027-01-04");
+    assert_eq!(out.tasks[0].meeting_on.as_deref(), Some("2027-01-05"));
     assert!(!super::worker::is_carried(&out.tasks[0], run.go_live));
+    // 商談が先なら、期限は商談の 2 営業日前 (1/11 は祝日なので、1/13 の 2 営業日前は 1/8)。D117
+    apo.props.insert(
+        "scheduled_business_meeting_date".into(),
+        "2027-01-13T05:00:00Z".into(),
+    );
+    let out = run.at(
+        "J06b",
+        "2027-01-05T08:00:00+09:00",
+        std::slice::from_ref(&apo),
+    );
+    assert_eq!(out.tasks[0].due_on, "2027-01-08");
+    assert_eq!(out.tasks[0].overdue_days, 0);
+    assert!(!super::worker::is_carried(&out.tasks[0], run.go_live));
+    // 動かし始めた後に受け取ったアポの期限は、今までどおり受け取って 1 営業日
+    let mut later = apo.clone();
+    later
+        .props
+        .insert(entered("1095457875"), "2027-01-05T03:00:00Z".into());
+    let out = run.at("J06b", "2027-01-05T18:00:00+09:00", &[later]);
+    assert_eq!(out.tasks[0].due_on, "2027-01-06");
     // 商談日が前なら畳む
     apo.props.insert(
         "scheduled_business_meeting_date".into(),

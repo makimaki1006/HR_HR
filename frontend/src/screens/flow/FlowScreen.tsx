@@ -27,12 +27,14 @@ import { Watch } from "./Watch";
 import {
   assigneeState,
   bucketOf,
+  foldTasks,
   groupCarried,
   groupTasks,
   isOverdue,
   summarize,
   todayJst,
   unassignedOnly,
+  type TaskFold,
   type TaskGroup,
 } from "./flowModel";
 import type { FlowTask } from "../../generated/FlowTask";
@@ -136,12 +138,15 @@ function Row({
   today,
   showAssignee,
   pending,
+  inFold = false,
   onDone,
 }: {
   task: FlowTask;
   today: string;
   showAssignee: boolean;
   pending: boolean;
+  /** たたんだ行を開いた中の 1 件か（字下げして出す） */
+  inFold?: boolean;
   onDone: (task: FlowTask) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
@@ -149,12 +154,13 @@ function Row({
   const hasDraft = task.has_draft;
   const bucket = bucketOf(task, today);
   const assignee = assigneeState(task);
-  const rowClass =
+  const bucketClass =
     bucket === "overdue"
       ? "flow-row flow-row-overdue"
       : bucket === "today"
         ? "flow-row flow-row-today"
         : "flow-row";
+  const rowClass = inFold ? `${bucketClass} flow-row-in-fold` : bucketClass;
   const main = (
     <tr className={rowClass}>
       <th scope="row">
@@ -180,6 +186,12 @@ function Row({
       </th>
       <td>
         {task.title}
+        {task.meeting_on !== undefined && (
+          <small className="flow-rule">
+            商談{" "}
+            <time dateTime={task.meeting_on}>{formatDateJst(task.meeting_on, "—")}</time>
+          </small>
+        )}
         {assignee === "fallback" && (
           <span className="flow-mark flow-mark-missing">担当が決まっていない</span>
         )}
@@ -187,9 +199,9 @@ function Row({
           <span className="flow-mark flow-mark-candidate">担当は候補</span>
         )}
       </td>
-      {showAssignee && <td>{assigneeText(task)}</td>}
-      <td>{task.step_from}</td>
-      <td className="flow-nowrap">
+      {showAssignee && <td data-label="担当">{assigneeText(task)}</td>}
+      <td data-label="前の工程">{task.step_from}</td>
+      <td className="flow-nowrap" data-label="期限">
         <time dateTime={task.due_on}>{formatDateJst(task.due_on, "—")}</time>
         {bucket === "overdue" && (
           <span className="flow-mark flow-mark-overdue">▲ 期限を過ぎた</span>
@@ -198,7 +210,10 @@ function Row({
           <span className="flow-mark flow-mark-today">◆ 今日</span>
         )}
       </td>
-      <td className="flow-num">
+      <td
+        className={bucket === "overdue" ? "flow-num" : "flow-num flow-cell-none"}
+        data-label="過ぎた日数"
+      >
         {task.overdue_days > 0
           ? `${String(task.overdue_days)} 営業日`
           : isOverdue(task, today)
@@ -228,7 +243,7 @@ function Row({
           )}
         </div>
       </td>
-      <td>
+      <td className={task.can_mark_done ? undefined : "flow-cell-none"}>
         {task.can_mark_done ? (
           <button
             type="button"
@@ -263,6 +278,82 @@ function Row({
   );
 }
 
+/** 同じ人・同じ番号の行が多いときの 1 行。押すと、すぐ下に 1 件ずつ並ぶ。 */
+function FoldRow({
+  fold,
+  open,
+  showAssignee,
+  onToggle,
+}: {
+  fold: TaskFold;
+  open: boolean;
+  showAssignee: boolean;
+  onToggle: () => void;
+}) {
+  const first = fold.tasks[0];
+  if (first === undefined) return null;
+  const dueOn = fold.tasks.reduce((min, t) => (t.due_on < min ? t.due_on : min), first.due_on);
+  const longest = Math.max(...fold.tasks.map((t) => t.overdue_days));
+  const rowClass =
+    fold.overdue > 0
+      ? "flow-row flow-fold flow-row-overdue"
+      : fold.today > 0
+        ? "flow-row flow-fold flow-row-today"
+        : "flow-row flow-fold";
+  const count = `${String(fold.tasks.length)} 件`;
+  return (
+    <tr className={rowClass}>
+      <th scope="row">
+        <span className="flow-action">{first.action}</span>
+        <small className="flow-rule">{first.junction_label}</small>
+        <button
+          type="button"
+          className="jc-button flow-draft-toggle"
+          aria-expanded={open}
+          aria-label={`${first.junction_label} ${count}を${open ? "閉じる" : "開く"}`}
+          onClick={onToggle}
+        >
+          {open ? `▾ ${count}を閉じる` : `▸ ${count}を開く`}
+        </button>
+      </th>
+      <td>
+        <strong>{count}</strong>
+        {fold.nextMeeting !== null && (
+          <small className="flow-rule">
+            一番近い商談{" "}
+            <time dateTime={fold.nextMeeting}>{formatDateJst(fold.nextMeeting, "—")}</time>
+          </small>
+        )}
+      </td>
+      {showAssignee && <td data-label="担当">{assigneeText(first)}</td>}
+      <td data-label="前の工程">{first.step_from}</td>
+      <td data-label="一番早い期限">
+        <time dateTime={dueOn}>{formatDateJst(dueOn, "—")}</time>
+        {fold.overdue > 0 && (
+          <span className="flow-mark flow-mark-overdue">
+            ▲ 期限を過ぎた {fold.overdue} 件
+          </span>
+        )}
+        {fold.today > 0 && (
+          <span className="flow-mark flow-mark-today">◆ 今日 {fold.today} 件</span>
+        )}
+      </td>
+      <td
+        className={longest > 0 ? "flow-num" : "flow-num flow-cell-none"}
+        data-label="過ぎた日数"
+      >
+        {longest > 0 ? `最長 ${String(longest)} 営業日` : "—"}
+      </td>
+      <td className="flow-cell-none">
+        <span className="flow-none">—</span>
+      </td>
+      <td className="flow-cell-none">
+        <span className="flow-none">—</span>
+      </td>
+    </tr>
+  );
+}
+
 function Group({
   group,
   today,
@@ -281,6 +372,26 @@ function Group({
   // 期限を過ぎた行・今日の行がある工程は最初から開く。人が開いた後はその操作を優先する。
   const [toggled, setToggled] = useState<boolean | null>(null);
   const open = toggled ?? (openAll || group.overdue > 0 || group.today > 0);
+  // たたんだ行のうち、人が開いたもの
+  const [openFolds, setOpenFolds] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleFold = (key: string): void => {
+    setOpenFolds((previous) => {
+      const next = new Set(previous);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
+  };
+  const row = (task: FlowTask, inFold: boolean) => (
+    <Row
+      key={task.key}
+      task={task}
+      today={today}
+      showAssignee={showAssignee}
+      pending={pendingKeys.has(task.key)}
+      inFold={inFold}
+      onDone={onDone}
+    />
+  );
   return (
     <details
       className="flow-group"
@@ -302,7 +413,7 @@ function Group({
         )}
       </summary>
       <div className="flow-scroll">
-        <table className="flow-table">
+        <table className="flow-table flow-task-table">
           <thead>
             <tr>
               <th scope="col">やること</th>
@@ -316,16 +427,23 @@ function Group({
             </tr>
           </thead>
           <tbody>
-            {group.tasks.map((task) => (
-              <Row
-                key={task.key}
-                task={task}
-                today={today}
-                showAssignee={showAssignee}
-                pending={pendingKeys.has(task.key)}
-                onDone={onDone}
-              />
-            ))}
+            {foldTasks(group.tasks, today).flatMap((line) => {
+              if (line.kind === "task") return [row(line.task, false)];
+              const { fold } = line;
+              const opened = openFolds.has(fold.key);
+              return [
+                <FoldRow
+                  key={`fold:${fold.key}`}
+                  fold={fold}
+                  open={opened}
+                  showAssignee={showAssignee}
+                  onToggle={() => {
+                    toggleFold(fold.key);
+                  }}
+                />,
+                ...(opened ? fold.tasks.map((task) => row(task, true)) : []),
+              ];
+            })}
           </tbody>
         </table>
       </div>
@@ -363,7 +481,7 @@ function Carried({
             <span className="flow-count">前から残っているもの {group.count} 件</span>
           </summary>
           <div className="flow-scroll">
-            <table className="flow-table">
+            <table className="flow-table flow-task-table">
               <thead>
                 <tr>
                   <th scope="col">やること</th>

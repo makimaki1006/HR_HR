@@ -5,6 +5,7 @@ import {
   assigneeState,
   bucketOf,
   compareTasks,
+  foldTasks,
   groupCarried,
   groupTasks,
   isOverdue,
@@ -287,5 +288,51 @@ describe("groupCarried", () => {
       ["J23", "合成Y", 1, 1],
     ]);
     expect(groupCarried([])).toEqual([]);
+  });
+});
+
+describe("foldTasks", () => {
+  const TODAY_ = "2027-01-04";
+  const apo = (index: number, meeting: string | undefined, email = "x@example.test"): FlowTask => {
+    const [base] = buildFixtureResponse(TODAY_).tasks;
+    if (!base) throw new Error("見本の行が無い");
+    return {
+      ...base,
+      key: `J06b:${String(index)}`,
+      junction: "J06b",
+      assignee_email: email,
+      count: null,
+      due_on: TODAY_,
+      overdue_days: 0,
+      ...(meeting === undefined ? {} : { meeting_on: meeting }),
+    };
+  };
+  const meetings = ["2027-01-20", undefined, "2027-01-06", "2027-01-13", "2027-01-05"];
+
+  it("同じ人・同じ番号が 5 件までは 1 件ずつ、6 件からたたみ、商談の近い順に並べる", () => {
+    const five = meetings.map((m, i) => apo(i, m));
+    expect(foldTasks(five, TODAY_).map((line) => line.kind)).toEqual(Array(5).fill("task"));
+
+    const other = apo(90, "2027-01-07", "y@example.test");
+    const lines = foldTasks([...five, other, apo(5, "2027-01-08")], TODAY_);
+    expect(lines.map((line) => line.kind)).toEqual(["fold", "task"]);
+    const [first] = lines;
+    if (first?.kind !== "fold") throw new Error("たたんだ行が無い");
+    expect(first.fold.tasks.map((t) => t.meeting_on)).toEqual([
+      "2027-01-05",
+      "2027-01-06",
+      "2027-01-08",
+      "2027-01-13",
+      "2027-01-20",
+      undefined,
+    ]);
+    expect(first.fold.nextMeeting).toBe("2027-01-05");
+    expect([first.fold.overdue, first.fold.today]).toEqual([0, 6]);
+  });
+
+  it("過ぎた商談は「一番近い商談」にしない", () => {
+    const past = Array.from({ length: 6 }, (_, i) => apo(i, i === 5 ? "2027-01-08" : "2026-12-28"));
+    const [line] = foldTasks(past, TODAY_);
+    expect(line?.kind === "fold" && line.fold.nextMeeting).toBe("2027-01-08");
   });
 });

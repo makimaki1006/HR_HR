@@ -235,6 +235,34 @@ describe("API を読む", () => {
     expect(groupOf("リスト")?.open).toBe(false);
   });
 
+  it("同じ人・同じ番号が 5 件を超えたら 1 行にたたみ、開くと商談の近い順に 1 件ずつ「済み」を押せる", async () => {
+    setUrl("");
+    const tasks = Array.from({ length: 6 }, (_, index) => ({
+      ...row(index, "J06b", "2099-01-05"),
+      can_mark_done: true,
+      meeting_on: `2099-01-${String(20 - index)}`,
+    }));
+    const stub = installFetch(() => jsonResponse({ ...buildEmptyResponse(), tasks }));
+    render(<FlowScreen />);
+    const toggle = await screen.findByRole("button", { name: "合成の見出し 6 件を開く" });
+    expect(screen.queryByText("合成案件 0")).toBeNull();
+    expect(screen.queryByRole("button", { name: "済み" })).toBeNull();
+    expect(screen.getByText(/一番近い商談/).textContent).toContain("15");
+
+    fireEvent.click(toggle);
+    expect(actionsOf("アポ").slice(1)).toEqual(
+      [5, 4, 3, 2, 1, 0].map((n) => `合成のやること ${String(n)}`),
+    );
+    fireEvent.click(at(screen.getAllByRole("button", { name: "済み" }), 0));
+    // 1 件だけ消え、5 件になったのでたたまずに並ぶ
+    await waitFor(() => {
+      expect(screen.queryByText("合成案件 5")).toBeNull();
+    });
+    expect(stub.doneCalls).toEqual(["/api/flow/tasks/J06b%3A5/done"]);
+    expect(screen.queryByRole("button", { name: /件を閉じる/ })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "済み" })).toHaveLength(5);
+  });
+
   it("まだ読めていない決まりがあれば、0 件と言い切らない", async () => {
     setUrl("");
     installFetch(() => jsonResponse({ ...buildEmptyResponse(), unread_rules: 2 }));
