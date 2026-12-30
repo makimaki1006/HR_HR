@@ -695,7 +695,6 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `NOTICE_DM_DRY_RUN_RECIPIENTS` | - | `1` で試し。宛先には送らず、だれに何件届くかだけをオーナーの知らせに入れる (取引名は出さない)。**空・`0` のときだけ本当に送る**。`true`・`on` などほかの値は、宛先を 0 人にしてオーナーに知らせる | 宛先に送る |
 | `NOTICE_DM_FLOW_SECTION` | 出す | `0` で、朝の知らせの「やること」の欄だけ止める。欄が出るのは `FLOW_ENABLED=1` のときだけ | 出す |
 | `NOTICE_DM_FLOW_MAX_ROWS` | `30` | 1 通に並べる行数。残りは件数だけ。0・数でない値は既定 | 既定 |
-| `NOTICE_DM_FLOW_GO_LIVE_DATE` | `2027-01-04` | この日 (日本時間) より前に始まったものを、欄の数に入れない。空にすると区別しない。決まりの表の `go_live_date` と同じ日にする | 既定 |
 
 ### リクロジの毎朝の数を夜の機械で動かす設定 (2026-12-30)
 
@@ -752,32 +751,68 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 
 | 変数 | デフォルト | 用途 | 未設定時影響 |
 |------|----------|------|-------------|
-| `FLOW_GITHUB_READ_TOKEN` | - | GitHub を読むだけのトークン。1 日 1 回、定期のワークフローの最後の実行とその月の実行時間を読む | GitHub は見張れていない扱い |
+| `FLOW_GITHUB_READ_TOKEN` | - | GitHub を読むだけのトークン (Actions と Contents の読み取り)。朝の知らせの前と、管理者が画面を開いたときに、ワークフローの定期の設定・最後の実行・その月の実行時間と、本番に出ている版を読む | GitHub は「設定が無くて見張れていない」 |
 | `FLOW_WATCH_GITHUB_REPOS` | - | 見張るリポジトリ (`持ち主/名前` をカンマ区切り) | トークンがあっても見張らない |
-| `FLOW_WATCH_GITHUB_EXPECTED_OFF` | - | 止めてあると分かっているワークフロー (`ファイル名` か `持ち主/名前:ファイル名`)。知らせに出さない | 手で無効にしたもの以外は全部見張る |
-| `FLOW_WATCH_GITHUB_STALE_DAYS` | `2` | 定期の実行がこの日数より古ければ止まっている | 既定 |
+| `FLOW_WATCH_EXPECTED_OFF` | - | 止めてあると分かっているもの。`名前=2026-12-20 理由` をカンマ区切り。名前はワークフローの `ファイル名` か `持ち主/名前:ファイル名`、心拍の名前、`mac`。知らせに出さず、画面では別の表に出す | schedule をコメントにしたもの・GitHub の画面で止めたもの以外は全部見張る |
+| `FLOW_WATCH_GITHUB_GRACE_HOURS` | `12` | 動くはずの時刻からこの時間が過ぎても動いていなければ止まっている | 既定 |
+| `FLOW_WATCH_GITHUB_DISPATCHED` | - | 定期でなく別の所から起動されるワークフロー。`ファイル名:時間` か `ファイル名:時間:平日` をカンマ区切り | 定期のものだけを見張る |
+| `FLOW_WATCH_DEPLOY_HOURS` | `24` | main に次の版が入ってからこの時間が過ぎても本番が古い版のままなら知らせる (直らなければ 7 日ごと) | 既定 |
 | `FLOW_WATCH_ACTIONS_MINUTES_ALERT` | `1400` | その月の実行時間 (分) がこれを超えたら知らせる | 既定 |
-| `FLOW_WATCH_GITHUB_MAX_CALLS` | `60` | 1 回の読み取りで GitHub を呼ぶ回数の上限 | 既定 |
+| `FLOW_WATCH_GITHUB_MAX_CALLS` | `150` | 1 回の読み取りで GitHub を呼ぶ回数の上限 | 既定 |
 | `FLOW_WATCH_GITHUB_API` | GitHub の公開の API | 接続先。試験の差し替え用で、本番では入れない | 既定 |
-| `FLOW_WATCH_MAC_SHEET_ID`・`FLOW_WATCH_MAC_RANGE` | - | 毎朝の回の貼り付け先のシートと、最後に貼った時刻のセル | 毎朝の回は見張らない |
+| `FLOW_WATCH_MAC_SHEET_ID`・`FLOW_WATCH_MAC_RANGE` | - | 毎朝の回の貼り付け先のシートと、最後に貼った時刻のセル (`タブ名!B1`)。結果はオーナーにだけ出す | 毎朝の回は見張らない |
 | `FLOW_WATCH_MAC_MAX_HOURS` | `26` | 最後に貼った時刻がこれ (時間) より古ければ止まっている | 既定 |
 | `FLOW_HEARTBEAT_TOKEN` | - | 心拍の口 `POST /api/flow/heartbeat` の鍵 | 口は 404 |
-| `FLOW_WATCH_HEARTBEAT_NAMES` | - | 受け付ける心拍の名前 (カンマ区切り)。`名前:時間` でその時間を超えたら止まっている (既定 26 時間、1〜744) | 心拍を全部断る |
+| `FLOW_WATCH_HEARTBEAT_NAMES` | - | 受け付ける心拍の名前 (カンマ区切り)。`名前:時間` か `名前:時間:平日` でその時間を超えたら止まっている (既定 26 時間、1〜744) | 心拍を全部断る |
 
-### on にする順と、その前に要ること (案)
+### on にする順 (案)
 
-上から順に。1 つ入れたら再起動し、画面で確かめてから次へ進む。どれも値を外して再起動すれば止まる。
+段 1 → 2 → 3 の順。1 行ずつ入れて再起動し、「確かめること」を見てから次へ進む。段 4 (AI) は、再開が決まるまで入れない。
 
-| 順 | 入れる設定 | 前に要ること | 止まっている間の見え方 |
-|---|-----------|-------------|---------------------|
-| 1 | `FLOW_ENABLED=1`・`FLOW_FALLBACK_EMAIL` | 監査 DB と CRM の HubSpot の鍵。見る人を `CONSULTING_TESTER_EMAILS` に入れる。動いたら、担当の対応表で役割とユニットの所属を人が確かめ、決まりの表の `go_live_date` (動かし始める日) を合わせる | 「やること」が出ない |
-| 2 | `NOTICE_DM_ENABLED=1`・`NOTICE_DM_OWNER_EMAIL` | Slack の Bot・宛先の表・`GOOGLE_SA_KEY_B64` (§1 の 15e〜15h) | 朝の知らせが届かない |
-| 3 | `NOTICE_DM_RECIPIENTS` | 先に `NOTICE_DM_DRY_RUN_RECIPIENTS=1` も入れ、オーナーに届く試しの行を確かめる。全員を `CONSULTING_TESTER_EMAILS` に入れる。よければ `NOTICE_DM_DRY_RUN_RECIPIENTS` を消す | オーナーだけに届く |
-| 4 | `FLOW_LIST_INTAKE_ASSIGN` | 担当の一覧を決める | 配る案に担当が入らない |
-| 5 | `CALL_RANK_ENABLED=1` | 接触の判定がたまっていること。初めの読み取りは朝の業務時間を避けて始まる | 点順を選ぶと、使えないと出る |
-| 6 | `FLOW_ZOOM_CREATE=button`・`FLOW_ZOOM_CREATE_FIRST_MTG=button` | Zoom のアプリに会議を作る権限を足す。試しに 1 件作って確かめる | 会議の案を見せるだけ |
-| 7 | `FLOW_WRITE_YOMI=button`・`FLOW_WRITE_STAGES=button`・`FLOW_WRITE_REPORT_DRAFT=button`・`WEEKLY_REVIEW_WRITES_ENABLED=1` | **どれも `CRM_WRITES_ENABLED=1` が要る** (無ければ押しても書かない)。CRM の画面の書き込みも一緒に開く。先に `CRM_WRITE_DEAL_ALLOWLIST` で 1 件だけ試せる。HubSpot の鍵に取引の書き込みの権限が要る | 案を見せるだけ。週 1 の見直しは「まだ保存されません」と出る |
-| 8 | `FLOW_MAEKAKU_SLACK=auto`・`FLOW_MAEKAKU_SLACK_CHANNEL` | **先に、別の仕組みで動いている前日確認の知らせ (HubSpot の自動化) を止める** (止めないと 2 通届く)。Bot をチャンネルに入れる。画面でまとめの文を確かめてから | 朝のまとめを送らない。画面では見られる |
-| 9 | `CLOUDSIGN_CLIENT_ID`・`FLOW_PAYMENTS_SHEET_ID` | 読むだけ。CloudSign の鍵を用意する。入金のシートを、`GOOGLE_SA_KEY_B64` のサービスアカウントに閲覧で共有する | 「確かめられない」と出す |
-| 10 | `FLOW_WATCH_*`・`FLOW_GITHUB_READ_TOKEN`・`FLOW_HEARTBEAT_TOKEN` | 読むだけのトークンを作る。心拍は、送る側 (GAS) にも同じ鍵を入れる。順 2 の知らせが動いていること | 「設定が無くて見張れていない」とみなす |
-| 11 | `FLOW_MEETING_PREP_AI`・`FLOW_MAEKAKU_AI=auto`・`FLOW_ONE_ON_ONE_AI=auto` | MiniMax の再開が決まった後。`MINIMAX_API_KEY` と月の枠の残り | 材料だけを出す |
+**共通の戻し方**: 値を外して再起動する。監査 DB の表は残っても害は無い。HubSpot に書いた値・作った会議・送った知らせは、設定を外しても戻らない。
+
+#### 段 1: 読むだけ
+
+HubSpot・シート・CloudSign・GitHub を読むだけ。人には送らない。
+
+| 順 | 入れる設定 | 入れる前に確かめること | 入れた後に確かめること | 戻し方 |
+|---|-----------|--------------------|--------------------|-------|
+| 1-1 | `FLOW_ENABLED=1`・`FLOW_FALLBACK_EMAIL` | 本番の `/health` の版が、入れたい main と同じ。監査 DB と CRM の HubSpot の鍵がある。段 2・3 の設定が入っていない。見る人が `CONSULTING_TESTER_EMAILS` に入っている (管理者は要らない) | 数分待って `/app/flow` の「○時点」が出る。管理者の `GET /api/flow/rules` の `stored` が `false` (`true` なら、前に保存した表が使われていて新しい行や欄が効かない)。画面の注意に、項目が無い・ステージが無い、が出ていない | 共通。「やること」が消える |
+| 1-2 | (設定なし。管理画面の担当の対応表) | 1-1 が動いている | 役割とユニットの所属を人が確かめて保存する。「担当が決まっていない」の行が減る。ユニット長を確かめると 1on1 の行が出る | 画面で確かめを外す |
+| 1-3 | `CALL_RANK_ENABLED=1` | 接触の判定がたまっている | 次の朝、架電一覧の「つながりやすさ順」を選んで並ぶ | 共通。点順を選ぶと「使えない」と出る |
+| 1-4 | `FLOW_LIST_INTAKE_ASSIGN` | 担当の一覧を決める。JSON の形を手元で確かめる | `/app/list-intake` に見本のファイルを入れ、配る案に担当が入る | 共通。担当なしの件数だけになる |
+| 1-5 | `CLOUDSIGN_CLIENT_ID` | 鍵を用意する | 締結済みの数件で、読んだプラン・金額・開始日が書類と同じ。プランの書き方が違えば、設定「1 次チェックの照合」に対応を入れる | 共通。「読む鍵が無い」と出る |
+| 1-6 | `FLOW_PAYMENTS_SHEET_ID` | 入金のシートを、`GOOGLE_SA_KEY_B64` のサービスアカウントに閲覧で共有する | 期日を過ぎた請求の数件が、シートと同じ | 共通。「確かめられない」と出る |
+| 1-7 | `FLOW_GITHUB_READ_TOKEN`・`FLOW_WATCH_*`・`FLOW_HEARTBEAT_TOKEN` | 読むだけのトークンを作る。止めてあるものを `FLOW_WATCH_EXPECTED_OFF` に書く。心拍は、送る側 (GAS) にも同じ鍵を入れる | `/app/flow` の見張りの表 (管理者だけ) に、止まっているものと止めてあるものが分かれて出る | 共通。「設定が無くて見張れていない」と出る |
+
+#### 段 2: 知らせ
+
+社員の Slack に届く。顧客・応募者に送る設定は無い。
+
+| 順 | 入れる設定 | 入れる前に確かめること | 入れた後に確かめること | 戻し方 |
+|---|-----------|--------------------|--------------------|-------|
+| 2-1 | `NOTICE_DM_ENABLED=1`・`NOTICE_DM_OWNER_EMAIL` | もう入っていないかを見る (入っていれば、1-1 を入れた時点で「やること」の欄が増える)。Slack の Bot・宛先の表・`GOOGLE_SA_KEY_B64` (§1 の 15e〜15h) | 次の平日の朝、オーナーに 1 通だけ届く。件数が `/app/flow` と合う | 共通。欄だけ止めるなら `NOTICE_DM_FLOW_SECTION=0` |
+| 2-2 | `NOTICE_DM_RECIPIENTS` と `NOTICE_DM_DRY_RUN_RECIPIENTS=1` を同時に | 全員が `CONSULTING_TESTER_EMAILS` に入っている。役割の書き方 (`cs` / `manager`) | オーナーの 1 通に、だれに何件届くかが出る。書き方の誤りの行が無い | 共通 |
+| 2-3 | `NOTICE_DM_DRY_RUN_RECIPIENTS` を外す | 2-2 の件数と人が合っている | 次の平日の朝、本人に自分の分だけが届く | `NOTICE_DM_DRY_RUN_RECIPIENTS=1` に戻す。止めるなら `NOTICE_DM_RECIPIENTS` も外す |
+| 2-4 | `FLOW_MAEKAKU_SLACK=auto`・`FLOW_MAEKAKU_SLACK_CHANNEL` | **先に、別の仕組みで動いている前日確認の知らせを止める** (止めないと 2 通届く)。Bot をチャンネルに入れる。画面でまとめの文を読む | 次の営業日の朝、チャンネルに 1 通だけ届く | 共通。前の仕組みを動かし直す |
+
+#### 段 3: 書き込みと会議の作成
+
+どれも人がボタンを押したときだけ動く。
+
+| 順 | 入れる設定 | 入れる前に確かめること | 入れた後に確かめること | 戻し方 |
+|---|-----------|--------------------|--------------------|-------|
+| 3-1 | `CRM_WRITE_DEAL_ALLOWLIST` に試しの取引 1 件 (`CRM_WRITES_ENABLED` が既に `1` なら要らない) | `CRM_WRITES_ENABLED` の今の値。`1` なら、3-2 を入れた時点で担当の取引の全部に書ける。HubSpot の鍵に取引の書き込みの権限がある | 3-2 で使う | 共通 |
+| 3-2 | `FLOW_WRITE_YOMI=button`・`FLOW_WRITE_STAGES=button`・`FLOW_WRITE_REPORT_DRAFT=button` を 1 つずつ | 画面の「書くはずの値」を、HubSpot の今の値と数件見比べる | 試しの取引で 1 回押し、HubSpot の変更履歴に 1 回だけ、押した人の操作として残る | 共通。書いた値は、HubSpot の変更履歴を見て人が戻す |
+| 3-3 | `CRM_WRITES_ENABLED=1` | 3-2 の試しが合っている。CRM の画面の書き込みも全部の取引で開くことを知っている | 担当の人が、自分の取引だけに書ける | 共通。CRM の画面の書き込みも止まる |
+| 3-4 | `WEEKLY_REVIEW_WRITES_ENABLED=1` | 3-3 が入っている | 1 件保存し、HubSpot の次のアクションに入る | 共通。「まだ保存されません」と出る |
+| 3-5 | `FLOW_ZOOM_CREATE=button` | Zoom のアプリに、会議を作る・予定を読む権限を足す | 試しに 1 件作り、日時・ホストが合い、もう一度押しても 2 つできない | 共通。作った会議は Zoom で消す |
+| 3-6 | `FLOW_ZOOM_CREATE_FIRST_MTG=button` | 3-5 が合っている | 同じ | 同じ |
+
+#### 段 4: AI (再開が決まるまで入れない)
+
+| 順 | 入れる設定 | 入れる前に確かめること | 入れた後に確かめること | 戻し方 |
+|---|-----------|--------------------|--------------------|-------|
+| 4-1 | `FLOW_MEETING_PREP_AI=button`・`FLOW_MAEKAKU_AI=auto`・`FLOW_ONE_ON_ONE_AI=auto` を 1 つずつ | MiniMax の再開が決まっている。`MINIMAX_API_KEY` と枠の残り | 数件を元の文字起こしと読み比べ、引用が合う | 共通。材料だけを出す |
+
+`FLOW_WRITE_OWNER`・`FLOW_WRITE_TARGETS` は、何を入れても動かない。
