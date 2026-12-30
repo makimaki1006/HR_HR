@@ -345,10 +345,37 @@ pub enum RecordSource {
     /// 報告の記録が見つからない応募がある取引 (案件管理の「応募の報告」と同じ計算)。
     /// 始まりの項目は [`UNREPORTED_SINCE`] (記録が見つからない応募のうち、一番古い応募の日)
     ApplicantReports,
+    /// 運用中なのに掲載中の求人が 0 件の取引。始まりは、最後の求人の掲載が終わった日
+    ZeroLive,
+    /// 掲載中の求人があるのに 7 日応募が無い取引。始まりは、その週の回の日 (金曜)
+    QuietWeek,
+    /// 次の MTG の予定日が分かる取引。始まりは、予定日の 2 営業日前
+    NextMtg,
+    /// 締結した申込書が見つかった商談の取引。始まりは、締結の日時
+    OrderReturned,
+    /// 入金の期日を過ぎた請求 (業務管理部と CS で 1 つずつ)。始まりは、期日
+    OverduePayments,
+    /// FS と BPO の両方に配られた会社 (件数で 1 つ)。始まりは、数えた日
+    DuplicateCompanies,
 }
 
 /// [`RecordSource::ApplicantReports`] の始まりの項目
 pub const UNREPORTED_SINCE: &str = "unreported_since";
+
+impl RecordSource {
+    /// 渡す記録の、始まりの項目の名前 (決まりの表の `start_property`)
+    pub fn start_property(self) -> &'static str {
+        match self {
+            Self::ApplicantReports => UNREPORTED_SINCE,
+            Self::ZeroLive => "live_ended_on",
+            Self::QuietWeek => "quiet_week_on",
+            Self::NextMtg => "mtg_prepare_on",
+            Self::OrderReturned => "order_signed_at",
+            Self::OverduePayments => "payment_due_on",
+            Self::DuplicateCompanies => "counted_on",
+        }
+    }
+}
 
 fn d_holding_threshold() -> u32 {
     1000
@@ -424,6 +451,10 @@ pub struct Rule {
     /// 記録を HR_HR の中の計算から受け取る (無ければ HubSpot の Search で読む)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<RecordSource>,
+    /// この決まり (計算から受け取る決まりの ID) に記録がある取引は、ここでは出さない
+    /// (予定日の分かる取引の J22d と、分からない取引の J22 を重ねない)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unless_rule: Option<String>,
     /// 今いるステージ (どれか)。`in_stage` では始まりの印、`date_offset` では「ここから出たら消える」
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<StageRef>,
@@ -800,15 +831,17 @@ impl Rule {
                 }
             }
         }
-        if self.source.is_some()
-            && (self.kind != RuleKind::InStage
+        if let Some(source) = self.source {
+            let start = source.start_property();
+            if self.kind != RuleKind::InStage
                 || self.object != ObjectKind::Deal
-                || self.start_property.as_deref() != Some(UNREPORTED_SINCE)
-                || self.aggregate.is_some())
-        {
-            e.push(p(format!(
-                "source を使う決まりは、取引の in_stage で、start_property を {UNREPORTED_SINCE} にしてください"
-            )));
+                || self.start_property.as_deref() != Some(start)
+                || self.aggregate.is_some()
+            {
+                e.push(p(format!(
+                    "source を使う決まりは、取引の in_stage で、start_property を {start} にしてください"
+                )));
+            }
         }
         if matches!(
             self.aggregate,

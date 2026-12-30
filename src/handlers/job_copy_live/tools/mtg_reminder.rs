@@ -2757,10 +2757,48 @@ pub(crate) fn hide_mail_subjects(card: &mut DealCard) {
     }
 }
 
+/// 取引 → 次の MTG の日（稼働中の全取引。画面と同じ予定の取り方・当て方）と、予定を読めなかった所。
+/// 流れの見張り役が営業日の朝に呼ぶ。シートは手元の値だけを使う（取り直しは [`refresh_promise_sources`]）。
+pub(crate) async fn next_dates(
+    service: &JobReadService,
+) -> Result<(BTreeMap<String, NaiveDate>, Vec<String>), ToolError> {
+    let query = ReminderQuery {
+        owner: Some("all".into()),
+        days: Some(MAX_DAYS),
+    };
+    let answer = answer(service, &query, "", true).await?;
+    let mut dates = BTreeMap::new();
+    let near = answer
+        .cards
+        .iter()
+        .filter_map(|c| Some((&c.deal_id, &c.upcoming.first()?.date)));
+    let later = answer
+        .later_deals
+        .iter()
+        .filter_map(|d| Some((&d.deal_id, d.next_mtg.as_ref()?)));
+    for (id, day) in near.chain(later) {
+        if let Some(day) = cs::date10(day) {
+            dates.insert(id.clone(), day);
+        }
+    }
+    let gaps = answer.gaps.into_iter().filter(|g| g.plans);
+    Ok((dates, gaps.map(|g| g.what).collect()))
+}
+
 pub(crate) async fn run(
     service: &JobReadService,
     query: &ReminderQuery,
     email: &str,
+) -> Result<ReminderAnswer, ToolError> {
+    answer(service, query, email, false).await
+}
+
+/// `held` なら、シートは手元の値だけを使う（人が見ている印を付けず、読みに行かない）。
+async fn answer(
+    service: &JobReadService,
+    query: &ReminderQuery,
+    email: &str,
+    held: bool,
 ) -> Result<ReminderAnswer, ToolError> {
     let today = today();
     let days = query.days.unwrap_or(DEFAULT_DAYS).clamp(1, MAX_DAYS);
@@ -2854,11 +2892,19 @@ pub(crate) async fn run(
     // ---- シート（コンサルKPI と同じもの） ----
     let cq = crate::handlers::call_quality::routes::cq_state()
         .map_err(|_| ToolError::Cannot("コンサルKPI のシートが設定されていません".into()))?;
-    cs::note_view(Some(cs::VIEW_WAIT)).await;
-    let sheets = cs::load(&cq.client, &cq.store)
-        .await
-        .map_err(|_| ToolError::Cannot("コンサルKPI のシートを読めませんでした".into()))?;
-    let summary = cs::load_call_summary(&cq.client, &cq.store, false).await;
+    let (sheets, summary) = if held {
+        let sheets = cs::held(&cq.store).await.ok_or_else(|| {
+            ToolError::Cannot("コンサルKPI のシートがまだ手元にありません".into())
+        })?;
+        (sheets, cs::held_call_summary(&cq.store).await)
+    } else {
+        cs::note_view(Some(cs::VIEW_WAIT)).await;
+        let sheets = cs::load(&cq.client, &cq.store)
+            .await
+            .map_err(|_| ToolError::Cannot("コンサルKPI のシートを読めませんでした".into()))?;
+        let summary = cs::load_call_summary(&cq.client, &cq.store, false).await;
+        (sheets, summary)
+    };
 
     // ---- Zoom の予定（見ている取引の担当の分だけ） ----
     let mut hosts: Vec<(String, String, String)> = deals

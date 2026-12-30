@@ -46,7 +46,7 @@ pub(super) fn cloudsign() -> Option<&'static CloudSignClient> {
 }
 
 /// 会社名が同じ締結済みの書類 (使う書類, 外した書類)。申込書という名前の書類があれば、それだけを使う
-fn same_company<'a>(docs: &'a [Document], company: &str) -> (Vec<&'a Document>, Vec<&'a Document>) {
+pub(super) fn same_company<'a>(docs: &'a [Document], company: &str) -> (Vec<&'a Document>, Vec<&'a Document>) {
     let want = split_company(company).core;
     if want.is_empty() {
         return Default::default();
@@ -70,8 +70,34 @@ fn same_company<'a>(docs: &'a [Document], company: &str) -> (Vec<&'a Document>, 
 }
 
 fn unread(e: impl std::fmt::Display) -> Found {
+    Found::None(unread_text(e))
+}
+
+fn unread_text(e: impl std::fmt::Display) -> String {
     tracing::warn!(error = %e, "flow: CloudSign を読めませんでした");
-    Found::None("CloudSign を読めませんでした。少し待ってから作り直してください".into())
+    "CloudSign を読めませんでした。少し待ってから作り直してください".into()
+}
+
+/// `from` から後に締結した書類の全部。読めない・多すぎるときは理由 (一部だけで「無い」と言わない)
+pub(super) async fn signed_since(
+    client: &CloudSignClient,
+    from: Option<String>,
+) -> Result<Vec<Document>, String> {
+    let mut docs = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let list = client
+            .list_documents(&ListQuery::signed(from.clone(), None, page))
+            .await
+            .map_err(unread_text)?;
+        let n = list.documents.len();
+        docs.extend(list.documents);
+        let more =
+            list.total.is_some_and(|t| t > docs.len() as i64) || (list.total.is_none() && n >= 100);
+        if n == 0 || !more {
+            return Ok(docs);
+        }
+    }
+    Err("締結済みの書類が多く、全部は見られませんでした。CloudSign で探してください".into())
 }
 
 /// この取引の申込書を探して読む。`entered` の `back_days` 日前から後に締結した書類を見る
@@ -85,28 +111,10 @@ pub(super) async fn find_form(
     let from = chrono::DateTime::parse_from_rfc3339(entered)
         .ok()
         .map(|t| (t - chrono::Duration::days(back_days)).to_rfc3339());
-    let mut docs = Vec::new();
-    for page in 1..=MAX_PAGES + 1 {
-        if page > MAX_PAGES {
-            return Found::None(
-                "締結済みの書類が多く、全部は見られませんでした。CloudSign で探してください".into(),
-            );
-        }
-        let list = match client
-            .list_documents(&ListQuery::signed(from.clone(), None, page))
-            .await
-        {
-            Ok(l) => l,
-            Err(e) => return unread(e),
-        };
-        let n = list.documents.len();
-        docs.extend(list.documents);
-        let more =
-            list.total.is_some_and(|t| t > docs.len() as i64) || (list.total.is_none() && n >= 100);
-        if n == 0 || !more {
-            break;
-        }
-    }
+    let docs = match signed_since(client, from).await {
+        Ok(d) => d,
+        Err(why) => return Found::None(why),
+    };
     let (hit, other) = same_company(&docs, company);
     let other = other.iter().map(|d| d.title.trim().to_string()).collect();
     let id = match hit.as_slice() {

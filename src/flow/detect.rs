@@ -181,6 +181,9 @@ pub struct FlowRecord {
     pub props: BTreeMap<String, String>,
     /// `NoNewerCompanyDeal` の答え。読み取り側が調べられなかったら None (条件は成り立つとみなす)
     pub newer_company_deal: Option<bool>,
+    /// 「やること」の key の末尾に足す文字。1 つの取引から行を 2 つ以上出すとき・下書きが読む印に使う
+    /// (`:to:ops`・`:doc:<書類の ID>`)。ふつうは空
+    pub key_suffix: String,
     /// 集計の決まりで、この 1 件が何件ぶんか (担当ごとの件数を Search の total で数えたとき)。None は 1 件
     pub weight: Option<u32>,
 }
@@ -685,7 +688,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
     > = BTreeMap::new();
     let mut seen = HashSet::new();
     for r in records {
-        if !seen.insert(r.id.as_str()) || !in_scope(rule, r, ctx.owners) {
+        if !seen.insert((r.id.as_str(), r.key_suffix.as_str())) || !in_scope(rule, r, ctx.owners) {
             continue;
         }
         let Some(start) = start_of(rule, r, ctx) else {
@@ -737,7 +740,13 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             }
             continue;
         }
-        let key = format!("{}:{}:{}", rule.rule.id, r.id, start.timestamp());
+        let key = format!(
+            "{}:{}:{}{}",
+            rule.rule.id,
+            r.id,
+            start.timestamp(),
+            r.key_suffix
+        );
         if ctx.done.contains(&key) {
             continue;
         }
