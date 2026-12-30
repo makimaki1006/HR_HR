@@ -1,7 +1,8 @@
 //! 4-3 会計ソフトに取り込むファイル (J16b、月末の 3 営業日前)。
 //!
-//! 入れるのは、**前の回の日から今回の日の前の日までに「計上済み」に入った取引** (D105)。回の日は決まりの表と暦から
-//! 計算し、ファイルを作ったかどうかには頼らない (同じ回は何度開いても同じ取引になり、隣の回と抜けも重なりも無い)。
+//! 入れるのは、**前の回の日から今回の日の前の日までに「計上済み」に入り、今も「計上済み」にいる取引** (D105)。
+//! 回の日は決まりの表と暦から計算し、ファイルを作ったかどうかには頼らない (隣の回と抜けも重なりも無い)。
+//! もう「MF計上済み」へ移った取引は、会計ソフトに入れ終えているので入れない (売上が二重に立つ)。件数だけを出す。
 //! 前の回より前から残っている取引・次の回に入る取引・「計上待ち」は、件数だけを出す。
 //! 会計ソフトには登録しない (経理が取り込む)。
 
@@ -37,12 +38,29 @@ fn period(
 
 /// HubSpot から読んだもの
 struct Read {
-    /// 期間のうちに「計上済み」に入った取引
+    /// 期間のうちに「計上済み」に入り、今も「計上済み」にいる取引 (ファイルに入れる)
     list: source::BookedList,
+    /// 期間のうちに「計上済み」に入り、もう「MF計上済み」へ移った件数
+    moved: usize,
     /// 今「計上済み」「計上待ち」にいる取引 (件数を出すためだけ)
     now: source::BookedList,
-    /// 「計上済み」「MF計上済み」「計上待ち」の ID
+    /// [`STAGES`] の ID
     stages: Vec<String>,
+}
+
+impl Read {
+    fn new(mut list: source::BookedList, now: source::BookedList, stages: Vec<String>) -> Self {
+        let all = list.deals.len();
+        // 「計上済み」と言い切れるものだけを残す (二重に入れないため)
+        list.deals.retain(|d| d.stage == stages[0]);
+        let moved = all - list.deals.len();
+        Self {
+            list,
+            moved,
+            now,
+            stages,
+        }
+    }
 }
 
 fn month_of(d: NaiveDate) -> String {
@@ -51,7 +69,7 @@ fn month_of(d: NaiveDate) -> String {
 
 fn notes(read: &Read, (from, to): (NaiveDate, NaiveDate)) -> Vec<String> {
     let mut out = Vec::new();
-    let [done, mf, waiting] = [0, 1, 2].map(|i| read.stages[i].as_str());
+    let [done, waiting] = [0, 2].map(|i| read.stages[i].as_str());
     let current = month_of(to + Duration::days(1));
     let mut earlier: BTreeMap<String, usize> = BTreeMap::new();
     for m in read
@@ -75,10 +93,10 @@ fn notes(read: &Read, (from, to): (NaiveDate, NaiveDate)) -> Vec<String> {
             list.join("、")
         ));
     }
-    let moved = read.list.deals.iter().filter(|d| d.stage == mf).count();
-    if moved > 0 {
+    if read.moved > 0 {
         out.push(format!(
-            "今「MF計上済み」にいる取引が {moved} 件入っています。会計ソフトにもう入っていれば、取り込むと二重になります"
+            "この期間の取引のうち {} 件は、もう「MF計上済み」（会計ソフトに計上済み）なので入れていません",
+            read.moved
         ));
     }
     let in_done = |f: &dyn Fn(NaiveDate) -> bool| -> Vec<NaiveDate> {
@@ -134,7 +152,7 @@ fn draft(
     warnings.extend(skipped);
     warnings.extend(file.warnings.iter().cloned());
     let mut body = format!(
-        "{} から {} までに「計上済み」に入った取引 {} 件のうち、{} 件をファイルにしました。\n合計 {} 円（うち消費税 {} 円）\n\n計上月ごと（1 件ごとの計上月は、ファイルの「摘要」「仕訳メモ」にあります）:\n",
+        "{} から {} までに「計上済み」に入り、今も「計上済み」にいる取引 {} 件のうち、{} 件をファイルにしました。\n合計 {} 円（うち消費税 {} 円）\n\n計上月ごと（1 件ごとの計上月は、ファイルの「摘要」「仕訳メモ」にあります）:\n",
         range.0,
         range.1,
         list.deals.len(),
@@ -234,7 +252,7 @@ impl Drafter for Accounting {
             let stages = stage_ids(hs, &STAGES).await?;
             let list = source::entered_done_between(hs, &stages[0], &stages[1], range).await?;
             let now = source::booked_now(hs, &[stages[0].clone(), stages[2].clone()]).await?;
-            let read = Read { list, now, stages };
+            let read = Read::new(list, now, stages);
             Ok(vec![draft(&read, range, &order_settings::accounting(ctx))?])
         })
     }
@@ -264,6 +282,11 @@ mod tests {
         cfg.holidays.extend(extra.iter().map(|h| h.to_string()));
         let (days, yearly) = cfg.holiday_set();
         (cfg, BusinessCalendar::new(days, yearly))
+    }
+
+    fn memo_has_no(file: &AccountingFile, text: &str) -> bool {
+        let memo = |r: &Vec<String>| file.value(r, "仕訳メモ").unwrap_or_default().to_string();
+        file.rows.iter().all(|r| !memo(r).contains(text))
     }
 
     #[test]
@@ -306,16 +329,18 @@ mod tests {
 
     #[test]
     fn 前の月の分は計上月つきで入り_残り_次の回_計上待ちは件数を出す() {
-        let mut read = Read {
-            list: source::BookedList {
+        let mut read = Read::new(
+            source::BookedList {
                 deals: vec![
                     deal("1", Some(110_000), "2026-11-27", "done"),
-                    deal("2", Some(220_000), "2026-12-20", "mf"),
+                    deal("2", Some(220_000), "2026-12-20", "done"),
+                    // もう会計ソフトに入れた取引
+                    deal("8", Some(880_000), "2026-12-02", "mf"),
                     deal("3", None, "2026-12-20", "done"),
                 ],
                 truncated: false,
             },
-            now: source::BookedList {
+            source::BookedList {
                 deals: vec![
                     deal("1", Some(110_000), "2026-11-27", "done"),
                     deal("3", None, "2026-12-20", "done"),
@@ -326,8 +351,8 @@ mod tests {
                 ],
                 truncated: false,
             },
-            stages: vec!["done".into(), "mf".into(), "waiting".into()],
-        };
+            vec!["done".into(), "mf".into(), "waiting".into()],
+        );
         let range = (d("2026-11-25"), d("2026-12-22"));
         let out = draft(&read, range, &Default::default()).unwrap();
         assert!(
@@ -339,7 +364,7 @@ mod tests {
         assert!(body.contains("・2026-11: 1 件\n・2026-12: 1 件"), "{body}");
         for want in [
             "前の月の分が入っています（2026-11 が 1 件）",
-            "「MF計上済み」にいる取引が 1 件",
+            "取引のうち 1 件は、もう「MF計上済み」",
             "残っている取引が 2 件あります（一番古いのは 2023-01）",
             "2026-12-23 以降に計上した取引が 1 件",
             "「計上待ち」の取引が 1 件",
@@ -355,6 +380,7 @@ mod tests {
         // 1 件ごとに計上月の欄がある
         let (entries, _) = source::accounting_entries(&read.list.deals);
         let file = accounting_file::build(&entries, &Default::default());
+        assert!(memo_has_no(&file, "取引 8"));
         let memo: Vec<_> = file
             .rows
             .iter()
