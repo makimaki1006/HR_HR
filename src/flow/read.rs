@@ -708,7 +708,7 @@ pub async fn count_for_owner(
     default_lookback: u32,
     owner_property: &str,
     owner_id: &str,
-    go_live: Option<NaiveDate>,
+    split: Option<NaiveDate>,
     stats: &mut ReadStats,
 ) -> Result<Vec<FlowRecord>, HubSpotError> {
     let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
@@ -716,8 +716,9 @@ pub async fn count_for_owner(
     };
     let object = rule.rule.object.api_name();
     let props = rule.properties();
-    // 動かし始める日が窓の中にあれば、それより後に始まった分を別に数える (前から残っている分と分けるため)
-    let split_ms = go_live
+    // 境目 (期限が動かし始める日以降になる最初の始まりの日。[`super::detect::carry_split_day`]) が窓の中にあれば、
+    // それより後に始まった分を別に数える (前から残っている分と分けるため)
+    let split_ms = split
         .map(day_start_ms)
         .filter(|g| *g > p.lo_ms && *g <= p.hi_ms);
     let mut all = Count::default();
