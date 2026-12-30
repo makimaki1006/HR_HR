@@ -23,11 +23,11 @@ const MAX_ROWS: usize = 100;
 pub struct Payments;
 
 /// 照らした結果
-struct Matched {
-    data: source::PaymentData,
-    rep: MatchReport,
-    read_until: Option<chrono::NaiveDate>,
-    notices: Vec<OverdueNotice>,
+pub(super) struct Matched {
+    pub(super) data: source::PaymentData,
+    pub(super) rep: MatchReport,
+    pub(super) read_until: Option<chrono::NaiveDate>,
+    pub(super) notices: Vec<OverdueNotice>,
 }
 
 fn work(
@@ -230,6 +230,16 @@ fn drafts(m: &Matched, dropped: usize) -> Vec<FlowDraft> {
 }
 
 async fn from_sheet(ctx: &DraftCtx, sheet: &dyn SheetSource) -> Result<Vec<FlowDraft>, DraftError> {
+    let (m, dropped) = checked(ctx, sheet).await?;
+    Ok(drafts(&m, dropped))
+}
+
+/// シートを読んで照らし、催促の案を出す請求は HubSpot の今のステージで確かめる (D68・D93)。
+/// 返すのは (照らした結果, HubSpot で回収前でなくなっていて外した数)。期日を過ぎた入金の行 (J16e) も使う
+pub(super) async fn checked(
+    ctx: &DraftCtx,
+    sheet: &dyn SheetSource,
+) -> Result<(Matched, usize), DraftError> {
     let settings = order_settings::billing(ctx);
     let data = source::read_payments(sheet, &settings)
         .await
@@ -251,7 +261,23 @@ async fn from_sheet(ctx: &DraftCtx, sheet: &dyn SheetSource) -> Result<Vec<FlowD
         Err(_) => None,
     };
     let dropped = confirm(&mut m.notices, stages.as_ref());
-    Ok(drafts(&m, dropped))
+    Ok((m, dropped))
+}
+
+/// 経理の入金のシート (設定が無い・鍵が無いときは理由の文)
+pub(super) fn sheet() -> Result<SheetsClient, DraftError> {
+    let id = std::env::var(source::PAYMENTS_SHEET_ENV)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            DraftError(
+                "経理の入金のシートがまだ設定されていないため、入金を確かめられません。催促の案も出していません"
+                    .into(),
+            )
+        })?;
+    SheetsClient::from_env_for(id)
+        .map_err(|_| DraftError("経理のシートを読む鍵がありません".into()))
 }
 
 impl Drafter for Payments {
@@ -273,18 +299,7 @@ impl Drafter for Payments {
         ctx: &'a DraftCtx,
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
-            let id = std::env::var(source::PAYMENTS_SHEET_ENV)
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    DraftError(
-                        "経理の入金のシートがまだ設定されていないため、入金を確かめられません。催促の案も出していません"
-                            .into(),
-                    )
-                })?;
-            let sheet = SheetsClient::from_env_for(id)
-                .map_err(|_| DraftError("経理のシートを読む鍵がありません".into()))?;
+            let sheet = sheet()?;
             from_sheet(ctx, &sheet).await
         })
     }
