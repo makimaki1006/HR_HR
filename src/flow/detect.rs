@@ -535,6 +535,8 @@ pub const COMPANY_CHECKED_AT: &str = "flow_company_checked_at";
 pub const WINBACK: &str = "flow_winback";
 /// [`WINBACK`] を最後に確かめた時刻 (RFC 3339)。周回が前の答えを使ってよいかを見るのに使う
 pub const WINBACK_CHECKED_AT: &str = "flow_winback_checked_at";
+/// 「再契約の先」の一覧と同じ、かける前に確かめること (担当者ブロックの疑い・会社が付いていない など)。周回が入れ、行に添える
+pub const WINBACK_NOTES: &str = "flow_winback_notes";
 
 /// [`MANY_COMPANY_DEALS`] の取引の行に添える注意
 pub const MANY_COMPANY_DEALS_NOTE: &str =
@@ -936,7 +938,11 @@ fn row_action(rule: &ResolvedRule, r: Option<&FlowRecord>) -> String {
             r.is_some_and(|r| s.is_short(day_of(r, &s.property), day_of(r, &s.other)) == Some(true))
         })
         .map(|s| s.action.as_str());
-    let base = live.or(short).unwrap_or(&rule.rule.action).to_string();
+    let mut base = live.or(short).unwrap_or(&rule.rule.action).to_string();
+    // 「再契約の先」の一覧と同じ、かける前に確かめること (D150)
+    if let Some(notes) = r.and_then(|r| r.prop(WINBACK_NOTES)) {
+        base = format!("{base}（{notes}）");
+    }
     match r {
         Some(r)
             if many_company_deals(r)

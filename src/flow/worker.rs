@@ -42,6 +42,8 @@ pub const WINBACK_CARRY_LIMIT: Duration = Duration::from_secs(24 * 3600);
 /// 1 周に「再契約の先」の決まりで確かめる取引の上限 (仮。D150)。残りは「まだ確かめられていない」に数え、行は出さない。
 /// 確かめる 1 回は、関連 2 回と、同じ会社のほかの取引のまとめ読み (100 件ずつ。取引の多い会社は全部) から
 pub const WINBACK_CHECKS_PER_CYCLE: usize = 50;
+/// 1 周の枠が余ったとき、確かめてからこの長さを過ぎた答えを確かめ直す (仮。[`WINBACK_CARRY_LIMIT`] の数時間前から少しずつ)
+pub const WINBACK_REFRESH_AFTER: Duration = Duration::from_secs(20 * 3600);
 /// 範囲より前の件数を数え直す間隔
 const RANGE_TTL: Duration = Duration::from_secs(6 * 3600);
 /// 範囲より前の件数を 1 周に数える決まりの数 (1 周の呼び出しの山を下げるため分ける。仮)
@@ -694,6 +696,16 @@ impl FlowState {
         {
             problems.push(format!(
                 "「{label}」: 保存した決まりの表に短い契約の扱いの新しい欄が無いので、短い契約も今までの形で出しています（決まりの表に欄を足して保存し直すと直ります）"
+            ));
+        }
+        for label in settings
+            .config
+            .iter()
+            .filter(|c| !c.is_outdated())
+            .flat_map(FlowConfig::rules_without_winback_clear)
+        {
+            problems.push(format!(
+                "「{label}」: 保存した決まりの表に「再契約の先」の決まりで外す新しい条件が無いので、架電禁止・契約が続いている会社も出しています（決まりの表に条件を足して保存し直すと直ります）"
             ));
         }
         if settings.roles_unreadable {
@@ -1792,9 +1804,13 @@ impl WinbackCounts {
 }
 
 /// 「再契約の先」の決まり ([`Condition::WinbackClear`]) の答えを、出す日になった取引に入れる (D150)。
-/// 前の周回の答えは、確かめてから [`WINBACK_CARRY_LIMIT`] までで、解約に入った時刻が同じときだけ使う
-/// (確かめられなかった答えは使わない)。残りは始まりの古い順に `budget` 件まで、一覧と同じ関数で確かめ、
-/// その先は `pending` にする。読み取りに失敗したら、その回に確かめる分を `unread` にする
+/// - その取引そのものの架電禁止理由・ブロック理由・架電禁止先の印・架電禁止のステージは、毎周、今読んだ値で見て、
+///   付いていればすぐ外す (前の答えがあっても。HubSpot の読み取りは増えない)
+/// - 前の周回の答えは、確かめてから [`WINBACK_CARRY_LIMIT`] までで、解約に入った時刻が同じときだけ使う
+///   (確かめられなかった答えは使わない)
+/// - 答えの無い取引を始まりの古い順に `budget` 件まで、一覧と同じ関数で確かめ、その先は `pending` にする。
+///   枠が余れば、確かめてから [`WINBACK_REFRESH_AFTER`] を過ぎた答えを古い順に確かめ直す (期限がまとめて切れて行が減らないように)
+/// - 読み取りに失敗したら、その回に確かめる分のうち答えの無い取引を `unread` にする (確かめ直しの分は前の答えのまま)
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_winback(
     client: &HubSpotClient,
@@ -1808,13 +1824,33 @@ pub(crate) async fn apply_winback(
     budget: usize,
     stats: &mut ReadStats,
 ) -> WinbackCounts {
-    use super::detect::{WINBACK, WINBACK_CHECKED_AT};
+    use super::detect::{WINBACK, WINBACK_CHECKED_AT, WINBACK_NOTES};
     use super::rules::CURRENT_STAGE_ENTERED;
+    use crate::crm::call_queue::WinbackVerdict;
     const DECIDED: [&str; 4] = ["show", "blocked", "contracted", "newer"];
+    let as_hubspot = |r: &FlowRecord| {
+        let mut properties: BTreeMap<String, Option<String>> = r
+            .props
+            .iter()
+            .map(|(k, v)| (k.clone(), Some(v.clone())))
+            .collect();
+        properties.insert("pipeline".into(), Some(r.pipeline.clone()));
+        properties.insert("dealstage".into(), Some(r.stage.clone()));
+        crate::hubspot::HubSpotRecord {
+            id: r.id.clone(),
+            properties,
+            created_at: None,
+            updated_at: None,
+            archived: false,
+        }
+    };
+    // (始まり, 位置): 答えの無い取引と、確かめ直す取引 (確かめた時刻)
     let mut need: Vec<(chrono::NaiveDate, usize)> = Vec::new();
+    let mut refresh: Vec<(DateTime<FixedOffset>, usize)> = Vec::new();
     for (i, r) in records.iter_mut().enumerate() {
-        r.props.remove(WINBACK);
-        r.props.remove(WINBACK_CHECKED_AT);
+        for k in [WINBACK, WINBACK_CHECKED_AT, WINBACK_NOTES] {
+            r.props.remove(k);
+        }
         let Some(start) = super::detect::start_with(rule, r, cal) else {
             continue;
         };
@@ -1824,20 +1860,31 @@ pub(crate) async fn apply_winback(
         if start.date_naive() > today || newer {
             continue;
         }
-        let old = (prev.into_iter().flatten()).find(|p| {
-            p.id == r.id
+        // その取引そのものに架電禁止が付いていれば、前の答えによらずすぐ外す
+        if crate::flow::drafts::winback::blocked_reason(&as_hubspot(r).properties, no_call)
+            .is_some()
+        {
+            r.props.insert(WINBACK.into(), "blocked".into());
+            continue;
+        }
+        let old = (prev.into_iter().flatten()).find_map(|p| {
+            let at = (p.props.get(WINBACK_CHECKED_AT))
+                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())?;
+            (p.id == r.id
                 && p.prop(WINBACK).is_some_and(|v| DECIDED.contains(&v))
                 && p.props.get(CURRENT_STAGE_ENTERED) == r.props.get(CURRENT_STAGE_ENTERED)
-                && (p.props.get(WINBACK_CHECKED_AT))
-                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-                    .is_some_and(|t| age(now, t) <= WINBACK_CARRY_LIMIT)
+                && age(now, at) <= WINBACK_CARRY_LIMIT)
+                .then_some((p, at))
         });
         match old {
-            Some(p) => {
-                for k in [WINBACK, WINBACK_CHECKED_AT] {
+            Some((p, at)) => {
+                for k in [WINBACK, WINBACK_CHECKED_AT, WINBACK_NOTES] {
                     if let Some(v) = p.props.get(k) {
                         r.props.insert(k.into(), v.clone());
                     }
+                }
+                if age(now, at) >= WINBACK_REFRESH_AFTER {
+                    refresh.push((at, i));
                 }
             }
             None => need.push((start.date_naive(), i)),
@@ -1847,51 +1894,64 @@ pub(crate) async fn apply_winback(
         a.0.cmp(&b.0)
             .then_with(|| records[a.1].id.cmp(&records[b.1].id))
     });
+    refresh.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| records[a.1].id.cmp(&records[b.1].id))
+    });
     let (now_check, later) = need.split_at(need.len().min(budget));
-    let list: Vec<(crate::hubspot::HubSpotRecord, Option<i64>)> = now_check
+    let room = budget - now_check.len();
+    let check: Vec<usize> = now_check
         .iter()
-        .map(|(_, i)| {
-            let r = &records[*i];
-            let mut properties: BTreeMap<String, Option<String>> = r
-                .props
-                .iter()
-                .map(|(k, v)| (k.clone(), Some(v.clone())))
-                .collect();
-            properties.insert("pipeline".into(), Some(r.pipeline.clone()));
-            properties.insert("dealstage".into(), Some(r.stage.clone()));
-            let entered = r
-                .prop(CURRENT_STAGE_ENTERED)
-                .and_then(super::detect::parse_hubspot_time)
-                .map(|t| t.timestamp_millis());
-            (
-                crate::hubspot::HubSpotRecord {
-                    id: r.id.clone(),
-                    properties,
-                    created_at: None,
-                    updated_at: None,
-                    archived: false,
-                },
-                entered,
-            )
-        })
+        .map(|(_, i)| *i)
+        .chain(refresh.iter().take(room).map(|(_, i)| *i))
         .collect();
-    if !list.is_empty() {
+    if !check.is_empty() {
+        let list: Vec<(crate::hubspot::HubSpotRecord, Option<i64>)> = check
+            .iter()
+            .map(|i| {
+                let r = &records[*i];
+                let entered = r
+                    .prop(CURRENT_STAGE_ENTERED)
+                    .and_then(super::detect::parse_hubspot_time)
+                    .map(|t| t.timestamp_millis());
+                (as_hubspot(r), entered)
+            })
+            .collect();
         stats.other_calls += 3;
         let answers = crate::crm::call_queue::check_winback(client, &list, no_call).await;
         if let Err(e) = &answers {
             tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 再契約の先の決まりで確かめられませんでした");
         }
-        for (_, i) in now_check {
+        for i in &check {
             let r = &mut records[*i];
-            let v = match answers.as_ref().ok().and_then(|m| m.get(&r.id)) {
-                Some(crate::crm::call_queue::WinbackVerdict::Show) => "show",
-                Some(crate::crm::call_queue::WinbackVerdict::Blocked) => "blocked",
-                Some(crate::crm::call_queue::WinbackVerdict::Contracted) => "contracted",
-                Some(crate::crm::call_queue::WinbackVerdict::NewerDeal) => "newer",
-                Some(crate::crm::call_queue::WinbackVerdict::Unread) | None => "unread",
+            let answer = answers.as_ref().ok().and_then(|m| m.get(&r.id));
+            // 確かめ直しで読めなかったときは、前の答えのまま (期限までは使える)
+            if answer.is_none() && r.props.contains_key(WINBACK) {
+                continue;
+            }
+            r.props.remove(WINBACK_NOTES);
+            let v = match answer {
+                Some(WinbackVerdict::Show(notes)) => {
+                    // 取引の多い会社の注意は、行に別に添えている
+                    let notes: Vec<&str> = notes
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|n| *n != super::detect::MANY_COMPANY_DEALS_NOTE)
+                        .collect();
+                    if !notes.is_empty() {
+                        r.props.insert(WINBACK_NOTES.into(), notes.join("／"));
+                    }
+                    "show"
+                }
+                Some(WinbackVerdict::Blocked) => "blocked",
+                Some(WinbackVerdict::Contracted) => "contracted",
+                Some(WinbackVerdict::NewerDeal) => "newer",
+                Some(WinbackVerdict::Unread) | None => "unread",
             };
             r.props.insert(WINBACK.into(), v.into());
-            if v != "unread" {
+            if v == "unread" {
+                r.props.remove(WINBACK_CHECKED_AT);
+            } else {
                 r.props.insert(WINBACK_CHECKED_AT.into(), now.to_rfc3339());
             }
         }

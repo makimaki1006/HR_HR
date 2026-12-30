@@ -771,6 +771,23 @@ impl FlowConfig {
             .collect()
     }
 
+    /// 保存された表に、後から既定に足した「再契約の先」の決まりで外す条件 (`winback_clear`。D150) が無い決まりの見出し
+    pub fn rules_without_winback_clear(&self) -> Vec<&str> {
+        let default = Self::default_rules();
+        self.rules
+            .iter()
+            .filter(|r| {
+                r.enabled
+                    && !r.conditions.contains(&Condition::WinbackClear)
+                    && default
+                        .rules
+                        .iter()
+                        .any(|d| d.id == r.id && d.conditions.contains(&Condition::WinbackClear))
+            })
+            .map(|r| r.label.as_str())
+            .collect()
+    }
+
     /// 保存された表に、後から既定に足した `live_listing` が無い決まりの見出し (D133)。
     /// 管理者がわざと外したのかは見分けられないので、値は足さずに知らせるだけにする
     pub fn rules_without_live_listing(&self) -> Vec<&str> {

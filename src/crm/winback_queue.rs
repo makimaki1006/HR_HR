@@ -151,10 +151,10 @@ fn body(target: &Target, today_ms: i64, after: u32) -> Value {
 }
 
 /// 見張り役の「再契約の先」の仕事 (J25) が、この一覧と同じ決まりで外すかの答え (D150)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WinbackVerdict {
-    /// 出してよい
-    Show,
+    /// 出してよい。中身は一覧と同じ、かける前に確かめること (担当者ブロックの疑い・会社が付いていない など)
+    Show(Vec<String>),
     /// その取引か同じ会社の取引が、架電禁止・担当者ブロック・着信拒否
     Blocked,
     /// 同じ会社の契約が続いている
@@ -181,7 +181,7 @@ pub async fn check_winback(
         .iter()
         .map(|(d, entered)| {
             let v = match judge(d, *entered, &company_deals.others(&d.id), no_call) {
-                Verdict::Show(_) => WinbackVerdict::Show,
+                Verdict::Show(n) => WinbackVerdict::Show(n),
                 Verdict::Blocked => WinbackVerdict::Blocked,
                 Verdict::Contracted => WinbackVerdict::Contracted,
                 Verdict::NewerDeal => WinbackVerdict::NewerDeal,

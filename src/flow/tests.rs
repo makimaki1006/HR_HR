@@ -2938,3 +2938,20 @@ fn 古い表を使わない知らせに引き継がない直しを書く() {
     let p = FlowState::stored_table_problems(&s);
     assert!(p[0].contains("ほかの直し"), "{p:?}");
 }
+
+/// #829 の確認: 保存した表に「再契約の先」の決まりで外す条件が無ければ知らせる
+#[test]
+fn 保存した表に再契約の先の条件が無ければ知らせる() {
+    use super::rules::Condition;
+    let mut cfg = super::rules::FlowConfig::default_rules();
+    assert!(cfg.rules_without_winback_clear().is_empty());
+    for r in &mut cfg.rules {
+        if r.id == "J25" {
+            r.conditions.retain(|c| *c != Condition::WinbackClear);
+        }
+    }
+    assert_eq!(
+        cfg.rules_without_winback_clear(),
+        ["解約から 3 か月で FS に戻す"]
+    );
+}

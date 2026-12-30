@@ -561,6 +561,105 @@ async fn j25は架電禁止の会社を出さず_後から付いた架電禁止�
     );
 }
 
+/// #829 の確認: その取引そのものに架電禁止理由が付いたら、前の答えがあっても次の読み直し (60 分後) で消える
+#[tokio::test]
+async fn j25はその取引に架電禁止が付いたら前の答えによらず次の読み直しで消える() {
+    let (client, st) = start_fake(Fake {
+        results: vec![("52016159".into(), churned_deal("96"))],
+        links: vec![
+            link("deals", "companies", "96", &[702]),
+            link("companies", "deals", "702", &[96]),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J25").await;
+    let rows = |t: chrono::DateTime<chrono::FixedOffset>| {
+        let r = flow.response(t, |_| true);
+        let n = r.tasks.iter().filter(|t| t.junction == "J25").count();
+        (n, r.problems)
+    };
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    assert_eq!(rows(t0).0, 1);
+    let mut d = churned_deal("96");
+    d["properties"]["bpo_3"] = json!("架空の理由");
+    st.lock().unwrap().results = vec![("52016159".into(), d)];
+    let t1 = t0 + chrono::Duration::minutes(61);
+    flow.run_cycle(&client, None, t1, "1234").await;
+    let (n, p) = rows(t1);
+    assert_eq!(n, 0, "{p:?}");
+    assert!(
+        p.iter()
+            .any(|p| p.contains("架電禁止・担当者ブロック・着信拒否の会社 1 件")),
+        "{p:?}"
+    );
+}
+
+/// #829 の確認: 一覧で付く「かける前に確かめること」を J25 の行にも添える (会社が付いていない取引)
+#[tokio::test]
+async fn j25の行に一覧と同じかける前に確かめることを添える() {
+    let (client, _st) = start_fake(Fake {
+        results: vec![("52016159".into(), churned_deal("96"))],
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J25").await;
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    let r = flow.response(t0, |_| true);
+    let t: Vec<_> = r.tasks.iter().filter(|t| t.junction == "J25").collect();
+    assert_eq!(t.len(), 1, "{:?}", r.problems);
+    assert!(
+        t[0].action
+            .contains("同じ会社の取引が架電禁止でないかは確かめていません"),
+        "{}",
+        t[0].action
+    );
+}
+
+/// #829 の確認: 枠が余れば、24 時間の期限の前 (20 時間を過ぎた答え) から確かめ直す。
+/// 後から付いた架電禁止が、期限を待たずに消え、期限がまとめて切れて行が減ることも無い
+#[tokio::test]
+async fn j25は期限の前から確かめ直す() {
+    let (client, st) = start_fake(Fake {
+        results: vec![("52016159".into(), churned_deal("96"))],
+        links: vec![
+            link("deals", "companies", "96", &[702]),
+            link("companies", "deals", "702", &[96, 97]),
+        ],
+        objects: vec![(
+            ("deals".into(), "97".into()),
+            json!({"createdate": "2026-01-01T00:00:00Z"}),
+        )],
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J25").await;
+    let rows = |t: chrono::DateTime<chrono::FixedOffset>| {
+        flow.response(t, |_| true)
+            .tasks
+            .iter()
+            .filter(|t| t.junction == "J25")
+            .count()
+    };
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    assert_eq!(rows(t0), 1);
+    st.lock().unwrap().objects = vec![(
+        ("deals".into(), "97".into()),
+        json!({"createdate": "2026-01-01T00:00:00Z", "bpo_3": "架空の理由"}),
+    )];
+    // 20 時間前は前の答えのまま
+    let t1 = t0 + chrono::Duration::hours(19);
+    flow.run_cycle(&client, None, t1, "1234").await;
+    assert_eq!(rows(t1), 1);
+    // 20 時間を過ぎた読み直しで確かめ直して消える (24 時間を待たない)
+    let t2 = t0 + chrono::Duration::hours(21);
+    flow.run_cycle(&client, None, t2, "1234").await;
+    assert_eq!(rows(t2), 0);
+}
+
 /// D150: 1 周に確かめるのは上限まで。残りは「まだ確かめられていない」に数えて行を出さず、次の周回で確かめる
 #[tokio::test]
 async fn j25は1周の上限を超えた分を出さず_次の周回で確かめる() {
