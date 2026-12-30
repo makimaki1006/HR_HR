@@ -1077,17 +1077,46 @@ static START_B: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(\d{1,2})月(\d{1,2})日[^、。／/\n]{0,6}?(?:から|より|〜|~|開始|スタート)").unwrap()
 });
 
+/// 商談メモの「提案内容」と取引の値を比べた結果
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NoteCheck {
+    /// 食い違い (両方の値を並べた文)
+    pub diff: Vec<String>,
+    /// 実際に比べた項目
+    pub compared: Vec<&'static str>,
+    /// 比べられなかった項目と、その理由
+    pub skipped: Vec<(&'static str, &'static str)>,
+}
+
+impl NoteCheck {
+    /// 取引の値と、メモから読み取れた値の数から、比べたかどうかを残す
+    fn mark(&mut self, item: &'static str, deal_read: bool, found: usize) {
+        match (deal_read, found) {
+            (false, _) => self.skipped.push((item, "取引の値が空か、読み取れません")),
+            (true, 0) => self
+                .skipped
+                .push((item, "商談メモの提案内容に書かれていないか、読み取れません")),
+            _ => self.compared.push(item),
+        }
+    }
+}
+
+/// [`compare_note`] の食い違いだけ
+pub fn note_vs_deal(note: &MeetingNote, deal: &DealValues<'_>) -> Vec<String> {
+    compare_note(note, deal).diff
+}
+
 /// 商談メモの「提案内容」に書かれた金額・契約期間・開始日と、取引の値が食い違うときに両方を並べる。
 /// 取引の値が空の項目は比べない (「抜け」は別に出す)。**どちらが正しいかは決めない**。
-pub fn note_vs_deal(note: &MeetingNote, deal: &DealValues<'_>) -> Vec<String> {
-    let text = note.text("teian_naiyou");
+/// 比べていない項目を「食い違いなし」と読ませないため、比べた項目と比べられなかった項目も返す
+pub fn compare_note(note: &MeetingNote, deal: &DealValues<'_>) -> NoteCheck {
+    let norm: String = note.text("teian_naiyou").nfkc().collect();
+    let mut check = NoteCheck::default();
     let mut out = Vec::new();
-    if text.trim().is_empty() {
-        return out;
-    }
-    let norm: String = text.nfkc().collect();
 
-    if let Some(deal_amount) = deal.amount.and_then(|a| a.trim().parse::<f64>().ok()) {
+    let deal_amount = deal.amount.and_then(|a| a.trim().parse::<f64>().ok());
+    let mut read = 0;
+    if let Some(deal_amount) = deal_amount {
         let mut found: Vec<(String, f64)> = Vec::new();
         for c in AMOUNT.captures_iter(&norm) {
             let Ok(n) = c[1].replace(',', "").parse::<f64>() else {
@@ -1099,7 +1128,8 @@ pub fn note_vs_deal(note: &MeetingNote, deal: &DealValues<'_>) -> Vec<String> {
                 yen,
             ));
         }
-        if !found.is_empty() && found.iter().any(|(_, y)| (y - deal_amount).abs() > 0.5) {
+        read = found.len();
+        if found.iter().any(|(_, y)| (y - deal_amount).abs() > 0.5) {
             let list: Vec<String> = found
                 .iter()
                 .map(|(seg, y)| format!("「{seg}」（{}）", yen_text(*y)))
@@ -1112,7 +1142,11 @@ pub fn note_vs_deal(note: &MeetingNote, deal: &DealValues<'_>) -> Vec<String> {
         }
     }
 
-    if let Some(deal_period) = deal.period.and_then(|p| p.trim().parse::<f64>().ok()) {
+    check.mark("金額", deal_amount.is_some(), read);
+
+    let deal_period = deal.period.and_then(|p| p.trim().parse::<f64>().ok());
+    let mut read = 0;
+    if let Some(deal_period) = deal_period {
         let mut found: Vec<(String, f64)> = Vec::new();
         for c in PERIOD.captures_iter(&norm) {
             let Ok(n) = c[1].parse::<f64>() else {
@@ -1127,7 +1161,8 @@ pub fn note_vs_deal(note: &MeetingNote, deal: &DealValues<'_>) -> Vec<String> {
         if let Some(i) = norm.find("半年") {
             found.push((segment(&norm, i), 6.0));
         }
-        if !found.is_empty() && found.iter().any(|(_, m)| (m - deal_period).abs() > 0.01) {
+        read = found.len();
+        if found.iter().any(|(_, m)| (m - deal_period).abs() > 0.01) {
             let list: Vec<String> = found
                 .iter()
                 .map(|(seg, m)| format!("「{seg}」（{} か月）", trim_number(*m)))
@@ -1140,11 +1175,14 @@ pub fn note_vs_deal(note: &MeetingNote, deal: &DealValues<'_>) -> Vec<String> {
         }
     }
 
-    if let Some(deal_start) = deal
+    check.mark("契約期間", deal_period.is_some(), read);
+
+    let deal_start = deal
         .start
         .and_then(parse_hubspot_time)
-        .map(|d| d.date_naive())
-    {
+        .map(|d| d.date_naive());
+    let mut read = 0;
+    if let Some(deal_start) = deal_start {
         let mut found: Vec<(String, u32, u32)> = Vec::new();
         for re in [&START_A, &START_B] {
             for c in re.captures_iter(&norm) {
@@ -1161,10 +1199,10 @@ pub fn note_vs_deal(note: &MeetingNote, deal: &DealValues<'_>) -> Vec<String> {
                 ));
             }
         }
-        if !found.is_empty()
-            && found
-                .iter()
-                .any(|(_, m, d)| *m != deal_start.month() || *d != deal_start.day())
+        read = found.len();
+        if found
+            .iter()
+            .any(|(_, m, d)| *m != deal_start.month() || *d != deal_start.day())
         {
             let list: Vec<String> = found
                 .iter()
@@ -1177,7 +1215,9 @@ pub fn note_vs_deal(note: &MeetingNote, deal: &DealValues<'_>) -> Vec<String> {
             ));
         }
     }
-    out
+    check.mark("契約開始日", deal_start.is_some(), read);
+    check.diff = out;
+    check
 }
 
 /// 金額の文の前後 (読点で区切った一節)

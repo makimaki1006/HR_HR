@@ -20,7 +20,7 @@ use crate::hubspot::HubSpotRecord;
 use crate::job_gen::drafts::{compose_body, hash, DraftSnapshot, DraftStatus, FACTS};
 use crate::job_gen::hrhacker::GENERATION_FIELD_SPECS;
 use crate::job_gen::ng_words::NgRules;
-use crate::job_gen::transfer::without_allowed;
+use crate::job_gen::transfer::{applicant_limits, without_allowed};
 use crate::job_gen::{finish, handlers::load_ng_rules};
 use crate::{listing_airwork_check, listing_salary_check, listing_text_check};
 
@@ -273,6 +273,14 @@ fn check(
     if masked != text {
         out.retain(|i| !is_expression(i));
         out.extend(run(&masked).into_iter().filter(|i| is_expression(i)));
+    }
+    // 「主婦（夫）限定」のように、言葉そのものは使えても応募できる人を絞る書き方。
+    // 年齢・性別は、もう指摘が出ていれば重ねない
+    let aged = out.iter().any(|i| i.starts_with("年齢・性別の条件"));
+    for (age_or_gender, text) in applicant_limits(text) {
+        if !(age_or_gender && aged) {
+            out.push(text);
+        }
     }
     out
 }

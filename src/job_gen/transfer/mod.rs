@@ -1999,6 +1999,24 @@ fn about_benefit(line: &str, at: usize) -> bool {
         && (depth > 0 || before.ends_with(['は', ':', 'の', '※']))
         && !["応募", "募集"].iter().any(|w| rest.contains(w))
 }
+/// 応募できる人を年齢・家族の状況・性別・国籍で絞ると読める書き方 (掲載前の検査が使う。転載案と同じ決まり)。
+/// 1 つめは、年齢か性別の話か
+pub(crate) fn applicant_limits(value: &str) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = narrowing_lines(value)
+        .into_iter()
+        .map(|(what, line)| (what == CALLS_AGE, format!("{what}「{line}」")))
+        .collect();
+    if let Some(m) = GENDER.find(value) {
+        out.push((
+            true,
+            format!("応募を性別で限る書き方に読めます。「{}」", m.as_str()),
+        ));
+    }
+    if let Some(m) = nationality_limit(value) {
+        out.push((false, format!("応募を国籍で限る書き方に読めます。「{m}」")));
+    }
+    out
+}
 /// 応募できる人を、年齢や家族の状況などで絞ると読める行（種類ごとに 1 行目だけ）。
 /// 載せてよいかは媒体の基準によるので、止めずに人に聞く。「主婦（夫）歓迎」「20代が活躍中」は当たらない。
 fn narrowing_lines(value: &str) -> Vec<(&'static str, String)> {
@@ -2148,6 +2166,28 @@ pub(crate) fn without_allowed(value: &str) -> String {
         )
         .expect("regex")
     });
+    // 伏せるのは、文の中の年齢が全部 60 歳以上のとき（定年は 60 歳を下回れない）か、養う子の年齢のときだけ。
+    // 「再雇用あり 40歳まで」「家族手当：35歳まで」は、応募の年齢かもしれないので残す。
+    static AGE_NUMBER: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"([0-9０-９]{1,2})[歳才]").expect("regex"));
+    fn ages(text: &str, ok: fn(i64) -> bool) -> bool {
+        AGE_NUMBER
+            .captures_iter(text)
+            .all(|c| number(&c[1]).is_some_and(ok))
+    }
+    fn retired(age: i64) -> bool {
+        age >= 60
+    }
+    fn kin(age: i64) -> bool {
+        age <= 22 || age >= 60
+    }
+    let keep_or_mask = |c: &regex::Captures, ok: fn(i64) -> bool| {
+        if ages(&c[0], ok) {
+            "＿＿".to_owned()
+        } else {
+            c[0].to_owned()
+        }
+    };
     // 定年・再雇用の年齢そのもの（「定年60歳」「再雇用制度あり（65歳まで）」「65歳まで再雇用」）。
     // 同じ行のほかの年齢（「定年60歳／35歳まで」）は伏せない。
     static RETIRE: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -2249,7 +2289,8 @@ pub(crate) fn without_allowed(value: &str) -> String {
                     .into_iter()
                     .map(|part| {
                         if KIN.is_match(part) {
-                            AGE.replace_all(part, "＿＿").replace("子供", "＿＿")
+                            AGE.replace_all(part, |c: &regex::Captures| keep_or_mask(c, kin))
+                                .replace("子供", "＿＿")
                         } else {
                             part.to_owned()
                         }
@@ -2259,7 +2300,8 @@ pub(crate) fn without_allowed(value: &str) -> String {
             // 定年の年齢の 1 つ下までの募集は、定年が理由の例外にあたる。
             let retire = RETIRE_AGE
                 .captures(&line)
-                .and_then(|c| number(c.get(1).or(c.get(2))?.as_str()));
+                .and_then(|c| number(c.get(1).or(c.get(2))?.as_str()))
+                .filter(|age| retired(*age));
             line = BY_LAW
                 .replace_all(&line, |c: &regex::Captures| {
                     if retire.is_some() && retire == number(&c[1]).map(|n| n + 1) {
@@ -2290,14 +2332,16 @@ pub(crate) fn without_allowed(value: &str) -> String {
             if !PERSON.is_match(&line) {
                 line = REHIRE_PAIR
                     .replace_all(&line, |c: &regex::Captures| {
-                        if number(&c[2]) >= number(&c[1]) {
+                        if number(&c[2]) >= number(&c[1]) && ages(&c[0], retired) {
                             "＿＿".to_owned()
                         } else {
                             c[0].to_owned()
                         }
                     })
                     .into_owned();
-                line = RETIRE.replace_all(&line, "＿＿").into_owned();
+                line = RETIRE
+                    .replace_all(&line, |c: &regex::Captures| keep_or_mask(c, retired))
+                    .into_owned();
                 line = REHIRE.replace_all(&line, "${1}＿＿").into_owned();
             }
             line

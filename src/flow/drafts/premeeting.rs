@@ -376,15 +376,44 @@ pub(super) struct FoundUrl {
     pub url: String,
     /// メールの時刻
     pub at: Option<String>,
+    /// この URL を社外へ送った一番新しいメール (時刻, 番号)。社内あてだけなら None
+    pub outside: Option<(String, String)>,
+}
+
+/// 宛先 (To・Cc・Bcc) が社内だけのメールか。宛先が分からなければ社内だけとは言わない
+fn only_inside(props: &BTreeMap<String, Option<String>>, domains: &[String]) -> bool {
+    let to: Vec<String> = [
+        "hs_email_to_email",
+        "hs_email_cc_email",
+        "hs_email_bcc_email",
+    ]
+    .iter()
+    .flat_map(|k| {
+        text_of(props, k)
+            .split([';', ',', '\n'])
+            .map(|a| a.trim().trim_end_matches('>').to_ascii_lowercase())
+            .filter(|a| a.contains('@'))
+            .collect::<Vec<_>>()
+    })
+    .collect();
+    !to.is_empty()
+        && to.iter().all(|a| {
+            let domain = a.rsplit('@').next().unwrap_or("");
+            domains
+                .iter()
+                .any(|d| d.trim().eq_ignore_ascii_case(domain))
+        })
 }
 
 /// 取引に付いた案内メールから会議の URL を読む (新しい順、会議ごとに 1 つ)。
 /// アポ日確定に入った後に送ったメールだけを見る (前の商談の URL を混ぜない)。
+/// `domains` は社内のドメイン (`ALLOWED_DOMAINS`)。
 /// `Err` は人に見せる「読まなかった理由」
 pub(super) async fn read_meeting_urls(
     hs: &HubSpotClient,
     email_ids: &[String],
     entered: Option<DateTime<FixedOffset>>,
+    domains: &[String],
 ) -> Result<Vec<FoundUrl>, String> {
     const UNREAD: &str = "取引に付いたメールを読めなかったため、会議の URL を確認できませんでした";
     if email_ids.is_empty() {
@@ -419,8 +448,18 @@ pub(super) async fn read_meeting_urls(
         return Ok(vec![]);
     }
     let ids: Vec<String> = sent.iter().map(|(_, id)| id.clone()).collect();
-    let bodies: BTreeMap<String, String> = hs
-        .batch_read("emails", &ids, &["hs_email_text", "hs_email_html"])
+    let bodies: BTreeMap<String, (String, bool)> = hs
+        .batch_read(
+            "emails",
+            &ids,
+            &[
+                "hs_email_text",
+                "hs_email_html",
+                "hs_email_to_email",
+                "hs_email_cc_email",
+                "hs_email_bcc_email",
+            ],
+        )
         .await
         .map_err(|_| UNREAD.to_string())?
         .iter()
@@ -428,23 +467,34 @@ pub(super) async fn read_meeting_urls(
             let p = &r.properties;
             (
                 r.id.clone(),
-                mail_text_for_urls(&text_of(p, "hs_email_html"), &text_of(p, "hs_email_text")),
+                (
+                    mail_text_for_urls(&text_of(p, "hs_email_html"), &text_of(p, "hs_email_text")),
+                    only_inside(p, domains),
+                ),
             )
         })
         .collect();
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
+    let mut out: Vec<FoundUrl> = Vec::new();
     for (at, id) in &sent {
-        for url in bodies
-            .get(id)
-            .map(|b| zoom_join_urls(b))
-            .unwrap_or_default()
-        {
-            if seen.insert(meeting_key(&url)) {
-                out.push(FoundUrl {
+        let Some((body, inside)) = bodies.get(id) else {
+            continue;
+        };
+        let at = at.format("%Y-%m-%d %H:%M").to_string();
+        let outside = (!inside).then(|| (at.clone(), id.clone()));
+        for url in zoom_join_urls(body) {
+            let key = meeting_key(&url);
+            match out.iter_mut().find(|f| meeting_key(&f.url) == key) {
+                // 新しい方が社内あてなら、社外へ送った古い方の時刻を残す
+                Some(f) => {
+                    if f.outside.is_none() {
+                        f.outside = outside.clone();
+                    }
+                }
+                None => out.push(FoundUrl {
                     url,
-                    at: Some(at.format("%Y-%m-%d %H:%M").to_string()),
-                });
+                    at: Some(at.clone()),
+                    outside: outside.clone(),
+                }),
             }
         }
     }
@@ -807,7 +857,7 @@ impl Drafter for Premeeting {
                         "取引に付いたメールを読めなかったため、会議の URL を確認できませんでした"
                             .to_string()
                     })?;
-                    read_meeting_urls(hs, &ids, entered).await
+                    read_meeting_urls(hs, &ids, entered, &ctx.state.config.allowed_domains).await
                 },
             );
             let outcome = maekaku::decide(entered, &after, &judged, untimed);
