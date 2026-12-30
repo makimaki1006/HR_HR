@@ -4,14 +4,17 @@
 //! 周回 ([`FlowState::run_cycle`]) を回し、工程ごとに**出ている行の全部**が期待と同じかを比べる
 //! (出るはずの行が 1 つだけ・前の行が消えた・担当と期限が合う、を同時に見る)。行が出たら下書きも作ってみる。
 //!
-//! - 工程の足し方: 話 (`tail` など) に `step` を 1 つ足す。期待する行は (番号, 担当, 期限)。
-//!   まだ決まりの表に無い番号は、[`PENDING`] に書いておけば、表に入った時から自動で比べる
-//! - 新しい番号・新しい部品を足したのに、ここを通らず、理由の一覧にも無ければ落ちる
+//! - 工程の足し方: 話 (`won` など) に `step` を 1 つ足す。期待する行は (番号, 担当, 期限)。
+//!   動かし始める日より前から残っているもの (`carried`) は、番号の頭に「前:」を付ける
+//! - 切れ目 (いまは行が出ない・残ってしまう所) には「切れ目 N」と書いてある。直す PR は、そこの期待を変え、
+//!   [`PENDING`] からその番号を消す
+//! - 新しい番号・新しい部品を足したのに、ここを通らず、理由の一覧にも無ければ落ちる。古くなった理由も落ちる
+//! - 偽の HubSpot は、頼んだ項目だけを返す。[`PROPERTIES`] に無い項目での検索・上限を超えた検索は落ちる
 //! - HubSpot への書き込みは 0 回 (書き込みの要求が来たら数えて落とす)
 //!
 //! 値はすべて架空。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,7 +40,7 @@ use crate::hubspot::{ClientOptions, HubSpotClient};
 
 // 理由の一覧
 
-/// つなぎ目のうち、わざと (または、まだ) 行を出さない所と、その理由
+/// つなぎ目のうち、わざと行を出さない所と、その理由
 const NO_ROW: &[(&str, &str)] = &[
     (
         "J02",
@@ -48,44 +51,35 @@ const NO_ROW: &[(&str, &str)] = &[
         "ステージの移し忘れは取引の項目から分からない。移した後は J06・J07 で見る",
     ),
     (
-        "J12",
-        "申込書を送った後の返事待ちは、送った事実が取引に無いので出せない。J10 が成約まで残る",
-    ),
-    (
-        "J13",
-        "申込書が返った事実が取引に無い。成約に移した後は J15・J17 で見る",
-    ),
-    (
-        "J14",
-        "計上・納品管理の取引は HubSpot のワークフローが作る。作られなかったときの行は無い",
-    ),
-    (
         "J26",
-        "キャンセルの承認の行は無い。計上のステージに入った後を J15b で見る",
+        "キャンセルの承認は J15b の行で見る。だれが・いつ・理由は、J15b の下書きから HR_HR に残す (D102)",
     ),
     ("J27", "毎朝の数は朝の知らせで送る。取引のやることではない"),
 ];
 
-/// 決まりの表に入る前の番号。表に入ったら、話の中の期待が効き、通らなければ落ちる
-const PENDING: &[(&str, &str)] = &[
-    ("J06b", "FS が受け取った BPO のアポ。決まりの表の直しで入る"),
-    (
-        "J06c",
-        "新規営業のアポの会議と案内の行。部品が先にできている",
-    ),
-    ("J08b", "商談メモが付いた行。部品が先にできている"),
-    ("J17b", "初回の案内を送る行。決まりの表の直しで入る"),
-    ("J20b", "掲載前の確認の行。決まりの表の直しで入る"),
-    ("J22b", "掲載中の求人が 0 件の行。部品が先にできている"),
-    ("J22c", "応募が無い週の行。部品が先にできている"),
-    ("J22d", "定期 MTG の報告書の行。部品が先にできている"),
+/// これから決まりの表に入るもの: (つなぎ目・行, 表に入る番号, 中身)。表に入ったら、ここから消さないと落ちる
+const PENDING: &[(&str, &str, &str)] = &[
+    ("J03c", "J03c", "二重に配られた会社がある"),
+    ("J06c", "J06c", "新規営業のアポの会議と案内"),
+    ("J08b", "J08b", "商談メモが付いた"),
+    ("J08c", "J08c", "ヨミのまま止まっている商談 (D113)"),
+    ("J09b", "J09b", "未実施の後、次回架電日を過ぎた (D109)"),
+    ("J12", "J10c", "申込書を送って 2 営業日、返事が無い"),
+    ("J13", "J13", "申込書が返ってきた"),
+    ("J14", "J14b", "成約したのに計上の取引が無い"),
+    ("J16e", "J16e", "入金の期日を過ぎた"),
+    ("J22b", "J22b", "掲載中の求人が 0 件"),
+    ("J22c", "J22c", "7 日応募が無い"),
+    ("J22d", "J22d", "定期 MTG の 2 営業日前"),
+    ("J24b", "J24b", "継続のヨミのまま満了を過ぎた (D111)"),
+    ("J24c", "J24c", "継続済なのに次の契約の取引が無い (D114)"),
 ];
 
-/// 行は出るが、下書きの部品が無い番号と、その理由
+/// 行は出るが、下書きの部品が無い番号と、その理由。部品が入ったら、ここから消さないと落ちる
 const NO_DRAFT: &[(&str, &str)] = &[
     (
         "J01",
-        "目標は人が決める。目標の案の部品は別の番号 (週の決まり) で出す予定",
+        "目標は人が決める。目標の案は前の月の終わりの J01b で出す",
     ),
     ("J03", "配る案の部品がまだ無い"),
     (
@@ -93,36 +87,66 @@ const NO_DRAFT: &[(&str, &str)] = &[
         "架電の並びは架電一覧で見る。やることに付ける下書きは無い",
     ),
     (
-        "J06b",
-        "会議と案内の部品をこの番号へ広げる直しが、まだ入っていない",
-    ),
-    (
         "J11",
         "架電の並びは架電一覧で見る。やることに付ける下書きは無い",
     ),
-    ("J15", "1 次チェックの照合の部品がまだ無い"),
-    ("J15b", "キャンセルの承認の部品がまだ無い"),
-    ("J16", "会計ソフトのファイルの部品がまだ無い"),
-    ("J17", "担当を決めるのは人。候補を出す部品は無い"),
-    ("J19", "初回 MTG の部品がまだ無い"),
-    ("J20b", "掲載前の検査の部品がまだ無い"),
     (
-        "J23",
-        "継続の提案の部品をこの番号へ広げる直しが、まだ入っていない",
+        "J16",
+        "会計ソフトのファイルは、取引ごとでなく月の J16b で出す",
     ),
+    ("J17", "担当を決めるのは人。候補を出す部品は無い"),
 ];
 
-/// 部品はあるが、案件管理の中の計算 (求人の写し・議事) が要るので、ここでは作れない番号
+/// 案件管理・コンサルKPI の中の計算が要るので、ここでは作れない部品 (部品の名前) と、その理由。
+/// ここに無い部品が作れなければ落ちる
 const DRAFT_ELSEWHERE: &[(&str, &str)] = &[
-    (
-        "J20c",
-        "議事の約束の下書きは、案件管理が読んだ議事から作る。部品の試験で見る",
-    ),
-    (
-        "J21b",
-        "応募の報告の下書きは、案件管理の応募の集計から作る。部品の試験で見る",
-    ),
+    ("listing_forecast", "案件管理の求人の写しから計算する"),
+    ("mtg_promise", "案件管理が読んだ議事から作る"),
+    ("mtg_summary", "コンサルKPI のシートの議事から作る"),
+    ("applicant_report", "案件管理の応募の集計から作る"),
 ];
+
+/// 偽の HubSpot にある項目。決まりの表から作らず、ここに固定で書く (打ち間違いを見つけるため)。
+/// 取引の名前は、本物の HubSpot の項目の定義で 1 つずつ確かめた。ほかは CRM・案件管理が使っている名前。
+/// ステージごとの `hs_v2_date_entered_<ステージ>` は、あるステージの分だけを別に認める ([`exists`])
+const PROPERTIES: &[(&str, &str)] = &[
+    (
+        "deals",
+        "dealname pipeline dealstage createdate hs_object_id hs_lastmodifieddate hs_object_source_detail_1 \
+         hs_v2_date_entered_current_stage hubspot_owner_id hubspot_owner_assigneddate bpo_13 bpo_20 bpo_26 \
+         risuto_kadennbi scheduled_business_meeting_date jikan consultant contract_start_date \
+         contract_expiration_date",
+    ),
+    (
+        "0-421",
+        "hs_object_id hs_createdate hs_pipeline hs_pipeline_stage hs_v2_date_entered_current_stage ichijitaiounoumu",
+    ),
+    ("0-420", "hs_object_id hs_name kyuujin_status"),
+    ("companies", "hs_object_id name"),
+    ("contacts", "hs_object_id email lastname"),
+    ("notes", "hs_object_id hs_note_body hs_timestamp"),
+];
+
+/// その種類に、その項目があるか
+fn exists(kind: &str, name: &str) -> bool {
+    if let Some(stage) = name.strip_prefix("hs_v2_date_entered_") {
+        let d = defs();
+        let pipes = match kind {
+            "deals" => d.deals,
+            "0-421" => d.applicants,
+            _ => return false,
+        };
+        if pipes
+            .iter()
+            .any(|p| p.stages.iter().any(|(id, _)| id == stage))
+        {
+            return true;
+        }
+    }
+    PROPERTIES
+        .iter()
+        .any(|(k, names)| *k == kind && names.split_whitespace().any(|n| n == name))
+}
 
 // 状態を持つ偽の HubSpot
 
@@ -165,10 +189,28 @@ fn number(v: &str) -> Option<i64> {
     })
 }
 
+fn names(v: &Value) -> Vec<String> {
+    let list = v.as_array().into_iter().flatten();
+    list.filter_map(|n| n.as_str().map(String::from)).collect()
+}
+
+/// 頼んだ項目だけを返す (値が無ければ null、HubSpot に無い項目は黙って落とす。本物と同じ)
+fn asked(k: &str, id: &str, props: &BTreeMap<String, String>, want: &[String]) -> Value {
+    let value = |n: &String| match n.as_str() {
+        "hs_object_id" => json!(id),
+        n => json!(props.get(n)),
+    };
+    let have = want.iter().filter(|n| exists(k, n));
+    Value::Object(have.map(|n| (n.clone(), value(n))).collect())
+}
+
 impl World {
     fn set(&mut self, k: &str, id: &str, now: &str, props: &[(&str, &str)]) {
         let key = (kind(k), id.to_string());
         for (p, v) in props {
+            if !exists(&key.0, p) {
+                self.unknown.push(format!("{} に無い項目 {p}", key.0));
+            }
             self.objects
                 .entry(key.clone())
                 .or_default()
@@ -255,6 +297,27 @@ impl World {
         }
     }
 
+    /// 本物が断る検索 (無い項目・上限を超えた条件) を数える
+    fn check_search(&mut self, k: &str, filters: &[Vec<Value>], b: &Value) {
+        let sorts = b["sorts"].as_array().into_iter().flatten();
+        for f in filters.iter().flatten().chain(sorts) {
+            let name = f["propertyName"].as_str().unwrap_or("");
+            if !exists(k, name) {
+                self.unknown
+                    .push(format!("{k} に無い項目での検索・並べ替え {name}"));
+            }
+        }
+        let all: usize = filters.iter().map(Vec::len).sum();
+        if filters.len() > 5
+            || filters.iter().any(|g| g.len() > 6)
+            || all > 18
+            || b["limit"].as_u64().unwrap_or(10) > 200
+        {
+            self.unknown
+                .push(format!("{k} の検索の上限を超えた (条件 {all} 個)"));
+        }
+    }
+
     fn search(&mut self, k: &str, b: &Value) -> Value {
         let filters: Vec<Vec<Value>> = b["filterGroups"]
             .as_array()
@@ -262,6 +325,7 @@ impl World {
             .flatten()
             .map(|g| g["filters"].as_array().cloned().unwrap_or_default())
             .collect();
+        self.check_search(k, &filters, b);
         let all: Vec<(String, BTreeMap<String, String>)> = self
             .objects
             .iter()
@@ -311,7 +375,7 @@ impl World {
             .iter()
             .skip(after)
             .take(limit)
-            .map(|(id, p)| json!({"id": id, "properties": p}))
+            .map(|(id, p)| json!({"id": id, "properties": asked(k, id, p, &names(&b["properties"]))}))
             .collect();
         let mut out = json!({"total": total, "results": rows});
         if after + limit < hit.len() {
@@ -320,18 +384,13 @@ impl World {
         out
     }
 
-    fn record(&self, key: &Key, history: &Value) -> Option<Value> {
+    fn record(&self, key: &Key, want: &[String], history: &Value) -> Option<Value> {
         let p = self.objects.get(key)?;
-        let mut r = json!({"id": key.1, "properties": p});
-        for name in history
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
+        let mut r = json!({"id": key.1, "properties": asked(&key.0, &key.1, p, want)});
+        for name in names(history) {
             let list: Vec<Value> = self
                 .history
-                .get(&(key.clone(), name.to_string()))
+                .get(&(key.clone(), name.clone()))
                 .into_iter()
                 .flatten()
                 .rev()
@@ -352,11 +411,28 @@ impl World {
                 .filter_map(|i| i["id"].as_str().map(String::from))
                 .collect()
         };
+        let arg = |name: &str| -> Vec<String> {
+            let v = query.split('&').find_map(|q| q.strip_prefix(name));
+            let v = v.unwrap_or("").replace("%2C", ",");
+            let list = v.split(',').filter(|t| !t.is_empty());
+            list.map(String::from).collect()
+        };
+        // まとめ読みの上限 (履歴つきは 50 件、関連は 1,000 件)
+        let max = match parts.as_slice() {
+            [_, "v4", ..] => 1000,
+            _ if b["propertiesWithHistory"].is_array() => 50,
+            _ => 100,
+        };
+        if ids().len() > max {
+            self.unknown
+                .push(format!("{path} の上限を超えた ({} 件)", ids().len()));
+        }
         Some(match (method, parts.as_slice()) {
             ("GET", ["crm", "v3", "pipelines", "deals"]) => pipelines_json(&defs().deals),
             ("GET", ["crm", "v3", "pipelines", "0-421"]) => pipelines_json(&defs().applicants),
-            ("GET", ["crm", "v3", "properties", _]) => {
-                json!({"results": known_properties().iter().map(|n| json!({"name": n, "label": n, "type": "string", "fieldType": "text", "options": []})).collect::<Vec<_>>()})
+            ("GET", ["crm", "v3", "properties", k]) => {
+                let (_, list) = PROPERTIES.iter().find(|(x, _)| *x == kind(k))?;
+                json!({"results": list.split_whitespace().map(|n| json!({"name": n, "label": n, "type": "string", "fieldType": "text", "options": []})).collect::<Vec<_>>()})
             }
             ("GET", ["crm", "v3", "owners"]) => {
                 let archived = query.contains("archived=true");
@@ -370,9 +446,12 @@ impl World {
             ("GET", ["crm", "v3", "owners", id]) => owner_json(OWNERS.iter().find(|o| o.0 == *id)?),
             ("POST", ["crm", "v3", "objects", k, "search"]) => self.search(&kind(k), b),
             ("POST", ["crm", "v3", "objects", k, "batch", "read"]) => {
+                let want = names(&b["properties"]);
                 let rows: Vec<Value> = ids()
                     .into_iter()
-                    .filter_map(|id| self.record(&(kind(k), id), &b["propertiesWithHistory"]))
+                    .filter_map(|id| {
+                        self.record(&(kind(k), id), &want, &b["propertiesWithHistory"])
+                    })
                     .collect();
                 json!({ "results": rows })
             }
@@ -409,13 +488,8 @@ impl World {
             }
             ("GET", ["crm", "v3", "objects", k, id]) => {
                 let key = (kind(k), id.to_string());
-                let mut r = self.record(&key, &Value::Null)?;
-                let want = query
-                    .split('&')
-                    .find_map(|q| q.strip_prefix("associations="))
-                    .unwrap_or("")
-                    .replace("%2C", ",");
-                for to in want.split(',').filter(|t| !t.is_empty()) {
+                let mut r = self.record(&key, &arg("properties="), &Value::Null)?;
+                for to in &arg("associations=") {
                     let rows: Vec<Value> = self
                         .linked(&key, &kind(to))
                         .iter()
@@ -491,43 +565,6 @@ fn pipelines_json(defs: &[PipelineDef]) -> Value {
     })).collect::<Vec<_>>() })
 }
 
-/// 項目の一覧の口に答える名前 (決まりの表に出てくるもの)
-fn known_properties() -> BTreeSet<String> {
-    fn walk(v: &Value, out: &mut BTreeSet<String>) {
-        match v {
-            Value::Object(m) => {
-                for (k, v) in m {
-                    if let (true, Some(s)) = (k.contains("property") || k == "other", v.as_str()) {
-                        out.insert(s.to_string());
-                    }
-                    walk(v, out);
-                }
-            }
-            Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
-            _ => {}
-        }
-    }
-    let mut out: BTreeSet<String> = [
-        "dealname",
-        "pipeline",
-        "dealstage",
-        "hs_pipeline",
-        "hs_pipeline_stage",
-        "createdate",
-        "hs_createdate",
-        "hs_object_source",
-        "hs_object_source_detail_1",
-        "hs_v2_date_entered_current_stage",
-    ]
-    .map(String::from)
-    .into();
-    walk(
-        &serde_json::to_value(FlowConfig::default_rules()).unwrap(),
-        &mut out,
-    );
-    out
-}
-
 // 話を進める所
 
 const BPO: &str = "753186575";
@@ -556,11 +593,10 @@ struct Chain {
     world: Shared,
     flow: FlowState,
     audit: AuditDb,
-    rules: BTreeSet<String>,
     /// 暦の決まり (月初など)。取引とは別に出るので、工程の期待には入れない
     calendar: BTreeSet<String>,
-    /// J03 が「預かっている人の件数」で出る版か
-    holding: bool,
+    /// 暦の決まりの行も期待と比べる話か
+    watch_calendar: bool,
     /// 応募の報告の元 (中の計算から受け取る記録)
     unreported: Vec<FlowRecord>,
     seen: BTreeSet<String>,
@@ -594,18 +630,12 @@ impl Chain {
             world,
             flow: FlowState::new(true),
             audit: start_sqlite_audit().await.0,
-            rules: rows
-                .iter()
-                .map(|r| r["id"].as_str().unwrap().to_string())
-                .collect(),
             calendar: rows
                 .iter()
                 .filter(|r| r["kind"] == "calendar")
                 .map(|r| r["id"].as_str().unwrap().to_string())
                 .collect(),
-            holding: rows
-                .iter()
-                .any(|r| r["id"] == "J03" && r["aggregate"] == "holding"),
+            watch_calendar: false,
             unreported: vec![],
             seen: BTreeSet::new(),
             errors: vec![],
@@ -648,12 +678,19 @@ impl Chain {
         });
     }
 
-    /// 出ている行を「済み」にする
-    fn done(&self, junction: &str) {
-        for t in self.flow.snapshot().tasks {
-            if t.junction == junction {
-                self.flow.mark_done_local(&t.key);
-            }
+    /// 出ている行を「済み」にする (行が無い・済みにできない決まりなら落とす)
+    fn done(&mut self, junction: &str) {
+        let tasks = self.flow.snapshot().tasks;
+        let rows: Vec<_> = tasks.iter().filter(|t| t.junction == junction).collect();
+        if rows.is_empty() || rows.iter().any(|t| !t.can_mark_done) {
+            self.errors.push(format!(
+                "[{}] {junction} を済みにできない ({} 行)",
+                self.name,
+                rows.len()
+            ));
+        }
+        for t in rows {
+            self.flow.mark_done_local(&t.key);
         }
     }
 
@@ -698,23 +735,38 @@ impl Chain {
         for p in &r.problems {
             self.errors.push(format!("{place}: 読めなかった {p}"));
         }
-        let (calendar, tasks): (Vec<FlowTask>, Vec<FlowTask>) = r
-            .tasks
-            .into_iter()
-            .partition(|t| self.calendar.contains(&t.junction));
-        self.seen.extend(calendar.into_iter().map(|t| t.junction));
-        let row = |j: &str, who: &str, due: &str| format!("{j} {who} {due}");
-        let mut got: Vec<String> = tasks
-            .iter()
-            .map(|t| {
-                let who = t.assignee_email.as_deref().unwrap_or("なし");
-                row(&t.junction, who.trim_end_matches("@example.com"), &t.due_on)
-            })
-            .collect();
+        if r.unread_rules > 0 {
+            self.errors
+                .push(format!("{place}: 読めていない決まりがある"));
+        }
+        let mut got = Vec::new();
+        let mut keys = HashSet::new();
+        for (mark, t) in
+            (r.tasks.iter().map(|t| ("", t))).chain(r.carried.iter().map(|t| ("前:", t)))
+        {
+            let row = format!(
+                "{mark}{} {} {}",
+                t.junction,
+                t.assignee_email
+                    .as_deref()
+                    .unwrap_or("なし")
+                    .trim_end_matches("@example.com"),
+                t.due_on
+            );
+            if !keys.insert(&t.key) {
+                self.errors.push(format!("{place}: 同じ行が 2 つ {row}"));
+            }
+            if !mark.is_empty() && t.overdue_days > 0 {
+                self.errors
+                    .push(format!("{place}: 前からの分を期限切れに数えた {row}"));
+            }
+            if self.watch_calendar || !self.calendar.contains(&t.junction) {
+                got.push(row);
+            }
+        }
         let mut wanted: Vec<String> = want
             .iter()
-            .filter(|(j, ..)| self.rules.contains(*j) || *j == external::JUNCTION)
-            .map(|(j, who, due)| row(j, who, due))
+            .map(|(j, who, due)| format!("{j} {who} {due}"))
             .collect();
         got.sort();
         wanted.sort();
@@ -722,7 +774,7 @@ impl Chain {
             self.errors
                 .push(format!("{place}: 出ている行 {got:?} / 期待 {wanted:?}"));
         }
-        for t in tasks {
+        for t in r.tasks {
             if self.seen.insert(t.junction.clone()) {
                 self.drafts(&place, &t, now).await;
             }
@@ -750,19 +802,23 @@ impl Chain {
             }
             return;
         }
+        // 暦の行の下書き (経理のシート・目標の実績など) は、部品の試験で見る
+        if self.calendar.contains(&t.junction) {
+            return;
+        }
         let mut ctx = DraftCtx::for_test(Some(self.client.clone()), Some(self.audit.clone()));
         ctx.now = now;
         if !t.object_id.is_empty() {
             ctx.records = records::of_deal(&self.audit, &t.object_id).await.unwrap();
         }
-        let (mut made, mut why) = (0, Vec::new());
+        let mut none = true;
         for d in drafts::for_junction(&t.junction) {
             match d.build(t, &ctx).await {
                 Ok(list) => {
                     if let Err(e) = drafts::build::check(t, &list) {
                         self.errors.push(format!("{place}: {} の形 {e}", d.id()));
                     }
-                    made += list.len();
+                    none &= list.is_empty();
                     for x in list {
                         let acts = !x.would_write.is_empty() || !x.would_send.is_empty();
                         if acts && x.switch.map(|s| s.mode) != Some(FlowSwitchMode::Off) {
@@ -771,20 +827,18 @@ impl Chain {
                         }
                     }
                 }
-                Err(e) => why.push(format!("{}: {}", d.id(), e.0)),
+                Err(e) => {
+                    none = false;
+                    if !DRAFT_ELSEWHERE.iter().any(|(id, _)| *id == d.id()) {
+                        self.errors
+                            .push(format!("{place}: {} が作れない {}", d.id(), e.0));
+                    }
+                }
             }
         }
-        let elsewhere = DRAFT_ELSEWHERE.iter().any(|(j, _)| *j == t.junction);
-        if made == 0 && !elsewhere {
-            self.errors.push(format!(
-                "{place}: {} の下書きが 1 つも無い {why:?}",
-                t.junction
-            ));
-        } else if !why.is_empty() {
-            println!(
-                "{place}: {} の一部の下書きは作れなかった {why:?}",
-                t.junction
-            );
+        if none {
+            self.errors
+                .push(format!("{place}: {} の下書きが 1 つも無い", t.junction));
         }
     }
 
@@ -807,6 +861,7 @@ fn table() -> FlowConfig {
     let mut cfg = config();
     cfg.roles
         .insert(role_key(UNIT_LEAD, "第1"), "lead@example.com".into());
+    cfg.go_live_date = FlowConfig::default_rules().go_live_date;
     cfg
 }
 
@@ -828,37 +883,23 @@ async fn list_to_call(
     owner: (&str, &str),
     call: &str,
 ) {
+    // 取り込みの時点で、配る人が全部を持っている
     c.deal(
         deal,
         "2027-04-05T09:00",
         pipeline,
         stage,
         &[
-            ("hs_object_source", "IMPORT"),
             ("hs_object_source_detail_1", "架空リスト"),
+            ("hubspot_owner_id", "901"),
+            ("hubspot_owner_assigneddate", "2027-03-29T01:00:00Z"),
         ],
     );
-    if c.holding {
-        // 取り込みの時点で、配る人が全部を持っている
-        c.set(
-            deal,
-            "2027-04-05T09:00",
-            &[
-                ("hubspot_owner_id", "901"),
-                ("hubspot_owner_assigneddate", "2027-03-29T01:00:00Z"),
-            ],
-        );
-        c.with(|w| {
-            w.totals.insert("901".into(), 1500);
-        });
-    }
-    let due = if c.holding {
-        "2027-04-13"
-    } else {
-        "2027-04-06"
-    };
-    c.step("取り込んだ", "2027-04-05T10:00", &[("J03", "head", due)])
-        .await;
+    c.with(|w| {
+        w.totals.insert("901".into(), 1500);
+    });
+    let hand_out = [("J03", "head", "2027-04-13")];
+    c.step("取り込んだ", "2027-04-05T10:00", &hand_out).await;
     let t = "2027-04-06T10:00";
     c.set(
         deal,
@@ -924,6 +965,7 @@ async fn bpo_front(c: &mut Chain) {
         .await;
     let before = [("J07", "fs1", "2027-04-22")];
     c.step("商談の前日", "2027-04-22T10:00", &before).await;
+    // 切れ目 7: 確かめても、当日まで J07 が残る
     c.step("商談の当日", "2027-04-23T10:00", &before).await;
     meeting_note(c, BPO_DEAL);
     c.step(
@@ -963,6 +1005,7 @@ async fn sales_front(c: &mut Chain) {
     c.step("新規営業がアポを取った", t, &[]).await;
     let before = [("J07", "fs1", "2027-04-22")];
     c.step("商談の前日", "2027-04-22T10:00", &before).await;
+    // 切れ目 7: 確かめても、当日まで J07 が残る
     c.step("商談の当日", "2027-04-23T10:00", &before).await;
     meeting_note(c, FS_DEAL);
     c.step(
@@ -983,6 +1026,14 @@ async fn won(c: &mut Chain) {
     // 4/29・5/3〜5/5 は休み。4/30 と 5/6 で 2 営業日
     c.step("A ヨミにした", t, &[("J10", "ops", "2027-05-06")])
         .await;
+    c.record(FS_DEAL, "order_sent", "", "2027-04-30").await;
+    // 切れ目 9: 送ったと記録しても J10 が残る (返事待ちの J10c に替わるはず)
+    c.step(
+        "申込書を送った",
+        "2027-05-06T10:00",
+        &[("J10", "ops", "2027-05-06")],
+    )
+    .await;
     let t = "2027-05-07T10:00";
     c.stage(FS_DEAL, t, SHO, "52017683");
     c.deal(KEI_DEAL, t, KEI, "53282375", &[("hubspot_owner_id", "101")]);
@@ -1035,6 +1086,7 @@ async fn to_listing(c: &mut Chain) {
     c.record(NOU_DEAL, "first_mtg_date", "", "2027-05-21").await;
     c.step("引き継ぎ、初回 MTG の日を決めた", "2027-05-12T10:00", &[])
         .await;
+    // 切れ目 3: 初回 MTG の日 (5/21) の記録を見ず、契約開始日だけで出る
     c.step(
         "契約開始から 3 営業日",
         "2027-05-20T10:00",
@@ -1169,7 +1221,6 @@ async fn renewal(c: &mut Chain) {
         &[("J23", "cs1", "2027-08-18")],
     )
     .await;
-    c.set(NOU_DEAL, "2027-08-19T09:00", &[("teian", "架空の提案")]);
     c.done("J23");
     c.step("継続の材料をそろえた", "2027-08-19T10:00", &[])
         .await;
@@ -1185,7 +1236,7 @@ async fn renewal(c: &mut Chain) {
     let t = "2027-09-21T10:00";
     c.stage(NOU_DEAL, t, NOU, "1216616082");
     c.step("継続のヨミを入れた", t, &[]).await;
-    // 切れ目: 満了が来ても、ヨミのままの取引には行が出ない
+    // 切れ目 4: 満了が来ても、ヨミのままの取引には行が出ない
     c.step("満了の日、ヨミのまま", "2027-11-16T09:00", &[])
         .await;
     let t = "2027-11-16T10:00";
@@ -1197,7 +1248,7 @@ async fn renewal(c: &mut Chain) {
         &[("J25", "head", "2028-02-21")],
     )
     .await;
-    // 2028 年の祝日は暦の表にまだ無いので、祝日をまたがない日にする
+    // 切れ目 11: 2028 年の祝日は暦の表にまだ無いので、祝日をまたがない日にする
     let t = "2028-02-24T10:00";
     c.deal(
         NEXT_DEAL,
@@ -1242,7 +1293,7 @@ async fn not_held(c: &mut Chain) {
     let t = "2027-04-27T10:00";
     c.stage(BPO_DEAL, t, BPO, "1330563334");
     c.set(BPO_DEAL, t, &[("bpo_13", "2027-04-28")]);
-    // 切れ目: 次回架電日を過ぎても行が出ない (架電一覧だけが頼り)
+    // 切れ目 1: 次回架電日を過ぎても行が出ない (架電一覧だけが頼り)
     c.step("商談未実施処理へ移した", t, &[]).await;
     c.step("次回架電日を過ぎた", "2027-05-14T10:00", &[]).await;
 }
@@ -1310,7 +1361,7 @@ async fn cancelled(c: &mut Chain) {
     won(c).await;
     let t = "2027-05-10T10:00";
     c.stage(KEI_DEAL, t, KEI, "53292313");
-    // 切れ目: 納品管理の取引がそのままなので、キャンセルした契約の CS の担当決めが残る
+    // 切れ目 2: 納品管理の取引がそのままなので、キャンセルした契約の CS の担当決めが残る
     let cs = ("J17", "manager", "2027-05-10");
     c.step(
         "キャンセルになった",
@@ -1327,7 +1378,7 @@ async fn cancelled(c: &mut Chain) {
     .await;
 }
 
-/// 分かれ道: 入金が無い。取引ごとの行は無く、暦の行 (J16b 会計ソフト・J16c 請求書・J16d 入金の確かめ) で全部まとめて見る
+/// 分かれ道: 入金が無い。切れ目 5: 取引ごとの行は無く、暦の行 (J16b 会計ソフト・J16c 請求書・J16d 入金の確かめ) で全部まとめて見る
 async fn unpaid(c: &mut Chain) {
     c.deal(
         KEI_DEAL,
@@ -1340,7 +1391,7 @@ async fn unpaid(c: &mut Chain) {
         .await;
 }
 
-/// 分かれ道: 掲載したが応募が無い・掲載中の求人が 0 件になった。いまは定期 MTG まで行が無い
+/// 分かれ道: 掲載したが応募が無い・掲載中の求人が 0 件になった。切れ目 6: いまは定期 MTG まで行が無い
 async fn no_applicant(c: &mut Chain) {
     c.deal(
         NOU_DEAL,
@@ -1382,28 +1433,98 @@ async fn no_applicant(c: &mut Chain) {
     .await;
 }
 
-/// 月初の行は、済みにするまで残り、済みにすると翌月まで出ない
-async fn month_start(c: &mut Chain) {
-    for (now, want) in [
-        ("2027-04-01T10:00", Some("2027-04-01")),
-        ("2027-04-02T10:00", None),
-        // 5/1 は土曜、3〜5 は休み
-        ("2027-05-06T10:00", Some("2027-05-06")),
-    ] {
-        c.step("月初", now, &[]).await;
-        let r = c.flow.response(at(&format!("{now}:00+09:00")), |_| true);
-        let rows: Vec<&FlowTask> = r.tasks.iter().filter(|t| t.junction == "J01").collect();
-        let got: Vec<&str> = rows.iter().map(|t| t.due_on.as_str()).collect();
-        if got != want.into_iter().collect::<Vec<_>>()
-            || rows
-                .iter()
-                .any(|t| t.assignee_email.as_deref() != Some("admin@example.com"))
-        {
-            c.errors
-                .push(format!("[月初] {now}: {got:?} / 期待 {want:?}"));
-        }
-        c.done("J01");
+/// 分かれ道: ヨミのまま止まった・成約や継続済の後の取引が作られない
+async fn stuck(c: &mut Chain) {
+    let owner = ("hubspot_owner_id", "101");
+    c.deal(FS_DEAL, "2027-04-27T10:00", SHO, "52035888", &[owner]);
+    // 切れ目 8: 動きが無くても行が出ない
+    c.step("D ヨミのまま 14 日", "2027-05-12T10:00", &[]).await;
+    c.stage(FS_DEAL, "2027-05-13T10:00", SHO, "52017683");
+    // 切れ目 10: 計上の取引が作られなくても行が出ない
+    c.step("成約から 1 営業日、計上が無い", "2027-05-14T10:00", &[])
+        .await;
+    let t = "2027-11-16T10:00";
+    c.deal(
+        NOU_DEAL,
+        t,
+        NOU,
+        "66848546",
+        &[owner, ("consultant", "201")],
+    );
+    // 切れ目 10 の後半: 次の契約の取引が無くても行が出ない
+    c.step("継続済から 3 営業日、次が無い", "2027-11-19T10:00", &[])
+        .await;
+}
+
+/// 動かし始める日 (2027-01-04) をまたぐ取引。前から残っているものだけを畳む (D108)。12/29〜1/3 は休み
+async fn go_live(c: &mut Chain) {
+    let owner = ("hubspot_owner_id", "101");
+    c.deal(KEI_DEAL, "2026-12-15T10:00", KEI, "53282375", &[owner]);
+    c.deal("1013", "2026-12-28T10:00", KEI, "53282375", &[owner]);
+    for (id, day) in [(FS_DEAL, "2027-01-04"), ("1012", "2027-01-05")] {
+        let meeting = [owner, ("scheduled_business_meeting_date", day)];
+        c.deal(id, "2026-12-21T10:00", SHO, "52035886", &meeting);
     }
+    let old = ("前:J15", "ops", "2026-12-17");
+    let new = ("J15", "ops", "2027-01-05");
+    c.step(
+        "動かし始める日",
+        "2027-01-04T10:00",
+        &[
+            old,
+            new,
+            // 切れ目 12: 初日の商談の前確は、期限が前の営業日 (12/28) なので畳まれる
+            ("前:J07", "fs1", "2026-12-28"),
+            ("J07", "fs1", "2027-01-04"),
+        ],
+    )
+    .await;
+    c.step(
+        "2 日後",
+        "2027-01-06T10:00",
+        &[
+            old,
+            new,
+            ("J08", "fs1", "2027-01-05"),
+            ("J08", "fs1", "2027-01-06"),
+        ],
+    )
+    .await;
+}
+
+/// 暦の行。取引が無くても出る。月初の行は、済みにするまで残り、済みにすると翌月まで出ない
+async fn calendar_rows(c: &mut Chain) {
+    c.watch_calendar = true;
+    let march = [
+        ("J01b", "admin", "2027-03-31"),
+        ("J16b", "acct", "2027-03-31"),
+        ("J16c", "acct", "2027-04-05"),
+        ("J16d", "acct", "2027-03-29"),
+    ];
+    let mut want = march.to_vec();
+    want.extend([
+        ("J01", "admin", "2027-04-01"),
+        ("J05b", "lead", "2027-03-26"),
+    ]);
+    c.step("月初", "2027-04-01T10:00", &want).await;
+    c.done("J01");
+    let mut want = march.to_vec();
+    want.push(("J05b", "lead", "2027-04-02"));
+    c.step("月初の翌日 (金曜)", "2027-04-02T10:00", &want).await;
+    // 5/1 は土曜、3〜5 は休み
+    c.step(
+        "翌月の月初",
+        "2027-05-06T10:00",
+        &[
+            ("J01", "admin", "2027-05-06"),
+            ("J01b", "admin", "2027-04-30"),
+            ("J05b", "lead", "2027-04-30"),
+            ("J16b", "acct", "2027-04-30"),
+            ("J16c", "acct", "2027-05-10"),
+            ("J16d", "acct", "2027-05-06"),
+        ],
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1439,7 +1560,7 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
             }
         };
     }
-    let (a, b, c, d, e, f, g, h, i) = futures::join!(
+    let (a, b, c, d, e, f, g, h, i, j, k) = futures::join!(
         main(true),
         main(false),
         branch!("未実施", not_held),
@@ -1448,9 +1569,11 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
         branch!("キャンセル", cancelled),
         branch!("未入金", unpaid),
         branch!("応募なし・掲載 0 件", no_applicant),
-        branch!("月初", month_start),
+        branch!("止まった取引", stuck),
+        branch!("動かし始める日", go_live),
+        branch!("暦", calendar_rows),
     );
-    for c in [a, b, c, d, e, f, g, h, i] {
+    for c in [a, b, c, d, e, f, g, h, i, j, k] {
         c.end(&mut seen, &mut errors);
     }
 
@@ -1482,10 +1605,24 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
             errors.push(format!(
                 "{j} は決まりの表にあるのに、通しの話に出てこない。工程を足す"
             ));
-        } else if !listed(NO_ROW, j) && !listed(PENDING, j) {
+        } else if !listed(NO_ROW, j) && !PENDING.iter().any(|(x, ..)| *x == j) {
             errors.push(format!(
                 "{j} は通しの話に無く、理由の一覧 (NO_ROW・PENDING) にも無い"
             ));
+        }
+    }
+    // 古くなった理由
+    for (j, id, _) in PENDING.iter().filter(|(_, id, _)| table.contains(*id)) {
+        errors.push(format!(
+            "{id} が決まりの表に入った。PENDING から {j} を消す"
+        ));
+    }
+    for (j, _) in NO_DRAFT.iter().filter(|(j, _)| drafts::has_draft(j)) {
+        errors.push(format!("{j} には部品がある。NO_DRAFT から消す"));
+    }
+    for (id, _) in DRAFT_ELSEWHERE {
+        if !drafts::all().iter().any(|d| d.id() == *id) {
+            errors.push(format!("{id} という部品は無い。DRAFT_ELSEWHERE から消す"));
         }
     }
     assert!(
