@@ -243,10 +243,14 @@ async fn read_deals(hs: &HubSpotClient) -> Result<Vec<HubSpotRecord>, DraftError
             )
             .await?;
         // 形が違う応答を「0 件」と読まない
-        let rows: Vec<HubSpotRecord> = v
+        let rows = v
             .get("results")
-            .cloned()
-            .and_then(|r| serde_json::from_value(r).ok())
+            .and_then(Value::as_array)
+            .and_then(|r| {
+                r.iter()
+                    .map(|x| crate::hubspot::client::parse_record(x).ok())
+                    .collect::<Option<Vec<HubSpotRecord>>>()
+            })
             .ok_or_else(|| DraftError("取引の検索の応答を読めませんでした".into()))?;
         let n = rows.len();
         if let Some(r) = rows.last() {
