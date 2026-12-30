@@ -226,6 +226,7 @@ async fn hs_props(State(st): State<Shared<Fake>>, Path(o): Path<String>) -> Resp
             {"name": "bpo_13", "label": "次回架電日", "type": "date", "fieldType": "date", "groupName": "g"},
             {"name": "bpo_26", "label": "アポ獲得者", "type": "enumeration", "fieldType": "select", "groupName": "g",
              "externalOptions": true, "referencedObjectType": "OWNER", "options": []},
+            {"name": "bpo_16", "label": "タスクメモ", "type": "string", "fieldType": "textarea", "groupName": "g"},
             {"name": "bpo_50", "label": "架電メモ", "type": "string", "fieldType": "textarea", "groupName": "g"},
             {"name": "amount", "label": "金額", "type": "number", "fieldType": "number", "groupName": "g"},
             {"name": "bpo_hsurl", "label": "BPO_HSURL", "type": "string", "fieldType": "text", "groupName": "g"},
@@ -2840,4 +2841,143 @@ async fn 管理者の失敗の一覧は項目の表示名とリンクを返し_�
     let fresh_appl = super::applicants::ApplicantsState::default();
     let _ = write::AdminLabels::load_from(&catalog, &fresh_appl, &client, &rows[..1]).await;
     assert_eq!(calls(&hs, "GET /crm/v3/properties/0-421"), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 流れの下書き (`flow::drafts`) から書く
+// ---------------------------------------------------------------------------
+
+/// 下書きの口から本物の書き込みの経路を通すアプリ (操作者はテスター)
+async fn flow_env(fake: Fake) -> (Router, Shared<Fake>, SharedConn, String) {
+    use crate::flow::{drafts, drafts_tests, worker::FlowState};
+    let (client, hs) = start_hs(fake).await;
+    let (audit, conn) = start_sqlite_audit().await;
+    let mut state = test_state(client, Some(audit));
+    Arc::get_mut(&mut state).unwrap().config.consulting_testers =
+        crate::auth::consulting_testers::ConsultingTesters::from_list(OPERATOR);
+    let access = CrmAccess::from_list("").with_test_role(OPERATOR, CrmRole::Bpo);
+    let ctx = super::routes::new_ctx(
+        access.clone(),
+        CallQueueState::for_test([3u8; 32], chrono::Utc::now()),
+        WorkspaceCache::default(),
+        open(),
+        Arc::new(super::caller_metrics::CallerMetricsState::new()),
+    );
+    let flow = Arc::new(FlowState::new(true));
+    flow.set_tasks_for_test(vec![drafts_tests::task(DEAL)]);
+    let app = Router::new()
+        .merge(drafts::routes::router_with(
+            access,
+            flow,
+            Arc::new(move |s, st, id, b| {
+                Box::pin(write::patch_deal(
+                    s,
+                    State(st),
+                    axum::Extension(ctx.clone()),
+                    Path(id),
+                    b,
+                ))
+            }),
+        ))
+        .route("/__test/session", post(inject_session))
+        .with_state(state)
+        .layer(SessionManagerLayer::new(MemoryStore::default()));
+    let op = login(&app, OPERATOR, "google_oidc").await;
+    (app, hs, conn, op)
+}
+
+/// 下書きを作り直して「メモの案」を押す
+async fn flow_press(app: &Router, op: &str) -> (StatusCode, Value) {
+    let base = format!("/api/flow/tasks/{}/draft", crate::flow::drafts_tests::KEY);
+    let (s, v) = call(
+        app,
+        Method::GET,
+        &format!("{base}?fresh=1"),
+        Some(op),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let built = v["built_at"].clone();
+    let body = json!({"drafter": "sample", "draft_id": "memo", "built_at": built, "choice": null});
+    call(
+        app,
+        Method::POST,
+        &format!("{base}/act"),
+        Some(op),
+        Some(body),
+        true,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 流れの下書きは押した人の名前でcrmの経路を通って1回だけ書く() {
+    let _env = crate::flow::drafts_tests::Switches::set(Some("button")).await;
+    let (app, hs, conn, op) = flow_env(base_fake()).await;
+    let (s, v) = flow_press(&app, &op).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["action"]["state"], "done", "{v}");
+    assert_eq!(v["action"]["by"], OPERATOR);
+    assert_eq!(v["already"], false);
+    assert_eq!(
+        hs.lock().unwrap().value("deals", DEAL, "bpo_16").as_deref(),
+        Some("新しいメモ")
+    );
+    // 2 回目は書かず、前の結果を返す
+    let (_, v) = flow_press(&app, &op).await;
+    assert_eq!(v["already"], true, "{v}");
+    assert_eq!(hs.lock().unwrap().patches().len(), 1);
+    // CRM の台帳に、押した人の名前で 1 行
+    let (n, by, status): (i64, String, String) = conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*), MAX(operator_email), MAX(status) FROM crm_pending_operations",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((n, by.as_str(), status.as_str()), (1, OPERATOR, "saved"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 流れの下書きはhubspotに断られた後でも押し直せば書ける() {
+    let _env = crate::flow::drafts_tests::Switches::set(Some("button")).await;
+    let mut fake = base_fake();
+    fake.patch_fail = vec![400];
+    let (app, hs, _conn, op) = flow_env(fake).await;
+    let (_, v) = flow_press(&app, &op).await;
+    assert_eq!(v["action"]["state"], "failed", "{v}");
+    let (_, v) = flow_press(&app, &op).await;
+    assert_eq!(v["action"]["state"], "done", "{v}");
+    assert_eq!(v["already"], false);
+    assert_eq!(
+        hs.lock().unwrap().value("deals", DEAL, "bpo_16").as_deref(),
+        Some("新しいメモ")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 流れの下書きが再送待ちになったら分からないとし_台帳で書けたと分かれば済みになる() {
+    let _env = crate::flow::drafts_tests::Switches::set(Some("button")).await;
+    let mut fake = base_fake();
+    fake.patch_fail = vec![503];
+    let (app, hs, conn, op) = flow_env(fake).await;
+    let (_, v) = flow_press(&app, &op).await;
+    assert_eq!(v["action"]["state"], "unknown", "{v}");
+    // 分からない間は押し直しても書かない
+    let (_, v) = flow_press(&app, &op).await;
+    assert_eq!(v["already"], true, "{v}");
+    assert_eq!(v["action"]["state"], "unknown", "{v}");
+    assert_eq!(hs.lock().unwrap().patches().len(), 1);
+    // 再送の係が書き終えた
+    conn.lock()
+        .unwrap()
+        .execute("UPDATE crm_pending_operations SET status = 'saved'", [])
+        .unwrap();
+    let (_, v) = flow_press(&app, &op).await;
+    assert_eq!(v["action"]["state"], "done", "{v}");
+    assert_eq!(hs.lock().unwrap().patches().len(), 1);
 }

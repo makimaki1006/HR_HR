@@ -1,0 +1,333 @@
+//! 流れの見張り役の API。
+//!
+//! - `GET /api/flow/tasks?owner=me|all|<担当者ID>&junction=<J..>`: 今の「やること」(テスターと管理者だけ)
+//! - `POST /api/flow/tasks/{key}/done`: 「済み」(CSRF・`X-Requested-With`。暦の決まりと、決まりで許した行だけ)
+//! - `GET /api/flow/rules`・`PUT /api/flow/rules`: 決まりの表と役割の対応 (管理者だけ。保存の前に形とステージ名を確かめる)
+//!
+//! 認可は CRM と同じ (Google ログイン・会社ドメイン・無効化されていない) うえで、テスター (`CONSULTING_TESTER_EMAILS`) か管理者。
+//! `auth_middleware` の外に置き、未ログインは JSON の 401 で返す。
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{routing, Extension, Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tower_sessions::Session;
+
+use super::detect::jst;
+use super::rules::{resolve, FlowConfig};
+use super::worker::{save_mark, save_settings, FlowState};
+use crate::crm::rbac::{self, CrmAccess};
+use crate::AppState;
+
+struct Ctx {
+    access: CrmAccess,
+    flow: Arc<FlowState>,
+}
+
+pub fn router(access: CrmAccess) -> Router<Arc<AppState>> {
+    router_with(access, FlowState::global())
+}
+
+pub(crate) fn router_with(access: CrmAccess, flow: Arc<FlowState>) -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/flow/tasks", routing::get(tasks))
+        .route("/api/flow/tasks/{key}/done", routing::post(done))
+        .route("/api/flow/rules", routing::get(get_rules).put(put_rules))
+        .layer(Extension(Arc::new(Ctx { access, flow })))
+}
+
+fn err(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "error": code, "message": message })),
+    )
+        .into_response()
+}
+
+struct Who {
+    email: String,
+    admin: bool,
+}
+
+/// テスターか管理者。テスターでも管理者でもなければ 403
+#[allow(clippy::result_large_err)]
+async fn who(session: &Session, state: &Arc<AppState>, ctx: &Ctx) -> Result<Who, Response> {
+    let p = rbac::authorize(session, state, &ctx.access, None)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let email = p.email.clone().unwrap_or_default();
+    let admin = p.role.is_some_and(|r| r.is_admin());
+    if !admin && !state.config.consulting_testers.contains(&email) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "consulting_tester_only",
+            "この機能は、いまは決まったテスターと管理者だけが使えます",
+        ));
+    }
+    Ok(Who { email, admin })
+}
+
+#[allow(clippy::result_large_err)]
+async fn admin(session: &Session, state: &Arc<AppState>, ctx: &Ctx) -> Result<Who, Response> {
+    let w = who(session, state, ctx).await?;
+    if !w.admin {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "管理者だけが使えます",
+        ));
+    }
+    Ok(w)
+}
+
+fn fetch_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.trim()
+                .eq_ignore_ascii_case(crate::CSRF_REQUESTED_WITH_VALUE)
+        })
+}
+
+fn csrf_ok(request: &axum::extract::Request) -> bool {
+    fetch_request(request.headers()) && crate::check_csrf(request).is_ok()
+}
+
+#[derive(Deserialize)]
+struct TasksQuery {
+    owner: Option<String>,
+    junction: Option<String>,
+}
+
+async fn tasks(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Query(q): Query<TasksQuery>,
+) -> Response {
+    let w = match who(&session, &state, &ctx).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let owner = q.owner.as_deref().map(str::trim).unwrap_or("me");
+    let target: Option<String> = match owner {
+        "all" => None,
+        "me" | "" => Some(w.email.to_ascii_lowercase()),
+        id if id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()) => Some(
+            ctx.flow
+                .snapshot()
+                .owner_emails
+                .get(id)
+                .cloned()
+                // 知らない担当者は誰にも当たらない値にする
+                .unwrap_or_else(|| format!("#{id}")),
+        ),
+        _ => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_owner",
+                "owner は me・all・担当者の番号のどれかです",
+            )
+        }
+    };
+    let junction = q
+        .junction
+        .as_deref()
+        .map(str::trim)
+        .filter(|j| !j.is_empty());
+    let now = chrono::Utc::now().with_timezone(&jst());
+    let body = ctx.flow.response(now, |t| {
+        target.as_deref().is_none_or(|e| {
+            t.assignee_email
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(e))
+        }) && junction.is_none_or(|j| t.junction.eq_ignore_ascii_case(j))
+    });
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+async fn done(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Path(key): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    if !csrf_ok(&request) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "csrf",
+            "書き込みの確認に失敗しました",
+        );
+    }
+    let w = match who(&session, &state, &ctx).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    if !ctx.flow.enabled {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "disabled",
+            "流れの見張り役は止めてあります",
+        );
+    }
+    let snap = ctx.flow.snapshot();
+    let Some(task) = snap.tasks.iter().find(|t| t.key == key) else {
+        return err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "そのやることは今の一覧にありません",
+        );
+    };
+    if !task.can_mark_done {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "not_markable",
+            "このやることは、状態が進むと自動で消えます（「済み」は押せません）",
+        );
+    }
+    let Some(audit) = state.audit.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "audit_unavailable",
+            "いまは「済み」を残せません",
+        );
+    };
+    let (k, by) = (key.clone(), w.email.clone());
+    let saved = tokio::task::spawn_blocking(move || save_mark(&audit, &k, &by)).await;
+    if !matches!(saved, Ok(Ok(()))) {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "save_failed",
+            "「済み」を残せませんでした。何も変わっていません",
+        );
+    }
+    ctx.flow.mark_done_local(&key);
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "ok": true })),
+    )
+        .into_response()
+}
+
+#[derive(Serialize)]
+struct RulesBody {
+    config: FlowConfig,
+    defaults: FlowConfig,
+    /// 保存された値があるか (無ければ既定)
+    stored: bool,
+    unreadable: bool,
+    updated_by: String,
+    updated_at: String,
+    /// `FLOW_FALLBACK_EMAIL` で fallback を決めているか (値は返さない)
+    fallback_from_env: bool,
+    problems: Vec<String>,
+}
+
+async fn get_rules(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+) -> Response {
+    if let Err(r) = admin(&session, &state, &ctx).await {
+        return r;
+    }
+    let s = ctx.flow.settings(state.audit.as_ref()).await;
+    let config = FlowState::effective(&s);
+    let problems = match ctx.flow.pipelines().await {
+        Some(p) => resolve(&config, &p).1,
+        None => vec!["パイプライン定義をまだ読めていないので、ステージ名は確かめていません".into()],
+    };
+    let body = RulesBody {
+        stored: s.config.is_some(),
+        unreadable: s.unreadable,
+        updated_by: s.updated_by.clone(),
+        updated_at: s.updated_at.clone(),
+        config,
+        defaults: FlowConfig::default_rules(),
+        fallback_from_env: std::env::var("FLOW_FALLBACK_EMAIL").is_ok_and(|v| !v.trim().is_empty()),
+        problems,
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+async fn put_rules(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    request: axum::extract::Request,
+) -> Response {
+    if !csrf_ok(&request) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "csrf",
+            "書き込みの確認に失敗しました",
+        );
+    }
+    let w = match admin(&session, &state, &ctx).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let Ok(bytes) = axum::body::to_bytes(request.into_body(), 256 * 1024).await else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "送った内容を読めません",
+        );
+    };
+    let cfg = match FlowConfig::parse(&String::from_utf8_lossy(&bytes)) {
+        Ok(c) => c,
+        Err(problems) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_rules", "message": "決まりの表の形が違います", "problems": problems })),
+            )
+                .into_response()
+        }
+    };
+    let Some(pipelines) = ctx.flow.pipelines().await else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "pipelines_unavailable",
+            "HubSpot のパイプライン定義をまだ読めていないので、保存できません。何も保存されていません",
+        );
+    };
+    let problems = resolve(&cfg, &pipelines).1;
+    if !problems.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "unknown_stages", "message": "ステージの名前が HubSpot と合いません。何も保存されていません", "problems": problems })),
+        )
+            .into_response();
+    }
+    let Some(audit) = state.audit.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "audit_unavailable",
+            "いまは保存できません",
+        );
+    };
+    let (c, by) = (cfg.clone(), w.email.clone());
+    let saved = tokio::task::spawn_blocking(move || save_settings(&audit, &c, &by)).await;
+    match saved {
+        Ok(Ok(s)) => {
+            ctx.flow.set_settings(s).await;
+            (
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({ "ok": true })),
+            )
+                .into_response()
+        }
+        _ => err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "save_failed",
+            "保存できませんでした。何も保存されていません",
+        ),
+    }
+}

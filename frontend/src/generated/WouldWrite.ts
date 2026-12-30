@@ -9,7 +9,7 @@ export type WouldWrite = {
  */
 label: string, 
 /**
- * `deals` (取引) か `0-421` (応募)。ほかは書けない
+ * `deals` (取引)。ほかは見せるだけで、押しても書けない
  */
 object: string, id: string, 
 /**
