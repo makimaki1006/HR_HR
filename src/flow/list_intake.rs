@@ -4,20 +4,21 @@
 //! HubSpot の会社・取引との重なりを外して、配る案 (FS / BPO) と取り込み用の CSV まで作る。
 //!
 //! - **読むだけ**。HubSpot にも人にも何も書かない・送らない。CSV を作るまで (取り込みはオーナー)。
-//! - **HubSpot は読まない** (この PR の範囲は純粋な部分と管理者だけの画面まで)。
-//!   重なりは [`classify`] に HubSpot 側の記録 ([`ExistingEntry`]) を渡して判定する。
-//!   口の [`api_admin_list_intake`] は、確かめ用に渡された JSON だけを HubSpot 側の記録として扱う
-//!   (`hubspot_source = "request"`)。渡されなければ照らさないので、**新しいとは判定しない**。
+//! - 重なりは [`classify`] に HubSpot 側の記録 ([`ExistingEntry`]) を渡して判定する。
+//!   HubSpot の会社・取引は、人が「HubSpot と照らす」を押したときだけ裏で全部読む ([`hubspot`])。
+//!   読み切れなければ照らしていないのと同じに扱い、**新しいとは判定しない** (D60)。
 //! - 受け取った中身はログに出さない (出すのは大きさ・行数・件数だけ)。
 //!
 //! 重なりは 3 つ:
 //! - 新しい (`new`): 社名の正規化も電話番号の下 9 桁も一致しない
-//! - HubSpot にある (`existing`): 同じ記録に、社名の正規化と電話番号の下 9 桁の両方が一致する
-//! - 判断が要る (`needs_review`): 片方だけ一致・同じリストの中の重なり・番号なし・照らしていない
+//! - HubSpot にある (`existing`): 法人番号と支店・拠点の名前が HubSpot の取引と同じか、同じ記録に、社名の正規化と電話番号の下 9 桁の
+//!   両方が一致する
+//! - 判断が要る (`needs_review`): 片方だけ一致・法人番号は同じだが拠点の名前が違う・同じリストの中の重なり・番号なし・照らしていない
 //!
 //! 判定の決まり (仮。`list_intake.rs` の定数と [`AssignConfig`] で変える):
 //! - 社名の正規化: NFKC → 小文字 → 異体字をそろえる → 法人格を先頭・末尾から外す → 支店名などを末尾から外す
 //!   (外した後にもう一度法人格を外す) → 空白と区切りを消す
+//! - 法人番号: 13 桁のものだけ比べる。HubSpot の取引の全部には入っていないので、一致しなくても「無い」とは決めない
 //! - 電話番号: 数字だけにして下 9 桁 (応募の電話番号の照らしと同じ。9 桁に満たなければ比較しない)
 //! - 正規化した社名が前方一致するだけ (長さが [`MIN_PREFIX_LEN`] 以上。長い方が支店名で終わっていれば 2 文字以上)
 //!   のときは、社名の一致とは見なさない
@@ -33,6 +34,10 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use unicode_normalization::UnicodeNormalization;
+
+use crate::consulting_sync::deals::norm_houjin;
+
+pub mod hubspot;
 
 // ---------------------------------------------------------------------------
 // 上限 (仮。環境変数で変える)
@@ -201,8 +206,17 @@ pub struct ReceivedRow {
     pub address: String,
     /// 受け取ったままの電話番号 (表示用。比較は [`phone_tail9`] で行う)
     pub phone: String,
+    /// 受け取ったままの法人番号 (列が無ければ空)
+    #[serde(default)]
+    pub houjin: String,
     /// 求人の有無 (読めなければ null)
     pub has_job: Option<bool>,
+    /// 業種 (列が無ければ空)。配る基準を設定したときだけ使う
+    #[serde(default)]
+    pub industry: String,
+    /// 従業員数 (読めなければ null)。配る基準を設定したときだけ使う
+    #[serde(default)]
+    pub employees: Option<u32>,
 }
 
 /// 読めた範囲。
@@ -249,6 +263,13 @@ const PHONE_HEADERS: &[&str] = &[
     "phone",
     "telephone",
 ];
+const HOUJIN_HEADERS: &[&str] = &[
+    "法人番号",
+    "法人番号(13桁)",
+    "corporatenumber",
+    "houjin",
+    "houjinbangou",
+];
 const JOB_HEADERS: &[&str] = &[
     "求人",
     "求人有無",
@@ -257,6 +278,16 @@ const JOB_HEADERS: &[&str] = &[
     "掲載求人",
     "hasjob",
     "job",
+];
+
+const INDUSTRY_HEADERS: &[&str] = &["業種", "業種大分類", "業界", "industry"];
+const EMPLOYEE_HEADERS: &[&str] = &[
+    "従業員数",
+    "従業員",
+    "社員数",
+    "企業全体人数",
+    "企業全体人数(従業員数)",
+    "employees",
 ];
 
 /// 見出しを比べる形にする (NFKC → 小文字 → 頭の「会社_」を外す → 空白と下線を消す)。
@@ -408,6 +439,16 @@ pub fn parse_has_job(raw: &str) -> Option<bool> {
     }
 }
 
+/// 従業員数を読む (`1,200名`・`300人`)。幅のある書き方 (`100〜300名`) や読めない値は null
+pub fn parse_employees(raw: &str) -> Option<u32> {
+    let folded: String = raw.nfkc().filter(|c| !c.is_whitespace()).collect();
+    folded
+        .trim_end_matches(['名', '人'])
+        .replace(',', "")
+        .parse()
+        .ok()
+}
+
 /// 受け取ったバイト列を読む。上限を超えたら読まずに知らせる。
 ///
 /// - 大きさ: 読む前に [`check_size`] で確かめる
@@ -439,7 +480,10 @@ pub fn parse_received(bytes: &[u8], limits: &IntakeLimits) -> Result<ParsedList,
         })?;
     let address_idx = find_column(&headers, ADDRESS_HEADERS);
     let phone_idx = find_column(&headers, PHONE_HEADERS);
+    let houjin_idx = find_column(&headers, HOUJIN_HEADERS);
     let job_idx = find_column(&headers, JOB_HEADERS);
+    let industry_idx = find_column(&headers, INDUSTRY_HEADERS);
+    let employees_idx = find_column(&headers, EMPLOYEE_HEADERS);
 
     let mut rows = Vec::new();
     let mut skipped_rows = Vec::new();
@@ -497,7 +541,10 @@ pub fn parse_received(bytes: &[u8], limits: &IntakeLimits) -> Result<ParsedList,
             company_name,
             address: cell(&record, address_idx),
             phone: cell(&record, phone_idx),
+            houjin: cell(&record, houjin_idx),
             has_job: parse_has_job(&cell(&record, job_idx)),
+            industry: cell(&record, industry_idx),
+            employees: parse_employees(&cell(&record, employees_idx)),
         });
     }
     if counted != lines.len() {
@@ -939,6 +986,66 @@ fn name_key(raw: &str) -> NameKey {
     }
 }
 
+/// 法人格・空白・区切りを除いた全体 (支店の名前は残す)。
+fn squash(folded: &str) -> String {
+    let mut s = folded.to_string();
+    for form in CORPORATE_FORMS {
+        s = s.replace(form, "");
+    }
+    s.chars()
+        .filter(|c| !is_separator(*c) && *c != '_')
+        .collect()
+}
+
+/// 支店・拠点の名前 (法人番号が同じ記録どうしを比べるときだけ使う)。無い・「本社」だけなら `None`。
+///
+/// 取引名は「(種類)＿会社名＿拠点名」の形が多いので、最後の「＿」の後ろを拠点の名前とみなす。
+/// 会社名とつながっていて切り分けられないときは、会社名ごと返す。
+fn site_name(raw: &str) -> Option<String> {
+    let folded = fold_variants(&raw.nfkc().collect::<String>().to_lowercase());
+    let parts: Vec<&str> = folded
+        .split('_')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let last = *parts.last()?;
+    let whole = squash(last);
+    let head_office = whole
+        .strip_suffix("本社")
+        .or_else(|| whole.strip_suffix("本店"));
+    if parts.len() > 1 && !CORPORATE_FORMS.iter().any(|f| last.contains(f)) {
+        return (head_office != Some("")).then_some(whole);
+    }
+    let named = match head_office {
+        // 「大阪本社」のように地名が付いていれば、拠点の名前
+        Some(rest) => rest
+            .char_indices()
+            .skip(2)
+            .any(|(i, _)| places().contains(&rest[i..])),
+        None => name_key(last).branch,
+    };
+    named.then_some(whole)
+}
+
+/// 受け取った社名と、1 つの記録の名前 (取引は取引名と会社名の 2 つのことがある) の、拠点が同じか。
+fn same_site(row: &str, names: &[&str]) -> bool {
+    let full = |raw: &str| {
+        squash(&fold_variants(
+            &raw.nfkc().collect::<String>().to_lowercase(),
+        ))
+    };
+    let sites: Vec<(&str, String)> = names
+        .iter()
+        .filter_map(|n| Some((*n, site_name(n)?)))
+        .collect();
+    match site_name(row) {
+        None => sites.is_empty(),
+        Some(own) => sites
+            .iter()
+            .any(|(name, site)| full(row).ends_with(site) && full(name).ends_with(&own)),
+    }
+}
+
 /// 社名を比べる形にする (法人格・全角半角・空白・異体字・支店名をそろえる)。
 ///
 /// 例: `株式会社サンプル測量 東京支店` → `サンプル測量`
@@ -1038,6 +1145,9 @@ pub struct ExistingEntry {
     pub name: String,
     #[serde(default)]
     pub phone: String,
+    /// 法人番号 (取引だけ。会社には項目が無い)
+    #[serde(default)]
+    pub houjin: String,
 }
 
 /// 重なりの 3 区分。
@@ -1060,7 +1170,7 @@ pub struct MatchedEntry {
     pub name: String,
     /// HubSpot で開く URL
     pub url: String,
-    /// 何が一致したか (`name` / `name_prefix` / `name_branch` / `phone`)
+    /// 何が一致したか (`houjin` / `houjin_branch` / `name` / `name_prefix` / `name_branch` / `phone`)
     pub matched_on: Vec<String>,
 }
 
@@ -1071,17 +1181,24 @@ pub struct ClassifiedRow {
     pub company_name: String,
     pub address: String,
     pub phone: String,
+    /// 受け取ったままの法人番号
+    #[serde(default)]
+    pub houjin: String,
     pub has_job: Option<bool>,
+    #[serde(default)]
+    pub industry: String,
+    #[serde(default)]
+    pub employees: Option<u32>,
     pub bucket: OverlapBucket,
     /// 判定の理由 (必ず 1 つ以上)
     pub reasons: Vec<String>,
-    /// 電話番号が無いか、9 桁に足りなくて比較できなかった
+    /// 電話番号が無いか、9 桁に足りなくて比較できなかった (法人番号で HubSpot にあると分かった行は false)
     pub no_phone: bool,
     /// 同じリストの中で重なる先頭の行番号
     pub duplicate_of: Option<u32>,
     /// 一致した HubSpot の記録
     pub matched: Vec<MatchedEntry>,
-    /// 配る案の行き先 (新しい行だけ)
+    /// 配る案の行き先 (新しい行と、その行と同じ会社かもしれない同じリストの中の行)
     pub team: Option<Team>,
     /// 配る案の担当 (設定が空なら null)
     pub assignee: Option<String>,
@@ -1120,6 +1237,7 @@ pub fn classify(
     // HubSpot 側の索引 (社名の正規化 / 電話番号の下 9 桁 / 前方一致用の並び)
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     let mut by_phone: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_houjin: HashMap<String, Vec<usize>> = HashMap::new();
     let mut sorted_names: Vec<(String, usize, bool)> = Vec::new();
     let mut by_branch: HashMap<String, Vec<usize>> = HashMap::new();
     if let Some(list) = existing {
@@ -1136,6 +1254,9 @@ pub fn classify(
             if let Some(tail) = phone_tail9(&entry.phone) {
                 by_phone.entry(tail).or_default().push(i);
             }
+            if let Some(h) = norm_houjin(&entry.houjin) {
+                by_houjin.entry(h).or_default().push(i);
+            }
         }
         sorted_names.sort();
     }
@@ -1151,7 +1272,6 @@ pub fn classify(
         let name = key.name.clone();
         let branch_keys = key.branch_keys();
         let tail = phone_tail9(&row.phone);
-        let no_phone = tail.is_none();
 
         let mut reasons: Vec<String> = Vec::new();
         let mut matched: Vec<MatchedEntry> = Vec::new();
@@ -1160,6 +1280,9 @@ pub fn classify(
         let mut prefix_hit = false;
         let mut branch_hit = false;
         let mut both_same_entry = false;
+        // 法人番号が同じ記録。拠点の名前も同じか、違うか
+        let mut houjin_hit = false;
+        let mut houjin_branch_hit = false;
         let mut truncated = false;
 
         if let Some(list) = existing {
@@ -1203,6 +1326,26 @@ pub fn classify(
                     hit.entry(*i).or_default().push("phone");
                 }
             }
+            if let Some(h) = norm_houjin(&row.houjin) {
+                let same: Vec<usize> = by_houjin.get(&h).cloned().unwrap_or_default();
+                let mut names: HashMap<(ExistingKind, &str), Vec<&str>> = HashMap::new();
+                for e in same.iter().map(|i| &list[*i]) {
+                    names.entry((e.kind, &e.id)).or_default().push(&e.name);
+                }
+                let here: HashSet<(ExistingKind, &str)> = names
+                    .into_iter()
+                    .filter(|(_, n)| same_site(&row.company_name, n))
+                    .map(|(k, _)| k)
+                    .collect();
+                for i in same {
+                    let ok = here.contains(&(list[i].kind, list[i].id.as_str()));
+                    houjin_hit |= ok;
+                    houjin_branch_hit |= !ok;
+                    hit.entry(i)
+                        .or_default()
+                        .push(if ok { "houjin" } else { "houjin_branch" });
+                }
+            }
 
             let mut idx: Vec<usize> = hit.keys().copied().collect();
             idx.sort_unstable();
@@ -1218,6 +1361,18 @@ pub fn classify(
                 prefix_hit |= on.contains(&"name_prefix");
                 branch_hit |= on.contains(&"name_branch");
                 let entry = &list[i];
+                // 1 つの取引を、取引名と会社名の 2 つの名前で渡すことがある ([`hubspot`])
+                if let Some(same) = matched
+                    .iter_mut()
+                    .find(|m| m.kind == entry.kind && m.id == entry.id)
+                {
+                    for o in on {
+                        if !same.matched_on.iter().any(|m| m == o) {
+                            same.matched_on.push(o.to_string());
+                        }
+                    }
+                    continue;
+                }
                 matched.push(MatchedEntry {
                     kind: entry.kind,
                     id: entry.id.clone(),
@@ -1226,11 +1381,11 @@ pub fn classify(
                     matched_on: on.into_iter().map(str::to_string).collect(),
                 });
             }
-            // 同じ記録に両方が一致したものだけ残す (ほかは理由に書く)
-            if both_same_entry {
+            // 同じ会社だと言えるものだけ残す (ほかは理由に書く)
+            if both_same_entry || houjin_hit {
                 matched.retain(|m| {
-                    m.matched_on.contains(&"name".to_string())
-                        && m.matched_on.contains(&"phone".to_string())
+                    let on = |k: &str| m.matched_on.iter().any(|x| x == k);
+                    on("houjin") || (on("name") && on("phone"))
                 });
             }
             if matched.len() > MAX_MATCHED {
@@ -1238,6 +1393,8 @@ pub fn classify(
                 truncated = true;
             }
         }
+
+        let no_phone = tail.is_none() && !houjin_hit;
 
         // 同じリストの中の重なり (先頭の行番号)
         let mut duplicate_of: Option<u32> = None;
@@ -1292,7 +1449,12 @@ pub fn classify(
             seen_phone.entry(t.clone()).or_insert(row.row_no);
         }
 
-        let bucket = if both_same_entry {
+        let bucket = if houjin_hit {
+            reasons.push(
+                "法人番号が HubSpot の取引と同じ（支店・拠点の名前の違いも無い）".to_string(),
+            );
+            OverlapBucket::Existing
+        } else if both_same_entry {
             reasons.push(
                 "社名の正規化と電話番号の下 9 桁が、同じ HubSpot の記録に一致した".to_string(),
             );
@@ -1332,6 +1494,12 @@ pub fn classify(
                                 .to_string(),
                         );
                     }
+                    if houjin_branch_hit {
+                        reasons.push(
+                            "法人番号は HubSpot の取引と同じだが、支店・拠点の名前が違う（同じ会社の別の拠点の可能性）"
+                                .to_string(),
+                        );
+                    }
                     if prefix_hit {
                         reasons.push(
                             "社名は前方一致だが完全一致ではない（支店名・表記の違いの可能性）"
@@ -1348,6 +1516,7 @@ pub fn classify(
                         && !phone_hit
                         && !prefix_hit
                         && !branch_hit
+                        && !houjin_branch_hit
                         && !no_phone
                         && !name.is_empty()
                     {
@@ -1369,6 +1538,7 @@ pub fn classify(
                 || phone_hit
                 || prefix_hit
                 || branch_hit
+                || houjin_branch_hit
                 || duplicate_of.is_some()
                 || no_phone
                 || name.is_empty()
@@ -1385,7 +1555,10 @@ pub fn classify(
             company_name: row.company_name.clone(),
             address: row.address.clone(),
             phone: row.phone.clone(),
+            houjin: row.houjin.clone(),
             has_job: row.has_job,
+            industry: row.industry.clone(),
+            employees: row.employees,
             bucket,
             reasons,
             no_phone,
@@ -1411,31 +1584,76 @@ pub enum Team {
 }
 
 /// 配る案の割り方 (設定で変える。担当の名前は公開リポジトリに書かない)。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssignConfig {
-    /// 新しい会社のうち BPO に回す割合 (0〜100。仮の既定は 50)
-    #[serde(default = "default_bpo_share")]
-    pub bpo_share_percent: u32,
+    /// 新しい会社のうち BPO に回す割合 (0〜100)。
+    /// 書かなければ、FS と BPO の担当全員の件数が均等になるように割る (D103)。
+    /// どちらかの担当が空のときは人数で割れないので 50
+    #[serde(default)]
+    pub bpo_share_percent: Option<u32>,
     /// FS の担当 (空なら担当なしのまま、FS の件数だけ出す)
     #[serde(default)]
     pub fs_assignees: Vec<String>,
     /// BPO の担当
     #[serde(default)]
     pub bpo_assignees: Vec<String>,
+    /// 配る基準 (業種・地域・規模)。上から見て、最初に当たったものを使う。
+    /// 既定は空 (基準はまだ決まっていない。D103)
+    #[serde(default)]
+    pub rules: Vec<AssignRule>,
 }
 
-fn default_bpo_share() -> u32 {
-    50
+/// 配る基準 1 つ。書いた条件のすべてに当たる会社を `team` に配る。
+/// 値が無い会社 (業種・従業員数の列が無いなど) は、その条件に当たらない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssignRule {
+    /// 業種 (どれか 1 つを含む)
+    #[serde(default)]
+    pub industries: Vec<String>,
+    /// 所在地の頭 (「大阪府」など。どれか 1 つで始まる)
+    #[serde(default)]
+    pub regions: Vec<String>,
+    /// 従業員数の下限・上限 (両端を含む)
+    #[serde(default)]
+    pub employees_min: Option<u32>,
+    #[serde(default)]
+    pub employees_max: Option<u32>,
+    pub team: Team,
+    /// 担当 (空ならチームの担当全員)
+    #[serde(default)]
+    pub assignees: Vec<String>,
 }
 
-impl Default for AssignConfig {
-    fn default() -> Self {
-        Self {
-            bpo_share_percent: default_bpo_share(),
-            fs_assignees: Vec::new(),
-            bpo_assignees: Vec::new(),
-        }
+impl AssignRule {
+    fn has_condition(&self) -> bool {
+        !self.industries.is_empty()
+            || !self.regions.is_empty()
+            || self.employees_min.is_some()
+            || self.employees_max.is_some()
+    }
+
+    fn matches(&self, row: &ClassifiedRow) -> bool {
+        let folded = |s: &str| -> String { s.nfkc().filter(|c| !c.is_whitespace()).collect() };
+        let industry = folded(&row.industry);
+        let address = folded(&row.address);
+        // 郵便番号から始まる所在地は、番号の後ろから見る
+        let address =
+            address.trim_start_matches(|c: char| c == '〒' || c == '-' || c.is_ascii_digit());
+        let size_set = self.employees_min.is_some() || self.employees_max.is_some();
+        (self.industries.is_empty()
+            || self
+                .industries
+                .iter()
+                .any(|v| industry.contains(&folded(v))))
+            && (self.regions.is_empty()
+                || self.regions.iter().any(|v| address.starts_with(&folded(v))))
+            && (!size_set
+                || row.employees.is_some_and(|n| {
+                    self.employees_min.is_none_or(|min| n >= min)
+                        && self.employees_max.is_none_or(|max| n <= max)
+                }))
     }
 }
 
@@ -1443,8 +1661,18 @@ impl AssignConfig {
     /// 設定 JSON を読む。壊れていれば既定にしない (誤った割り方で案を出さないため `Err`)。
     pub fn from_json(json: &str) -> Result<Self, String> {
         let cfg: Self = serde_json::from_str(json).map_err(|e| e.to_string())?;
-        if cfg.bpo_share_percent > 100 {
+        if cfg.bpo_share_percent.is_some_and(|p| p > 100) {
             return Err("bpo_share_percent は 0〜100 です".to_string());
+        }
+        let blank = |v: &[String]| v.iter().any(|s| s.trim().is_empty());
+        for (i, rule) in cfg.rules.iter().enumerate() {
+            // 条件の無い基準は全部の会社に当たるので、書き忘れとみなす
+            if !rule.has_condition() {
+                return Err(format!("rules の {} 番目に条件がありません", i + 1));
+            }
+            if blank(&rule.industries) || blank(&rule.regions) || blank(&rule.assignees) {
+                return Err(format!("rules の {} 番目に空の値があります", i + 1));
+            }
         }
         Ok(cfg)
     }
@@ -1477,56 +1705,98 @@ pub struct Plan {
     pub per_assignee: Vec<AssigneeCount>,
     /// 担当が決まらない行の数
     pub unassigned: u32,
+    /// 同じリストの中の先の行と同じ会社かもしれないので、同じ担当にまとめた行の数
+    /// (`total` には入れない。取り込み用の CSV にも入れない)
+    pub same_company: u32,
 }
 
 /// 新しい行に、配る案 (FS / BPO と担当) を付ける。
 ///
-/// 割り方 (仮): ファイルの上から順に、BPO の取り分が `bpo_share_percent` になるように振り分ける。
-/// 担当はチームごとの一覧を順番に回す (一覧が空なら担当なし)。
+/// 割り方 (D103): 会社ごとに 1 件と数え、件数が均等になるように割る。
+/// 1. 配る基準 ([`AssignRule`]) に当たれば、そのチーム
+/// 2. BPO の割合の設定があれば、上から順にその割合で FS / BPO に分ける
+/// 3. どちらも無ければ、FS と BPO の担当全員から選ぶ (担当が空のチームがあれば半分ずつ)
+///
+/// 担当は、選べる人のうち、いま一番件数の少ない人 (同じなら設定の並びの順)。
+/// 同じリストの中の先の行と重なる行 (支店・表記の違い) は、先の行と同じ担当にまとめる。
 pub fn build_plan(rows: &mut [ClassifiedRow], cfg: &AssignConfig) -> Plan {
-    let share = u64::from(cfg.bpo_share_percent.min(100));
+    let members = |team: Team| match team {
+        Team::Fs => &cfg.fs_assignees,
+        Team::Bpo => &cfg.bpo_assignees,
+    };
+    let everyone: Vec<(Team, &String)> = [Team::Fs, Team::Bpo]
+        .into_iter()
+        .flat_map(|t| members(t).iter().map(move |n| (t, n)))
+        .collect();
+    let by_person = cfg.bpo_share_percent.is_none()
+        && !cfg.fs_assignees.is_empty()
+        && !cfg.bpo_assignees.is_empty();
+    let share = u64::from(cfg.bpo_share_percent.unwrap_or(50).min(100));
+
     let mut fs_count = 0u32;
     let mut bpo_count = 0u32;
     let mut unassigned = 0u32;
     let mut per: HashMap<(Team, String), u32> = HashMap::new();
-    let mut fs_next = 0usize;
-    let mut bpo_next = 0usize;
     let mut index: u64 = 0;
 
     for row in rows.iter_mut() {
         if row.bucket != OverlapBucket::New {
             continue;
         }
-        // 端数が出ないよう、累積で判定する (例: 50% なら 1 行おき)
-        let before = (index * share) / 100;
-        index += 1;
-        let after = (index * share) / 100;
-        let to_bpo = after > before;
-
-        let (team, list, next) = if to_bpo {
-            (Team::Bpo, &cfg.bpo_assignees, &mut bpo_next)
-        } else {
-            (Team::Fs, &cfg.fs_assignees, &mut fs_next)
+        let rule = cfg.rules.iter().find(|r| r.matches(row));
+        let of_team = |team: Team, names: &'_ Vec<String>| -> Vec<(Team, String)> {
+            names.iter().map(|n| (team, n.clone())).collect()
         };
-        let assignee = if list.is_empty() {
-            None
-        } else {
-            let name = list[*next % list.len()].clone();
-            *next += 1;
-            Some(name)
+        let (team, people) = match rule {
+            Some(r) if !r.assignees.is_empty() => (r.team, of_team(r.team, &r.assignees)),
+            Some(r) => (r.team, of_team(r.team, members(r.team))),
+            None if by_person => (
+                Team::Fs,
+                everyone.iter().map(|(t, n)| (*t, (*n).clone())).collect(),
+            ),
+            None => {
+                // 端数が出ないよう、累積で判定する (例: 50% なら 1 行おき)
+                let before = (index * share) / 100;
+                index += 1;
+                let team = if (index * share) / 100 > before {
+                    Team::Bpo
+                } else {
+                    Team::Fs
+                };
+                (team, of_team(team, members(team)))
+            }
         };
-        row.team = Some(team);
-        row.assignee = assignee.clone();
+        let picked = people
+            .into_iter()
+            .min_by_key(|p| per.get(p).copied().unwrap_or(0));
+        let team = picked.as_ref().map_or(team, |(t, _)| *t);
         match team {
             Team::Fs => fs_count += 1,
             Team::Bpo => bpo_count += 1,
         }
-        match assignee {
-            Some(name) => {
-                *per.entry((team, name)).or_insert(0) += 1;
-            }
+        row.team = Some(team);
+        row.assignee = picked.as_ref().map(|(_, name)| name.clone());
+        match picked {
+            Some(key) => *per.entry(key).or_insert(0) += 1,
             None => unassigned += 1,
         }
+    }
+
+    // 同じ会社かもしれない行を、先の行と同じ担当にまとめる。
+    // HubSpot の記録に当たった行と番号なしの行は、人が見てから決めるので付けない
+    let mut given: HashMap<u32, (Option<Team>, Option<String>)> = HashMap::new();
+    let mut same_company = 0u32;
+    for row in rows.iter_mut() {
+        if row.bucket == OverlapBucket::NeedsReview && row.matched.is_empty() && !row.no_phone {
+            if let Some((team @ Some(_), assignee)) =
+                row.duplicate_of.and_then(|first| given.get(&first))
+            {
+                row.team = *team;
+                row.assignee = assignee.clone();
+                same_company += 1;
+            }
+        }
+        given.insert(row.row_no, (row.team, row.assignee.clone()));
     }
 
     let mut per_assignee: Vec<AssigneeCount> = per
@@ -1547,6 +1817,7 @@ pub fn build_plan(rows: &mut [ClassifiedRow], cfg: &AssignConfig) -> Plan {
         bpo_count,
         per_assignee,
         unassigned,
+        same_company,
     }
 }
 
@@ -1631,6 +1902,43 @@ pub fn to_csv(rows: &[ClassifiedRow]) -> String {
     out
 }
 
+/// 番号なしの会社の一覧の見出し。電話番号を入れて、そのままもう一度読み込める ([`parse_received`])。
+pub const NO_PHONE_CSV_HEADERS: [&str; 8] = [
+    "会社名",
+    "所在地",
+    "電話番号",
+    "法人番号",
+    "求人",
+    "業種",
+    "従業員数",
+    "確かめること",
+];
+
+/// 番号なしの会社の一覧 (D101)。番号を調べるのは人。HR_HR は新しいサイトを読みに行かない。
+pub fn to_no_phone_csv(rows: &[ClassifiedRow]) -> String {
+    let mut writer = csv::WriterBuilder::new().from_writer(Vec::new());
+    let _ = writer.write_record(NO_PHONE_CSV_HEADERS);
+    for row in rows.iter().filter(|r| r.no_phone) {
+        let job = match row.has_job {
+            Some(true) => "あり",
+            Some(false) => "なし",
+            None => "",
+        };
+        let _ = writer.write_record([
+            guard_csv_value(&row.company_name),
+            guard_csv_value(&row.address),
+            guard_csv_value(&row.phone),
+            guard_csv_value(&row.houjin),
+            job.to_string(),
+            guard_csv_value(&row.industry),
+            row.employees.map(|n| n.to_string()).unwrap_or_default(),
+            guard_csv_value(&row.reasons.join("／")),
+        ]);
+    }
+    let body = writer.into_inner().unwrap_or_default();
+    format!("\u{feff}{}", String::from_utf8_lossy(&body))
+}
+
 // ---------------------------------------------------------------------------
 // 応答の形
 // ---------------------------------------------------------------------------
@@ -1659,6 +1967,8 @@ pub enum HubspotSource {
     None,
     /// 確かめ用に渡された JSON (本物の HubSpot ではない)
     Request,
+    /// HubSpot の会社・取引を全部読んだ
+    Hubspot,
 }
 
 /// `POST /api/admin/flow/list-intake` の応答。
@@ -1675,6 +1985,8 @@ pub struct ListIntakeResponse {
     pub plan: Plan,
     /// 取り込み用の CSV (新しい行だけ)。本物の HubSpot と照らし終わるまで空 (D60)
     pub csv: String,
+    /// 番号なしの会社の一覧の CSV (人が番号を調べる。1 件も無ければ空)
+    pub no_phone_csv: String,
     /// 人に見せる注意 (読まなかった行・上限など)
     pub problems: Vec<String>,
 }
@@ -1723,7 +2035,7 @@ fn line_list(lines: &[u32]) -> String {
     )
 }
 
-/// 受け取ったバイト列から、応答までを作る (純粋な部分。口からも試験からも同じ道を通す)。
+/// 受け取ったバイト列から、応答までを作る (確かめ用の記録で照らすか、照らさない)。
 pub fn build_response(
     bytes: &[u8],
     existing: Option<&[ExistingEntry]>,
@@ -1732,12 +2044,43 @@ pub fn build_response(
     portal_id: &str,
 ) -> Result<ListIntakeResponse, IntakeError> {
     let parsed = parse_received(bytes, limits)?;
+    let source = match existing {
+        None => HubspotSource::None,
+        Some(_) => HubspotSource::Request,
+    };
+    let count = existing.map_or(0, |l| l.len() as u32);
+    Ok(respond(
+        &parsed, existing, source, count, assign, limits, portal_id,
+    ))
+}
+
+/// 読めた行から応答を作る (純粋な部分。口からも試験からも同じ道を通す)。
+///
+/// `existing_count` は照らした記録の数 (`existing` には当たりうる記録だけが入っていることがある)。
+fn respond(
+    parsed: &ParsedList,
+    existing: Option<&[ExistingEntry]>,
+    source: HubspotSource,
+    existing_count: u32,
+    assign: &AssignConfig,
+    limits: &IntakeLimits,
+    portal_id: &str,
+) -> ListIntakeResponse {
     let mut rows = classify(&parsed.rows, existing, portal_id);
     let plan = build_plan(&mut rows, assign);
     let counts = counts_of(&rows, parsed.skipped_rows.len() as u32);
     // 確かめ用の記録は HubSpot の一部かもしれず、そのまま取り込むと重複ができる。
     // 本物の HubSpot と照らすまで、取り込み用の CSV は作らない (D60)
-    let csv = String::new();
+    let csv = if source == HubspotSource::Hubspot && counts.new > 0 {
+        to_csv(&rows)
+    } else {
+        String::new()
+    };
+    let no_phone_csv = if counts.no_phone > 0 {
+        to_no_phone_csv(&rows)
+    } else {
+        String::new()
+    };
 
     let mut problems = Vec::new();
     if !parsed.skipped_rows.is_empty() {
@@ -1790,7 +2133,7 @@ pub fn build_response(
     }
     if counts.no_phone > 0 {
         problems.push(format!(
-            "電話番号が無い会社が {} 件あります（番号なし。件数を出すだけで配る案には入れていません）",
+            "電話番号が無い会社が {} 件あります（番号なし。配る案には入れていません。一覧を保存して番号を入れ、もう一度読み込めます）",
             counts.no_phone
         ));
     }
@@ -1801,20 +2144,25 @@ pub fn build_response(
         ));
     }
 
-    Ok(ListIntakeResponse {
+    if plan.same_company > 0 {
+        problems.push(format!(
+            "同じリストの中で会社が重なっているかもしれない {} 件は、先の行と同じ担当にまとめました（件数にも取り込み用の CSV にも入れていません）",
+            plan.same_company
+        ));
+    }
+
+    ListIntakeResponse {
         limits: *limits,
-        hubspot_source: match existing {
-            None => HubspotSource::None,
-            Some(_) => HubspotSource::Request,
-        },
-        existing_count: existing.map(|l| l.len() as u32).unwrap_or(0),
+        hubspot_source: source,
+        existing_count,
         encoding: parsed.encoding.to_string(),
         counts,
         rows,
         plan,
         csv,
+        no_phone_csv,
         problems,
-    })
+    }
 }
 
 /// TS の型を書き出す (`handlers::app_api` のテストから呼ぶ)。
@@ -1822,6 +2170,7 @@ pub fn build_response(
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     ListIntakeResponse::export_all(cfg).expect("ListIntakeResponse");
     ListIntakeErrorResponse::export_all(cfg).expect("ListIntakeErrorResponse");
+    hubspot::ListIntakeCheckResponse::export_all(cfg).expect("ListIntakeCheckResponse");
 }
 
 // ---------------------------------------------------------------------------
@@ -1836,9 +2185,12 @@ pub const MAX_HUBSPOT_JSON_BYTES: usize = 1024 * 1024;
 /// multipart/form-data:
 /// - `file` (必須): 受け取ったリスト
 /// - `hubspot` (任意): 確かめ用の HubSpot の記録 (JSON の配列)。**本物の HubSpot ではない**
+/// - `check` (任意): `1` なら、HubSpot の会社・取引を裏で全部読んで照らす ([`hubspot`])。
+///   すぐ 202 を返し、結果は同じパスの GET で取る。`hubspot` は使わない
 ///
 /// 受け取った中身はログに出さない (出すのは大きさ・行数・件数だけ)。HubSpot には何も書かない。
 pub async fn api_admin_list_intake(
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::AppState>>,
     mut multipart: axum_extra::extract::Multipart,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -1860,6 +2212,7 @@ pub async fn api_admin_list_intake(
 
     let mut file: Option<Vec<u8>> = None;
     let mut hubspot_json: Option<Vec<u8>> = None;
+    let mut check = false;
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(f)) => f,
@@ -1873,6 +2226,10 @@ pub async fn api_admin_list_intake(
             }
         };
         let name = field.name().unwrap_or("").to_string();
+        if name == "check" {
+            check = field.text().await.is_ok_and(|v| v.trim() == "1");
+            continue;
+        }
         if name != "file" && name != "hubspot" {
             continue;
         }
@@ -1934,6 +2291,10 @@ pub async fn api_admin_list_intake(
         );
     };
 
+    if check {
+        return hubspot::start(&state, bytes, assign, limits).await;
+    }
+
     let existing: Option<Vec<ExistingEntry>> = match hubspot_json {
         None => None,
         Some(json) => match serde_json::from_slice::<Vec<ExistingEntry>>(&json) {
@@ -1985,15 +2346,19 @@ pub async fn api_admin_list_intake(
                 size,
                 err.kind()
             );
-            let status = match err {
-                IntakeError::TooLarge { .. } | IntakeError::TooManyRows { .. } => {
-                    axum::http::StatusCode::PAYLOAD_TOO_LARGE
-                }
-                _ => axum::http::StatusCode::BAD_REQUEST,
-            };
-            error_response(status, err.kind(), &err.message())
+            intake_error_response(&err)
         }
     }
+}
+
+fn intake_error_response(err: &IntakeError) -> axum::response::Response {
+    let status = match err {
+        IntakeError::TooLarge { .. } | IntakeError::TooManyRows { .. } => {
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE
+        }
+        _ => axum::http::StatusCode::BAD_REQUEST,
+    };
+    error_response(status, err.kind(), &err.message())
 }
 
 fn error_response(

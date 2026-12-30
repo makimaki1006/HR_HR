@@ -58,7 +58,7 @@ const MARK_KEYS: [&str; 6] = [
 
 const DEFAULT_MAIL: &str = "{挨拶}\n\n\
 お世話になっております。{自社担当}です。\n\n\
-先日のご商談ではお時間をいただきありがとうございました。\n\n\
+{いつ}のご商談ではお時間をいただきありがとうございました。\n\n\
 {提案内容}\n\n\
 {懸念への答え}\n\n\
 次のステップとして、{次の約束} を予定しております（{次回日時}）。\n\n\
@@ -129,7 +129,7 @@ impl Drafter for MeetingFollowup {
         "ヨミ・次の期限・フォローの文"
     }
     /// J08: 商談の翌営業日に新規営業のアポ日確定のまま (商談の結果を入れる)
-    /// J08b: 商談メモが付いた取引 (1-1 に決まりを足すときの想定の番号。まだ表には無い)
+    /// J08b: 商談の当日 (商談メモが付いたら、その日のうちにフォローを送る)
     fn junctions(&self) -> &'static [&'static str] {
         &["J08", "J08b"]
     }
@@ -373,7 +373,13 @@ impl Drafter for MeetingFollowup {
             let teian = note.text("teian_naiyou").to_string();
             let next_action = note.text("next_action").to_string();
             let next_when = next_when_for_mail(raw_next, &when);
-            let mut values: Vec<(&str, &str)> = vec![("会社名", &company)];
+            // 当日のフォローは「本日の」、後の日は「先日の」。商談の日が分からなければ「先日の」
+            let when_met = if held_on == Some(read_on) {
+                "本日"
+            } else {
+                "先日"
+            };
+            let mut values: Vec<(&str, &str)> = vec![("会社名", &company), ("いつ", when_met)];
             if !greeting.is_empty() {
                 values.push(("挨拶", &greeting));
             }
@@ -825,6 +831,7 @@ mod tests {
         let body = mail.body_text.as_deref().unwrap_or_default();
         assert!(body.starts_with("先方太郎様(総務課長)\n"), "{body}");
         assert!(body.contains("担当1です。"), "{body}");
+        assert!(body.contains("先日のご商談では"), "{body}");
         assert!(body.contains("月額30万円プラン、6か月契約"), "{body}");
         assert!(body.contains("{懸念への答え}"), "{body}");
         assert!(body.contains("見積書を送って部長に説明する"), "{body}");
@@ -861,6 +868,26 @@ mod tests {
                 "/crm/v3/objects/contacts/batch/read".to_string(),
             ]
         );
+    }
+
+    /// 当日の行 (J08b) でも同じ下書きを出し、文は「本日の」にする
+    #[tokio::test]
+    async fn 商談の当日は本日のと書く() {
+        let (hs, _) = spawn(one_note_routes(
+            &note_html(&[]),
+            deal_props(&[]),
+            &["customer@example.com"],
+        ))
+        .await;
+        let mut ctx = DraftCtx::for_test(Some(hs), None);
+        ctx.now = chrono::DateTime::parse_from_rfc3339("2026-12-09T15:00:00+09:00").unwrap();
+        let mut t = task();
+        t.junction = "J08b".into();
+        assert!(DRAFTER.junctions().contains(&"J08b"));
+        let drafts = DRAFTER.build(&t, &ctx).await.expect("下書き");
+        let body = by_id(&drafts, "mail").body_text.as_deref().unwrap();
+        assert!(body.contains("本日のご商談では"), "{body}");
+        assert_eq!(by_id(&drafts, "yomi").would_write.len(), 2);
     }
 
     #[tokio::test]

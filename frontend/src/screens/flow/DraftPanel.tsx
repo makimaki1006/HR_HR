@@ -9,7 +9,7 @@ import type { FlowDraftResponse } from "../../generated/FlowDraftResponse";
 import type { FlowSettleRequest } from "../../generated/FlowSettleRequest";
 import type { FlowTask } from "../../generated/FlowTask";
 import { formatDateTimeJst } from "../job-copy/format";
-import { DraftCard, OWNER_ONLY, type DraftViewProps } from "./draftParts";
+import { DraftCard, hasContent, OWNER_ONLY, type DraftViewProps } from "./draftParts";
 import "./drafts.css";
 import { draftViews } from "./drafts";
 
@@ -122,6 +122,7 @@ function Panel({ task }: { task: FlowTask }) {
     return res.ok;
   }
 
+  const shown = (data?.groups ?? []).filter(hasContent);
   return (
     <div className="flow-draft-panel">
       {error !== null && <p role="alert">{error}</p>}
@@ -134,8 +135,8 @@ function Panel({ task }: { task: FlowTask }) {
               {p}
             </p>
           ))}
-          {data.groups.length === 0 && <p>このやることに下書きはありません。</p>}
-          {data.groups.map((group) => {
+          {shown.length === 0 && <p>このやることに下書きはありません。</p>}
+          {shown.map((group) => {
             const props: DraftViewProps = {
               task,
               group,
