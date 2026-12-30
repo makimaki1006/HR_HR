@@ -45,6 +45,7 @@ use switch::FlowSwitch;
 pub mod sample;
 
 // 2-2 BPO のアポを FS に渡す
+pub mod apo_handover;
 
 // 2-3 前日の確認
 
@@ -101,6 +102,7 @@ static ALL: &[&dyn Drafter] = &[
     #[cfg(test)]
     &sample::DRAFTER,
     // 2-2 BPO のアポを FS に渡す
+    &apo_handover::DRAFTER,
 
     // 2-3 前日の確認
 

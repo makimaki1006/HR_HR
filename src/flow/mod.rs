@@ -15,6 +15,7 @@ pub mod detect;
 pub mod drafts;
 pub mod records;
 pub mod rules;
+pub mod zoom_meeting;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
