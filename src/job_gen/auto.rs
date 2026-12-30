@@ -544,7 +544,17 @@ fn appeal_score(raw: &Value, source: &str, ng: &super::ng_words::NgRules) -> usi
 
 /// 同じ言い回しの繰り返し (12-16: 仕事内容で「シートがけが重いコイル」を 3 回書く等)。
 /// 同じ文が 2 回、または同じ 12 字の並びが 3 回以上あれば、その並びを返す。
+/// 「____」「ーーーー」のような飾り線だけの行と並びは数えない。
 fn repeated(text: &str) -> Option<String> {
+    let ornament = |s: &str| {
+        !s.chars()
+            .any(|c| c.is_alphanumeric() && !matches!(c, 'ー' | 'ｰ' | '一'))
+    };
+    let text = text
+        .lines()
+        .filter(|l| !ornament(l))
+        .collect::<Vec<_>>()
+        .join("\n");
     let sentences: Vec<String> = text
         .split(['。', '\n'])
         .map(|t| t.trim().to_string())
@@ -560,6 +570,9 @@ fn repeated(text: &str) -> Option<String> {
     let mut seen: HashMap<String, usize> = HashMap::new();
     for w in chars.windows(N) {
         let k: String = w.iter().collect();
+        if ornament(&k) {
+            continue;
+        }
         let c = seen.entry(k.clone()).or_insert(0);
         *c += 1;
         if *c >= 3 {

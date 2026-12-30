@@ -589,6 +589,47 @@ async fn read_deal(hs: &HubSpotClient, deal_id: &str) -> Result<DealRead, DraftE
     })
 }
 
+/// 会社に付いたメールで、案内を送っていないかを見る件数の上限 (新しいものから)
+const MAX_COMPANY_EMAILS: usize = 300;
+
+/// 会社に付いたメールのうち、会議の URL の入った一番新しいものの時刻。取引に付いたメールは除く。
+/// 会社のメールはほかの取引のものかもしれないので、時刻だけを返す (URL も本文も下書きに出さない)
+async fn company_invite_at(
+    hs: &HubSpotClient,
+    company_id: &str,
+    deal_emails: &[String],
+    entered: DateTime<FixedOffset>,
+) -> Result<Option<String>, ()> {
+    let mut ids: Vec<String> = hs
+        .batch_association_ids_complete("companies", "emails", &[company_id.to_string()])
+        .await
+        .map_err(|_| ())?
+        .into_values()
+        .flatten()
+        .filter(|id| !deal_emails.contains(id))
+        .collect();
+    // 番号は作った順に増えるので、番号の大きいものから見る
+    ids.sort_by_key(|id| std::cmp::Reverse(id.parse::<u64>().unwrap_or(0)));
+    ids.dedup();
+    ids.truncate(MAX_COMPANY_EMAILS);
+    let found = super::premeeting::read_meeting_urls(hs, &ids, Some(entered))
+        .await
+        .map_err(|_| ())?;
+    Ok(found.into_iter().next().and_then(|f| f.at))
+}
+
+/// 案内をもう送っているかもしれないときに、先頭に出す文。`at` は `2026-12-14 11:00` の形
+fn invite_sent_text(at: &str, company: bool) -> String {
+    let day = NaiveDate::parse_from_str(at.get(..10).unwrap_or(""), "%Y-%m-%d")
+        .map_or_else(|_| at.to_string(), |d| d.format("%-m/%-d").to_string());
+    let note = if company {
+        "（取引ではなく、会社に付いたメールです）"
+    } else {
+        ""
+    };
+    format!("案内らしいメールがあります（{day} 送信）。確かめて済みにしてください{note}")
+}
+
 /// 取引の担当がそのまま商談に出る人なら、その人。まだ FS に渡っていない・担当が分からないときは None
 async fn received_by(
     hs: &HubSpotClient,
@@ -695,6 +736,23 @@ impl Drafter for ApoHandover {
             let sent_urls = match &emails {
                 Ok(ids) => super::premeeting::read_meeting_urls(hs, ids, entered).await,
                 Err(why) => Err(why.clone()),
+            };
+            // 案内を送る行 (J06b・J06c) では、もう送ってあるかもしれないことを先頭で知らせる。自動では消さない
+            let invite_notice = if !["J06b", "J06c"].contains(&task.junction.as_str()) {
+                None
+            } else if let Some(at) = sent_urls.iter().flatten().find_map(|f| f.at.as_deref()) {
+                Some(invite_sent_text(at, false))
+            } else if let (Some(company), Some(entered)) = (&company, entered) {
+                let seen = emails.as_deref().unwrap_or_default();
+                match company_invite_at(hs, company, seen, entered).await {
+                    Ok(at) => at.map(|at| invite_sent_text(&at, true)),
+                    Err(()) => Some(
+                        "会社に付いたメールを読めませんでした。案内をもう送っていないかは、取引に付いたメールだけで見ています"
+                            .into(),
+                    ),
+                }
+            } else {
+                None
             };
             let day_before = task.junction == "J07";
             if day_before && !matches!(&sent_urls, Ok(v) if v.is_empty()) {
@@ -1063,10 +1121,12 @@ impl Drafter for ApoHandover {
                 ..Default::default()
             };
 
-            Ok(owner_draft
+            let mut drafts: Vec<FlowDraft> = owner_draft
                 .into_iter()
                 .chain([zoom_draft, mail_draft])
-                .collect())
+                .collect();
+            drafts[0].warnings.splice(0..0, invite_notice);
+            Ok(drafts)
         })
     }
 
@@ -1169,6 +1229,8 @@ mod tests {
         associations: Value,
         contacts: Vec<Value>,
         emails: Vec<Value>,
+        /// 会社に付いたメールの番号。None なら読めない
+        company_emails: Option<Vec<String>>,
         company: Value,
         owners: Vec<Value>,
         /// 検索で返す取引
@@ -1229,9 +1291,25 @@ mod tests {
         Json(json!({"results": s.contacts.clone()})).into_response()
     }
 
-    async fn hs_emails(State(st): State<Shared>) -> Response {
+    async fn hs_emails(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
         let s = st.lock().unwrap();
-        Json(json!({"results": s.emails.clone()})).into_response()
+        let asked = body["inputs"].as_array().cloned().unwrap_or_default();
+        let rows: Vec<&Value> = s
+            .emails
+            .iter()
+            .filter(|e| asked.iter().any(|a| a["id"] == e["id"]))
+            .collect();
+        Json(json!({ "results": rows })).into_response()
+    }
+
+    async fn hs_company_emails(State(st): State<Shared>) -> Response {
+        let mut s = st.lock().unwrap();
+        s.calls.push("POST companies/emails".into());
+        let Some(ids) = &s.company_emails else {
+            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "no").into_response();
+        };
+        let to: Vec<Value> = ids.iter().map(|i| json!({"toObjectId": i})).collect();
+        Json(json!({"results": [{"from": {"id": "601"}, "to": to}]})).into_response()
     }
 
     async fn hs_search(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
@@ -1247,6 +1325,10 @@ mod tests {
             .route("/crm/v3/objects/{o}/{id}", get(hs_get))
             .route("/crm/v3/objects/contacts/batch/read", post(hs_contacts))
             .route("/crm/v3/objects/emails/batch/read", post(hs_emails))
+            .route(
+                "/crm/v4/associations/companies/emails/batch/read",
+                post(hs_company_emails),
+            )
             .route("/crm/v3/objects/deals/search", post(hs_search))
             .route("/crm/v3/owners/{id}", get(hs_owner))
             .route("/crm/v3/owners", get(hs_owners))
@@ -1291,6 +1373,7 @@ mod tests {
             }),
             contacts: vec![record("501", json!({"email": "customer@example.com"}))],
             emails: vec![],
+            company_emails: Some(vec![]),
             company: json!({"name": "架空株式会社"}),
             owners: vec![
                 owner("301", "bpo1", "BPO_リクロジ"),
@@ -1855,6 +1938,60 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("2 つ")));
+    }
+
+    /// 案内を送る行だけ、先頭の下書きの一番上に出す。自動では消さない
+    #[tokio::test]
+    async fn もう送った案内らしいメールがあれば先頭で知らせる() {
+        const NOTICE: &str = "案内らしいメールがあります（12/14 送信）。確かめて済みにしてください";
+        let url = "https://example.zoom.us/j/1234567890";
+        let company_only = |sales: bool, at: &str, text: &str| {
+            let mut f = received_fake(sales, &[]);
+            f.company_emails = Some(vec!["801".into()]);
+            f.emails = vec![record(
+                "801",
+                json!({"hs_email_direction": "EMAIL", "hs_timestamp": at, "hs_email_text": text}),
+            )];
+            f
+        };
+        let first = |drafts: &[FlowDraft]| drafts[0].warnings.first().cloned().unwrap_or_default();
+        for (junction, sales) in [("J06b", false), ("J06c", true)] {
+            // 取引に付いたメール。会社のメールは読まない
+            let (drafts, st) = build_as(junction, received_fake(sales, &[url])).await;
+            assert_eq!(first(&drafts), NOTICE, "{junction}");
+            assert!(!drafts[0].would_send.is_empty(), "案は消さない");
+            let calls = st.lock().unwrap().calls.clone();
+            assert!(!calls.contains(&"POST companies/emails".to_string()));
+
+            // 会社にだけ付いたメール。日付だけを出し、URL も本文も出さない
+            let text = format!("架空の本文 {url}");
+            let fake = company_only(sales, "2026-12-14T02:00:00Z", &text);
+            let (drafts, _) = build_as(junction, fake).await;
+            let got = first(&drafts);
+            assert!(
+                got.starts_with(NOTICE) && got.contains("会社に付いた"),
+                "{got}"
+            );
+            let shown = serde_json::to_string(&drafts).unwrap();
+            assert!(!shown.contains("1234567890") && !shown.contains("架空の本文"));
+
+            // アポ日確定の前のメール・URL の無いメール・メールが無いときは出さない
+            for fake in [
+                company_only(sales, "2026-12-13T02:00:00Z", &text),
+                company_only(sales, "2026-12-14T02:00:00Z", "URL はありません"),
+                received_fake(sales, &[]),
+            ] {
+                let (drafts, _) = build_as(junction, fake).await;
+                let shown = serde_json::to_string(&drafts).unwrap();
+                assert!(!shown.contains("案内らしい"), "{shown}");
+            }
+
+            // 会社のメールを読めなければ、見ていないことを書く
+            let mut fake = received_fake(sales, &[]);
+            fake.company_emails = None;
+            let (drafts, _) = build_as(junction, fake).await;
+            assert!(first(&drafts).contains("会社に付いたメールを読めませんでした"));
+        }
     }
 
     #[tokio::test]

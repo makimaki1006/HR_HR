@@ -26,7 +26,7 @@ mod morning;
 pub use morning::spawn_worker as spawn_morning;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, TimeZone, Weekday};
 use serde_json::{json, Value};
@@ -335,6 +335,31 @@ fn zoom_join_urls(text: &str) -> Vec<String> {
     out
 }
 
+/// メール 1 通から会議の URL を探す文。同じ会議は先に出てきた方を使うので、確かな順に並べる:
+/// html のリンク先 → 文字の本文 → html の残り。
+/// html で見えている URL は、途中に改行の位置の印 (`<wbr>` など) が入ることがあるので外す
+fn mail_text_for_urls(html: &str, text: &str) -> String {
+    static HREF: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)href\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("regex")
+    });
+    static BREAK: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)<wbr\s*/?>|</wbr>|&shy;|&#8203;|&#x200b;|&zerowidthspace;|[\u{00ad}\u{200b}]",
+        )
+        .expect("regex")
+    });
+    let links: Vec<&str> = HREF
+        .captures_iter(html)
+        .filter_map(|c| c.get(1).or(c.get(2)))
+        .map(|m| m.as_str())
+        .collect();
+    format!(
+        "{}\n{text}\n{}",
+        links.join("\n"),
+        BREAK.replace_all(html, "")
+    )
+}
+
 /// 同じ会議の URL かを比べる形 (`j/番号`。パスワードなどの付き方の違いは同じ会議とみなす)
 fn meeting_key(url: &str) -> String {
     let path = url.split_once("zoom.us/").map_or(url, |(_, p)| p);
@@ -403,12 +428,7 @@ pub(super) async fn read_meeting_urls(
             let p = &r.properties;
             (
                 r.id.clone(),
-                format!(
-                    "{}\n{}",
-                    // 同じ会議は先に見つけた方を使う。html のリンク先は、後ろに文字がくっつかない
-                    text_of(p, "hs_email_html"),
-                    text_of(p, "hs_email_text")
-                ),
+                mail_text_for_urls(&text_of(p, "hs_email_html"), &text_of(p, "hs_email_text")),
             )
         })
         .collect();
@@ -1940,6 +1960,26 @@ mod tests {
             zoom_join_urls("https://example.zoom.us/j/1?pwd=a&amp;am=1*"),
             vec!["https://example.zoom.us/j/1?pwd=a&am=1"]
         );
+    }
+
+    #[test]
+    fn htmlの途中で切れたurlを使わない() {
+        let url = "https://example.zoom.us/j/1?pwd=abcdef.1";
+        for mark in ["<wbr>", "<WBR/>", "<wbr />", "&shy;", "&#8203;", "\u{200b}"] {
+            let html = format!("<p>https://example.zoom.us/j/1?pwd=abc{mark}def.1</p>");
+            // 文字の本文が無くても、つないで読む
+            let got = zoom_join_urls(&mail_text_for_urls(&html, ""));
+            assert_eq!(got, [url], "{mark}");
+        }
+        // 見えている方が別の印で切れていても、リンク先・文字の本文の方が先
+        let cut = "<b>https://example.zoom.us/j/1?pwd=abc</b><b>def.1</b>";
+        for (html, text) in [
+            (format!("{cut}<a href='{url}'>参加</a>"), ""),
+            (cut.to_string(), url),
+        ] {
+            let got = zoom_join_urls(&mail_text_for_urls(&html, text));
+            assert_eq!(got[0], url, "{html}");
+        }
     }
 
     /// 文字の側のパスコードが途中で切れていても、html のリンク先を使う

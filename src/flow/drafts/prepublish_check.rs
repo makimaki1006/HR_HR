@@ -20,6 +20,7 @@ use crate::hubspot::HubSpotRecord;
 use crate::job_gen::drafts::{compose_body, hash, DraftSnapshot, DraftStatus, FACTS};
 use crate::job_gen::hrhacker::GENERATION_FIELD_SPECS;
 use crate::job_gen::ng_words::NgRules;
+use crate::job_gen::transfer::without_allowed;
 use crate::job_gen::{finish, handlers::load_ng_rules};
 use crate::{listing_airwork_check, listing_salary_check, listing_text_check};
 
@@ -249,9 +250,35 @@ fn plain(issue: &str) -> String {
         .replace("作り方の言葉が混じった", "原稿に入らない言葉")
 }
 
+/// 使えない言葉・年齢や性別の指摘か
+fn is_expression(issue: &str) -> bool {
+    ["NGワード", "年齢・性別の条件"]
+        .iter()
+        .any(|k| issue.starts_with(k))
+}
+
+/// 仕上げの検査。使えない言葉と年齢・性別だけは、転載案と同じく、使ってよい書き方 (定年・再雇用の年齢など) を
+/// 伏せてから見る。同じ欄にある本当の年齢の制限は残る
+fn check(
+    key: &str,
+    kind: &str,
+    text: &str,
+    max_len: Option<usize>,
+    source: &str,
+    ng: &NgRules,
+) -> Vec<String> {
+    let run = |text: &str| finish::check(key, kind, text, max_len, source, ng, &finish::no_extra());
+    let mut out = run(text);
+    let masked = without_allowed(text);
+    if masked != text {
+        out.retain(|i| !is_expression(i));
+        out.extend(run(&masked).into_iter().filter(|i| is_expression(i)));
+    }
+    out
+}
+
 /// 文章の欄を、求人の自動作成の仕上げと同じ決まりで見る
 fn text_issues(copy: &Copy, ng: &NgRules) -> Vec<String> {
-    let none = finish::no_extra();
     let mut out = vec![];
     let mut push = |column: &str, issues: Vec<String>| {
         out.extend(issues.iter().map(|i| format!("{column}: {}", plain(i))));
@@ -279,7 +306,7 @@ fn text_issues(copy: &Copy, ng: &NgRules) -> Vec<String> {
                 };
                 push(
                     spec.column,
-                    finish::check(spec.key, kind, text, Some(spec.max_len), &source, ng, &none),
+                    check(spec.key, kind, text, Some(spec.max_len), &source, ng),
                 );
             }
         }
@@ -290,10 +317,7 @@ fn text_issues(copy: &Copy, ng: &NgRules) -> Vec<String> {
                 {
                     continue;
                 }
-                push(
-                    column,
-                    finish::check(column, BODY_KIND, &text, None, body, ng, &none),
-                );
+                push(column, check(column, BODY_KIND, &text, None, body, ng));
             }
         }
         Copy::None(_) => {}

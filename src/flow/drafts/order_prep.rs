@@ -23,7 +23,7 @@ use crate::flow::FlowObjectType;
 pub static DRAFTER: OrderPrep = OrderPrep;
 
 /// 取引から読む項目 (内部名は `crm::stage_rule_property_defs.json` で確かめたもの)
-const DEAL_PROPS: [&str; 10] = [
+const DEAL_PROPS: [&str; 12] = [
     "dealname",
     "company_name",
     "contract_plan",
@@ -34,6 +34,8 @@ const DEAL_PROPS: [&str; 10] = [
     "invoice_mail_address_1",
     "postcode_invoice",
     "mailing_address",
+    "scheduled_business_meeting_date",
+    "bpo_23",
 ];
 
 static SELFCHECK_URL: SettingSpec = SettingSpec {
@@ -340,12 +342,22 @@ impl Drafter for OrderPrep {
             fields.push(sent_field(ctx));
 
             // --- 商談メモ (取引の値と違うところがあれば両方を出す)
-            let read = meeting_note::read(ctx, &task.object_id).await;
+            // 今の取引の商談の日 (無ければ今日) の 180 日前より古いメモとは照らさない (D145)
+            let since = prop(&deal, "scheduled_business_meeting_date")
+                .or_else(|| prop(&deal, "bpo_23"))
+                .and_then(parse_hubspot_time)
+                .map_or(read_on, |t| t.date_naive())
+                - chrono::Duration::days(meeting_note::NOTE_MAX_AGE_DAYS);
+            let read = meeting_note::read_since(ctx, &task.object_id, since).await;
             let mut sources = vec![FlowDraftSource {
                 label: "取引（HubSpot）".into(),
                 url: url.map(str::to_string),
                 ..Default::default()
             }];
+            // メモはあるのに、使える日のものが無い
+            if read.note.is_none() && !read.failed && read.memos > 0 {
+                warnings.push("照らせる新しい商談メモがありません".into());
+            }
             warnings.extend(read.warnings.iter().cloned());
             if let Some(note) = read.note.as_ref() {
                 let diff = note_vs_deal(
@@ -865,6 +877,51 @@ mod tests {
         // メモの原文も根拠に出す
         assert!(d.sources.iter().any(|s| s.label == "商談メモ「提案内容」"
             && s.quote.as_deref() == Some("月額30万円プラン、6か月契約。契約開始は2月1日")));
+    }
+
+    /// D145。商談メモの商談日は 2026-12-09、読む日は 2026-12-15
+    #[tokio::test]
+    async fn 古い商談メモとは照らさず食い違いが無いとも書かない() {
+        let same = "月額24万円プラン、12か月契約。契約開始は1月15日";
+        let other = "月額30万円プラン、6か月契約。契約開始は2月1日";
+        for (key, met, used) in [
+            ("scheduled_business_meeting_date", "2027-06-07", true),
+            ("scheduled_business_meeting_date", "2027-06-08", false),
+            ("bpo_23", "2027-06-08", false),
+        ] {
+            for teian in [same, other] {
+                let (drafts, _) = build_with(routes(
+                    deal_props(&[(key, json!(met))]),
+                    &["株式会社サンプル物流"],
+                    Some(&note_html(teian)),
+                ))
+                .await;
+                let d = &drafts[0];
+                let (body, w) = (d.body_text.clone().unwrap(), d.warnings.join("／"));
+                assert_eq!(w.contains("違います"), used && teian == other, "{met} {w}");
+                assert_eq!(
+                    w.contains("照らせる新しい商談メモがありません"),
+                    !used,
+                    "{w}"
+                );
+                if !used {
+                    assert!(!body.contains("食い違い"), "{body}");
+                    assert!(body.contains("照らしていないもの: 商談メモ"), "{body}");
+                    let shown = serde_json::to_string(&d.sources).unwrap();
+                    assert!(!shown.contains("万円プラン"), "{shown}");
+                }
+            }
+        }
+        // 商談の日が空なら、今日から数える
+        let mut r = routes(deal_props(&[]), &["株式会社サンプル物流"], None);
+        r.retain(|(path, _)| !path.ends_with("/associations/notes"));
+        r.push(notes_assoc("900", &["1"]));
+        let old = note_html(other).replace("2026-12-09", "2025-05-09");
+        r.push(notes_batch(&[("1", &old, "2025-05-09T01:00:00Z")]));
+        let (drafts, _) = build_with(r).await;
+        let w = drafts[0].warnings.join("／");
+        assert!(w.contains("2025 年 5 月の商談メモしかありません"), "{w}");
+        assert!(!w.contains("違います"), "{w}");
     }
 
     #[tokio::test]

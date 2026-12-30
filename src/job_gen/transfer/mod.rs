@@ -2126,7 +2126,7 @@ fn clauses(line: &str) -> Vec<&str> {
 /// - 定年・再雇用の年齢そのものと、家族の手当や休暇に出てくる子の年齢と「子供」。同じ行のほかの年齢は伏せない。
 /// - 「身体に優しい」のように、人の性格の話ではないもの。
 /// - 「建物」。辞書では建物の名前を書かない決まりの見出しで、言葉そのものは禁止ではない。
-fn without_allowed(value: &str) -> String {
+pub(crate) fn without_allowed(value: &str) -> String {
     static PAIR: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"主婦[ 　]?[（(]主?夫[）)]|主夫[ 　]?[（(]主?婦[）)]|主婦(?:さん)?[・/／、]主夫|主夫(?:さん)?[・/／、]主婦",

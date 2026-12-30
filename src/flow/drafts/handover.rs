@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use super::apo_handover::read_owner_label;
 use super::meeting_followup::meeting_note::{
     self, date_base, field_label, months, note_vs_deal, prop, resolve_when, when_text, yen, ymd,
-    DealValues, When,
+    DealValues, When, NOTE_MAX_AGE_DAYS,
 };
 use super::settings::{check_text, fill, SettingSpec};
 use super::*;
@@ -50,8 +50,6 @@ const EMPTY: &str = "（記載なし）";
 const NO_NOTE: &str = "（商談メモなし）";
 const UNREAD: &str = "（商談メモを読めませんでした）";
 const OLD_NOTE: &str = "（新しい商談メモなし）";
-/// 契約開始日よりこの日数を超えて前の商談メモは使わない (D132。古い条件を CS に渡さない)
-const NOTE_MAX_AGE_DAYS: i64 = 180;
 
 const DEFAULT_TEMPLATE: &str = "【引き継ぎ】{取引名}\n\
 1. 求人の中身：{職種}／{人数}／{募集背景}／{いつまで}／{採用手法}／{反響}\n\
@@ -97,7 +95,7 @@ impl Drafter for Handover {
                 .get_object("deals", &task.object_id, &DEAL_PROPS)
                 .await?;
             let start = prop(&deal, "contract_start_date");
-            // 契約開始日が無ければ今日から数える
+            // 契約開始日の 180 日前より古いメモは使わない (D132)。契約開始日が無ければ今日から数える
             let since = start
                 .and_then(parse_hubspot_time)
                 .map_or(read_on, |t| t.date_naive())

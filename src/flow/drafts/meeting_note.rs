@@ -149,6 +149,9 @@ pub struct NoteRead {
     pub warnings: Vec<String>,
 }
 
+/// 基準の日よりこの日数を超えて前の商談メモは使わない (前の契約の条件を今の取引に混ぜない。D132・D145)
+pub const NOTE_MAX_AGE_DAYS: i64 = 180;
+
 /// どの商談メモを使うか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pick {
