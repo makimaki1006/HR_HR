@@ -16,6 +16,7 @@ use chrono::{DateTime, FixedOffset};
 use tokio::sync::Mutex;
 
 use super::detect::{detect, jst, sort_tasks, BusinessCalendar, DetectCtx, FlowRecord, OwnerInfo};
+use super::external::{self, ExternalPromise};
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
 use super::rules::{
@@ -97,6 +98,18 @@ type Owners = Arc<HashMap<String, OwnerInfo>>;
 /// 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻)
 type OwnerCounts = HashMap<String, (Option<FlowRecord>, DateTime<FixedOffset>)>;
 
+/// 議事の約束を引き直す間隔
+const PROMISES_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// 議事の約束 (HubSpot の Search ではなく、案件管理とコンサルKPI の手元の記録から)
+#[derive(Default)]
+struct Promises {
+    list: Vec<ExternalPromise>,
+    read_at: Option<Instant>,
+    /// 直近の引き直しが失敗した理由 (人に見せる文。前に読めた一覧はそのまま使う)
+    problem: Option<String>,
+}
+
 #[derive(Default)]
 struct Inner {
     pipelines: Option<(DateTime<FixedOffset>, Pipelines)>,
@@ -144,6 +157,7 @@ pub struct FlowState {
     settings: std::sync::Mutex<Option<(Instant, StoredSettings)>>,
     /// 周回が 2 つ同時に走らない
     cycle: Mutex<()>,
+    promises: std::sync::Mutex<Promises>,
     /// 「済み」の印を監査 DB から読めた (読めるまで周回ごとに読み直す)
     marks_loaded: std::sync::atomic::AtomicBool,
 }
@@ -158,6 +172,7 @@ impl FlowState {
             done: std::sync::RwLock::new(HashSet::new()),
             settings: std::sync::Mutex::new(None),
             cycle: Mutex::new(()),
+            promises: std::sync::Mutex::new(Promises::default()),
         }
     }
 
@@ -213,6 +228,29 @@ impl FlowState {
 
     fn done_set(&self) -> HashSet<String> {
         self.done.read().map(|d| d.clone()).unwrap_or_default()
+    }
+
+    /// 議事の約束を引き直す時刻か
+    fn promises_due(&self) -> bool {
+        self.promises.lock().is_ok_and(|p| {
+            p.problem.is_some() || p.read_at.is_none_or(|t| t.elapsed() >= PROMISES_TTL)
+        })
+    }
+
+    /// 引き直した結果を入れる。失敗したら前の一覧を残し、理由を出す
+    pub(crate) fn set_promises(&self, r: Result<Vec<ExternalPromise>, String>) {
+        if let Ok(mut p) = self.promises.lock() {
+            match r {
+                Ok(list) => {
+                    *p = Promises {
+                        list,
+                        read_at: Some(Instant::now()),
+                        problem: None,
+                    }
+                }
+                Err(why) => p.problem = Some(why),
+            }
+        }
     }
 
     /// 保存した設定を覚え直す (管理者の保存の後)
@@ -808,6 +846,26 @@ impl FlowState {
                 ));
             }
         }
+        if let Ok(p) = self.promises.lock() {
+            tasks.extend(external::tasks_from(
+                &p.list,
+                &external::ExternalCtx {
+                    today,
+                    cal: &cal,
+                    junction_label: external::LABEL,
+                    portal_id,
+                    fallback_email: &fallback_email(&cfg),
+                },
+            ));
+            if let Some(why) = &p.problem {
+                let old = if p.read_at.is_some() {
+                    "前に読めた分を出しています"
+                } else {
+                    "まだ出せていません"
+                };
+                problems.push(format!("「{}」: {why}（{old}）", external::LABEL));
+            }
+        }
         sort_tasks(&mut tasks);
         // 定義・担当者と、記録を読む決まり全部を一度は読めたか (担当ごとの件数は数え終わりを待たない)
         let complete = pipelines.is_some()
@@ -994,6 +1052,10 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
         loop {
             let started = Instant::now();
             let now = chrono::Utc::now().with_timezone(&jst());
+            if flow.promises_due() {
+                let _task = crate::mem_watch::task("flow.promises");
+                flow.set_promises(external::read().await);
+            }
             let stats = {
                 let _task = crate::mem_watch::task("flow.cycle");
                 flow.run_cycle(&client, state.audit.as_ref(), now, &portal)

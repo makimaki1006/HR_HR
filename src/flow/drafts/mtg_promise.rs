@@ -113,8 +113,6 @@ fn draft_of(promises: &[ExternalPromise], task: &FlowTask) -> FlowDraft {
 mod tests {
     //! 値はすべて架空。
 
-    use std::collections::BTreeMap;
-
     use chrono::NaiveDate;
 
     use super::*;
@@ -139,6 +137,7 @@ mod tests {
             link: Some("https://example.test/rec".into()),
             link_label: "Zoom の録画".into(),
             stale: None,
+            assignee: None,
         };
         let cal = BusinessCalendar::default();
         let tasks = tasks_from(
@@ -148,7 +147,6 @@ mod tests {
                 cal: &cal,
                 junction_label: "議事の約束",
                 portal_id: "0",
-                assignees: &BTreeMap::new(),
                 fallback_email: "",
             },
         );

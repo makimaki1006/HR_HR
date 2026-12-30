@@ -980,3 +980,76 @@ async fn 済みの印は読めるまで周回ごとに読み直す() {
     );
     assert!(r.tasks.iter().all(|t| t.key != key));
 }
+
+#[tokio::test]
+async fn 議事の約束をやることに足し_読めなくなっても前の分を残して知らせる() {
+    use super::external::{ExternalPromise, ExternalWho};
+    let promise = |who| ExternalPromise {
+        deal_id: "7001".into(),
+        deal_name: "架空取引".into(),
+        text: "求人票を直す".into(),
+        who,
+        due: Some("2026-12-14".into()),
+        said_on: "2026-12-10".into(),
+        from_minutes: true,
+        evidence: None,
+        event: false,
+        old: false,
+        mark: "abc".into(),
+        quote: None,
+        link: None,
+        link_label: String::new(),
+        stale: None,
+        assignee: Some(("cs1@example.com".into(), "架空 二郎".into())),
+    };
+    let (client, st) = start_fake(Fake::default()).await;
+    let flow = flow_with_config().await;
+    let own = |flow: &FlowState| -> Vec<super::FlowTask> {
+        flow.snapshot()
+            .tasks
+            .into_iter()
+            .filter(|t| t.junction == super::external::JUNCTION)
+            .collect()
+    };
+    // まだ読めていないとき: 「無い」とは言わない
+    flow.set_promises(Err("案件の一覧を準備しています".into()));
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let problems = flow.snapshot().problems.join("／");
+    assert!(own(&flow).is_empty());
+    assert!(
+        problems.contains("準備しています（まだ出せていません）"),
+        "{problems}"
+    );
+    // 読めた: 弊社の分だけが、担当つきで出る。文は一覧に出ない
+    let before = searches(&st);
+    flow.set_promises(Ok(vec![
+        promise(ExternalWho::Ours),
+        promise(ExternalWho::Customer),
+    ]));
+    assert_eq!(searches(&st), before);
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let tasks = own(&flow);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].assignee_email.as_deref(), Some("cs1@example.com"));
+    assert!(!serde_json::to_string(&tasks)
+        .unwrap()
+        .contains("求人票を直す"));
+    // 「済み」を押すと消える
+    let shown = |flow: &FlowState| {
+        flow.response(at(NOW), |t| t.junction == super::external::JUNCTION)
+            .tasks
+            .len()
+    };
+    assert_eq!(shown(&flow), 1);
+    flow.mark_done_local(&tasks[0].key);
+    assert_eq!(shown(&flow), 0);
+    // 次の引き直しが失敗しても、前に読めた分を残す
+    flow.set_promises(Err("案件の記録を読めませんでした".into()));
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    assert_eq!(own(&flow).len(), 1);
+    assert!(flow
+        .snapshot()
+        .problems
+        .iter()
+        .any(|p| p.contains("前に読めた分を出しています")));
+}

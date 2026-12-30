@@ -1437,6 +1437,7 @@ pub(crate) fn promises_of(card: &DealCard) -> Vec<crate::flow::external::Externa
             link: i.link.clone(),
             link_label: i.link_label.clone(),
             stale: i.stale.clone(),
+            assignee: None,
         })
         .collect()
 }
@@ -1474,6 +1475,19 @@ pub(crate) async fn promises(
         .filter(|d| active(d))
         .filter_map(|d| d.assignment.consultant.as_deref())
         .collect();
+    let consultant_of: HashMap<String, (String, String)> = deals
+        .iter()
+        .filter_map(|d| {
+            let id = snapshot
+                .deals
+                .get(&d.id)?
+                .assignment
+                .consultant
+                .as_deref()?;
+            let o = owners.iter().find(|o| o.id == id)?;
+            Some((d.id.clone(), (o.email().to_string(), o.name.clone())))
+        })
+        .collect();
     let staff: Vec<String> = owners
         .iter()
         .filter(|o| assigned.contains(o.id.as_str()))
@@ -1491,7 +1505,7 @@ pub(crate) async fn promises(
         deals
             .iter()
             .flat_map(|d| {
-                promises_of(&card_of(
+                let mut found = promises_of(&card_of(
                     d,
                     vec![],
                     &sheets,
@@ -1499,7 +1513,11 @@ pub(crate) async fn promises(
                     listing.as_ref(),
                     &internal,
                     today,
-                ))
+                ));
+                for p in &mut found {
+                    p.assignee = consultant_of.get(&d.id).cloned();
+                }
+                found
             })
             .collect()
     })
