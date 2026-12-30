@@ -3,11 +3,12 @@ import { createRoot } from 'react-dom/client';
 import { crmView } from '../screens/crm/crmView';
 import type { CrmView } from '../screens/crm/crmView';
 import { applicantMode } from '../screens/crm/CrmModeSwitch';
+import { winbackList } from '../screens/crm/winbackList';
 import { ScreenLoadBoundary } from '../screens/crm/ScreenLoadBoundary';
 
 // 表示する画面だけを読み込む (既定の架電画面を開いたときに、見本・MOC の画面とその CSS を読まない)
 const SCREENS: Record<CrmView, React.LazyExoticComponent<React.ComponentType>> = {
-  queue: lazy(() => import('../screens/crm/CallQueueScreen').then(m => ({ default: () => <m.CallQueueScreen /> }))),
+  queue: lazy(() => import('../screens/crm/CallQueueScreen').then(m => ({ default: () => <m.CallQueueScreen winback={winbackList(window.location.search)} /> }))),
   moc: lazy(() => import('../screens/crm/CrmScreen').then(m => ({ default: m.CrmScreen }))),
   reference: lazy(() => import('../screens/crm/CrmScreen').then(m => ({ default: m.CrmReferenceScreen }))),
   single: lazy(() => import('../screens/crm/CallWorkspace').then(m => ({ default: () => <m.CallWorkspace /> }))),

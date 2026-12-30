@@ -21,7 +21,7 @@ use tower_sessions::Session;
 
 use super::detect::jst;
 use super::rules::{resolve, FlowConfig};
-use super::worker::{save_mark, save_settings, FlowState};
+use super::worker::{save_mark, save_settings, unconfirmed_units, FlowState};
 use crate::crm::rbac::{self, CrmAccess};
 use crate::AppState;
 
@@ -153,13 +153,17 @@ async fn tasks(
         .map(str::trim)
         .filter(|j| !j.is_empty());
     let now = chrono::Utc::now().with_timezone(&jst());
-    let body = ctx.flow.response(now, |t| {
+    let mut body = ctx.flow.response(now, |t| {
         target.as_deref().is_none_or(|e| {
             t.assignee_email
                 .as_deref()
                 .is_some_and(|a| a.eq_ignore_ascii_case(e))
         }) && junction.is_none_or(|j| t.junction.eq_ignore_ascii_case(j))
     });
+    if w.admin {
+        let settings = ctx.flow.settings(state.audit.as_ref()).await;
+        body.problems.extend(unconfirmed_units(&settings));
+    }
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
@@ -362,6 +366,7 @@ async fn put_rules(
         Ok(Ok(mut s)) => {
             s.confirmed_roles = prev.confirmed_roles;
             s.roles_unreadable = prev.roles_unreadable;
+            s.units = prev.units;
             ctx.flow.set_settings(s).await;
             (
                 [(header::CACHE_CONTROL, "no-store")],

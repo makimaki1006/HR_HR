@@ -16,7 +16,7 @@ use super::{
 /// `--db` を省略したときの DB の場所。
 const DEFAULT_DB_PATH: &str = "data/rikurozi_ops/mock.db";
 /// `--db` を省略したときに見る環境変数。
-const ENV_DB_PATH: &str = "RIKUROZI_OPS_DB_PATH";
+pub(crate) const ENV_DB_PATH: &str = "RIKUROZI_OPS_DB_PATH";
 /// `ops-check` の `--min-calls` を省略したときの値。
 pub(crate) const DEFAULT_MIN_CALLS: i64 = 20;
 /// `org-provisional` の `--from` を省略したときの値（過去の取引の担当も入るように）。

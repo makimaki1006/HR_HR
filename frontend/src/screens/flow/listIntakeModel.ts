@@ -19,18 +19,21 @@ export const TEAM_LABEL: Record<Team, string> = {
   bpo: "BPO",
 };
 
-export type BucketFilter = "all" | OverlapBucket;
+/** 重なりの 3 区分と、番号なし（番号なしの行は「判断が要る」にも入る）。 */
+export type BucketFilter = "all" | OverlapBucket | "no_phone";
 
-/** 区分の絞り込み（全部 → 新しい → HubSpot にある → 判断が要る）。 */
+/** 区分の絞り込み（全部 → 新しい → HubSpot にある → 判断が要る → 番号なし）。 */
 export const BUCKET_FILTERS: BucketFilter[] = [
   "all",
   "new",
   "existing",
   "needs_review",
+  "no_phone",
 ];
 
 export function bucketFilterLabel(filter: BucketFilter): string {
-  return filter === "all" ? "全部" : BUCKET_LABEL[filter];
+  if (filter === "all") return "全部";
+  return filter === "no_phone" ? "番号なし" : BUCKET_LABEL[filter];
 }
 
 /** 絞り込んだ行。 */
@@ -39,6 +42,7 @@ export function filterRows(
   filter: BucketFilter,
 ): ClassifiedRow[] {
   if (filter === "all") return rows;
+  if (filter === "no_phone") return rows.filter((row) => row.no_phone);
   return rows.filter((row) => row.bucket === filter);
 }
 
@@ -61,13 +65,21 @@ export function hasImportRows(response: ListIntakeResponse): boolean {
   return response.csv !== "" && response.counts.new > 0;
 }
 
-/** 取り込み用の CSV のファイル名（時刻つき。中の値は入れない）。 */
-export function csvFileName(now: Date): string {
+/** 保存する CSV のファイル名（時刻つき。中の値は入れない）。 */
+export function csvFileName(now: Date, prefix = "list-intake"): string {
   const pad = (n: number): string => String(n).padStart(2, "0");
   const stamp =
     `${String(now.getFullYear())}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
     `-${pad(now.getHours())}${pad(now.getMinutes())}`;
-  return `list-intake-${stamp}.csv`;
+  return `${prefix}-${stamp}.csv`;
+}
+
+/** HubSpot を読んでいる間の進み具合。見込みの件数が分かるまでは件数だけを出す。 */
+export function checkProgress(read: number, expected: number): string {
+  const n = (v: number): string => v.toLocaleString("ja-JP");
+  if (expected === 0) return "HubSpot を読み始めています。";
+  const pct = Math.min(99, Math.floor((read / expected) * 100));
+  return `HubSpot の会社・取引を読んでいます（${n(read)} / 約 ${n(expected)} 件、${String(pct)}%）。終わるまでは、照らし終わっていません。`;
 }
 
 /** 求人の有無の表示。読めなかった値は「—」。 */

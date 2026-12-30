@@ -22,6 +22,7 @@ pub mod external;
 pub mod heartbeat;
 pub mod list_intake;
 pub mod maekaku;
+pub mod order;
 pub mod read;
 pub mod records;
 pub mod roles;
