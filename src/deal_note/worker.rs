@@ -20,6 +20,7 @@ use super::holds::{self, HoldApi, HoldRow};
 use super::link::{self, Cand, LinkInput, LinkResult};
 use super::note::{self, Judged, Meta, NoteRow, Stage, M3_MODEL};
 use super::sheet::{self, a1, NoteReservation, Sheet};
+use super::talk_share;
 use super::zoom::{self, Zoom};
 use super::{Config, Mode};
 use crate::handlers::portal_test::google::GoogleSa;
@@ -226,6 +227,8 @@ struct Ctx {
     inflight: Mutex<HashMap<String, (String, String)>>,
     /// 1 回目の処理中か。拾い直しはこの間は次の録画を始めない
     busy: AtomicBool,
+    /// 話した秒数を残す先 (D129)。無ければ残さない (商談メモは今までどおり作る)
+    audit: Option<crate::audit::AuditDb>,
 }
 
 impl Ctx {
@@ -1313,7 +1316,9 @@ impl Ctx {
             kind,
             participants,
         } = f;
-        let (vtt, _vtt_state) = self.zoom.transcript(&files).await;
+        // 発言の時刻と話し手は、話した秒数 (D129) にだけ使う。メモの読み取りには今までどおり文だけを渡す
+        let (raw_vtt, _vtt_state) = self.zoom.transcript_vtt(&files).await;
+        let vtt = raw_vtt.as_deref().map(zoom::vtt_to_text);
         let vtt_chars = vtt.as_deref().map(note::js_len).unwrap_or(0);
         if kind != "社外商談" {
             self.mark_queue(&item, &format!("skipped:{kind}"), "").await;
@@ -1629,8 +1634,49 @@ impl Ctx {
         if saved {
             *self.ok_count.lock().await += 1;
             self.fails.lock().await.remove(uuid);
+            // 読むだけ (DEAL_NOTE_MODE が live でない) のときと、メモを保存できなかったときは残さない
+            self.save_talk_share(
+                uuid,
+                &deal_id,
+                &start_jst,
+                raw_vtt.as_deref(),
+                &participants,
+                roster,
+            )
+            .await;
         }
         None
+    }
+
+    /// 商談で話した秒数を残す (D129)。メモを保存できた後に呼ぶので、残せなくてもメモはもうできている (ログに残すだけ)
+    async fn save_talk_share(
+        &self,
+        uuid: &str,
+        deal_id: &str,
+        start_jst: &str,
+        raw_vtt: Option<&str>,
+        participants: &[(String, String)],
+        roster: &Roster,
+    ) {
+        let (Some(audit), Some(raw)) = (&self.audit, raw_vtt) else {
+            return;
+        };
+        let staff: Vec<String> = roster.name.values().cloned().collect();
+        let seconds = talk_share::measure(raw, participants, &staff);
+        if seconds.total() == 0 {
+            return;
+        }
+        let row = talk_share::TalkShareRow {
+            recording: uuid.to_string(),
+            deal_id: deal_id.to_string(),
+            met_at: start_jst.to_string(),
+            seconds,
+        };
+        match tokio::time::timeout(Duration::from_secs(10), talk_share::save(audit, &row)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "deal note: 話した秒数を残せませんでした"),
+            Err(_) => tracing::warn!("deal note: 話した秒数を残せませんでした (時間切れ)"),
+        }
     }
 
     /// GAS と同じ録画の印で照合する。一覧の全ページとすべての本文を確認してから結果を返す。
@@ -2834,6 +2880,7 @@ pub fn spawn_worker(state: Arc<AppState>) {
         ai_waiting: Mutex::new(HashSet::new()),
         inflight: Mutex::new(HashMap::new()),
         busy: AtomicBool::new(false),
+        audit: state.audit.clone(),
         cfg,
     });
     tracing::info!(

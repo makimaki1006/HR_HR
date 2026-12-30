@@ -25,6 +25,7 @@ pub mod holds;
 pub mod link;
 pub mod note;
 pub mod sheet;
+pub mod talk_share;
 pub mod worker;
 pub mod zoom;
 

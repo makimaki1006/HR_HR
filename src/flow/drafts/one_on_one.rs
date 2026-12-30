@@ -3,7 +3,9 @@
 //! - 毎週の決まり (J05b、既定は金曜) に出す。見る 1 週は、その日の前の 7 日間。比べるのはその前の 7 日間
 //! - 1 枚の中身: 数の変化 (毎朝の数)・電話でできていない項目・良い発言の引用 (トークの振り返りの判定)・商談メモ・
 //!   決まった商談との比べ (商談メモの〇×。決まった商談は、直近 90 日に成約へ入った取引を全員分まとめて数える)
-//! - 「話す割合」は、商談で話した長さを測る材料がまだ無いので「まだありません」と出す
+//! - 「話す割合」(D129) は、商談メモを作るときに残した話した秒数 (`deal_note::talk_share`) から出す。
+//!   話し手の分かった分だけで自社と先方の割合を出し、もとの商談の数を添える。記録の無い商談は「まだありません」、
+//!   話し手の分からない分が多い商談 (全体の 3 割を超える。仮) はそう書き、割合には入れない
 //! - 読めない材料は「材料が無い」と出し、推測しない。人の順位は作らない (名前の順に並べる)
 //!
 //! ## だれに見せるか
@@ -30,6 +32,7 @@ use crate::crm::talk_review::judge::MiniMaxJudge;
 use crate::crm::talk_review::lang::find_foreign;
 use crate::crm::talk_review::routes::judged_calls_of;
 use crate::crm::talk_review::store::{blocking, ReviewRow};
+use crate::deal_note::talk_share::{self, TalkSeconds};
 use crate::flow::detect::{jst, parse_hubspot_time, unit_of_key};
 use crate::flow::read::{read_owners, ReadStats};
 use crate::flow::{units, AssigneeSource};
@@ -54,6 +57,8 @@ const FEW_WON: usize = 10;
 const WON_STAGE: &str = "52017683";
 /// 1 週に読む商談の上限
 const MAX_MEETINGS: usize = 100;
+/// 話し手の分からない分がこの割合 (%) を超える商談は、話す割合に入れない (仮)
+const UNCLEAR_PERCENT: i64 = 30;
 
 fn same(a: &str, b: &str) -> bool {
     !a.trim().is_empty() && a.trim().eq_ignore_ascii_case(b.trim())
@@ -75,6 +80,8 @@ struct Meeting {
     has_note: bool,
     /// 商談メモの項目と、〇か (× なら false)
     marks: Vec<(String, bool)>,
+    /// この週の録画で話した秒数 (記録が無ければ None)
+    talk: Option<TalkSeconds>,
 }
 
 impl Meeting {
@@ -109,6 +116,85 @@ struct Material {
     numbers: Option<([u64; 5], [u64; 5])>,
     calls: Option<Vec<ReviewRow>>,
     meetings: Option<Vec<Meeting>>,
+    /// 話した秒数の記録を読めたか
+    talk_read: bool,
+}
+
+/// 話し手の分からない分が多いか
+fn unclear(t: &TalkSeconds) -> bool {
+    t.total() > 0 && t.unknown * 100 > t.total() * UNCLEAR_PERCENT
+}
+
+/// (自社 %, 先方 %)。話し手の分かった分が 0 なら None
+fn shares(t: &TalkSeconds) -> Option<(i64, i64)> {
+    let known = t.ours + t.theirs;
+    if known <= 0 {
+        return None;
+    }
+    let ours = (t.ours * 200 + known) / (known * 2);
+    Some((ours, 100 - ours))
+}
+
+/// 商談 1 件の行に添える話す割合
+fn meeting_talk(m: &Meeting, read: bool) -> String {
+    if !read {
+        return String::new();
+    }
+    match &m.talk {
+        None => "／話す割合はまだありません".into(),
+        Some(t) if unclear(t) || shares(t).is_none() => format!(
+            "／話し手の分からない分が多い（全体の {}%）",
+            t.unknown * 100 / t.total().max(1)
+        ),
+        Some(t) => {
+            let (o, th) = shares(t).unwrap_or_default();
+            format!("／話す割合 自社 {o}%・先方 {th}%")
+        }
+    }
+}
+
+/// 1 週の話す割合の行
+fn talk_text(meetings: Option<&[Meeting]>, read: bool) -> String {
+    let Some(ms) = meetings else {
+        return "・話す割合：商談を読めなかったため、出していません\n".into();
+    };
+    if !read {
+        return "・話す割合：話した長さの記録を読めなかったため、出していません\n".into();
+    }
+    let with: Vec<&TalkSeconds> = ms.iter().filter_map(|m| m.talk.as_ref()).collect();
+    let clear: Vec<&&TalkSeconds> = with
+        .iter()
+        .filter(|t| !unclear(t) && shares(t).is_some())
+        .collect();
+    let unclear_n = with.len() - clear.len();
+    let missing = ms.len() - with.len();
+    if clear.is_empty() {
+        if unclear_n > 0 {
+            return format!(
+                "・話す割合：話し手の分からない分が多く、出していません（もとの商談 {unclear_n} 件）\n"
+            );
+        }
+        return "・話す割合：まだありません（この週の商談に、話した長さの記録がありません）\n"
+            .into();
+    }
+    let mut sum = TalkSeconds::default();
+    for t in &clear {
+        sum.add(t);
+    }
+    let (o, th) = shares(&sum).unwrap_or_default();
+    let mut notes = vec![format!("もとの商談 {} 件", clear.len())];
+    if unclear_n > 0 {
+        notes.push(format!(
+            "話し手の分からない分が多い {unclear_n} 件は入れていません"
+        ));
+    }
+    if missing > 0 {
+        notes.push(format!("記録の無い {missing} 件は入れていません"));
+    }
+    format!(
+        "・話す割合：自社 {o}%・先方 {th}%（話し手の分かった分。{}）\n",
+        notes.join("、")
+    )
 }
 
 /// 商談メモの本文 (HTML) から、〇か × の付いた項目を読む
@@ -376,6 +462,7 @@ async fn read_meetings(
             has_note: !memo.is_empty(),
             deal_id,
             marks: merge_marks(memo.into_iter()),
+            talk: None,
         });
     }
     Ok(out)
@@ -509,7 +596,12 @@ fn sheet(
                 } else {
                     format!("商談メモで × の項目：{}", x.missed().join("・"))
                 };
-                b.push_str(&format!("・{} {}：{note}\n", x.day, x.title));
+                b.push_str(&format!(
+                    "・{} {}：{note}{}\n",
+                    x.day,
+                    x.title,
+                    meeting_talk(x, m.talk_read)
+                ));
                 sources.push(FlowDraftSource {
                     label: x.title.clone(),
                     url: Some(record_url(
@@ -525,7 +617,7 @@ fn sheet(
     }
     b.push_str("\n決まった商談との比べ\n");
     b.push_str(&compare_text(won, m.meetings.as_deref()));
-    b.push_str("・話す割合：まだありません（商談で話した長さを測る材料がまだ無いため）\n");
+    b.push_str(&talk_text(m.meetings.as_deref(), m.talk_read));
     FlowDraft {
         id: format!("person_{}", m.owner_id),
         title: format!("{}さん（{period}）", m.name),
@@ -789,7 +881,26 @@ impl Drafter for OneOnOne {
                 }
                 read_won(hs, to).await
             };
-            let (nums, mut talk, meetings, won) = futures::join!(numbers(w), talk, meetings, won);
+            let talk_rows = async {
+                let audit = ctx.audit.as_ref()?;
+                talk_share::between(audit, &from.to_string(), &to.to_string())
+                    .await
+                    .ok()
+            };
+            let (nums, mut talk, meetings, won, talk_rows) =
+                futures::join!(numbers(w), talk, meetings, won, talk_rows);
+            if talk_rows.is_none() {
+                warnings.push("商談で話した長さの記録を読めませんでした".into());
+            }
+            let mut by_deal: HashMap<String, TalkSeconds> = HashMap::new();
+            for r in talk_rows.iter().flatten() {
+                if r.seconds.total() > 0 {
+                    by_deal
+                        .entry(r.deal_id.clone())
+                        .or_default()
+                        .add(&r.seconds);
+                }
+            }
             let won = match won {
                 Ok(w) => Some(w),
                 Err(e) => {
@@ -821,6 +932,10 @@ impl Drafter for OneOnOne {
             for m in &mut people {
                 m.calls = talk.as_mut().and_then(|t| t.remove(&m.owner_id));
                 m.meetings = meetings.as_mut().and_then(|t| t.remove(&m.owner_id));
+                m.talk_read = talk_rows.is_some();
+                for x in m.meetings.iter_mut().flatten() {
+                    x.talk = by_deal.get(&x.deal_id).copied();
+                }
             }
 
             let mode = AI.mode();
@@ -973,6 +1088,10 @@ mod tests {
 
     /// 確かめた所属の入った監査 DB。`moved` は確かめた後にチームが変わった人
     async fn ctx(hs: Arc<HubSpotClient>) -> DraftCtx {
+        ctx_conn(hs).await.0
+    }
+
+    async fn ctx_conn(hs: Arc<HubSpotClient>) -> (DraftCtx, crate::audit::fake_turso::SharedConn) {
         let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
         let m = |email: &str, unit: &str, teams: Value| json!({"email": email, "unit": unit, "teams": teams});
         conn.lock()
@@ -992,7 +1111,101 @@ mod tests {
                 ],
             )
             .unwrap();
-        DraftCtx::for_test(Some(hs), Some(audit))
+        (DraftCtx::for_test(Some(hs), Some(audit)), conn)
+    }
+
+    #[tokio::test]
+    async fn 話す割合は残した秒数から出し_もとの商談の数を添える() {
+        let (hs, _) = hubspot().await;
+        let (ctx, conn) = ctx_conn(hs).await;
+        for (uuid, deal, at, ours, theirs, unknown) in [
+            // 見る週 (12/11〜12/17) の 7001 の録画が 2 本
+            ("u1", "7001", "2026-12-16T14:00", 40, 100, 0),
+            ("u2", "7001", "2026-12-17T10:00", 20, 40, 0),
+            // 週の外は入れない
+            ("u3", "7001", "2026-12-18T10:00", 900, 0, 0),
+        ] {
+            conn.lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO deal_talk_shares (recording_uuid, deal_id, met_at, ours_sec, theirs_sec, unknown_sec, saved_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 't')",
+                    rusqlite::params![uuid, deal, at, ours, theirs, unknown],
+                )
+                .unwrap();
+        }
+        let d = DRAFTER
+            .build(&task(AssigneeSource::Confirmed), &ctx)
+            .await
+            .unwrap();
+        let one = d[1].body_text.as_deref().unwrap();
+        // 自社 60 秒・先方 140 秒
+        assert!(
+            one.contains(
+                "架空商事：商談メモで × の項目：決裁者が明確／話す割合 自社 30%・先方 70%"
+            ),
+            "{one}"
+        );
+        assert!(
+            one.contains("・話す割合：自社 30%・先方 70%（話し手の分かった分。もとの商談 1 件）"),
+            "{one}"
+        );
+
+        // 読めなければ、無いとは言わない
+        conn.lock()
+            .unwrap()
+            .execute("DROP TABLE deal_talk_shares", [])
+            .unwrap();
+        let d = DRAFTER
+            .build(&task(AssigneeSource::Confirmed), &ctx)
+            .await
+            .unwrap();
+        assert!(d[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("話した長さの記録を読めませんでした")));
+        let one = d[1].body_text.as_deref().unwrap();
+        assert!(
+            one.contains("話す割合：話した長さの記録を読めなかったため"),
+            "{one}"
+        );
+        assert!(!one.contains("まだありません"), "{one}");
+    }
+
+    #[test]
+    fn 話し手の分からない分が多い商談は割合に入れない() {
+        let m = |talk: Option<TalkSeconds>| Meeting {
+            talk,
+            ..Default::default()
+        };
+        let t = |ours, theirs, unknown| {
+            Some(TalkSeconds {
+                ours,
+                theirs,
+                unknown,
+            })
+        };
+        let week = [m(t(50, 50, 0)), m(t(10, 10, 80)), m(None)];
+        assert_eq!(
+            talk_text(Some(&week), true),
+            "・話す割合：自社 50%・先方 50%（話し手の分かった分。もとの商談 1 件、話し手の分からない分が多い 1 件は入れていません、記録の無い 1 件は入れていません）\n"
+        );
+        assert_eq!(
+            meeting_talk(&week[1], true),
+            "／話し手の分からない分が多い（全体の 80%）"
+        );
+        assert_eq!(meeting_talk(&week[2], true), "／話す割合はまだありません");
+        assert!(talk_text(Some(&week[1..2]), true)
+            .contains("話し手の分からない分が多く、出していません（もとの商談 1 件）"));
+        assert!(talk_text(Some(&week[2..]), true).contains("まだありません"));
+        assert!(talk_text(None, true).contains("商談を読めなかった"));
+        assert_eq!(meeting_talk(&week[0], false), "");
+        // 3 割ちょうどは入れる
+        assert!(!unclear(&TalkSeconds {
+            ours: 35,
+            theirs: 35,
+            unknown: 30
+        }));
     }
 
     #[tokio::test]
