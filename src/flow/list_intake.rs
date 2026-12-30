@@ -11,9 +11,9 @@
 //!
 //! 重なりは 3 つ:
 //! - 新しい (`new`): 社名の正規化も電話番号の下 9 桁も一致しない
-//! - HubSpot にある (`existing`): 法人番号が HubSpot の取引と同じか、同じ記録に、社名の正規化と電話番号の下 9 桁の
+//! - HubSpot にある (`existing`): 法人番号と支店・拠点の名前が HubSpot の取引と同じか、同じ記録に、社名の正規化と電話番号の下 9 桁の
 //!   両方が一致する
-//! - 判断が要る (`needs_review`): 片方だけ一致・同じリストの中の重なり・番号なし・照らしていない
+//! - 判断が要る (`needs_review`): 片方だけ一致・法人番号は同じだが拠点の名前が違う・同じリストの中の重なり・番号なし・照らしていない
 //!
 //! 判定の決まり (仮。`list_intake.rs` の定数と [`AssignConfig`] で変える):
 //! - 社名の正規化: NFKC → 小文字 → 異体字をそろえる → 法人格を先頭・末尾から外す → 支店名などを末尾から外す
@@ -986,6 +986,66 @@ fn name_key(raw: &str) -> NameKey {
     }
 }
 
+/// 法人格・空白・区切りを除いた全体 (支店の名前は残す)。
+fn squash(folded: &str) -> String {
+    let mut s = folded.to_string();
+    for form in CORPORATE_FORMS {
+        s = s.replace(form, "");
+    }
+    s.chars()
+        .filter(|c| !is_separator(*c) && *c != '_')
+        .collect()
+}
+
+/// 支店・拠点の名前 (法人番号が同じ記録どうしを比べるときだけ使う)。無い・「本社」だけなら `None`。
+///
+/// 取引名は「(種類)＿会社名＿拠点名」の形が多いので、最後の「＿」の後ろを拠点の名前とみなす。
+/// 会社名とつながっていて切り分けられないときは、会社名ごと返す。
+fn site_name(raw: &str) -> Option<String> {
+    let folded = fold_variants(&raw.nfkc().collect::<String>().to_lowercase());
+    let parts: Vec<&str> = folded
+        .split('_')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let last = *parts.last()?;
+    let whole = squash(last);
+    let head_office = whole
+        .strip_suffix("本社")
+        .or_else(|| whole.strip_suffix("本店"));
+    if parts.len() > 1 && !CORPORATE_FORMS.iter().any(|f| last.contains(f)) {
+        return (head_office != Some("")).then_some(whole);
+    }
+    let named = match head_office {
+        // 「大阪本社」のように地名が付いていれば、拠点の名前
+        Some(rest) => rest
+            .char_indices()
+            .skip(2)
+            .any(|(i, _)| places().contains(&rest[i..])),
+        None => name_key(last).branch,
+    };
+    named.then_some(whole)
+}
+
+/// 受け取った社名と、1 つの記録の名前 (取引は取引名と会社名の 2 つのことがある) の、拠点が同じか。
+fn same_site(row: &str, names: &[&str]) -> bool {
+    let full = |raw: &str| {
+        squash(&fold_variants(
+            &raw.nfkc().collect::<String>().to_lowercase(),
+        ))
+    };
+    let sites: Vec<(&str, String)> = names
+        .iter()
+        .filter_map(|n| Some((*n, site_name(n)?)))
+        .collect();
+    match site_name(row) {
+        None => sites.is_empty(),
+        Some(own) => sites
+            .iter()
+            .any(|(name, site)| full(row).ends_with(site) && full(name).ends_with(&own)),
+    }
+}
+
 /// 社名を比べる形にする (法人格・全角半角・空白・異体字・支店名をそろえる)。
 ///
 /// 例: `株式会社サンプル測量 東京支店` → `サンプル測量`
@@ -1110,7 +1170,7 @@ pub struct MatchedEntry {
     pub name: String,
     /// HubSpot で開く URL
     pub url: String,
-    /// 何が一致したか (`houjin` / `name` / `name_prefix` / `name_branch` / `phone`)
+    /// 何が一致したか (`houjin` / `houjin_branch` / `name` / `name_prefix` / `name_branch` / `phone`)
     pub matched_on: Vec<String>,
 }
 
@@ -1220,7 +1280,9 @@ pub fn classify(
         let mut prefix_hit = false;
         let mut branch_hit = false;
         let mut both_same_entry = false;
+        // 法人番号が同じ記録。拠点の名前も同じか、違うか
         let mut houjin_hit = false;
+        let mut houjin_branch_hit = false;
         let mut truncated = false;
 
         if let Some(list) = existing {
@@ -1265,9 +1327,23 @@ pub fn classify(
                 }
             }
             if let Some(h) = norm_houjin(&row.houjin) {
-                for i in by_houjin.get(&h).into_iter().flatten() {
-                    hit.entry(*i).or_default().push("houjin");
-                    houjin_hit = true;
+                let same: Vec<usize> = by_houjin.get(&h).cloned().unwrap_or_default();
+                let mut names: HashMap<(ExistingKind, &str), Vec<&str>> = HashMap::new();
+                for e in same.iter().map(|i| &list[*i]) {
+                    names.entry((e.kind, &e.id)).or_default().push(&e.name);
+                }
+                let here: HashSet<(ExistingKind, &str)> = names
+                    .into_iter()
+                    .filter(|(_, n)| same_site(&row.company_name, n))
+                    .map(|(k, _)| k)
+                    .collect();
+                for i in same {
+                    let ok = here.contains(&(list[i].kind, list[i].id.as_str()));
+                    houjin_hit |= ok;
+                    houjin_branch_hit |= !ok;
+                    hit.entry(i)
+                        .or_default()
+                        .push(if ok { "houjin" } else { "houjin_branch" });
                 }
             }
 
@@ -1374,7 +1450,9 @@ pub fn classify(
         }
 
         let bucket = if houjin_hit {
-            reasons.push("法人番号が HubSpot の取引と同じ".to_string());
+            reasons.push(
+                "法人番号が HubSpot の取引と同じ（支店・拠点の名前の違いも無い）".to_string(),
+            );
             OverlapBucket::Existing
         } else if both_same_entry {
             reasons.push(
@@ -1416,6 +1494,12 @@ pub fn classify(
                                 .to_string(),
                         );
                     }
+                    if houjin_branch_hit {
+                        reasons.push(
+                            "法人番号は HubSpot の取引と同じだが、支店・拠点の名前が違う（同じ会社の別の拠点の可能性）"
+                                .to_string(),
+                        );
+                    }
                     if prefix_hit {
                         reasons.push(
                             "社名は前方一致だが完全一致ではない（支店名・表記の違いの可能性）"
@@ -1432,6 +1516,7 @@ pub fn classify(
                         && !phone_hit
                         && !prefix_hit
                         && !branch_hit
+                        && !houjin_branch_hit
                         && !no_phone
                         && !name.is_empty()
                     {
@@ -1453,6 +1538,7 @@ pub fn classify(
                 || phone_hit
                 || prefix_hit
                 || branch_hit
+                || houjin_branch_hit
                 || duplicate_of.is_some()
                 || no_phone
                 || name.is_empty()

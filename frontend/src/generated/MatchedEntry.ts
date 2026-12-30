@@ -10,6 +10,6 @@ export type MatchedEntry = { kind: ExistingKind, id: string, name: string,
  */
 url: string, 
 /**
- * 何が一致したか (`houjin` / `name` / `name_prefix` / `name_branch` / `phone`)
+ * 何が一致したか (`houjin` / `houjin_branch` / `name` / `name_prefix` / `name_branch` / `phone`)
  */
 matched_on: Array<string>, };

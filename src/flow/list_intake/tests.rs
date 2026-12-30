@@ -1302,3 +1302,71 @@ fn 法人番号が同じ取引があればhubspotにあるにする() {
     assert_eq!(r[2].bucket, OverlapBucket::New);
     assert_eq!(res.counts.no_phone, 0, "ある会社の番号は調べなくてよい");
 }
+
+/// 法人番号が同じでも、支店・拠点の名前が違えば「判断が要る」。どの記録とも拠点が同じでないときだけ
+#[test]
+fn 法人番号が同じでも拠点の名前が違えば判断が要るにする() {
+    let bucket = |name: &str, deals: &[&[&str]]| {
+        let data = format!("会社名,電話番号,法人番号\n{name},03-0000-0001,1234567890123\n");
+        let list: Vec<ExistingEntry> = deals
+            .iter()
+            .enumerate()
+            .flat_map(|(i, names)| {
+                names.iter().map(move |n| ExistingEntry {
+                    houjin: "1234567890123".to_string(),
+                    ..existing(ExistingKind::Deal, &i.to_string(), n, "")
+                })
+            })
+            .collect();
+        let cfg = AssignConfig::default();
+        let res = build_response(data.as_bytes(), Some(&list), &cfg, &limits(), PORTAL).unwrap();
+        let r = &res.rows[0];
+        assert_eq!(
+            r.reasons.iter().any(|x| x.contains("拠点の名前が違う")),
+            r.bucket == OverlapBucket::NeedsReview
+        );
+        r.bucket
+    };
+    use OverlapBucket::{Existing, NeedsReview};
+    for (name, deals, want) in [
+        ("架空工業", &[&["架空工業株式会社＿本社"][..]][..], Existing),
+        ("架空工業 本社", &[&["契約①＿株式会社架空工業"]], Existing),
+        ("架空工業", &[&["分割②_架空工業株式会社_"]], Existing),
+        (
+            "架空工業",
+            &[&["架空工業株式会社＿大阪営業所"]],
+            NeedsReview,
+        ),
+        ("架空工業 東京支店", &[&["架空工業株式会社"]], NeedsReview),
+        (
+            "架空工業 東京支店",
+            &[&["架空工業株式会社＿横浜支店"]],
+            NeedsReview,
+        ),
+        (
+            "架空工業東京支店",
+            &[&["架空工業株式会社＿東京支店"]],
+            Existing,
+        ),
+        (
+            "架空工業 東京支店",
+            &[&["株式会社架空工業　東京支店"]],
+            Existing,
+        ),
+        ("テスト食堂 駅前店", &[&["テスト食堂 南口店"]], NeedsReview),
+        ("架空工業 大阪本社", &[&["架空工業 東京本社"]], NeedsReview),
+        // 取引名にだけ拠点の名前があれば、その拠点の取引
+        (
+            "架空工業",
+            &[&["架空工業＿大阪", "架空工業株式会社"]],
+            NeedsReview,
+        ),
+        (
+            "架空工業",
+            &[&["架空工業＿大阪"], &["架空工業＿本社"]],
+            Existing,
+        ),
+    ] {
+        assert_eq!(bucket(name, deals), want, "{name} {deals:?}");
+    }
+}
