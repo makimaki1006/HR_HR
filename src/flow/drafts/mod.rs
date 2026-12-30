@@ -168,7 +168,6 @@ static ALL: &[&dyn Drafter] = &[
 
     // 5-4 1on1 の材料
     &one_on_one::DRAFTER,
-
     // 3-4 議事の約束
     &mtg_promise::DRAFTER,
     // 5-5 応募数の見込み
