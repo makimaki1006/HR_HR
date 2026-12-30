@@ -112,7 +112,7 @@ struct RuleRecords {
 /// 記録に添える注意 (集計が古いなど) も一緒に渡す
 pub type Fed = Result<(Vec<FlowRecord>, Vec<String>), String>;
 
-type Owners = Arc<HashMap<String, OwnerInfo>>;
+pub type Owners = Arc<HashMap<String, OwnerInfo>>;
 /// 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻)
 type OwnerCounts = HashMap<String, (Vec<FlowRecord>, DateTime<FixedOffset>)>;
 
@@ -166,6 +166,26 @@ struct Inner {
     attempted: HashSet<String>,
 }
 
+impl Snapshot {
+    /// 2 周回分より古い (まだ一度も回っていないときも)
+    pub fn is_old(&self, now: DateTime<FixedOffset>) -> bool {
+        self.as_of
+            .is_none_or(|at| (now - at).num_seconds() > 2 * self.cadence_minutes.max(1) as i64 * 60)
+    }
+
+    /// 担当者の一覧。読み直しの間隔の 2 倍より古ければ使わない (異動した人を前のユニットに入れないため)
+    pub fn fresh_owners(&self, now: DateTime<FixedOffset>) -> Option<Owners> {
+        self.owners
+            .as_ref()
+            .filter(|(at, _)| age(now, *at) <= 2 * OWNERS_TTL)
+            .map(|(_, o)| o.clone())
+    }
+}
+
+/// `problems` の文の決まった部分 (朝の知らせが、件数が足りないことを見分けるのに使う)
+pub const NEVER_JUDGED: &str = "まだ一度も判定できていません";
+pub const CUT_SHORT: &str = "読み取りの上限で途中までしか数えていません";
+
 /// 今の一覧 (応答に使う)
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
@@ -187,6 +207,8 @@ pub struct Snapshot {
     pub go_live: Option<chrono::NaiveDate>,
     /// まだ一度も読めていない決まりの数
     pub unread_rules: u32,
+    /// 担当者の一覧と、それを読んだ時刻 (まだ読めていなければ None)
+    pub owners: Option<(DateTime<FixedOffset>, Owners)>,
 }
 
 /// 見張り役の状態 (プロセスに 1 つ)
@@ -691,11 +713,14 @@ impl FlowState {
                     .refresh_minutes
                     .map(|m| Duration::from_secs(m as u64 * 60))
                     .unwrap_or(cadence);
-                // 周回の間隔ちょうどで読み直せるよう、少し手前で期限にする
-                let due = inner
-                    .records
-                    .get(&rule.rule.id)
-                    .is_none_or(|r| age(now, r.at) + Duration::from_secs(30) >= every);
+                // 周回の間隔ちょうどで読み直せるよう、少し手前で期限にする。
+                // `read_daily_at` の決まりは 1 日 1 回、その時刻を過ぎた最初の周回で読む
+                let due = inner.records.get(&rule.rule.id).is_none_or(|r| {
+                    match rule.rule.daily_read_time() {
+                        Some(t) => daily_read_due(r.at, now, t),
+                        None => age(now, r.at) + Duration::from_secs(30) >= every,
+                    }
+                });
                 if !due && !dirty {
                     continue;
                 }
@@ -732,10 +757,9 @@ impl FlowState {
                                 "「{}」: HubSpot を読めなかったので、前に読めた結果を出しています",
                                 rule.rule.label
                             ),
-                            None => format!(
-                                "「{}」: HubSpot を読めず、まだ一度も判定できていません",
-                                rule.rule.label
-                            ),
+                            None => {
+                                format!("「{}」: HubSpot を読めず、{NEVER_JUDGED}", rule.rule.label)
+                            }
                         });
                     }
                 }
@@ -831,19 +855,22 @@ impl FlowState {
 
         // HR_HR 側の記録 (使う決まりがあるときだけ、周回ごとに 1 回)
         let mut old_records = false;
-        if rules.iter().any(|r| r.uses_records()) {
+        // 記録を判定に使う決まりがあれば、読めないことを「失敗」にする。
+        // 記録が入った取引を外すだけの決まり (`hide_when_recorded`) は、読めなければ外さずに出すので失敗にしない
+        let need_records = rules.iter().any(|r| r.uses_records());
+        if need_records || rules.iter().any(|r| r.rule.hide_when_recorded.is_some()) {
             match audit {
                 Some(a) => match records::all(a).await {
                     Ok(v) => inner.own_records = Some(v),
                     Err(_) => {
-                        failed = true;
-                        old_records = true;
+                        failed |= need_records;
+                        old_records = need_records;
                         tracing::warn!("flow: HR_HR 側の記録を読めませんでした");
                     }
                 },
                 None => {
-                    failed = true;
-                    old_records = true;
+                    failed |= need_records;
+                    old_records = need_records;
                 }
             }
             if rules.iter().any(|r| r.uses_listing_records()) {
@@ -1016,6 +1043,13 @@ impl FlowState {
             let mut records = rec
                 .map(|r| r.records.clone())
                 .unwrap_or_else(|| empty.clone());
+            // 記録が入った取引には出さない決まり (記録を読めないときは出す)
+            if let (Some(kind), Some(own)) = (&rule.rule.hide_when_recorded, &inner.own_records) {
+                let hidden = recorded_deals(own, kind);
+                if records.iter().any(|r| hidden.contains(r.id.as_str())) {
+                    Arc::make_mut(&mut records).retain(|r| !hidden.contains(r.id.as_str()));
+                }
+            }
             if rule.uses_records() {
                 // 記録が読めないまま「空」とみなすと、間違った「やること」が出る
                 let Some(own) = &inner.own_records else {
@@ -1077,10 +1111,7 @@ impl FlowState {
             if let Some(r) = rec {
                 problems.extend(r.problems.iter().cloned());
                 if r.truncated {
-                    problems.push(format!(
-                        "「{}」: 件数が多く、読み取りの上限で途中までしか数えていません",
-                        rule.rule.label
-                    ));
+                    problems.push(format!("「{}」: 件数が多く、{CUT_SHORT}", rule.rule.label));
                 }
             }
             if out.missing_start > 0 {
@@ -1167,6 +1198,7 @@ impl FlowState {
             .iter()
             .map(|(id, o)| (id.clone(), o.email.to_ascii_lowercase()))
             .collect();
+        let owners = inner.owners.clone();
         drop(inner);
         let snap = Snapshot {
             as_of: ever_complete.then_some(now),
@@ -1180,6 +1212,7 @@ impl FlowState {
             made_at: Some(Instant::now()),
             go_live: cfg.go_live_date,
             unread_rules,
+            owners,
         };
         if let Ok(mut s) = self.snapshot.write() {
             *s = snap;
@@ -1200,13 +1233,7 @@ impl FlowState {
             };
         }
         let snap = self.snapshot();
-        let stale = match snap.as_of {
-            None => true,
-            Some(at) => {
-                snap.failed
-                    || (now - at).num_seconds() > 2 * snap.cadence_minutes.max(1) as i64 * 60
-            }
-        };
+        let stale = snap.failed || snap.is_old(now);
         // as_of が空 (全部の決まりをまだ一度も読めていない) のときの案内は画面が出す
         let problems = snap.problems.clone();
         FlowTasksResponse {
@@ -1262,6 +1289,31 @@ pub fn is_carried(t: &FlowTask, go_live: Option<chrono::NaiveDate>) -> bool {
         Err(_) => t.due_on.is_empty(),
     };
     started_before && due_before
+}
+
+/// この記録 (`record:<種類>`) に値が入っている取引
+pub(crate) fn recorded_deals<'a>(
+    own: &'a [super::records::FlowRecordValue],
+    property: &str,
+) -> HashSet<&'a str> {
+    let kind = property
+        .strip_prefix(super::records::PREFIX)
+        .unwrap_or(property);
+    own.iter()
+        .filter(|v| v.kind == kind && !v.value.trim().is_empty())
+        .map(|v| v.deal_id.as_str())
+        .collect()
+}
+
+/// `read_daily_at` の決まりを読み直すか: 今日のその時刻を過ぎていて、最後に読んだのがその時刻より前
+pub(crate) fn daily_read_due(
+    last: DateTime<FixedOffset>,
+    now: DateTime<FixedOffset>,
+    at: chrono::NaiveTime,
+) -> bool {
+    let now = now.with_timezone(&jst()).naive_local();
+    let mark = now.date().and_time(at);
+    now >= mark && last.with_timezone(&jst()).naive_local() < mark
 }
 
 /// 範囲より前の件数を数える決まりか (取り込みの集計と、元の日が過ぎたら消える決まりは数えない)

@@ -2019,6 +2019,8 @@ fn collected() -> Collected {
             (CS_A.to_string(), "1".to_string()),
             (CS_B.to_string(), "2".to_string()),
         ]),
+        weekly: None,
+        units: None,
     }
 }
 

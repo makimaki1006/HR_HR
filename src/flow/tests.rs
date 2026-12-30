@@ -276,16 +276,17 @@ fn entered(_stage: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn 既定の決まりの表は形の検査を通り30行ある() {
+fn 既定の決まりの表は形の検査を通り35行ある() {
     let cfg = FlowConfig::default_rules();
     cfg.validate().unwrap();
     let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
         ids,
         [
-            "J01", "J01b", "J03", "J04", "J05b", "J06", "J06b", "J07", "J08", "J09", "J10", "J11",
-            "J15", "J15b", "J16", "J16b", "J16c", "J16d", "J17", "J17b", "J18", "J19", "J20b",
-            "J20", "J21", "J21b", "J22", "J23", "J24", "J25"
+            "J01", "J01b", "J03", "J04", "J05b", "J06", "J06b", "J06c", "J07", "J08", "J08b",
+            "J09", "J10", "J10c", "J11", "J14b", "J15", "J15b", "J16", "J16b", "J16c", "J16d",
+            "J17", "J17b", "J18", "J19", "J19b", "J20b", "J20", "J21", "J21b", "J22", "J23", "J24",
+            "J25"
         ]
     );
     // 役割は空 (誰が SV かを推測で埋めない)、fallback も空 (社員のアドレスを公開リポジトリに書かない)
@@ -316,7 +317,7 @@ fn 前に保存された表に架電禁止のステージが無ければ既定�
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 30);
+    assert_eq!(rules.len(), 35);
     assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
@@ -334,7 +335,7 @@ fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに�
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 29);
+    assert_eq!(rules.len(), 34);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
     // 番号 (J16) は出さず、やることの名前で書く
@@ -1890,4 +1891,225 @@ fn j18とj19は境目の日に両方出ず_すき間も無い() {
             );
         }
     }
+}
+
+#[test]
+fn j06c_新規営業が自分で取ったアポは当日中に担当へ_bpoのアポとは重ならない() {
+    let mut run = Run::new();
+    run.owners.insert(
+        "401".into(),
+        OwnerInfo {
+            email: "sales1@example.com".into(),
+            name: "担当sales1".into(),
+            teams: vec!["新規営業".into()],
+            active: true,
+        },
+    );
+    let apo = |getter: &str, owner: &str| {
+        rec(
+            "40",
+            SHO,
+            "52035886",
+            &[
+                ("hubspot_owner_id", owner),
+                ("bpo_26", getter),
+                (&entered("52035886"), "2026-12-16T00:30:00Z"),
+                ("scheduled_business_meeting_date", "2026-12-21T05:00:00Z"),
+            ],
+        )
+    };
+    let t = run.one("J06c", &[apo("", "401")]);
+    assert_eq!(t.assignee_email.as_deref(), Some("sales1@example.com"));
+    assert_eq!(t.due_on, "2026-12-16");
+    assert!(t.can_mark_done);
+    // BPO が取ったアポ・新規営業のチームでない担当には出さない
+    run.none("J06c", &[apo("301", "401")]);
+    run.none("J06c", &[apo("", "101")]);
+    // 新規営業のアポには J06・J06b は出ず、BPO のアポには J06c は出ない
+    run.none("J06", &[apo("", "401")]);
+    run.none("J06b", &[apo("", "401")]);
+    run.none("J06c", &[bpo_apo("10", "401", "")]);
+}
+
+#[test]
+fn j08b_商談の日にメモが付いたら当日だけ出て_翌営業日からはj08() {
+    let run = Run::new();
+    let deal = |notes: &str| {
+        let mut r = meeting("41", SHO, "52035886", "2026-12-16T05:00:00Z");
+        if !notes.is_empty() {
+            r.props.insert("notes_last_updated".into(), notes.into());
+        }
+        r
+    };
+    let t = run.one("J08b", &[deal("2026-12-16T07:00:00Z")]);
+    assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
+    assert_eq!(t.due_on, "2026-12-16");
+    run.none("J08", &[deal("2026-12-16T07:00:00Z")]);
+    // 商談の日より前の活動・活動が無いときは出さない
+    run.none("J08b", &[deal("2026-12-15T07:00:00Z")]);
+    run.none("J08b", &[deal("")]);
+    // 翌営業日は J08 だけ
+    let next = "2026-12-17T10:00:00+09:00";
+    assert!(run
+        .at("J08b", next, &[deal("2026-12-16T07:00:00Z")])
+        .tasks
+        .is_empty());
+    assert_eq!(
+        run.at("J08", next, &[deal("2026-12-16T07:00:00Z")])
+            .tasks
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn j10c_申込書を送った日の記録から2営業日で出て_j10は消える() {
+    let run = Run::new();
+    let deal = |sent: &str| {
+        let mut r = staged(
+            "42",
+            SHO,
+            "52035891",
+            "2026-12-10T01:00:00Z",
+            &[("hubspot_owner_id", "101")],
+        );
+        if !sent.is_empty() {
+            r.props.insert("record:order_sent".into(), sent.into());
+        }
+        r
+    };
+    // 12/14 (月) に送った → 12/16 (水) に出る
+    let t = run.one("J10c", &[deal("2026-12-14")]);
+    assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
+    assert_eq!(t.assignee_email.as_deref(), Some("fs1@example.com"));
+    // J10 は、周回が記録の入った取引を外す (hide_when_recorded)。記録を読めないときは外さない
+    assert_eq!(
+        run.rule("J10").rule.hide_when_recorded.as_deref(),
+        Some("record:order_sent")
+    );
+    let own = |deal: &str, kind: &str, value: &str| super::records::FlowRecordValue {
+        deal_id: deal.into(),
+        kind: kind.into(),
+        sub_id: String::new(),
+        value: value.into(),
+        by: String::new(),
+        at: String::new(),
+    };
+    let values = [
+        own("42", "order_sent", "2026-12-14"),
+        own("43", "order_sent", ""),
+        own("44", "first_mtg_date", "2026-12-14"),
+    ];
+    let hidden = super::worker::recorded_deals(&values, "record:order_sent");
+    assert!(hidden.contains("42"));
+    assert!(!hidden.contains("43"), "取り消した (空の) 記録では外さない");
+    assert!(!hidden.contains("44"), "別の種類の記録では外さない");
+    // 12/15 に送ったものはまだ出ない
+    run.none("J10c", &[deal("2026-12-15")]);
+    // 送った記録が無ければ J10 のまま
+    run.none("J10c", &[deal("")]);
+    run.one("J10", &[deal("")]);
+    // hide_when_recorded は取引に 1 つの記録だけ書ける
+    let mut cfg = FlowConfig::default_rules();
+    cfg.rules
+        .iter_mut()
+        .find(|r| r.id == "J10")
+        .unwrap()
+        .hide_when_recorded = Some("record:prepublish_ok".into());
+    assert!(cfg.validate().is_err());
+}
+
+#[test]
+fn j14b_成約から1営業日たって計上の取引が関連に無いときだけ出る() {
+    let run = Run::new();
+    let won = |booking: Option<&str>| {
+        let mut r = rec(
+            "43",
+            NOU,
+            BEFORE_MTG,
+            &[("hs_v2_date_entered_52017683", "2026-12-14T03:00:00Z")],
+        );
+        if let Some(b) = booking {
+            r.props.insert(super::detect::BOOKING_DEAL.into(), b.into());
+        }
+        r
+    };
+    let t = run.one("J14b", &[won(Some("no"))]);
+    assert_eq!(t.started_at, "2026-12-14T00:00:00+09:00");
+    assert_eq!(t.due_on, "2026-12-15");
+    // 計上の取引がある・確かめられなかったときは出さない
+    run.none("J14b", &[won(Some("yes"))]);
+    run.none("J14b", &[won(None)]);
+    // 成約の当日はまだ出さない
+    assert!(run
+        .at("J14b", "2026-12-14T15:00:00+09:00", &[won(Some("no"))])
+        .tasks
+        .is_empty());
+}
+
+#[test]
+fn j19b_初回mtgの予定日の記録があれば翌営業日から_無ければj19() {
+    let run = Run::new();
+    let deal = |planned: &str| {
+        let mut r = rec(
+            "44",
+            NOU,
+            BEFORE_MTG,
+            &[("contract_start_date", "2026-12-11"), ("consultant", "201")],
+        );
+        if !planned.is_empty() {
+            r.props
+                .insert("record:first_mtg_date".into(), planned.into());
+        }
+        r
+    };
+    // 予定日 12/15 (火) → 12/16 (水) から J19b
+    let t = run.one("J19b", &[deal("2026-12-15")]);
+    assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
+    assert_eq!(t.assignee_email.as_deref(), Some("cs1@example.com"));
+    // J19 は、周回が予定日の記録の入った取引を外す
+    assert_eq!(
+        run.rule("J19").rule.hide_when_recorded.as_deref(),
+        Some("record:first_mtg_date")
+    );
+    // 予定日がまだ先なら出さない
+    run.none("J19b", &[deal("2026-12-18")]);
+    // 記録が無ければ J19 のまま
+    run.none("J19b", &[deal("")]);
+    run.one("J19", &[deal("")]);
+}
+
+#[test]
+fn 毎日1回読む決まりは朝の時刻を過ぎた最初の周回で読む() {
+    use super::worker::daily_read_due;
+    let t = chrono::NaiveTime::from_hms_opt(7, 30, 0).unwrap();
+    let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap();
+    // 前の日に読んだ → 7:30 を過ぎたら読む
+    assert!(!daily_read_due(
+        at("2026-12-15T10:00:00+09:00"),
+        at("2026-12-16T07:29:00+09:00"),
+        t
+    ));
+    assert!(daily_read_due(
+        at("2026-12-15T10:00:00+09:00"),
+        at("2026-12-16T07:31:00+09:00"),
+        t
+    ));
+    // 今日の 7:30 より後に読んだら、明日まで読まない
+    assert!(!daily_read_due(
+        at("2026-12-16T07:31:00+09:00"),
+        at("2026-12-16T15:00:00+09:00"),
+        t
+    ));
+    // 今日の 7:30 より前に読んだ (起動の直後など) なら、7:30 を過ぎた周回で読み直す
+    assert!(daily_read_due(
+        at("2026-12-16T06:00:00+09:00"),
+        at("2026-12-16T07:45:00+09:00"),
+        t
+    ));
+    // 形の違う時刻は表の検査で断る
+    let mut cfg = FlowConfig::default_rules();
+    let r = cfg.rules.iter_mut().find(|r| r.id == "J14b").unwrap();
+    r.read_daily_at = Some("7時半".into());
+    assert!(cfg.validate().is_err());
 }

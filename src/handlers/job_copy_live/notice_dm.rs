@@ -31,6 +31,7 @@ use super::listings::tools::{
     ToolError,
 };
 use super::owner_todo;
+use super::weekly_review;
 use super::JobReadService;
 use crate::audit::AuditDb;
 use crate::auth::consulting_testers::ConsultingTesters;
@@ -46,6 +47,7 @@ use std::{
     time::Duration,
 };
 
+mod flow_section;
 mod logins;
 mod message;
 mod store;
@@ -86,6 +88,8 @@ const MTG_TIMEOUT: Duration = Duration::from_secs(180);
 const PER_RECIPIENT: Duration = Duration::from_secs(30);
 /// 担当で絞るための対応 (取引の一覧・担当の一覧) を読む上限。
 const OWNERS_TIMEOUT: Duration = Duration::from_secs(30);
+/// 週 1 の見直しの件数 (月曜だけ) を読む上限。
+const WEEKLY_TIMEOUT: Duration = Duration::from_secs(60);
 /// 同じ会社の別の契約を見分けるための、会社の契約の一覧を読む上限。
 /// 過ぎたら読めなかったとして、空の集まりで進める (知らせは止めない)。
 const SHARED_TIMEOUT: Duration = Duration::from_secs(30);
@@ -96,6 +100,8 @@ const LISTINGS_MAX_AGE_HOURS: i64 = 48;
 /// 知らせの種類。並びが DM の並び。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
+    /// 期限を過ぎた・今日が期限の「やること」 (1-1 の今の一覧)
+    Flow,
     /// 今日の MTG の前に確かめること
     Mtg,
     /// 応募が急に減った案件 (前に知らせた後で新しく入ったものだけ)
@@ -109,6 +115,7 @@ impl Kind {
     /// 記録 (`seen`) の鍵。変えると、前に知らせたものを忘れる。
     fn key(self) -> &'static str {
         match self {
+            Kind::Flow => "flow",
             Kind::Mtg => "mtg",
             Kind::Drops => "drops",
             Kind::Logins => "logins",
@@ -117,6 +124,7 @@ impl Kind {
     }
     fn title(self) -> &'static str {
         match self {
+            Kind::Flow => "やること",
             Kind::Mtg => "今日の MTG の前に確かめること",
             Kind::Drops => "応募が急に減った案件",
             Kind::Logins => "媒体にログインできない会社",
@@ -127,7 +135,7 @@ impl Kind {
     fn for_role(self, role: Role) -> bool {
         match self {
             Kind::Logins | Kind::Recipients => role == Role::Owner,
-            Kind::Mtg | Kind::Drops => true,
+            Kind::Flow | Kind::Mtg | Kind::Drops => true,
         }
     }
 }
@@ -264,6 +272,10 @@ struct Collected {
     consultants: Option<BTreeMap<String, String>>,
     /// メール → 担当の ID。読めなかったら None。
     owner_ids: Option<Vec<(String, String)>>,
+    /// 週 1 の見直しで理由のある案件 (月曜だけ読む。中が None なら読めなかった)。
+    weekly: Option<Option<weekly_review::Flagged>>,
+    /// 確かめたユニットの所属。`manager` の宛先があるときだけ読む。読めなかったら None。
+    units: Option<crate::flow::units::Units>,
 }
 impl Collected {
     /// その宛先に出す読み取り結果。ログインの知らせは、オーナー以外の宛先には渡さない
@@ -288,6 +300,28 @@ impl Collected {
         let mut out = vec![(Kind::Mtg, mtg), (Kind::Drops, drops)];
         if who.role == Role::Owner {
             out.push((Kind::Logins, Read::Logins(self.logins.clone())));
+        }
+        out
+    }
+
+    /// その宛先に出す読み取り結果に、「やること」の欄を先頭へ足す (2-1)。
+    fn reads_for(
+        &self,
+        day: NaiveDate,
+        now: DateTime<Utc>,
+        who: &Audience,
+        email: &str,
+    ) -> Vec<(Kind, Read)> {
+        let mut out = self.reads(day, now, who);
+        if let Some(flow) = flow_section::read(
+            day,
+            now,
+            who,
+            email,
+            self.weekly.as_ref(),
+            self.units.as_ref(),
+        ) {
+            out.insert(0, flow);
         }
         out
     }
@@ -471,6 +505,7 @@ fn preview_line(email: &str, role: Role, reads: &[(Kind, Read)], would_send: boo
     let mut parts: Vec<String> = Vec::new();
     for (kind, read) in reads {
         let name = match kind {
+            Kind::Flow => "やること",
             Kind::Mtg => "今日の MTG",
             Kind::Drops => "応募が急に減った案件",
             _ => continue,
@@ -819,9 +854,13 @@ impl Worker {
                 }
                 let _task = crate::mem_watch::task("job_copy.notice_dm");
                 let narrow = needs_consultants(&self.cfg.recipients);
-                let Some(got) = collect(service, day, now, last_call, narrow).await else {
+                let Some(mut got) = collect(service, day, now, last_call, narrow).await else {
                     return;
                 };
+                let managers = self.cfg.recipients.iter().any(|r| r.role == Role::Manager);
+                if managers && flow_section::on() {
+                    got.units = flow_section::read_units(self.audit.clone(), now).await;
+                }
                 match self.deliver_all(day, now, &got).await {
                     // ほかの起動が送っている。結果は次の回に見る。
                     Ok(TAKEN) => {}
@@ -1071,7 +1110,7 @@ impl Worker {
                     continue;
                 }
             };
-            let reads = got.reads(day, now, &who);
+            let reads = got.reads_for(day, now, &who, &r.email);
             if self.cfg.dry_run {
                 // 試しのときは、宛先には送らない。届くものだけを、オーナーに知らせる。
                 let last = store::before(&self.audit, day, &r.email, |d| self.end(d)).await?;
@@ -1120,13 +1159,14 @@ impl Worker {
                 }
             }
         }
-        let mut reads = got.reads(
+        let mut reads = got.reads_for(
             day,
             now,
             &Audience {
                 role: Role::Owner,
                 only: None,
             },
+            &self.cfg.owner,
         );
         if any {
             if self.cfg.dry_run {
@@ -1458,6 +1498,17 @@ async fn collect(
     } else {
         (None, None)
     };
+    // 週 1 の見直しの件数。月曜で「やること」の欄を出すときだけ読む (ほかの日は計算しない)。
+    // MTG の計算が読んだシートの控えを使うので、ふだんは読み直しが無い。読めなくても知らせは止めない。
+    let weekly = if flow_section::wants_weekly(day) {
+        let read = tokio::time::timeout(WEEKLY_TIMEOUT, weekly_review::flagged(service)).await;
+        if !matches!(read, Ok(Ok(_))) {
+            tracing::warn!("知らせの DM: 週 1 の見直しの件数を読めませんでした");
+        }
+        Some(read.ok().and_then(Result::ok))
+    } else {
+        None
+    };
     Some(Collected {
         drops,
         mtg,
@@ -1465,6 +1516,8 @@ async fn collect(
         shared,
         consultants,
         owner_ids,
+        weekly,
+        units: None,
     })
 }
 

@@ -659,7 +659,68 @@ pub async fn read_rule(
             ));
         }
     }
+    if rule
+        .rule
+        .conditions
+        .iter()
+        .any(|c| matches!(c, Condition::NoBookingDeal))
+        && !out.records.is_empty()
+    {
+        if let Err(e) = mark_booking_deals(client, &mut out.records, stats).await {
+            tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 計上の取引を読めませんでした");
+            out.problems.push(format!(
+                "「{}」: 計上の取引があるかを確かめられなかったので、出していません",
+                rule.rule.label
+            ));
+        }
+    }
     Ok(out)
+}
+
+/// 取引に関連する取引に、計上のパイプラインの取引があるかを記録に入れる ([`Condition::NoBookingDeal`])。
+/// 関連の読み取り 1 回 (500 件ごと) と、関連の取引のパイプラインの読み取り 1 回 (100 件ごと)
+async fn mark_booking_deals(
+    client: &HubSpotClient,
+    records: &mut [FlowRecord],
+    stats: &mut ReadStats,
+) -> Result<(), HubSpotError> {
+    let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
+    stats.other_calls += ids.len().div_ceil(500) as u32;
+    let linked = client.batch_association_ids("deals", "deals", &ids).await?;
+    let others: Vec<String> = linked
+        .values()
+        .flatten()
+        .filter(|d| !ids.contains(d))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut booking: std::collections::HashSet<String> = Default::default();
+    if !others.is_empty() {
+        stats.other_calls += others.len().div_ceil(100) as u32;
+        for r in client.batch_read("deals", &others, &["pipeline"]).await? {
+            let pipeline = r
+                .properties
+                .get("pipeline")
+                .and_then(|v| v.as_deref())
+                .unwrap_or("");
+            if super::drafts::booking_missing::is_accounting(pipeline) {
+                booking.insert(r.id);
+            }
+        }
+    }
+    for r in records.iter_mut() {
+        let has = linked
+            .get(&r.id)
+            .into_iter()
+            .flatten()
+            .any(|d| booking.contains(d));
+        r.props.insert(
+            super::detect::BOOKING_DEAL.into(),
+            if has { "yes" } else { "no" }.into(),
+        );
+    }
+    Ok(())
 }
 
 /// 範囲より前の件数 (Search の total だけ。条件のうち Search で書けないものは見ないので、目安)
