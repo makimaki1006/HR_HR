@@ -1356,6 +1356,10 @@ impl ResolvedRule {
         }
         out.extend(self.rule.start_property.clone());
         out.extend(self.rule.start_fallback_property.clone());
+        if let Some(sc) = &self.rule.short_contract {
+            out.insert(sc.property.clone());
+            out.insert(sc.other.clone());
+        }
         match &self.rule.date {
             Some(DateSource::Property { property }) => {
                 out.insert(property.clone());
