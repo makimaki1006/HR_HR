@@ -156,7 +156,7 @@ fn exists(kind: &str, name: &str) -> bool {
         let pipes = match kind {
             "deals" => d.deals,
             "0-421" => d.applicants,
-            _ => return false,
+            _ => vec![],
         };
         if pipes
             .iter()
