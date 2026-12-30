@@ -274,8 +274,8 @@ struct Collected {
     owner_ids: Option<Vec<(String, String)>>,
     /// 週 1 の見直しで理由のある案件 (月曜だけ読む。中が None なら読めなかった)。
     weekly: Option<Option<weekly_review::Flagged>>,
-    /// 確かめた人のユニット (メール → ユニット)。`manager` の宛先があるときだけ読む。読めなかったら None。
-    units: Option<flow_section::Units>,
+    /// 確かめたユニットの所属。`manager` の宛先があるときだけ読む。読めなかったら None。
+    units: Option<crate::flow::units::Units>,
 }
 impl Collected {
     /// その宛先に出す読み取り結果。ログインの知らせは、オーナー以外の宛先には渡さない
@@ -859,7 +859,7 @@ impl Worker {
                 };
                 let managers = self.cfg.recipients.iter().any(|r| r.role == Role::Manager);
                 if managers && flow_section::on() {
-                    got.units = flow_section::read_units(self.audit.clone()).await;
+                    got.units = flow_section::read_units(self.audit.clone(), now).await;
                 }
                 match self.deliver_all(day, now, &got).await {
                     // ほかの起動が送っている。結果は次の回に見る。

@@ -474,33 +474,6 @@ fn confirmed_facts(state: &RolesState) -> Vec<ConfirmedFact> {
         .collect()
 }
 
-/// 確かめた人のユニット (メール (小文字) → ユニット)。朝の知らせがマネージャーの範囲を決めるのに使う。
-/// 候補のままの人・ユニットを入れずに確かめた人は入らない。
-pub fn confirmed_units(state: &RolesState) -> BTreeMap<String, BTreeSet<String>> {
-    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for c in confirmed_views(state, &[]) {
-        let unit = c.unit.trim();
-        if !unit.is_empty() {
-            out.entry(c.email.trim().to_lowercase())
-                .or_default()
-                .insert(unit.to_string());
-        }
-    }
-    out
-}
-
-/// 確かめた人のユニットを読む (監査 Turso の SELECT 1 回)。形が読めない所があれば `Err`。
-pub fn read_confirmed_units(audit: &AuditDb) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
-    let stored = read_all(audit)?;
-    let get = |k: &str| stored.get(k).map(|(v, _)| v.as_str());
-    let (state, problems) = parse_state(get(ROLES_KEY), get(KEY_DECISIONS));
-    if problems.is_empty() {
-        Ok(confirmed_units(&state))
-    } else {
-        Err(problems.join("、"))
-    }
-}
-
 /// 確かめた対応 (画面用)。
 fn confirmed_views(state: &RolesState, rows: &[CandidateRow]) -> Vec<FlowRoleConfirmed> {
     state

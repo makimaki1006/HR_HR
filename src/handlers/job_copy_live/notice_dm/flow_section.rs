@@ -1,14 +1,15 @@
 //! 朝の知らせの「やること」の欄 (2-1)。
 //!
 //! - 入力は 1-1 の今の一覧 (周回の結果) だけ。HubSpot は読み直さない。
-//! - `manager` には、自分の分と、同じユニットの人ごとの期限切れの件数だけ (取引の名前は出さない。D96)。
+//! - `manager` には、自分の分と、自分がユニット長のユニットの人ごとの期限切れの件数だけ
+//!   (取引の名前は出さない。D96)。所属の確かめ直しが要る人は入れず、人数だけを出す (D106)。
 //! - 宛先の人の分だけ (`assignee_source` が confirmed か取引の項目で決まったもの)。
 //!   オーナーには、候補・空の役割の分もまとめて「担当が確かめられていないやること N 件」と出す。
 //! - 期限を過ぎたもの → 今日が期限のもの、の順。種類 (つなぎ目) ごとに件数と上から 10 件まで。
 //! - 一覧が古い・まだ一度も確かめていない・`FLOW_ENABLED` が無い、の 3 つを分ける。
 //!   `FLOW_ENABLED` が無いときは欄そのものを出さない (今の文面を 1 字も変えない)。
-//! - 動かし始める日 (go live) より前に始まったものは「前から残っているもの」なので、どの数にも入れない。
-//!   決まりの表に同じ印 (`go_live_date`) が入ったら、ここの設定をやめてそちらに寄せる (仮)。
+//! - 数えるのは応答の `tasks` だけ。動かし始める日より前から残っているもの (`carried`) は入れない
+//!   (分けるのは見張り役の側。日は決まりの表の `go_live_date`)。
 //! - 月曜だけ、週 1 の見直しで理由のある案件の件数を添える (画面と同じ計算)。
 //! - 取引名は今の知らせと同じ範囲 (60 字まで・Slack の飾りを効かない形)。応募者の名前は出さない
 //!   (1-1 の `title` が「応募」と番号だけ)。
@@ -16,11 +17,13 @@ use super::message::{escape, link, md};
 use super::{Audience, Kind, Read, Role};
 use crate::audit::AuditDb;
 use crate::flow::detect::jst;
+use crate::flow::rules::{NAME_MISMATCH, NO_PROPERTY};
+use crate::flow::units::{self, Units};
 use crate::flow::worker::{FlowState, CUT_SHORT, NEVER_JUDGED};
 use crate::flow::{AssigneeSource, FlowTask};
 use crate::handlers::job_copy_live::weekly_review::Flagged;
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// 1 種類 (つなぎ目) あたりに出す行数 (仕様の 10 件)。
 const ROWS_PER_KIND: usize = 10;
@@ -30,10 +33,6 @@ const MAX_ROWS: usize = 30;
 const SECTION_ENV: &str = "NOTICE_DM_FLOW_SECTION";
 /// 行数の上限を変える設定 (仮)。
 const MAX_ROWS_ENV: &str = "NOTICE_DM_FLOW_MAX_ROWS";
-/// 動かし始める日を変える設定 (仮)。空にすると、前から残っているものも数に入れる。
-const GO_LIVE_ENV: &str = "NOTICE_DM_FLOW_GO_LIVE_DATE";
-/// 動かし始める日の既定。
-const GO_LIVE: NaiveDate = NaiveDate::from_ymd_opt(2027, 1, 4).unwrap();
 /// 画面へのリンク。
 const SCREEN: &str = "/app/flow";
 /// 週 1 の見直しの画面。
@@ -59,34 +58,25 @@ fn max_rows() -> Option<usize> {
     )
 }
 
-/// 動かし始める日。形が違えば既定、空なら区別しない。
-fn go_live_from(value: Option<&str>) -> Option<NaiveDate> {
-    match value.map(str::trim) {
-        Some("") => None,
-        Some(v) => Some(v.parse().unwrap_or(GO_LIVE)),
-        None => Some(GO_LIVE),
-    }
-}
-
-/// 確かめた人のユニット (メール (小文字) → ユニット)。
-pub(super) type Units = BTreeMap<String, BTreeSet<String>>;
-
 /// この欄を出す設定か。
 pub(super) fn on() -> bool {
     FlowState::global().enabled && max_rows().is_some()
 }
 
-/// 確かめた人のユニットを読む。読めなければ `None` (その日のマネージャーには自分の分だけを出す)。
-pub(super) async fn read_units(audit: AuditDb) -> Option<Units> {
-    let read =
-        tokio::task::spawn_blocking(move || crate::flow::roles::read_confirmed_units(&audit)).await;
-    match read {
-        Ok(Ok(units)) => Some(units),
-        _ => {
-            tracing::warn!("知らせの DM: 担当の対応表を読めませんでした");
-            None
-        }
-    }
+/// 確かめたユニットの所属を読む (監査 Turso の SELECT 1 回)。担当者の一覧は見張り役が最後に読んだもの。
+/// 読めなければ `None` (その日のマネージャーには自分の分だけを出す)。
+pub(super) async fn read_units(audit: AuditDb, now: DateTime<Utc>) -> Option<Units> {
+    let owners = FlowState::global()
+        .snapshot()
+        .fresh_owners(now.with_timezone(&jst()));
+    let read = match owners {
+        Some(owners) => tokio::task::spawn_blocking(move || units::load(&audit, &owners))
+            .await
+            .unwrap_or_else(|_| Err("途中で止まりました".into())),
+        None => Err("担当者の一覧がまだ無いか、古い".into()),
+    };
+    read.map_err(|reason| tracing::warn!(%reason, "知らせの DM: ユニットの所属を読めませんでした"))
+        .ok()
 }
 
 /// 週 1 の見直しの件数を読む日か (月曜で、欄を出すとき)。ほかの日は計算もしない。
@@ -133,7 +123,7 @@ pub(super) struct Input<'a> {
     pub(super) partial: bool,
     /// 見張り役が出している「うまくいっていないこと」。
     pub(super) problems: &'a [String],
-    /// 確かめた人のユニット。`manager` にだけ使う。読めなかったら `None`。
+    /// 確かめたユニットの所属。`manager` にだけ使う。読めなかったら `None`。
     pub(super) units: Option<&'a Units>,
     pub(super) tasks: &'a [FlowTask],
     pub(super) role: Role,
@@ -143,18 +133,6 @@ pub(super) struct Input<'a> {
     pub(super) day: NaiveDate,
     /// 1 通に出す行数の上限。
     pub(super) max_rows: usize,
-    /// 動かし始める日。これより前に始まったものは数に入れない。
-    pub(super) go_live: Option<NaiveDate>,
-}
-
-/// 動かし始める日より前に始まったものか。始まりを読めないものは隠さない。
-/// 担当ごと・取り込みごとにまとめた行は、見張り役の側で「新しく始まった分」と「前から残っている分」を
-/// 別の行に分けて持つ (前から残っている分は始まりが前なので、ここで外れる)。
-fn left_over(t: &FlowTask, go_live: Option<NaiveDate>) -> bool {
-    let (Some(go_live), Ok(at)) = (go_live, DateTime::parse_from_rfc3339(&t.started_at)) else {
-        return false;
-    };
-    at.with_timezone(&jst()).date_naive() < go_live
 }
 
 /// 担当が確かまっているか (役割の対応を確かめたか、取引の項目で決まった)。
@@ -178,38 +156,36 @@ fn mine(t: &FlowTask, role: Role, email: &str) -> bool {
         }
 }
 
-/// `manager` に添える、同じユニットの人ごとの期限切れの件数 (取引の名前は出さない。D96)。
-/// 確かめた対応表で同じユニットと分かる人だけ。自分のユニットが分からなければ何も出さない。
+/// `manager` に添える、自分がユニット長のユニットの人ごとの期限切れの件数 (取引の名前は出さない。D96)。
+/// ユニット長でなければ何も出さない。
 fn unit_lines(input: &Input) -> Vec<String> {
     if input.role != Role::Manager {
         return Vec::new();
     }
     let Some(units) = input.units else {
-        return vec!["⚠ 担当の対応表を読めなかったため、自分の分だけを出しています。".into()];
+        return vec!["⚠ ユニットの所属を読めなかったため、自分の分だけを出しています。".into()];
     };
-    let me = input.email.trim().to_lowercase();
-    let Some(mine) = units.get(&me) else {
-        return Vec::new();
-    };
-    let mut people: BTreeMap<String, (String, usize)> = BTreeMap::new();
-    for t in input
-        .tasks
+    let mut people: Vec<(String, usize)> = units
+        .people_of_lead(input.email)
+        .into_iter()
+        .filter_map(|email| {
+            let late: Vec<&FlowTask> = input
+                .tasks
+                .iter()
+                .filter(|t| t.overdue_days > 0 && mine(t, Role::Manager, email))
+                .collect();
+            let name = late.first()?.assignee_name.as_deref().unwrap_or(email);
+            Some((name.to_string(), late.len()))
+        })
+        .collect();
+    let rechecks: usize = units
+        .units_of_lead(input.email)
         .iter()
-        .filter(|t| is_confirmed(t) && t.overdue_days > 0 && !left_over(t, input.go_live))
-    {
-        let Some(email) = t.assignee_email.as_deref().map(|e| e.trim().to_lowercase()) else {
-            continue;
-        };
-        if email == me || !units.get(&email).is_some_and(|u| !u.is_disjoint(mine)) {
-            continue;
-        }
-        let name = t.assignee_name.clone().unwrap_or_else(|| email.clone());
-        people.entry(email).or_insert((name, 0)).1 += 1;
-    }
-    if people.is_empty() {
+        .map(|unit| units.rechecks(unit))
+        .sum();
+    if people.is_empty() && rechecks == 0 {
         return Vec::new();
     }
-    let mut people: Vec<(String, usize)> = people.into_values().collect();
     people.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut out = vec!["*ユニットの人の期限切れ*".to_string()];
     out.extend(
@@ -217,6 +193,11 @@ fn unit_lines(input: &Input) -> Vec<String> {
             .iter()
             .map(|(name, n)| format!("・{} {n} 件", escape(name))),
     );
+    if rechecks > 0 {
+        out.push(format!(
+            "所属の確かめ直しが {rechecks} 人（件数に入っていません）"
+        ));
+    }
     out
 }
 
@@ -328,16 +309,24 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
             "⚠ まだ一度も確かめられていないものがあり、下に入っていません: {names}"
         ));
     }
+    let stopped: Vec<String> = [NAME_MISMATCH, NO_PROPERTY]
+        .into_iter()
+        .filter_map(labels)
+        .collect();
+    if !stopped.is_empty() {
+        out.push(format!(
+            "⚠ 判定を止めていて、下に入っていないもの: {}",
+            stopped.join("・")
+        ));
+    }
     if let Some(names) = labels(CUT_SHORT) {
         out.push(format!("⚠ 件数が多く途中までしか数えていないもの: {names}"));
     }
     let today = input.day.to_string();
     // 期限を過ぎた・今日が期限のものだけを数える (この欄に出す範囲と同じ。仮)
     // 日付は YYYY-MM-DD なので、文字のまま比べられる
-    let in_scope = |t: &&FlowTask| {
-        (t.overdue_days > 0 || (!t.due_on.is_empty() && t.due_on <= today))
-            && !left_over(t, input.go_live)
-    };
+    let in_scope =
+        |t: &&FlowTask| t.overdue_days > 0 || (!t.due_on.is_empty() && t.due_on <= today);
     if input.role == Role::Owner {
         let unconfirmed = input
             .tasks
@@ -443,7 +432,6 @@ pub(super) fn read(
         email,
         day,
         max_rows,
-        go_live: go_live_from(std::env::var(GO_LIVE_ENV).ok().as_deref()),
     };
     let mut lines = lines(&input);
     if let Some(weekly) = weekly {
@@ -459,7 +447,7 @@ fn about(input: &Input) -> String {
     for t in input
         .tasks
         .iter()
-        .filter(|t| mine(t, input.role, input.email) && !left_over(t, input.go_live))
+        .filter(|t| mine(t, input.role, input.email))
     {
         if t.overdue_days > 0 {
             overdue += 1;
@@ -518,6 +506,7 @@ mod tests {
             due_on: due_on.into(),
             overdue_days,
             count: None,
+            carried_count: None,
             can_mark_done: false,
             hubspot_url: "https://app.hubspot.com/contacts/1/record/0-3/101".into(),
             app_url: Some("/app/job-copy?deal=101".into()),
@@ -537,7 +526,6 @@ mod tests {
             email,
             day: NaiveDate::from_ymd_opt(2026, 12, 30).unwrap(),
             max_rows: MAX_ROWS,
-            go_live: None,
         }
     }
 
@@ -626,46 +614,31 @@ mod tests {
         assert_eq!(owner[0], "担当が確かめられていないやること 2 件");
         assert!(owner.iter().any(|l| l.contains("自分の案件")));
         assert!(owner.iter().any(|l| l.contains("他人の案件")));
-        // manager は、ユニットが分からなければ自分の分だけ
-        let units = Units::new();
-        let manager = Input {
-            units: Some(&units),
-            ..input(&tasks, Role::Manager, ME)
-        };
-        let manager = lines(&manager).join("\n");
-        assert!(manager.contains("自分の案件") && !manager.contains("他人の案件"));
-        assert!(!manager.contains("ユニット") && !manager.contains("確かめられていない"));
-        // 同じユニットと確かめた人は、件数だけ (取引の名前は出さない)
-        let unit = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
-        let units: Units = [
-            (ME.to_string(), unit(&["A"])),
-            (OTHER.to_string(), unit(&["A", "B"])),
-        ]
-        .into();
-        let same = Input {
-            units: Some(&units),
-            ..input(&tasks, Role::Manager, ME)
-        };
-        let same = lines(&same).join("\n");
-        assert!(
-            same.contains("*ユニットの人の期限切れ*\n・other@example.test 1 件"),
-            "{same}"
-        );
-        assert!(!same.contains("他人の案件"), "{same}");
-        // 別のユニットなら出さない。読めなかった日はそう書く
-        let units: Units = [
-            (ME.to_string(), unit(&["A"])),
-            (OTHER.to_string(), unit(&["B"])),
-        ]
-        .into();
-        let apart = Input {
-            units: Some(&units),
-            ..input(&tasks, Role::Manager, ME)
-        };
-        assert!(!lines(&apart).join("\n").contains("ユニット"));
-        assert!(lines(&input(&tasks, Role::Manager, ME))
+        // manager は、ユニット長でなければ自分の分だけ
+        let manager = |units: Option<&Units>| {
+            lines(&Input {
+                units,
+                ..input(&tasks, Role::Manager, ME)
+            })
             .join("\n")
-            .contains("対応表を読めなかった"));
+        };
+        let people = [(ME, "A"), (OTHER, "A")];
+        let got = manager(Some(&Units::for_test(&people, &[("A", OTHER)], &[])));
+        assert!(got.contains("自分の案件") && !got.contains("他人の案件"));
+        assert!(!got.contains("ユニット") && !got.contains("確かめられていない"));
+        // ユニット長には、ユニットの人の件数だけ (取引の名前は出さない)
+        let got = manager(Some(&Units::for_test(&people, &[("A", ME)], &[("A", 2)])));
+        assert!(
+            got.ends_with(
+                "*ユニットの人の期限切れ*\n・other@example.test 1 件\n所属の確かめ直しが 2 人（件数に入っていません）"
+            ),
+            "{got}"
+        );
+        assert!(!got.contains("他人の案件"), "{got}");
+        // 別のユニットの人は出さない。読めなかった日はそう書く
+        let apart = Units::for_test(&[(OTHER, "B")], &[("A", ME)], &[("B", 1)]);
+        assert!(!manager(Some(&apart)).contains("ユニット"));
+        assert!(manager(None).contains("所属を読めなかった"));
     }
 
     #[test]
@@ -818,69 +791,11 @@ mod tests {
     }
 
     #[test]
-    fn what_started_before_go_live_is_left_out() {
-        let mut new = task(
-            "J06",
-            "BPO がアポを取った",
-            "新しい案件",
-            "2026-12-22",
-            6,
-            Some(ME),
-            AssigneeSource::DealField,
-        );
-        new.started_at = "2026-12-15T00:00:00+09:00".into();
-        let mut old = new.clone();
-        old.title = "前からの案件".into();
-        // 日本時間では 12/14 の 23:59
-        old.started_at = "2026-12-14T14:59:00Z".into();
-        let mut old_candidate = old.clone();
-        old_candidate.assignee_source = AssigneeSource::Candidate;
-        let tasks = vec![new, old, old_candidate];
-        let mut i = input(&tasks, Role::Owner, "owner@example.test");
-        i.go_live = NaiveDate::from_ymd_opt(2026, 12, 15);
-        let out = lines(&i);
-        assert_eq!(out[0], "*期限を過ぎたもの*（1 件）");
-        assert!(!out.join("\n").contains("前からの案件"));
-        assert_eq!(about(&i), "期限を過ぎたもの 1 件・今日が期限のもの 0 件");
-        assert_eq!(go_live_from(None), Some(GO_LIVE));
-        assert_eq!(go_live_from(Some("あ")), Some(GO_LIVE));
-        assert_eq!(go_live_from(Some("")), None);
-    }
-
-    #[test]
-    fn a_grouped_row_counts_only_what_started_after_go_live() {
-        // 見張り役は、まとめた行を新しい分と前からの分に分けて持つ
-        let mut new = task(
-            "J04",
-            "リストを配った",
-            "架空の担当分",
-            "2027-01-06",
-            3,
-            Some(ME),
-            AssigneeSource::DealField,
-        );
-        new.count = Some(5);
-        new.started_at = "2027-01-05T09:00:00+09:00".into();
-        let mut before = new.clone();
-        before.key.push_str(":before");
-        before.count = Some(120);
-        before.started_at = "2026-10-01T09:00:00+09:00".into();
-        let tasks = vec![new, before];
-        let i = Input {
-            day: NaiveDate::from_ymd_opt(2027, 1, 12).unwrap(),
-            go_live: Some(GO_LIVE),
-            ..input(&tasks, Role::Cs, ME)
-        };
-        let out = lines(&i).join("\n");
-        assert!(out.contains("架空の担当分 5 件（3 日超過）"), "{out}");
-        assert!(!out.contains("120"), "{out}");
-    }
-
-    #[test]
     fn rules_that_are_not_counted_are_named() {
         let problems = vec![
             format!("「架空のつなぎ目」: HubSpot を読めず、{NEVER_JUDGED}"),
             format!("「別のつなぎ目」: 件数が多く、{CUT_SHORT}"),
+            format!("「止めたつなぎ目」: {NO_PROPERTY}（HubSpot に無い項目が 1 個あります）"),
             "「関係の無いこと」: 範囲より前が 3 件あります".to_string(),
         ];
         let i = Input {
@@ -888,8 +803,10 @@ mod tests {
             ..input(&[], Role::Cs, ME)
         };
         let out = lines(&i);
-        assert_eq!(out.len(), 2, "{out:?}");
-        assert!(out[0].ends_with(": 架空のつなぎ目") && out[1].ends_with(": 別のつなぎ目"));
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(out[0].ends_with(": 架空のつなぎ目"));
+        assert!(out[1].ends_with(": 止めたつなぎ目"));
+        assert!(out[2].ends_with(": 別のつなぎ目"));
     }
 
     #[test]
