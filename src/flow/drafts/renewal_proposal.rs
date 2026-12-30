@@ -137,6 +137,8 @@ impl Drafter for RenewalProposal {
                 url: Some(task.hubspot_url.clone()),
                 quote: facts.name.clone(),
                 at: None,
+                // 議事・取引名を含むので、担当と管理者だけ
+                audience: FlowAudience::Owner,
             }];
             if let Some((date, points)) = &minutes {
                 sources.push(FlowDraftSource {
@@ -144,6 +146,8 @@ impl Drafter for RenewalProposal {
                     url: None,
                     quote: points.first().cloned(),
                     at: Some(date.to_string()),
+                    // 議事・取引名を含むので、担当と管理者だけ
+                    audience: FlowAudience::Owner,
                 });
             }
 

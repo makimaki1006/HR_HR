@@ -123,12 +123,16 @@ impl Drafter for RegularReport {
                     )),
                     quote: None,
                     at: None,
+                    // 議事・取引名を含むので、担当と管理者だけ
+                    audience: FlowAudience::Owner,
                 },
                 FlowDraftSource {
                     label: "案件（HubSpot の取引）".into(),
                     url: Some(task.hubspot_url.clone()),
                     quote: facts.name.clone(),
                     at: None,
+                    // 議事・取引名を含むので、担当と管理者だけ
+                    audience: FlowAudience::Owner,
                 },
             ];
             if let Some(minutes) = &minutes {
@@ -137,6 +141,8 @@ impl Drafter for RegularReport {
                     url: None,
                     quote: minutes.promises.first().cloned(),
                     at: Some(minutes.date.to_string()),
+                    // 議事・取引名を含むので、担当と管理者だけ
+                    audience: FlowAudience::Owner,
                 });
             }
 

@@ -836,13 +836,14 @@ pub fn usable_mtg_events(events: &[Value], today: NaiveDate) -> Vec<(NaiveDate, 
 
 /// 議事・電話の要約の文は、応募者の名前や連絡先の入ることがある。**下書きに貼る前に必ず通す**。
 ///
-/// - 電話・メール・生年月日・敬称つきの名前は案件管理と同じ伏せ方（`mask_personal_details`）。
-/// - 残った名前（敬称つき・「応募者（〇〇・28歳）」のかっこの中・「候補者：〇〇」・応募の話の中の名前）と
+/// - 名前（敬称つき・「応募者（〇〇・28歳）」のかっこの中・「候補者：〇〇」・応募の話の中の名前）と
 ///   会議番号・パスコードは、MTG の前の知らせと同じ伏せ方（`mask_meeting_names`、ADR-048）。
+/// - そのあと、電話・メール・生年月日・敬称つきの名前を案件管理と同じ伏せ方（`mask_personal_details`）で伏せる。
 /// - 長すぎる文は切って、切ったことが分かるようにする。
 pub fn mask_quote(text: &str, max_chars: usize) -> String {
-    let masked = crate::handlers::job_copy_live::applicant_reasons::mask_personal_details(text);
-    let masked = crate::handlers::job_copy_live::mask_meeting_names(&masked);
+    // 会議番号を先に伏せる（電話番号の伏せ方が先に番号の一部を書き換えると、残りの桁が残るため）
+    let masked = crate::handlers::job_copy_live::mask_meeting_names(text);
+    let masked = crate::handlers::job_copy_live::applicant_reasons::mask_personal_details(&masked);
     let masked = masked.trim();
     if masked.chars().count() <= max_chars {
         return masked.to_string();
