@@ -8,7 +8,8 @@
 //!
 //! ## だれに見せるか
 //! 本人のユニット長と管理者だけ。ユニット長は担当の対応表 (3-2) でユニットごとに 1 人を確かめ、
-//! 「やること」もユニットごとに 1 つ出る。メンバーは設定 `one_on_one_units` で持つ。
+//! 「やること」もユニットごとに 1 つ出る。メンバーは、管理者が確かめた所属 (`units::load`) から読む。
+//! 確かめ直しが要る人 (チームが変わったなど) は、直すまで 1 枚も作らず、人数だけを出す (D106)。
 //! 見せる直前に、今の役割でそのユニットのユニット長かを確かめる (`access`)。
 //!
 //! ## AI のまとめ (`FLOW_ONE_ON_ONE_AI`。既定は off)
@@ -22,7 +23,6 @@ use std::time::Duration as StdDuration;
 use chrono::{Duration, NaiveDate};
 use serde_json::{json, Value};
 
-use super::settings::SettingSpec;
 use super::switch::{FlowSwitchMode, Switch};
 use super::*;
 use crate::crm::talk_review::checks;
@@ -30,9 +30,9 @@ use crate::crm::talk_review::judge::MiniMaxJudge;
 use crate::crm::talk_review::lang::find_foreign;
 use crate::crm::talk_review::routes::judged_calls_of;
 use crate::crm::talk_review::store::{blocking, ReviewRow};
-use crate::flow::detect::{jst, parse_hubspot_time, unit_of_key, OwnerInfo};
+use crate::flow::detect::{jst, parse_hubspot_time, unit_of_key};
 use crate::flow::read::{read_owners, ReadStats};
-use crate::flow::AssigneeSource;
+use crate::flow::{units, AssigneeSource};
 use crate::handlers::job_copy_live::applicant_reasons::mask_personal_details;
 use crate::hubspot::deep_link::{hubspot_portal_id, record_url};
 use crate::hubspot::RecordType;
@@ -55,55 +55,8 @@ const WON_STAGE: &str = "52017683";
 /// 1 週に読む商談の上限
 const MAX_MEETINGS: usize = 100;
 
-pub static UNITS: SettingSpec = SettingSpec {
-    key: "one_on_one_units",
-    label: "1on1 のユニットのメンバー（ユニットの名前は、担当の対応表のユニット長と同じにする）",
-    default: || json!([]),
-    check: |v| parse_units(v).map(drop),
-};
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Unit {
-    unit: String,
-    members: Vec<String>,
-}
-
 fn same(a: &str, b: &str) -> bool {
     !a.trim().is_empty() && a.trim().eq_ignore_ascii_case(b.trim())
-}
-
-/// `[{"unit": "…", "members": ["メール", …]}]`。同じ人は 1 つのユニットにだけ入れられる
-fn parse_units(v: &Value) -> Result<Vec<Unit>, String> {
-    let units: Vec<Unit> = serde_json::from_value(v.clone())
-        .map_err(|_| "[{\"unit\": 名前, \"members\": [メール]}] の形にしてください".to_string())?;
-    let mut seen = std::collections::BTreeSet::new();
-    let mut names = std::collections::BTreeSet::new();
-    for u in &units {
-        if u.unit.trim().is_empty() || !names.insert(u.unit.trim()) {
-            return Err("ユニットの名前が空か、重なっています".into());
-        }
-        for m in &u.members {
-            if !m.contains('@') {
-                return Err("メンバーはメールアドレスで入れてください".into());
-            }
-            if !seen.insert(m.trim().to_ascii_lowercase()) {
-                return Err("同じ人が 2 つのユニットに入っています".into());
-            }
-        }
-    }
-    Ok(units)
-}
-
-/// 保存された設定に入っているユニットの名前
-pub(crate) fn unit_names(json: &str) -> Vec<String> {
-    serde_json::from_str(json)
-        .ok()
-        .and_then(|v| parse_units(&v).ok())
-        .into_iter()
-        .flatten()
-        .map(|u| u.unit.trim().to_string())
-        .collect()
 }
 
 /// この「やること」の回の日から (前の週の初日, 見る週の初日, 回の日)。週は回の日の前の 7 日間
@@ -748,9 +701,6 @@ impl Drafter for OneOnOne {
     fn junctions(&self) -> &'static [&'static str] {
         &["J05b"]
     }
-    fn settings(&self) -> Vec<&'static SettingSpec> {
-        vec![&UNITS]
-    }
     fn build<'a>(
         &'a self,
         task: &'a FlowTask,
@@ -768,45 +718,46 @@ impl Drafter for OneOnOne {
                     ))
                 }
             };
-            let units = parse_units(&ctx.setting(&UNITS)).map_err(DraftError)?;
-            let emails: Vec<&String> = units
-                .iter()
-                .filter(|u| u.unit.trim() == unit)
-                .flat_map(|u| &u.members)
-                .collect();
-            if emails.is_empty() {
-                return Ok(nothing(&format!(
-                    "ユニット「{unit}」の人が、設定（one_on_one_units）に入っていないため、作っていません"
-                )));
-            }
-
             let hs = ctx.hubspot()?;
             let owners = read_owners(hs, &mut ReadStats::default()).await?;
+            let unread = || DraftError("ユニットの人の一覧を読めませんでした".into());
+            let audit = ctx.audit.clone().ok_or_else(unread)?;
+            let now = owners.clone();
+            let units = tokio::task::spawn_blocking(move || units::load(&audit, &now))
+                .await
+                .map_err(|_| unread())?
+                .map_err(|_| unread())?;
+            let emails = units.members(unit);
+            let rechecks = units.rechecks(unit);
+            let again = format!(
+                "確かめ直しが {rechecks} 人。チームが変わったなどのため、管理画面で確かめ直すまで作りません"
+            );
+            if emails.is_empty() {
+                return Ok(nothing(&if rechecks > 0 {
+                    again
+                } else {
+                    format!(
+                        "ユニット「{unit}」の人がまだ確かめられていないため、作っていません。管理画面の「ユニットの人」で確かめてください"
+                    )
+                }));
+            }
             let mut warnings: Vec<String> = Vec::new();
             let mut people: BTreeMap<(String, String), Material> = BTreeMap::new();
-            let mut missing = 0;
             for e in emails {
-                let hit = owners
-                    .iter()
-                    .find(|(_, o): &(&String, &OwnerInfo)| o.active && same(&o.email, e));
-                match hit {
-                    Some((id, o)) => {
-                        people.insert(
-                            (o.name.clone(), id.clone()),
-                            Material {
-                                owner_id: id.clone(),
-                                name: o.name.clone(),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    None => missing += 1,
+                // `units::load` が有効な担当者だけを返すので、ここでは必ず見つかる
+                if let Some((id, o)) = owners.iter().find(|(_, o)| o.active && same(&o.email, e)) {
+                    people.insert(
+                        (o.name.clone(), id.clone()),
+                        Material {
+                            owner_id: id.clone(),
+                            name: o.name.clone(),
+                            ..Default::default()
+                        },
+                    );
                 }
             }
-            if missing > 0 {
-                warnings.push(format!(
-                    "設定の {missing} 人は、HubSpot の有効な担当者に見つからないため、作っていません"
-                ));
+            if rechecks > 0 {
+                warnings.push(again);
             }
             let mut people: Vec<Material> = people.into_values().collect();
             let ids: Vec<String> = people.iter().map(|m| m.owner_id.clone()).collect();
@@ -937,6 +888,7 @@ mod tests {
             due_on: "2026-12-18".into(),
             overdue_days: 0,
             count: None,
+            carried_count: None,
             can_mark_done: true,
             hubspot_url: String::new(),
             app_url: None,
@@ -953,7 +905,9 @@ mod tests {
                 "/crm/v3/owners" => json!({"results": [
                     {"id": "11", "email": "a@example.com", "lastName": "架空", "firstName": "一郎"},
                     {"id": "12", "email": "b@example.com", "lastName": "架空", "firstName": "二郎"},
-                    {"id": "13", "email": "c@example.com", "lastName": "別班", "firstName": "三郎"}
+                    {"id": "13", "email": "c@example.com", "lastName": "別班", "firstName": "三郎"},
+                    {"id": "14", "email": "moved@example.com", "lastName": "異動", "firstName": "四郎",
+                     "teams": [{"id": "1", "name": "今のチーム"}]}
                 ]}),
                 "/crm/v3/objects/deals/search" if body.contains(WON_STAGE) => {
                     assert!(body.contains(&format!("\"properties\":[\"hs_v2_date_entered_{WON_STAGE}\"]")), "{body}");
@@ -1016,17 +970,28 @@ mod tests {
         (Arc::new(c), calls)
     }
 
-    fn ctx(hs: Arc<HubSpotClient>) -> DraftCtx {
-        let mut c = DraftCtx::for_test(Some(hs), None);
-        c.stored_settings = Arc::new(BTreeMap::from([(
-            UNITS.key.to_string(),
-            json!([
-                {"unit": "第1",
-                 "members": ["b@example.com", "a@example.com", "gone@example.com"]},
-                {"unit": "第2", "members": ["c@example.com"]}
-            ]),
-        )]));
-        c
+    /// 確かめた所属の入った監査 DB。`moved` は確かめた後にチームが変わった人
+    async fn ctx(hs: Arc<HubSpotClient>) -> DraftCtx {
+        let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+        let m = |email: &str, unit: &str, teams: Value| json!({"email": email, "unit": unit, "teams": teams});
+        conn.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO flow_settings (key, value, updated_by, updated_at) VALUES (?1, ?2, 'x', 't')",
+                [
+                    units::KEY,
+                    &json!([
+                        m("b@example.com", "第1", json!([])),
+                        m("a@example.com", "第1", json!([])),
+                        m("gone@example.com", "第1", json!([])),
+                        m("moved@example.com", "第1", json!(["前のチーム"])),
+                        m("c@example.com", "第2", json!([]))
+                    ])
+                    .to_string(),
+                ],
+            )
+            .unwrap();
+        DraftCtx::for_test(Some(hs), Some(audit))
     }
 
     #[tokio::test]
@@ -1034,24 +999,27 @@ mod tests {
         let (hs, calls) = hubspot().await;
         // 候補・fallback に回った分では、1 人分も作らず HubSpot も読まない
         for s in [AssigneeSource::Candidate, AssigneeSource::Fallback] {
-            let d = DRAFTER.build(&task(s), &ctx(hs.clone())).await.unwrap();
+            let d = DRAFTER
+                .build(&task(s), &ctx(hs.clone()).await)
+                .await
+                .unwrap();
             assert_eq!(d.len(), 1);
             assert!(d[0].body_text.is_none());
         }
         assert!(calls.lock().unwrap().is_empty());
 
         let d = DRAFTER
-            .build(&task(AssigneeSource::Confirmed), &ctx(hs))
+            .build(&task(AssigneeSource::Confirmed), &ctx(hs).await)
             .await
             .unwrap();
         let ids: Vec<&str> = d.iter().map(|d| d.id.as_str()).collect();
         assert_eq!(ids, ["unit", "person_11", "person_12"]);
         assert!(d.iter().all(|d| d.audience == FlowAudience::Owner));
         let all = d[0].warnings.join("\n");
-        assert!(all.contains("設定の 1 人"), "{all}");
+        assert!(all.contains("確かめ直しが 2 人"), "{all}");
         assert!(all.contains("まだこのアプリから読めません"), "{all}");
-        assert!(all.contains("判定を読めませんでした"), "{all}");
         let one = d[1].body_text.as_deref().unwrap();
+        assert!(one.contains("この週に判定した電話がありません"), "{one}");
         // 数は推測しない。商談メモは見る週のものだけ
         assert!(one.contains("材料が無いため"), "{one}");
         assert!(
@@ -1078,7 +1046,7 @@ mod tests {
             two.contains("この週の商談メモが無いため、比べていません"),
             "{two}"
         );
-        assert!(!format!("{d:?}").contains("別班"));
+        assert!(!format!("{d:?}").contains("別班") && !format!("{d:?}").contains("異動"));
     }
 
     #[test]
@@ -1163,20 +1131,12 @@ mod tests {
     }
 
     #[test]
-    fn 週の範囲と_設定の形と_aiの答えの確かめ() {
+    fn 週の範囲と_aiの答えの確かめ() {
         let d = |s: &str| s.parse::<NaiveDate>().unwrap();
         assert_eq!(
             window(KEY).unwrap(),
             (d("2026-12-04"), d("2026-12-11"), d("2026-12-18"))
         );
-        assert!(parse_units(&json!([])).is_ok());
-        assert!(parse_units(&json!([{"unit": " ", "members": []}])).is_err());
-        assert!(parse_units(&json!([
-            {"unit": "a", "members": ["x@example.com"]},
-            {"unit": "b", "members": ["X@example.com"]}
-        ]))
-        .is_err());
-        assert_eq!(unit_names(r#"[{"unit": "第1", "members": []}]"#), ["第1"]);
         let got = accept(
             &json!({"topics": ["架電が 120 件に増えた理由を聞く", "150 件を目標にする", "请确认日期", ""]}),
             "架電: 前の週 100、この週 120",

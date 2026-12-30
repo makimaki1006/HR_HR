@@ -62,6 +62,7 @@ pub(crate) fn task(deal: &str) -> FlowTask {
         due_on: "2026-12-16".into(),
         overdue_days: 0,
         count: None,
+        carried_count: None,
         can_mark_done: false,
         hubspot_url: String::new(),
         app_url: None,
@@ -804,6 +805,221 @@ async fn 記録は人が入れて直せて消せる_変えた跡が残る() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn 行が消えた後でも案件の記録を開いて直せ_直した人と前の値と残った会議が出る() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    // 「やること」が 1 つも無い。入れるのは管理者 (行が無いので、行の担当では通らない)
+    e.flow.set_tasks_for_test(vec![]);
+    let (a, b) = (e.login(ADMIN).await, e.login(BYSTANDER).await);
+    let uri = format!("/api/flow/records/{DEAL}");
+    let put = |kind: &'static str, v: String, base: &'static str| {
+        let (e, a, uri) = (&e, &a, format!("{uri}/{kind}"));
+        async move {
+            let body = json!({"value": v, "base": base});
+            let (s, r) = e.send("PUT", &uri, Some(a), true, body).await;
+            assert_eq!(s, StatusCode::OK, "{r}");
+        }
+    };
+    e.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO accounts (id, email, first_seen_at) VALUES ('acc-1', ?1, '')",
+            [ADMIN],
+        )
+        .unwrap();
+    put("first_mtg_at", "2099-12-20T14:00".into(), "").await;
+    put("first_mtg_date", "2099-12-20".into(), "").await;
+    // 日時を変えると、記録済みの予定日も合う (J19 などの日付の元)
+    put(
+        "first_mtg_at",
+        "2099-12-22T10:30".into(),
+        "2099-12-20T14:00",
+    )
+    .await;
+    {
+        let c = e.conn.lock().unwrap();
+        // 前の日時の会議 (別の行から作った)・ほかの取引の会議・できなかった会議
+        for (task, id, state) in [
+            ("J17b:7001:2099-12-01", "zoom@2099-12-20T14:00", "done"),
+            ("J19:7001:2099-12-02", "zoom@2099-12-22T10:30", "done"),
+            ("J19:7001:2099-12-02", "zoom@2099-12-21T09:00", "failed"),
+            ("J19:7002:2099-12-02", "zoom@2099-12-23T09:00", "done"),
+        ] {
+            c.execute(
+                "INSERT INTO flow_actions VALUES (?1, ?2, 'first_meeting', ?3, ?4, 'c', ?5, '', '', 'https://example.com/m', 'send', '', '', '', '')",
+                rusqlite::params![format!("{task}|{id}"), task, id, state, ADMIN],
+            )
+            .unwrap();
+        }
+        // 番号で入った行は、アカウントのメールで出す
+        c.execute(
+            "UPDATE activity_logs SET account_id = 'acc-1' WHERE account_id = ?1",
+            [ADMIN],
+        )
+        .unwrap();
+        // 跡だけ残り、実際には書けなかった分
+        c.execute(
+            "INSERT INTO activity_logs (id, account_id, at, event_type, target_type, target_id, meta) \
+             VALUES ('x', 'other', '9999', 'flow_record', 'deal', '7001', ?1)",
+            [json!({"kind": "first_mtg_date", "sub_id": "", "before": "2099-12-20", "after": "2099-12-31"}).to_string()],
+        )
+        .unwrap();
+    }
+
+    let (s, d) = e.send("GET", &uri, Some(&a), false, Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    let value = |kind: &str| {
+        let list = d["records"].as_array().unwrap();
+        list.iter().find(|r| r["kind"] == kind).unwrap()["value"].clone()
+    };
+    assert_eq!(value("first_mtg_at"), "2099-12-22T10:30");
+    assert_eq!(value("first_mtg_date"), "2099-12-22");
+    let trail: Vec<String> = d["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            assert_eq!(c["by"], ADMIN);
+            let t = |k: &str| c[k].as_str().unwrap().to_string();
+            format!("{} {}>{}", t("kind"), t("before"), t("after"))
+        })
+        .collect();
+    assert_eq!(
+        trail,
+        [
+            "first_mtg_date 2099-12-20>2099-12-22",
+            "first_mtg_at 2099-12-20T14:00>2099-12-22T10:30",
+            "first_mtg_date >2099-12-20",
+            "first_mtg_at >2099-12-20T14:00",
+        ]
+    );
+    let starts: Vec<(&str, bool)> = d["meetings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["start"].as_str().unwrap(), m["current"] == true))
+        .collect();
+    assert_eq!(
+        starts,
+        [("2099-12-22T10:30", true), ("2099-12-20T14:00", false)]
+    );
+    assert_eq!(
+        d["problems"],
+        json!(["前の会議が残っています（2099-12-20 14:00）。要らなければ Zoom で消してください"])
+    );
+    // 記録の種類は全部並ぶ
+    assert_eq!(d["kinds"].as_array().unwrap().len(), records::kinds().len());
+
+    // 担当でないテスターには、何も見せない。無い取引・番号でないものも断る
+    let (s, r) = e.send("GET", &uri, Some(&b), false, Value::Null).await;
+    assert_eq!(
+        (s, &r["code"]),
+        (StatusCode::FORBIDDEN, &json!("owner_only"))
+    );
+    assert!(!r.to_string().contains("2099"));
+    for (id, want) in [
+        ("7999", StatusCode::NOT_FOUND),
+        ("abc", StatusCode::BAD_REQUEST),
+    ] {
+        let uri = format!("/api/flow/records/{id}");
+        let (s, _) = e.send("GET", &uri, Some(&a), false, Value::Null).await;
+        assert_eq!(s, want);
+    }
+    // 読めないときは「記録なし」と言わない
+    e.conn
+        .lock()
+        .unwrap()
+        .execute("DROP TABLE flow_records", [])
+        .unwrap();
+    let (s, _) = e.send("GET", &uri, Some(&a), false, Value::Null).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 同時に同じ値へ直したら_跡には書けた人だけが出る() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    let a = e.login(ADMIN).await;
+    let who = |n: &str| Who {
+        email: format!("{n}@example.com"),
+        account_id: format!("{n}@example.com"),
+        ..Default::default()
+    };
+    let save = |v: &'static str, base: &'static str, n: &'static str| {
+        let (audit, who) = (e.audit.clone(), who(n));
+        async move { records::save(&audit, DEAL, "first_mtg_date", "", v, Some(base), &who).await }
+    };
+    save("2099-12-20", "", "first").await.unwrap();
+    // late が跡を残してから書くまでの間に、first が同じ値へ直し終えた
+    e.conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            r#"CREATE TRIGGER race AFTER INSERT ON activity_logs WHEN NEW.account_id = 'late@example.com'
+               BEGIN
+                 INSERT INTO activity_logs (id, account_id, at, event_type, target_type, target_id, meta)
+                 VALUES ('race', 'first@example.com', NEW.at, 'flow_record', 'deal', NEW.target_id,
+                   '{"kind":"first_mtg_date","sub_id":"","before":"2099-12-20","after":"2099-12-22"}');
+                 UPDATE activity_logs SET at = '9999' WHERE id = NEW.id;
+                 UPDATE flow_records SET value = '2099-12-22', by_email = 'first@example.com';
+               END;"#,
+        )
+        .unwrap();
+    assert_eq!(
+        save("2099-12-22", "2099-12-20", "late").await,
+        Err(SaveError::Conflict)
+    );
+    let uri = format!("/api/flow/records/{DEAL}");
+    let (_, d) = e.send("GET", &uri, Some(&a), false, Value::Null).await;
+    assert_eq!(d["records"][0]["by"], "first@example.com");
+    let by: Vec<&str> = d["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["by"].as_str().unwrap())
+        .collect();
+    assert_eq!(by, ["first@example.com", "first@example.com"], "{d}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 先に直した人の予定日の合わせは_後の人の日時を戻さない() {
+    let (audit, _conn) = start_sqlite_audit().await;
+    let who = Who::default();
+    for (kind, v) in [
+        ("first_mtg_date", "2099-12-20"),
+        ("first_mtg_at", "2099-12-23T10:00"),
+    ] {
+        records::save(&audit, DEAL, kind, "", v, None, &who)
+            .await
+            .unwrap();
+    }
+    let day = || async {
+        records::of_deal(&audit, DEAL).await.unwrap()[1]
+            .value
+            .clone()
+    };
+    let sync = super::drafts::routes::sync_first_mtg_date;
+    sync(&audit, DEAL, "2099-12-22T10:00", &who).await.unwrap();
+    assert_eq!(day().await, "2099-12-20");
+    sync(&audit, DEAL, "2099-12-23T10:00", &who).await.unwrap();
+    assert_eq!(day().await, "2099-12-23");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 担当でない人の下書きの応答には記録の値と入れた人が入らない() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    let (t, b) = (e.login(TESTER).await, e.login(BYSTANDER).await);
+    let uri = format!("/api/flow/records/{DEAL}/first_mtg_date");
+    let body = json!({"value": "2026-12-16"});
+    let (s, _) = e.send("PUT", &uri, Some(&t), true, body).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(e.draft(&t, true).await["records"][0]["by"], TESTER);
+    assert_eq!(e.draft(&b, false).await["records"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn 記録の形が違えば断る() {
     let (audit, _conn) = start_sqlite_audit().await;
     let who = Who {
@@ -817,6 +1033,21 @@ async fn 記録の形が違えば断る() {
         ("7001", "prepublish_ok", "", "2026-12-16"),
         ("7001", "nothing", "", "2026-12-16"),
         ("abc", "first_mtg_date", "", "2026-12-16"),
+        ("7001", "first_mtg_at", "", "2026-12-16"),
+        ("7001", "first_mtg_at", "", "2026-12-16T25:00"),
+        ("7001", "cancel_approval", "", "承認した"),
+        (
+            "7001",
+            "cancel_approval",
+            "",
+            r#"{"approver":"架空","approved_on":"2026-12-16","reason":" "}"#,
+        ),
+        (
+            "7001",
+            "cancel_approval",
+            "",
+            r#"{"approver":"架空","approved_on":"9999-12-31","reason":"先の日付"}"#,
+        ),
     ] {
         let r = records::save(&audit, deal, kind, sub, value, None, &who).await;
         assert!(
@@ -873,6 +1104,7 @@ fn 記録を日付の元にした決まりが始まり_記録とステージで�
         portal_id: "1234",
         done: &done,
         default_lookback_days: cfg.lookback_days,
+        go_live: cfg.go_live_date,
     };
     let run = |stage: &str, date: Option<&str>| -> Vec<(String, String)> {
         let mut recs = vec![FlowRecord {
@@ -912,6 +1144,11 @@ fn 記録を日付の元にした決まりが始まり_記録とステージで�
     assert_eq!(
         run("52016153", Some("2026-12-15")),
         one("J19b", "2026-12-16")
+    );
+    // 予定日を直せば、始まりも新しい日に合う
+    assert_eq!(
+        run("52016153", Some("2026-12-14")),
+        one("J19b", "2026-12-15")
     );
     // まだ来ていない予定日なら、どちらも出ない
     assert!(run("52016153", Some("2026-12-18")).is_empty());

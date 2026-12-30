@@ -31,6 +31,8 @@ const CHECK_PATH: &str = "/app/listing-check";
 const READ: &str = "@read";
 /// 記録 (`seen`) の `{媒体}@down` の中で、全社で止まったと知らせた日の鍵。
 const DOWN: &str = "@down";
+/// 週 1 回だけ並べる項目の間 (日)。
+const WEEK: i64 = 7;
 pub(super) const REMINDER_PATH: &str = "/app/mtg-reminder?owner=all&days=1";
 
 pub(super) fn md(d: NaiveDate) -> String {
@@ -43,7 +45,7 @@ fn md_week(d: NaiveDate) -> String {
 
 /// 記録から来た文字を、Slack の飾り・呼び出し・リンクとして働かない形にして、長さを切る。
 /// (`@here`・`#general` は、枠の `verbatim` で読み替えを止める)
-fn safe(text: &str, max: usize) -> String {
+pub(super) fn safe(text: &str, max: usize) -> String {
     let mut t: String = text
         .chars()
         .map(|c| match c {
@@ -62,7 +64,7 @@ fn safe(text: &str, max: usize) -> String {
     }
     slack_bot::escape(&t)
 }
-fn escape(text: &str) -> String {
+pub(super) fn escape(text: &str) -> String {
     safe(text, NAME_CHARS)
 }
 
@@ -81,7 +83,7 @@ fn plain_line(text: &str) -> String {
 }
 
 /// リンク。`url` が `/` で始まれば、送るときにアプリの URL を足す ([`compose`])。
-fn link(url: &str, label: &str) -> String {
+pub(super) fn link(url: &str, label: &str) -> String {
     format!("<{}|{}>", slack_bot::escape(url), escape(label))
 }
 
@@ -187,7 +189,32 @@ pub(super) fn compose(
                 rest,
                 uncertain,
                 path,
+                weekly,
             } => {
+                // 週 1 回だけの項目は、前に並べた日から 7 日たつまで出さない。無くなったら忘れ、次に出たときは初めてとする。
+                let mut items = items.clone();
+                if *kind == Kind::Watch {
+                    let last = before.seen.get(kind.key());
+                    let at = |k: &String| last.and_then(|l| l.get(k));
+                    // 見られなかったものがある日は、消えたのか見えないだけか分からないので、前の日付を残す
+                    let mut keep = if gaps.is_empty() {
+                        BTreeMap::new()
+                    } else {
+                        last.cloned().unwrap_or_default()
+                    };
+                    for (k, line) in weekly {
+                        let quiet = at(k)
+                            .and_then(|d| d.parse::<NaiveDate>().ok())
+                            .is_some_and(|d| (day - d).num_days() < WEEK);
+                        if !quiet {
+                            items.push(line.clone());
+                        }
+                        let on = at(k).filter(|_| quiet).cloned();
+                        keep.insert(k.clone(), on.unwrap_or_else(|| day.to_string()));
+                    }
+                    seen.insert(kind.key().into(), keep);
+                }
+                let items = &items;
                 if items.is_empty() && rest.is_empty() && notes.is_empty() && !uncertain {
                     continue;
                 }

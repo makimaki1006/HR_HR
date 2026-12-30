@@ -31,6 +31,25 @@ struct Fake {
     big_wider_than: Option<i64>,
     /// Search の本文にこの文字があれば、total をこの数にする (担当ごとの件数)
     totals: Vec<(String, u64)>,
+    /// 項目の一覧から外す項目 (HubSpot に無い項目)
+    missing_props: Vec<String>,
+}
+
+/// 偽の HubSpot の項目の一覧: 決まりの表が使う項目全部 (`missing` を除く)
+fn properties_json(object: super::rules::ObjectKind, missing: &[String]) -> Value {
+    let (rules, _) = resolve(&config(), &real_like());
+    let mut names: std::collections::BTreeSet<String> = rules
+        .iter()
+        .filter(|r| r.rule.object == object)
+        .flat_map(|r| r.properties())
+        .collect();
+    names.insert(super::rules::CURRENT_STAGE_ENTERED.into());
+    names.insert(object.created_property().into());
+    json!({ "results": names
+        .into_iter()
+        .filter(|n| !missing.contains(n))
+        .map(|n| json!({ "name": n }))
+        .collect::<Vec<_>>() })
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -79,6 +98,12 @@ async fn fake(State(st): State<Shared>, req: Request<Body>) -> Response {
     let v = match path.as_str() {
         "/crm/v3/pipelines/deals" => pipelines_json(&defs.deals),
         "/crm/v3/pipelines/0-421" => pipelines_json(&defs.applicants),
+        "/crm/v3/properties/deals" => {
+            properties_json(super::rules::ObjectKind::Deal, &f.missing_props)
+        }
+        "/crm/v3/properties/0-421" => {
+            properties_json(super::rules::ObjectKind::Applicant, &f.missing_props)
+        }
         "/crm/v3/owners" | "/crm/v3/owners/" => {
             if req_archived(&body) {
                 json!({"results": []})
@@ -160,8 +185,16 @@ fn searches(st: &Shared) -> usize {
 /// 役割の対応を入れた設定で周回する状態
 async fn flow_with_config() -> Arc<FlowState> {
     let flow = Arc::new(FlowState::new(true));
+    // HR_HR 側の記録を使う決まり (J17b・J20b) は監査 DB の無いこの試験では判定できないので止める
+    // (記録を使う決まりは「周回はhr_hr側の記録を日付の元に使い…」の試験で見る)
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        if matches!(r.id.as_str(), "J17b" | "J20b") {
+            r.enabled = false;
+        }
+    }
     flow.set_settings(StoredSettings {
-        config: Some(config()),
+        config: Some(cfg),
         ..Default::default()
     })
     .await;
@@ -171,14 +204,14 @@ async fn flow_with_config() -> Arc<FlowState> {
 fn aomi(id: &str, entered: &str) -> Value {
     json!({"id": id, "properties": {
         "dealname": format!("架空取引{id}"), "pipeline": "21724969", "dealstage": "52035891",
-        "hs_v2_date_entered_52035891": entered
+        "hs_v2_date_entered_current_stage": entered
     }})
 }
 
 fn bpo_apo(id: &str) -> Value {
     json!({"id": id, "properties": {
         "dealname": format!("架空取引{id}"), "pipeline": "753186575", "dealstage": "1095457875",
-        "hs_v2_date_entered_1095457875": "2026-12-15T03:00:00Z",
+        "hs_v2_date_entered_current_stage": "2026-12-15T03:00:00Z",
         "hubspot_owner_id": "101", "bpo_26": "101"
     }})
 }
@@ -255,8 +288,8 @@ async fn 周回1回のsearchの回数を数える() {
             .all(|n| *n <= super::worker::CYCLE_SEARCH_BUDGET),
         "{per_cycle:?}"
     );
-    // 1 周目は定義 2 回 + 担当者 2 回。担当者は 30 分ごとに読み直す
-    assert_eq!(others[0], 4);
+    // 1 周目は定義 2 回 + 項目の一覧 2 回 + 担当者 2 回。担当者は 30 分ごとに読み直す
+    assert_eq!(others[0], 6);
     assert_eq!(others[2], 2);
     assert_eq!(others[1], 0);
     // 60 分おきの決まり (J03・J11・J25) は別々の周回に分かれる: 2 時間目からは、どの周回も 30 回の山にならない
@@ -346,7 +379,8 @@ async fn 担当ごとの件数はsearchのtotalで数えて残りの枠で順に
     }});
     let (client, st) = start_fake(Fake {
         results: vec![("\"101\"".into(), owner_deal)],
-        totals: vec![("\"101\"".into(), 1234)],
+        // 預かり (J03) の 1,000 件より少ない
+        totals: vec![("\"101\"".into(), 234)],
         ..Default::default()
     })
     .await;
@@ -364,7 +398,7 @@ async fn 担当ごとの件数はsearchのtotalで数えて残りの枠で順に
     }
     let task = found.expect("J04 が出ない");
     assert_eq!(task.key, "J04:owner:101");
-    assert_eq!(task.count, Some(1234));
+    assert_eq!(task.count, Some(234));
     assert_eq!(task.assignee_email.as_deref(), Some("fs1@example.com"));
     // 記録は担当者 1 人につき 1 件だけ読む (limit 1)
     let bodies: Vec<String> = st
@@ -488,7 +522,7 @@ async fn 読み取りに失敗した決まりは前の結果を残しstaleとpro
 }
 
 #[tokio::test]
-async fn 最初の周回で読めない決まりがあればas_ofを空にし_番号を出さない() {
+async fn 最初の周回で読めない決まりがあっても_ほかの結果とas_ofを出し_番号を出さない() {
     let (client, st) = start_fake(Fake {
         results: vec![("1095457875".into(), bpo_apo("60"))],
         fail: Some("52035891".into()),
@@ -498,8 +532,8 @@ async fn 最初の周回で読めない決まりがあればas_ofを空にし_�
     let flow = flow_with_config().await;
     flow.run_cycle(&client, None, at(NOW), "1234").await;
     let r = flow.response(at(NOW), |_| true);
-    // 「0 件」と読ませない: as_of は空、stale
-    assert_eq!(r.as_of, "");
+    // 1 つ読めなくても、ほかの決まりの結果と as_of は出す (読めなかったことは stale と problems で出す)
+    assert!(!r.as_of.is_empty());
     assert!(r.stale);
     assert!(r.problems.iter().any(
         |p| p.contains("「申込書を作って送る」") && p.contains("まだ一度も判定できていません")
@@ -521,6 +555,30 @@ async fn 最初の周回で読めない決まりがあればas_ofを空にし_�
     let r = flow.response(later, |_| true);
     assert!(!r.as_of.is_empty());
     assert!(!r.stale, "{:?}", r.problems);
+}
+
+#[tokio::test]
+async fn 最初の周回で全部の決まりが読めなければas_ofを空にし_読めていない数を出す() {
+    let (client, st) = start_fake(Fake {
+        results: vec![("1095457875".into(), bpo_apo("60"))],
+        // Search はどれも filterGroups を持つので、全部 500 にする
+        fail: Some("filterGroups".into()),
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |_| true);
+    // 1 つも読めていないうちは、「0 件」と読ませない
+    assert!(r.as_of.is_empty(), "{:?}", r.problems);
+    assert!(r.unread_rules > 0);
+    // 1 つでも読めれば as_of を出し、読めていない数も減る
+    st.lock().unwrap().fail = None;
+    let later = at("2026-12-16T10:15:00+09:00");
+    flow.run_cycle(&client, None, later, "1234").await;
+    let r = flow.response(later, |_| true);
+    assert!(!r.as_of.is_empty());
+    assert_eq!(r.unread_rules, 0, "{:?}", r.problems);
 }
 
 #[tokio::test]
@@ -825,7 +883,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 27);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 30);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(
@@ -1268,4 +1326,70 @@ async fn 議事の約束の元を取り直すのは営業日の朝1回_失敗し
             ("2026-12-19T14:00:00+09:00", min(5), false, false),
         ],
     );
+}
+
+#[tokio::test]
+async fn 使う項目が無い決まりは検索に入れず_ほかの結果とas_ofを出す() {
+    let (client, st) = start_fake(Fake {
+        results: vec![("1095457875".into(), bpo_apo("60"))],
+        missing_props: vec!["risuto_kadennbi".into()],
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |_| true);
+    // 止めた決まりの項目は検索に入らない (入れると検索ごと断られる)
+    let bodies: Vec<String> = st
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(_, p, _)| p.ends_with("/search"))
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert!(!bodies.is_empty());
+    assert!(
+        bodies.iter().all(|b| !b.contains("risuto_kadennbi")),
+        "無い項目を検索に入れた"
+    );
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("「失注から期間を空けて架電に戻す」")
+                && p.contains("項目が無いため判定できません")),
+        "{:?}",
+        r.problems
+    );
+    // ほかの決まりの結果と as_of は出す
+    assert!(!r.as_of.is_empty(), "{:?}", r.problems);
+    assert!(r.tasks.iter().any(|t| t.junction == "J06"));
+}
+
+#[tokio::test]
+async fn 応募に今のステージに入った日が無ければ作成日で検索する() {
+    let (client, st) = start_fake(Fake {
+        missing_props: vec![super::rules::CURRENT_STAGE_ENTERED.into()],
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |_| true);
+    let app_bodies: Vec<String> = st
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(_, p, _)| p.contains("0-421") && p.ends_with("/search"))
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert!(!app_bodies.is_empty(), "応募を読んでいない");
+    assert!(app_bodies
+        .iter()
+        .all(|b| !b.contains(super::rules::CURRENT_STAGE_ENTERED) && b.contains("hs_createdate")));
+    assert!(r
+        .problems
+        .iter()
+        .any(|p| p.contains("「応募の一次対応」") && p.contains("作成日から数えています")));
 }

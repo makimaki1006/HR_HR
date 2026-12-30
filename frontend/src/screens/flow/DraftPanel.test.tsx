@@ -25,6 +25,7 @@ const task: FlowTask = {
   due_on: "2026-12-16",
   overdue_days: 0,
   count: null,
+  carried_count: null,
   can_mark_done: false,
   hubspot_url: "",
   app_url: null,

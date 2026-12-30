@@ -267,7 +267,9 @@ gzip -c data/hellowork.db > data/hellowork.db.gz (1.6GB → ~297MB)
    ↓
 gh release upload db-v2.0 data/hellowork.db.gz --clobber --repo makimaki1006/HR_HR
    ↓
-Render Manual Deploy (Dockerfile 内 download_db.sh が GitHub Release から取得)
+Dockerfile の DB_VERSION を変えて main に入れる (変えないと、前の DB がキャッシュから入る)
+   ↓
+Render のデプロイ (Dockerfile 内 download_db.sh が GitHub Release から取得)
 ```
 
 ### 6.2 Python 事前計算 実行順序

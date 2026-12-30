@@ -70,7 +70,7 @@ fn 決まりの表と議事の約束の番号が重ならない() {
     assert!(!ids.contains(external::JUNCTION));
 }
 
-/// 議事の約束の番号には約束の下書きだけ、ほかの行には約束の下書きを出さない。
+/// 議事の約束の番号には、約束の下書きと、同じ議事から作るまとめのメール (顧客あて) だけ。ほかの行には約束の下書きを出さない。
 /// 同じ番号を 2 つの意味で使うと、別の「やること」の下書きが付く (`J20b` で起きた)
 #[test]
 fn 議事の約束の番号をほかの意味で使わない() {
@@ -78,10 +78,65 @@ fn 議事の約束の番号をほかの意味で使わない() {
         .map(|d| d.id())
         .collect();
     let promise = &drafts::mtg_promise::DRAFTER;
-    assert_eq!(on_promise, [promise.id()]);
+    assert_eq!(
+        on_promise,
+        [drafts::mtg_summary::DRAFTER.id(), promise.id()]
+    );
     assert_eq!(promise.junctions(), [external::JUNCTION]);
     // 掲載前の確認の番号 (D97)。決まりの表に入る前でも、約束には使わない
     assert_ne!(external::JUNCTION, "J20b");
+}
+
+/// 部品が出す所 (決まりID) が、全部、決まりの表か議事の約束 (`external`) にある。
+/// 決まりの表にまだ行の無い番号は、ここに理由と一緒に書く (黙って画面に出ない部品を作らない)
+#[test]
+fn 部品が使う番号は全部_決まりの表か議事の約束にある() {
+    // 決まりの行をまだ足していない番号 (2 本目の PR で決まりの表に足す)
+    const PENDING: &[&str] = &["J06c", "J08b", "J10c", "J14b", "J22b", "J22c", "J22d"];
+    // 試験用の見本の部品
+    const SAMPLE: &str = "TEST1";
+    let rules = FlowConfig::default_rules();
+    let mut known: BTreeSet<&str> = rules.rules.iter().map(|r| r.id.as_str()).collect();
+    known.insert(external::JUNCTION);
+    let mut missing = Vec::new();
+    for d in drafts::all() {
+        for j in d.junctions() {
+            if !known.contains(j) && !PENDING.contains(j) && *j != SAMPLE {
+                missing.push(format!("{} → {j}", d.id()));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "決まりの表に無い番号: {missing:?}");
+    // 決まりの表に入った番号は、待ちの一覧から外す
+    for j in PENDING {
+        assert!(
+            !known.contains(j),
+            "{j} は決まりの表にあるので PENDING から外す"
+        );
+    }
+}
+
+/// 決まりの表と議事の約束の番号は、全部、画面の工程の分け方 (`flowModel.ts` の `JUNCTION_STAGE`) にある
+/// (無いと画面の「そのほか」に出る)
+#[test]
+fn 決まりの表の番号は全部_画面の工程の分け方にある() {
+    const MODEL: &str = include_str!("../../frontend/src/screens/flow/flowModel.ts");
+    let start = MODEL
+        .find("const JUNCTION_STAGE")
+        .expect("flowModel.ts に JUNCTION_STAGE がある");
+    let body = &MODEL[start..];
+    let body = &body[..body.find("};").expect("JUNCTION_STAGE の終わり")];
+    let missing: Vec<String> = FlowConfig::default_rules()
+        .rules
+        .iter()
+        .map(|r| r.id.clone())
+        .chain(std::iter::once(external::JUNCTION.to_string()))
+        .filter(|id| !body.contains(&format!("\n  {id}: \"")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "画面の工程の分け方に無い番号: {missing:?}"
+    );
 }
 
 /// 全部の部品の下書きを作っても、HubSpot に書かない。書く・送る案のスイッチは既定で off

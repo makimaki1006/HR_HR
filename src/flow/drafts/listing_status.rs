@@ -180,6 +180,15 @@ pub(crate) async fn read_listings(
     ctx: &DraftCtx,
     deal_id: &str,
 ) -> Result<(Vec<ListingRow>, bool), DraftError> {
+    let (rows, truncated, _) = read_listings_counted(ctx, deal_id).await?;
+    Ok((rows, truncated))
+}
+
+/// [`read_listings`] と、結び付いているのに HubSpot が返さなかった求人の数。
+pub(crate) async fn read_listings_counted(
+    ctx: &DraftCtx,
+    deal_id: &str,
+) -> Result<(Vec<ListingRow>, bool, usize), DraftError> {
     let hubspot = ctx.hubspot()?;
     let (refs, more) = hubspot.list_associations("deals", deal_id, LISTING).await?;
     let mut ids: Vec<String> = refs.into_iter().map(|r| r.id).collect();
@@ -188,7 +197,7 @@ pub(crate) async fn read_listings(
     let truncated = more || ids.len() > MAX_LISTINGS;
     ids.truncate(MAX_LISTINGS);
     if ids.is_empty() {
-        return Ok((Vec::new(), truncated));
+        return Ok((Vec::new(), truncated, 0));
     }
     let mut rows: Vec<ListingRow> = hubspot
         .batch_read(LISTING, &ids, &LISTING_PROPERTIES)
@@ -202,7 +211,8 @@ pub(crate) async fn read_listings(
         })
         .collect();
     rows.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok((rows, truncated))
+    let missing = ids.len().saturating_sub(rows.len());
+    Ok((rows, truncated, missing))
 }
 
 fn cell(row: &HashMap<String, Value>, key: &str) -> String {

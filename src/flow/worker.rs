@@ -20,8 +20,8 @@ use super::external::{self, ExternalPromise, PhoneRead, PromiseRead};
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
 use super::rules::{
-    parse_confirmed_roles, resolve, role_key, split_role_key, Aggregate, FlowConfig, Pipelines,
-    RecordSource, ResolvedRule, RuleKind, UNIT_LEAD,
+    check_properties, parse_confirmed_roles, resolve, split_role_key, Aggregate, FlowConfig,
+    ObjectProperties, Pipelines, RecordSource, ResolvedRule, RuleKind,
 };
 use super::{FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
@@ -56,8 +56,6 @@ const REPORTS_WAIT: Duration = Duration::from_secs(45);
 pub const SETTINGS_KEY: &str = "config";
 /// 担当の対応表 (3-2) が確かめた役割を入れる鍵 (JSON: 役割名 → メール)
 pub const ROLES_KEY: &str = "roles";
-/// 1on1 のユニットの設定 (下書きの設定 `one_on_one_units`)
-const UNITS_KEY: &str = "draft:one_on_one_units";
 
 /// `FLOW_ENABLED` が `1` / `true` / `on` / `yes` か
 /// `now` から見た経過時間 (時計が戻ったときは 0)。周回の時刻を引数で受けるので、試験でも同じに動く
@@ -91,8 +89,14 @@ pub struct StoredSettings {
     pub confirmed_roles: Option<BTreeMap<String, String>>,
     /// 鍵 `roles` があるが読めなかった (決まりの表の roles を使っている)
     pub roles_unreadable: bool,
-    /// 名前の分かっているユニット (1on1 の設定と、担当の対応表の候補から)
+    /// 名前の分かっているユニット (確かめた所属と、担当の対応表の候補から)
     pub units: BTreeSet<String>,
+    /// 確かめたユニットの所属 (鍵 `unit_members`)。使うときは `units::load` を通す
+    pub unit_members: Vec<super::units::Member>,
+    /// 所属を保存した時刻 (保存の前に、ほかの保存が入っていないかを見る印)
+    pub unit_members_version: String,
+    /// 鍵 `unit_members` があるが読めなかった
+    pub unit_members_unreadable: bool,
 }
 
 /// 決まり 1 つの最後に読めた記録
@@ -108,9 +112,9 @@ struct RuleRecords {
 /// 記録に添える注意 (集計が古いなど) も一緒に渡す
 pub type Fed = Result<(Vec<FlowRecord>, Vec<String>), String>;
 
-type Owners = Arc<HashMap<String, OwnerInfo>>;
+pub type Owners = Arc<HashMap<String, OwnerInfo>>;
 /// 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻)
-type OwnerCounts = HashMap<String, (Option<FlowRecord>, DateTime<FixedOffset>)>;
+type OwnerCounts = HashMap<String, (Vec<FlowRecord>, DateTime<FixedOffset>)>;
 
 /// 議事の約束の元 (取引の一覧とシート) を取り直してよい時 (日本時間。営業日だけ)
 const PROMISES_HOURS: std::ops::Range<u32> = 7..19;
@@ -142,6 +146,8 @@ struct Promises {
 #[derive(Default)]
 struct Inner {
     pipelines: Option<(DateTime<FixedOffset>, Pipelines)>,
+    /// HubSpot にある項目の名前 (定義と同じ間隔で読み直す)
+    properties: Option<(DateTime<FixedOffset>, ObjectProperties)>,
     owners: Option<(DateTime<FixedOffset>, Owners)>,
     records: HashMap<String, RuleRecords>,
     /// 範囲より前の件数 (決まりID → (件数, 数えた時刻))
@@ -154,9 +160,31 @@ struct Inner {
     owner_counts: HashMap<String, OwnerCounts>,
     /// 決まりの表が変わった (次の周回は全部読み直す)
     dirty: bool,
-    /// 全部の決まりを一度は読めた (それまでは応答の as_of を空にし、「0 件」と読ませない)
+    /// 全部の決まりを一度は読もうとした (それまでは応答の as_of を空にし、「0 件」と読ませない)
     ever_complete: bool,
+    /// 読もうとして読めなかった決まり (読めなくても、ほかの決まりの結果と as_of は出す)
+    attempted: HashSet<String>,
 }
+
+impl Snapshot {
+    /// 2 周回分より古い (まだ一度も回っていないときも)
+    pub fn is_old(&self, now: DateTime<FixedOffset>) -> bool {
+        self.as_of
+            .is_none_or(|at| (now - at).num_seconds() > 2 * self.cadence_minutes.max(1) as i64 * 60)
+    }
+
+    /// 担当者の一覧。読み直しの間隔の 2 倍より古ければ使わない (異動した人を前のユニットに入れないため)
+    pub fn fresh_owners(&self, now: DateTime<FixedOffset>) -> Option<Owners> {
+        self.owners
+            .as_ref()
+            .filter(|(at, _)| age(now, *at) <= 2 * OWNERS_TTL)
+            .map(|(_, o)| o.clone())
+    }
+}
+
+/// `problems` の文の決まった部分 (朝の知らせが、件数が足りないことを見分けるのに使う)
+pub const NEVER_JUDGED: &str = "まだ一度も判定できていません";
+pub const CUT_SHORT: &str = "読み取りの上限で途中までしか数えていません";
 
 /// 今の一覧 (応答に使う)
 #[derive(Debug, Clone, Default)]
@@ -175,6 +203,12 @@ pub struct Snapshot {
     pub deal_owners: HashMap<String, String>,
     /// 一覧を作った時刻
     pub made_at: Option<Instant>,
+    /// 動かし始める日 (応答で `carried` に分ける)
+    pub go_live: Option<chrono::NaiveDate>,
+    /// まだ一度も読めていない決まりの数
+    pub unread_rules: u32,
+    /// 担当者の一覧と、それを読んだ時刻 (まだ読めていなければ None)
+    pub owners: Option<(DateTime<FixedOffset>, Owners)>,
 }
 
 /// 見張り役の状態 (プロセスに 1 つ)
@@ -455,10 +489,7 @@ impl FlowState {
                 .flatten()?,
             None => self.settings(None).await,
         };
-        if s.unreadable || s.roles_unreadable {
-            return None;
-        }
-        Self::effective(&s).roles.remove(&role_key(UNIT_LEAD, unit))
+        super::units::leads_of(&s)?.remove(unit.trim())
     }
 
     /// 今のパイプライン定義 (保存の前の検査に使う)
@@ -569,6 +600,28 @@ impl FlowState {
                 }
             }
         }
+        // 項目の名前 (定義と同じ 6 時間おき)。読めなければ、項目があるかを確かめずに読む
+        if inner
+            .properties
+            .as_ref()
+            .is_none_or(|(at, _)| age(now, *at) >= PIPELINES_TTL)
+        {
+            match read::read_properties(client, &mut stats).await {
+                Ok(p) => inner.properties = Some((now, p)),
+                Err(e) => {
+                    tracing::warn!(
+                        error_kind = e.error_kind(),
+                        "flow: 項目の一覧を読めませんでした"
+                    );
+                    if inner.properties.is_none() {
+                        problems.push(
+                            "HubSpot の項目の一覧を読めないため、決まりが使う項目があるかを確かめずに読んでいます"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
         // 担当者 (30 分おき)
         if inner
             .owners
@@ -619,6 +672,15 @@ impl FlowState {
             }
         };
         problems.extend(resolve_problems);
+        // 使う項目が HubSpot に無い決まりだけを止める (無い項目を検索に入れると、検索ごと断られる)
+        let rules = match &inner.properties {
+            Some((_, props)) => {
+                let (r, p) = check_properties(rules, props);
+                problems.extend(p);
+                r
+            }
+            None => rules,
+        };
         let dirty = std::mem::take(&mut inner.dirty);
         let cadence = Duration::from_secs(cfg.cadence_minutes as u64 * 60);
 
@@ -628,8 +690,7 @@ impl FlowState {
             let mut slow: Vec<&ResolvedRule> = rules
                 .iter()
                 .filter(|r| {
-                    r.rule.kind != RuleKind::Calendar
-                        && r.rule.aggregate != Some(Aggregate::Owner)
+                    reads_records(r)
                         && r.rule
                             .refresh_minutes
                             .is_some_and(|m| m > cfg.cadence_minutes)
@@ -646,11 +707,7 @@ impl FlowState {
 
         // 決まりごとに読み直す
         if let Some(p) = &pipelines {
-            for rule in rules.iter().filter(|r| {
-                r.rule.kind != RuleKind::Calendar
-                    && r.rule.aggregate != Some(Aggregate::Owner)
-                    && r.rule.source.is_none()
-            }) {
+            for rule in rules.iter().filter(|r| reads_records(r)) {
                 let every = rule
                     .rule
                     .refresh_minutes
@@ -690,16 +747,16 @@ impl FlowState {
                     }
                     Err(e) => {
                         failed = true;
+                        inner.attempted.insert(rule.rule.id.clone());
                         tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 決まりの読み取りに失敗しました");
                         problems.push(match inner.records.get(&rule.rule.id) {
                             Some(_) => format!(
                                 "「{}」: HubSpot を読めなかったので、前に読めた結果を出しています",
                                 rule.rule.label
                             ),
-                            None => format!(
-                                "「{}」: HubSpot を読めず、まだ一度も判定できていません",
-                                rule.rule.label
-                            ),
+                            None => {
+                                format!("「{}」: HubSpot を読めず、{NEVER_JUDGED}", rule.rule.label)
+                            }
                         });
                     }
                 }
@@ -886,6 +943,17 @@ impl FlowState {
                 // まだ数えていない人を先に、次に数えたのが古い人
                 todo.sort();
                 let room = CYCLE_SEARCH_BUDGET.saturating_sub(stats.searches) as usize;
+                // 動かし始める日が窓の中にある間は、1 人を 2 回の Search で数える (新しい分と前からの分)
+                let split = super::detect::carry_split_day(rule, cfg.go_live_date, &cal);
+                let per_owner = match split {
+                    Some(g)
+                        if g > today - chrono::Duration::days(rule.rule.lookback(&cfg) as i64) =>
+                    {
+                        2
+                    }
+                    _ => 1,
+                };
+                let room = room / per_owner;
                 let mut count_failed = false;
                 for (_, id) in todo.into_iter().take(room.min(OWNER_COUNTS_PER_CYCLE)) {
                     let mut s = ReadStats::default();
@@ -898,6 +966,7 @@ impl FlowState {
                         cfg.lookback_days,
                         &prop,
                         &id,
+                        split,
                         &mut s,
                     )
                     .await;
@@ -929,8 +998,10 @@ impl FlowState {
                         active.len()
                     ));
                 }
-                let records: Vec<FlowRecord> =
-                    counts.values().filter_map(|(r, _)| r.clone()).collect();
+                let records: Vec<FlowRecord> = counts
+                    .values()
+                    .flat_map(|(r, _)| r.iter().cloned())
+                    .collect();
                 inner.owner_counts.insert(rule.rule.id.clone(), counts);
                 inner.records.insert(
                     rule.rule.id.clone(),
@@ -957,6 +1028,7 @@ impl FlowState {
             portal_id,
             done: &done,
             default_lookback_days: cfg.lookback_days,
+            go_live: cfg.go_live_date,
         };
         let mut tasks = Vec::new();
         let mut deal_owners: HashMap<String, String> = HashMap::new();
@@ -994,6 +1066,7 @@ impl FlowState {
                         let at = t
                             .key
                             .strip_prefix(&prefix)
+                            .map(|id| id.strip_suffix(super::detect::CARRIED_SUFFIX).unwrap_or(id))
                             .and_then(|id| counts.get(id))
                             .map(|(_, at)| *at);
                         if let Some(at) = at {
@@ -1025,10 +1098,7 @@ impl FlowState {
             if let Some(r) = rec {
                 problems.extend(r.problems.iter().cloned());
                 if r.truncated {
-                    problems.push(format!(
-                        "「{}」: 件数が多く、読み取りの上限で途中までしか数えていません",
-                        rule.rule.label
-                    ));
+                    problems.push(format!("「{}」: 件数が多く、{CUT_SHORT}", rule.rule.label));
                 }
             }
             if out.missing_start > 0 {
@@ -1074,21 +1144,48 @@ impl FlowState {
                 ));
             }
         }
+        // 配る前の預かり (J03): 担当ごとの件数の決まり (J04) の行から作り、その人の分を J04 から外す
+        for rule in rules
+            .iter()
+            .filter(|r| r.rule.aggregate == Some(Aggregate::Holding))
+        {
+            super::detect::apply_holding(rule, &mut tasks, &ctx);
+        }
         sort_tasks(&mut tasks);
-        // 定義・担当者と、記録を読む決まり全部を一度は読めたか (担当ごとの件数は数え終わりを待たない)
+        // 定義・担当者を読めて、記録を読む決まり全部を一度は読もうとしたか (担当ごとの件数は数え終わりを待たない)。
+        // 読めなかった決まりは problems に出し、ほかの決まりの結果と as_of は出す
+        // 全部が読めなかった最初の周回は「0 件」と読ませないよう、少なくとも 1 つ読めるまで as_of を出さない
+        let waited: Vec<&ResolvedRule> = rules
+            .iter()
+            // HR_HR の中の計算を待つ決まり・預かりは、読めない理由を problems に出すので待たない
+            .filter(|r| {
+                r.rule.kind != RuleKind::Calendar
+                    && r.rule.source.is_none()
+                    && r.rule.aggregate != Some(Aggregate::Holding)
+            })
+            .collect();
+        // 記録を Search で読む決まりのうち、まだ一度も読めていないもの
+        let searched: Vec<&ResolvedRule> = rules.iter().filter(|r| reads_records(r)).collect();
+        let unread_rules = searched
+            .iter()
+            .filter(|r| !inner.records.contains_key(&r.rule.id))
+            .count() as u32;
         let complete = pipelines.is_some()
             && inner.owners.is_some()
-            && rules
-                .iter()
-                // HR_HR の中の計算を待つ決まりは、読めない理由を problems に出すので待たない
-                .filter(|r| r.rule.kind != RuleKind::Calendar && r.rule.source.is_none())
-                .all(|r| inner.records.contains_key(&r.rule.id));
+            && waited.iter().all(|r| {
+                inner.records.contains_key(&r.rule.id) || inner.attempted.contains(&r.rule.id)
+            })
+            && (searched.is_empty()
+                || searched
+                    .iter()
+                    .any(|r| inner.records.contains_key(&r.rule.id)));
         inner.ever_complete |= complete;
         let ever_complete = inner.ever_complete;
         let owner_emails = owners
             .iter()
             .map(|(id, o)| (id.clone(), o.email.to_ascii_lowercase()))
             .collect();
+        let owners = inner.owners.clone();
         drop(inner);
         let snap = Snapshot {
             as_of: ever_complete.then_some(now),
@@ -1100,6 +1197,9 @@ impl FlowState {
             owner_emails,
             deal_owners,
             made_at: Some(Instant::now()),
+            go_live: cfg.go_live_date,
+            unread_rules,
+            owners,
         };
         if let Ok(mut s) = self.snapshot.write() {
             *s = snap;
@@ -1120,13 +1220,7 @@ impl FlowState {
             };
         }
         let snap = self.snapshot();
-        let stale = match snap.as_of {
-            None => true,
-            Some(at) => {
-                snap.failed
-                    || (now - at).num_seconds() > 2 * snap.cadence_minutes.max(1) as i64 * 60
-            }
-        };
+        let stale = snap.failed || snap.is_old(now);
         // as_of が空 (全部の決まりをまだ一度も読めていない) のときの案内は画面が出す
         let problems = snap.problems.clone();
         FlowTasksResponse {
@@ -1137,9 +1231,19 @@ impl FlowState {
             stale,
             enabled: true,
             problems,
+            unread_rules: snap.unread_rules,
+            carried: snap
+                .tasks
+                .iter()
+                .filter(|t| is_carried(t, snap.go_live))
+                .filter(|t| !self.is_done(&t.key))
+                .filter(|t| filter(t))
+                .cloned()
+                .collect(),
             tasks: snap
                 .tasks
                 .into_iter()
+                .filter(|t| !is_carried(t, snap.go_live))
                 .filter(|t| !self.is_done(&t.key))
                 .filter(|t| filter(t))
                 .collect(),
@@ -1147,11 +1251,41 @@ impl FlowState {
     }
 }
 
+/// 記録を HubSpot の Search で読む決まりか (暦・担当ごとの件数・預かり・HR_HR の中の計算は読まない)
+fn reads_records(r: &ResolvedRule) -> bool {
+    r.rule.kind != RuleKind::Calendar
+        && r.rule.source.is_none()
+        && !matches!(
+            r.rule.aggregate,
+            Some(Aggregate::Owner | Aggregate::Holding)
+        )
+}
+
+/// 動かし始める日より前から残っている「やること」か (D108: 始まりも期限も動かし始める日より前のものだけ。
+/// 期限が動かし始める日以降なら普通に出し、過ぎれば期限切れにする)
+pub fn is_carried(t: &FlowTask, go_live: Option<chrono::NaiveDate>) -> bool {
+    let Some(g) = go_live else {
+        return false;
+    };
+    let started_before = DateTime::parse_from_rfc3339(&t.started_at)
+        .map(|d| d.with_timezone(&jst()).date_naive() < g)
+        .unwrap_or(false);
+    // 期限の無い行 (担当ごとの件数など) は始まりだけで決める
+    let due_before = match chrono::NaiveDate::parse_from_str(&t.due_on, "%Y-%m-%d") {
+        Ok(d) => d < g,
+        Err(_) => t.due_on.is_empty(),
+    };
+    started_before && due_before
+}
+
 /// 範囲より前の件数を数える決まりか (取り込みの集計と、元の日が過ぎたら消える決まりは数えない)
 pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
     use super::rules::{Aggregate, Condition};
     if rule.rule.kind == RuleKind::Calendar
-        || rule.rule.aggregate == Some(Aggregate::ImportName)
+        || matches!(
+            rule.rule.aggregate,
+            Some(Aggregate::ImportName | Aggregate::Holding)
+        )
         || rule.uses_records()
         || rule.rule.source.is_some()
     {
@@ -1171,7 +1305,7 @@ pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
     })
 }
 
-fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
+pub(super) fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
     let rows = audit
         .turso()
         .query(
@@ -1180,7 +1314,7 @@ fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
                 &SETTINGS_KEY,
                 &ROLES_KEY,
                 &super::roles::KEY_ROLE_CANDIDATES,
-                &UNITS_KEY,
+                &super::units::KEY,
             ],
         )
         .ok()?;
@@ -1207,9 +1341,19 @@ fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
                     out.roles_unreadable = true;
                 }
             },
-            UNITS_KEY => out
-                .units
-                .extend(super::drafts::one_on_one::unit_names(&s("value"))),
+            super::units::KEY => {
+                out.unit_members_version = s("updated_at");
+                match super::units::parse_members(&s("value")) {
+                    Ok(m) => {
+                        out.units.extend(m.iter().map(|m| m.unit.clone()));
+                        out.unit_members = m;
+                    }
+                    Err(e) => {
+                        tracing::warn!(reason = %e, "flow: ユニットの所属を読めませんでした");
+                        out.unit_members_unreadable = true;
+                    }
+                }
+            }
             super::roles::KEY_ROLE_CANDIDATES => {
                 let m: BTreeMap<String, String> =
                     serde_json::from_str(&s("value")).unwrap_or_default();

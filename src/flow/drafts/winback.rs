@@ -745,6 +745,7 @@ mod tests {
             due_on: "2026-12-07".into(),
             overdue_days: 0,
             count: None,
+            carried_count: None,
             can_mark_done: true,
             hubspot_url: "https://app.hubspot.com/contacts/1/record/0-3/2001/".into(),
             app_url: Some("/app/job-copy?deal=2001".into()),
