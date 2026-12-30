@@ -68,13 +68,10 @@ impl Drafter for QuietWeek {
             let apps = cs_facts::applications(ctx, &listings).await?;
             let today = ctx.now.date_naive();
             let mut state = judge(&listings, &apps, today);
-            // 同じ会社の別の契約の求人に応募があれば「応募がない」とは書けない
             if matches!(state, State::Quiet(_)) {
                 let others = cs_facts::sibling_listings(ctx, &task.object_id, &listings).await?;
                 let apps = cs_facts::applications(ctx, &others).await?;
-                if let Some(why) = blocked_by_others(&others, &apps, today) {
-                    state = State::No(why);
-                }
+                state = with_others(state, &others, &apps, today);
             }
             let customer = match state {
                 State::Quiet(_) => cs_facts::customer(ctx, &task.object_id).await?,
@@ -97,6 +94,7 @@ impl Drafter for QuietWeek {
 struct Quiet {
     from: NaiveDate,
     to: NaiveDate,
+    /// 一番新しい応募の日 (同じ会社の別の契約の求人も含む。契約を更新した案件で「まだありません」と書かないため)
     last: Option<NaiveDate>,
     /// 掲載を始めて 7 日たっていない・始めた日が分からない求人の数
     young: usize,
@@ -107,6 +105,18 @@ enum State {
     Quiet(Quiet),
     /// 便りの文を作らない理由
     No(String),
+}
+
+/// 同じ会社の別の契約の求人の応募を合わせる。7 日以内にあれば「応募がない」とは書けない
+fn with_others(state: State, others: &[Listing], apps: &Applications, today: NaiveDate) -> State {
+    let State::Quiet(mut q) = state else {
+        return state;
+    };
+    if let Some(why) = blocked_by_others(others, apps, today) {
+        return State::No(why);
+    }
+    q.last = q.last.max(apps.days.iter().max().copied());
+    State::Quiet(q)
 }
 
 /// 別の契約の求人のせいで便りを出せない理由

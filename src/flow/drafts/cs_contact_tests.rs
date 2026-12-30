@@ -38,10 +38,20 @@ fn customer() -> Customer {
     }
 }
 fn letter(listings: &[Listing], a: &Applications) -> FlowDraft {
+    letter_with(listings, a, &[], &apps(&[], 0))
+}
+/// 同じ会社の別の契約の求人と、その応募もある便り
+fn letter_with(
+    listings: &[Listing],
+    a: &Applications,
+    others: &[Listing],
+    other_apps: &Applications,
+) -> FlowDraft {
+    let state = judge(listings, a, today());
     assemble(
         &task(),
         listings,
-        &judge(listings, a, today()),
+        &with_others(state, others, other_apps, today()),
         &customer(),
         (SUBJECT.default)().as_str().unwrap(),
         (BODY.default)().as_str().unwrap(),
@@ -102,8 +112,21 @@ fn 七日応募が無いときだけ便りを作る() {
     no_text(&letter(&mixed, &apps(&[], 0)), "状態が読めない求人が 1 件");
     // 別の契約の求人の応募
     let others = [row("8", "公開終了", "2026-12-10")];
-    assert!(blocked_by_others(&others, &apps(&["2026-12-12"], 0), today()).is_some());
-    assert!(blocked_by_others(&others, &apps(&["2026-12-11"], 0), today()).is_none());
+    no_text(
+        &letter_with(&live, &apps(&[], 0), &others, &apps(&["2026-12-12"], 0)),
+        "別の契約の求人に、この 7 日の応募が 1 件",
+    );
+    // 前の契約にだけ応募があれば「まだありません」と書かず、一番新しい日を書く
+    for (own, other, want) in [
+        (&[][..], &["2026-11-18"][..], "前回のご応募は 11月18日"),
+        (&["2026-11-05"], &["2026-12-11"], "前回のご応募は 12月11日"),
+        (&["2026-12-11"], &["2026-11-05"], "前回のご応募は 12月11日"),
+        (&[], &[], "ご応募はまだありません"),
+    ] {
+        let d = letter_with(&live, &apps(own, 0), &others, &apps(other, 0));
+        let body = d.body_text.unwrap();
+        assert!(body.contains(want), "{want}: {body}");
+    }
     no_text(
         &letter(&live[2..], &apps(&[], 0)),
         "掲載中の求人がありません",
@@ -188,6 +211,7 @@ fn mtg(date: &str, extracted: bool) -> Value {
             {"task": "上長に値引きを相談する", "owner": "自社", "due": ""},
             {"task": "山田さんに求人票を送る", "owner": "自社", "due": "来週"},
             {"task": "写真を用意する", "owner": "顧客", "due": ""},
+            {"task": "見積もりを送る", "owner": "自社", "due": "上長の確認後"},
             {"task": "日程を決める", "owner": "", "due": ""}
         ]
     })
@@ -211,14 +235,17 @@ fn まとめのメールは一番新しい議事だけから作る() {
         assert!(body.contains(want), "{want} が無い: {body}");
     }
     // 名前と、社内の見立ては出さない
-    for ng in ["山田", "不満", "リスク", "上長", "解約"] {
+    for ng in ["山田", "不満", "リスク", "上長", "解約", "見積もり"] {
         assert!(!body.contains(ng), "{ng}: {body}");
     }
     assert!(d.warnings.iter().any(|w| w.contains("名前などを伏せた")));
+    assert!(d.warnings.iter().any(|w| w.contains("もう送っていないか")));
     // 社内の話かもしれない行は、別の欄にだけ出す
     let held = d.fields[0].current.as_deref().unwrap();
     assert!(
-        held.contains("上長に値引き") && held.contains("解約の対策"),
+        held.contains("上長に値引き")
+            && held.contains("解約の対策")
+            && held.contains("見積もりを送る（期限：上長の確認後）"),
         "{held}"
     );
 

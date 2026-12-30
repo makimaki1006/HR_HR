@@ -253,8 +253,9 @@ fn latest(
             continue;
         };
         let mut line = mask(&task);
-        if let Some(due) = text(&p["due"]) {
-            line.push_str(&format!("（期限：{}）", mask(&due)));
+        let due = text(&p["due"]);
+        if let Some(due) = &due {
+            line.push_str(&format!("（期限：{}）", mask(due)));
         }
         let owner = p["owner"].as_str().unwrap_or("");
         let has = |words: &[&str]| words.iter().any(|w| owner.contains(w));
@@ -263,7 +264,8 @@ fn latest(
             has(&["顧客", "お客様", "先方", "貴社"]),
         );
         customer_spoke |= theirs;
-        if internal(&task) {
+        // 期限の言葉 (「上長の確認後」など) も本文に出るので、同じに見る
+        if internal(&task) || due.as_deref().is_some_and(internal) {
             m.held.push(line);
             continue;
         }
@@ -334,6 +336,10 @@ fn assemble(
     let summary = parts.join("\n\n");
     draft.warnings.push(
         "議事（AI が書いた記録）をそのまま並べています。送る前に、録画か記憶と照らしてください。"
+            .into(),
+    );
+    draft.warnings.push(
+        "同じまとめが、この案件のほかの約束の行にも出ます。もう送っていないか確かめてください。"
             .into(),
     );
     draft.warnings.push(
