@@ -50,6 +50,7 @@ pub mod sample;
 pub mod premeeting;
 
 // 2-4 BPO の取引の実施・未実施
+pub mod bpo_outcome;
 
 // 2-5 商談の後のヨミ・次の期限・フォローの文
 
@@ -106,7 +107,7 @@ static ALL: &[&dyn Drafter] = &[
     // 2-3 前日の確認
     &premeeting::DRAFTER,
     // 2-4 BPO の取引の実施・未実施
-
+    &bpo_outcome::DRAFTER,
     // 2-5 商談の後のヨミ・次の期限・フォローの文
 
     // 2-6 申込書の準備
