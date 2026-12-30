@@ -11,4 +11,8 @@ action: string, unit: string,
 /**
  * 「直す」で変えた前の役割・人 (元の行を外した記録を残す)
  */
-from_role: string, from_email: string, evidence_text: string, };
+from_role: string, from_email: string, evidence_text: string, 
+/**
+ * HubSpot の有効な担当者に見つからない人でも確かめる (画面でもう一度確かめたとき)
+ */
+accept_unlisted: boolean, };

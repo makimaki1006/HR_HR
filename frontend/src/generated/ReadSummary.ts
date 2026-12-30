@@ -13,7 +13,7 @@ owners: number,
  */
 archived_owners: number, 
 /**
- * 直近に更新された取引
+ * 担当の付き方を読んだ取引
  */
 deals: number, 
 /**

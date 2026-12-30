@@ -106,7 +106,7 @@
   },
   {
    "id": "J04",
-   "note": "R4。担当が付いてから 5 営業日たっても最終架電日（BPO の bpo_20・新規営業の risuto_kadennbi）が両方空の未済の取引を担当ごとに数える。対象が数万件あり、記録を 1 件ずつ読むと 1 周の回数に収まらないので、担当ごとの件数を Search の total で数える読み方にするまで止めておく。仮",
+   "note": "R4。担当が付いてから 5 営業日たっても最終架電日（BPO の bpo_20・新規営業の risuto_kadennbi）が両方空の未済の取引を担当ごとに数える。対象が数万件あるので記録は読まず、担当者 1 人ずつ Search の total で数える（1 日 1 回、1 周の残りの枠で順に）。仮",
    "label": "配ったリストに架電する",
    "step_from": "リストを配った",
    "action": "配られたリストへの架電を始める",
@@ -150,13 +150,12 @@
      "owner_property": "hubspot_owner_id"
     }
    ],
-   "refresh_minutes": 60,
-   "app_url": "/app/crm",
-   "enabled": false
+   "refresh_minutes": 1440,
+   "app_url": "/app/crm"
   },
   {
    "id": "J06",
-   "note": "R6。担当がアポ獲得者のままの BPO のアポ。仮",
+   "note": "R6。担当がアポ獲得者のまま、または担当が BPO のチーム（BPO_リクロジ）の人のままの BPO のアポ。アポ獲得者が空でも出す。仮",
    "label": "BPO のアポを FS に渡す",
    "step_from": "BPO がアポを取った",
    "action": "取引の担当を FS に付け替え、会議と案内を用意する",
@@ -169,9 +168,21 @@
    ],
    "conditions": [
     {
-     "op": "same_as",
-     "property": "hubspot_owner_id",
-     "other": "bpo_26"
+     "op": "any_of",
+     "conditions": [
+      {
+       "op": "same_as",
+       "property": "hubspot_owner_id",
+       "other": "bpo_26"
+      },
+      {
+       "op": "owner_in_team",
+       "property": "hubspot_owner_id",
+       "teams": [
+        "BPO_リクロジ"
+       ]
+      }
+     ]
     }
    ],
    "due": {
@@ -186,7 +197,7 @@
   },
   {
    "id": "J07",
-   "note": "R6（前確）。商談日の前営業日から当日まで。仮",
+   "note": "R6（前確）。アポ日確定（新規営業・BPO）のまま、商談日の前営業日から当日まで。仮",
    "label": "商談の前日の確認",
    "step_from": "アポ日が決まった",
    "action": "商談の前日の確認（前確）をする",
@@ -213,7 +224,17 @@
      "owner_property": "hubspot_owner_id"
     }
    ],
-   "app_url": "/app/crm"
+   "app_url": "/app/crm",
+   "stages": [
+    {
+     "pipeline": "21724969",
+     "stage_id": "52035886"
+    },
+    {
+     "pipeline": "753186575",
+     "stage": "アポ日確定"
+    }
+   ]
   },
   {
    "id": "J08",
@@ -301,7 +322,7 @@
   },
   {
    "id": "J11",
-   "note": "R4（仮）。商談済リード・新　商談実施済リードの今のステージに入った日 + 90 日。最終架電日（bpo_20・risuto_kadennbi）のどちらかがその日以降なら消える。T_ターゲット外案件は外す。60 分おき",
+   "note": "R4（仮）。商談済リード・新　商談実施済リードの今のステージに入った日 + 90 日。最終架電日（bpo_20・risuto_kadennbi）のどちらかがその日以降なら消える。T_ターゲット外案件・再アプローチの必要なしは外す。60 分おき",
    "label": "失注から期間を空けて架電に戻す",
    "step_from": "商談済リードに移った",
    "action": "期間を空けて架電する",
@@ -344,6 +365,10 @@
     {
      "pipeline": "62583420",
      "stage": "T_ターゲット外案件"
+    },
+    {
+     "pipeline": "913508269",
+     "stage": "再アプローチの必要なし"
     }
    ]
   },

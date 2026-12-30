@@ -18,13 +18,21 @@ export type FlowRolesResponse = {
  */
 as_of: string, 
 /**
- * `live` = いま HubSpot を読んで作った / `stored` = 保存された候補を出している
+ * `live` = HubSpot を読んで作った / `stored` = 保存された候補を出している / `none` = まだ無い
  */
 source: string, 
 /**
+ * いま HubSpot を読んで候補を作っている (少し待って取り直す)
+ */
+computing: boolean, 
+/**
  * 保存された候補を出している (HubSpot を読めなかった)
  */
-stale: boolean, read: ReadSummary, rows: Array<CandidateRow>, assignments: Array<AssignmentFact>, unfilled_roles: Array<UnfilledRole>, excluded: Array<ExcludedPerson>, confirmed: Array<FlowRoleConfirmed>, confirmed_issues: Array<ConfirmedIssue>, removed: Array<RemovedRow>, 
+stale: boolean, read: ReadSummary, rows: Array<CandidateRow>, assignments: Array<AssignmentFact>, unfilled_roles: Array<UnfilledRole>, excluded: Array<ExcludedPerson>, confirmed: Array<FlowRoleConfirmed>, confirmed_issues: Array<ConfirmedIssue>, 
+/**
+ * 確かめていないが、決まりの表 (設定) の値が使われている役割 (人に見せる文)
+ */
+config_roles: Array<string>, removed: Array<RemovedRow>, 
 /**
  * 読めなかった入力・注意 (人に見せる文)
  */

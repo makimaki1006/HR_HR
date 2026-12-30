@@ -1,19 +1,21 @@
 //! 担当の対応表の候補と、確かめる画面 (仕様の 3-2)。
 //!
 //! - 候補の決まりは [`super::roles_guess`] (純粋関数)。このファイルは読み取り・保存・API だけ。
-//! - 読み取り (**HubSpot を読むだけ**): 担当者とチーム、直近の取引の担当の付き方、担当の変更履歴。
-//!   読めないものは「読めなかった」と画面に言い、推測で埋めない。Zoom の部署と毎朝の DB の units・members は
-//!   この PR では読まない (口だけ用意してあり、未入力として扱う)。
+//! - 読み取り (**HubSpot を読むだけ**、背景の優先度): 担当者とチーム、担当の付き方、担当の変更履歴。
+//!   要求とは切り離した 1 本で走らせ、画面は「作っています」から取り直す。結果は 6 時間覚える。
+//!   読めないものは「読めなかった」と画面に言い、推測で埋めない。Zoom の部署と毎朝の記録の units・members は
+//!   まだ読まない (口だけ用意してある)。
 //! - 保存 (監査 Turso の `flow_settings`。**人が押したときだけ** 書く):
 //!   - `roles`: 確かめた役割 → メール。1-1 が設定全体 (`config`) より優先して読む
 //!   - `role_candidates`: 表示用の候補 (確かめていない。1-1 の表示だけに使う)
 //!   - `roles_decisions`: 行ごとの決定の記録 (確かめた・外した・戻した・確かめを外した)
 //!   - `roles_snapshot`: 人が押した時点の候補の表 (変わった所の印の基準)
 //!   - `roles_guess_config`: 候補の決まりの上書き
+//!   決定は保存だけで返す (HubSpot を読まない)。読んだ後にほかの保存が入っていたら書かずに 409
 //! - 認可: オーナー (環境変数 `NOTICE_DM_OWNER_EMAIL`) と管理者だけ。認可で落ちる人は HubSpot を 1 回も読まない。
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
@@ -29,17 +31,18 @@ use ts_rs::TS;
 use super::detect::{jst, parse_hubspot_time};
 use super::roles_guess::{
     candidate_map, guess, mark_changes, AssignmentFact, CandidateRow, ConfirmedFact,
-    ConfirmedIssue, DealFact, ExcludedPerson, GuessConfig, GuessInput, GuessOutput, OrgRecords,
-    OwnerChangeFact, OwnerFact, RemovedRow, ResolvedStages, StageKey, UnfilledRole, TARGET_ROLES,
+    ConfirmedIssue, DealFact, ExcludedPerson, Function, GuessConfig, GuessInput, GuessOutput,
+    HistoryRead, OrgRecords, OwnerChangeFact, OwnerFact, RemovedRow, StageKey, UnfilledRole,
+    HISTORY_CONSULTANT, HISTORY_OWNER, TARGET_ROLES,
 };
-use super::rules::{PipelineDef, Pipelines, KNOWN_ROLES};
+use super::rules::{FlowConfig, PipelineDef, Pipelines, KNOWN_ROLES};
+use super::worker::{ROLES_KEY, SETTINGS_KEY};
 use crate::audit::AuditDb;
 use crate::crm::rbac::{self, CrmAccess};
+use crate::db::turso_http::ToSqlTurso;
 use crate::hubspot::{HubSpotClient, HubSpotError};
 use crate::AppState;
 
-/// 確かめた役割 → メール (1-1 が設定全体より優先して読む)
-pub const KEY_ROLES: &str = "roles";
 /// 表示用の候補 (確かめていない)
 pub const KEY_ROLE_CANDIDATES: &str = "role_candidates";
 /// 行ごとの決定の記録
@@ -49,38 +52,34 @@ pub const KEY_SNAPSHOT: &str = "roles_snapshot";
 /// 候補の決まりの上書き
 pub const KEY_CONFIG: &str = "roles_guess_config";
 
-/// `flow_settings` の定義文。1-1 の `src/audit/schema.rs` と同じ文を 1 字も変えずに写したもの。
-/// 1-1 の保存の PR が先に入ったら、この 1 文と [`ensure_table`] の呼び出しを消す。
-const DDL_FLOW_SETTINGS: &str = r#"CREATE TABLE IF NOT EXISTS flow_settings (
-        key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL
-    )"#;
-
 /// オーナー (この画面を見られる人) を決める環境変数
 const OWNER_ENV: &str = "NOTICE_DM_OWNER_EMAIL";
 
 /// 担当者の一覧で読むページ数の上限 (100 人ごと)
 const MAX_OWNER_PAGES: usize = 30;
+/// 納品管理のパイプライン (`consultant` を見る)
+const DELIVERY_PIPELINE: &str = "21596025";
 /// 取引の Search の 1 ページ
-const DEAL_PAGE: usize = 100;
-/// 取引の Search のページ数の上限 (2,000 件。超えたら「途中まで」と出す)
-const MAX_DEAL_PAGES: usize = 20;
-/// 担当の変更履歴を読む取引の上限 (新しい順。超えたら「途中まで」と出す)
-const MAX_HISTORY_DEALS: usize = 500;
+const DEAL_PAGE: usize = 200;
+/// 1 つの目的で読む取引の上限 (超えたら行の文にも「読めた範囲で」と出す)
+const MAX_DEALS: usize = 2_000;
+/// 担当の付け替えを見る期間を、いくつに区切るか (1 つに集まった大きな配り直しで、ほかの日が見えなくならないように)
+const ASSIGN_WINDOWS: i64 = 90;
+/// 1 区切りで履歴を読む取引の数
+const ASSIGN_SAMPLE: usize = 50;
 /// 残す決定の記録の上限
 const MAX_DECISIONS: usize = 500;
-/// 候補の計算を覚えておく時間 (同じ画面を何度も開いても HubSpot を読み直さない)
-const CACHE_TTL: Duration = Duration::from_secs(600);
+/// 候補の材料を覚えておく時間 (同じ画面を何度も開いても HubSpot を読み直さない)
+const CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+/// 読めなかった後、自動では読み直さない時間
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// 1 回の計算の上限
+const COMPUTE_LIMIT: Duration = Duration::from_secs(15 * 60);
 
-/// 一括操作の記録 (sourceType)。コンサル側の担当履歴 (`consulting_sync::history`) と同じ一覧。
-const BULK_SOURCE_TYPES: [&str; 7] = [
-    "CRM_UI_BULK_ACTION",
-    "BULK_ACTION",
-    "IMPORT",
-    "MIGRATION",
-    "AUTOMATION_PLATFORM",
-    "CLONE_OBJECTS",
-    "MERGE_OBJECTS",
-];
+/// 一括操作の記録 (sourceType)
+const BULK_SOURCE_TYPES: [&str; 3] = ["CRM_UI_BULK_ACTION", "BULK_ACTION", "IMPORT"];
+/// 人の 1 件ずつの操作。これと一括操作のほか (ワークフロー・連携・複製・移行) は、付け替えた人に数えない
+const PERSON_SOURCE_TYPE: &str = "CRM_UI";
 
 // ---------------------------------------------------------------------------
 // 型
@@ -93,7 +92,7 @@ pub struct ReadSummary {
     pub owners: u32,
     /// アーカイブ済みの担当者
     pub archived_owners: u32,
-    /// 直近に更新された取引
+    /// 担当の付き方を読んだ取引
     pub deals: u32,
     /// 担当の変更履歴を読んだ取引
     pub history_deals: u32,
@@ -146,8 +145,10 @@ pub struct FlowRoleConfirmed {
 pub struct FlowRolesResponse {
     /// 候補を作った時刻 (ISO、JST)
     pub as_of: String,
-    /// `live` = いま HubSpot を読んで作った / `stored` = 保存された候補を出している
+    /// `live` = HubSpot を読んで作った / `stored` = 保存された候補を出している / `none` = まだ無い
     pub source: String,
+    /// いま HubSpot を読んで候補を作っている (少し待って取り直す)
+    pub computing: bool,
     /// 保存された候補を出している (HubSpot を読めなかった)
     pub stale: bool,
     pub read: ReadSummary,
@@ -157,6 +158,8 @@ pub struct FlowRolesResponse {
     pub excluded: Vec<ExcludedPerson>,
     pub confirmed: Vec<FlowRoleConfirmed>,
     pub confirmed_issues: Vec<ConfirmedIssue>,
+    /// 確かめていないが、決まりの表 (設定) の値が使われている役割 (人に見せる文)
+    pub config_roles: Vec<String>,
     pub removed: Vec<RemovedRow>,
     /// 読めなかった入力・注意 (人に見せる文)
     pub notes: Vec<String>,
@@ -183,6 +186,9 @@ pub struct FlowRoleDecisionRequest {
     pub from_email: String,
     #[serde(default)]
     pub evidence_text: String,
+    /// HubSpot の有効な担当者に見つからない人でも確かめる (画面でもう一度確かめたとき)
+    #[serde(default)]
+    pub accept_unlisted: bool,
 }
 
 /// 確かめた対応と、決定の記録。
@@ -289,6 +295,26 @@ pub fn apply_decision(
         return Err(DecideError::BadEmail);
     }
     let mut next = state.clone();
+    let from_role = req.from_role.trim();
+    let from_email = req.from_email.trim();
+    // 「直す」で、確かめた人の役割か人を変えたときは、元の確かめを外してから新しい方を入れる
+    let moved = action == "confirm"
+        && (from_role != role || !from_email.eq_ignore_ascii_case(&email))
+        && next
+            .confirmed
+            .get(from_role)
+            .is_some_and(|e| e.trim().eq_ignore_ascii_case(from_email));
+    if moved {
+        next.confirmed.remove(from_role);
+        next.decisions.push(RoleDecision {
+            role: from_role.to_string(),
+            email: from_email.to_string(),
+            action: "unconfirm".to_string(),
+            decided_by: by.to_string(),
+            decided_at: at.to_string(),
+            ..RoleDecision::default()
+        });
+    }
     match action.as_str() {
         "confirm" => {
             if !KNOWN_ROLES.contains(&role.as_str()) {
@@ -326,8 +352,6 @@ pub fn apply_decision(
         other => return Err(DecideError::BadAction(other.to_string())),
     }
 
-    let from_role = req.from_role.trim();
-    let from_email = req.from_email.trim();
     // 「直す」で役割・人を変えたときは、元の行を外した記録も残す (元の候補を出し続けない)
     if action == "confirm"
         && !from_role.is_empty()
@@ -449,146 +473,150 @@ fn confirmed_views(state: &RolesState, rows: &[CandidateRow]) -> Vec<FlowRoleCon
 // 保存 (監査 Turso の flow_settings)
 // ---------------------------------------------------------------------------
 
-fn ensure_table(audit: &AuditDb) -> Result<(), String> {
-    audit
-        .turso()
-        .execute(DDL_FLOW_SETTINGS, &[])
-        .map_err(|e| format!("flow_settings を作れません: {e}"))
-}
+/// 保存されている値 (キー → 値)
+type Stored = BTreeMap<String, (String, String)>;
 
-fn load_raw(audit: &AuditDb, key: &str) -> Result<Option<String>, String> {
+fn read_all(audit: &AuditDb) -> Result<Stored, String> {
     let rows = audit
         .turso()
-        .query("SELECT value FROM flow_settings WHERE key = ?1", &[&key])
+        .query(
+            "SELECT key, value, updated_at FROM flow_settings WHERE key IN (?1, ?2, ?3, ?4, ?5)",
+            &[
+                &ROLES_KEY,
+                &KEY_DECISIONS,
+                &KEY_SNAPSHOT,
+                &KEY_CONFIG,
+                &SETTINGS_KEY,
+            ],
+        )
         .map_err(|e| format!("flow_settings を読めません: {e}"))?;
+    let cell = |r: &HashMap<String, Value>, k: &str| {
+        r.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
     Ok(rows
-        .into_iter()
-        .next()
-        .and_then(|r| r.get("value").and_then(Value::as_str).map(str::to_string)))
+        .iter()
+        .map(|r| (cell(r, "key"), (cell(r, "value"), cell(r, "updated_at"))))
+        .collect())
 }
 
-fn save_raw(audit: &AuditDb, key: &str, value: &str, by: &str) -> Result<(), String> {
+/// 確かめた対応と決定の記録を読む。形が違った所は問題として返す (**問題があれば保存しない**。
+/// 読めなかった分を消してしまうため)。
+pub fn parse_state(roles: Option<&str>, decisions: Option<&str>) -> (RolesState, Vec<String>) {
+    let mut problems = Vec::new();
+    let mut confirmed = BTreeMap::new();
+    if let Some(raw) = roles {
+        match serde_json::from_str::<BTreeMap<String, String>>(raw) {
+            Ok(map) => {
+                let all = map.len();
+                confirmed = map
+                    .into_iter()
+                    .filter(|(role, email)| {
+                        KNOWN_ROLES.contains(&role.as_str()) && looks_like_email(email)
+                    })
+                    .map(|(role, email)| (role, email.trim().to_string()))
+                    .collect();
+                if confirmed.len() < all {
+                    problems.push(format!(
+                        "確かめた対応に、使えない役割・メールが {} 件あります",
+                        all - confirmed.len()
+                    ));
+                }
+            }
+            Err(_) => problems.push("確かめた対応 (roles) の形が読めませんでした".to_string()),
+        }
+    }
+    let decisions = decisions.map_or_else(Vec::new, |raw| {
+        serde_json::from_str::<Vec<RoleDecision>>(raw).unwrap_or_else(|_| {
+            problems.push("決定の記録 (roles_decisions) の形が読めませんでした".to_string());
+            Vec::new()
+        })
+    });
+    (
+        RolesState {
+            confirmed,
+            decisions,
+        },
+        problems,
+    )
+}
+
+/// 決まりの表 (設定) に入っている役割 → メール (確かめていない役割は、この値が使われる)
+fn roles_in_config(raw: Option<&str>) -> BTreeMap<String, String> {
+    raw.and_then(|r| FlowConfig::parse(r).ok())
+        .map(|cfg| cfg.roles)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, email)| !email.trim().is_empty())
+        .collect()
+}
+
+/// 確かめた対応・決定の記録・候補を **1 つの文で** 書く。読んだときの版 (`version`、決定の記録の
+/// 更新時刻。無ければ空) から変わっていたら、何も書かずに `false`。
+fn save_decision(
+    audit: &AuditDb,
+    values: &[(&str, String)],
+    version: &str,
+    by: &str,
+) -> Result<bool, String> {
+    let at = chrono::Utc::now().to_rfc3339();
+    let mut args: Vec<&dyn ToSqlTurso> = vec![&by, &at, &version];
+    let mut rows = Vec::new();
+    for (key, value) in values {
+        let n = args.len();
+        rows.push(format!("SELECT ?{} AS k, ?{} AS v", n + 1, n + 2));
+        args.push(key);
+        args.push(value);
+    }
+    let sql = format!(
+        "INSERT INTO flow_settings (key, value, updated_by, updated_at)
+         SELECT t.k, t.v, ?1, ?2 FROM ({}) t
+         WHERE IFNULL((SELECT updated_at FROM flow_settings WHERE key = '{KEY_DECISIONS}'), '') = ?3
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at
+         RETURNING key",
+        rows.join(" UNION ALL ")
+    );
+    audit
+        .turso()
+        .query(&sql, &args)
+        .map(|written| !written.is_empty())
+        .map_err(|e| format!("flow_settings に書けません: {e}"))
+}
+
+/// 候補の決まり (既定 + 上書き)。上書きが読めなければ既定を使い、問題を返す。
+fn parse_config(raw: Option<&str>) -> (GuessConfig, Vec<String>) {
+    let default = GuessConfig::default_config();
+    let Some(raw) = raw else {
+        return (default, Vec::new());
+    };
+    let why = match serde_json::from_str::<GuessConfig>(raw) {
+        Ok(cfg) => match cfg.validate() {
+            Ok(()) => return (cfg, Vec::new()),
+            Err(problems) => problems.join("、"),
+        },
+        Err(e) => e.to_string(),
+    };
+    (
+        default,
+        vec![format!(
+            "候補の決まり (roles_guess_config) が使えないため、既定で計算しています: {why}"
+        )],
+    )
+}
+
+pub fn save_config(audit: &AuditDb, cfg: &GuessConfig, by: &str) -> Result<(), String> {
+    let value = serde_json::to_string(cfg).map_err(|e| e.to_string())?;
     let at = chrono::Utc::now().to_rfc3339();
     audit
         .turso()
         .execute(
             "INSERT INTO flow_settings (key, value, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
-            &[&key, &value, &by, &at],
+            &[&KEY_CONFIG, &value, &by, &at],
         )
         .map_err(|e| format!("flow_settings に書けません: {e}"))
-}
-
-/// 確かめた対応と決定の記録を読む。読めたけれど形が違った所は問題として返す。
-pub fn load_state(audit: &AuditDb) -> Result<(RolesState, Vec<String>), String> {
-    ensure_table(audit)?;
-    let mut problems = Vec::new();
-    let mut confirmed = BTreeMap::new();
-    if let Some(raw) = load_raw(audit, KEY_ROLES)? {
-        match serde_json::from_str::<BTreeMap<String, String>>(&raw) {
-            Ok(map) => {
-                let mut dropped = 0usize;
-                for (role, email) in map {
-                    // 1-1 の設定の検査で弾かれる値は、確かめた対応に入れない
-                    if !KNOWN_ROLES.contains(&role.as_str()) || !looks_like_email(&email) {
-                        dropped += 1;
-                        continue;
-                    }
-                    confirmed.insert(role, email.trim().to_string());
-                }
-                if dropped > 0 {
-                    problems.push(format!(
-                        "確かめた対応に、使えない役割・メールが {dropped} 件あります（読み飛ばしました）"
-                    ));
-                }
-            }
-            Err(_) => problems
-                .push("確かめた対応 (roles) の形が読めませんでした。空として扱います".to_string()),
-        }
-    }
-    let decisions = match load_raw(audit, KEY_DECISIONS)? {
-        None => Vec::new(),
-        Some(raw) => serde_json::from_str::<Vec<RoleDecision>>(&raw).unwrap_or_else(|_| {
-            problems.push(
-                "決定の記録 (roles_decisions) の形が読めませんでした。空として扱います".to_string(),
-            );
-            Vec::new()
-        }),
-    };
-    Ok((
-        RolesState {
-            confirmed,
-            decisions,
-        },
-        problems,
-    ))
-}
-
-/// 確かめた対応と決定の記録を書く。
-pub fn save_state(audit: &AuditDb, state: &RolesState, by: &str) -> Result<(), String> {
-    ensure_table(audit)?;
-    let roles = serde_json::to_string(&state.confirmed).map_err(|e| e.to_string())?;
-    let decisions = serde_json::to_string(&state.decisions).map_err(|e| e.to_string())?;
-    save_raw(audit, KEY_ROLES, &roles, by)?;
-    save_raw(audit, KEY_DECISIONS, &decisions, by)
-}
-
-/// 表示用の候補 (1-1 の表示だけ) を書く。
-pub fn save_candidates(
-    audit: &AuditDb,
-    map: &BTreeMap<String, String>,
-    by: &str,
-) -> Result<(), String> {
-    ensure_table(audit)?;
-    let value = serde_json::to_string(map).map_err(|e| e.to_string())?;
-    save_raw(audit, KEY_ROLE_CANDIDATES, &value, by)
-}
-
-pub fn load_snapshot(audit: &AuditDb) -> Result<Option<RolesSnapshot>, String> {
-    ensure_table(audit)?;
-    let Some(raw) = load_raw(audit, KEY_SNAPSHOT)? else {
-        return Ok(None);
-    };
-    Ok(serde_json::from_str::<RolesSnapshot>(&raw).ok())
-}
-
-pub fn save_snapshot(audit: &AuditDb, snap: &RolesSnapshot, by: &str) -> Result<(), String> {
-    ensure_table(audit)?;
-    let value = serde_json::to_string(snap).map_err(|e| e.to_string())?;
-    save_raw(audit, KEY_SNAPSHOT, &value, by)
-}
-
-/// 候補の決まり (既定 + 上書き)。上書きが読めなければ既定を使い、問題を返す。
-pub fn load_config(audit: &AuditDb) -> Result<(GuessConfig, Vec<String>), String> {
-    ensure_table(audit)?;
-    let default = GuessConfig::default_config();
-    let Some(raw) = load_raw(audit, KEY_CONFIG)? else {
-        return Ok((default, Vec::new()));
-    };
-    match serde_json::from_str::<GuessConfig>(&raw) {
-        Ok(cfg) => match cfg.validate() {
-            Ok(()) => Ok((cfg, Vec::new())),
-            Err(problems) => Ok((
-                default,
-                vec![format!(
-                    "候補の決まり (roles_guess_config) が通らないため、既定で計算しています: {}",
-                    problems.join("、")
-                )],
-            )),
-        },
-        Err(e) => Ok((
-            default,
-            vec![format!(
-                "候補の決まり (roles_guess_config) が読めないため、既定で計算しています: {e}"
-            )],
-        )),
-    }
-}
-
-pub fn save_config(audit: &AuditDb, cfg: &GuessConfig, by: &str) -> Result<(), String> {
-    ensure_table(audit)?;
-    let value = serde_json::to_string(cfg).map_err(|e| e.to_string())?;
-    save_raw(audit, KEY_CONFIG, &value, by)
 }
 
 // ---------------------------------------------------------------------------
@@ -703,69 +731,68 @@ fn resolve_stage(pipelines: &Pipelines, key: &StageKey) -> Option<(String, Strin
     Some((p.id.clone(), found.0.clone()))
 }
 
-/// 直近に更新された取引 (新しい順)。上限で打ち切ったら `true`
-async fn read_deals(
-    client: &HubSpotClient,
-    as_of: NaiveDate,
-    lookback_days: u32,
-) -> Result<(Vec<DealFact>, bool), HubSpotError> {
-    let cutoff = as_of - ChronoDuration::days(i64::from(lookback_days));
-    let lo_ms = jst()
-        .from_local_datetime(&cutoff.and_hms_opt(0, 0, 0).expect("0 時"))
+/// `days` 日前 (JST の 0 時) の時刻 (UNIX ミリ秒)
+fn ms_before(as_of: NaiveDate, days: i64) -> i64 {
+    let day = as_of - ChronoDuration::days(days);
+    jst()
+        .from_local_datetime(&day.and_hms_opt(0, 0, 0).expect("0 時"))
         .single()
         .map(|t| t.timestamp_millis())
-        .unwrap_or(0);
-    let props = [
-        "hubspot_owner_id",
-        "consultant",
-        "bpo_26",
-        "dealstage",
-        "pipeline",
-        "hs_lastmodifieddate",
-    ];
-    let mut out: Vec<DealFact> = Vec::new();
+        .unwrap_or(0)
+}
+
+fn filter(property: &str, operator: &str, value: impl ToString) -> Value {
+    json!({ "propertyName": property, "operator": operator, "value": value.to_string() })
+}
+
+fn has(property: &str) -> Value {
+    json!({ "propertyName": property, "operator": "HAS_PROPERTY" })
+}
+
+/// 条件に合う取引。
+struct DealRead {
+    /// 取引 ID → 見たい項目の値
+    deals: BTreeMap<String, String>,
+    total: u32,
+    partial: bool,
+}
+
+/// 条件に合う取引を `cap` 件まで読み、`property` の値を取る。
+/// 読んでいる間に更新された取引が 2 回返っても、ID で 1 回にする。
+async fn read_deals(
+    client: &HubSpotClient,
+    filters: Vec<Value>,
+    property: &str,
+    sort: &str,
+    cap: usize,
+) -> Result<DealRead, HubSpotError> {
+    let mut deals = BTreeMap::new();
+    let mut total = 0u32;
     let mut after: Option<String> = None;
-    let mut truncated = false;
+    let mut seen = 0usize;
     loop {
         let mut body = json!({
-            "filterGroups": [{
-                "filters": [{
-                    "propertyName": "hs_lastmodifieddate",
-                    "operator": "GTE",
-                    "value": lo_ms.to_string(),
-                }],
-            }],
-            "properties": props,
-            "sorts": [{ "propertyName": "hs_lastmodifieddate", "direction": "DESCENDING" }],
-            "limit": DEAL_PAGE,
+            "filterGroups": [{ "filters": filters }],
+            "properties": [property],
+            "sorts": [{ "propertyName": sort, "direction": "DESCENDING" }],
+            "limit": DEAL_PAGE.min(cap),
         });
         if let Some(a) = &after {
             body["after"] = json!(a);
         }
         let page = client.search("deals", body).await?;
-        for r in page
+        let results = page
             .get("results")
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+            .ok_or_else(|| HubSpotError::Decode("search without results".into()))?;
+        total = total.max(page.get("total").and_then(Value::as_u64).unwrap_or(0) as u32);
+        for r in results {
+            seen += 1;
             let id = text(r, "id");
-            if id.is_empty() {
-                continue;
+            if !id.is_empty() {
+                let value = r.get("properties").map(|p| text(p, property));
+                deals.insert(id, value.unwrap_or_default());
             }
-            let p = r.get("properties").cloned().unwrap_or(Value::Null);
-            out.push(DealFact {
-                id,
-                pipeline: text(&p, "pipeline"),
-                stage: text(&p, "dealstage"),
-                owner_id: opt_text(&p, "hubspot_owner_id"),
-                consultant_id: opt_text(&p, "consultant"),
-                bpo_id: opt_text(&p, "bpo_26"),
-                updated_on: opt_text(&p, "hs_lastmodifieddate")
-                    .as_deref()
-                    .and_then(parse_hubspot_time)
-                    .map(|t| t.with_timezone(&jst()).date_naive()),
-            });
         }
         after = page
             .pointer("/paging/next/after")
@@ -773,15 +800,52 @@ async fn read_deals(
             .map(str::trim)
             .filter(|a| !a.is_empty())
             .map(str::to_string);
-        if after.is_none() {
-            break;
-        }
-        if out.len() >= MAX_DEAL_PAGES * DEAL_PAGE {
-            truncated = true;
+        if after.is_none() || seen >= cap {
             break;
         }
     }
-    Ok((out, truncated))
+    Ok(DealRead {
+        partial: after.is_some(),
+        total: total.max(deals.len() as u32),
+        deals,
+    })
+}
+
+/// 直近に担当が割り当てられた取引。期間を区切り、区切りごとに新しい `ASSIGN_SAMPLE` 件まで読む
+/// (全部は数万件になりうるため)。
+async fn read_assigned(
+    client: &HubSpotClient,
+    as_of: NaiveDate,
+    lookback_days: u32,
+) -> Result<DealRead, HubSpotError> {
+    const ASSIGNED: &str = "hubspot_owner_assigneddate";
+    let mut out = DealRead {
+        deals: BTreeMap::new(),
+        total: 0,
+        partial: false,
+    };
+    let days = i64::from(lookback_days) + 1;
+    let step = (days + ASSIGN_WINDOWS - 1) / ASSIGN_WINDOWS;
+    let mut newer = -1; // 今日の終わり
+    while newer < days - 1 {
+        let older = (newer + step).min(days - 1);
+        let read = read_deals(
+            client,
+            vec![
+                filter(ASSIGNED, "GTE", ms_before(as_of, older)),
+                filter(ASSIGNED, "LT", ms_before(as_of, newer)),
+            ],
+            HISTORY_OWNER,
+            ASSIGNED,
+            ASSIGN_SAMPLE,
+        )
+        .await?;
+        out.total += read.total;
+        out.partial |= read.partial;
+        out.deals.extend(read.deals);
+        newer = older;
+    }
+    Ok(out)
 }
 
 /// 取引 1 件の担当の変更履歴から、変更の記録を作る (時刻の古い順で比べるので、返る順番に依存しない)。
@@ -807,6 +871,8 @@ fn changes_of(rec: &Value, deal_id: &str, property: &str) -> Vec<OwnerChangeFact
         .map(|w| {
             let from = opt_text(w[0].1, "value");
             let to = opt_text(w[1].1, "value");
+            let source = text(w[1].1, "sourceType");
+            let bulk_source = BULK_SOURCE_TYPES.contains(&source.as_str());
             OwnerChangeFact {
                 deal_id: deal_id.to_string(),
                 property: property.to_string(),
@@ -814,172 +880,266 @@ fn changes_of(rec: &Value, deal_id: &str, property: &str) -> Vec<OwnerChangeFact
                 from_id: from,
                 to_id: to,
                 by_user_id: opt_text(w[1].1, "updatedByUserId"),
-                bulk_source: BULK_SOURCE_TYPES.contains(&text(w[1].1, "sourceType").as_str()),
+                bulk_source,
+                by_person: bulk_source || source == PERSON_SOURCE_TYPE,
             }
         })
         .collect()
 }
 
-/// 担当の変更履歴 (取引ごとに 50 件までまとめて読む)。
-async fn read_changes(
+/// 取引の担当の変更履歴 (50 件ずつまとめて読む)。
+async fn read_history(
     client: &HubSpotClient,
-    ids: &[String],
-) -> Result<Vec<OwnerChangeFact>, String> {
-    let props = ["hubspot_owner_id", "consultant"];
-    let recs = client
-        .batch_read_with_history("deals", ids, &props, &props)
-        .await
-        .map_err(|e| format!("担当の変更履歴を読めませんでした（{}）", e.error_kind()))?;
-    let mut out = Vec::new();
-    for rec in &recs {
-        let deal_id = text(rec, "id");
-        if deal_id.is_empty() {
-            continue;
-        }
-        for prop in props {
-            out.extend(changes_of(rec, &deal_id, prop));
-        }
-    }
-    Ok(out)
+    read: &DealRead,
+    property: &str,
+) -> Result<HistoryRead, HubSpotError> {
+    let ids: Vec<String> = read.deals.keys().cloned().collect();
+    let records = if ids.is_empty() {
+        Vec::new()
+    } else {
+        client
+            .batch_read_with_history("deals", &ids, &[property], &[property])
+            .await?
+    };
+    Ok(HistoryRead {
+        changes: records
+            .iter()
+            .flat_map(|rec| changes_of(rec, &text(rec, "id"), property))
+            .collect(),
+        deals: ids.len() as u32,
+        total: read.total,
+        partial: read.partial,
+    })
 }
 
-/// 候補の計算 1 回ぶん (印を付ける前の状態)。
+/// 読み取り 1 回ぶん。確かめた対応・候補の決まりは、応答を作るときに今のものを当てる
 #[derive(Debug, Clone)]
 struct Computed {
-    output: GuessOutput,
+    input: GuessInput,
     read: ReadSummary,
     problems: Vec<String>,
     at: String,
 }
 
-/// HubSpot を読んで候補を作る。読めなかった所は問題として言い、推測で埋めない。
-async fn compute(
-    client: &HubSpotClient,
-    cfg: &GuessConfig,
-    confirmed: &[ConfirmedFact],
-) -> Result<Computed, String> {
+impl Computed {
+    /// 担当の変更履歴を両方読めたか (欠けた結果を、次に比べる元にしないため)
+    fn complete(&self) -> bool {
+        self.input.owner_history.is_some() && self.input.consultant_history.is_some()
+    }
+
+    fn guess(&self, loaded: &Loaded) -> GuessOutput {
+        guess(&GuessInput {
+            config: loaded.config.clone(),
+            confirmed: confirmed_facts(&loaded.state),
+            ..self.input.clone()
+        })
+    }
+}
+
+/// HubSpot を読む。担当者の一覧のほかは、読めなかった所を問題として言って続ける (推測で埋めない)。
+async fn compute(client: &HubSpotClient, cfg: &GuessConfig) -> Result<Computed, String> {
     let now = chrono::Utc::now().with_timezone(&jst());
     let as_of = now.date_naive();
+    let since = ms_before(as_of, i64::from(cfg.lookback_days));
     let mut problems: Vec<String> = Vec::new();
+    let why =
+        |what: &str, e: HubSpotError| format!("{what}を読めませんでした（{}）", e.error_kind());
 
     let (owners, owners_truncated) = read_owners(client)
         .await
-        .map_err(|e| format!("担当者の一覧を読めませんでした（{}）", e.error_kind()))?;
+        .map_err(|e| why("担当者の一覧", e))?;
     if owners_truncated {
         problems.push("担当者の一覧が上限で途中までしか読めていません".to_string());
     }
-
     let pipelines = match read_pipelines(client).await {
-        Ok(p) => p,
+        Ok(p) => Some(p),
         Err(e) => {
+            problems.push(why("パイプライン定義", e));
+            None
+        }
+    };
+
+    // 担当の付け替え (事業部長・SV の手がかり)
+    let owner_history = match read_assigned(client, as_of, cfg.lookback_days).await {
+        Ok(read) => read_history(client, &read, HISTORY_OWNER).await,
+        Err(e) => Err(e),
+    };
+    let owner_history = owner_history
+        .map_err(|e| problems.push(why("担当（hubspot_owner_id）の変更履歴", e)))
+        .ok();
+
+    let mut deals: Vec<DealFact> = Vec::new();
+    let mut partial_deals = Vec::new();
+    let mut add = |function: Function, read: &DealRead| {
+        if read.partial {
+            partial_deals.push(function);
+        }
+        deals.extend(read.deals.iter().map(|(id, person)| DealFact {
+            id: id.clone(),
+            function,
+            person_id: person.clone(),
+        }));
+    };
+
+    // 納品管理のコンサル担当と、その付け替え (マネージャーの手がかり)
+    const UPDATED: &str = "hs_lastmodifieddate";
+    let consultant = read_deals(
+        client,
+        vec![
+            filter("pipeline", "EQ", DELIVERY_PIPELINE),
+            has(HISTORY_CONSULTANT),
+            filter(UPDATED, "GTE", since),
+        ],
+        HISTORY_CONSULTANT,
+        UPDATED,
+        MAX_DEALS,
+    )
+    .await;
+    let consultant_history = match consultant {
+        Ok(read) => {
+            add(Function::Cs, &read);
+            read_history(client, &read, HISTORY_CONSULTANT).await
+        }
+        Err(e) => Err(e),
+    };
+    let consultant_history = consultant_history
+        .map_err(|e| problems.push(why("納品管理のコンサル担当と、その変更履歴", e)))
+        .ok();
+
+    // BPO のアポインターと FS (所属の表)
+    for (function, key) in [
+        (Function::Bpo, &cfg.bpo_apo_stage),
+        (Function::Fs, &cfg.fs_apo_stage),
+    ] {
+        let Some(defs) = &pipelines else {
+            continue; // 定義を読めなかったことは上で言っている
+        };
+        let label = function.label();
+        let Some((pipeline, stage)) = resolve_stage(defs, key) else {
             problems.push(format!(
-                "パイプライン定義を読めなかったため、ステージでの判定はしていません（{}）",
-                e.error_kind()
+                "{label} のステージ（候補の決まりの設定）が HubSpot に見つからないため、件数を数えていません"
             ));
-            Pipelines::default()
+            continue;
+        };
+        let (filters, property, sort) = if function == Function::Bpo {
+            let entered = format!("hs_v2_date_entered_{stage}");
+            let filters = vec![has("bpo_26"), filter(&entered, "GTE", since)];
+            (filters, "bpo_26", entered)
+        } else {
+            let filters = vec![
+                filter("pipeline", "EQ", pipeline),
+                filter("dealstage", "EQ", stage),
+            ];
+            (filters, HISTORY_OWNER, UPDATED.to_string())
+        };
+        match read_deals(client, filters, property, &sort, MAX_DEALS).await {
+            Ok(read) => add(function, &read),
+            Err(e) => problems.push(why(&format!("{label} の取引"), e)),
         }
-    };
-    let stages = ResolvedStages {
-        fs_apo: resolve_stage(&pipelines, &cfg.fs_apo_stage),
-        bpo_apo: resolve_stage(&pipelines, &cfg.bpo_apo_stage),
-    };
-
-    let (deals, deals_truncated) = read_deals(client, as_of, cfg.lookback_days)
-        .await
-        .map_err(|e| format!("取引を読めませんでした（{}）", e.error_kind()))?;
-    if deals_truncated {
-        problems.push(format!(
-            "取引が上限（{} 件）で途中までしか読めていません",
-            MAX_DEAL_PAGES * DEAL_PAGE
-        ));
     }
 
-    let ids: Vec<String> = deals
-        .iter()
-        .take(MAX_HISTORY_DEALS)
-        .map(|d| d.id.clone())
-        .collect();
-    let truncated_history = deals.len() > MAX_HISTORY_DEALS;
-    if truncated_history {
-        problems.push(format!(
-            "担当の変更履歴は新しい {} 件ぶんだけ読んでいます",
-            MAX_HISTORY_DEALS
-        ));
-    }
-    let changes = if ids.is_empty() {
-        Vec::new()
-    } else {
-        match read_changes(client, &ids).await {
-            Ok(c) => c,
-            Err(e) => {
-                problems.push(e);
-                Vec::new()
-            }
-        }
-    };
-
-    let input = GuessInput {
-        as_of,
-        config: cfg.clone(),
-        owners: owners.clone(),
-        deals: deals.clone(),
-        owner_changes: changes.clone(),
-        // Zoom の部署と毎朝の DB の units・members は、この PR では読まない (未入力として扱う)
-        zoom_depts: Vec::new(),
-        org: OrgRecords::default(),
-        confirmed: confirmed.to_vec(),
-        stages,
-    };
-    let output = guess(&input);
+    let histories = [&owner_history, &consultant_history];
+    let sum =
+        |f: fn(&HistoryRead) -> u32| -> u32 { histories.iter().copied().flatten().map(f).sum() };
     let read = ReadSummary {
         owners: owners.iter().filter(|o| !o.archived).count() as u32,
         archived_owners: owners.iter().filter(|o| o.archived).count() as u32,
         deals: deals.len() as u32,
-        history_deals: ids.len() as u32,
-        changes: changes.len() as u32,
-        truncated_deals: deals_truncated,
-        truncated_history,
+        history_deals: sum(|h| h.deals),
+        changes: sum(|h| h.changes.len() as u32),
+        truncated_deals: !partial_deals.is_empty(),
+        truncated_history: histories.iter().copied().flatten().any(|h| h.partial),
     };
     Ok(Computed {
-        output,
+        input: GuessInput {
+            as_of,
+            config: cfg.clone(),
+            owners,
+            deals,
+            partial_deals,
+            owner_history,
+            consultant_history,
+            zoom_depts: Vec::new(),
+            org: OrgRecords::default(),
+            confirmed: Vec::new(),
+        },
         read,
         problems,
         at: now.to_rfc3339(),
     })
 }
 
-fn cache() -> &'static tokio::sync::Mutex<Option<(Instant, Arc<Computed>)>> {
-    static C: OnceLock<tokio::sync::Mutex<Option<(Instant, Arc<Computed>)>>> = OnceLock::new();
-    C.get_or_init(|| tokio::sync::Mutex::new(None))
+/// 覚えている材料と、いま走っている計算 (プロセスで 1 つ。単一インスタンス前提)
+#[derive(Default)]
+struct Slot {
+    ready: Option<(Instant, Arc<Computed>)>,
+    failed: Option<(Instant, String)>,
+    running: bool,
+    /// 候補の決まりを変えた回数 (変える前に始めた計算の結果を使わない)
+    generation: u64,
 }
 
-fn forget_cache() {
-    if let Ok(mut g) = cache().try_lock() {
-        *g = None;
-    }
+fn slot() -> MutexGuard<'static, Slot> {
+    static SLOT: OnceLock<Mutex<Slot>> = OnceLock::new();
+    SLOT.get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
-/// 覚えていればそれを返し、無ければ HubSpot を読んで作る。
-async fn cached_or_compute(
-    state: &Arc<AppState>,
-    cfg: &GuessConfig,
-    confirmed: &[ConfirmedFact],
-    force: bool,
-) -> Result<Arc<Computed>, String> {
-    if !force {
-        let guard = cache().lock().await;
-        if let Some((at, c)) = guard.as_ref() {
-            if at.elapsed() < CACHE_TTL {
-                return Ok(c.clone());
+/// いま出せるもの。**待たない** (計算は裏の 1 本)。
+struct Now {
+    computed: Option<Arc<Computed>>,
+    computing: bool,
+    failed: Option<String>,
+}
+
+/// 覚えている材料を返す。無い・古い・`force` なら、裏で読み始める。
+fn current(state: &Arc<AppState>, cfg: &GuessConfig, force: bool) -> Now {
+    let mut s = slot();
+    let fresh = matches!(&s.ready, Some((at, _)) if at.elapsed() < CACHE_TTL);
+    let just_failed = matches!(&s.failed, Some((at, _)) if at.elapsed() < RETRY_AFTER);
+    if !s.running && (force || (!fresh && !just_failed)) {
+        match state.crm_hubspot() {
+            None => {
+                s.failed = Some((
+                    Instant::now(),
+                    "HubSpot の鍵が設定されていません".to_string(),
+                ));
+            }
+            Some(client) => {
+                s.running = true;
+                s.failed = None;
+                let (cfg, generation) = (cfg.clone(), s.generation);
+                tokio::spawn(async move {
+                    // 途中で落ちても「作っています」のまま残らないよう、別のタスクにして待つ
+                    let task = tokio::spawn(async move {
+                        let client = client.background();
+                        tokio::time::timeout(COMPUTE_LIMIT, compute(&client, &cfg)).await
+                    });
+                    let result = match task.await {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(_)) => Err("時間がかかりすぎたため止めました".to_string()),
+                        Err(_) => Err("途中で止まりました".to_string()),
+                    };
+                    let mut s = slot();
+                    s.running = false;
+                    match result {
+                        _ if s.generation != generation => {}
+                        Ok(c) => s.ready = Some((Instant::now(), Arc::new(c))),
+                        Err(e) => {
+                            tracing::warn!(reason = %e, "flow roles: 候補を作れませんでした");
+                            s.failed = Some((Instant::now(), e));
+                        }
+                    }
+                });
             }
         }
     }
-    let client = state
-        .crm_hubspot()
-        .ok_or_else(|| "HubSpot の鍵が設定されていません".to_string())?;
-    let computed = Arc::new(compute(&client.background(), cfg, confirmed).await?);
-    *cache().lock().await = Some((Instant::now(), computed.clone()));
-    Ok(computed)
+    Now {
+        computed: s.ready.as_ref().map(|(_, c)| c.clone()),
+        computing: s.running,
+        failed: s.failed.as_ref().map(|(_, e)| e.clone()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1059,70 +1219,115 @@ fn csrf_ok(request: &axum::extract::Request) -> bool {
 
 #[derive(Debug, Default, Deserialize)]
 struct CandidatesQuery {
-    /// `1` で、覚えている候補を使わず HubSpot を読み直す
+    /// `1` で、覚えている候補があっても HubSpot を読み直す
     refresh: Option<String>,
 }
 
 struct Loaded {
     state: RolesState,
+    /// 決定の記録の更新時刻 (保存するときに、変わっていないことを確かめる)
+    version: String,
     snapshot: Option<RolesSnapshot>,
     config: GuessConfig,
+    config_roles: BTreeMap<String, String>,
     problems: Vec<String>,
+    /// 確かめた対応か決定の記録が読めない (保存しない)
+    broken: bool,
+}
+
+fn loaded_of(stored: &Stored) -> Loaded {
+    let value = |key: &str| stored.get(key).map(|(v, _)| v.as_str());
+    let (state, mut problems) = parse_state(value(ROLES_KEY), value(KEY_DECISIONS));
+    let broken = !problems.is_empty();
+    if broken {
+        problems.push(
+            "読めなかった分を消さないよう、直るまで保存を止めています。管理者に知らせてください"
+                .to_string(),
+        );
+    }
+    let (config, config_problems) = parse_config(value(KEY_CONFIG));
+    problems.extend(config_problems);
+    Loaded {
+        config_roles: roles_in_config(value(SETTINGS_KEY)),
+        version: stored
+            .get(KEY_DECISIONS)
+            .map(|(_, at)| at.clone())
+            .unwrap_or_default(),
+        snapshot: value(KEY_SNAPSHOT).and_then(|v| serde_json::from_str(v).ok()),
+        state,
+        config,
+        problems,
+        broken,
+    }
 }
 
 async fn load_all(audit: &AuditDb) -> Result<Loaded, String> {
     let audit = audit.clone();
-    tokio::task::spawn_blocking(move || {
-        let (state, mut problems) = load_state(&audit)?;
-        let (config, config_problems) = load_config(&audit)?;
-        problems.extend(config_problems);
-        let snapshot = load_snapshot(&audit)?;
-        Ok(Loaded {
-            state,
-            snapshot,
-            config,
-            problems,
-        })
-    })
-    .await
-    .map_err(|e| format!("設定を読む処理が失敗しました: {e}"))?
+    let stored = tokio::task::spawn_blocking(move || read_all(&audit))
+        .await
+        .map_err(|e| format!("設定を読む処理が失敗しました: {e}"))??;
+    Ok(loaded_of(&stored))
 }
 
-/// 応答を組み立てる。`prev_rows` は人が押した時点の候補 (変わった所の印の基準)。
-fn build_response(
-    loaded: &Loaded,
-    mut output: GuessOutput,
-    read: ReadSummary,
-    as_of: String,
-    source: &str,
-    stale: bool,
-    problems: Vec<String>,
-    mark: bool,
-) -> FlowRolesResponse {
-    if mark {
-        let prev = loaded
-            .snapshot
-            .as_ref()
-            .map(|s| s.output.rows.clone())
-            .unwrap_or_default();
-        mark_changes(&prev, &mut output);
+/// 応答を組み立てる (HubSpot は読まない)。
+fn respond(loaded: &Loaded, now: &Now) -> FlowRolesResponse {
+    let mut problems = loaded.problems.clone();
+    if let Some(e) = &now.failed {
+        problems.push(format!("候補を作れませんでした: {e}"));
     }
+    let (mut output, read, as_of, source) = match (&now.computed, &loaded.snapshot) {
+        (Some(c), snapshot) => {
+            problems.extend(c.problems.iter().cloned());
+            let mut output = c.guess(loaded);
+            let prev = snapshot.as_ref().map(|s| s.output.rows.as_slice());
+            mark_changes(prev.unwrap_or_default(), &mut output);
+            (output, c.read.clone(), c.at.clone(), "live")
+        }
+        (None, Some(s)) => (
+            s.output.clone(),
+            s.read.clone(),
+            s.computed_at.clone(),
+            "stored",
+        ),
+        (None, None) => Default::default(),
+    };
     let dismissed = dismissed_set(&loaded.state.decisions);
     for r in &mut output.rows {
-        if dismissed.contains(&(r.role.clone(), r.email.trim().to_lowercase())) {
-            r.dismissed = true;
-        }
-        // 確かめた対応は、この応答を作る時点のものを反映する (候補の計算が前の状態で作られていることがある)
+        r.dismissed = dismissed.contains(&(r.role.clone(), r.email.trim().to_lowercase()));
         r.confirmed_state = match loaded.state.confirmed.get(&r.role) {
             None => "none".to_string(),
             Some(e) if e.trim().eq_ignore_ascii_case(r.email.trim()) => "same".to_string(),
             Some(_) => "different".to_string(),
         };
     }
+    // 確かめておらず、選べる候補も無い役割は、人を入れられるように必ず出す
+    output
+        .unfilled_roles
+        .retain(|u| !loaded.state.confirmed.contains_key(&u.role));
+    for role in KNOWN_ROLES {
+        let rows = || output.rows.iter().filter(|r| r.role == role);
+        if loaded.state.confirmed.contains_key(role)
+            || rows().any(|r| !r.dismissed)
+            || output.unfilled_roles.iter().any(|u| u.role == role)
+        {
+            continue;
+        }
+        let reason = if rows().next().is_some() {
+            "候補を全部外しています"
+        } else {
+            "候補はまだありません"
+        };
+        output.unfilled_roles.push(UnfilledRole {
+            role: role.to_string(),
+            reason: reason.to_string(),
+            confirmable: true,
+        });
+    }
     FlowRolesResponse {
         as_of,
-        source: source.to_string(),
-        stale,
+        source: if source.is_empty() { "none" } else { source }.to_string(),
+        computing: now.computing,
+        stale: source == "stored",
         read,
         confirmed: confirmed_views(&loaded.state, &output.rows),
         rows: output.rows,
@@ -1130,6 +1335,12 @@ fn build_response(
         unfilled_roles: output.unfilled_roles,
         excluded: output.excluded,
         confirmed_issues: output.confirmed_issues,
+        config_roles: loaded
+            .config_roles
+            .iter()
+            .filter(|(role, _)| !loaded.state.confirmed.contains_key(*role))
+            .map(|(role, email)| format!("{role}（{}）", email.trim()))
+            .collect(),
         removed: output.removed,
         notes: output.notes,
         problems,
@@ -1164,50 +1375,63 @@ async fn candidates(
             )
         }
     };
-    let force = q
-        .refresh
-        .as_deref()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let facts = confirmed_facts(&loaded.state);
-    match cached_or_compute(&state, &loaded.config, &facts, force).await {
-        Ok(c) => {
-            let mut problems = loaded.problems.clone();
-            problems.extend(c.problems.clone());
-            json_response(build_response(
-                &loaded,
-                c.output.clone(),
-                c.read.clone(),
-                c.at.clone(),
-                "live",
-                false,
-                problems,
-                true,
-            ))
-        }
-        Err(e) => match loaded.snapshot.clone() {
-            Some(snap) => {
-                let mut problems = loaded.problems.clone();
-                problems.push(format!(
-                    "HubSpot を読めなかったため、保存された候補を出しています: {e}"
-                ));
-                json_response(build_response(
-                    &loaded,
-                    snap.output,
-                    snap.read,
-                    snap.computed_at,
-                    "stored",
-                    true,
-                    problems,
-                    false,
-                ))
-            }
-            None => err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "hubspot_unavailable",
-                &format!("候補を作れませんでした: {e}"),
-            ),
-        },
+    let force = q.refresh.as_deref() == Some("1");
+    let now = current(&state, &loaded.config, force);
+    json_response(respond(&loaded, &now))
+}
+
+/// 確かめる人が、HubSpot の有効な担当者にいるか。いなければ、もう一度確かめてもらう文
+fn unlisted_reason(now: &Now, email: &str) -> Option<&'static str> {
+    let Some(c) = &now.computed else {
+        return Some(
+            "HubSpot の担当者の一覧をまだ読めていないため、この人がいるか確かめられません",
+        );
+    };
+    let mut same = c
+        .input
+        .owners
+        .iter()
+        .filter(|o| o.email.trim().eq_ignore_ascii_case(email.trim()))
+        .peekable();
+    if same.peek().is_none() {
+        Some("このメールの人は、HubSpot の担当者に見つかりません")
+    } else if same.all(|o| o.archived) {
+        Some("この人は、HubSpot でアーカイブ済み（退職など）です")
+    } else {
+        None
     }
+}
+
+/// 1 回の決定で書く値 (1 つの文でまとめて書く)
+fn values_to_save(
+    next: &Loaded,
+    now: &Now,
+) -> Result<Vec<(&'static str, String)>, serde_json::Error> {
+    let mut values = vec![
+        (ROLES_KEY, serde_json::to_string(&next.state.confirmed)?),
+        (KEY_DECISIONS, serde_json::to_string(&next.state.decisions)?),
+    ];
+    // 欠けた読み取りの結果を、次に比べる元・表示用の候補にしない
+    if let Some(c) = now.computed.as_ref().filter(|c| c.complete()) {
+        let mut rows = c.guess(next).rows;
+        // 比べるのに要るのは候補の行だけ (退職者・所属の表は残さない)
+        let snapshot = RolesSnapshot {
+            computed_at: c.at.clone(),
+            output: GuessOutput {
+                rows: rows.clone(),
+                ..GuessOutput::default()
+            },
+            read: c.read.clone(),
+        };
+        values.push((KEY_SNAPSHOT, serde_json::to_string(&snapshot)?));
+        let dismissed = dismissed_set(&next.state.decisions);
+        for r in &mut rows {
+            r.dismissed = dismissed.contains(&(r.role.clone(), r.email.trim().to_lowercase()));
+        }
+        let map = candidate_map(&rows, &next.state.confirmed);
+        values.push((KEY_ROLE_CANDIDATES, serde_json::to_string(&map)?));
+    }
+    Ok(values)
 }
 
 async fn decide(
@@ -1251,7 +1475,7 @@ async fn decide(
             "いまは保存できません",
         );
     };
-    let loaded = match load_all(&audit).await {
+    let mut loaded = match load_all(&audit).await {
         Ok(l) => l,
         Err(e) => {
             return err(
@@ -1261,97 +1485,56 @@ async fn decide(
             )
         }
     };
-
-    // 候補の表 (根拠の文とチーム)。HubSpot を読めなくても、決めたことは通す
-    let facts = confirmed_facts(&loaded.state);
-    let computed = cached_or_compute(&state, &loaded.config, &facts, false)
-        .await
-        .ok();
-    let rows: Vec<CandidateRow> = computed
-        .as_ref()
-        .map(|c| c.output.rows.clone())
-        .or_else(|| loaded.snapshot.as_ref().map(|s| s.output.rows.clone()))
-        .unwrap_or_default();
-    let teams = rows
-        .iter()
-        .find(|r| r.email.trim().eq_ignore_ascii_case(req.email.trim()))
-        .map(|r| r.teams.clone())
-        .unwrap_or_default();
-    let at = chrono::Utc::now().with_timezone(&jst()).to_rfc3339();
-    let next = match apply_decision(&loaded.state, &req, &w.email, &at, &teams) {
-        Ok(n) => n,
-        Err(e) => return err(e.status(), e.code(), &e.message()),
-    };
-
-    // 表示用の候補 (確かめた役割・外した行は入れない) と、候補の表の基準
-    let mut marked: Vec<CandidateRow> = rows.clone();
-    let dismissed = dismissed_set(&next.decisions);
-    for r in &mut marked {
-        if dismissed.contains(&(r.role.clone(), r.email.trim().to_lowercase())) {
-            r.dismissed = true;
-        }
-    }
-    // 候補の表を読めていないときは、表示用の候補を上書きしない (確かめた対応だけを書く)
-    let candidates = (!rows.is_empty()).then(|| candidate_map(&marked, &next.confirmed));
-    let snapshot = computed.as_ref().map(|c| RolesSnapshot {
-        computed_at: c.at.clone(),
-        output: c.output.clone(),
-        read: c.read.clone(),
-    });
-
-    let by = w.email.clone();
-    let next_for_save = next.clone();
-    let candidates_for_save = candidates.clone();
-    let saved = tokio::task::spawn_blocking(move || {
-        save_state(&audit, &next_for_save, &by)?;
-        if let Some(map) = &candidates_for_save {
-            save_candidates(&audit, map, &by)?;
-        }
-        if let Some(snap) = &snapshot {
-            save_snapshot(&audit, snap, &by)?;
-        }
-        Ok::<(), String>(())
-    })
-    .await;
-    if !matches!(saved, Ok(Ok(()))) {
+    if loaded.broken {
         return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "save_failed",
-            "保存の途中で失敗しました。画面を開き直して、状態を確認してください",
+            StatusCode::CONFLICT,
+            "state_broken",
+            &loaded.problems.join("。"),
         );
     }
 
-    // 次の画面は、確かめた対応を変えた後の状態で作り直す (覚えている候補は使わない)
-    let fresh = cached_or_compute(&state, &loaded.config, &confirmed_facts(&next), true)
-        .await
-        .ok();
-    let mut loaded = loaded;
-    loaded.state = next;
-    let (output, read, as_of, source) = match fresh.as_ref() {
-        Some(c) => (c.output.clone(), c.read.clone(), c.at.clone(), "live"),
-        None => match loaded.snapshot.clone() {
-            Some(snap) => (snap.output, snap.read, snap.computed_at, "stored"),
-            None => (GuessOutput::default(), ReadSummary::default(), at, "stored"),
-        },
+    let now = current(&state, &loaded.config, false);
+    if req.action.trim() == "confirm" && !req.accept_unlisted {
+        if let Some(why) = unlisted_reason(&now, &req.email) {
+            return err(StatusCode::CONFLICT, "needs_ack", why);
+        }
+    }
+    let same = |email: &str| email.trim().eq_ignore_ascii_case(req.email.trim());
+    let teams = now
+        .computed
+        .as_ref()
+        .and_then(|c| c.input.owners.iter().find(|o| same(&o.email)))
+        .map(|o| o.teams.clone())
+        .unwrap_or_default();
+    let at = chrono::Utc::now().with_timezone(&jst()).to_rfc3339();
+    loaded.state = match apply_decision(&loaded.state, &req, &w.email, &at, &teams) {
+        Ok(n) => n,
+        Err(e) => return err(e.status(), e.code(), &e.message()),
     };
-    let mut problems = loaded.problems.clone();
-    match fresh.as_ref() {
-        Some(c) => problems.extend(c.problems.clone()),
-        None => problems.push(
-            "HubSpot を読めなかったため、保存された候補を出しています（確かめた対応は保存済みです）"
-                .to_string(),
+    let Ok(values) = values_to_save(&loaded, &now) else {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "save_failed",
+            "保存する形を作れませんでした。何も保存されていません",
+        );
+    };
+    let version = loaded.version.clone();
+    let saved =
+        tokio::task::spawn_blocking(move || save_decision(&audit, &values, &version, &w.email))
+            .await;
+    match saved {
+        Ok(Ok(true)) => json_response(respond(&loaded, &now)),
+        Ok(Ok(false)) => err(
+            StatusCode::CONFLICT,
+            "changed",
+            "ほかの保存が先に入ったため、保存していません。最新の状態を出しました。確かめてから、もう一度押してください",
+        ),
+        _ => err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "save_failed",
+            "保存できたか確かめられません。画面を開き直して、状態を確かめてください",
         ),
     }
-    json_response(build_response(
-        &loaded,
-        output,
-        read,
-        as_of,
-        source,
-        fresh.is_none(),
-        problems,
-        fresh.is_some(),
-    ))
 }
 
 async fn put_config(
@@ -1415,7 +1598,12 @@ async fn put_config(
             "保存できませんでした。何も保存されていません",
         );
     }
-    forget_cache();
+    {
+        let mut s = slot();
+        s.ready = None;
+        s.failed = None;
+        s.generation += 1;
+    }
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({ "ok": true })),
@@ -1566,27 +1754,23 @@ mod tests {
     }
 
     #[test]
-    fn 表に無い役割と形のないメールは確かめられない() {
+    fn ユニット長も確かめられ_形のないメールは確かめられない() {
         let state = RolesState::default();
-        let e = apply_decision(
+        let next = apply_decision(
             &state,
             &req("ユニット長", "a@example.com", "confirm"),
             "o",
             "t",
             &[],
         )
-        .expect_err("弾く");
-        assert_eq!(e, DecideError::RoleNotSupported("ユニット長".into()));
-        // 外すことはできる (候補の表から外すだけ)
-        let next = apply_decision(
-            &state,
-            &req("ユニット長", "a@example.com", "dismiss"),
-            "o",
-            "t",
-            &[],
-        )
         .expect("通る");
-        assert!(next.confirmed.is_empty());
+        assert_eq!(next.confirmed.len(), 1);
+        // 流れの見張り役が読める形で書く
+        let raw = serde_json::to_string(&next.confirmed).unwrap();
+        assert_eq!(
+            crate::flow::rules::parse_confirmed_roles(&raw).unwrap(),
+            next.confirmed
+        );
         for bad in [
             "",
             "a",
@@ -1645,6 +1829,43 @@ mod tests {
         let dismissed = dismissed_set(&next.decisions);
         assert!(dismissed.contains(&("SV".to_string(), "b@example.com".to_string())));
         assert!(!dismissed.contains(&("マネージャー".to_string(), "a@example.com".to_string())));
+    }
+
+    #[test]
+    fn 確かめた行を直すと元の確かめを外して新しい方だけが残る() {
+        let mut state = RolesState::default();
+        state.confirmed.insert("SV".into(), "a@example.com".into());
+        // 役割を変える
+        let mut r = req("マネージャー", "a@example.com", "confirm");
+        r.from_role = "SV".into();
+        r.from_email = "A@example.com".into();
+        let next = apply_decision(&state, &r, "o", "t", &[]).expect("通る");
+        assert_eq!(
+            next.confirmed.keys().collect::<Vec<_>>(),
+            vec!["マネージャー"]
+        );
+        let actions: Vec<&str> = next.decisions.iter().map(|d| d.action.as_str()).collect();
+        assert_eq!(actions, vec!["unconfirm", "dismiss", "confirm"]);
+        // 同じ役割のまま人を変える
+        let mut r = req("SV", "b@example.com", "confirm");
+        r.from_role = "SV".into();
+        r.from_email = "a@example.com".into();
+        let next = apply_decision(&state, &r, "o", "t", &[]).expect("通る");
+        assert_eq!(
+            next.confirmed.get("SV").map(String::as_str),
+            Some("b@example.com")
+        );
+        // 移る先に別の人がいれば何も変えない
+        state
+            .confirmed
+            .insert("マネージャー".into(), "c@example.com".into());
+        let mut r = req("マネージャー", "a@example.com", "confirm");
+        r.from_role = "SV".into();
+        r.from_email = "a@example.com".into();
+        assert!(matches!(
+            apply_decision(&state, &r, "o", "t", &[]),
+            Err(DecideError::RoleTaken { .. })
+        ));
     }
 
     #[test]
@@ -1769,212 +1990,282 @@ mod tests {
             assert_eq!(c.from_id.as_deref(), Some("2"));
             assert_eq!(c.to_id.as_deref(), Some("3"));
             assert_eq!(c.by_user_id.as_deref(), Some("u-1"));
-            assert!(c.bulk_source);
+            assert!(c.bulk_source && c.by_person);
             assert_eq!(
                 c.changed_at.date(),
                 NaiveDate::from_ymd_opt(2026, 12, 20).unwrap()
             );
         }
+        // ワークフロー・連携の変更は、人の操作ではない
+        let rec = json!({"id": "D3", "propertiesWithHistory": {"consultant": [
+            {"value": "2", "timestamp": "2026-12-10T01:00:00Z", "sourceType": "CRM_UI"},
+            {"value": "3", "timestamp": "2026-12-20T01:00:00Z", "updatedByUserId": "u-1", "sourceType": "AUTOMATION_PLATFORM"},
+        ]}});
+        assert!(!changes_of(&rec, "D3", "consultant")[0].by_person);
         // 履歴が無ければ何も作らない
         assert!(changes_of(&json!({"id": "D2"}), "D2", "hubspot_owner_id").is_empty());
     }
 
     // --- 保存 ---
 
+    fn owner(email: &str, archived: bool) -> OwnerFact {
+        OwnerFact {
+            id: email.into(),
+            email: email.into(),
+            name: "架空 太郎".into(),
+            archived,
+            teams: vec!["新規営業".into()],
+            user_id: Some("u-1".into()),
+        }
+    }
+
+    /// `u-1` (a@example.com) が 12 件をまとめて付け替えた読み取り
+    fn computed() -> Computed {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        Computed {
+            input: GuessInput {
+                as_of: NaiveDate::from_ymd_opt(2026, 12, 30).unwrap(),
+                config: GuessConfig::default_config(),
+                owners: vec![
+                    owner("a@example.com", false),
+                    owner("old@example.com", true),
+                ],
+                deals: vec![],
+                partial_deals: vec![],
+                owner_history: Some(HistoryRead {
+                    changes: (0..12)
+                        .map(|n| OwnerChangeFact {
+                            deal_id: format!("D{n}"),
+                            property: HISTORY_OWNER.into(),
+                            changed_at: day.and_hms_opt(10, 0, 0).unwrap(),
+                            from_id: Some("x".into()),
+                            to_id: Some("y".into()),
+                            by_user_id: Some("u-1".into()),
+                            bulk_source: true,
+                            by_person: true,
+                        })
+                        .collect(),
+                    deals: 12,
+                    total: 12,
+                    partial: false,
+                }),
+                consultant_history: Some(HistoryRead::default()),
+                zoom_depts: vec![],
+                org: OrgRecords::default(),
+                confirmed: vec![],
+            },
+            read: ReadSummary::default(),
+            problems: vec![],
+            at: "2026-12-30T09:00:00+09:00".into(),
+        }
+    }
+
+    fn now(computed: Option<Computed>) -> Now {
+        Now {
+            computed: computed.map(Arc::new),
+            computing: false,
+            failed: None,
+        }
+    }
+
+    fn stored(values: &[(&str, &str)]) -> Loaded {
+        loaded_of(
+            &values
+                .iter()
+                .map(|(k, v)| (k.to_string(), (v.to_string(), "t1".to_string())))
+                .collect(),
+        )
+    }
+
     #[tokio::test]
-    async fn 確かめた対応と候補の表を保存して読み戻せる() {
+    async fn 先に入った保存を後の保存で消さない() {
         let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
-        let audit2 = audit.clone();
-        let saved = tokio::task::spawn_blocking(move || {
-            let mut state = RolesState::default();
-            state = apply_decision(
-                &state,
-                &req("SV", "a@example.com", "confirm"),
-                "o@example.com",
+        let decide = |loaded: &Loaded, role: &str| {
+            let state = apply_decision(
+                &loaded.state,
+                &req(role, "a@example.com", "confirm"),
+                "o",
                 "t",
-                &["BPO_リクロジ".to_string()],
+                &[],
             )
             .expect("通る");
-            save_state(&audit2, &state, "o@example.com")?;
-            let mut map = BTreeMap::new();
-            map.insert("事業部長".to_string(), "b@example.com".to_string());
-            save_candidates(&audit2, &map, "o@example.com")?;
-            let snap = RolesSnapshot {
-                computed_at: "2026-12-30T09:00:00+09:00".into(),
-                output: GuessOutput {
-                    rows: vec![row("SV", "a@example.com")],
-                    ..GuessOutput::default()
-                },
-                read: ReadSummary {
-                    owners: 3,
-                    ..ReadSummary::default()
-                },
+            let next = Loaded {
+                state,
+                version: loaded.version.clone(),
+                ..loaded_of(&Stored::new())
             };
-            save_snapshot(&audit2, &snap, "o@example.com")?;
-            let (loaded, problems) = load_state(&audit2)?;
-            let (cfg, cfg_problems) = load_config(&audit2)?;
-            let snap_back = load_snapshot(&audit2)?;
-            let candidates = load_raw(&audit2, KEY_ROLE_CANDIDATES)?;
-            Ok::<_, String>((loaded, problems, cfg, cfg_problems, snap_back, candidates))
+            values_to_save(&next, &now(Some(computed()))).expect("書き出せる")
+        };
+        tokio::task::spawn_blocking(move || {
+            // 2 人が同じ状態を読んでから、別々の役割を確かめる
+            let first = loaded_of(&read_all(&audit).unwrap());
+            let second = loaded_of(&read_all(&audit).unwrap());
+            assert!(
+                save_decision(&audit, &decide(&first, "SV"), &first.version, "o").expect("書ける")
+            );
+            let late = decide(&second, "経理");
+            assert!(!save_decision(&audit, &late, &second.version, "p").expect("書ける"));
+            // 先の保存がそのまま残る (対応も記録も)
+            let after = loaded_of(&read_all(&audit).unwrap());
+            assert_eq!(after.state.confirmed.keys().collect::<Vec<_>>(), vec!["SV"]);
+            assert_eq!(after.state.decisions.len(), 1);
+            assert!(!after.broken && after.snapshot.is_some());
+            // 読み直してからなら両方残る
+            assert!(
+                save_decision(&audit, &decide(&after, "経理"), &after.version, "p")
+                    .expect("書ける")
+            );
+            let after = loaded_of(&read_all(&audit).unwrap());
+            assert_eq!(after.state.confirmed.len(), 2);
+            assert_eq!(after.state.decisions.len(), 2);
         })
         .await
-        .expect("join")
-        .expect("保存できる");
-
-        let (loaded, problems, cfg, cfg_problems, snap, candidates) = saved;
-        assert!(problems.is_empty());
-        assert!(cfg_problems.is_empty());
-        assert_eq!(
-            loaded.confirmed.get("SV").map(String::as_str),
-            Some("a@example.com")
-        );
-        assert_eq!(loaded.decisions.len(), 1);
-        assert_eq!(cfg.lookback_days, 90);
-        let snap = snap.expect("候補の表");
-        assert_eq!(snap.output.rows.len(), 1);
-        assert_eq!(snap.read.owners, 3);
-        assert_eq!(
-            candidates.as_deref(),
-            Some(r#"{"事業部長":"b@example.com"}"#),
-            "表示用の候補は確かめた対応とは別の鍵"
-        );
+        .expect("join");
     }
 
-    #[tokio::test]
-    async fn 確かめた対応に表に無い役割や壊れた形があっても_確かめた対応に入れない() {
-        let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
-        let audit2 = audit.clone();
-        let (loaded, problems) = tokio::task::spawn_blocking(move || {
-            ensure_table(&audit2)?;
-            save_raw(
-                &audit2,
-                KEY_ROLES,
-                r#"{"SV":"a@example.com","ユニット長":"b@example.com","経理":"not-an-email"}"#,
-                "o",
-            )?;
-            save_raw(&audit2, KEY_DECISIONS, "{broken", "o")?;
-            load_state(&audit2)
-        })
-        .await
-        .expect("join")
-        .expect("読める");
-        assert_eq!(loaded.confirmed.len(), 1, "使える行だけ");
-        assert_eq!(
-            loaded.confirmed.get("SV").map(String::as_str),
-            Some("a@example.com")
-        );
-        assert!(loaded.decisions.is_empty());
-        assert_eq!(
-            problems.len(),
-            2,
-            "読み飛ばした 2 件のまとめと、決定の記録が読めない 1 件"
-        );
-        assert!(problems.iter().any(|p| p.contains("2 件")), "{problems:?}");
-        assert!(
-            problems.iter().any(|p| p.contains("roles_decisions")),
-            "{problems:?}"
-        );
+    #[test]
+    fn 読めない保存があれば保存を止める() {
+        let l = stored(&[(ROLES_KEY, r#"{"SV":"a@example.com","経理":"not-an-email"}"#)]);
+        assert_eq!(l.state.confirmed.len(), 1);
+        assert!(l.broken);
+        assert!(stored(&[(ROLES_KEY, "{broken")]).broken);
+        assert!(stored(&[(KEY_DECISIONS, "{broken")]).broken);
+        let ok = stored(&[(
+            ROLES_KEY,
+            r#"{"SV":"a@example.com","ユニット長":"b@example.com"}"#,
+        )]);
+        assert!(!ok.broken);
+        assert_eq!(ok.state.confirmed.len(), 2);
     }
 
-    #[tokio::test]
-    async fn 候補の決まりの上書きを保存して読み戻せる() {
-        let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
-        let audit2 = audit.clone();
-        let (cfg, problems) = tokio::task::spawn_blocking(move || {
-            let cfg: GuessConfig =
-                serde_json::from_str(r#"{"bulk_min_deals": 8}"#).expect("読める");
-            save_config(&audit2, &cfg, "o")?;
-            load_config(&audit2)
-        })
-        .await
-        .expect("join")
-        .expect("保存できる");
+    #[test]
+    fn 欠けた読み取りは次に比べる元にせず_残すのは候補の行だけ() {
+        let next = stored(&[]);
+        let keys = |c: Computed| -> Vec<&'static str> {
+            values_to_save(&next, &now(Some(c)))
+                .unwrap()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect()
+        };
+        assert_eq!(
+            keys(computed()),
+            vec![ROLES_KEY, KEY_DECISIONS, KEY_SNAPSHOT, KEY_ROLE_CANDIDATES]
+        );
+        let mut c = computed();
+        c.input.owner_history = None;
+        assert_eq!(keys(c), vec![ROLES_KEY, KEY_DECISIONS]);
+        let values = values_to_save(&next, &now(Some(computed()))).unwrap();
+        assert!(values[2].1.contains("a@example.com"));
+        assert!(!values[2].1.contains("old@example.com"), "退職者は残さない");
+    }
+
+    #[test]
+    fn 担当者にいない人と退職者はもう一度確かめてもらう() {
+        let n = now(Some(computed()));
+        assert_eq!(unlisted_reason(&n, "A@example.com"), None);
+        assert!(unlisted_reason(&n, "old@example.com")
+            .unwrap()
+            .contains("アーカイブ済み"));
+        assert!(unlisted_reason(&n, "typo@example.com")
+            .unwrap()
+            .contains("見つかりません"));
+        assert!(unlisted_reason(&now(None), "a@example.com")
+            .unwrap()
+            .contains("まだ読めていない"));
+    }
+
+    #[test]
+    fn 候補の決まりの上書きを読む() {
+        let (cfg, problems) = parse_config(Some(r#"{"bulk_min_deals": 8}"#));
         assert_eq!(cfg.bulk_min_deals, 8);
         assert!(problems.is_empty());
+        let (cfg, problems) = parse_config(Some("{broken"));
+        assert_eq!(cfg, GuessConfig::default_config());
+        assert_eq!(problems.len(), 1);
     }
 
     // --- 応答 ---
 
     #[test]
     fn 応答では外した行に印が付き_確かめた対応の一覧が出る() {
-        let mut state = RolesState::default();
-        state = apply_decision(
-            &state,
-            &req("SV", "a@example.com", "confirm"),
-            "o@example.com",
-            "2026-12-30T09:00:00+09:00",
-            &["BPO_リクロジ".to_string()],
-        )
-        .expect("通る");
-        state = apply_decision(
-            &state,
-            &req("事業部長", "b@example.com", "dismiss"),
-            "o@example.com",
-            "2026-12-30T09:05:00+09:00",
-            &[],
-        )
-        .expect("通る");
-        let loaded = Loaded {
-            state,
-            snapshot: None,
-            config: GuessConfig::default_config(),
-            problems: vec![],
-        };
-        let output = GuessOutput {
-            rows: vec![row("SV", "a@example.com"), row("事業部長", "b@example.com")],
-            ..GuessOutput::default()
-        };
-        let body = build_response(
-            &loaded,
-            output,
-            ReadSummary::default(),
-            "2026-12-30T09:00:00+09:00".into(),
-            "live",
-            false,
-            vec![],
-            true,
-        );
-        assert_eq!(body.rows.len(), 2);
-        assert!(!body.rows[0].dismissed, "確かめた行は外れていない");
-        assert!(body.rows[1].dismissed, "外した行に印が付く");
+        let mut loaded = stored(&[]);
+        for r in [
+            req("SV", "a@example.com", "confirm"),
+            req("事業部長", "a@example.com", "dismiss"),
+        ] {
+            loaded.state = apply_decision(
+                &loaded.state,
+                &r,
+                "o@example.com",
+                "t",
+                &["新規営業".into()],
+            )
+            .expect("通る");
+        }
+        let body = respond(&loaded, &now(Some(computed())));
+        assert_eq!(body.source, "live");
+        let of = |role: &str| body.rows.iter().find(|r| r.role == role).expect("行");
+        assert!(!of("SV").dismissed);
+        assert_eq!(of("SV").confirmed_state, "same");
+        assert!(of("事業部長").dismissed);
         assert_eq!(body.confirmed.len(), 1);
-        assert_eq!(body.confirmed[0].role, "SV");
         assert_eq!(body.confirmed[0].decided_by, "o@example.com");
-        assert_eq!(body.confirmed[0].teams, vec!["BPO_リクロジ".to_string()]);
-        assert_eq!(body.known_roles.len(), 6);
-        assert!(body
-            .notes
+        assert_eq!(body.confirmed[0].teams, vec!["新規営業".to_string()]);
+        assert_eq!(body.known_roles.len(), KNOWN_ROLES.len());
+        // 確かめておらず、選べる候補も無い役割は全部、人を入れられるように出す
+        let unfilled: Vec<&str> = body
+            .unfilled_roles
             .iter()
-            .any(|n| n.contains("前回の一覧が無いため")));
+            .map(|u| u.role.as_str())
+            .collect();
+        for role in ["事業部長", "業務管理部", "経理", "管理", "ユニット長"] {
+            assert!(unfilled.contains(&role), "{role}: {unfilled:?}");
+        }
+        assert!(!unfilled.contains(&"SV"));
+        let v = serde_json::to_value(&body).expect("書き出せる");
+        assert_eq!(v["rows"][0]["evidence"][0]["source"], "owner_history");
+        assert_eq!(v["computing"], false);
     }
 
     #[test]
-    fn 応答の行は_json_で往復できる() {
-        let loaded = Loaded {
-            state: RolesState::default(),
-            snapshot: None,
-            config: GuessConfig::default_config(),
-            problems: vec![],
-        };
-        let body = build_response(
-            &loaded,
-            GuessOutput {
+    fn まだ読めていないときも_保存された候補か空で答える() {
+        // 何も無い: 作っていることと、人を入れられる役割を出す
+        let mut n = now(None);
+        n.computing = true;
+        let body = respond(&stored(&[]), &n);
+        assert_eq!(body.source, "none");
+        assert!(body.computing && !body.stale);
+        assert_eq!(body.unfilled_roles.len(), KNOWN_ROLES.len());
+        // 前の候補がある
+        let snap = RolesSnapshot {
+            computed_at: "2026-12-29T09:00:00+09:00".into(),
+            output: GuessOutput {
                 rows: vec![row("SV", "a@example.com")],
                 ..GuessOutput::default()
             },
-            ReadSummary::default(),
-            "t".into(),
-            "live",
-            false,
-            vec![],
-            false,
-        );
-        let v = serde_json::to_value(&body).expect("書き出せる");
-        assert_eq!(v["rows"][0]["role"], "SV");
-        assert_eq!(v["rows"][0]["confidence"], "mid");
-        assert_eq!(v["rows"][0]["evidence"][0]["source"], "owner_history");
-        assert_eq!(v["rows"][0]["evidence"][0]["count"], 12);
-        assert_eq!(v["source"], "live");
-        assert_eq!(v["stale"], false);
+            read: ReadSummary::default(),
+        };
+        let raw = serde_json::to_string(&snap).unwrap();
+        let mut n = now(None);
+        n.failed = Some("担当者の一覧を読めませんでした".into());
+        let body = respond(&stored(&[(KEY_SNAPSHOT, raw.as_str())]), &n);
+        assert_eq!((body.source.as_str(), body.stale), ("stored", true));
+        assert_eq!(body.rows.len(), 1);
+        assert!(body.problems[0].contains("担当者の一覧を読めませんでした"));
+    }
+
+    #[test]
+    fn 決まりの表に値がある役割を知らせる() {
+        let mut cfg = FlowConfig::default_rules();
+        cfg.roles.insert("SV".into(), "a@example.com".into());
+        cfg.roles.insert("経理".into(), "b@example.com".into());
+        let raw = serde_json::to_string(&cfg).unwrap();
+        let l = stored(&[
+            (SETTINGS_KEY, raw.as_str()),
+            (ROLES_KEY, r#"{"SV":"c@example.com"}"#),
+        ]);
+        let body = respond(&l, &now(None));
+        assert_eq!(body.config_roles, vec!["経理（b@example.com）".to_string()]);
     }
 }

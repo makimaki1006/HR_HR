@@ -1,15 +1,17 @@
 // /app/admin?view=flow-roles: 担当の対応表の候補を確かめる画面 (仕様の 3-2)。オーナーと管理者だけ。
 // 候補は GET /api/flow/roles/candidates、決定は POST /api/flow/roles/decide。&mode=fixture で架空のデータ。
 // 候補は候補のまま出す。管理者が「確かめた」を押した行だけが、確かめた対応 (roles) に入る。
-import { useState } from 'react';
-import { ApiHttpError, apiPost, type ApiError } from '../../api/client';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ApiHttpError, AuthRequiredError, apiGet, apiPost, type ApiError } from '../../api/client';
 import type { CandidateRow } from '../../generated/CandidateRow';
 import type { FlowRoleDecisionRequest } from '../../generated/FlowRoleDecisionRequest';
 import type { FlowRolesResponse } from '../../generated/FlowRolesResponse';
-import { useApiGet, type ApiState } from './useApiGet';
+import { redirectToLogin } from '../../shell/navigation';
 
 const CANDIDATES_PATH = '/api/flow/roles/candidates';
 const DECIDE_PATH = '/api/flow/roles/decide';
+/** 候補を作っている間、取り直す間隔 */
+const POLL_MS = 5_000;
 
 /** 確からしさは文字と印で出す (色だけに頼らない) */
 function confidenceText(c: CandidateRow['confidence']): string {
@@ -26,7 +28,12 @@ function rowKey(r: CandidateRow): string {
   return `${r.role}\u0000${r.email}`;
 }
 
-function errorText(e: ApiError): { title: string; detail: string } {
+function errorCode(e: ApiError): string {
+  const code = e instanceof ApiHttpError ? (e.body as { error?: unknown } | undefined)?.error : '';
+  return typeof code === 'string' ? code : '';
+}
+
+function errorText(e: ApiError, saving: boolean): { title: string; detail: string } {
   if (e instanceof ApiHttpError) {
     const body = e.body as { message?: unknown } | undefined;
     const message = typeof body?.message === 'string' ? body.message : '';
@@ -36,19 +43,30 @@ function errorText(e: ApiError): { title: string; detail: string } {
         detail: message !== '' ? message : 'この画面は、オーナーと管理者だけが見られます。',
       };
     }
-    if (message !== '') return { title: '保存できませんでした', detail: message };
+    if (message !== '') return { title: saving ? '保存できませんでした' : '読み込めませんでした', detail: message };
   }
-  return { title: 'サーバ応答を取得できませんでした', detail: e.message };
+  return saving
+    ? { title: '保存できたか確かめられません', detail: '画面を開き直して、確かめた対応を見てください。' }
+    : { title: 'サーバ応答を取得できませんでした', detail: e.message };
 }
 
 function localTime(iso: string): string {
   return iso === '' ? '-' : iso.replace('T', ' ').slice(0, 16);
 }
 
+/** 押した操作ごとの、保存できたときの文 */
+const SAVED: Record<string, string> = {
+  confirm: '保存しました。確かめた対応に入り、割り当てに使われます。',
+  unconfirm: '確かめを外しました。この人は割り当てに使われません。',
+  dismiss: '候補から外しました。確かめた対応は変わっていません。',
+  restore: '候補に戻しました。確かめるまで割り当てには使われません。',
+};
+
 /** 架空の見本 (画面を偽のデータで確かめるため。保存はしない) */
 export const FIXTURE: FlowRolesResponse = {
   as_of: '2026-12-30T09:00:00+09:00',
   source: 'live',
+  computing: false,
   stale: false,
   read: {
     owners: 12,
@@ -103,15 +121,15 @@ export const FIXTURE: FlowRolesResponse = {
           window_days: 90,
           text: '直近 90 日に、ほかの人の取引 12 件の担当をまとめて付け替えた（1 回・担当の変更履歴から）',
         },
-        { source: 'deals', count: 4, window_days: 90, text: '直近 90 日に更新された取引で consultant が入っているもの 4 件' },
+        { source: 'deals', count: 4, window_days: 90, text: '直近 90 日に更新された納品管理の取引で、コンサル担当（consultant）になっているもの 4 件' },
       ],
       evidence_text:
-        '直近 90 日に、ほかの人の取引 12 件の担当をまとめて付け替えた（1 回・担当の変更履歴から）／直近 90 日に更新された取引で consultant に入っているもの 4 件',
+        '直近 90 日に、ほかの人の取引 12 件の担当をまとめて付け替えた（1 回・担当の変更履歴から）／直近 90 日に更新された納品管理の取引で、コンサル担当（consultant）になっているもの 4 件',
       also_roles: ['事業部長'],
       confirmable: true,
       confirmed_state: 'none',
       changed: true,
-      change_note: '前回から根拠・ユニット・確からしさが変わりました',
+      change_note: '前回からユニット・担当の種類・確からしさのどれかが変わりました',
       dismissed: false,
     },
     {
@@ -128,7 +146,7 @@ export const FIXTURE: FlowRolesResponse = {
       ],
       evidence_text: '毎朝の記録の units・members で「第1ユニット」の「ユニット長」',
       also_roles: [],
-      confirmable: false,
+      confirmable: true,
       confirmed_state: 'none',
       changed: false,
       change_note: '',
@@ -154,11 +172,11 @@ export const FIXTURE: FlowRolesResponse = {
   unfilled_roles: [
     {
       role: '業務管理部',
-      reason: 'HubSpot の担当・チーム・履歴からは出ません。画面で入れてください',
+      reason: 'HubSpot の担当・チーム・履歴からは出ません。人を入れてください',
       confirmable: true,
     },
-    { role: '経理', reason: 'HubSpot の担当・チーム・履歴からは出ません。画面で入れてください', confirmable: true },
-    { role: '管理', reason: 'HubSpot の担当・チーム・履歴からは出ません。画面で入れてください', confirmable: true },
+    { role: '経理', reason: 'HubSpot の担当・チーム・履歴からは出ません。人を入れてください', confirmable: true },
+    { role: '管理', reason: 'HubSpot の担当・チーム・履歴からは出ません。人を入れてください', confirmable: true },
   ],
   excluded: [
     {
@@ -169,6 +187,7 @@ export const FIXTURE: FlowRolesResponse = {
   ],
   confirmed: [],
   confirmed_issues: [],
+  config_roles: [],
   removed: [],
   notes: ['架空の見本です（保存はしません）'],
   problems: [],
@@ -188,7 +207,7 @@ export const FIXTURE: FlowRolesResponse = {
     unit_leader_keywords: ['ユニット長'],
     dept_role_hints: {},
   },
-  known_roles: ['事業部長', 'マネージャー', 'SV', '業務管理部', '経理', '管理'],
+  known_roles: ['事業部長', 'マネージャー', 'SV', '業務管理部', '経理', '管理', 'ユニット長'],
 };
 
 interface ViewProps {
@@ -201,6 +220,9 @@ interface ViewProps {
   onEdit: (e: Editing | null) => void;
   onDecide: (req: FlowRoleDecisionRequest) => void;
   onRefresh?: () => void;
+  /** HubSpot の担当者に見つからない人。もう一度確かめてから保存する */
+  ack: { req: FlowRoleDecisionRequest; reason: string } | null;
+  onAckCancel: () => void;
 }
 
 interface Editing {
@@ -210,7 +232,10 @@ interface Editing {
   unit: string;
 }
 
-/** 「直す」の入力欄。行が変わったら作り直す (`key`) */
+/** 候補の無い役割に人を入れるときの、入力欄の鍵の頭 */
+const ADD = 'add\u0000';
+
+/** 「直す」「人を入れる」の入力欄。行が変わったら作り直す (`key`) */
 function EditForm({
   initial,
   knownRoles,
@@ -256,7 +281,7 @@ function EditForm({
         disabled={busy || form.role === '' || form.email.trim() === ''}
         onClick={() => { onSubmit({ ...form, email: form.email.trim(), unit: form.unit.trim() }); }}
       >
-        直して確かめる
+        {initial.key.startsWith(ADD) ? '入れて確かめる' : '直して確かめる'}
       </button>{' '}
       <button type="button" className="w8-button" onClick={onCancel}>
         やめる
@@ -277,6 +302,7 @@ function decision(
     from_role: '',
     from_email: '',
     evidence_text: row.evidence_text,
+    accept_unlisted: false,
   };
 }
 
@@ -338,30 +364,65 @@ function RowActions({
   );
 }
 
-export function RolesView({ data, busy, message, error, editing, onEdit, onDecide, onRefresh }: ViewProps) {
+export function RolesView({
+  data,
+  busy,
+  message,
+  error,
+  editing,
+  onEdit,
+  onDecide,
+  onRefresh,
+  ack,
+  onAckCancel,
+}: ViewProps) {
   const active = data.rows.filter((r) => !r.dismissed);
   const dismissed = data.rows.filter((r) => r.dismissed);
   return (
     <>
       <h1 className="w8-h1">担当の対応表の候補</h1>
       <p className="w8-subtle">
-        候補は候補のままです。管理者が「確かめた」を押した行だけが担当になり、確かめていない役割では何も送られません。
+        候補は候補のままです。割り当てや知らせに使うのは、「確かめる」を押した人だけです。
       </p>
       <p className="w8-xs w8-muted">
         候補を作った時刻: {localTime(data.as_of)}
-        {data.source === 'stored' ? '（HubSpot を読めなかったため、保存された候補を出しています）' : ''}
-        {data.stale ? ' ・ 古い可能性があります' : ''}
+        {data.source === 'stored' ? '（前に保存した候補です。古い可能性があります）' : ''}
         {' ・ '}担当者 {data.read.owners} 人（アーカイブ済み {data.read.archived_owners} 人）・取引 {data.read.deals} 件・
         担当の変更 {data.read.changes} 件
         {data.read.truncated_deals ? ' ・ 取引は上限で途中まで' : ''}
-        {data.read.truncated_history ? ' ・ 変更履歴は新しい順に上限まで' : ''}
+        {data.read.truncated_history ? ' ・ 変更履歴は一部の取引だけ' : ''}
       </p>
       {onRefresh ? (
         <p>
-          <button type="button" className="w8-button" disabled={busy} onClick={onRefresh}>
+          <button type="button" className="w8-button" disabled={busy || data.computing} onClick={onRefresh}>
             HubSpot を読み直す
           </button>
         </p>
+      ) : null}
+      {data.computing ? (
+        <p role="status" className="w8-flash" data-testid="flow-roles-computing">
+          HubSpot を読んで候補を作っています（数分かかることがあります）。できたら自動で入れ替わります。
+        </p>
+      ) : null}
+      {ack !== null ? (
+        <div role="alert" className="w8-alert" data-testid="flow-roles-ack">
+          <h1>もう一度確かめてください</h1>
+          <p>
+            {ack.req.role}: {ack.req.email}
+          </p>
+          <p>{ack.reason}。メールに間違いが無ければ、このまま確かめられます。</p>
+          <button
+            type="button"
+            className="w8-button"
+            disabled={busy}
+            onClick={() => { onDecide({ ...ack.req, accept_unlisted: true }); }}
+          >
+            この人で確かめる
+          </button>{' '}
+          <button type="button" className="w8-button" disabled={busy} onClick={onAckCancel}>
+            やめる
+          </button>
+        </div>
       ) : null}
       {error ? (
         <div role="alert" className="w8-alert w8-alert-red" data-testid="flow-roles-error">
@@ -460,6 +521,7 @@ export function RolesView({ data, busy, message, error, editing, onEdit, onDecid
                             from_role: row.role,
                             from_email: row.email,
                             evidence_text: row.evidence_text,
+                            accept_unlisted: false,
                           });
                         }}
                         onCancel={() => { onEdit(null); }}
@@ -513,7 +575,7 @@ export function RolesView({ data, busy, message, error, editing, onEdit, onDecid
 
       <h2 className="w8-h2">確かめた対応（{data.confirmed.length} 件）</h2>
       {data.confirmed.length === 0 ? (
-        <p className="w8-empty">まだ確かめた対応はありません。確かめていない役割では、何も送られません。</p>
+        <p className="w8-empty">まだ確かめた対応はありません。</p>
       ) : (
         <div className="w8-table-wrap">
           <table className="w8-table" data-testid="flow-roles-confirmed">
@@ -552,6 +614,7 @@ export function RolesView({ data, busy, message, error, editing, onEdit, onDecid
                           from_role: '',
                           from_email: '',
                           evidence_text: '',
+                          accept_unlisted: false,
                         });
                       }}
                     >
@@ -564,6 +627,12 @@ export function RolesView({ data, busy, message, error, editing, onEdit, onDecid
           </table>
         </div>
       )}
+
+      {data.config_roles.length > 0 ? (
+        <p className="w8-alert" data-testid="flow-roles-config">
+          確かめていない次の役割には、決まりの表の設定の値が使われます: {data.config_roles.join('・')}
+        </p>
+      ) : null}
 
       {data.confirmed_issues.length > 0 ? (
         <>
@@ -579,15 +648,45 @@ export function RolesView({ data, busy, message, error, editing, onEdit, onDecid
         </>
       ) : null}
 
-      <h2 className="w8-h2">候補が出なかった役割</h2>
+      <h2 className="w8-h2">人が決まっていない役割</h2>
       {data.unfilled_roles.length === 0 ? (
         <p className="w8-empty">すべての役割に候補か確かめた対応があります。</p>
       ) : (
         <ul data-testid="flow-roles-unfilled">
           {data.unfilled_roles.map((u) => (
             <li key={u.role}>
-              {u.role}: {u.reason}
-              {u.confirmable ? '' : '（この役割は流れの見張り役の表にまだ無いため、確かめられません）'}
+              {u.role}: {u.reason}{' '}
+              {u.confirmable ? (
+                <button
+                  type="button"
+                  className="w8-button"
+                  disabled={busy}
+                  onClick={() => { onEdit({ key: ADD + u.role, role: u.role, email: '', unit: '' }); }}
+                >
+                  人を入れる
+                </button>
+              ) : null}
+              {editing !== null && editing.key === ADD + u.role ? (
+                <EditForm
+                  key={editing.key}
+                  initial={editing}
+                  knownRoles={[u.role]}
+                  busy={busy}
+                  onSubmit={(form) => {
+                    onDecide({
+                      role: u.role,
+                      email: form.email,
+                      action: 'confirm',
+                      unit: form.unit,
+                      from_role: '',
+                      from_email: '',
+                      evidence_text: '',
+                      accept_unlisted: false,
+                    });
+                  }}
+                  onCancel={() => { onEdit(null); }}
+                />
+              ) : null}
             </li>
           ))}
         </ul>
@@ -681,6 +780,8 @@ function FixturePanel() {
       error={null}
       editing={editing}
       onEdit={setEditing}
+      ack={null}
+      onAckCancel={() => undefined}
       onDecide={() => {
         setEditing(null);
         setMessage('架空の見本なので、保存はしません。');
@@ -690,46 +791,80 @@ function FixturePanel() {
 }
 
 function LivePanel() {
-  const [round, setRound] = useState(0);
-  const state: ApiState<FlowRolesResponse> = useApiGet<FlowRolesResponse>(
-    `${CANDIDATES_PATH}${round === 0 ? '' : `?refresh=1&r=${String(round)}`}`,
-  );
-  const [override, setOverride] = useState<FlowRolesResponse | null>(null);
+  const [data, setData] = useState<FlowRolesResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState<{ title: string; detail: string } | null>(null);
   const [editing, setEditing] = useState<Editing | null>(null);
+  const [ack, setAck] = useState<ViewProps['ack']>(null);
+  // 後から始めた読み込み・保存があれば、前の読み込みの結果で画面を戻さない
+  const turn = useRef(0);
+
+  const load = useCallback(async (refresh: boolean): Promise<void> => {
+    const mine = ++turn.current;
+    const r = await apiGet<FlowRolesResponse>(refresh ? `${CANDIDATES_PATH}?refresh=1` : CANDIDATES_PATH);
+    if (mine !== turn.current) return;
+    if (r.ok) {
+      setData(r.data);
+      setError(null);
+    } else if (r.error instanceof AuthRequiredError) {
+      redirectToLogin();
+    } else {
+      setError(errorText(r.error, false));
+      // 作っている途中なら、次の取り直しを続ける
+      setData((d) => (d === null ? null : { ...d }));
+    }
+  }, []);
+
+  // 最初の読み込みと、候補を作っている間の取り直し
+  useEffect(() => {
+    const first = data === null && error === null;
+    if (busy || (!first && data?.computing !== true)) return undefined;
+    const timer = window.setTimeout(() => void load(false), first ? 0 : POLL_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [busy, data, error, load]);
 
   const decide = (req: FlowRoleDecisionRequest): void => {
+    turn.current += 1;
     setBusy(true);
     setMessage('');
     setError(null);
+    setAck(null);
     void apiPost<FlowRolesResponse>(DECIDE_PATH, req).then((r) => {
       setBusy(false);
       if (r.ok) {
-        setOverride(r.data);
+        setData(r.data);
         setEditing(null);
-        setMessage('保存しました。確かめた対応に入り、割り当てに使われます。');
-      } else {
-        setError(errorText(r.error));
+        setMessage(SAVED[req.action] ?? '保存しました。');
+        return;
       }
+      const text = errorText(r.error, true);
+      if (errorCode(r.error) === 'needs_ack') {
+        setAck({ req, reason: text.detail });
+        return;
+      }
+      if (errorCode(r.error) === 'changed') {
+        // ほかの保存が先に入った: 最新の状態を出してから、理由を出す
+        void load(false).then(() => {
+          setError(text);
+        });
+        return;
+      }
+      setError(text);
     });
   };
 
-  if (override === null) {
-    if (state.status === 'loading') return <p data-testid="flow-roles-loading">読み込んでいます…</p>;
-    if (state.status === 'error') {
-      const text = errorText(state.error);
-      return (
-        <div role="alert" className="w8-alert w8-alert-red" data-testid="flow-roles-error">
-          <h1>{text.title}</h1>
-          <p>{text.detail}</p>
-        </div>
-      );
-    }
+  if (data === null) {
+    if (error === null) return <p data-testid="flow-roles-loading">読み込んでいます…</p>;
+    return (
+      <div role="alert" className="w8-alert w8-alert-red" data-testid="flow-roles-error">
+        <h1>{error.title}</h1>
+        <p>{error.detail}</p>
+      </div>
+    );
   }
-  const data = override ?? (state.status === 'ok' ? state.data : null);
-  if (data === null) return null;
   return (
     <RolesView
       data={data}
@@ -739,12 +874,13 @@ function LivePanel() {
       editing={editing}
       onEdit={setEditing}
       onDecide={decide}
+      ack={ack}
+      onAckCancel={() => { setAck(null); }}
       onRefresh={() => {
-        setOverride(null);
         setEditing(null);
         setMessage('');
         setError(null);
-        setRound(round + 1);
+        void load(true);
       }}
     />
   );

@@ -31,12 +31,9 @@ pub const TARGET_ROLES: [&str; 7] = [
     "管理",
 ];
 
-/// HubSpot の担当・チーム・履歴からは出ない役割 (空のまま、人に選んでもらう)。
-const ROLES_WITHOUT_SIGNAL: [&str; 3] = ["業務管理部", "経理", "管理"];
-
 /// 担当の変更履歴で「まとめて付け替えた」と数える項目。
-const HISTORY_OWNER: &str = "hubspot_owner_id";
-const HISTORY_CONSULTANT: &str = "consultant";
+pub const HISTORY_OWNER: &str = "hubspot_owner_id";
+pub const HISTORY_CONSULTANT: &str = "consultant";
 
 fn d_lookback() -> u32 {
     90
@@ -254,20 +251,50 @@ pub struct OwnerFact {
     pub user_id: Option<String>,
 }
 
-/// 取引 1 件 (直近に更新されたもの)。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// 取引の担当の付き方から分かる仕事の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Function {
+    /// 納品管理の `consultant`
+    Cs,
+    /// BPO のアポ日確定に入った取引の `bpo_26`
+    Bpo,
+    /// 新規営業のアポ日確定にいる取引の `hubspot_owner_id`
+    Fs,
+}
+
+impl Function {
+    const ALL: [Function; 3] = [Function::Cs, Function::Bpo, Function::Fs];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Function::Cs => "CS",
+            Function::Bpo => "BPO のアポインター",
+            Function::Fs => "FS",
+        }
+    }
+
+    /// 根拠の文 (件数の前まで)
+    fn what(self, days: u32) -> String {
+        match self {
+            Function::Cs => format!(
+                "直近 {days} 日に更新された納品管理の取引で、コンサル担当（consultant）になっているもの"
+            ),
+            Function::Bpo => format!(
+                "直近 {days} 日に BPO のアポ日確定へ入った取引で、アポ獲得者（bpo_26）になっているもの"
+            ),
+            Function::Fs => {
+                "いま新規営業のアポ日確定にいる取引で、担当になっているもの".to_string()
+            }
+        }
+    }
+}
+
+/// 取引 1 件の、仕事の種類ごとの担当。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DealFact {
     pub id: String,
-    pub pipeline: String,
-    pub stage: String,
-    /// `hubspot_owner_id`
-    pub owner_id: Option<String>,
-    /// `consultant`
-    pub consultant_id: Option<String>,
-    /// `bpo_26`
-    pub bpo_id: Option<String>,
-    /// 最終更新日 (JST の日)
-    pub updated_on: Option<NaiveDate>,
+    pub function: Function,
+    pub person_id: String,
 }
 
 /// 担当の変更履歴 1 件 (誰から誰へ、いつ、誰が)。
@@ -284,6 +311,20 @@ pub struct OwnerChangeFact {
     pub by_user_id: Option<String>,
     /// 一括操作の記録 (sourceType が一括操作のもの)
     pub bulk_source: bool,
+    /// 人の操作 (画面・一括操作・取り込み)。ワークフロー・連携・複製などは false
+    pub by_person: bool,
+}
+
+/// 担当の変更履歴を読めた範囲。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryRead {
+    pub changes: Vec<OwnerChangeFact>,
+    /// 履歴を読んだ取引
+    pub deals: u32,
+    /// 条件に合う取引の全部
+    pub total: u32,
+    /// 全部は読めていない
+    pub partial: bool,
 }
 
 /// Zoom の部署 (メール → 部署名)。
@@ -326,14 +367,6 @@ pub struct ConfirmedFact {
     pub teams_at_decision: Vec<String>,
 }
 
-/// 読み取り側がステージの表示名を ID に直したもの (直せなければ None)。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ResolvedStages {
-    /// (パイプライン ID, ステージ ID)
-    pub fs_apo: Option<(String, String)>,
-    pub bpo_apo: Option<(String, String)>,
-}
-
 #[derive(Debug, Clone)]
 pub struct GuessInput {
     /// 基準日 (この日の時点で見る)
@@ -341,11 +374,25 @@ pub struct GuessInput {
     pub config: GuessConfig,
     pub owners: Vec<OwnerFact>,
     pub deals: Vec<DealFact>,
-    pub owner_changes: Vec<OwnerChangeFact>,
+    /// 全部は読めていない仕事の種類
+    pub partial_deals: Vec<Function>,
+    /// `hubspot_owner_id` の変更履歴。読めなかったら None (0 件とは別)
+    pub owner_history: Option<HistoryRead>,
+    /// `consultant` の変更履歴。読めなかったら None
+    pub consultant_history: Option<HistoryRead>,
     pub zoom_depts: Vec<ZoomDeptFact>,
     pub org: OrgRecords,
     pub confirmed: Vec<ConfirmedFact>,
-    pub stages: ResolvedStages,
+}
+
+impl GuessInput {
+    fn history(&self, property: &str) -> Option<&HistoryRead> {
+        if property == HISTORY_OWNER {
+            self.owner_history.as_ref()
+        } else {
+            self.consultant_history.as_ref()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -577,6 +624,8 @@ struct RowDraft {
     role: String,
     owner: OwnerFact,
     evidence: Vec<Evidence>,
+    /// 一部しか読めていない件数を根拠にしている
+    partial: bool,
 }
 
 /// 候補を作る。`input.confirmed` は読むだけで書き換えない。
@@ -592,7 +641,8 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
     for o in &input.owners {
         by_id.insert(o.id.as_str(), o);
         if let Some(u) = non_empty(o.user_id.as_deref()) {
-            by_user.insert(u, o);
+            // 有効な人を先に読んでいるので、同じユーザーのアーカイブ済みの記録で上書きしない
+            by_user.entry(u).or_insert(o);
         }
         let e = trim(&o.email).to_lowercase();
         if !e.is_empty() {
@@ -625,49 +675,37 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
         }
     }
 
-    // --- 取引の担当の付き方 (直近に更新された取引だけ)
-    let mut consultant_deals: BTreeMap<String, u32> = BTreeMap::new();
-    let mut bpo_deals: BTreeMap<String, u32> = BTreeMap::new();
-    let mut fs_apo_deals: BTreeMap<String, u32> = BTreeMap::new();
-    let mut unknown_ids: BTreeSet<String> = BTreeSet::new();
-    let mut out_of_window = 0usize;
+    // --- 取引の担当の付き方 (同じ取引が 2 回読めても 1 回だけ数える)
+    let mut held: BTreeMap<(Function, &str), BTreeSet<&str>> = BTreeMap::new();
+    let mut unknown_ids: BTreeSet<&str> = BTreeSet::new();
     for d in &input.deals {
-        if let Some(day) = d.updated_on {
-            if day < window_start || day > input.as_of {
-                out_of_window += 1;
-                continue;
-            }
+        let id = trim(&d.person_id);
+        if id.is_empty() {
+            continue;
         }
         // 担当者の一覧に無い ID は数えない (誰のことか分からないため)
-        let mut count = |id: Option<&str>, map: &mut BTreeMap<String, u32>| {
-            let Some(id) = non_empty(id) else { return };
-            if !by_id.contains_key(id) {
-                unknown_ids.insert(id.to_string());
-                return;
-            }
-            *map.entry(id.to_string()).or_insert(0) += 1;
-        };
-        count(d.consultant_id.as_deref(), &mut consultant_deals);
-        count(d.bpo_id.as_deref(), &mut bpo_deals);
-        if let (Some(_), Some((p, s))) = (
-            non_empty(d.owner_id.as_deref()),
-            input.stages.fs_apo.as_ref(),
-        ) {
-            if trim(&d.pipeline) == p && trim(&d.stage) == s {
-                count(d.owner_id.as_deref(), &mut fs_apo_deals);
-            }
+        if by_id.contains_key(id) {
+            held.entry((d.function, id))
+                .or_default()
+                .insert(d.id.as_str());
+        } else {
+            unknown_ids.insert(id);
         }
     }
+    let held_by =
+        |f: Function, o: &OwnerFact| held.get(&(f, o.id.as_str())).map_or(0, |s| s.len() as u32);
+    let held_text = |f: Function, n: u32| {
+        let scope = if input.partial_deals.contains(&f) {
+            "（読めた範囲で）"
+        } else {
+            ""
+        };
+        format!("{} {n} 件{scope}", f.what(cfg.lookback_days))
+    };
     if !unknown_ids.is_empty() {
         notes.push(format!(
             "取引の担当に、HubSpot の担当者の一覧に無い ID が {} 件あります（数えていません）",
             unknown_ids.len()
-        ));
-    }
-    if out_of_window > 0 {
-        notes.push(format!(
-            "更新日が範囲（{} 日）より外の取引 {} 件は数えていません",
-            cfg.lookback_days, out_of_window
         ));
     }
 
@@ -677,13 +715,16 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
     let mut no_actor = 0usize;
     let mut unknown_users: BTreeSet<&str> = BTreeSet::new();
     let mut outside_window = 0usize;
-    for c in &input.owner_changes {
-        if c.property != HISTORY_OWNER && c.property != HISTORY_CONSULTANT {
-            continue;
-        }
+    let mut automatic = 0usize;
+    let histories = [&input.owner_history, &input.consultant_history];
+    for c in histories.into_iter().flatten().flat_map(|h| &h.changes) {
         let day = c.changed_at.date();
         if day < window_start || day > input.as_of {
             outside_window += 1;
+            continue;
+        }
+        if !c.by_person {
+            automatic += 1;
             continue;
         }
         let Some(user_id) = non_empty(c.by_user_id.as_deref()) else {
@@ -743,6 +784,11 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
             unknown_users.len()
         ));
     }
+    if automatic > 0 {
+        notes.push(format!(
+            "ワークフロー・連携などの自動の変更 {automatic} 件は、付け替えた人の判定に使っていません"
+        ));
+    }
     if outside_window > 0 {
         notes.push(format!(
             "範囲（{} 日）より外の担当の変更 {} 件は数えていません",
@@ -777,6 +823,7 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
             role: role.to_string(),
             owner: o.clone(),
             evidence: Vec::new(),
+            partial: false,
         });
         if !d.evidence.iter().any(|e| e.text == evidence.text) {
             d.evidence.push(evidence);
@@ -810,6 +857,13 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
                 b.bulk_source_batches
             ));
         }
+        let partial = input.history(property).filter(|h| h.partial);
+        if let Some(h) = partial {
+            text.push_str(&format!(
+                "。この期間の取引 {} 件のうち、読めた {} 件の中での数",
+                h.total, h.deals
+            ));
+        }
         for role in roles {
             add(
                 &mut drafts,
@@ -822,6 +876,9 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
                     text: text.clone(),
                 },
             );
+            if let Some(d) = drafts.get_mut(&(role.clone(), trim(&o.email).to_lowercase())) {
+                d.partial |= partial.is_some();
+            }
         }
     }
 
@@ -905,35 +962,21 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
         let (unit, unit_note) = unit_of(o, cfg, org_unit_by_email.get(&email_l).copied());
 
         let mut functions: Vec<String> = Vec::new();
-        let counts = [
-            (
-                "CS",
-                consultant_deals.get(o.id.as_str()).copied().unwrap_or(0),
-            ),
-            (
-                "BPO のアポインター",
-                bpo_deals.get(o.id.as_str()).copied().unwrap_or(0),
-            ),
-            ("FS", fs_apo_deals.get(o.id.as_str()).copied().unwrap_or(0)),
-        ];
-        for (label, n) in counts {
+        for f in Function::ALL {
+            let n = held_by(f, o);
             if n == 0 {
                 continue;
             }
-            functions.push(label.to_string());
-            let prop = match label {
-                "CS" => "consultant",
-                "FS" => "hubspot_owner_id（新規営業のアポ日確定）",
-                _ => "bpo_26",
-            };
+            functions.push(f.label().to_string());
             d.evidence.push(Evidence {
                 source: EvidenceSource::Deals,
                 count: n,
-                window_days: cfg.lookback_days,
-                text: format!(
-                    "直近 {} 日に更新された取引で {prop} が入っているもの {n} 件",
+                window_days: if f == Function::Fs {
+                    0
+                } else {
                     cfg.lookback_days
-                ),
+                },
+                text: held_text(f, n),
             });
         }
         if !o.teams.is_empty() {
@@ -951,6 +994,12 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
             .map(|e| signal_confidence(e, cfg))
             .max()
             .unwrap_or(Confidence::Low);
+        // 一部しか読めていない件数では「高」にしない
+        let confidence = if d.partial {
+            confidence.min(Confidence::Mid)
+        } else {
+            confidence
+        };
         let evidence_text = d
             .evidence
             .iter()
@@ -1001,6 +1050,16 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
             .map(|set| set.iter().filter(|x| **x != r.role).cloned().collect())
             .unwrap_or_default();
         others.sort_by_key(|x| role_order(x));
+        // 「高」は付け替えたことの確かさで、どちらの役割かの確かさではない。BPO のチームの人は SV を先にする
+        if !others.is_empty() {
+            let bpo = r.teams.iter().any(|t| cfg.bpo_teams.contains(t));
+            let cap = if bpo && r.role != "SV" && others.iter().any(|o| o == "SV") {
+                Confidence::Low
+            } else {
+                Confidence::Mid
+            };
+            r.confidence = r.confidence.min(cap);
+        }
         r.also_roles = others;
     }
 
@@ -1016,17 +1075,8 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
     let mut assignments = Vec::new();
     let mut below_min = 0usize;
     for o in input.owners.iter().filter(|o| eligible(o)) {
-        for (label, n) in [
-            (
-                "CS",
-                consultant_deals.get(o.id.as_str()).copied().unwrap_or(0),
-            ),
-            (
-                "BPO のアポインター",
-                bpo_deals.get(o.id.as_str()).copied().unwrap_or(0),
-            ),
-            ("FS", fs_apo_deals.get(o.id.as_str()).copied().unwrap_or(0)),
-        ] {
+        for f in Function::ALL {
+            let n = held_by(f, o);
             if n == 0 {
                 continue;
             }
@@ -1037,12 +1087,9 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
             assignments.push(AssignmentFact {
                 email: trim(&o.email).to_string(),
                 name: o.name.clone(),
-                function: label.to_string(),
+                function: f.label().to_string(),
                 count: n,
-                text: format!(
-                    "直近 {} 日に更新された取引で {} のもの {n} 件",
-                    cfg.lookback_days, label
-                ),
+                text: held_text(f, n),
             });
         }
     }
@@ -1068,11 +1115,23 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
         if input.confirmed.iter().any(|c| c.role == role) {
             continue;
         }
-        let reason = if ROLES_WITHOUT_SIGNAL.contains(&role) {
-            "HubSpot の担当・チーム・履歴からは出ません。画面で入れてください".to_string()
+        let used: Vec<Option<&HistoryRead>> = [
+            (&cfg.bulk_owner_roles, HISTORY_OWNER),
+            (&cfg.bulk_consultant_roles, HISTORY_CONSULTANT),
+        ]
+        .into_iter()
+        .filter(|(roles, _)| roles.iter().any(|r| r == role))
+        .map(|(_, property)| input.history(property))
+        .collect();
+        let reason = if used.is_empty() {
+            "HubSpot の担当・チーム・履歴からは出ません。人を入れてください".to_string()
+        } else if used.iter().any(Option::is_none) {
+            "担当の変更履歴を読めなかったため、候補を作れていません".to_string()
         } else {
-            "候補の材料が足りませんでした（担当の変更履歴・毎朝の記録のどちらにも出ていません）"
-                .to_string()
+            format!(
+                "担当をまとめて付け替えた人が見つかりませんでした（変更履歴を読めた取引 {} 件の中で）",
+                used.iter().flatten().map(|h| h.deals).sum::<u32>()
+            )
         };
         unfilled_roles.push(UnfilledRole {
             role: role.to_string(),
@@ -1135,30 +1194,12 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
         }
     }
 
-    // --- 読めなかった入力
-    if input.deals.is_empty() {
-        notes.push("取引の担当の付き方は読んでいません".to_string());
-    }
-    if input.owner_changes.is_empty() {
-        notes.push("担当の変更履歴は読んでいません（まとめて付け替えた人は出ません）".to_string());
-    }
-    if input.stages.fs_apo.is_none() {
-        notes.push(
-            "FS のステージ（設定の fs_apo_stage）が HubSpot で見つからないため、FS の件数は数えていません"
-                .to_string(),
-        );
-    }
-    if input.stages.bpo_apo.is_none() {
-        notes.push(
-            "BPO のアポのステージ（設定の bpo_apo_stage）が HubSpot で見つからないため、BPO のアポの件数は数えていません"
-                .to_string(),
-        );
-    }
+    // --- まだ読んでいない入力
     if input.org.units.is_empty() && input.org.members.is_empty() {
-        notes.push("毎朝の DB の units・members は未入力です（ユニットの欄はチームから読むか、空になります）".to_string());
+        notes.push("毎朝の記録の units・members はまだ読んでいません（ユニットの欄はチームから読むか、空になります）".to_string());
     }
     if input.zoom_depts.is_empty() {
-        notes.push("Zoom の部署は未入力です".to_string());
+        notes.push("Zoom の部署はまだ読んでいません".to_string());
     }
 
     GuessOutput {
@@ -1172,7 +1213,8 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
     }
 }
 
-/// 前回の候補とくらべて、変わった所に印を付ける (新しい候補・根拠やユニットが変わった行・消えた行)。
+/// 前回の候補とくらべて、変わった所に印を付ける (新しい候補・ユニットや確からしさが変わった行・消えた行)。
+/// 件数は毎日動くので、件数だけの違いには印を付けない。
 /// 前回の一覧が空のときは印を付けない (比べる元が無いため)。
 pub fn mark_changes(prev: &[CandidateRow], next: &mut GuessOutput) {
     if prev.is_empty() {
@@ -1190,13 +1232,11 @@ pub fn mark_changes(prev: &[CandidateRow], next: &mut GuessOutput) {
                 r.change_note = "前回の一覧に無かった候補です".to_string();
             }
             Some(p) => {
-                if p.evidence_text != r.evidence_text
-                    || p.unit != r.unit
-                    || p.function != r.function
-                    || p.confidence != r.confidence
-                {
+                if p.unit != r.unit || p.function != r.function || p.confidence != r.confidence {
                     r.changed = true;
-                    r.change_note = "前回から根拠・ユニット・確からしさが変わりました".to_string();
+                    r.change_note =
+                        "前回からユニット・担当の種類・確からしさのどれかが変わりました"
+                            .to_string();
                 }
             }
         }
@@ -1302,6 +1342,24 @@ mod tests {
             to_id: Some(to.into()),
             by_user_id: Some(format!("u-{by}")),
             bulk_source: true,
+            by_person: true,
+        }
+    }
+
+    fn read(changes: Vec<OwnerChangeFact>) -> Option<HistoryRead> {
+        Some(HistoryRead {
+            changes,
+            deals: 50,
+            total: 50,
+            partial: false,
+        })
+    }
+
+    fn held(id: &str, function: Function, person: &str) -> DealFact {
+        DealFact {
+            id: id.into(),
+            function,
+            person_id: person.into(),
         }
     }
 
@@ -1315,14 +1373,12 @@ mod tests {
                 owner("3", "fs1@example.com", &["新規営業"]),
             ],
             deals: vec![],
-            owner_changes: vec![],
+            partial_deals: vec![],
+            owner_history: read(vec![]),
+            consultant_history: read(vec![]),
             zoom_depts: vec![],
             org: OrgRecords::default(),
             confirmed: vec![],
-            stages: ResolvedStages {
-                fs_apo: Some(("21724969".into(), "52035886".into())),
-                bpo_apo: Some(("753186575".into(), "1095457875".into())),
-            },
         }
     }
 
@@ -1337,7 +1393,7 @@ mod tests {
     #[test]
     fn 一人が二つの役割に当てはまるときは両方の行が出て印が付く() {
         let mut i = input();
-        i.owner_changes = bulk_changes("1", "2", "3", 12, 20);
+        i.owner_history = read(bulk_changes("1", "2", "3", 12, 20));
         let out = guess(&i);
         let mine: Vec<&CandidateRow> = out
             .rows
@@ -1360,7 +1416,13 @@ mod tests {
             assert_eq!(r.evidence[0].source, EvidenceSource::OwnerHistory);
             assert_eq!(r.evidence[0].count, 12);
             assert_eq!(r.evidence[0].window_days, 90);
-            assert_eq!(r.confidence, Confidence::Mid);
+            // 同じ根拠で 2 つに出るとき、BPO のチームの人は SV を先にする
+            let want = if r.role == "SV" {
+                Confidence::Mid
+            } else {
+                Confidence::Low
+            };
+            assert_eq!(r.confidence, want);
             assert!(r.confirmable);
             assert_eq!(r.confirmed_state, "none");
         }
@@ -1380,7 +1442,7 @@ mod tests {
     fn チームに入っていない人は_team_を割り当てられず理由が出る() {
         let mut i = input();
         i.owners.push(owner("9", "noteam@example.com", &[]));
-        i.owner_changes = bulk_changes("9", "2", "3", 6, 20);
+        i.owner_history = read(bulk_changes("9", "2", "3", 6, 20));
         let out = guess(&i);
         let row = out
             .rows
@@ -1412,7 +1474,7 @@ mod tests {
         let mut archived = owner("8", "retired@example.com", &["BPO_リクロジ"]);
         archived.archived = true;
         i.owners.push(archived);
-        i.owner_changes = bulk_changes("8", "2", "3", 40, 20);
+        i.owner_history = read(bulk_changes("8", "2", "3", 40, 20));
         let out = guess(&i);
         assert!(
             !out.rows.iter().any(|r| r.email == "retired@example.com"),
@@ -1448,7 +1510,7 @@ mod tests {
     fn メールアドレスの形が使えない担当者は候補にせず理由を残す() {
         let mut i = input();
         i.owners.push(owner("9", "broken", &["BPO_リクロジ"]));
-        i.owner_changes = bulk_changes("9", "2", "3", 12, 20);
+        i.owner_history = read(bulk_changes("9", "2", "3", 12, 20));
         let out = guess(&i);
         assert!(!out.rows.iter().any(|r| r.email == "broken"));
         let ex = out
@@ -1465,15 +1527,15 @@ mod tests {
     fn まとめて付け替えたとは自分の取引と少数を数えない() {
         let mut i = input();
         // 自分の取引の付け替え (from = 自分)
-        i.owner_changes = bulk_changes("1", "1", "3", 12, 20);
+        i.owner_history = read(bulk_changes("1", "1", "3", 12, 20));
         assert!(guess(&i).rows.is_empty());
         // しきい値未満
         let mut i = input();
-        i.owner_changes = bulk_changes("1", "2", "3", 4, 20);
+        i.owner_history = read(bulk_changes("1", "2", "3", 4, 20));
         assert!(guess(&i).rows.is_empty());
         // 同じ担当への上書き
         let mut i = input();
-        i.owner_changes = bulk_changes("1", "2", "2", 12, 20);
+        i.owner_history = read(bulk_changes("1", "2", "2", 12, 20));
         assert!(guess(&i).rows.is_empty());
     }
 
@@ -1492,7 +1554,7 @@ mod tests {
                 ..change(&format!("OLD{n}"), "1", "2", "3", 1)
             }
         }));
-        i.owner_changes = changes;
+        i.owner_history = read(changes);
         let out = guess(&i);
         let row = out.rows.iter().find(|r| r.role == "SV").expect("SV の候補");
         assert_eq!(
@@ -1511,7 +1573,8 @@ mod tests {
             (30, Confidence::High),
         ] {
             let mut i = input();
-            i.owner_changes = bulk_changes("1", "2", "3", n, 20);
+            i.config.bulk_owner_roles = vec!["SV".into()];
+            i.owner_history = read(bulk_changes("1", "2", "3", n, 20));
             let out = guess(&i);
             let row = out.rows.iter().find(|r| r.role == "SV").expect("候補");
             assert_eq!(row.confidence, want, "{n} 件");
@@ -1519,27 +1582,72 @@ mod tests {
     }
 
     #[test]
+    fn 一部しか読めていない件数は_行に書き_高にしない() {
+        let mut i = input();
+        i.config.bulk_owner_roles = vec!["SV".into()];
+        i.owner_history = Some(HistoryRead {
+            changes: bulk_changes("1", "2", "3", 40, 20),
+            deals: 50,
+            total: 9_000,
+            partial: true,
+        });
+        let out = guess(&i);
+        let row = &out.rows[0];
+        assert_eq!(row.confidence, Confidence::Mid);
+        assert!(
+            row.evidence_text
+                .contains("取引 9000 件のうち、読めた 50 件の中での数"),
+            "{}",
+            row.evidence_text
+        );
+    }
+
+    #[test]
+    fn 自動の変更は付け替えた人に数えない() {
+        let mut i = input();
+        let mut changes = bulk_changes("1", "2", "3", 12, 20);
+        for c in &mut changes {
+            c.by_person = false;
+        }
+        i.owner_history = read(changes);
+        let out = guess(&i);
+        assert!(out.rows.is_empty());
+        assert!(out.notes.iter().any(|n| n.contains("自動の変更 12 件")));
+    }
+
+    #[test]
+    fn 読めなかったことと見つからなかったことを分ける() {
+        let reason = |i: &GuessInput, role: &str| {
+            guess(i)
+                .unfilled_roles
+                .into_iter()
+                .find(|u| u.role == role)
+                .expect("候補の無い役割")
+                .reason
+        };
+        let mut i = input();
+        assert!(reason(&i, "SV").contains("見つかりませんでした（変更履歴を読めた取引 50 件"));
+        i.owner_history = None;
+        assert!(reason(&i, "SV").contains("読めなかったため"));
+        // consultant の方は読めている
+        assert!(reason(&i, "マネージャー").contains("見つかりませんでした"));
+    }
+
+    #[test]
     fn 担当の付き方とチームが根拠に付く() {
         let mut i = input();
-        i.owner_changes = bulk_changes("1", "2", "3", 6, 20);
-        i.deals = (0..4)
-            .map(|n| DealFact {
-                id: format!("D{n}"),
-                pipeline: "21596025".into(),
-                stage: "運用MTG実施後".into(),
-                owner_id: Some("3".into()),
-                consultant_id: Some("1".into()),
-                bpo_id: None,
-                updated_on: Some(as_of()),
-            })
-            .collect();
+        i.owner_history = read(bulk_changes("1", "2", "3", 6, 20));
+        // 同じ取引が 2 回読めても 1 回だけ数える
+        i.deals = ["D0", "D1", "D2", "D3", "D3"]
+            .map(|id| held(id, Function::Cs, "1"))
+            .to_vec();
         let out = guess(&i);
         let row = out.rows.iter().find(|r| r.role == "SV").expect("候補");
         assert_eq!(row.unit, "BPO");
         assert_eq!(row.function, "CS");
         assert!(row
             .evidence_text
-            .contains("更新された取引で consultant が入っているもの 4 件"));
+            .contains("コンサル担当（consultant）になっているもの 4 件"));
         assert!(row
             .evidence_text
             .contains("HubSpot のチーム「BPO_リクロジ」"));
@@ -1558,48 +1666,28 @@ mod tests {
     fn fs_の件数と_unknown_の担当者を数える() {
         let mut i = input();
         i.config.assign_min_deals = 1;
-        i.deals = vec![
-            DealFact {
-                id: "A".into(),
-                pipeline: "21724969".into(),
-                stage: "52035886".into(),
-                owner_id: Some("3".into()),
-                ..DealFact::default()
-            },
-            DealFact {
-                id: "B".into(),
-                pipeline: "21724969".into(),
-                stage: "999".into(),
-                owner_id: Some("3".into()),
-                ..DealFact::default()
-            },
-            DealFact {
-                id: "C".into(),
-                pipeline: "21724969".into(),
-                stage: "52035886".into(),
-                owner_id: Some("77".into()),
-                ..DealFact::default()
-            },
-        ];
+        i.deals = vec![held("A", Function::Fs, "3"), held("C", Function::Fs, "77")];
         let out = guess(&i);
         let fs = out
             .assignments
             .iter()
             .find(|a| a.function == "FS")
             .expect("FS の所属");
-        assert_eq!(fs.count, 1, "アポ日確定のステージだけ");
+        assert_eq!(fs.count, 1);
         assert!(out.notes.iter().any(|n| n.contains("一覧に無い ID")));
     }
 
     #[test]
     fn consultant_の付け替えは設定された役割に出す() {
         let mut i = input();
-        i.owner_changes = (0..8)
-            .map(|n| OwnerChangeFact {
-                property: HISTORY_CONSULTANT.into(),
-                ..change(&format!("D{n}"), "1", "2", "3", 20)
-            })
-            .collect();
+        i.consultant_history = read(
+            (0..8)
+                .map(|n| OwnerChangeFact {
+                    property: HISTORY_CONSULTANT.into(),
+                    ..change(&format!("D{n}"), "1", "2", "3", 20)
+                })
+                .collect(),
+        );
         let out = guess(&i);
         let roles: BTreeSet<&str> = out.rows.iter().map(|r| r.role.as_str()).collect();
         assert_eq!(roles, BTreeSet::from(["マネージャー"]));
@@ -1607,7 +1695,7 @@ mod tests {
     }
 
     #[test]
-    fn 毎朝の記録のユニット長は候補になり_表に無い役割は確かめられない() {
+    fn 毎朝の記録のユニット長は候補になり_確かめられる() {
         let mut i = input();
         i.org = OrgRecords {
             units: vec![OrgUnit {
@@ -1630,11 +1718,10 @@ mod tests {
         assert_eq!(row.email, "bpo1@example.com");
         assert_eq!(row.unit, "第1ユニット");
         assert!(row.evidence_text.contains("第1ユニット"));
-        assert!(!row.confirmable, "1-1 の役割の表に無いので確かめられない");
+        assert!(row.confirmable);
         assert!(out.unfilled_roles.iter().all(|u| u.role != "ユニット長"));
-        // 表示用の候補にも入らない
         let map = candidate_map(&out.rows, &BTreeMap::new());
-        assert!(!map.contains_key("ユニット長"));
+        assert!(map.contains_key("ユニット長"));
     }
 
     #[test]
@@ -1660,17 +1747,13 @@ mod tests {
             .expect("経理");
         assert!(keiri.reason.contains("HubSpot"));
         assert!(keiri.confirmable);
-        assert!(out
-            .unfilled_roles
-            .iter()
-            .find(|u| u.role == "ユニット長")
-            .is_some_and(|u| !u.confirmable));
+        assert!(out.unfilled_roles.iter().all(|u| u.confirmable));
     }
 
     #[test]
     fn 確かめた対応は書き換えず_食い違いに印を付ける() {
         let mut i = input();
-        i.owner_changes = bulk_changes("1", "2", "3", 12, 20);
+        i.owner_history = read(bulk_changes("1", "2", "3", 12, 20));
         i.confirmed = vec![
             ConfirmedFact {
                 role: "SV".into(),
@@ -1706,7 +1789,7 @@ mod tests {
     #[test]
     fn 確かめた人と同じ候補には印が付く() {
         let mut i = input();
-        i.owner_changes = bulk_changes("1", "2", "3", 12, 20);
+        i.owner_history = read(bulk_changes("1", "2", "3", 12, 20));
         i.confirmed = vec![ConfirmedFact {
             role: "SV".into(),
             email: "Leader@example.com".into(),
@@ -1731,7 +1814,7 @@ mod tests {
     #[test]
     fn 外した行と確かめた役割は表示用の候補にしない() {
         let mut i = input();
-        i.owner_changes = bulk_changes("1", "2", "3", 12, 20);
+        i.owner_history = read(bulk_changes("1", "2", "3", 12, 20));
         let mut out = guess(&i);
         for r in &mut out.rows {
             if r.role == "SV" {
@@ -1748,8 +1831,9 @@ mod tests {
         let mut i = input();
         i.owners
             .push(owner("4", "sub@example.com", &["BPO_リクロジ"]));
-        i.owner_changes = bulk_changes("1", "2", "3", 30, 20);
-        i.owner_changes.extend(bulk_changes("4", "2", "3", 6, 20));
+        let mut changes = bulk_changes("1", "2", "3", 30, 20);
+        changes.extend(bulk_changes("4", "2", "3", 6, 20));
+        i.owner_history = read(changes);
         let out = guess(&i);
         assert_eq!(out.rows.iter().filter(|r| r.role == "SV").count(), 2);
         let map = candidate_map(&out.rows, &BTreeMap::new());
@@ -1762,22 +1846,27 @@ mod tests {
     #[test]
     fn 変わった所に印を付ける() {
         let mut i = input();
-        i.owner_changes = bulk_changes("1", "2", "3", 12, 20);
+        i.owner_history = read(bulk_changes("1", "2", "3", 12, 20));
         let prev = guess(&i).rows;
         // 同じまま
         let mut same = guess(&i);
         mark_changes(&prev, &mut same);
         assert!(same.rows.iter().all(|r| !r.changed));
         assert!(same.removed.is_empty());
-        // 根拠が変わった
+        // 件数だけの違いには印を付けない
         let mut j = i.clone();
-        j.owner_changes = bulk_changes("1", "2", "3", 20, 20);
+        j.owner_history = read(bulk_changes("1", "2", "3", 20, 20));
+        let mut count_only = guess(&j);
+        mark_changes(&prev, &mut count_only);
+        assert!(count_only.rows.iter().all(|r| !r.changed));
+        // 確からしさが変わった (SV: 中 → 低)
+        j.owner_history = read(bulk_changes("1", "2", "3", 6, 20));
         let mut changed = guess(&j);
         mark_changes(&prev, &mut changed);
-        assert!(changed.rows.iter().all(|r| r.changed));
+        assert!(changed.rows.iter().any(|r| r.role == "SV" && r.changed));
         // 消えた
         let mut k = i.clone();
-        k.owner_changes.clear();
+        k.owner_history = read(vec![]);
         let mut removed = guess(&k);
         mark_changes(&prev, &mut removed);
         assert!(removed.rows.is_empty());
@@ -1795,12 +1884,14 @@ mod tests {
     #[test]
     fn 更新者の_id_が無い履歴は数えないと知らせる() {
         let mut i = input();
-        i.owner_changes = (0..9)
-            .map(|n| OwnerChangeFact {
-                by_user_id: None,
-                ..change(&format!("D{n}"), "1", "2", "3", 20)
-            })
-            .collect();
+        i.owner_history = read(
+            (0..9)
+                .map(|n| OwnerChangeFact {
+                    by_user_id: None,
+                    ..change(&format!("D{n}"), "1", "2", "3", 20)
+                })
+                .collect(),
+        );
         let out = guess(&i);
         assert!(out.rows.is_empty());
         assert!(out.notes.iter().any(|n| n.contains("更新者の ID が無い")));
@@ -1832,7 +1923,7 @@ mod tests {
     #[test]
     fn 出力は_json_で往復できる() {
         let mut i = input();
-        i.owner_changes = bulk_changes("1", "2", "3", 12, 20);
+        i.owner_history = read(bulk_changes("1", "2", "3", 12, 20));
         let out = guess(&i);
         let json = serde_json::to_string(&out).expect("書き出せる");
         let back: GuessOutput = serde_json::from_str(&json).expect("読み戻せる");

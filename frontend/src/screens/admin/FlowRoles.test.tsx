@@ -115,15 +115,80 @@ describe('担当の対応表の候補', () => {
     expect(calls[0]?.url).toBe('/api/flow/roles/candidates');
   });
 
-  it('確かめられない役割には、確かめるボタンが無く理由が出る', async () => {
-    stub(() => json(FIXTURE));
+  it('候補の無い役割に、その場で人を入れて確かめられる', async () => {
+    const calls = stub(() => json(FIXTURE));
     render(<FlowRolesPanel />);
-    const tr = await screen.findByTestId('flow-role-ユニット長-unit@example.com');
-    expect(within(tr).queryByRole('button', { name: 'このまま確かめる' })).toBeNull();
-    expect(tr.textContent).toContain('流れの見張り役の表にまだ無い役割なので、確かめられません');
-    expect(within(tr).getByRole('button', { name: '直す' })).toBeTruthy();
-    expect(within(tr).getByRole('button', { name: '外す' })).toBeTruthy();
-    expect(tr.textContent).toContain('HubSpot のチームに入っていません');
+    const list = await screen.findByTestId('flow-roles-unfilled');
+    const item = within(list).getByText(/^経理:/);
+    fireEvent.click(within(item).getByRole('button', { name: '人を入れる' }));
+    const form = within(item).getByTestId('flow-roles-edit');
+    fireEvent.change(within(form).getByLabelText('人（メール）'), { target: { value: 'keiri@example.com' } });
+    fireEvent.click(within(form).getByRole('button', { name: '入れて確かめる' }));
+    await waitFor(() => {
+      expect(posts(calls)).toHaveLength(1);
+    });
+    // ほかの役割の候補の行は外さない
+    expect(posts(calls)[0]?.body).toMatchObject({
+      role: '経理',
+      email: 'keiri@example.com',
+      action: 'confirm',
+      from_role: '',
+      accept_unlisted: false,
+    });
+  });
+
+  it('担当者に見つからない人は、もう一度確かめてから保存する', async () => {
+    const calls = stub((c) => {
+      if (c.method !== 'POST') return json(FIXTURE);
+      return (c.body as { accept_unlisted: boolean }).accept_unlisted
+        ? json(FIXTURE)
+        : json({ error: 'needs_ack', message: 'このメールの人は、HubSpot の担当者に見つかりません' }, 409);
+    });
+    render(<FlowRolesPanel />);
+    const tr = await screen.findByTestId('flow-role-SV-leader@example.com');
+    fireEvent.click(within(tr).getByRole('button', { name: 'このまま確かめる' }));
+    const ack = await screen.findByTestId('flow-roles-ack');
+    expect(ack.textContent).toContain('見つかりません');
+    expect(screen.queryByTestId('flow-roles-error')).toBeNull();
+    fireEvent.click(within(ack).getByRole('button', { name: 'この人で確かめる' }));
+    await screen.findByTestId('flow-roles-message');
+    expect(posts(calls)[1]?.body).toMatchObject({ role: 'SV', accept_unlisted: true });
+    expect(screen.queryByTestId('flow-roles-ack')).toBeNull();
+  });
+
+  it('候補を作っている間は、そう出して取り直す', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let n = 0;
+      const calls = stub(() => json({ ...FIXTURE, computing: n++ === 0 }));
+      render(<FlowRolesPanel />);
+      await screen.findByTestId('flow-roles-computing');
+      await vi.advanceTimersByTimeAsync(5_100);
+      await waitFor(() => {
+        expect(screen.queryByTestId('flow-roles-computing')).toBeNull();
+      });
+      // 取り直しでは、HubSpot を読み直させない
+      expect(calls.map((c) => c.url)).toEqual([
+        '/api/flow/roles/candidates',
+        '/api/flow/roles/candidates',
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ほかの保存が先に入っていたら、最新の状態を取り直して理由を出す', async () => {
+    const calls = stub((c) =>
+      c.method === 'POST'
+        ? json({ error: 'changed', message: 'ほかの保存が先に入ったため、保存していません' }, 409)
+        : json(FIXTURE),
+    );
+    render(<FlowRolesPanel />);
+    const tr = await screen.findByTestId('flow-role-SV-leader@example.com');
+    fireEvent.click(within(tr).getByRole('button', { name: '外す' }));
+    const alert = await screen.findByTestId('flow-roles-error');
+    expect(alert.textContent).toContain('ほかの保存が先に入った');
+    expect(calls.filter((c) => c.method === 'GET')).toHaveLength(2);
   });
 
   it('「このまま確かめる」を押した行だけが、確かめた対応に入る', async () => {
@@ -183,6 +248,10 @@ describe('担当の対応表の候補', () => {
     expect(screen.getByTestId('flow-roles-dismissed').textContent).toContain('leader@example.com');
     expect(screen.queryByTestId('flow-roles-confirmed')).toBeNull();
     expect(screen.getByText(/まだ確かめた対応はありません/)).toBeTruthy();
+    // 外しただけなのに「割り当てに使われます」と言わない
+    const message = screen.getByTestId('flow-roles-message').textContent;
+    expect(message).toContain('候補から外しました');
+    expect(message).not.toContain('割り当てに使われます');
   });
 
   it('「直す」で役割と人を変えて確かめると、元の行を外す記録も添える', async () => {
