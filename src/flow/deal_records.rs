@@ -93,7 +93,7 @@ fn view_of(k: &records::RecordKind) -> FlowRecordKind {
     let (label, input) = match k.kind {
         FIRST_MTG_AT => ("初回 MTG の日時", FlowRecordInput::DateTime),
         records::FIRST_MTG_DATE => ("初回 MTG の予定日", FlowRecordInput::Date),
-
+        records::MEETING_CONFIRMED => ("前日の確認をした商談の日", FlowRecordInput::Date),
         records::ORDER_SENT => ("申込書を送った日", FlowRecordInput::Date),
         records::PREPUBLISH_OK => ("掲載前の確認をした日", FlowRecordInput::Date),
         CANCEL_APPROVAL => ("キャンセルの承認", FlowRecordInput::Approval),

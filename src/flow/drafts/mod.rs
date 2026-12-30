@@ -141,6 +141,12 @@ pub mod applicant_first;
 // 6-5 受注の抜け
 pub mod booking_missing;
 pub mod order_reply_check;
+pub mod order_returned;
+pub mod overdue_task;
+
+// 6-6 通しの試験の切れ目
+pub mod gap_notes;
+pub mod meeting_confirm;
 
 // ---------------------------------------------------------------------------
 // 登録 2: 部品 (自分の番号の行のすぐ下に `&名前::DRAFTER,` を 1 行)
@@ -212,6 +218,11 @@ static ALL: &[&dyn Drafter] = &[
     // 6-5 受注の抜け
     &order_reply_check::DRAFTER,
     &booking_missing::DRAFTER,
+    &order_returned::DRAFTER,
+    &overdue_task::DRAFTER,
+    // 6-6 通しの試験の切れ目
+    &gap_notes::DRAFTER,
+    &meeting_confirm::DRAFTER,
 ];
 
 pub fn all() -> &'static [&'static dyn Drafter] {

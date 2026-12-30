@@ -1,0 +1,402 @@
+//! 計算から作る行の試験。値はすべて架空。
+
+use super::*;
+use crate::flow::order::billing::{OverdueAction, OverdueNotice};
+use crate::flow::order::cloudsign::{Document, STATUS_SIGNED, STATUS_WAITING};
+use crate::flow::tests::at;
+
+fn day(s: &str) -> NaiveDate {
+    s.parse().unwrap()
+}
+
+/// 1/1〜1/3 と 12/29〜12/31 が休み
+fn cal() -> BusinessCalendar {
+    let yearly = [(12, 29), (12, 30), (12, 31), (1, 1), (1, 2), (1, 3)];
+    BusinessCalendar::new(Default::default(), yearly.into())
+}
+
+const S: RecordSource = RecordSource::NextMtg;
+
+#[test]
+fn 朝の計算は営業日に1回_失敗は15分空けて3回まで() {
+    let m = Morning::default();
+    let c = cal();
+    // 火曜
+    let t = |hm: &str| at(&format!("2027-06-15T{hm}:00+09:00"));
+    assert!(!m.start(S, t("06:59"), &c));
+    assert!(m.held(S, t("06:59"), &c).is_none(), "まだ確かめていない");
+    assert!(m.start(S, t("07:00"), &c));
+    assert!(!m.start(S, t("07:30"), &c), "計算の途中は重ねない");
+    m.finish(S, t("07:31"), Err("読めません".into()));
+    assert_eq!(m.held(S, t("07:31"), &c), Some(Err("読めません".into())));
+    assert!(!m.start(S, t("07:10"), &c));
+    assert!(m.start(S, t("07:32"), &c));
+    m.finish(S, t("07:33"), Err("読めません".into()));
+    assert!(m.start(S, t("08:00"), &c));
+    m.finish(S, t("08:01"), Err("読めません".into()));
+    assert!(!m.start(S, t("12:00"), &c), "1 日 3 回まで");
+    // 次の日。読めたらその日はもう読まない
+    let t = |hm: &str| at(&format!("2027-06-16T{hm}:00+09:00"));
+    assert!(m.start(S, t("07:00"), &c));
+    m.finish(S, t("07:01"), Ok((vec![], vec![])));
+    assert!(!m.start(S, t("12:00"), &c));
+    assert_eq!(m.held(S, t("12:00"), &c), Some(Ok((vec![], vec![]))));
+    // 土曜は読まない
+    assert!(!m.start(S, at("2027-06-19T10:00:00+09:00"), &c));
+}
+
+#[test]
+fn 朝の結果は次の営業日まで使い_過ぎた日の記録は渡さない() {
+    let m = Morning::default();
+    let c = cal();
+    let rec = |id: &str, until: &str| FlowRecord {
+        id: id.into(),
+        props: [(UNTIL.to_string(), until.to_string())].into(),
+        ..Default::default()
+    };
+    // 金曜の朝の結果
+    let fri = at("2027-06-18T07:00:00+09:00");
+    assert!(m.start(S, fri, &c));
+    let records = vec![rec("1", "2027-06-18"), rec("2", "2027-06-21")];
+    m.finish(S, fri, Ok((records, vec![])));
+    let ids = |now: &str| match m.held(S, at(now), &c) {
+        Some(Ok((r, notes))) => Ok((r.into_iter().map(|r| r.id).collect::<Vec<_>>(), notes)),
+        Some(Err(e)) => Err(e),
+        None => panic!("結果が無い"),
+    };
+    assert_eq!(ids("2027-06-18T20:00:00+09:00").unwrap().0, ["1", "2"]);
+    assert_eq!(ids("2027-06-21T06:00:00+09:00").unwrap().0, ["2"]);
+    // 月曜の朝に読めなければ、前の結果を、理由と時刻をつけて出す
+    let mon = at("2027-06-21T07:00:00+09:00");
+    assert!(m.start(S, mon, &c));
+    m.finish(S, mon, Err("読めません".into()));
+    let (r, notes) = ids("2027-06-21T08:00:00+09:00").unwrap();
+    assert_eq!(r, ["2"]);
+    assert_eq!(
+        notes,
+        ["読めません（06/18 07:00に確かめた結果を出しています）"]
+    );
+    // 火曜には古すぎる
+    assert_eq!(ids("2027-06-22T08:00:00+09:00"), Err("読めません".into()));
+}
+
+#[test]
+fn 週の回は金曜_休みならその後の営業日() {
+    let c = cal();
+    for (today, want) in [
+        ("2027-06-11", "2027-06-11"), // 金曜
+        ("2027-06-10", "2027-06-04"),
+        ("2027-06-17", "2027-06-11"),
+        // 2027-01-01 は金曜で休み。次の営業日は 1/4
+        ("2027-01-03", "2026-12-25"),
+        ("2027-01-04", "2027-01-04"),
+    ] {
+        assert_eq!(weekly_day(day(today), &c), day(want), "{today}");
+    }
+}
+
+fn deal(id: &str) -> FeedDeal {
+    FeedDeal {
+        id: id.into(),
+        name: "架空商事".into(),
+        pipeline: "21596025".into(),
+        stage: "s".into(),
+        consultant: "201".into(),
+        owner: "101".into(),
+    }
+}
+
+#[test]
+fn 予定日の2営業日前から_前の営業日を期限に出す() {
+    // 6/21 は月曜
+    let r = mtg_record(&deal("1"), day("2027-06-21"), &cal());
+    let p = |k: &str| r.prop(k).unwrap().to_string();
+    assert_eq!(p(S.start_property()), "2027-06-17");
+    assert_eq!(p("mtg_ready_by"), "2027-06-18");
+    assert_eq!(
+        (p("mtg_on"), p(UNTIL)),
+        ("2027-06-21".into(), "2027-06-21".into())
+    );
+    assert_eq!(p("consultant"), "201");
+    assert_eq!(r.title, "架空商事（MTG の予定 06/21）");
+}
+
+fn doc(id: &str, company: &str, at: &str) -> Document {
+    Document {
+        id: id.into(),
+        title: format!("【申込書】{company}御中"),
+        status: Some(STATUS_SIGNED),
+        last_processed_at: Some(at.into()),
+        ..Default::default()
+    }
+}
+
+fn order(id: &str, company: &str) -> OrderDeal {
+    OrderDeal {
+        deal: deal(id),
+        company: company.into(),
+        content: Default::default(),
+        values: Default::default(),
+    }
+}
+
+#[test]
+fn 締結した申込書を会社名の同じ商談に当て_中身を確かめられたときだけ書類のidを付ける() {
+    let deals = [
+        order("1", "株式会社架空"),
+        order("2", "株式会社二重"),
+        order("3", "二重株式会社"),
+        order("4", ""),
+        order("5", "株式会社まだ"),
+    ];
+    let mut waiting = doc("w", "株式会社まだ", "2027-06-14T10:00:00+09:00");
+    waiting.status = Some(STATUS_WAITING);
+    let docs = [
+        doc("new", "株式会社架空", "2027-06-14T10:00:00+09:00"),
+        doc("old", "株式会社架空", "2027-06-10T10:00:00+09:00"),
+        doc("dup", "株式会社二重", "2027-06-14T10:00:00+09:00"),
+        doc("gone", "株式会社成約済み", "2027-06-14T10:00:00+09:00"),
+        waiting,
+    ];
+    let (mut hits, notes) = match_orders(&docs, &deals);
+    let row = |id: &str, suffix: &str| (id.to_string(), suffix.to_string());
+    // 会社名が同じだけでは、書類の ID を付けず、題で確かめてもらう (D127)
+    let got: Vec<_> = (hits.iter().map(OrderHit::record))
+        .map(|r| (r.id, r.key_suffix))
+        .collect();
+    assert_eq!(got, [row("1", ""), row("2", ""), row("3", "")]);
+    let unsure = hits[0].record();
+    assert_eq!(
+        unsure.title,
+        "架空商事（申込書の締結 06/14。この商談の申込書かを確かめる）"
+    );
+    assert_eq!(unsure.prop(UNSURE), Some("yes"));
+    let r = hits[1].record();
+    assert!(r.title.contains("同じ会社の商談が 2 件"), "{}", r.title);
+    // 中身を読んで確かめられた書類の ID と締結の日を使う (新しい方とは限らない)。key の末尾は下書きが読む形
+    assert_eq!(
+        hits[0].docs.iter().map(|d| d.1).collect::<Vec<_>>(),
+        ["new", "old"]
+    );
+    for (doc, day) in [("new", "06/14"), ("old", "06/10")] {
+        hits[0].confirmed = Some(doc);
+        let sure = hits[0].record();
+        assert_eq!(sure.key_suffix, format!(":doc:{doc}"));
+        assert_eq!(sure.title, format!("架空商事（申込書の締結 {day}）"));
+        assert_eq!(sure.prop(UNSURE), None);
+    }
+    assert_eq!(
+        r.prop(RecordSource::OrderReturned.start_property()),
+        Some("2027-06-14T10:00:00+09:00")
+    );
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("会社名が空の商談が 1 件"), "{notes:?}");
+}
+
+/// 会社 c1 に取引 1・2 (中身が同じ)、c2 に 3・4 (開始日が違う)。5 には会社が無い
+async fn fake(req: axum::extract::Request) -> axum::Json<Value> {
+    let path = req.uri().path().to_string();
+    let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let ids: Vec<&str> = (body["inputs"].as_array().unwrap().iter())
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    let results: Vec<Value> = if path.ends_with("/objects/deals/batch/read") {
+        let one = |id: &&str| {
+            let start = if *id == "4" {
+                "2027-08-01"
+            } else {
+                "2027-07-01"
+            };
+            // 1 は売上額が空で金額だけ、2 は売上額だけ。小数の書き方も違う
+            let (sales, amount) = if *id == "1" {
+                ("", "1200000")
+            } else {
+                ("1200000.0", "")
+            };
+            json!({"id": id, "properties": {
+                "contract_plan": "架空プラン", "sales_amount": sales, "amount": amount,
+                "contract_start_date": start, "contract_period": "12"}})
+        };
+        ids.iter().map(one).collect()
+    } else {
+        let to = |id: &str| match id {
+            "1" | "2" => vec!["11"],
+            "3" | "4" => vec!["12"],
+            "11" => vec!["1", "2"],
+            "12" => vec!["3", "4"],
+            _ => vec![],
+        };
+        let link = |id: &&str| {
+            let to: Vec<Value> = (to(id).iter().map(|t| json!({"toObjectId": t}))).collect();
+            json!({"from": {"id": id}, "to": to})
+        };
+        ids.iter().map(link).collect()
+    };
+    axum::Json(json!({ "results": results }))
+}
+
+#[tokio::test]
+async fn 同じ会社に中身の同じ取引があるかを_プランと金額と開始日と期間で見る() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let app = axum::Router::new().fallback(fake);
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let hs = HubSpotClient::new("fake-key".into(), &base, Default::default()).unwrap();
+    let with = |id: &str, start: &str| OrderDeal {
+        content: ["架空プラン", "1200000", start, "12"].map(String::from),
+        ..order(id, "株式会社架空")
+    };
+    let deals = [
+        with("1", "2027-07-01"),
+        with("3", "2027-07-01"),
+        with("5", "2027-07-01"),
+    ];
+    let hits: Vec<OrderHit> = (deals.iter())
+        .map(|deal| OrderHit {
+            deal,
+            docs: vec![(at("2027-06-14T10:00:00+09:00"), "d")],
+            rivals: 1,
+            confirmed: None,
+        })
+        .collect();
+    // 会社が付いていない 5 は、確かめられないので入れる
+    let got = twins(&hs, &hits).await.unwrap();
+    assert_eq!(got.iter().collect::<Vec<_>>(), ["1", "5"]);
+}
+
+#[test]
+fn 期日を過ぎた請求は業務管理部とcsに1行ずつ_額は出さない() {
+    let notice = |id: &str| OverdueNotice {
+        deal_id: id.into(),
+        company: "株式会社架空".into(),
+        invoice_no: None,
+        billing_month: "2027-05".into(),
+        amount: 123_456,
+        paid: 0,
+        remaining: 123_456,
+        due_on: day("2027-06-10"),
+        effective_due_on: day("2027-06-10"),
+        overdue_business_days: 3,
+        action: OverdueAction::Reminder,
+        reminder_text: Some("文".into()),
+        hold_reasons: vec![],
+        warnings: vec![],
+    };
+    let due = drafts::payments::Overdue {
+        ready: vec![notice("1"), notice("2")],
+        held: 4,
+        warnings: vec!["読めない請求が 1 件".into()],
+    };
+    let (r, notes) = overdue_records(
+        &due,
+        &[("1".to_string(), "201".to_string())].into(),
+        day("2027-06-15"),
+    );
+    let got: Vec<_> = (r.iter())
+        .map(|r| (r.id.as_str(), r.key_suffix.as_str(), r.prop(CS_OWNER)))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("1", ":to:ops", None),
+            ("1", ":to:cs", Some("201")),
+            ("2", ":to:ops", None)
+        ]
+    );
+    // 動かし始める日より前の期日でも畳まない印は、業務管理部の行だけ (D126)
+    let chase: Vec<_> = r.iter().map(|r| r.prop(CHASE_ON)).collect();
+    assert_eq!(chase, [Some("2027-06-15"), None, Some("2027-06-15")]);
+    // 題・担当・ほかの項目のどこにも額が無い (一覧はほかの人にも見える)
+    let text = format!("{r:?} {notes:?}");
+    for yen in ["123456", "123,456", "円"] {
+        assert!(!text.contains(yen), "{text}");
+    }
+    assert!(
+        notes[0].contains("読めない請求") && notes[1].contains("4 件") && notes[2].contains("1 件"),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn 両方のパイプラインに未済の取引がある会社だけを数える() {
+    let defs = json!({"results": [
+        {"id": FS, "stages": [{"id": "f1", "label": "TEL_未済"}, {"id": "f2", "label": "不在"}]},
+        {"id": BPO, "stages": [{"id": "b1", "label": "未済"}]},
+        {"id": "other", "stages": [{"id": "x", "label": "未済"}]},
+    ]});
+    let stages = waiting_stages(&defs);
+    assert_eq!(stages.keys().collect::<Vec<_>>(), ["b1", "f1"]);
+    let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let linked: BTreeMap<String, Vec<String>> = [
+        ("a".to_string(), list(&["1", "2"])),
+        ("b".to_string(), list(&["3", "4"])),
+        ("c".to_string(), list(&["5", "6"])),
+    ]
+    .into();
+    // 6 はもう架電していて、対象に入らない
+    let place: HashMap<String, &str> = [("1", FS), ("2", BPO), ("3", FS), ("4", FS), ("5", FS)]
+        .map(|(k, v)| (k.to_string(), v))
+        .into();
+    assert_eq!(in_both(&linked, &place), ["a"]);
+
+    assert!(duplicate_record(0, &[], day("2027-06-15")).is_empty());
+    let r = duplicate_record(4, &list(&["架空商事"]), day("2027-06-15"));
+    assert_eq!(
+        r[0].title,
+        "FS と BPO の両方に配られた会社 4 社（架空商事 ほか）"
+    );
+    assert_eq!(
+        r[0].prop(RecordSource::DuplicateCompanies.start_property()),
+        Some("2027-06-15")
+    );
+}
+
+/// 担当者 301 が未済を 1,200 件、302 が 30 件持つ
+async fn fake_owners(req: axum::extract::Request) -> axum::Json<Value> {
+    if req.uri().path().ends_with("/owners") {
+        let archived = req.uri().query().unwrap_or("").contains("archived=true");
+        let one =
+            |id: &str| json!({"id": id, "email": format!("{id}@example.com"), "firstName": id});
+        let rows = if archived {
+            vec![one("399")]
+        } else {
+            vec![one("301"), one("302")]
+        };
+        return axum::Json(json!({ "results": rows }));
+    }
+    let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let filters = body["filterGroups"][0]["filters"].as_array().unwrap();
+    let owner = (filters.iter()).find(|f| f["propertyName"] == "hubspot_owner_id");
+    let total = if owner.unwrap()["value"] == "301" {
+        1200
+    } else {
+        30
+    };
+    axum::Json(json!({"total": total, "results": []}))
+}
+
+#[tokio::test]
+async fn 配る前の預かりの人を_j03と同じ件数の線と名指しで見分ける() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let app = axum::Router::new().fallback(fake_owners);
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let hs = HubSpotClient::new("fake-key".into(), &base, Default::default()).unwrap();
+    let stages: BTreeMap<String, String> = [("f1".to_string(), FS.to_string())].into();
+    let mut spec = HoldingSpec::default();
+    let got = holders(&hs, &spec, &stages).await.unwrap();
+    assert_eq!(got.iter().collect::<Vec<_>>(), ["301"]);
+    spec.exclude = vec!["301".into()];
+    spec.include = vec!["302@example.com".into()];
+    let got = holders(&hs, &spec, &stages).await.unwrap();
+    assert_eq!(got.iter().collect::<Vec<_>>(), ["302"]);
+    // 退職した人は担当に使わない
+    let owners = owners(&hs).await.unwrap();
+    assert!(usable(&owners["301"]) && !usable(&owners["399"]));
+}

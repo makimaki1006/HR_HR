@@ -29,6 +29,10 @@ pub const FIRST_MTG_AT: &str = "first_mtg_at";
 /// キャンセルの承認 (取引に 1 つ、[`CancelApproval`] の JSON。D102)。入れた人と時刻は記録の `by` / `at`
 pub const CANCEL_APPROVAL: &str = "cancel_approval";
 
+/// 商談の前日の確認で確かめた商談の日 (取引に 1 つ、`YYYY-MM-DD`)。今の商談日と同じ間だけ J07 が消え、
+/// 商談日が変われば前の確認は効かない (D112)
+pub const MEETING_CONFIRMED: &str = "meeting_confirmed";
+
 /// 記録の種類。増やすときはここに 1 行足す
 pub struct RecordKind {
     pub kind: &'static str,
@@ -69,6 +73,12 @@ const KINDS: &[RecordKind] = &[
                 .is_some_and(|a| a.approved_on <= today.format("%Y-%m-%d").to_string())
         },
         message: "承認した人（50 字まで）・承認した日（今日まで）・理由（500 字まで）を全部入れてください",
+    },
+    RecordKind {
+        kind: MEETING_CONFIRMED,
+        per_listing: false,
+        check: is_date,
+        message: DATE_MESSAGE,
     },
     RecordKind {
         kind: ORDER_SENT,

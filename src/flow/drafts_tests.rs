@@ -1108,7 +1108,9 @@ fn 記録を日付の元にした決まりが始まり_記録とステージで�
                 .into_iter()
                 .collect(),
             newer_company_deal: None,
+            company_deals: None,
             weight: None,
+            key_suffix: String::new(),
         }];
         let own: Vec<FlowRecordValue> = date
             .map(|d| FlowRecordValue {
@@ -1251,6 +1253,30 @@ async fn 役割の候補の人は担当とみなさない() {
                 "{junction} {source:?}"
             );
         }
+    }
+    // 入金の期日を過ぎた行 (J16e): 業務管理部向け (額が並ぶ) は確かめた担当だけ。CS 向け (額なし) はいつもどおり
+    for (to, source, want) in [
+        ("ops", AssigneeSource::Fallback, false),
+        ("ops", AssigneeSource::Confirmed, true),
+        ("cs", AssigneeSource::Fallback, true),
+    ] {
+        let mut t = task(DEAL);
+        t.junction = "J16e".into();
+        t.key = format!("J16e-{DEAL}-1:to:{to}");
+        t.assignee_source = source;
+        let key = t.key.clone();
+        e.flow.set_tasks_for_test(vec![t]);
+        let (s, v) = e
+            .send(
+                "GET",
+                &format!("/api/flow/tasks/{key}/draft?fresh=1"),
+                Some(c.as_str()),
+                false,
+                Value::Null,
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["viewer_is_owner"], want, "{to} {source:?}");
     }
     // コンサル側の行は、取引の担当 (営業) では見られない
     let mut t = task(DEAL);
@@ -1821,7 +1847,9 @@ fn 求人ごとの確認は対象の全部にそろったときだけ取引に�
         stage: String::new(),
         props: Default::default(),
         newer_company_deal: None,
+        company_deals: None,
         weight: None,
+        key_suffix: String::new(),
     }];
     records::attach(&mut recs, &own, &Default::default());
     assert_eq!(recs[0].prop("record:prepublish_ok"), None);

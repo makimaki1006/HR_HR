@@ -21,6 +21,7 @@ pub mod deal_records;
 pub mod detect;
 pub mod drafts;
 pub mod external;
+pub mod feeds;
 pub mod heartbeat;
 pub mod list_intake;
 pub mod maekaku;
@@ -141,6 +142,8 @@ pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     deal_records::FlowDealRecords::export_all(cfg).expect("FlowDealRecords");
 }
 
+#[cfg(test)]
+mod chain_tests;
 #[cfg(test)]
 pub(crate) mod drafts_tests;
 #[cfg(test)]

@@ -15,13 +15,15 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, FixedOffset};
 use tokio::sync::Mutex;
 
-use super::detect::{detect, jst, sort_tasks, BusinessCalendar, DetectCtx, FlowRecord, OwnerInfo};
+use super::detect::{
+    detect, jst, sort_tasks, BusinessCalendar, CompanyDeal, DetectCtx, FlowRecord, OwnerInfo,
+};
 use super::external::{self, ExternalPromise, PhoneRead, PromiseRead};
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
 use super::rules::{
     check_properties, parse_confirmed_roles, resolve, split_role_key, Aggregate, FlowConfig,
-    ObjectProperties, Pipelines, RecordSource, ResolvedRule, RuleKind,
+    HoldingSpec, ObjectProperties, Pipelines, RecordSource, ResolvedRule, RuleKind,
 };
 use super::{FlowObjectType, FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
@@ -31,6 +33,8 @@ use crate::hubspot::HubSpotClient;
 const PIPELINES_TTL: Duration = Duration::from_secs(6 * 3600);
 /// 担当者の一覧を読み直す間隔 (仮)
 const OWNERS_TTL: Duration = Duration::from_secs(30 * 60);
+/// 同じ会社の取引を読み直すまでの時間 (キャンセルが見えるまでの遅れ)
+const COMPANY_DEALS_TTL: Duration = Duration::from_secs(3600);
 /// 範囲より前の件数を数え直す間隔
 const RANGE_TTL: Duration = Duration::from_secs(6 * 3600);
 /// 範囲より前の件数を 1 周に数える決まりの数 (1 周の呼び出しの山を下げるため分ける。仮)
@@ -156,6 +160,8 @@ struct Inner {
     own_records: Option<Vec<FlowRecordValue>>,
     /// 求人ごとの記録が、対象の求人の全部にそろっている取引 (最後に読めたもの)
     complete_listings: HashSet<String>,
+    /// 同じ会社のほかの取引 (取引ID → 一覧。確かめられなければ None)。キャンセル・次の契約を見る決まりが使う
+    company_deals: HashMap<String, (Option<Arc<Vec<CompanyDeal>>>, DateTime<FixedOffset>)>,
     /// 担当ごとの件数 (決まりID → 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻))
     owner_counts: HashMap<String, OwnerCounts>,
     /// 決まりの表が変わった (次の周回は全部読み直す)
@@ -261,6 +267,15 @@ impl FlowState {
             .rules
             .iter()
             .any(|r| r.enabled && r.source == Some(source))
+    }
+
+    /// 配る前の預かりの人の見分け方 (J03 の決まり。無ければ既定)
+    pub(crate) async fn holding(&self, audit: Option<&AuditDb>) -> HoldingSpec {
+        Self::effective(&self.settings(audit).await)
+            .rules
+            .into_iter()
+            .find_map(|r| r.holding)
+            .unwrap_or_default()
     }
 
     /// プロセスに 1 つの状態 (`FLOW_ENABLED` は最初に読んだ値)
@@ -911,11 +926,54 @@ impl FlowState {
                 }
                 stats.add(s);
             }
-            if inner.own_records.is_none() {
+            if inner.own_records.is_none()
+                && rules
+                    .iter()
+                    .any(|r| r.uses_records() && !r.judges_without_records())
+            {
                 problems.push(
                     "HR_HR 側の記録（初回 MTG の予定日など）を読めないため、それを使う決まりを判定できません"
                         .to_string(),
                 );
+            }
+        }
+
+        // 同じ会社の取引 (キャンセル・次の契約を見る決まりが、今読んでいる取引の分だけ)。
+        // 決まりをまたいで 1 回にまとめ、COMPANY_DEALS_TTL おきに読み直す (Search は使わない)
+        if rules.iter().any(|r| r.uses_company_deals()) {
+            let mut ids: Vec<String> = rules
+                .iter()
+                .filter(|r| r.uses_company_deals())
+                .filter_map(|r| inner.records.get(&r.rule.id))
+                .flat_map(|r| r.records.iter().map(|x| x.id.clone()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            inner
+                .company_deals
+                .retain(|id, _| ids.binary_search(id).is_ok());
+            ids.retain(|id| {
+                inner
+                    .company_deals
+                    .get(id)
+                    .is_none_or(|(_, at)| age(now, *at) >= COMPANY_DEALS_TTL)
+            });
+            if !ids.is_empty() {
+                let mut s = ReadStats::default();
+                match read::company_deals(client, &ids, &mut s).await {
+                    Ok(v) => inner
+                        .company_deals
+                        .extend(v.into_iter().map(|(id, d)| (id, (d, now)))),
+                    Err(e) => {
+                        failed = true;
+                        tracing::warn!(
+                            error_kind = e.error_kind(),
+                            "flow: 同じ会社の取引を読めませんでした"
+                        );
+                        problems.push("同じ会社の取引を読めなかったので、キャンセルは前の結果か確かめずに、次の契約は確かめられた分だけで出しています".to_string());
+                    }
+                }
+                stats.add(s);
             }
         }
 
@@ -1049,6 +1107,18 @@ impl FlowState {
             let mut records = rec
                 .map(|r| r.records.clone())
                 .unwrap_or_else(|| empty.clone());
+            // ほかの決まりに記録がある取引には出さない決まり (予定日の分かる取引は J22d だけに出す)。
+            // その取引のことだと言い切れない記録では外さない
+            let other = (rule.rule.unless_rule.as_ref())
+                .filter(|id| rules.iter().any(|r| r.rule.id == **id))
+                .and_then(|id| inner.records.get(id));
+            if let Some(other) = other {
+                let there: HashSet<&str> = (other.records.iter())
+                    .filter(|r| r.prop(super::detect::UNSURE).is_none())
+                    .map(|r| r.id.as_str())
+                    .collect();
+                Arc::make_mut(&mut records).retain(|r| !there.contains(r.id.as_str()));
+            }
             // 記録が入った取引には出さない決まり: 記録を読めたときだけ付け、判定が外す (読めなければ付かないので出す)
             if rule.rule.hide_when_recorded.is_some() && !rule.uses_records() {
                 if let Some(own) = &inner.own_records {
@@ -1060,20 +1130,39 @@ impl FlowState {
                 }
             }
             if rule.uses_records() {
-                // 記録が読めないまま「空」とみなすと、間違った「やること」が出る
-                let Some(own) = &inner.own_records else {
-                    continue;
-                };
-                records::attach(
-                    Arc::make_mut(&mut records).as_mut_slice(),
-                    own,
-                    &inner.complete_listings,
-                );
-                if old_records {
+                let hold = rule.stages_needing_records();
+                if !hold.is_empty() && (old_records || inner.own_records.is_none()) {
+                    // 記録が無いことを確かめられないので、その分だけ出さない (D124)
+                    Arc::make_mut(&mut records).retain(|r| !hold.contains(&r.stage.as_str()));
+                    problems.push(format!(
+                        "「{}」: HR_HR 側の記録を読めないので、キャンセル計上済の取引は出していません",
+                        rule.rule.label
+                    ));
+                } else if inner.own_records.is_none() && rule.judges_without_records() {
+                    problems.push(format!(
+                        "「{}」: HR_HR 側の記録を読めないので、確かめた取引も出ています",
+                        rule.rule.label
+                    ));
+                } else if old_records && inner.own_records.is_some() {
                     problems.push(format!(
                         "「{}」: HR_HR 側の記録を読めなかったので、前に読めた記録で出しています",
                         rule.rule.label
                     ));
+                }
+                match &inner.own_records {
+                    Some(own) => records::attach(
+                        Arc::make_mut(&mut records).as_mut_slice(),
+                        own,
+                        &inner.complete_listings,
+                    ),
+                    // 記録が読めないまま「空」とみなすと、間違った「やること」が出る
+                    None if !rule.judges_without_records() => continue,
+                    None => {}
+                }
+            }
+            if rule.uses_company_deals() {
+                for r in Arc::make_mut(&mut records) {
+                    r.company_deals = inner.company_deals.get(&r.id).and_then(|(d, _)| d.clone());
                 }
             }
             if rule.rule.kind != RuleKind::Calendar && rec.is_none() {
@@ -1127,6 +1216,21 @@ impl FlowState {
                 problems.push(format!(
                     "「{}」: 始まりの日時が読めない取引が {} 件あります（やることには出していません）",
                     rule.rule.label, out.missing_start
+                ));
+            }
+            if out.unverified > 0 {
+                problems.push(format!(
+                    "「{}」: 同じ会社の取引か契約開始日を確かめられない取引が {} 件あります（やることには出していません）",
+                    rule.rule.label, out.unverified
+                ));
+            }
+            // 今のステージの取引を全部読む決まりは、範囲より前の件数も判定で分かる (Search で数えない)
+            if rule.reads_whole_stage() && out.out_of_range > 0 {
+                problems.push(format!(
+                    "「{}」: {} 日より前から止まっている取引が {} 件あります（やることには出していません）",
+                    rule.rule.label,
+                    rule.rule.lookback_days.unwrap_or(cfg.lookback_days),
+                    out.out_of_range
                 ));
             }
         }
@@ -1338,6 +1442,8 @@ pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
             Some(Aggregate::ImportName | Aggregate::Holding)
         )
         || rule.uses_records()
+        // 今のステージの取引を全部読む決まりは、判定で数えた件数を出す
+        || rule.reads_whole_stage()
         || rule.rule.source.is_some()
     {
         return false;
@@ -1352,6 +1458,8 @@ pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
                 | Condition::NotEmpty { .. }
                 | Condition::Eq { .. }
                 | Condition::In { .. }
+                // キャンセルになった契約は年に数件なので、混じっても目安の数を変えない
+                | Condition::ContractNotCancelled { .. }
         )
     })
 }
@@ -1522,6 +1630,7 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
                     .await;
                     flow.feed(source, got);
                 }
+                super::feeds::feed_all(&flow, &state).await;
                 flow.run_cycle(&client, state.audit.as_ref(), now, &portal)
                     .await
             };

@@ -72,4 +72,7 @@ export const draftViews: Record<string, View> = {
 
   // 6-5 受注の抜け
   order_reply_check: view(() => import("./OrderSent")),
+
+  // 6-6 通しの試験の切れ目
+  meeting_confirm: view(() => import("./MeetingConfirm")),
 };
