@@ -1,0 +1,866 @@
+//! リストの受け取りと配る案の試験。値はすべて架空 (会社名は「サンプル」「テスト」、番号は 0000 始まり)。
+
+use super::*;
+
+fn limits() -> IntakeLimits {
+    IntakeLimits {
+        max_bytes: 1024 * 1024,
+        max_rows: 1000,
+    }
+}
+
+fn csv(rows: &[&str]) -> Vec<u8> {
+    let mut s = String::from("会社名,所在地,電話番号,求人\n");
+    for r in rows {
+        s.push_str(r);
+        s.push('\n');
+    }
+    s.into_bytes()
+}
+
+fn existing(kind: ExistingKind, id: &str, name: &str, phone: &str) -> ExistingEntry {
+    ExistingEntry {
+        kind,
+        id: id.to_string(),
+        name: name.to_string(),
+        phone: phone.to_string(),
+    }
+}
+
+fn row(row_no: u32, name: &str, phone: &str) -> ReceivedRow {
+    ReceivedRow {
+        row_no,
+        company_name: name.to_string(),
+        address: String::new(),
+        phone: phone.to_string(),
+        has_job: None,
+    }
+}
+
+const PORTAL: &str = "1234";
+
+// ---------------------------------------------------------------------------
+// 上限
+// ---------------------------------------------------------------------------
+
+#[test]
+fn 大きさの上限を超えたら読まずに知らせる() {
+    let data = csv(&["サンプル測量,東京都,03-0000-0001,あり"]);
+    let small = IntakeLimits {
+        max_bytes: 10,
+        max_rows: 1000,
+    };
+    let err = parse_received(&data, &small).unwrap_err();
+    assert_eq!(
+        err,
+        IntakeError::TooLarge {
+            size: data.len() as u64,
+            limit: 10
+        }
+    );
+    assert_eq!(err.kind(), "too_large");
+    assert!(err.message().contains("読まずに止めました"));
+
+    // read_limited は上限を 1 バイトでも超えたら、その場で止める
+    let err = read_limited(std::io::Cursor::new(data.clone()), &small).unwrap_err();
+    assert!(matches!(err, IntakeError::TooLarge { .. }));
+
+    // 大きさだけ見る口 (読む前に呼ぶ)
+    assert_eq!(check_size(0, &small), Err(IntakeError::Empty));
+    assert!(check_size(10, &small).is_ok());
+    assert!(check_size(11, &small).is_err());
+}
+
+#[test]
+fn 行数の上限を超えたら上限までしか読まない() {
+    let data = csv(&[
+        "サンプル測量,東京都,03-0000-0001,あり",
+        "サンプル工業,大阪府,06-0000-0002,なし",
+        "テスト商事,福岡県,092-000-0003,あり",
+    ]);
+    let small = IntakeLimits {
+        max_bytes: 1024 * 1024,
+        max_rows: 2,
+    };
+    let err = parse_received(&data, &small).unwrap_err();
+    assert_eq!(err, IntakeError::TooManyRows { limit: 2 });
+    assert!(err.message().contains("上限までしか読んでいません"));
+
+    // ちょうど上限なら読める
+    let ok = IntakeLimits {
+        max_bytes: 1024 * 1024,
+        max_rows: 3,
+    };
+    assert_eq!(parse_received(&data, &ok).unwrap().rows.len(), 3);
+}
+
+#[test]
+fn 空のファイルと会社名の列が無いファイルは断る() {
+    assert_eq!(
+        parse_received(b"", &limits()).unwrap_err(),
+        IntakeError::Empty
+    );
+    let err = parse_received(
+        "所在地,電話番号\n東京都,03-0000-0001\n".as_bytes(),
+        &limits(),
+    )
+    .unwrap_err();
+    match &err {
+        IntakeError::NoNameColumn { headers } => {
+            assert_eq!(headers, &["所在地".to_string(), "電話番号".to_string()]);
+        }
+        other => panic!("想定と違う: {other:?}"),
+    }
+    assert!(err.message().contains("会社名の列が見つかりません"));
+}
+
+#[test]
+fn 上限は環境変数の値で変えられる() {
+    let l = IntakeLimits::from_env_values(Some(" 2048 "), Some("7"));
+    assert_eq!(l.max_bytes, 2048);
+    assert_eq!(l.max_rows, 7);
+    // 読めない値・0 は既定のまま
+    let d = IntakeLimits::from_env_values(Some("abc"), Some("0"));
+    assert_eq!(d, IntakeLimits::default());
+    assert_eq!(d.max_bytes, DEFAULT_MAX_BYTES);
+    assert_eq!(d.max_rows, DEFAULT_MAX_ROWS);
+}
+
+// ---------------------------------------------------------------------------
+// 受け取りの読み方
+// ---------------------------------------------------------------------------
+
+#[test]
+fn 見出しの別名と全角半角と空の行を読む() {
+    let data = "企業名,住所,代表電話番号,求人有無\n\
+                サンプル測量,東京都千代田区,03-0000-0001,あり\n\
+                ,東京都,03-0000-0009,なし\n\
+                \n\
+                テスト商事,福岡県福岡市,092-000-0003,×\n";
+    let parsed = parse_received(data.as_bytes(), &limits()).unwrap();
+    assert_eq!(parsed.encoding, "UTF-8");
+    assert_eq!(parsed.rows.len(), 2);
+    assert_eq!(parsed.skipped_rows, vec![2]);
+    assert_eq!(parsed.rows[0].row_no, 1);
+    assert_eq!(parsed.rows[0].company_name, "サンプル測量");
+    assert_eq!(parsed.rows[0].address, "東京都千代田区");
+    assert_eq!(parsed.rows[0].phone, "03-0000-0001");
+    assert_eq!(parsed.rows[0].has_job, Some(true));
+    // 空の行は数えないので、3 番目のデータ行は 3
+    assert_eq!(parsed.rows[1].row_no, 3);
+    assert_eq!(parsed.rows[1].has_job, Some(false));
+}
+
+#[test]
+fn shift_jisのファイルも読める() {
+    let text = "会社名,所在地,電話番号,求人\nサンプル測量,東京都,03-0000-0001,あり\n";
+    let (encoded, _, had_errors) = encoding_rs::SHIFT_JIS.encode(text);
+    assert!(!had_errors);
+    let parsed = parse_received(&encoded, &limits()).unwrap();
+    assert_eq!(parsed.encoding, "Shift-JIS");
+    assert_eq!(parsed.rows.len(), 1);
+    assert_eq!(parsed.rows[0].company_name, "サンプル測量");
+}
+
+#[test]
+fn 求人の有無は読めない値を推測で埋めない() {
+    assert_eq!(parse_has_job("あり"), Some(true));
+    assert_eq!(parse_has_job("なし"), Some(false));
+    assert_eq!(parse_has_job("○"), Some(true));
+    assert_eq!(parse_has_job("×"), Some(false));
+    assert_eq!(parse_has_job(""), None);
+    assert_eq!(parse_has_job("たぶん"), None);
+}
+
+// ---------------------------------------------------------------------------
+// 社名の正規化と電話番号
+// ---------------------------------------------------------------------------
+
+#[test]
+fn 社名は法人格と全角半角と空白と支店名をそろえる() {
+    assert_eq!(
+        normalize_company_name("株式会社サンプル測量"),
+        normalize_company_name("サンプル測量")
+    );
+    assert_eq!(
+        normalize_company_name("サンプル測量株式会社"),
+        normalize_company_name("サンプル測量")
+    );
+    assert_eq!(
+        normalize_company_name("㈱サンプル測量"),
+        normalize_company_name("サンプル測量")
+    );
+    assert_eq!(
+        normalize_company_name("サンプル　測量"),
+        normalize_company_name("サンプル測量")
+    );
+    assert_eq!(
+        normalize_company_name("ＳＡＭＰＬＥ測量"),
+        normalize_company_name("sample測量")
+    );
+    assert_eq!(
+        normalize_company_name("株式会社サンプル測量 東京支店"),
+        normalize_company_name("サンプル測量")
+    );
+    assert_eq!(
+        normalize_company_name("サンプル測量東京支店"),
+        normalize_company_name("サンプル測量")
+    );
+    assert_eq!(
+        normalize_company_name("サンプル測量 大阪府営業所"),
+        normalize_company_name("サンプル測量")
+    );
+    // 別の会社はそろわない
+    assert_ne!(
+        normalize_company_name("サンプル測量"),
+        normalize_company_name("サンプル工業")
+    );
+    // 法人格を外した残りが空になっても、ほかの会社と一致しない
+    assert_eq!(normalize_company_name("株式会社"), "");
+}
+
+#[test]
+fn 電話番号は下9桁で比べる() {
+    // 03-0000-0001 は数字が 10 桁。下 9 桁は 3-0000-0001 の部分
+    assert_eq!(phone_tail9("03-0000-0001").as_deref(), Some("300000001"));
+    assert_eq!(phone_tail9("+81-3-0000-0001").as_deref(), Some("300000001"));
+    assert_eq!(
+        phone_tail9("０３ー００００ー０００１").as_deref(),
+        Some("300000001")
+    );
+    // 9 桁に満たなければ比較しない
+    assert_eq!(phone_tail9("0000-0001"), None);
+    assert_eq!(phone_tail9("03-0000-00"), None);
+    assert_eq!(phone_tail9(""), None);
+    assert_eq!(phone_tail9("番号なし"), None);
+
+    // 応募の電話番号の照らしと同じ決まり (半角の値は同じ結果)
+    for number in [
+        "03-0000-0001",
+        "+81-3-0000-0001",
+        "0000-0001",
+        "03-0000-00",
+        "",
+    ] {
+        assert_eq!(
+            phone_tail9(number),
+            crate::crm::talk_review::zoom::normalize_number(number),
+            "{number}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 重なりの判定
+// ---------------------------------------------------------------------------
+
+#[test]
+fn 両方一致したらhubspotにあるになる() {
+    let rows = vec![row(1, "株式会社サンプル測量", "03-0000-0001")];
+    let hs = vec![existing(
+        ExistingKind::Company,
+        "1001",
+        "サンプル測量",
+        "03-0000-0001",
+    )];
+    let out = classify(&rows, Some(&hs), PORTAL);
+    assert_eq!(out[0].bucket, OverlapBucket::Existing);
+    assert_eq!(out[0].reasons.len(), 1);
+    assert!(
+        out[0].reasons[0].contains("同じ HubSpot の記録に一致した"),
+        "{:?}",
+        out[0].reasons
+    );
+    assert_eq!(out[0].matched.len(), 1);
+    assert_eq!(out[0].matched[0].id, "1001");
+    assert_eq!(
+        out[0].matched[0].url,
+        "https://app.hubspot.com/contacts/1234/record/0-2/1001/"
+    );
+}
+
+#[test]
+fn どちらとも一致しなければ新しいになる() {
+    let rows = vec![row(1, "サンプル測量", "03-0000-0001")];
+    let hs = vec![existing(
+        ExistingKind::Company,
+        "1001",
+        "テスト商事",
+        "092-000-0003",
+    )];
+    let out = classify(&rows, Some(&hs), PORTAL);
+    assert_eq!(out[0].bucket, OverlapBucket::New);
+    assert_eq!(
+        out[0].reasons,
+        vec!["社名の正規化も電話番号の下 9 桁も一致しない".to_string()]
+    );
+    assert!(out[0].matched.is_empty());
+}
+
+#[test]
+fn 片方だけ合うものは判断が要るになり理由が付く() {
+    // 社名だけ一致 (電話番号は違う)
+    let rows = vec![row(1, "サンプル測量", "03-0000-0001")];
+    let hs = vec![existing(
+        ExistingKind::Company,
+        "1001",
+        "サンプル測量",
+        "092-000-0003",
+    )];
+    let out = classify(&rows, Some(&hs), PORTAL);
+    assert_eq!(out[0].bucket, OverlapBucket::NeedsReview);
+    assert!(
+        out[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("電話番号の下 9 桁が一致しない")),
+        "{:?}",
+        out[0].reasons
+    );
+
+    // 電話番号だけ一致 (社名は違う。代表番号の可能性)
+    let rows = vec![row(1, "サンプル測量", "03-0000-0001")];
+    let hs = vec![existing(
+        ExistingKind::Company,
+        "1002",
+        "テスト商事",
+        "03-0000-0001",
+    )];
+    let out = classify(&rows, Some(&hs), PORTAL);
+    assert_eq!(out[0].bucket, OverlapBucket::NeedsReview);
+    assert!(
+        out[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("代表番号の可能性")),
+        "{:?}",
+        out[0].reasons
+    );
+    assert_eq!(out[0].matched[0].id, "1002");
+}
+
+#[test]
+fn 代表番号が同じ別の会社は新しいにしない() {
+    // 同じリストの中で、社名が違い電話番号が同じ 2 行
+    let rows = vec![
+        row(1, "サンプル測量", "03-0000-0001"),
+        row(2, "テスト商事", "03-0000-0001"),
+    ];
+    let out = classify(&rows, Some(&[]), PORTAL);
+    assert_eq!(out[0].bucket, OverlapBucket::New);
+    assert_eq!(out[1].bucket, OverlapBucket::NeedsReview);
+    assert_eq!(out[1].duplicate_of, Some(1));
+    assert!(
+        out[1].reasons[0].contains("1 行目と電話番号の下 9 桁が同じ"),
+        "{:?}",
+        out[1].reasons
+    );
+
+    // HubSpot 側にも同じ代表番号の別の会社がある
+    let hs = vec![existing(
+        ExistingKind::Company,
+        "1002",
+        "テスト商事",
+        "03-0000-0001",
+    )];
+    let out = classify(&rows[..1], Some(&hs), PORTAL);
+    assert_eq!(out[0].bucket, OverlapBucket::NeedsReview);
+}
+
+#[test]
+fn 同じリストの中の重なりは2行目以降を判断が要るにする() {
+    let rows = vec![
+        row(1, "株式会社サンプル測量", "03-0000-0001"),
+        row(2, "サンプル測量 東京支店", "03-0000-0001"),
+        row(3, "サンプル測量", "03-0000-0002"),
+    ];
+    let out = classify(&rows, Some(&[]), PORTAL);
+    assert_eq!(out[0].bucket, OverlapBucket::New);
+    assert_eq!(out[1].bucket, OverlapBucket::NeedsReview);
+    assert_eq!(out[1].duplicate_of, Some(1));
+    assert!(out[1]
+        .reasons
+        .iter()
+        .any(|r| r.contains("1 行目と社名が同じ")));
+    assert!(out[1]
+        .reasons
+        .iter()
+        .any(|r| r.contains("電話番号の下 9 桁も同じ")));
+    // 社名が同じで電話番号が違う行も、重なりとして扱う
+    assert_eq!(out[2].bucket, OverlapBucket::NeedsReview);
+    assert_eq!(out[2].duplicate_of, Some(1));
+}
+
+#[test]
+fn 番号が無い会社は番号なしとして判断が要るにする() {
+    let rows = vec![
+        row(1, "サンプル測量", ""),
+        row(2, "サンプル工業", "03-0000-00"),
+        row(3, "テスト商事", "03-0000-0001"),
+    ];
+    let out = classify(&rows, Some(&[]), PORTAL);
+    assert_eq!(out[0].bucket, OverlapBucket::NeedsReview);
+    assert!(out[0].no_phone);
+    assert!(out[0].reasons.iter().any(|r| r.contains("番号なし")));
+    assert_eq!(out[1].bucket, OverlapBucket::NeedsReview);
+    assert!(out[1].no_phone);
+    assert_eq!(out[2].bucket, OverlapBucket::New);
+    assert!(!out[2].no_phone);
+}
+
+#[test]
+fn 社名が前方一致するだけなら判断が要るにする() {
+    // 受け取った社名が既存の社名の先頭と一致する (支店名が残った場合など)
+    let rows = vec![row(1, "サンプル測量", "03-0000-0001")];
+    let hs = vec![existing(
+        ExistingKind::Company,
+        "1001",
+        "サンプル測量ホールディングス",
+        "092-000-0003",
+    )];
+    let out = classify(&rows, Some(&hs), PORTAL);
+    assert_eq!(out[0].bucket, OverlapBucket::NeedsReview);
+    assert!(out[0].reasons.iter().any(|r| r.contains("前方一致")));
+
+    // 既存の社名が受け取った社名の先頭と一致する
+    let hs = vec![existing(
+        ExistingKind::Company,
+        "1001",
+        "サンプル測量",
+        "092-000-0003",
+    )];
+    let rows = vec![row(1, "サンプル測量ホールディングス", "03-0000-0001")];
+    let out = classify(&rows, Some(&hs), PORTAL);
+    assert_eq!(out[0].bucket, OverlapBucket::NeedsReview);
+    assert!(out[0].reasons.iter().any(|r| r.contains("前方一致")));
+
+    // 短い社名は前方一致と見なさない（4 文字未満）
+    assert!(!is_name_prefix("テスト", "テスト測量"));
+    assert!(is_name_prefix("サンプル測量", "サンプル測量東京"));
+}
+
+#[test]
+fn 社名は一致するが電話番号が一致する記録が別の会社なら判断が要るにする() {
+    let rows = vec![row(1, "サンプル測量", "03-0000-0001")];
+    let hs = vec![
+        existing(
+            ExistingKind::Company,
+            "1001",
+            "サンプル測量",
+            "092-000-0003",
+        ),
+        existing(ExistingKind::Deal, "2001", "テスト商事", "03-0000-0001"),
+    ];
+    let out = classify(&rows, Some(&hs), PORTAL);
+    assert_eq!(out[0].bucket, OverlapBucket::NeedsReview);
+    assert!(
+        out[0].reasons.iter().any(|r| r.contains("別の会社")),
+        "{:?}",
+        out[0].reasons
+    );
+    assert_eq!(out[0].matched.len(), 2);
+    assert_eq!(
+        out[0].matched[1].url,
+        "https://app.hubspot.com/contacts/1234/record/0-3/2001/"
+    );
+}
+
+#[test]
+fn 社名を正規化すると空になる行は新しいにしない() {
+    // 法人格だけの表記 (正規化すると空)
+    let rows = vec![row(1, "株式会社", "03-0000-0001")];
+    let out = classify(&rows, Some(&[]), PORTAL);
+    assert_eq!(out[0].bucket, OverlapBucket::NeedsReview);
+    assert!(
+        out[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("社名を正規化すると空")),
+        "{:?}",
+        out[0].reasons
+    );
+}
+
+#[test]
+fn hubspotと照らしていないときは新しいを作らない() {
+    let rows = vec![
+        row(1, "サンプル測量", "03-0000-0001"),
+        row(2, "サンプル測量", "03-0000-0001"),
+        row(3, "テスト商事", ""),
+    ];
+    let out = classify(&rows, None, PORTAL);
+    assert!(out.iter().all(|r| r.bucket == OverlapBucket::NeedsReview));
+    assert!(out.iter().all(|r| !r.reasons.is_empty()));
+    assert!(out[0].reasons.iter().any(|r| r.contains("照らしていない")));
+    // 照らしていない行も、同じリストの中の重なりと番号なしは separately わかる
+    assert_eq!(out[1].duplicate_of, Some(1));
+    assert!(out[2].no_phone);
+}
+
+// ---------------------------------------------------------------------------
+// 配る案
+// ---------------------------------------------------------------------------
+
+fn classified(names: &[(&str, &str)]) -> Vec<ClassifiedRow> {
+    classify(
+        &names
+            .iter()
+            .enumerate()
+            .map(|(i, (n, p))| row(i as u32 + 1, n, p))
+            .collect::<Vec<_>>(),
+        Some(&[]),
+        PORTAL,
+    )
+}
+
+#[test]
+fn 配る案は新しい行だけをfsとbpoに分ける() {
+    let mut rows = classified(&[
+        ("サンプル測量", "03-0000-0001"),
+        ("サンプル工業", "06-0000-0002"),
+        ("テスト商事", "092-000-0003"),
+        ("テスト物流", "011-000-0004"),
+    ]);
+    // 判断が要る行を 1 件混ぜる (配る案には入らない)
+    rows[3].bucket = OverlapBucket::NeedsReview;
+    let cfg = AssignConfig {
+        bpo_share_percent: 50,
+        fs_assignees: vec!["fs-a".to_string(), "fs-b".to_string()],
+        bpo_assignees: vec!["bpo-a".to_string()],
+    };
+    let plan = build_plan(&mut rows, &cfg);
+    assert_eq!(plan.total, 3);
+    assert_eq!(plan.fs_count + plan.bpo_count, plan.total);
+    assert_eq!(plan.fs_count, 2);
+    assert_eq!(plan.bpo_count, 1);
+    assert_eq!(plan.unassigned, 0);
+    assert_eq!(
+        plan.per_assignee,
+        vec![
+            AssigneeCount {
+                team: Team::Fs,
+                assignee: "fs-a".to_string(),
+                count: 1
+            },
+            AssigneeCount {
+                team: Team::Fs,
+                assignee: "fs-b".to_string(),
+                count: 1
+            },
+            AssigneeCount {
+                team: Team::Bpo,
+                assignee: "bpo-a".to_string(),
+                count: 1
+            },
+        ]
+    );
+    // 判断が要る行には配る先が付かない
+    assert_eq!(rows[3].team, None);
+    assert_eq!(rows[3].assignee, None);
+    // 新しい行の合計は、受け取った行の新しい分の数と合う
+    let new_rows = rows
+        .iter()
+        .filter(|r| r.bucket == OverlapBucket::New)
+        .count() as u32;
+    assert_eq!(plan.total, new_rows);
+}
+
+#[test]
+fn 担当の設定が空なら担当なしで件数だけ出す() {
+    let mut rows = classified(&[
+        ("サンプル測量", "03-0000-0001"),
+        ("サンプル工業", "06-0000-0002"),
+    ]);
+    let plan = build_plan(&mut rows, &AssignConfig::default());
+    assert_eq!(plan.total, 2);
+    assert_eq!(plan.unassigned, 2);
+    assert!(plan.per_assignee.is_empty());
+    assert!(rows.iter().all(|r| r.assignee.is_none()));
+    assert!(rows.iter().all(|r| r.team.is_some()));
+}
+
+#[test]
+fn bpoの割合は設定で変える() {
+    let mut rows = classified(&[
+        ("サンプル測量", "03-0000-0001"),
+        ("サンプル工業", "06-0000-0002"),
+        ("テスト商事", "092-000-0003"),
+        ("テスト物流", "011-000-0004"),
+    ]);
+    let all_fs = AssignConfig {
+        bpo_share_percent: 0,
+        ..AssignConfig::default()
+    };
+    let plan = build_plan(&mut rows, &all_fs);
+    assert_eq!((plan.fs_count, plan.bpo_count), (4, 0));
+
+    let mut rows = classified(&[
+        ("サンプル測量", "03-0000-0001"),
+        ("サンプル工業", "06-0000-0002"),
+        ("テスト商事", "092-000-0003"),
+        ("テスト物流", "011-000-0004"),
+    ]);
+    let all_bpo = AssignConfig {
+        bpo_share_percent: 100,
+        ..AssignConfig::default()
+    };
+    let plan = build_plan(&mut rows, &all_bpo);
+    assert_eq!((plan.fs_count, plan.bpo_count), (0, 4));
+}
+
+#[test]
+fn 割り方の設定は壊れていたら既定にしない() {
+    let cfg =
+        AssignConfig::from_json(r#"{"bpo_share_percent":30,"fs_assignees":["fs-a"]}"#).unwrap();
+    assert_eq!(cfg.bpo_share_percent, 30);
+    assert_eq!(cfg.fs_assignees, vec!["fs-a".to_string()]);
+    assert!(cfg.bpo_assignees.is_empty());
+
+    assert!(AssignConfig::from_json(r#"{"bpo_share_percent":101}"#).is_err());
+    assert!(AssignConfig::from_json("{}").is_ok());
+    assert!(AssignConfig::from_json("not json").is_err());
+    assert!(AssignConfig::from_json(r#"{"unknown":1}"#).is_err());
+
+    assert_eq!(
+        AssignConfig::from_env_value(None).unwrap(),
+        AssignConfig::default()
+    );
+    assert_eq!(
+        AssignConfig::from_env_value(Some("  ")).unwrap(),
+        AssignConfig::default()
+    );
+    assert!(AssignConfig::from_env_value(Some("{")).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// CSV
+// ---------------------------------------------------------------------------
+
+#[test]
+fn 式として読まれうる値は先頭に印を付けて出す() {
+    assert_eq!(guard_csv_value("=1+1"), "'=1+1");
+    assert_eq!(guard_csv_value("+SUM(A1)"), "'+SUM(A1)");
+    assert_eq!(guard_csv_value("-2"), "'-2");
+    assert_eq!(guard_csv_value("@IMPORT"), "'@IMPORT");
+    assert_eq!(guard_csv_value("\t=1"), "'\t=1");
+    // 先頭の空白は見て、中身は変えない
+    assert_eq!(guard_csv_value("  =1"), "'  =1");
+    // 安全な値はそのまま
+    assert_eq!(guard_csv_value("サンプル測量"), "サンプル測量");
+    assert_eq!(guard_csv_value(""), "");
+}
+
+#[test]
+fn 取り込み用のcsvは新しい行だけで式として読まれない() {
+    let mut rows = classify(
+        &[
+            ReceivedRow {
+                row_no: 1,
+                company_name: "=cmd|' /C calc'!A0".to_string(),
+                address: "東京都".to_string(),
+                phone: "+81-3-0000-0001".to_string(),
+                has_job: Some(true),
+            },
+            ReceivedRow {
+                row_no: 2,
+                company_name: "サンプル測量".to_string(),
+                address: "大阪府".to_string(),
+                phone: "06-0000-0002".to_string(),
+                has_job: None,
+            },
+            ReceivedRow {
+                row_no: 3,
+                company_name: "テスト商事".to_string(),
+                address: "福岡県".to_string(),
+                phone: "092-000-0003".to_string(),
+                has_job: Some(false),
+            },
+        ],
+        Some(&[]),
+        PORTAL,
+    );
+    rows[2].bucket = OverlapBucket::NeedsReview;
+    let cfg = AssignConfig {
+        bpo_share_percent: 0,
+        fs_assignees: vec!["-fs".to_string()],
+        bpo_assignees: vec![],
+    };
+    build_plan(&mut rows, &cfg);
+    let out = to_csv(&rows);
+
+    assert!(out.starts_with('\u{feff}'), "BOM が無い");
+    let body = &out['\u{feff}'.len_utf8()..];
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines[0], "会社名,所在地,電話番号,求人,配る先,担当");
+    // 1 行目: 式として読まれない・電話番号は国内の形
+    assert!(lines[1].starts_with("'=cmd"), "{:?}", lines[1]);
+    assert!(lines[1].contains("0300000001"), "{:?}", lines[1]);
+    assert!(lines[1].contains("あり"), "{:?}", lines[1]);
+    assert!(lines[1].contains("FS"), "{:?}", lines[1]);
+    assert!(lines[1].contains("'-fs"), "{:?}", lines[1]);
+    // 2 行目: そのまま
+    assert_eq!(lines[2], "サンプル測量,大阪府,06-0000-0002,,FS,'-fs");
+    // 判断が要る行は入らない
+    assert_eq!(lines.len(), 3);
+    assert!(!body.contains("テスト商事"));
+}
+
+#[test]
+fn 電話番号はcsvに安全な形で書く() {
+    assert_eq!(phone_for_csv("03-0000-0001"), "03-0000-0001");
+    assert_eq!(phone_for_csv(" (03) 0000-0001 "), "(03) 0000-0001");
+    assert_eq!(phone_for_csv("+81-3-0000-0001"), "0300000001");
+    assert_eq!(phone_for_csv("０３ー００００ー０００１"), "0300000001");
+    assert_eq!(phone_for_csv("=03-0000-0001"), "0300000001");
+    assert_eq!(phone_for_csv(""), "");
+    assert_eq!(phone_for_csv("番号なし"), "");
+}
+
+// ---------------------------------------------------------------------------
+// 応答まで
+// ---------------------------------------------------------------------------
+
+#[test]
+fn 受け取った件数と配る案の合計が合う() {
+    let data = csv(&[
+        "サンプル測量,東京都,03-0000-0001,あり",
+        "サンプル測量,東京都,03-0000-0001,あり",
+        "テスト商事,福岡県,092-000-0003,なし",
+        "番号なし工業,大阪府,,あり",
+        "サンプル工業,大阪府,06-0000-0002,あり",
+    ]);
+    let hs = vec![existing(
+        ExistingKind::Company,
+        "1001",
+        "サンプル工業",
+        "06-0000-0002",
+    )];
+    let response = build_response(
+        &data,
+        Some(&hs),
+        &AssignConfig::default(),
+        &limits(),
+        PORTAL,
+    )
+    .unwrap();
+
+    assert_eq!(response.hubspot_source, HubspotSource::Request);
+    assert_eq!(response.existing_count, 1);
+    assert_eq!(response.counts.total, 5);
+    assert_eq!(response.counts.new, 2);
+    assert_eq!(response.counts.existing, 1);
+    assert_eq!(response.counts.needs_review, 2);
+    assert_eq!(response.counts.no_phone, 1);
+    assert_eq!(response.counts.within_list_duplicates, 1);
+    assert_eq!(
+        response.counts.new + response.counts.existing + response.counts.needs_review,
+        response.counts.total
+    );
+    // 配る案の合計は新しい行の数と合う
+    assert_eq!(response.plan.total, response.counts.new);
+    assert_eq!(
+        response.plan.fs_count + response.plan.bpo_count,
+        response.plan.total
+    );
+    // すべての行に理由が付いている
+    assert!(response.rows.iter().all(|r| !r.reasons.is_empty()));
+    // CSV には新しい行だけ
+    let body = &response.csv['\u{feff}'.len_utf8()..];
+    assert_eq!(body.lines().count(), 1 + response.counts.new as usize);
+    assert!(body.contains("テスト商事"));
+    assert!(!body.contains("サンプル工業"));
+    assert!(!body.contains("番号なし工業"));
+    // 番号なしの注意が出る
+    assert!(response
+        .problems
+        .iter()
+        .any(|p| p.contains("電話番号が無い会社が 1 件")));
+    // 担当が空なので注意が出る
+    assert!(response
+        .problems
+        .iter()
+        .any(|p| p.contains("担当が設定されていません")));
+}
+
+#[test]
+fn 照らしていないときは新しい0件でcsvも空になる() {
+    let data = csv(&["サンプル測量,東京都,03-0000-0001,あり"]);
+    let response =
+        build_response(&data, None, &AssignConfig::default(), &limits(), PORTAL).unwrap();
+    assert_eq!(response.hubspot_source, HubspotSource::None);
+    assert_eq!(response.counts.new, 0);
+    assert_eq!(response.counts.needs_review, 1);
+    assert_eq!(response.plan.total, 0);
+    let body = &response.csv['\u{feff}'.len_utf8()..];
+    assert_eq!(body.lines().count(), 1, "見出しだけ");
+    assert!(response
+        .problems
+        .iter()
+        .any(|p| p.contains("照らしていません")));
+}
+
+#[test]
+fn 会社名が空の行は読まずに数だけ出す() {
+    let data = "会社名,所在地,電話番号,求人\n,東京都,03-0000-0001,あり\nサンプル測量,東京都,03-0000-0002,あり\n";
+    let response = build_response(
+        data.as_bytes(),
+        Some(&[]),
+        &AssignConfig::default(),
+        &limits(),
+        PORTAL,
+    )
+    .unwrap();
+    assert_eq!(response.counts.total, 1);
+    assert_eq!(response.counts.skipped, 1);
+    assert!(response
+        .problems
+        .iter()
+        .any(|p| p.contains("会社名が空の行が 1 件")));
+}
+
+#[test]
+fn 応答の形はserdeとtsの型で同じ名前になる() {
+    let data = csv(&["サンプル測量,東京都,03-0000-0001,あり"]);
+    let response = build_response(
+        &data,
+        Some(&[]),
+        &AssignConfig::default(),
+        &limits(),
+        PORTAL,
+    )
+    .unwrap();
+    let v = serde_json::to_value(&response).unwrap();
+    let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "limits",
+            "hubspot_source",
+            "existing_count",
+            "encoding",
+            "counts",
+            "rows",
+            "plan",
+            "csv",
+            "problems"
+        ]
+    );
+    assert_eq!(v["hubspot_source"], "request");
+    assert_eq!(v["rows"][0]["bucket"], "new");
+    assert_eq!(v["rows"][0]["team"], "fs");
+    assert_eq!(v["rows"][0]["assignee"], serde_json::Value::Null);
+    assert_eq!(v["rows"][0]["has_job"], true);
+
+    let decl = ListIntakeResponse::decl(&ts_rs::Config::default());
+    for field in [
+        "limits: IntakeLimits,",
+        "hubspot_source: HubspotSource,",
+        "counts: IntakeCounts,",
+        "rows: Array<ClassifiedRow>,",
+        "plan: Plan,",
+        "csv: string,",
+        "problems: Array<string>,",
+    ] {
+        assert!(decl.contains(field), "{field} が無い: {decl}");
+    }
+}

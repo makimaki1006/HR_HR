@@ -1,0 +1,1441 @@
+//! リストの受け取りと配る案 (5-6、D07)。
+//!
+//! 今オーナーが集めている範囲のリスト (会社名・所在地・電話番号・求人の有無) を受け取り、
+//! HubSpot の会社・取引との重なりを外して、配る案 (FS / BPO) と取り込み用の CSV まで作る。
+//!
+//! - **読むだけ**。HubSpot にも人にも何も書かない・送らない。CSV を作るまで (取り込みはオーナー)。
+//! - **HubSpot は読まない** (この PR の範囲は純粋な部分と管理者だけの画面まで)。
+//!   重なりは [`classify`] に HubSpot 側の記録 ([`ExistingEntry`]) を渡して判定する。
+//!   口の [`api_admin_list_intake`] は、確かめ用に渡された JSON だけを HubSpot 側の記録として扱う
+//!   (`hubspot_source = "request"`)。渡されなければ照らさないので、**新しいとは判定しない**。
+//! - 受け取った中身はログに出さない (出すのは大きさ・行数・件数だけ)。
+//!
+//! 重なりは 3 つ:
+//! - 新しい (`new`): 社名の正規化も電話番号の下 9 桁も一致しない
+//! - HubSpot にある (`existing`): 同じ記録に、社名の正規化と電話番号の下 9 桁の両方が一致する
+//! - 判断が要る (`needs_review`): 片方だけ一致・同じリストの中の重なり・番号なし・照らしていない
+//!
+//! 判定の決まり (仮。`list_intake.rs` の定数と [`AssignConfig`] で変える):
+//! - 社名の正規化: NFKC → 小文字 → 法人格を先頭・末尾から外す → 支店名などを末尾から外す → 空白と区切りを消す
+//! - 電話番号: 数字だけにして下 9 桁 (応募の電話番号の照らしと同じ。9 桁に満たなければ比較しない)
+//! - 正規化した社名が前方一致するだけ (長さが [`MIN_PREFIX_LEN`] 以上) のときは、社名の一致とは見なさない
+//!   (必ず「判断が要る」に落とす。支店名・表記の違いで「新しい」と誤るのを避けるため)
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+use unicode_normalization::UnicodeNormalization;
+
+// ---------------------------------------------------------------------------
+// 上限 (仮。環境変数で変える)
+// ---------------------------------------------------------------------------
+
+/// 受け取るファイルの大きさの上限 (仮の既定。8 MiB)。
+pub const DEFAULT_MAX_BYTES: u32 = 8 * 1024 * 1024;
+/// 受け取る行数の上限 (仮の既定。50,000 行)。
+pub const DEFAULT_MAX_ROWS: u32 = 50_000;
+
+/// 上限。超えたら読まずに知らせる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct IntakeLimits {
+    /// ファイルの大きさ (バイト)
+    pub max_bytes: u32,
+    /// データ行の数 (見出しの行と空の行は数えない)
+    pub max_rows: u32,
+}
+
+impl Default for IntakeLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_MAX_BYTES,
+            max_rows: DEFAULT_MAX_ROWS,
+        }
+    }
+}
+
+impl IntakeLimits {
+    /// 環境変数 `FLOW_LIST_INTAKE_MAX_BYTES` / `FLOW_LIST_INTAKE_MAX_ROWS` の値から作る。
+    /// 読めない・0 の値は既定のまま (設定の誤りで全部拒まないため)。
+    pub fn from_env_values(max_bytes: Option<&str>, max_rows: Option<&str>) -> Self {
+        let mut limits = Self::default();
+        if let Some(v) = max_bytes.and_then(|s| s.trim().parse::<u32>().ok()) {
+            if v > 0 {
+                limits.max_bytes = v;
+            }
+        }
+        if let Some(v) = max_rows.and_then(|s| s.trim().parse::<u32>().ok()) {
+            if v > 0 {
+                limits.max_rows = v;
+            }
+        }
+        limits
+    }
+
+    /// 実際の環境変数から読む。
+    pub fn from_env() -> Self {
+        Self::from_env_values(
+            std::env::var("FLOW_LIST_INTAKE_MAX_BYTES").ok().as_deref(),
+            std::env::var("FLOW_LIST_INTAKE_MAX_ROWS").ok().as_deref(),
+        )
+    }
+
+    fn max_bytes_u64(&self) -> u64 {
+        u64::from(self.max_bytes)
+    }
+}
+
+/// 受け取れなかった理由。**中身を文にしない** (受け取った値をログや画面に出さないため)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntakeError {
+    /// 大きさの上限を超えた (読まずに返す)
+    TooLarge { size: u64, limit: u64 },
+    /// 行数の上限を超えた (上限の行までしか読んでいない)
+    TooManyRows { limit: u32 },
+    /// 空 (0 バイト)
+    Empty,
+    /// 社名の列が見つからない (見出しは人のために出す。中身は出さない)
+    NoNameColumn { headers: Vec<String> },
+    /// 形の壊れた行がある (行番号だけ)
+    Unreadable { row_no: u32 },
+    /// ファイルを読めなかった
+    Io,
+}
+
+impl IntakeError {
+    /// 機械向けの種類 (HTTP の応答に入れる)。
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::TooLarge { .. } | Self::TooManyRows { .. } => "too_large",
+            Self::Empty => "empty",
+            Self::NoNameColumn { .. } => "no_name_column",
+            Self::Unreadable { .. } => "unreadable",
+            Self::Io => "io",
+        }
+    }
+
+    /// 人に見せる文。
+    pub fn message(&self) -> String {
+        match self {
+            Self::TooLarge { size, limit } => format!(
+                "ファイルが大きすぎます（{} バイト。上限は {} バイト）。読まずに止めました。ファイルを分けてください。",
+                size, limit
+            ),
+            Self::TooManyRows { limit } => format!(
+                "行数が多すぎます（上限は {} 行）。上限までしか読んでいません。ファイルを分けてください。",
+                limit
+            ),
+            Self::Empty => "ファイルが空です。".to_string(),
+            Self::NoNameColumn { headers } => {
+                let shown: Vec<&str> = headers.iter().take(20).map(String::as_str).collect();
+                format!(
+                    "会社名の列が見つかりません（見出し: {}）。「会社名」「企業名」「社名」「company」のいずれかの列が必要です。",
+                    shown.join(" / ")
+                )
+            }
+            Self::Unreadable { row_no } => format!(
+                "{} 行目の形が壊れているため読めませんでした。ファイルを直してからやり直してください。",
+                row_no
+            ),
+            Self::Io => "ファイルを読み取れませんでした。".to_string(),
+        }
+    }
+}
+
+/// 大きさの上限を先に確かめる (読む前に呼ぶ)。
+pub fn check_size(size: u64, limits: &IntakeLimits) -> Result<(), IntakeError> {
+    if size == 0 {
+        return Err(IntakeError::Empty);
+    }
+    if size > limits.max_bytes_u64() {
+        return Err(IntakeError::TooLarge {
+            size,
+            limit: limits.max_bytes_u64(),
+        });
+    }
+    Ok(())
+}
+
+/// 上限までしか読まない (上限を 1 バイトでも超えたら、その場で止めて知らせる)。
+pub fn read_limited<R: Read>(mut reader: R, limits: &IntakeLimits) -> Result<Vec<u8>, IntakeError> {
+    let cap = limits.max_bytes_u64();
+    let mut out: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut chunk).map_err(|_| IntakeError::Io)?;
+        if n == 0 {
+            break;
+        }
+        let size = out.len() as u64 + n as u64;
+        if size > cap {
+            return Err(IntakeError::TooLarge { size, limit: cap });
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    if out.is_empty() {
+        return Err(IntakeError::Empty);
+    }
+    Ok(out)
+}
+
+/// 置かれたファイルを読む。大きさを見てから読む (超えていたら開かない)。
+pub fn read_file_limited(path: &Path, limits: &IntakeLimits) -> Result<Vec<u8>, IntakeError> {
+    let meta = std::fs::metadata(path).map_err(|_| IntakeError::Io)?;
+    check_size(meta.len(), limits)?;
+    let file = std::fs::File::open(path).map_err(|_| IntakeError::Io)?;
+    read_limited(file, limits)
+}
+
+// ---------------------------------------------------------------------------
+// 受け取った行
+// ---------------------------------------------------------------------------
+
+/// 受け取ったリストの 1 行。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ReceivedRow {
+    /// データ行の番号 (見出しの次の行を 1 とする。空の行は数えない)
+    pub row_no: u32,
+    pub company_name: String,
+    pub address: String,
+    /// 受け取ったままの電話番号 (表示用。比較は [`phone_tail9`] で行う)
+    pub phone: String,
+    /// 求人の有無 (読めなければ null)
+    pub has_job: Option<bool>,
+}
+
+/// 読めた範囲。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedList {
+    /// 検出した文字コード (UTF-8 / Shift-JIS など)
+    pub encoding: &'static str,
+    /// 読めた行
+    pub rows: Vec<ReceivedRow>,
+    /// 社名が空で読まなかった行の行番号
+    pub skipped_rows: Vec<u32>,
+}
+
+// 見出しの別名 (仮。NFKC・小文字・空白と下線の除去をして比べる)
+const NAME_HEADERS: &[&str] = &[
+    "会社名",
+    "企業名",
+    "法人名",
+    "社名",
+    "企業名かな",
+    "company",
+    "companyname",
+    "name",
+];
+const ADDRESS_HEADERS: &[&str] = &[
+    "所在地",
+    "住所",
+    "本社所在地",
+    "本社住所",
+    "市区町村",
+    "address",
+    "location",
+];
+const PHONE_HEADERS: &[&str] = &[
+    "電話番号",
+    "電話",
+    "代表電話番号",
+    "代表電話",
+    "tel",
+    "phone",
+    "telephone",
+];
+const JOB_HEADERS: &[&str] = &[
+    "求人",
+    "求人有無",
+    "求人の有無",
+    "求人あり",
+    "掲載求人",
+    "hasjob",
+    "job",
+];
+
+/// 見出しを比べる形にする (NFKC → 小文字 → 空白と下線を消す)。
+fn header_key(raw: &str) -> String {
+    raw.nfkc()
+        .collect::<String>()
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '　')
+        .collect()
+}
+
+fn find_column(headers: &[String], aliases: &[&str]) -> Option<usize> {
+    let keys: Vec<String> = headers.iter().map(|h| header_key(h)).collect();
+    aliases
+        .iter()
+        .find_map(|alias| keys.iter().position(|k| k == alias))
+}
+
+fn cell(record: &csv::StringRecord, index: Option<usize>) -> String {
+    index
+        .and_then(|i| record.get(i))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// 求人の有無を読む。読めない値は null (推測で埋めない)。
+pub fn parse_has_job(raw: &str) -> Option<bool> {
+    match header_key(raw).as_str() {
+        "" => None,
+        "あり" | "有" | "有り" | "yes" | "true" | "1" | "○" | "◯" | "掲載中" | "掲載あり" => {
+            Some(true)
+        }
+        "なし" | "無し" | "無" | "no" | "false" | "0" | "×" | "掲載なし" => Some(false),
+        _ => None,
+    }
+}
+
+/// 受け取ったバイト列を読む。上限を超えたら読まずに知らせる。
+///
+/// - 大きさ: 読む前に [`check_size`] で確かめる
+/// - 行数: 上限の行までしか読まない (もう 1 行あれば `TooManyRows`)
+/// - 文字コード: 媒体分析と同じ検出 (UTF-8 / UTF-16 / Shift-JIS)
+pub fn parse_received(bytes: &[u8], limits: &IntakeLimits) -> Result<ParsedList, IntakeError> {
+    check_size(bytes.len() as u64, limits)?;
+    let (decoded, encoding) = crate::handlers::survey::upload::decode_csv_bytes(bytes);
+
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .has_headers(true)
+        .from_reader(decoded.as_slice());
+    let headers: Vec<String> = reader
+        .headers()
+        .map_err(|_| IntakeError::Unreadable { row_no: 0 })?
+        .iter()
+        .map(|s| s.trim().to_string())
+        .collect();
+    let name_idx =
+        find_column(&headers, NAME_HEADERS).ok_or_else(|| IntakeError::NoNameColumn {
+            headers: headers.clone(),
+        })?;
+    let address_idx = find_column(&headers, ADDRESS_HEADERS);
+    let phone_idx = find_column(&headers, PHONE_HEADERS);
+    let job_idx = find_column(&headers, JOB_HEADERS);
+
+    let mut rows = Vec::new();
+    let mut skipped_rows = Vec::new();
+    let mut record = csv::StringRecord::new();
+    let mut row_no: u32 = 0;
+    let mut data_rows: u32 = 0;
+    while reader
+        .read_record(&mut record)
+        .map_err(|_| IntakeError::Unreadable { row_no: row_no + 1 })?
+    {
+        row_no += 1;
+        // 全部空の行は数えない
+        if record.iter().all(|c| c.trim().is_empty()) {
+            continue;
+        }
+        data_rows += 1;
+        if data_rows > limits.max_rows {
+            return Err(IntakeError::TooManyRows {
+                limit: limits.max_rows,
+            });
+        }
+        let company_name = record.get(name_idx).unwrap_or("").trim().to_string();
+        if company_name.is_empty() {
+            skipped_rows.push(row_no);
+            continue;
+        }
+        rows.push(ReceivedRow {
+            row_no,
+            company_name,
+            address: cell(&record, address_idx),
+            phone: cell(&record, phone_idx),
+            has_job: parse_has_job(&cell(&record, job_idx)),
+        });
+    }
+    Ok(ParsedList {
+        encoding,
+        rows,
+        skipped_rows,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 社名の正規化と電話番号の下 9 桁
+// ---------------------------------------------------------------------------
+
+/// 法人格 (NFKC・小文字にした形)。先頭と末尾の両方で外す。
+const CORPORATE_FORMS: &[&str] = &[
+    "株式会社",
+    "有限会社",
+    "合同会社",
+    "合資会社",
+    "合名会社",
+    "一般社団法人",
+    "一般財団法人",
+    "公益社団法人",
+    "公益財団法人",
+    "学校法人",
+    "宗教法人",
+    "特定非営利活動法人",
+    "認定特定非営利活動法人",
+    "npo法人",
+    "(株)",
+    "(有)",
+    "(合)",
+    "(同)",
+    "(資)",
+    "(名)",
+];
+
+/// 支店名などの後ろ (NFKC・小文字にした形)。末尾から外す。
+const BRANCH_SUFFIXES: &[&str] = &[
+    "支店",
+    "支社",
+    "営業所",
+    "出張所",
+    "工場",
+    "店舗",
+    "オフィス",
+    "本店",
+    "本社",
+];
+
+/// 空白や区切り (社名の比較では無視する)。
+fn is_separator(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '　' | '・' | '／' | '/' | '-' | 'ー' | '－' | '、' | ',' | '.' | '．' | '「' | '」'
+        )
+}
+
+/// 末尾の地名 (支店名の前の地名を外すためのもの。仮)。
+const PREFECTURES: &[&str] = &[
+    "北海道",
+    "青森",
+    "岩手",
+    "宮城",
+    "秋田",
+    "山形",
+    "福島",
+    "茨城",
+    "栃木",
+    "群馬",
+    "埼玉",
+    "千葉",
+    "東京",
+    "神奈川",
+    "新潟",
+    "富山",
+    "石川",
+    "福井",
+    "山梨",
+    "長野",
+    "岐阜",
+    "静岡",
+    "愛知",
+    "三重",
+    "滋賀",
+    "京都",
+    "大阪",
+    "兵庫",
+    "奈良",
+    "和歌山",
+    "鳥取",
+    "島根",
+    "岡山",
+    "広島",
+    "山口",
+    "徳島",
+    "香川",
+    "愛媛",
+    "高知",
+    "福岡",
+    "佐賀",
+    "長崎",
+    "熊本",
+    "大分",
+    "宮崎",
+    "鹿児島",
+    "沖縄",
+];
+
+fn strip_corporate_forms(s: &str) -> &str {
+    let mut cur = s.trim();
+    for _ in 0..4 {
+        let before = cur;
+        for form in CORPORATE_FORMS {
+            if let Some(rest) = cur.strip_prefix(form) {
+                cur = rest.trim();
+            }
+            if let Some(rest) = cur.strip_suffix(form) {
+                cur = rest.trim();
+            }
+        }
+        if cur == before {
+            break;
+        }
+    }
+    cur
+}
+
+/// 末尾の支店名を外す。
+///
+/// 1. 空白・区切りで分けた最後の語が支店名なら、その語ごと外す (`サンプル測量 東京支店`)
+/// 2. 語の中にあっても、末尾が支店名なら、その語と直前の都道府県名を外す (`サンプル測量東京支店`)
+fn strip_branch(s: &str) -> &str {
+    let mut cur = s.trim();
+    for _ in 0..3 {
+        let before = cur;
+        // 1. 最後の語が支店名
+        let last_start = cur
+            .char_indices()
+            .rev()
+            .find(|(i, c)| is_separator(*c) && *i + c.len_utf8() < cur.len())
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0);
+        let (head, last) = cur.split_at(last_start);
+        if last_start > 0 && BRANCH_SUFFIXES.iter().any(|b| last.ends_with(b)) {
+            cur = head.trim();
+        } else if BRANCH_SUFFIXES.iter().any(|b| cur.ends_with(b)) {
+            // 2. 語の中の支店名。都道府県名 (都・府・県付きも) が直前にあれば一緒に外す
+            let mut base = cur;
+            for b in BRANCH_SUFFIXES {
+                if let Some(rest) = base.strip_suffix(b) {
+                    base = rest;
+                    break;
+                }
+            }
+            let base = base.trim();
+            let mut trimmed = base;
+            for pref in PREFECTURES {
+                for suffix in ["都", "府", "県"] {
+                    let with = format!("{pref}{suffix}");
+                    if let Some(rest) = base.strip_suffix(&with) {
+                        trimmed = rest;
+                    }
+                }
+                if let Some(rest) = base.strip_suffix(pref) {
+                    trimmed = rest;
+                }
+            }
+            cur = trimmed.trim();
+        }
+        if cur == before || cur.is_empty() {
+            break;
+        }
+    }
+    cur
+}
+
+/// 社名を比べる形にする (法人格・全角半角・空白・支店名をそろえる)。
+///
+/// 例: `株式会社サンプル測量 東京支店` → `サンプル測量`
+pub fn normalize_company_name(raw: &str) -> String {
+    let folded: String = raw.nfkc().collect::<String>().to_lowercase();
+    let without_corp = strip_corporate_forms(&folded);
+    let without_branch = strip_branch(without_corp);
+    without_branch
+        .chars()
+        .filter(|c| !is_separator(*c))
+        .collect::<String>()
+}
+
+/// 電話番号の数字だけにして下 9 桁にする (全角の数字も見る)。9 桁に満たなければ `None`。
+///
+/// 応募の電話番号の照らし (`crm::talk_review::zoom::normalize_number`) と同じ決まり。
+pub fn phone_tail9(raw: &str) -> Option<String> {
+    let digits: Vec<char> = raw.nfkc().filter(|c| c.is_ascii_digit()).collect();
+    (digits.len() >= 9).then(|| digits[digits.len() - 9..].iter().collect())
+}
+
+/// 前方一致を「一致」と見なす最小の長さ (仮)。短い社名の誤一致を避ける。
+pub const MIN_PREFIX_LEN: usize = 4;
+
+/// 正規化した社名が前方一致するか (短い方が [`MIN_PREFIX_LEN`] 文字以上のときだけ)。
+fn is_name_prefix(a: &str, b: &str) -> bool {
+    let (short, long) = if a.chars().count() <= b.chars().count() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    short.chars().count() >= MIN_PREFIX_LEN && long.starts_with(short)
+}
+
+/// 一致した HubSpot の記録を応答に載せる上限 (仮)。代表番号は多数の記録に一致することがある。
+pub const MAX_MATCHED: usize = 20;
+
+// ---------------------------------------------------------------------------
+// 重なりの判定
+// ---------------------------------------------------------------------------
+
+/// 照らす先の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ExistingKind {
+    /// HubSpot の会社 (0-2)
+    Company,
+    /// HubSpot の取引 (0-3)
+    Deal,
+}
+
+/// 照らす先の 1 件 (HubSpot の会社か取引)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ExistingEntry {
+    pub kind: ExistingKind,
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub phone: String,
+}
+
+/// 重なりの 3 区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlapBucket {
+    /// 新しい
+    New,
+    /// HubSpot にある
+    Existing,
+    /// 判断が要る
+    NeedsReview,
+}
+
+/// 一致した HubSpot の記録。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct MatchedEntry {
+    pub kind: ExistingKind,
+    pub id: String,
+    pub name: String,
+    /// HubSpot で開く URL
+    pub url: String,
+    /// 何が一致したか (`name` / `name_prefix` / `phone`)
+    pub matched_on: Vec<String>,
+}
+
+/// 判定した 1 行。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ClassifiedRow {
+    pub row_no: u32,
+    pub company_name: String,
+    pub address: String,
+    pub phone: String,
+    pub has_job: Option<bool>,
+    pub bucket: OverlapBucket,
+    /// 判定の理由 (必ず 1 つ以上)
+    pub reasons: Vec<String>,
+    /// 電話番号が無いか、9 桁に足りなくて比較できなかった
+    pub no_phone: bool,
+    /// 同じリストの中で重なる先頭の行番号
+    pub duplicate_of: Option<u32>,
+    /// 一致した HubSpot の記録
+    pub matched: Vec<MatchedEntry>,
+    /// 配る案の行き先 (新しい行だけ)
+    pub team: Option<Team>,
+    /// 配る案の担当 (設定が空なら null)
+    pub assignee: Option<String>,
+}
+
+/// HubSpot の記録へ開く URL。
+fn record_url(kind: ExistingKind, id: &str, portal_id: &str) -> String {
+    let record = match kind {
+        ExistingKind::Company => crate::hubspot::RecordType::Company,
+        ExistingKind::Deal => crate::hubspot::RecordType::Deal,
+    };
+    crate::hubspot::deep_link::record_url(portal_id, record, id)
+}
+
+/// 受け取った行を 3 つに分ける。
+///
+/// `existing` が `None` のときは **HubSpot と照らさない**。このときは「新しい」を作らない
+/// (照らしていないのに新しいと出すと、重なっている会社を取り込み用の CSV に混ぜてしまうため)。
+pub fn classify(
+    rows: &[ReceivedRow],
+    existing: Option<&[ExistingEntry]>,
+    portal_id: &str,
+) -> Vec<ClassifiedRow> {
+    // HubSpot 側の索引 (社名の正規化 / 電話番号の下 9 桁 / 前方一致用の並び)
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_phone: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut sorted_names: Vec<(String, usize)> = Vec::new();
+    if let Some(list) = existing {
+        for (i, entry) in list.iter().enumerate() {
+            let name = normalize_company_name(&entry.name);
+            if !name.is_empty() {
+                by_name.entry(name.clone()).or_default().push(i);
+                sorted_names.push((name, i));
+            }
+            if let Some(tail) = phone_tail9(&entry.phone) {
+                by_phone.entry(tail).or_default().push(i);
+            }
+        }
+        sorted_names.sort();
+    }
+
+    // 同じリストの中の索引 (先頭の行だけを見る)
+    let mut seen_name: HashMap<String, u32> = HashMap::new();
+    let mut seen_phone: HashMap<String, u32> = HashMap::new();
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let name = normalize_company_name(&row.company_name);
+        let tail = phone_tail9(&row.phone);
+        let no_phone = tail.is_none();
+
+        let mut reasons: Vec<String> = Vec::new();
+        let mut matched: Vec<MatchedEntry> = Vec::new();
+        let mut name_exact = false;
+        let mut phone_hit = false;
+        let mut prefix_hit = false;
+        let mut both_same_entry = false;
+        let mut truncated = false;
+
+        if let Some(list) = existing {
+            let mut hit: HashMap<usize, Vec<&'static str>> = HashMap::new();
+            if !name.is_empty() {
+                for i in by_name.get(&name).into_iter().flatten() {
+                    hit.entry(*i).or_default().push("name");
+                }
+                // 既存の社名が、受け取った社名の先頭と一致する (例: `サンプル測量` ⊂ `サンプル測量東京`)
+                let chars: Vec<char> = name.chars().collect();
+                for len in MIN_PREFIX_LEN..chars.len() {
+                    let prefix: String = chars[..len].iter().collect();
+                    for i in by_name.get(&prefix).into_iter().flatten() {
+                        hit.entry(*i).or_default().push("name_prefix");
+                    }
+                }
+                // 受け取った社名が、既存の社名の先頭と一致する
+                let start =
+                    sorted_names.partition_point(|(other, _)| other.as_str() < name.as_str());
+                for (other, i) in sorted_names[start..]
+                    .iter()
+                    .take_while(|(other, _)| other.starts_with(name.as_str()))
+                {
+                    if other != &name && is_name_prefix(name.as_str(), other.as_str()) {
+                        hit.entry(*i).or_default().push("name_prefix");
+                    }
+                }
+            }
+            if let Some(t) = &tail {
+                for i in by_phone.get(t).into_iter().flatten() {
+                    hit.entry(*i).or_default().push("phone");
+                }
+            }
+
+            let mut idx: Vec<usize> = hit.keys().copied().collect();
+            idx.sort_unstable();
+            for i in idx {
+                let on = hit.get(&i).cloned().unwrap_or_default();
+                let has_name = on.contains(&"name");
+                let has_phone = on.contains(&"phone");
+                if has_name && has_phone {
+                    both_same_entry = true;
+                }
+                name_exact |= has_name;
+                phone_hit |= has_phone;
+                prefix_hit |= on.contains(&"name_prefix");
+                let entry = &list[i];
+                matched.push(MatchedEntry {
+                    kind: entry.kind,
+                    id: entry.id.clone(),
+                    name: entry.name.clone(),
+                    url: record_url(entry.kind, &entry.id, portal_id),
+                    matched_on: on.into_iter().map(str::to_string).collect(),
+                });
+            }
+            // 同じ記録に両方が一致したものだけ残す (ほかは理由に書く)
+            if both_same_entry {
+                matched.retain(|m| {
+                    m.matched_on.contains(&"name".to_string())
+                        && m.matched_on.contains(&"phone".to_string())
+                });
+            }
+            if matched.len() > MAX_MATCHED {
+                matched.truncate(MAX_MATCHED);
+                truncated = true;
+            }
+        }
+
+        // 同じリストの中の重なり (先頭の行番号)
+        let mut duplicate_of: Option<u32> = None;
+        let mut duplicate_reason: Option<String> = None;
+        if !name.is_empty() {
+            if let Some(first) = seen_name.get(&name) {
+                duplicate_of = Some(*first);
+                duplicate_reason = Some(format!(
+                    "同じリストの {} 行目と社名が同じ（正規化後が一致）",
+                    first
+                ));
+            }
+        }
+        if let Some(t) = &tail {
+            if let Some(first) = seen_phone.get(t) {
+                match duplicate_of {
+                    None => {
+                        duplicate_of = Some(*first);
+                        duplicate_reason = Some(format!(
+                            "同じリストの {} 行目と電話番号の下 9 桁が同じ（社名は違う。代表番号の可能性）",
+                            first
+                        ));
+                    }
+                    Some(_) => {
+                        if let Some(r) = &duplicate_reason {
+                            duplicate_reason =
+                                Some(format!("{}。{} 行目と電話番号の下 9 桁も同じ", r, first));
+                        }
+                    }
+                }
+            }
+        }
+        if !name.is_empty() {
+            seen_name.entry(name.clone()).or_insert(row.row_no);
+        }
+        if let Some(t) = &tail {
+            seen_phone.entry(t.clone()).or_insert(row.row_no);
+        }
+
+        let bucket = if both_same_entry {
+            reasons.push(
+                "社名の正規化と電話番号の下 9 桁が、同じ HubSpot の記録に一致した".to_string(),
+            );
+            OverlapBucket::Existing
+        } else {
+            if let Some(r) = &duplicate_reason {
+                reasons.push(r.clone());
+            }
+            if no_phone {
+                reasons.push(
+                    "電話番号が無いか 9 桁に足りない（番号なし。件数を出すだけで配らない）"
+                        .to_string(),
+                );
+            }
+            if name.is_empty() {
+                reasons.push(
+                    "社名を正規化すると空になる（法人格だけの表記。社名の確認が要る）".to_string(),
+                );
+            }
+            match existing {
+                None => reasons.push(
+                    "HubSpot の会社・取引と照らしていない（照合のデータが無いため、新しいとは判定しない）"
+                        .to_string(),
+                ),
+                Some(_) => {
+                    if name_exact && phone_hit {
+                        reasons.push(
+                            "社名の正規化は一致するが、電話番号の下 9 桁が一致する記録は別の会社だった"
+                                .to_string(),
+                        );
+                    } else if name_exact {
+                        reasons
+                            .push("社名の正規化は一致するが、電話番号の下 9 桁が一致しない".to_string());
+                    } else if phone_hit {
+                        reasons.push(
+                            "電話番号の下 9 桁は一致するが、社名の正規化は一致しない（代表番号の可能性）"
+                                .to_string(),
+                        );
+                    }
+                    if prefix_hit {
+                        reasons.push(
+                            "社名は前方一致だが完全一致ではない（支店名・表記の違いの可能性）"
+                                .to_string(),
+                        );
+                    }
+                    if !name_exact && !phone_hit && !prefix_hit && !no_phone && !name.is_empty() {
+                        reasons.push("社名の正規化も電話番号の下 9 桁も一致しない".to_string());
+                    }
+                    if truncated {
+                        reasons.push(format!(
+                            "一致した HubSpot の記録が {} 件を超える（一部だけ表示）",
+                            MAX_MATCHED
+                        ));
+                    }
+                }
+            }
+            if reasons.is_empty() {
+                // ここに落ちることは無いはずだが、理由の無い行を作らない
+                reasons.push("判定の理由を作れなかった（要確認）".to_string());
+            }
+            if name_exact
+                || phone_hit
+                || prefix_hit
+                || duplicate_of.is_some()
+                || no_phone
+                || name.is_empty()
+                || existing.is_none()
+            {
+                OverlapBucket::NeedsReview
+            } else {
+                OverlapBucket::New
+            }
+        };
+
+        out.push(ClassifiedRow {
+            row_no: row.row_no,
+            company_name: row.company_name.clone(),
+            address: row.address.clone(),
+            phone: row.phone.clone(),
+            has_job: row.has_job,
+            bucket,
+            reasons,
+            no_phone,
+            duplicate_of,
+            matched,
+            team: None,
+            assignee: None,
+        });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 配る案
+// ---------------------------------------------------------------------------
+
+/// 配る先。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Team {
+    Fs,
+    Bpo,
+}
+
+/// 配る案の割り方 (設定で変える。担当の名前は公開リポジトリに書かない)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssignConfig {
+    /// 新しい会社のうち BPO に回す割合 (0〜100。仮の既定は 50)
+    #[serde(default = "default_bpo_share")]
+    pub bpo_share_percent: u32,
+    /// FS の担当 (空なら担当なしのまま、FS の件数だけ出す)
+    #[serde(default)]
+    pub fs_assignees: Vec<String>,
+    /// BPO の担当
+    #[serde(default)]
+    pub bpo_assignees: Vec<String>,
+}
+
+fn default_bpo_share() -> u32 {
+    50
+}
+
+impl Default for AssignConfig {
+    fn default() -> Self {
+        Self {
+            bpo_share_percent: default_bpo_share(),
+            fs_assignees: Vec::new(),
+            bpo_assignees: Vec::new(),
+        }
+    }
+}
+
+impl AssignConfig {
+    /// 設定 JSON を読む。壊れていれば既定にしない (誤った割り方で案を出さないため `Err`)。
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let cfg: Self = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        if cfg.bpo_share_percent > 100 {
+            return Err("bpo_share_percent は 0〜100 です".to_string());
+        }
+        Ok(cfg)
+    }
+
+    /// 環境変数 `FLOW_LIST_INTAKE_ASSIGN` (JSON) の値から読む。無ければ既定。
+    pub fn from_env_value(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(json) => Self::from_json(json),
+            None => Ok(Self::default()),
+        }
+    }
+}
+
+/// 担当ごとの件数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AssigneeCount {
+    pub team: Team,
+    pub assignee: String,
+    pub count: u32,
+}
+
+/// 配る案 (案だけ。HubSpot には書かない)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct Plan {
+    /// 案に入れた行の数 (新しい行だけ)
+    pub total: u32,
+    pub fs_count: u32,
+    pub bpo_count: u32,
+    /// 担当ごとの件数 (担当の設定が無いときは空)
+    pub per_assignee: Vec<AssigneeCount>,
+    /// 担当が決まらない行の数
+    pub unassigned: u32,
+}
+
+/// 新しい行に、配る案 (FS / BPO と担当) を付ける。
+///
+/// 割り方 (仮): ファイルの上から順に、BPO の取り分が `bpo_share_percent` になるように振り分ける。
+/// 担当はチームごとの一覧を順番に回す (一覧が空なら担当なし)。
+pub fn build_plan(rows: &mut [ClassifiedRow], cfg: &AssignConfig) -> Plan {
+    let share = u64::from(cfg.bpo_share_percent.min(100));
+    let mut fs_count = 0u32;
+    let mut bpo_count = 0u32;
+    let mut unassigned = 0u32;
+    let mut per: HashMap<(Team, String), u32> = HashMap::new();
+    let mut fs_next = 0usize;
+    let mut bpo_next = 0usize;
+    let mut index: u64 = 0;
+
+    for row in rows.iter_mut() {
+        if row.bucket != OverlapBucket::New {
+            continue;
+        }
+        // 端数が出ないよう、累積で判定する (例: 50% なら 1 行おき)
+        let before = (index * share) / 100;
+        index += 1;
+        let after = (index * share) / 100;
+        let to_bpo = after > before;
+
+        let (team, list, next) = if to_bpo {
+            (Team::Bpo, &cfg.bpo_assignees, &mut bpo_next)
+        } else {
+            (Team::Fs, &cfg.fs_assignees, &mut fs_next)
+        };
+        let assignee = if list.is_empty() {
+            None
+        } else {
+            let name = list[*next % list.len()].clone();
+            *next += 1;
+            Some(name)
+        };
+        row.team = Some(team);
+        row.assignee = assignee.clone();
+        match team {
+            Team::Fs => fs_count += 1,
+            Team::Bpo => bpo_count += 1,
+        }
+        match assignee {
+            Some(name) => {
+                *per.entry((team, name)).or_insert(0) += 1;
+            }
+            None => unassigned += 1,
+        }
+    }
+
+    let mut per_assignee: Vec<AssigneeCount> = per
+        .into_iter()
+        .map(|((team, assignee), count)| AssigneeCount {
+            team,
+            assignee,
+            count,
+        })
+        .collect();
+    per_assignee.sort_by(|a, b| {
+        (a.team == Team::Bpo, &a.assignee).cmp(&(b.team == Team::Bpo, &b.assignee))
+    });
+
+    Plan {
+        total: fs_count + bpo_count,
+        fs_count,
+        bpo_count,
+        per_assignee,
+        unassigned,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 取り込み用の CSV
+// ---------------------------------------------------------------------------
+
+/// 式として読まれうる先頭の文字 (CSV インジェクション対策)。
+const FORMULA_PREFIXES: [char; 6] = ['=', '+', '-', '@', '\t', '\r'];
+
+/// 先頭が `= + - @` (タブ・改行も) の値を、式として読まれないようにする。
+///
+/// 先頭に `'` を足す (表計算ソフトはテキストとして読む)。値そのものは変えない。
+pub fn guard_csv_value(value: &str) -> String {
+    let dangerous = value
+        .trim_start()
+        .chars()
+        .next()
+        .is_some_and(|c| FORMULA_PREFIXES.contains(&c));
+    if dangerous {
+        format!("'{value}")
+    } else {
+        value.to_string()
+    }
+}
+
+/// 取り込み用の CSV に書く電話番号。
+///
+/// 受け取ったままの値が数字・ハイフン・括弧・空白だけで、数字か括弧で始まればそのまま書く。
+/// それ以外 (`+81` で始まる・全角の数字など) は数字だけにして、`81` で始まる 11 桁以上は
+/// 国内の形 (`0` 始まり) に直す。式として読まれうる先頭を残さないため。
+pub fn phone_for_csv(raw: &str) -> String {
+    let folded: String = raw.nfkc().collect();
+    let trimmed = folded.trim();
+    let safe = trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit() || c == '(')
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '-' | '(' | ')' | ' '));
+    if safe {
+        return trimmed.to_string();
+    }
+    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 11 && digits.starts_with("81") {
+        format!("0{}", &digits[2..])
+    } else {
+        digits
+    }
+}
+
+/// 取り込み用の CSV の見出し。
+pub const CSV_HEADERS: [&str; 6] = ["会社名", "所在地", "電話番号", "求人", "配る先", "担当"];
+
+/// 取り込み用の CSV を作る (新しい行だけ。判断が要る行は混ぜない)。
+///
+/// 文字コードは UTF-8 (BOM 付き。表計算ソフトで日本語が化けないように)。
+pub fn to_csv(rows: &[ClassifiedRow]) -> String {
+    let mut writer = csv::WriterBuilder::new().from_writer(Vec::new());
+    let _ = writer.write_record(CSV_HEADERS);
+    for row in rows {
+        if row.bucket != OverlapBucket::New {
+            continue;
+        }
+        let team = match row.team {
+            Some(Team::Fs) => "FS",
+            Some(Team::Bpo) => "BPO",
+            None => "",
+        };
+        let job = match row.has_job {
+            Some(true) => "あり",
+            Some(false) => "なし",
+            None => "",
+        };
+        let _ = writer.write_record([
+            guard_csv_value(&row.company_name),
+            guard_csv_value(&row.address),
+            guard_csv_value(&phone_for_csv(&row.phone)),
+            job.to_string(),
+            team.to_string(),
+            guard_csv_value(row.assignee.as_deref().unwrap_or("")),
+        ]);
+    }
+    let body = writer.into_inner().unwrap_or_default();
+    let mut out = String::from("\u{feff}");
+    out.push_str(&String::from_utf8_lossy(&body));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 応答の形
+// ---------------------------------------------------------------------------
+
+/// 件数。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct IntakeCounts {
+    /// 読めた行
+    pub total: u32,
+    pub new: u32,
+    pub existing: u32,
+    pub needs_review: u32,
+    /// 番号なし
+    pub no_phone: u32,
+    /// 同じリストの中の重なり
+    pub within_list_duplicates: u32,
+    /// 社名が空で読まなかった行
+    pub skipped: u32,
+}
+
+/// 照合したデータの出どころ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HubspotSource {
+    /// 照らしていない
+    None,
+    /// 確かめ用に渡された JSON (本物の HubSpot ではない)
+    Request,
+}
+
+/// `POST /api/admin/flow/list-intake` の応答。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ListIntakeResponse {
+    pub limits: IntakeLimits,
+    pub hubspot_source: HubspotSource,
+    /// 照らした HubSpot の記録の数
+    pub existing_count: u32,
+    /// 検出した文字コード
+    pub encoding: String,
+    pub counts: IntakeCounts,
+    pub rows: Vec<ClassifiedRow>,
+    pub plan: Plan,
+    /// 取り込み用の CSV (新しい行だけ)
+    pub csv: String,
+    /// 人に見せる注意 (読まなかった行・上限など)
+    pub problems: Vec<String>,
+}
+
+/// 受け取れなかったときの応答。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ListIntakeErrorResponse {
+    pub error_kind: String,
+    pub message: String,
+}
+
+fn counts_of(rows: &[ClassifiedRow], skipped: u32) -> IntakeCounts {
+    let mut c = IntakeCounts {
+        total: rows.len() as u32,
+        skipped,
+        ..IntakeCounts::default()
+    };
+    for row in rows {
+        match row.bucket {
+            OverlapBucket::New => c.new += 1,
+            OverlapBucket::Existing => c.existing += 1,
+            OverlapBucket::NeedsReview => c.needs_review += 1,
+        }
+        if row.no_phone {
+            c.no_phone += 1;
+        }
+        if row.duplicate_of.is_some() {
+            c.within_list_duplicates += 1;
+        }
+    }
+    c
+}
+
+/// 受け取ったバイト列から、応答までを作る (純粋な部分。口からも試験からも同じ道を通す)。
+pub fn build_response(
+    bytes: &[u8],
+    existing: Option<&[ExistingEntry]>,
+    assign: &AssignConfig,
+    limits: &IntakeLimits,
+    portal_id: &str,
+) -> Result<ListIntakeResponse, IntakeError> {
+    let parsed = parse_received(bytes, limits)?;
+    let mut rows = classify(&parsed.rows, existing, portal_id);
+    let plan = build_plan(&mut rows, assign);
+    let counts = counts_of(&rows, parsed.skipped_rows.len() as u32);
+    let csv = to_csv(&rows);
+
+    let mut problems = Vec::new();
+    if !parsed.skipped_rows.is_empty() {
+        problems.push(format!(
+            "会社名が空の行が {} 件ありました（読まずに数だけ出しました）",
+            parsed.skipped_rows.len()
+        ));
+    }
+    if existing.is_none() {
+        problems.push(
+            "HubSpot の会社・取引と照らしていません。全ての行が「判断が要る」になり、取り込み用の CSV は空です。"
+                .to_string(),
+        );
+    }
+    if counts.no_phone > 0 {
+        problems.push(format!(
+            "電話番号が無い会社が {} 件あります（番号なし。件数を出すだけで配る案には入れていません）",
+            counts.no_phone
+        ));
+    }
+    if plan.total > 0 && plan.unassigned > 0 {
+        problems.push(format!(
+            "配る案のうち {} 件は担当が設定されていません（設定で担当を足せます）",
+            plan.unassigned
+        ));
+    }
+
+    Ok(ListIntakeResponse {
+        limits: *limits,
+        hubspot_source: match existing {
+            None => HubspotSource::None,
+            Some(_) => HubspotSource::Request,
+        },
+        existing_count: existing.map(|l| l.len() as u32).unwrap_or(0),
+        encoding: parsed.encoding.to_string(),
+        counts,
+        rows,
+        plan,
+        csv,
+        problems,
+    })
+}
+
+/// TS の型を書き出す (`handlers::app_api` のテストから呼ぶ)。
+#[cfg(test)]
+pub(crate) fn export_ts(cfg: &ts_rs::Config) {
+    ListIntakeResponse::export_all(cfg).expect("ListIntakeResponse");
+    ListIntakeErrorResponse::export_all(cfg).expect("ListIntakeErrorResponse");
+}
+
+// ---------------------------------------------------------------------------
+// 管理者だけの口
+// ---------------------------------------------------------------------------
+
+/// 確かめ用の HubSpot 側 JSON の大きさの上限 (仮。1 MiB)。
+pub const MAX_HUBSPOT_JSON_BYTES: usize = 1024 * 1024;
+
+/// `POST /api/admin/flow/list-intake` (管理者だけ。`admin_routes` の `require_admin_mw` の内側)。
+///
+/// multipart/form-data:
+/// - `file` (必須): 受け取ったリスト
+/// - `hubspot` (任意): 確かめ用の HubSpot の記録 (JSON の配列)。**本物の HubSpot ではない**
+///
+/// 受け取った中身はログに出さない (出すのは大きさ・行数・件数だけ)。HubSpot には何も書かない。
+pub async fn api_admin_list_intake(
+    mut multipart: axum_extra::extract::Multipart,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let limits = IntakeLimits::from_env();
+    let assign = match AssignConfig::from_env_value(
+        std::env::var("FLOW_LIST_INTAKE_ASSIGN").ok().as_deref(),
+    ) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            tracing::warn!("list intake: assign config is invalid: {msg}");
+            return error_response(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "assign_config",
+                "配る案の設定が読めません。設定を確認してください。",
+            );
+        }
+    };
+
+    let mut file: Option<Vec<u8>> = None;
+    let mut hubspot_json: Option<Vec<u8>> = None;
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(_) => {
+                return error_response(
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "bad_multipart",
+                    "アップロードの形を読めませんでした。",
+                );
+            }
+        };
+        let name = field.name().unwrap_or("").to_string();
+        if name != "file" && name != "hubspot" {
+            continue;
+        }
+        let cap = if name == "file" {
+            limits.max_bytes_u64()
+        } else {
+            MAX_HUBSPOT_JSON_BYTES as u64
+        };
+        // 上限を超えたら、その場で読むのを止める (全部読んでから確かめない)
+        let mut buf: Vec<u8> = Vec::new();
+        let mut field = field;
+        loop {
+            let chunk = match field.chunk().await {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(_) => {
+                    return error_response(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "bad_multipart",
+                        "アップロードの形を読めませんでした。",
+                    );
+                }
+            };
+            let size = buf.len() as u64 + chunk.len() as u64;
+            if size > cap {
+                tracing::warn!(
+                    "list intake: rejected {} part ({} bytes > limit {} bytes)",
+                    name,
+                    size,
+                    cap
+                );
+                if name == "file" {
+                    return error_response(
+                        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                        "too_large",
+                        &IntakeError::TooLarge { size, limit: cap }.message(),
+                    );
+                }
+                return error_response(
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    "too_large",
+                    "確かめ用の HubSpot の記録が大きすぎます。",
+                );
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if name == "file" {
+            file = Some(buf);
+        } else {
+            hubspot_json = Some(buf);
+        }
+    }
+
+    let Some(bytes) = file else {
+        return error_response(
+            axum::http::StatusCode::BAD_REQUEST,
+            "no_file",
+            "リストのファイルを選んでください。",
+        );
+    };
+
+    let existing: Option<Vec<ExistingEntry>> = match hubspot_json {
+        None => None,
+        Some(json) => match serde_json::from_slice::<Vec<ExistingEntry>>(&json) {
+            Ok(list) => Some(list),
+            Err(_) => {
+                return error_response(
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "bad_hubspot_json",
+                    "確かめ用の HubSpot の記録の JSON が読めません。",
+                );
+            }
+        },
+    };
+
+    let portal_id = crate::hubspot::deep_link::hubspot_portal_id();
+    match build_response(&bytes, existing.as_deref(), &assign, &limits, &portal_id) {
+        Ok(response) => {
+            // 中身は出さない。出すのは大きさと件数だけ。
+            tracing::info!(
+                "list intake: read {} bytes, {} rows (new {}, existing {}, needs_review {}), hubspot_source={:?}",
+                bytes.len(),
+                response.counts.total,
+                response.counts.new,
+                response.counts.existing,
+                response.counts.needs_review,
+                response.hubspot_source
+            );
+            axum::Json(response).into_response()
+        }
+        Err(err) => {
+            tracing::warn!(
+                "list intake: rejected ({} bytes, kind={})",
+                bytes.len(),
+                err.kind()
+            );
+            let status = match err {
+                IntakeError::TooLarge { .. } | IntakeError::TooManyRows { .. } => {
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE
+                }
+                _ => axum::http::StatusCode::BAD_REQUEST,
+            };
+            error_response(status, err.kind(), &err.message())
+        }
+    }
+}
+
+fn error_response(
+    status: axum::http::StatusCode,
+    error_kind: &str,
+    message: &str,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        status,
+        axum::Json(ListIntakeErrorResponse {
+            error_kind: error_kind.to_string(),
+            message: message.to_string(),
+        }),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests;

@@ -7633,6 +7633,7 @@ https://maps.google.com/r/1,2026-08-03,残業が多く休みも取りづらい�
                 jobgen_tools: true,
                 crm: false,
                 ask: false,
+                list_intake: false,
             },
         ));
         let tab_buttons: Vec<&str> = nav

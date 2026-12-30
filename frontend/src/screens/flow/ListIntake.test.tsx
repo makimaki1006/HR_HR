@@ -1,0 +1,255 @@
+// @vitest-environment happy-dom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ListIntakeScreen } from "./ListIntake";
+import { buildFixtureResponse, buildUncheckedResponse } from "./listIntakeFixture";
+
+interface Reply {
+  status: number;
+  body: string;
+  contentType?: string;
+}
+
+interface Stub {
+  /** 送った URL と、FormData の中身（ファイル名と、確かめ用の JSON）。 */
+  requests: { url: string; fileName: string; hubspot: string | null }[];
+}
+
+/** apiUpload は XMLHttpRequest を使うので、応答だけ差し替える。 */
+function installXhr(reply: (url: string) => Reply): Stub {
+  const requests: Stub["requests"] = [];
+  class FakeXhr {
+    status = 0;
+    responseText = "";
+    responseURL = "";
+    responseType = "";
+    upload: { onprogress: ((ev: ProgressEvent) => void) | null } = { onprogress: null };
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onabort: (() => void) | null = null;
+    private url = "";
+    private contentType = "";
+
+    open(_method: string, url: string): void {
+      this.url = url;
+    }
+
+    setRequestHeader(): void {
+      /* 使わない */
+    }
+
+    getResponseHeader(): string {
+      return this.contentType;
+    }
+
+    send(body: FormData): void {
+      const file = body.get("file");
+      const hubspot = body.get("hubspot");
+      requests.push({
+        url: this.url,
+        fileName: file instanceof File ? file.name : "",
+        hubspot: typeof hubspot === "string" ? hubspot : null,
+      });
+      const r = reply(this.url);
+      this.status = r.status;
+      this.responseText = r.body;
+      this.contentType = r.contentType ?? "application/json";
+      this.responseURL = this.url;
+      queueMicrotask(() => {
+        this.onload?.();
+      });
+    }
+
+    abort(): void {
+      this.onabort?.();
+    }
+  }
+  vi.stubGlobal("XMLHttpRequest", FakeXhr);
+  return { requests };
+}
+
+function json(reply: unknown, status = 200): Reply {
+  return { status, body: JSON.stringify(reply) };
+}
+
+function pickFile(): void {
+  const input = screen.getByLabelText("受け取ったリスト（CSV）");
+  const file = new File(["会社名\n"], "list.csv", { type: "text/csv" });
+  fireEvent.change(input, { target: { files: [file] } });
+}
+
+function submit(): void {
+  fireEvent.click(screen.getByRole("button", { name: "読み込む" }));
+}
+
+function countsText(): string {
+  return document.querySelector(".li-counts")?.textContent ?? "";
+}
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+describe("リストの受け取りと配る案の画面", () => {
+  it("ファイルを選ばずに押したら、ファイルを選ぶよう言う", () => {
+    installXhr(() => json(buildFixtureResponse()));
+    render(<ListIntakeScreen />);
+    submit();
+    expect(screen.getByRole("alert").textContent).toContain("リストのファイルを選んでください");
+  });
+
+  it("読み込んだら、3 区分と番号なしと重なりと配る案を出す", async () => {
+    const stub = installXhr(() => json(buildFixtureResponse()));
+    render(<ListIntakeScreen />);
+    pickFile();
+    submit();
+
+    await screen.findByText("行の一覧");
+    expect(stub.requests).toHaveLength(1);
+    const first = stub.requests[0];
+    expect(first?.url).toBe("/api/admin/flow/list-intake");
+    expect(first?.fileName).toBe("list.csv");
+    // 確かめ用の JSON を渡していないときは付けない
+    expect(first?.hubspot).toBeNull();
+
+    // 件数（読めた行 4・新しい 1・HubSpot にある 1・判断が要る 2・番号なし 1・重なり 1）
+    const counts = countsText();
+    expect(counts).toContain("読めた行: 4");
+    expect(counts).toContain("新しい: 1");
+    expect(counts).toContain("HubSpot にある: 1");
+    expect(counts).toContain("判断が要る: 2");
+    expect(counts).toContain("番号なし: 1");
+    expect(counts).toContain("同じリストの中の重なり: 1");
+    expect(counts).toContain("読まなかった行（社名が空）: 0");
+
+    // 配る案: 新しい 1 件が FS 1 件・BPO 0 件
+    expect(
+      screen.getByText("新しい会社 1 件のうち、FS 1 件・BPO 0 件です。"),
+    ).toBeTruthy();
+    // 確かめ用の記録で照らしたときは、本物ではないと知らせる
+    expect(document.querySelector(".li-warning")?.textContent).toContain(
+      "確かめ用に渡された記録（1 件）",
+    );
+    // 番号なしと担当なしの注意
+    const problems = document.querySelector(".li-problems")?.textContent ?? "";
+    expect(problems).toContain("電話番号が無い会社が 1 件");
+    expect(problems).toContain("担当が設定されていません");
+
+    // 行と理由が出る（サンプル測量は 1 行目と 3 行目の 2 件）
+    expect(screen.getAllByText("サンプル測量")).toHaveLength(2);
+    expect(screen.getByText("番号なし工業")).toBeTruthy();
+    expect(
+      screen.getByText("同じリストの 1 行目と社名が同じ（正規化後が一致）"),
+    ).toBeTruthy();
+    // HubSpot の記録へのリンク
+    const link = screen.getByRole("link", { name: /会社: サンプル工業/ });
+    expect(link.getAttribute("href")).toBe(
+      "https://app.hubspot.com/contacts/1234/record/0-2/1001/",
+    );
+
+    // 取り込み用の CSV を保存できる（新しい行がある）
+    const save = screen.getByRole("button", { name: "取り込み用の CSV を保存する" });
+    expect(save.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("確かめ用の JSON を入れたら、それを送って照らした記録の件数が出る", async () => {
+    const stub = installXhr(() => json(buildFixtureResponse()));
+    render(<ListIntakeScreen />);
+    pickFile();
+    fireEvent.click(screen.getByText("確かめ用：HubSpot の会社・取引の記録（任意）"));
+    fireEvent.change(
+      screen.getByLabelText("確かめ用の HubSpot の記録（JSON）"),
+      {
+        target: {
+          value:
+            '[{"kind":"company","id":"1","name":"サンプル工業","phone":"06-0000-0002"}]',
+        },
+      },
+    );
+    submit();
+
+    await screen.findByText("行の一覧");
+    expect(stub.requests[0]?.hubspot).toContain("サンプル工業");
+  });
+
+  it("HubSpot と照らしていないときは、新しい 0 件で CSV を保存できない", async () => {
+    installXhr(() => json(buildUncheckedResponse()));
+    render(<ListIntakeScreen />);
+    pickFile();
+    submit();
+
+    await screen.findByText("行の一覧");
+    expect(document.querySelector(".li-warning")?.textContent).toContain(
+      "HubSpot の会社・取引と照らしていません",
+    );
+    expect(countsText()).toContain("新しい: 0");
+    const save = screen.getByRole("button", { name: "取り込み用の CSV を保存する" });
+    expect(save.hasAttribute("disabled")).toBe(true);
+    expect(
+      screen.getByText("新しい行が無いため、CSV は見出しだけです（保存できません）。"),
+    ).toBeTruthy();
+    expect(document.querySelector(".li-result")?.textContent).toContain("Shift-JIS");
+  });
+
+  it("区分の絞り込みで、選んだ区分の行だけになる", async () => {
+    installXhr(() => json(buildFixtureResponse()));
+    render(<ListIntakeScreen />);
+    pickFile();
+    submit();
+    await screen.findByText("行の一覧");
+    const rowCount = (): number => document.querySelectorAll(".li-table tbody tr").length;
+    expect(rowCount()).toBe(4);
+
+    fireEvent.click(screen.getByRole("button", { name: "判断が要る" }));
+    await waitFor(() => {
+      expect(rowCount()).toBe(2);
+    });
+    expect(screen.getByText("番号なし工業")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "新しい" }));
+    await waitFor(() => {
+      expect(rowCount()).toBe(1);
+    });
+    expect(screen.queryByText("番号なし工業")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "全部" }));
+    await waitFor(() => {
+      expect(rowCount()).toBe(4);
+    });
+  });
+
+  it("上限を超えたら、サーバの文をそのまま出す", async () => {
+    installXhr(() =>
+      json(
+        {
+          error_kind: "too_large",
+          message:
+            "ファイルが大きすぎます（9000000 バイト。上限は 8388608 バイト）。読まずに止めました。ファイルを分けてください。",
+        },
+        413,
+      ),
+    );
+    render(<ListIntakeScreen />);
+    pickFile();
+    submit();
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("読まずに止めました");
+    expect(screen.queryByText("行の一覧")).toBeNull();
+  });
+
+  it("管理者でない人には、管理者だけの画面だと伝える", async () => {
+    installXhr(() => ({
+      status: 403,
+      body: "管理者権限が必要です",
+      contentType: "text/plain",
+    }));
+    render(<ListIntakeScreen />);
+    pickFile();
+    submit();
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("この画面は管理者だけが見られます");
+  });
+});
