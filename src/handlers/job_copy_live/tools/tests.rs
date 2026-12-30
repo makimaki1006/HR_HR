@@ -381,6 +381,38 @@ async fn similar_relaxes_in_order_and_refuses_when_few() {
     assert_eq!(a.own.per4w, Some(2.0));
     // 除いた値が 1.0 → 0.62（64/104 週…）に変わるので、次の段も出す。
     assert_eq!(a.swing.as_ref().map(|x| x.stats.companies), Some(6));
+    // 5-5 の下書き: 求人の一覧がある読み取りなら、同じ実績から幅を出す（会社名は出さない）
+    let task = |id: &str| crate::flow::drafts::listing_forecast::test_task(id);
+    let cfg = crate::flow::drafts::listing_forecast::ForecastCfg {
+        min_companies: 3,
+        min_listings: 20,
+        min_weeks: 8,
+        low_pct: 25.0,
+        high_pct: 75.0,
+    };
+    let forecast = crate::flow::drafts::listing_forecast::forecast;
+    let draft = forecast(&s, &task("900"), &cfg).await.unwrap().remove(0);
+    let body = draft.body_text.expect("見込み");
+    assert!(body.contains("会社 5 社・求人 20 件"), "{body}");
+    assert!(!format!("{body}{:?}", draft.warnings).contains("架空運輸"));
+    // 求人がまだ付いていない取引は、失敗ではなく理由を出す
+    let mut more = deals.clone();
+    more.push(deal("950", "a", "2026-01-01", 40));
+    let none = service(records.clone(), more, vec![]).await;
+    let draft = forecast(&none, &task("950"), &cfg).await.unwrap().remove(0);
+    assert!(draft.body_text.is_none());
+    assert!(
+        draft.warnings.iter().any(|w| w.contains("求人が付いて")),
+        "{:?}",
+        draft.warnings
+    );
+    // 一覧がまだ無い読み取りでは「準備しています」
+    none.listing_index.state.write().await.snapshot = None;
+    assert!(forecast(&none, &task("950"), &cfg)
+        .await
+        .unwrap_err()
+        .0
+        .contains("準備しています"));
     let few = service(records[..5].to_vec(), deals, vec![]).await;
     let b = similar::run(&few, &ask("900")).await.unwrap();
     assert!(!b.enough && b.swing.is_none());

@@ -280,6 +280,19 @@ fn 既定の決まりの表は形の検査を通り23行ある() {
 }
 
 #[test]
+fn 前に保存された表に架電禁止のステージが無ければ既定を使い_空にはできない() {
+    let mut v = serde_json::to_value(FlowConfig::default_rules()).unwrap();
+    v.as_object_mut().unwrap().remove("no_call_stages");
+    let mut cfg = FlowConfig::parse(&v.to_string()).unwrap();
+    assert_eq!(
+        cfg.no_call_stages,
+        FlowConfig::default_rules().no_call_stages
+    );
+    cfg.no_call_stages.clear();
+    assert!(cfg.validate().is_err());
+}
+
+#[test]
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
@@ -1133,7 +1146,8 @@ fn 応答の形はjsonで仕様のとおり() {
     assert_eq!(got, want);
     assert_eq!(v["tasks"][0]["object_type"], "deal");
     assert_eq!(v["tasks"][0]["assignee_source"], "confirmed");
-    assert_eq!(v["tasks"][0]["has_draft"], false);
+    // J06 には 2-2 の下書きの部品が登録されているので true
+    assert_eq!(v["tasks"][0]["has_draft"], true);
     assert_eq!(v["tasks"][0]["count"], serde_json::Value::Null);
     let mut top: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     top.sort();

@@ -69,6 +69,7 @@ fn card(deal_id: &str, upcoming: Vec<Upcoming>) -> DealCard {
             limit: Some("目印キ注記".into()),
             event: false,
             old: true,
+            mark: String::new(),
         }],
         mails: vec![MailRef {
             date: "2026-12-02".into(),
