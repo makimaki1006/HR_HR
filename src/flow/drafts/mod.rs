@@ -95,6 +95,7 @@ pub mod targets;
 
 // 3-5 掲載前の確認
 pub mod prepublish;
+pub mod prepublish_check;
 
 // 4-1 返った申込書
 
@@ -163,6 +164,7 @@ static ALL: &[&dyn Drafter] = &[
     &targets::DRAFTER,
     // 3-5 掲載前の確認
     &prepublish::DRAFTER,
+    &prepublish_check::DRAFTER,
     // 4-1 返った申込書
 
     // 4-2 1 次チェックの照合

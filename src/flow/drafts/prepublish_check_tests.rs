@@ -1,0 +1,205 @@
+//! 掲載前の検査の試験。求人・会社・人は架空。
+
+use serde_json::json;
+
+use super::super::listing_status::tests::{fake, task};
+use super::*;
+use crate::job_gen::drafts::{tests::request, ManualEdit};
+
+fn ng() -> &'static NgRules {
+    NG.as_ref().expect("使えない言葉の一覧")
+}
+fn listing() -> ListingRow {
+    ListingRow {
+        id: "11".into(),
+        title: "架空の求人".into(),
+        status: "公開前".into(),
+        entered_at: String::new(),
+    }
+}
+fn record(props: &[(&str, &str)]) -> HubSpotRecord {
+    HubSpotRecord {
+        id: "11".into(),
+        properties: props
+            .iter()
+            .map(|(k, v)| (k.to_string(), Some(v.to_string())))
+            .collect(),
+        created_at: None,
+        updated_at: None,
+        archived: false,
+    }
+}
+fn made(props: &[(&str, &str)]) -> FlowDraft {
+    assemble(
+        &listing(),
+        &manuscript(Some(&record(props))),
+        Ok(vec![]),
+        None,
+        false,
+        ng(),
+    )
+}
+fn field<'a>(d: &'a FlowDraft, label: &str) -> &'a str {
+    let f = d.fields.iter().find(|f| f.label == label).unwrap();
+    f.current.as_deref().unwrap()
+}
+/// 保存してある案 (HubSpot の 1 項目の JSON)
+fn saved(edit: impl Fn(&mut DraftSnapshot)) -> String {
+    let mut s = DraftSnapshot::from_request(&request(), chrono::Utc::now()).unwrap();
+    edit(&mut s);
+    serde_json::to_string(&s).unwrap()
+}
+
+#[test]
+fn 人が直した案を先に見て決まりに合わない所を出す() {
+    let facts = saved(|s| {
+        s.row
+            .insert("キャッチコピー".into(), "若い方が 45 名活躍".into());
+        s.manual_edit = Some(ManualEdit {
+            published_hash: hash("前の本文"),
+            base_draft_id: None,
+            reason: "直し".into(),
+            changed_conditions: vec![],
+            author: None,
+            mtg_date: None,
+        });
+    });
+    let d = made(&[(FACTS, &facts), (HRH_BODY, "案件名：今の本文")]);
+    assert_eq!(d.id, "listing-11");
+    assert!(
+        field(&d, "見た原稿").contains("人が直した案"),
+        "{:?}",
+        d.fields
+    );
+    let body = d.body_text.as_deref().unwrap();
+    assert!(
+        body.contains("キャッチコピー: 求人広告に使えない言葉: 若い方"),
+        "{body}"
+    );
+    assert!(body.contains("ほかの欄・元の資料に無い数字: 45"), "{body}");
+    assert!(d
+        .warnings
+        .iter()
+        .any(|w| w.contains("本文が変わっています")));
+    assert_eq!(field(&d, "掲載前の確認"), "まだ");
+    // 確認の後に案が変わっていれば知らせる (案の保存は 2026-10-10)
+    for (at, stale) in [
+        ("2026-10-09T00:00:00Z", true),
+        ("2026-10-11T00:00:00Z", false),
+    ] {
+        let r = FlowRecordValue {
+            deal_id: "9001".into(),
+            kind: PREPUBLISH_OK.into(),
+            sub_id: "11".into(),
+            value: at[..10].into(),
+            by: "cs@example.com".into(),
+            at: at.into(),
+        };
+        let copy = manuscript(Some(&record(&[(FACTS, &facts)])));
+        let d = assemble(&listing(), &copy, Ok(vec![]), Some(&r), false, ng());
+        assert_eq!(
+            d.warnings.iter().any(|w| w.contains("確認し直して")),
+            stale,
+            "{at}"
+        );
+    }
+    // 押しても書かない・送らない
+    assert!(d.would_write.is_empty() && d.would_send.is_empty());
+}
+
+#[test]
+fn 見送った案は使わず本文を見る() {
+    let facts = saved(|s| s.review_status = DraftStatus::Rejected);
+    let d = made(&[
+        (FACTS, &facts),
+        (HRH_BODY, "案件名：架空の職種\n仕事内容：TODO あとで書く"),
+    ]);
+    assert!(field(&d, "見た原稿").contains("HubSpot の求人の本文"));
+    assert!(d.body_text.unwrap().contains("書きかけの語"));
+}
+
+#[test]
+fn 原稿が無い読めないときは指摘なしと言わない() {
+    let d = made(&[]);
+    assert_eq!(field(&d, "指摘"), "検査していません");
+    assert_eq!(d.body_text.as_deref(), Some("検査していません。"));
+    let d = made(&[(FACTS, "{壊れた")]);
+    assert!(
+        d.warnings.iter().any(|w| w.contains("案を読めず")),
+        "{:?}",
+        d.warnings
+    );
+    let d = assemble(&listing(), &manuscript(None), Err(()), None, true, ng());
+    assert_eq!(field(&d, "転載案"), "読めませんでした");
+    assert_eq!(field(&d, "掲載前の確認"), "読めませんでした");
+}
+
+#[test]
+fn airworkの本文と転載案の止まる所も出す() {
+    let copy = manuscript(Some(&record(&[(
+        AIR_BODY,
+        "キャッチコピー：若い方歓迎\n給与：\n仕事内容：架空の仕事",
+    )])));
+    let stop = TransferStops {
+        listing_id: "11".into(),
+        medium_name: "架空の媒体".into(),
+        stops: vec!["勤務地: 入れてください".into()],
+    };
+    let d = assemble(&listing(), &copy, Ok(vec![&stop]), None, false, ng());
+    let body = d.body_text.as_deref().unwrap();
+    assert!(body.contains("使えない言葉: 若い方"), "{body}");
+    assert!(
+        body.contains("転載案（架空の媒体）勤務地: 入れてください"),
+        "{body}"
+    );
+    assert_eq!(field(&d, "転載案"), "架空の媒体: 直す所 1 件");
+}
+
+#[tokio::test]
+async fn 公開終了の求人は検査しない() {
+    let mut f = fake::FakeHubSpot::default();
+    f.link("deals", LISTING, "9001", &["11", "12"]);
+    f.object(
+        LISTING,
+        "11",
+        json!({"kyuujin_status": "公開前", HRH_BODY: "案件名：架空"}),
+    );
+    f.object(
+        LISTING,
+        "12",
+        json!({"kyuujin_status": "公開終了", HRH_BODY: "案件名：架空"}),
+    );
+    let (_, client) = fake::start(f).await;
+    let ctx = DraftCtx::for_test(Some(Arc::new(client)), None);
+    let out = DRAFTER.build(&task(), &ctx).await.unwrap();
+    assert_eq!(
+        out.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["listing-11"]
+    );
+    // 監査 DB が無いときは、転載案を「なし」と言わない
+    assert_eq!(field(&out[0], "転載案"), "読めませんでした");
+}
+
+#[tokio::test]
+async fn 返らなかった求人を黙って消さない() {
+    for back in [1, 0] {
+        let mut f = fake::FakeHubSpot::default();
+        f.link("deals", LISTING, "9001", &["11", "12"]);
+        if back == 1 {
+            f.object(
+                LISTING,
+                "11",
+                json!({"kyuujin_status": "公開前", HRH_BODY: "案件名：架空"}),
+            );
+        }
+        let (_, client) = fake::start(f).await;
+        let ctx = DraftCtx::for_test(Some(Arc::new(client)), None);
+        let out = DRAFTER.build(&task(), &ctx).await.unwrap();
+        let shown = out[0].warnings.join(" ");
+        assert!(
+            shown.contains(&format!("{} 件読めませんでした", 2 - back)),
+            "{shown}"
+        );
+        assert!(!shown.contains("求人票が無い"), "{shown}");
+    }
+}

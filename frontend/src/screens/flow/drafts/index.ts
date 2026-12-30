@@ -44,6 +44,7 @@ export const draftViews: Record<string, View> = {
   targets: view(() => import("./Targets")),
 
   // 3-5 掲載前の確認
+  prepublish_check: view(() => import("./PrepublishCheck")),
 
   // 4-1 返った申込書
 
