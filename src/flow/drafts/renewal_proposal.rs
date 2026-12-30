@@ -77,11 +77,14 @@ impl Drafter for RenewalProposal {
                 None => Count::unread("契約期間が決まらないため"),
             };
             let cost = match period {
-                Some((from, to)) => facts.cost_between(from, to),
+                Some((from, to)) => facts.cost_between(from, to, today),
                 None => Cost {
                     total: None,
                     lines: Vec::new(),
                     notes: vec!["契約期間が決まらないため、費用は数えられません".into()],
+                    weeks_recorded: 0,
+                    weeks_expected: 0,
+                    broken_weeks: 0,
                 },
             };
             for line in &cost.lines {
@@ -172,6 +175,14 @@ impl Drafter for RenewalProposal {
     }
 }
 
+/// 費用の額に、何週分の記録の額かを必ず添える（契約期間の全部の費用とは限らないため）。
+fn cost_text(cost: &Cost) -> String {
+    match cost.total {
+        Some(_) => format!("{}（{}）", yen_text(cost.total), cost.weeks_text()),
+        None => yen_text(cost.total),
+    }
+}
+
 /// 応募 1 件あたりの費用。費用も応募も全部読めて、応募が 1 件以上あるときだけ出す。
 fn per_application(cost: &Cost, applications: &Count) -> Result<i64, String> {
     let Some(total) = cost.total else {
@@ -179,6 +190,12 @@ fn per_application(cost: &Cost, applications: &Count) -> Result<i64, String> {
     };
     if cost.lines.iter().any(|line| line.counted != line.listings) {
         return Err("費用を読めた求人が一部のため（一部だけで割った数は出しません）".into());
+    }
+    if cost.has_missing_weeks() {
+        return Err(format!(
+            "費用の記録が無い週があるため（{}。一部の週の費用で割った数は出しません）",
+            cost.weeks_text()
+        ));
     }
     match applications.value {
         None => Err("応募数が読めなかったため".into()),
@@ -219,7 +236,7 @@ fn plan_lines(
         ("応募", applications.text("件")),
         ("採用", count_text(facts.hires, "件")),
         ("面接", count_text(facts.interviews, "件")),
-        ("費用", yen_text(cost.total)),
+        ("費用", cost_text(cost)),
         (
             "応募あたり費用",
             match per_application {
@@ -309,9 +326,9 @@ fn fields(
             source: format!("取引の項目（{today} 時点。期間の数ではありません）"),
         },
         FlowDraftField {
-            label: "費用（契約期間）".into(),
+            label: "費用（記録のある週の合計）".into(),
             current: None,
-            proposed: Some(yen_text(cost.total)),
+            proposed: Some(cost_text(cost)),
             source: "求人票の週ごとの実績の合計。費用を記録していない求人・媒体は入れていません"
                 .into(),
         },
@@ -378,7 +395,7 @@ fn body_text(
         "面接: {}（取引の累計・{today} 時点）\n",
         count_text(facts.interviews, "件")
     ));
-    out.push_str(&format!("費用: {}\n", yen_text(cost.total)));
+    out.push_str(&format!("費用: {}\n", cost_text(cost)));
     for line in &cost.lines {
         out.push_str(&format!(
             "  {}: {}（求人 {} 件のうち {} 件）\n",
@@ -432,6 +449,9 @@ mod tests {
             total,
             lines,
             notes: vec![],
+            weeks_recorded: 4,
+            weeks_expected: 4,
+            broken_weeks: 0,
         }
     }
 
@@ -505,6 +525,102 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    fn day(text: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap()
+    }
+
+    /// 架空の案件: 契約は 2026-04-06〜2026-09-27、応募は 4 月から毎週 1 件。
+    /// 費用の記録は `weeks` の週（月曜始まり）だけ。
+    fn deal_with_cost_weeks(weeks: &[&str]) -> contract_numbers::DealFacts {
+        let rows = weeks
+            .iter()
+            .map(|start| {
+                let start = day(start);
+                contract_numbers::Week {
+                    start,
+                    end: start + chrono::Days::new(6),
+                    impressions: Some(100),
+                    clicks: Some(10),
+                    cost_yen: Some(10_000.0),
+                }
+            })
+            .collect();
+        let mut applications = Vec::new();
+        let mut d = day("2026-04-07");
+        while d <= day("2026-09-27") {
+            applications.push((format!("a{d}"), Some(d)));
+            d = d + chrono::Days::new(7);
+        }
+        contract_numbers::DealFacts {
+            id: "1".into(),
+            name: Some("架空の案件".into()),
+            amount: None,
+            contract_start: Some(day("2026-04-06")),
+            contract_end: Some(day("2026-09-27")),
+            interviews: None,
+            hires: None,
+            saved_report: None,
+            listings: vec![contract_numbers::ListingFacts {
+                id: "10".into(),
+                media: contract_numbers::Media::Hrh,
+                title: Some("架空の求人".into()),
+                weeks: Some(contract_numbers::Weeks { rows, broken: 0 }),
+            }],
+            applications: applications.into_iter().collect(),
+            unread: Vec::new(),
+        }
+    }
+
+    fn mondays(from: &str, to: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut d = day(from);
+        while d <= day(to) {
+            out.push(d.format("%Y-%m-%d").to_string());
+            d = d + chrono::Days::new(7);
+        }
+        out
+    }
+
+    #[test]
+    fn 費用の記録が契約の途中からなら応募1件あたりは出さず何週分かを添える() {
+        // 費用の記録は 9 月からだけ。応募は 4 月から。
+        let weeks = mondays("2026-09-07", "2026-09-21");
+        let refs: Vec<&str> = weeks.iter().map(String::as_str).collect();
+        let facts = deal_with_cost_weeks(&refs);
+        let (from, to, today) = (day("2026-04-06"), day("2026-09-27"), day("2026-12-30"));
+        let cost = facts.cost_between(from, to, today);
+        assert_eq!(cost.total, Some(30_000));
+        assert_eq!((cost.weeks_recorded, cost.weeks_expected), (3, 25));
+        let text = cost_text(&cost);
+        assert!(text.contains("記録のある 3 週分"), "{text}");
+        assert!(text.contains("25 週"), "{text}");
+        let applications = facts.applications_between(from, to);
+        let per = per_application(&cost, &applications);
+        let why = per.expect_err("一部の週の費用で割った数を出している");
+        assert!(why.contains("記録が無い週"), "{why}");
+    }
+
+    #[test]
+    fn 費用の記録が1週でも抜けていれば応募1件あたりは出さない() {
+        let mut weeks = mondays("2026-04-06", "2026-09-21");
+        weeks.retain(|w| w != "2026-06-01");
+        let refs: Vec<&str> = weeks.iter().map(String::as_str).collect();
+        let facts = deal_with_cost_weeks(&refs);
+        let (from, to, today) = (day("2026-04-06"), day("2026-09-27"), day("2026-12-30"));
+        let cost = facts.cost_between(from, to, today);
+        assert_eq!((cost.weeks_recorded, cost.weeks_expected), (24, 25));
+        let applications = facts.applications_between(from, to);
+        assert!(per_application(&cost, &applications).is_err());
+        // 抜けが無ければ出す
+        let all = mondays("2026-04-06", "2026-09-21");
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let full = deal_with_cost_weeks(&refs);
+        let cost = full.cost_between(from, to, today);
+        assert!(!cost.has_missing_weeks());
+        let applications = full.applications_between(from, to);
+        assert_eq!(per_application(&cost, &applications), Ok(250_000 / 25));
     }
 
     #[test]

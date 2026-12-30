@@ -170,9 +170,6 @@ impl Drafter for RegularReport {
                     "前回の MTG の記録が読めなかったため期間を決められません。取引には保存しません（画面で期間を選んでください）"
                         .into(),
                 ),
-                Some(Err(NotSaved::Full)) => warnings.push(format!(
-                    "人が保存した報告書が {MAX_SAVED} 件あり、足すと 1 件消えるため、取引には保存しません"
-                )),
                 Some(Err(NotSaved::TooLong)) => warnings.push(
                     "報告書の下書きが長すぎて取引の項目に入りません。取引には保存しません".into(),
                 ),
@@ -539,20 +536,39 @@ fn read_saved(raw: Option<&str>) -> Vec<Value> {
         .cloned()
         .collect();
     items.sort_by(|a, b| b["savedAt"].as_str().cmp(&a["savedAt"].as_str()));
-    items.truncate(MAX_SAVED);
-    items
+    keep(items)
+}
+
+fn is_auto(item: &Value) -> bool {
+    item["savedBy"].as_str() == Some(AUTO_BY)
+}
+
+/// 人の分は新しい `MAX_SAVED` 件、見張り役の分は新しい 1 件だけ残す（新しい順のまま。D67。画面の `keep` と同じ）。
+fn keep(sorted: Vec<Value>) -> Vec<Value> {
+    let (mut humans, mut autos) = (0, 0);
+    sorted
+        .into_iter()
+        .filter(|item| {
+            let (count, max) = if is_auto(item) {
+                (&mut autos, 1)
+            } else {
+                (&mut humans, MAX_SAVED)
+            };
+            *count += 1;
+            *count <= max
+        })
+        .collect()
 }
 
 /// 保存しない理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NotSaved {
-    /// 人が保存した報告書がもう直近の件数ぶんあり、足すと 1 件押し出す
-    Full,
     /// 文字数が取引の項目に入らない
     TooLong,
 }
 
-/// 新しい下書きを足した値。見張り役が前に作った下書きは置き換え、人が保存した報告書は押し出さない（D67）。
+/// 新しい下書きを足した値。直近 `MAX_SAVED` 件の枠は人が保存した分だけで数え、見張り役の分は枠の外に
+/// 1 件だけ持つ（前の見張り役の分は置き換える。D67）。人の分は押し出さない。
 fn saved_value(
     current: Option<&str>,
     periods: &Periods,
@@ -561,11 +577,8 @@ fn saved_value(
 ) -> Result<String, NotSaved> {
     let mut items: Vec<Value> = read_saved(current)
         .into_iter()
-        .filter(|item| item["savedBy"].as_str() != Some(AUTO_BY))
+        .filter(|item| !is_auto(item))
         .collect();
-    if items.len() >= MAX_SAVED {
-        return Err(NotSaved::Full);
-    }
     items.insert(
         0,
         json!({"savedAt": saved_at, "savedBy": AUTO_BY, "draft": report_draft(periods, today)}),
@@ -657,22 +670,65 @@ mod tests {
         );
         assert_eq!(items.iter().filter(|i| i["savedBy"] == AUTO_BY).count(), 1);
 
-        // 人の報告書が 3 件あれば、足すと 1 件消えるので保存しない
+        // 人の報告書が 3 件あっても、人の分は消さず、見張り役の分を枠の外に 1 件足す
         let full = json!({"version": 1, "items": [
             saved("2026-10-01T00:00:00+09:00", Some("担当")),
             saved("2026-11-01T00:00:00+09:00", None),
             saved("2026-12-01T00:00:00+09:00", Some("担当")),
         ]})
         .to_string();
+        let value = saved_value(
+            Some(&full),
+            &periods("2026-12-01", "2026-12-30"),
+            "2026-12-30T10:00:00+09:00",
+            day("2026-12-30"),
+        )
+        .unwrap();
+        let items = read_saved(Some(&value));
+        assert_eq!(items.len(), MAX_SAVED + 1);
+        assert_eq!(items.iter().filter(|i| !is_auto(i)).count(), MAX_SAVED);
+    }
+
+    #[test]
+    fn 見張り役が保存したあとに人が保存しても人の古い報告書は消えない() {
+        // 人2・人1 → 見張り役が保存 → 人が画面で保存（画面の savedValue と同じ決まりで読む）
+        let human = json!({"version": 1, "items": [
+            saved("2026-11-01T00:00:00+09:00", Some("担当")),
+            saved("2026-10-01T00:00:00+09:00", None),
+        ]})
+        .to_string();
+        let after_auto = saved_value(
+            Some(&human),
+            &periods("2026-12-01", "2026-12-30"),
+            "2026-12-30T10:00:00+09:00",
+            day("2026-12-30"),
+        )
+        .unwrap();
+        let mut items = read_saved(Some(&after_auto));
+        items.insert(0, saved("2026-12-31T10:00:00+09:00", Some("担当")));
+        let at: Vec<String> = keep(items)
+            .iter()
+            .filter(|i| !is_auto(i))
+            .map(|i| i["savedAt"].as_str().unwrap().to_string())
+            .collect();
         assert_eq!(
-            saved_value(
-                Some(&full),
-                &periods("2026-12-01", "2026-12-30"),
-                "t",
-                day("2026-12-30")
-            ),
-            Err(NotSaved::Full)
+            at,
+            [
+                "2026-12-31T10:00:00+09:00",
+                "2026-11-01T00:00:00+09:00",
+                "2026-10-01T00:00:00+09:00"
+            ]
         );
+    }
+
+    #[test]
+    fn 見張り役の印は画面と同じ文字() {
+        let screen = include_str!("../../../frontend/src/screens/job-copy/reportSaveModel.ts");
+        assert!(
+            screen.contains(&format!("export const AUTO_SAVED_BY = '{AUTO_BY}';")),
+            "画面の AUTO_SAVED_BY と Rust の AUTO_BY が違う"
+        );
+        assert!(screen.contains(&format!("export const MAX_SAVED = {MAX_SAVED};")));
     }
 
     #[test]

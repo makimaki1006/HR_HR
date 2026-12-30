@@ -422,8 +422,12 @@ impl DealFacts {
     }
 
     /// 媒体ごとの費用。期間にすっぽり入る週だけを足す。
-    pub fn cost_between(&self, from: NaiveDate, to: NaiveDate) -> Cost {
+    /// `today` より前に終わった週だけを「記録があるはずの週」に数え、記録のある週の数と並べる。
+    pub fn cost_between(&self, from: NaiveDate, to: NaiveDate, today: NaiveDate) -> Cost {
         let mut by_media: BTreeMap<Media, CostLine> = BTreeMap::new();
+        // 記録のある週（週の始まり）と、日付が壊れて読めなかった週の数
+        let mut recorded: BTreeSet<NaiveDate> = BTreeSet::new();
+        let mut broken = 0usize;
         for listing in &self.listings {
             let line = by_media.entry(listing.media).or_insert_with(|| CostLine {
                 media: listing.media,
@@ -439,6 +443,7 @@ impl DealFacts {
                         .push("週ごとの実績の記録が無いか読めなかった".to_string());
                 }
                 Some(weeks) => {
+                    broken += weeks.broken;
                     let inside: Vec<&Week> = weeks
                         .rows
                         .iter()
@@ -457,6 +462,7 @@ impl DealFacts {
                         *total += yen as i64;
                     }
                     line.counted += 1;
+                    recorded.extend(inside.iter().map(|w| w.start));
                 }
             }
         }
@@ -481,10 +487,34 @@ impl DealFacts {
         if total.is_none() {
             notes.push("費用を読めた求人が無いため、合計は出せません".to_string());
         }
+        // 記録があるはずの週: 期間にすっぽり入り、今日より前に終わった週。
+        // 週の始まりの曜日は媒体の記録に合わせる（いちばん多い曜日。記録が無ければ月曜）。
+        let mut by_weekday = [0usize; 7];
+        for listing in &self.listings {
+            for w in listing.weeks.iter().flat_map(|weeks| weeks.rows.iter()) {
+                by_weekday[w.start.weekday().num_days_from_monday() as usize] += 1;
+            }
+        }
+        let anchor = (0..7usize)
+            .max_by_key(|&d| (by_weekday[d], std::cmp::Reverse(d)))
+            .unwrap_or(0) as u64;
+        let last = to.min(today - chrono::Days::new(1));
+        let mut start = week_start(from) + chrono::Days::new(anchor);
+        while start < from {
+            start = start + chrono::Days::new(7);
+        }
+        let mut expected = 0usize;
+        while start + chrono::Days::new(6) <= last {
+            expected += 1;
+            start = start + chrono::Days::new(7);
+        }
         Cost {
             total,
             lines,
             notes,
+            weeks_recorded: recorded.len(),
+            weeks_expected: expected,
+            broken_weeks: broken,
         }
     }
 
@@ -620,6 +650,34 @@ pub struct Cost {
     pub total: Option<i64>,
     pub lines: Vec<CostLine>,
     pub notes: Vec<String>,
+    /// 費用の記録のある週の数（どれかの求人に記録がある週）
+    pub weeks_recorded: usize,
+    /// 記録があるはずの週の数（期間にすっぽり入り、今日より前に終わった週）
+    pub weeks_expected: usize,
+    /// 日付が壊れて読めなかった週の数（その週の費用は入っていない）
+    pub broken_weeks: usize,
+}
+
+impl Cost {
+    /// 「記録のある ○ 週分（契約期間のうち今日までは △ 週）」
+    pub fn weeks_text(&self) -> String {
+        let mut text = format!(
+            "記録のある {} 週分（契約期間のうち今日までは {} 週）",
+            self.weeks_recorded, self.weeks_expected
+        );
+        if self.broken_weeks > 0 {
+            text.push_str(&format!(
+                "。日付が読めない週の記録 {} 件は入っていません",
+                self.broken_weeks
+            ));
+        }
+        text
+    }
+
+    /// 記録の無い週・読めない週が 1 つでもあるか（費用は一部の週だけの額）
+    pub fn has_missing_weeks(&self) -> bool {
+        self.weeks_recorded < self.weeks_expected || self.broken_weeks > 0
+    }
 }
 
 /// 媒体ごとの表示回数・クリック数。
@@ -1062,7 +1120,11 @@ mod tests {
             ],
             &[],
         );
-        let cost = f.cost_between(day_of("2026-12-01"), day_of("2026-12-14"));
+        let cost = f.cost_between(
+            day_of("2026-12-01"),
+            day_of("2026-12-14"),
+            day_of("2026-12-30"),
+        );
         assert_eq!(cost.total, Some(30_000));
         let hrh = cost.lines.iter().find(|l| l.media == Media::Hrh).unwrap();
         assert_eq!((hrh.counted, hrh.yen), (1, Some(30_000)));
@@ -1080,7 +1142,11 @@ mod tests {
             .unwrap();
         assert_eq!((reclogi.counted, reclogi.yen), (0, None));
         // 1 件も足せていなければ合計は出さない（0 円と出さない）
-        let none = f.cost_between(day_of("2026-11-01"), day_of("2026-11-30"));
+        let none = f.cost_between(
+            day_of("2026-11-01"),
+            day_of("2026-11-30"),
+            day_of("2026-12-30"),
+        );
         assert_eq!(none.total, None);
     }
 
