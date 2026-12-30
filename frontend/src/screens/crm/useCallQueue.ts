@@ -9,6 +9,7 @@ import {
   errorMessage, failureOf, filtersKey, mergeItems, queueApiPath, scopeMatches, unauthorizedMessage, validateFilters,
 } from './queueModel';
 import type { QueueFilters, QueueMode } from './queueModel';
+import { addWinback } from './winbackList';
 
 /** `fresh`: サーバの短いキャッシュを使わずに読み直す (利用者が「再試行」等で明示的に読み直したとき) */
 export type QueueFetch = (
@@ -61,6 +62,7 @@ const initial = (reqId = ''): QueueState => ({
 });
 
 function addPartial(a: CallQueuePartial, b: CallQueuePartial): CallQueuePartial {
+  const winback = addWinback(a.winback, b.winback);
   return {
     missing_contacts: a.missing_contacts + b.missing_contacts,
     missing_companies: a.missing_companies + b.missing_companies,
@@ -72,6 +74,7 @@ function addPartial(a: CallQueuePartial, b: CallQueuePartial): CallQueuePartial 
     },
     // ページごとの件数ではなくパイプラインの設定の数なので、足さずに大きい方
     unknown_stages: Math.max(a.unknown_stages, b.unknown_stages),
+    ...(winback ? { winback } : {}),
   };
 }
 
