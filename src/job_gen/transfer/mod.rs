@@ -2282,14 +2282,14 @@ pub(crate) fn without_allowed(value: &str) -> String {
     static DEPENDENT: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"子ども|子供|お子|子女|第[1-9１-９一二三]子|(?:^|[^一-龠ぁ-んァ-ヶー])子(?:$|[^一-龠ァ-ヶー])",
-            r"|[歳才](?:未満|まで|迄|以下)の子(?:$|[^一-龠])|扶養(?:親族|家族|者|し|す)|＿手当の(?:支給)?対象"
+            r"|[歳才](?:未満|まで|迄|以下)の子(?:$|[^一-龠])|扶養(?:親族|家族|者|し|す)|＿手当の?(?:支給)?対象",
+            // 手当の名前のすぐ後ろのかっこの中の年齢・子育て手当・「1人につき」「1人目」
+            r"|＿手当[（(][^）)]*(?:2[23]|２[２３])[歳才]|子育て(?:支援)?手当|[0-9０-９一二三]人(?:目|につき)"
         ))
         .expect("regex")
     });
-    static KIN_ALLOWANCE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?:扶養家族|家族|扶養|子供|子ども|子育て|配偶者)(?:支援)?手当")
-            .expect("regex")
-    });
+    static KIN_ALLOWANCE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?:扶養家族|家族|扶養|配偶者)手当").expect("regex"));
     static AGE: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"[0-9０-９]{1,2}[歳才](?:以下)?").expect("regex"));
     let value = PAIR.replace_all(value, "＿＿");
