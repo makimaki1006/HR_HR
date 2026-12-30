@@ -11,6 +11,9 @@
 //!
 //! 環境の変数: `FLOW_WRITE_STAGES` (`off` 既定 / `button`)。`auto` は開けない。
 //! 下書きは読むだけ。FS の取引のステージは動かさない。失注にしない。
+//!
+//! 2-0 の 2 段目（押すボタンの口）は、`would_write` を見て取引 1 件に 1 回だけ書く。
+//! 書く直前に今の値を読み直し、下書きの `from` と違っていたら書かない。
 
 use std::collections::{BTreeMap, BTreeSet};
 
