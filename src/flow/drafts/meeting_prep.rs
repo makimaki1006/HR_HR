@@ -330,6 +330,8 @@ fn robots_match(rule: &str, path: &str) -> bool {
         Some(r) => (r, true),
         None => (rule, false),
     };
+    // 「…*$」は、終わりに何が来てもよい
+    let anchored = anchored && !rule.ends_with('*');
     let parts: Vec<&str> = rule.split('*').collect();
     let mut rest = path;
     for (i, part) in parts.iter().enumerate() {
@@ -343,10 +345,8 @@ fn robots_match(rule: &str, path: &str) -> bool {
             }
             rest = &rest[part.len()..];
         } else if last && anchored {
-            if !rest.ends_with(part) {
-                return false;
-            }
-            rest = &rest[..rest.len() - part.len()];
+            // 前の `*` が間を埋めるので、終わりが合えばよい
+            return rest.ends_with(part);
         } else {
             match rest.find(part) {
                 Some(p) => rest = &rest[p + part.len()..],
@@ -528,11 +528,13 @@ fn charset_of(content_type: Option<&str>, bytes: &[u8]) -> Option<String> {
     let head: Vec<u8> = bytes.iter().take(4096).copied().collect();
     let s = std::str::from_utf8(&head).ok()?;
     let i = s.to_ascii_lowercase().find("charset=")? + 8;
-    let rest = &s[i..];
+    // `<meta charset="euc-jp">` のように引用符で始まるものは、引用符の中を読む
+    let rest = s[i..].trim_start_matches(['"', '\'']);
     let end = rest
         .find(|c: char| c == '"' || c == '\'' || c == '>' || c == ';' || c.is_whitespace())
         .unwrap_or(rest.len());
-    Some(rest[..end].trim().to_string())
+    let label = rest[..end].trim();
+    (!label.is_empty()).then(|| label.to_string())
 }
 
 /// バイト列を文字にする (文字コードの指定に従う。無ければ UTF-8)。
