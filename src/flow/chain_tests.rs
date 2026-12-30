@@ -118,7 +118,7 @@ const PROPERTIES: &[(&str, &str)] = &[
     ("0-420", "hs_object_id hs_name kyuujin_status"),
     ("companies", "hs_object_id name"),
     ("contacts", "hs_object_id email lastname"),
-    ("notes", "hs_object_id hs_note_body hs_timestamp"),
+    ("notes", "hs_object_id hs_note_body hs_timestamp hs_createdate"),
 ];
 
 /// その種類に、その項目があるか
@@ -935,6 +935,7 @@ fn meeting_note(c: &Chain, deal: &str) {
                      <p>出所: Zoom録画 2027-04-23 14:00（uuid abcdef123456…）</p>",
                 ),
                 ("hs_timestamp", &t),
+                ("hs_createdate", &t),
             ],
         );
         w.link(("deals", deal), ("notes", "2001"));

@@ -1175,6 +1175,34 @@ async fn 記録を読めない間もj07は出し_キャンセル計上済は出�
     assert!(told(&p, "「キャンセルの計上と承認の記録」"), "{p:?}");
 }
 
+#[tokio::test]
+async fn 全部の決まりを動かしても_起動した直後の1周の検索は枠の中() {
+    let (client, st) = start_fake(Fake::default()).await;
+    let flow = Arc::new(FlowState::new(true));
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = true;
+    }
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    let stats = flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let searches = st
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(_, p, _)| p.ends_with("/search"))
+        .count() as u32;
+    assert_eq!(stats.searches, searches);
+    assert!(
+        searches <= super::worker::CYCLE_SEARCH_BUDGET,
+        "1 周の Search が {searches} 回"
+    );
+}
+
 /// 求人の結び付きと状態だけを返す偽の HubSpot
 async fn listings_fake(req: Request<Body>) -> Json<Value> {
     let link = |from: &str, to: &[&str]| json!({"from": {"id": from}, "to": to.iter().map(|l| json!({"toObjectId": l.parse::<i64>().unwrap()})).collect::<Vec<_>>()});

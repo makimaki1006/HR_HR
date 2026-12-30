@@ -241,9 +241,9 @@ pub enum Condition {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_stage_ids: Vec<String>,
     },
-    /// 日時の項目が始まり以降 (空は成り立たない)。日付型の項目は日で比べる。
-    /// 例: 商談の日に、取引にメモなどの活動が付いた (`notes_last_updated`)
-    AfterStart { property: String },
+    /// 始まりの日 (日本時間) に作られたメモが取引にある。読み取り側が、始まりの日が今日の取引だけ調べて渡す
+    /// (調べられなかったら読み取りごと失敗にし、次の周回でやり直す)。例: 商談の日に商談メモが付いた
+    NoteOnStartDay,
     /// この取引に関連する取引に、計上のパイプラインの取引が無い。読み取り側が調べて渡す
     /// (調べられなかった取引は成り立たないとみなし、出さない)
     NoBookingDeal,
@@ -270,12 +270,12 @@ impl Condition {
             | Condition::UnrecordedSinceGoLive { property, .. }
             | Condition::DateNotPassed { property, .. }
             | Condition::NotAfterStart { property }
-            | Condition::AfterStart { property }
             | Condition::OwnerInTeam { property, .. } => Some(property),
             Condition::NoNewerCompanyDeal
             | Condition::ContractNotCancelled { .. }
             | Condition::NoNextContract { .. }
             | Condition::NoBookingDeal
+            | Condition::NoteOnStartDay
             | Condition::AnyOf { .. }
             | Condition::NoneOf { .. } => None,
         }
@@ -541,6 +541,10 @@ pub struct Rule {
     /// 記録を読めないときは今までどおり出す (例: 申込書を送った日の記録が入ったら J10 を消して J10c に移す)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_when_recorded: Option<String>,
+    /// 同じ取引にこの決まり (ID) の「やること」が出ていれば、この決まりの行は出さない。
+    /// 例: 商談の日に商談メモが付いたら (J08b)、同じ取引の前日の確認 (J07) は消す
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub yield_to: Vec<String>,
     /// 案件管理・CRM のページ (`/app/` で始める。`{id}` を取引・応募の ID に置き換える)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_url: Option<String>,
@@ -687,6 +691,14 @@ impl FlowConfig {
                     e.push(format!(
                         "{}: holding.from「{}」は担当ごとの件数 (aggregate: owner) の決まりにしてください",
                         r.id, h.from
+                    ));
+                }
+            }
+            for y in &r.yield_to {
+                if *y == r.id || !ids.contains(y.as_str()) {
+                    e.push(format!(
+                        "{}: yield_to「{y}」は、表にあるほかの決まりの ID にしてください",
+                        r.id
                     ));
                 }
             }
