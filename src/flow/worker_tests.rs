@@ -405,6 +405,14 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
     flow.run_cycle(&client, None, t, "1234").await;
     let r = flow.response(t, |x| x.junction == "J04");
     assert!(r.tasks.is_empty() && told(&r), "{:?}", r.problems);
+    // この件数から預かりを見つける決まり (J03) も、まだ分からないと書く
+    assert!(
+        r.problems.iter().any(|p| {
+            p.contains("取り込んだリストを配る") && p.contains(super::worker::NOT_COUNTED)
+        }),
+        "{:?}",
+        r.problems
+    );
     // 途中で読めなければ、次の周回にそう書き、周回のあとに数え直す
     st.lock().unwrap().fail = Some("hubspot_owner_assigneddate".into());
     flow.count_owners(&client, t).await;
@@ -428,7 +436,8 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
     assert!(
         !r.problems
             .iter()
-            .any(|p| p.contains("配ったリストに架電する")),
+            .any(|p| p.contains(super::worker::NOT_COUNTED)
+            || p.contains("配ったリストに架電する")),
         "{:?}",
         r.problems
     );

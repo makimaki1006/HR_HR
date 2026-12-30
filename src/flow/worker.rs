@@ -41,6 +41,8 @@ const RANGE_TTL: Duration = Duration::from_secs(6 * 3600);
 pub const RANGE_PER_CYCLE: usize = 6;
 /// 1 周の Search の目安の上限 (仮)。担当ごとの件数 (J04) は周回の外で数えるので、この枠に入れない
 pub const CYCLE_SEARCH_BUDGET: u32 = 30;
+/// 担当ごとの件数を続けて数える時間の上限 (仮)。過ぎたらやめ、残りは次の周回のあとに数える (周回を止めない)
+const OWNER_COUNTS_LIMIT: Duration = Duration::from_secs(8 * 60);
 /// 設定を覚える時間
 const SETTINGS_TTL: Duration = Duration::from_secs(60);
 /// 「済み」の印を残す日数 (これより古い印は監査の掃除で消える)
@@ -206,6 +208,7 @@ impl Snapshot {
 /// `problems` の文の決まった部分 (朝の知らせが、件数が足りないことを見分けるのに使う)
 pub const NEVER_JUDGED: &str = "まだ一度も判定できていません";
 pub const CUT_SHORT: &str = "読み取りの上限で途中までしか数えていません";
+pub const NOT_COUNTED: &str = "まだ数えていません";
 
 /// 今の一覧 (応答に使う)
 #[derive(Debug, Clone, Default)]
@@ -1041,7 +1044,10 @@ impl FlowState {
                     .collect();
                 // まだ数えていない人を先に、次に数えたのが古い人
                 todo.sort();
-                if !todo.is_empty() {
+                if todo.is_empty() {
+                    // 数える人が残っていなければ、前の失敗も残っていない
+                    inner.owner_failed.remove(&rule.rule.id);
+                } else {
                     inner.owner_jobs.push(OwnerJob {
                         rule: rule.clone(),
                         property: prop,
@@ -1064,10 +1070,23 @@ impl FlowState {
                 let missing = active.iter().filter(|id| !counts.contains_key(*id)).count();
                 if missing > 0 {
                     rp.push(format!(
-                        "「{}」: 担当者 {} 人のうち {missing} 人はまだ数えていません（これから数え、次の周回で出します）",
+                        "「{}」: 担当者 {} 人のうち {missing} 人は{NOT_COUNTED}（これから数え、次の周回で出します）",
                         rule.rule.label,
                         active.len()
                     ));
+                    // この件数から預かりの人を見つける決まり (J03) も、まだ全部は分からない
+                    let from_this = |r: &&ResolvedRule| {
+                        r.rule
+                            .holding
+                            .as_ref()
+                            .is_some_and(|h| h.from == rule.rule.id)
+                    };
+                    rp.extend(rules.iter().filter(from_this).map(|r| {
+                        format!(
+                            "「{}」: 元になる件数を、担当者 {missing} 人は{NOT_COUNTED}（配る前の預かりが抜けていることがあります。次の周回で出します）",
+                            r.rule.label
+                        )
+                    }));
                 }
                 let records: Vec<FlowRecord> = counts
                     .values()
@@ -1337,19 +1356,24 @@ impl FlowState {
 
     /// 担当ごとの件数 (J04) を、周回が残した仕事の分だけ全員まとめて数える。周回のあとに呼び、結果は次の周回で出る。
     /// 数える Search は担当者 1 人に 1 回 (動かし始める日が窓の中にある間は 2 回)。
-    /// 途中で読めなくなったら、数えた分を残してやめる (残りは次の周回のあとに続きから)
+    /// 途中で読めなくなるか [`OWNER_COUNTS_LIMIT`] を過ぎたら、数えた分を残してやめる (残りは次の周回のあとに続きから)
     pub async fn count_owners(
         &self,
         client: &HubSpotClient,
         now: DateTime<FixedOffset>,
     ) -> ReadStats {
         let _guard = self.cycle.lock().await;
+        let started = Instant::now();
         let mut stats = ReadStats::default();
         let jobs = std::mem::take(&mut self.inner.lock().await.owner_jobs);
         for job in jobs {
             let mut counted = Vec::new();
             let mut stopped = false;
             for id in job.todo {
+                if started.elapsed() >= OWNER_COUNTS_LIMIT {
+                    tracing::warn!(rule = %job.rule.rule.id, counted = counted.len(), "flow: 担当ごとの件数を時間の上限で切り上げました");
+                    break;
+                }
                 let mut s = ReadStats::default();
                 let r = read::count_for_owner(
                     client,
