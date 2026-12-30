@@ -9,7 +9,9 @@
 //! - 切れ目 (いまは行が出ない・残ってしまう所) には「切れ目 N」と書いてある。直す PR は、そこの期待を変え、
 //!   [`PENDING`] からその番号を消す
 //! - 新しい番号・新しい部品を足したのに、ここを通らず、理由の一覧にも無ければ落ちる。古くなった理由も落ちる
-//! - 偽の HubSpot は、頼んだ項目だけを返す。[`PROPERTIES`] に無い項目での検索・上限を超えた検索は落ちる
+//! - 偽の HubSpot は、頼んだ項目だけを返す。[`PROPERTIES`] に無い項目での検索・読み取り、上限を超えた検索は落ちる
+//! - 取引には会社が 2 社付く (主の会社と、先に返るもう 1 社)。下書きの文に、主でない会社の名前が入ったら落ちる
+//! - 部品が「作っていません」の理由しか返さなければ、作れたと数えない ([`REASON_ONLY`])
 //! - HubSpot への書き込みは 0 回 (書き込みの要求が来たら数えて落とす)
 //!
 //! 値はすべて架空。
@@ -27,7 +29,7 @@ use serde_json::{json, Value};
 
 use super::detect::{jst, parse_hubspot_time, FlowRecord};
 use super::drafts::switch::FlowSwitchMode;
-use super::drafts::{self, DraftCtx};
+use super::drafts::{self, DraftCtx, FlowDraft};
 use super::external::{self, ExternalPromise, ExternalWho, PhoneRead, PromiseRead};
 use super::records::{self, Who};
 use super::rules::{role_key, FlowConfig, PipelineDef, Pipelines, RecordSource, UNIT_LEAD};
@@ -106,17 +108,46 @@ const PROPERTIES: &[(&str, &str)] = &[
         "dealname pipeline dealstage createdate hs_object_id hs_lastmodifieddate hs_object_source_detail_1 \
          hs_v2_date_entered_current_stage hubspot_owner_id hubspot_owner_assigneddate bpo_13 bpo_20 bpo_26 \
          risuto_kadennbi risuto_saikadennbi notes_last_updated scheduled_business_meeting_date jikan consultant contract_start_date \
-         contract_expiration_date",
+         contract_expiration_date company_name contract_plan amount sales_amount contract_period \
+         invoice_sending_method invoice_mail_address_1 postcode_invoice mailing_address kaiyaku bpo_3 bpo_4 bpo_23 \
+         forbidden_destination_of_call mensetu syoudaku teian customer_sheet_url teiki_mtg_houkoku_data \
+         date_of_next_action name_of_person_in_charge website_url",
     ),
     (
         "0-421",
-        "hs_object_id hs_createdate hs_pipeline hs_pipeline_stage hs_v2_date_entered_current_stage ichijitaiounoumu",
+        "hs_object_id hs_createdate hs_pipeline hs_pipeline_stage hs_v2_date_entered_current_stage ichijitaiounoumu \
+         oubobaitaimei oubosaki_kyuujin_title yingmuri ouboshashimei denwabangou meeruadoresu seinengappi",
     ),
-    ("0-420", "hs_object_id hs_name kyuujin_status"),
-    ("companies", "hs_object_id name"),
-    ("contacts", "hs_object_id email lastname"),
-    ("notes", "hs_object_id hs_note_body hs_timestamp hs_createdate"),
+    (
+        "0-420",
+        "hs_object_id hs_name kyuujin_status hs_v2_date_entered_current_stage saishuu_csv_kenshutsu_bi url_hrhakkaa \
+         url_airwork id_hrhakkaa id_airwork id_reclogi reclogi_moto_hr_kyuujin_id indeed_weekly_perf \
+         airwork_weekly_perf koukai_kaishi_nichiji koukai_shuuryou_nichiji hrh_kyuujinhyou_honbun \
+         aw_kyuujinhyou_honbun todoufuken jobgen_draft_facts",
+    ),
+    ("companies", "hs_object_id name domain"),
+    ("contacts", "hs_object_id email firstname lastname"),
+    ("notes", "hs_object_id hs_note_body hs_timestamp hs_createdate hs_lastmodifieddate"),
+    (
+        "calls",
+        "hs_object_id hs_timestamp hs_call_duration hs_call_direction hs_call_source hs_call_body hrhr_transcript",
+    ),
+    ("emails", "hs_object_id hs_timestamp hs_email_direction hs_email_text hs_email_html"),
 ];
+
+/// 必須の項目を下書きが読むステージ (ヨミ A〜D・商談実施処理・商談未実施処理)
+const REQUIRED_STAGES: &[&str] = &[
+    "52035891",
+    "52035890",
+    "52035889",
+    "52035888",
+    "1325086466",
+    "1330563334",
+];
+
+/// 話の中で一度も中身のある下書きにならない部品 (「作っていません」の理由だけ) と、その訳。
+/// 中身が出るようになったら、ここから消さないと落ちる
+const REASON_ONLY: &[(&str, &str)] = &[];
 
 /// その種類に、その項目があるか
 fn exists(kind: &str, name: &str) -> bool {
@@ -125,7 +156,7 @@ fn exists(kind: &str, name: &str) -> bool {
         let pipes = match kind {
             "deals" => d.deals,
             "0-421" => d.applicants,
-            _ => return false,
+            _ => vec![],
         };
         if pipes
             .iter()
@@ -133,6 +164,15 @@ fn exists(kind: &str, name: &str) -> bool {
         {
             return true;
         }
+    }
+    // ステージを移すときの必須の項目 (HubSpot の画面から写した表。商談の結果・ヨミの下書きが読む)
+    if kind == "deals"
+        && REQUIRED_STAGES.iter().any(|s| {
+            let required = crate::crm::stage_rules::rules().required(s);
+            required.iter().any(|p| p == name)
+        })
+    {
+        return true;
     }
     PROPERTIES
         .iter()
@@ -155,6 +195,8 @@ struct World {
     writes: Vec<String>,
     /// 偽物が答え方を知らない要求 (黙って空を返さない)
     unknown: Vec<String>,
+    /// 読むように頼まれた、一覧に無い項目 (本物は黙って落とすので、打ち間違えても値が空になるだけ)
+    unlisted: BTreeSet<String>,
 }
 
 fn kind(s: &str) -> String {
@@ -193,6 +235,27 @@ fn asked(k: &str, id: &str, props: &BTreeMap<String, String>, want: &[String]) -
     };
     let have = want.iter().filter(|n| exists(k, n));
     Value::Object(have.map(|n| (n.clone(), value(n))).collect())
+}
+
+/// 関連の応答 (v4)。会社には「主」の印が付く。もう 1 社には無い
+fn to_v4(to: &str, id: &str) -> Value {
+    let mut types = vec![json!({"category": "HUBSPOT_DEFINED", "typeId": 341, "label": null})];
+    if to == "companies" && id == COMPANY {
+        types.push(json!({"category": "HUBSPOT_DEFINED", "typeId": 5, "label": "Primary"}));
+    }
+    json!({"toObjectId": id, "associationTypes": types})
+}
+
+/// 本体と一緒に返る関連 (v3)。主の会社は 2 行になる
+fn to_v3(to: &str, id: &str) -> Vec<Value> {
+    if to != "companies" {
+        return vec![json!({"id": id, "type": "x"})];
+    }
+    let mut rows = vec![json!({"id": id, "type": "deal_to_company_unlabeled"})];
+    if id == COMPANY {
+        rows.push(json!({"id": id, "type": "deal_to_company"}));
+    }
+    rows
 }
 
 impl World {
@@ -309,7 +372,14 @@ impl World {
         }
     }
 
+    fn check_names(&mut self, k: &str, want: &[String]) {
+        for n in want.iter().filter(|n| !exists(k, n)) {
+            self.unlisted.insert(format!("{k} の {n}"));
+        }
+    }
+
     fn search(&mut self, k: &str, b: &Value) -> Value {
+        self.check_names(k, &names(&b["properties"]));
         let filters: Vec<Vec<Value>> = b["filterGroups"]
             .as_array()
             .into_iter()
@@ -375,7 +445,9 @@ impl World {
         out
     }
 
-    fn record(&self, key: &Key, want: &[String], history: &Value) -> Option<Value> {
+    fn record(&mut self, key: &Key, want: &[String], history: &Value) -> Option<Value> {
+        self.check_names(&key.0, want);
+        self.check_names(&key.0, &names(history));
         let p = self.objects.get(key)?;
         let mut r = json!({"id": key.1, "properties": asked(&key.0, &key.1, p, want)});
         for name in names(history) {
@@ -467,10 +539,7 @@ impl World {
                     if tos.is_empty() {
                         none.push(id);
                     } else {
-                        let tos: Vec<Value> = tos
-                            .iter()
-                            .map(|t| json!({"toObjectId": t, "associationTypes": []}))
-                            .collect();
+                        let tos: Vec<Value> = tos.iter().map(|t| to_v4(&kind(to), t)).collect();
                         results.push(json!({"from": {"id": id}, "to": tos}));
                     }
                 }
@@ -487,7 +556,7 @@ impl World {
                 let tos: Vec<Value> = self
                     .linked(&(kind(from), id.to_string()), &kind(to))
                     .iter()
-                    .map(|t| json!({"toObjectId": t, "associationTypes": []}))
+                    .map(|t| to_v4(&kind(to), t))
                     .collect();
                 json!({ "results": tos })
             }
@@ -498,7 +567,7 @@ impl World {
                     let rows: Vec<Value> = self
                         .linked(&key, &kind(to))
                         .iter()
-                        .map(|t| json!({"id": t, "type": "x"}))
+                        .flat_map(|t| to_v3(&kind(to), t))
                         .collect();
                     if !rows.is_empty() {
                         r["associations"][to] = json!({ "results": rows });
@@ -585,6 +654,9 @@ const KEI_DEAL: &str = "1003";
 const NOU_DEAL: &str = "1004";
 const NEXT_DEAL: &str = "1005";
 const COMPANY: &str = "700";
+/// 取引に付いたもう 1 社 (主ではない)。ID が小さく先に返るので、1 件目を使う部品はこちらを拾う
+const OTHER_COMPANY: &str = "600";
+const OTHER_NAME: &str = "別会社工業";
 const CONTACT: &str = "800";
 const LISTING: &str = "3001";
 const APPLICANT: &str = "5001";
@@ -605,6 +677,8 @@ struct Chain {
     /// HR_HR の中の計算から受け取る記録 (計算そのものは部品の試験で見る)
     fed: HashMap<RecordSource, Vec<FlowRecord>>,
     seen: BTreeSet<String>,
+    /// 部品 → 中身のある下書きができたか (できなければ、最後に出した理由)
+    made: BTreeMap<&'static str, Result<(), String>>,
     errors: Vec<String>,
 }
 
@@ -643,6 +717,7 @@ impl Chain {
             watch_calendar: false,
             fed: HashMap::new(),
             seen: BTreeSet::new(),
+            made: BTreeMap::new(),
             errors: vec![],
         }
     }
@@ -678,7 +753,9 @@ impl Chain {
                 &t,
                 &[("email", "customer@example.com"), ("lastname", "架空")],
             );
+            w.set("companies", OTHER_COMPANY, &t, &[("name", OTHER_NAME)]);
             w.link(("deals", id), ("companies", COMPANY));
+            w.link(("deals", id), ("companies", OTHER_COMPANY));
             w.link(("deals", id), ("contacts", CONTACT));
         });
     }
@@ -742,8 +819,8 @@ impl Chain {
                 ..Default::default()
             })
             .await;
-        // 担当ごとの件数 (J04) は 1 周の残りの枠で数えるので、数え終わるまで 15 分ずつ進めて回す
-        for i in 0..=4 {
+        // 担当ごとの件数 (J04) は周回のあとにまとめて数え、次の周回で出る
+        for i in 0..=1 {
             for source in table().rules.iter().filter_map(|r| r.source) {
                 let records = self.fed.get(&source).cloned().unwrap_or_default();
                 self.flow.feed(source, Ok((records, vec![])));
@@ -752,10 +829,7 @@ impl Chain {
             self.flow
                 .run_cycle(&self.client, Some(&self.audit), t, "1234")
                 .await;
-            let left = self.flow.response(t, |_| true).problems;
-            if !left.iter().any(|p| p.contains("まだ数えていません")) {
-                break;
-            }
+            self.flow.count_owners(&self.client, t).await;
         }
         let r = self.flow.response(now, |_| true);
         let place = format!("[{}] {what} ({})", self.name, now.format("%Y-%m-%d"));
@@ -846,7 +920,27 @@ impl Chain {
                         self.errors.push(format!("{place}: {} の形 {e}", d.id()));
                     }
                     none &= list.is_empty();
+                    let made = if list.iter().any(has_content) {
+                        Ok(())
+                    } else {
+                        let why: Vec<String> = list
+                            .iter()
+                            .flat_map(|x| std::iter::once(&x.title).chain(&x.warnings))
+                            .cloned()
+                            .collect();
+                        Err(format!("{place}: {}", why.join(" / ")))
+                    };
+                    let had = self.made.entry(d.id()).or_insert_with(|| made.clone());
+                    if had.is_err() {
+                        *had = made;
+                    }
                     for x in list {
+                        if uses_other_company(&x) {
+                            self.errors.push(format!(
+                                "{place}: {} が主でない会社の名前を使っている",
+                                d.id()
+                            ));
+                        }
                         let acts = !x.would_write.is_empty() || !x.would_send.is_empty();
                         if acts && x.switch.map(|s| s.mode) != Some(FlowSwitchMode::Off) {
                             self.errors
@@ -870,7 +964,12 @@ impl Chain {
     }
 
     /// 終わり: 書き込みは 0 回、偽物の知らない要求も 0 件
-    fn end(self, seen: &mut BTreeSet<String>, errors: &mut Vec<String>) {
+    fn end(
+        self,
+        seen: &mut BTreeSet<String>,
+        made: &mut BTreeMap<&'static str, Result<(), String>>,
+        errors: &mut Vec<String>,
+    ) {
         let w = self.world.lock().unwrap();
         errors.extend(self.errors);
         for x in &w.writes {
@@ -879,8 +978,42 @@ impl Chain {
         for x in w.unknown.iter().collect::<BTreeSet<_>>() {
             errors.push(format!("[{}] 偽の HubSpot が知らない要求 {x}", self.name));
         }
+        for x in &w.unlisted {
+            errors.push(format!(
+                "[{}] 一覧に無い項目を読んでいる: {x} (打ち間違いか、本物にあれば PROPERTIES に足す)",
+                self.name
+            ));
+        }
+        for (id, r) in self.made {
+            let had = made.entry(id).or_insert_with(|| r.clone());
+            if had.is_err() {
+                *had = r;
+            }
+        }
         seen.extend(self.seen);
     }
+}
+
+/// 人が使える中身があるか。題名・理由・根拠だけのもの (「作っていません」) は数えない
+fn has_content(x: &FlowDraft) -> bool {
+    let not_made = ["作っていません", "作れません", "作りません", "出しません"];
+    if not_made.iter().any(|w| x.title.contains(w)) {
+        return false;
+    }
+    x.body_text.as_deref().is_some_and(|b| !b.trim().is_empty())
+        || x.mail.is_some()
+        || !x.files.is_empty()
+        || !x.would_write.is_empty()
+        || !x.would_send.is_empty()
+        || x.fields
+            .iter()
+            .any(|f| f.current.is_some() || f.proposed.is_some())
+}
+
+/// お客様に出る文・書く値・送る中身に、主でない会社の名前が入っているか (照合の結果を見せる欄と注意は見ない)
+fn uses_other_company(x: &FlowDraft) -> bool {
+    let parts = json!([x.title, x.body_text, x.mail, x.would_write, x.would_send]);
+    parts.to_string().contains(OTHER_NAME)
 }
 
 /// 決まりの表 (役割を入れたもの)。ユニットごとの役割は 1 つのユニットだけ
@@ -1587,7 +1720,12 @@ async fn no_applicant(c: &mut Chain) {
             "0-420",
             LISTING,
             &utc("2027-06-01T10:00"),
-            &[("kyuujin_status", "公開中")],
+            &[
+                ("kyuujin_status", "公開中"),
+                ("hs_v2_date_entered_current_stage", &utc("2027-06-01T10:00")),
+                // 媒体の一覧で見えていないと、応募が 0 件と言えず便りの文を作らない
+                ("saishuu_csv_kenshutsu_bi", "2027-06-15"),
+            ],
         );
         w.link(("deals", NOU_DEAL), ("0-420", LISTING));
     });
@@ -1605,7 +1743,10 @@ async fn no_applicant(c: &mut Chain) {
             "0-420",
             LISTING,
             &utc("2027-06-16T10:00"),
-            &[("kyuujin_status", "公開終了")],
+            &[
+                ("kyuujin_status", "公開終了"),
+                ("hs_v2_date_entered_current_stage", &utc("2027-06-16T10:00")),
+            ],
         );
     });
     c.feed_cs(RecordSource::ZeroLive, "2027-06-16", &[]);
@@ -1798,6 +1939,7 @@ async fn calendar_rows(c: &mut Chain) {
 #[tokio::test(flavor = "multi_thread")]
 async fn 取引1件がリストから再契約まで次の人のやることに出る() {
     let mut seen = BTreeSet::new();
+    let mut made = BTreeMap::new();
     let mut errors = Vec::new();
 
     // 話どうしは別の偽物・別の監査 DB なので、同時に進める
@@ -1843,7 +1985,7 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
         branch!("暦", calendar_rows),
     );
     for c in [a, b, c, d, e, f, g, h, i, j, k, l] {
-        c.end(&mut seen, &mut errors);
+        c.end(&mut seen, &mut made, &mut errors);
     }
 
     // 番号の抜け: つなぎ目 J01〜J27・決まりの表・部品が出す番号の全部が、話を通ったか、理由の一覧にある
@@ -1888,6 +2030,17 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
     }
     for (j, _) in NO_DRAFT.iter().filter(|(j, _)| drafts::has_draft(j)) {
         errors.push(format!("{j} には部品がある。NO_DRAFT から消す"));
+    }
+    for (id, r) in &made {
+        match r {
+            Err(why) if !listed(REASON_ONLY, id) => {
+                errors.push(format!("{id} は中身のある下書きが一度も出ない。{why}"));
+            }
+            Ok(()) if listed(REASON_ONLY, id) => {
+                errors.push(format!("{id} の中身が出た。REASON_ONLY から消す"));
+            }
+            _ => {}
+        }
     }
     for (id, _) in DRAFT_ELSEWHERE {
         if !drafts::all().iter().any(|d| d.id() == *id) {

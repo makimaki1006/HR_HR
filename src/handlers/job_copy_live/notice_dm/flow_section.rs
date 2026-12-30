@@ -20,7 +20,7 @@ use crate::audit::AuditDb;
 use crate::flow::detect::jst;
 use crate::flow::rules::{NAME_MISMATCH, NO_PROPERTY};
 use crate::flow::units::{self, Units};
-use crate::flow::worker::{FlowState, CUT_SHORT, NEVER_JUDGED};
+use crate::flow::worker::{FlowState, CUT_SHORT, NEVER_JUDGED, NOT_COUNTED};
 use crate::flow::{AssigneeSource, FlowTask};
 use crate::handlers::job_copy_live::weekly_review::Flagged;
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
@@ -362,6 +362,9 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
     }
     if let Some(names) = labels(CUT_SHORT) {
         out.push(format!("⚠ 件数が多く途中までしか数えていないもの: {names}"));
+    }
+    if let Some(names) = labels(NOT_COUNTED) {
+        out.push(format!("⚠ まだ数え終わっていないもの: {names}"));
     }
     let today = input.day.to_string();
     // 期限を過ぎた・今日が期限のものだけを数える (この欄に出す範囲と同じ。仮)
@@ -875,6 +878,7 @@ mod tests {
         let problems = vec![
             format!("「架空のつなぎ目」: HubSpot を読めず、{NEVER_JUDGED}"),
             format!("「別のつなぎ目」: 件数が多く、{CUT_SHORT}"),
+            format!("「数える前のつなぎ目」: 担当者 5 人のうち 2 人は{NOT_COUNTED}"),
             format!("「止めたつなぎ目」: {NO_PROPERTY}（HubSpot に無い項目が 1 個あります）"),
             "「関係の無いこと」: 範囲より前が 3 件あります".to_string(),
         ];
@@ -883,10 +887,11 @@ mod tests {
             ..input(&[], Role::Cs, ME)
         };
         let out = lines(&i);
-        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(out.len(), 4, "{out:?}");
         assert!(out[0].ends_with(": 架空のつなぎ目"));
         assert!(out[1].ends_with(": 止めたつなぎ目"));
         assert!(out[2].ends_with(": 別のつなぎ目"));
+        assert_eq!(out[3], "⚠ まだ数え終わっていないもの: 数える前のつなぎ目");
     }
 
     #[test]

@@ -613,7 +613,7 @@ fn 宛先と会社と担当が無いときは埋めないでwarningsに出す() 
     let mail = &out[0];
     for want in [
         "担当の氏名が読めませんでした。",
-        "会社名が取引に結び付いていません。",
+        "会社名が分かりません（取引に会社が付いていないか、2 社以上あって主の会社が決まっていません）。",
         "宛先になるコンタクトのメールがありません。",
         "コンタクトが多いため、一部だけ読んでいます。",
     ] {
@@ -707,4 +707,23 @@ async fn 取引以外には出さない() {
         .await
         .expect_err("取引以外は断る");
     assert_eq!(err.0, "この下書きは取引の「やること」にだけ出せます");
+}
+
+#[test]
+fn 会社が2社以上なら主の会社だけを使う() {
+    let c = |id: &str, types: &[&str]| AssociationRef {
+        id: id.into(),
+        labels: vec![],
+        type_names: types.iter().map(|t| t.to_string()).collect(),
+    };
+    let plain = "deal_to_company_unlabeled";
+    let id = |refs: &[AssociationRef]| main_company(refs).map(|r| r.id.clone());
+    assert_eq!(id(&[]), None);
+    assert_eq!(id(&[c("1", &[plain])]), Some("1".into()));
+    assert_eq!(
+        id(&[c("1", &[plain]), c("2", &["deal_to_company", plain])]),
+        Some("2".into())
+    );
+    // 主の印が無ければ、どちらの名前も使わない
+    assert_eq!(id(&[c("1", &[plain]), c("2", &[plain])]), None);
 }

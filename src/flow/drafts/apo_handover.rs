@@ -518,10 +518,8 @@ async fn read_deal(hs: &HubSpotClient, deal_id: &str) -> Result<DealRead, DraftE
     let (contacts, more) = assoc.remove("contacts").unwrap_or_default();
     let (companies, _) = assoc.remove("companies").unwrap_or_default();
     let (emails, more_emails) = assoc.remove("emails").unwrap_or_default();
-    // `deal_to_company` が「主」の印 (無印は `deal_to_company_unlabeled`)
-    let primary = companies
-        .iter()
-        .find(|c| c.type_names.iter().any(|t| t == "deal_to_company"));
+    // 2 社以上で主が決まっていなければ、会社は読まない (別の会社の名前を宛名に入れない)
+    let company = super::cs_assigned::main_company(&companies).map(|c| c.id.clone());
     Ok(DealRead {
         deal,
         contacts_more: more || contacts.len() > MAX_CONTACTS,
@@ -530,8 +528,8 @@ async fn read_deal(hs: &HubSpotClient, deal_id: &str) -> Result<DealRead, DraftE
             .take(MAX_CONTACTS)
             .map(|c| c.id)
             .collect(),
-        company_unsure: primary.is_none() && companies.len() > 1,
-        company: primary.or(companies.first()).map(|c| c.id.clone()),
+        company_unsure: company.is_none() && !companies.is_empty(),
+        company,
         emails: if more_emails {
             Err("取引に付いたメールが多いため、会議の URL があるかは見ていません".into())
         } else {
@@ -927,15 +925,14 @@ impl Drafter for ApoHandover {
                 },
                 None => None,
             };
-            if company_name.is_none() {
-                mail_warnings
-                    .push("会社の名前が読めなかったので、宛名の会社名は取引名にしています".into());
-            }
             if company_unsure {
                 mail_warnings.push(
-                    "取引に会社が 2 社以上付いています。宛名の会社名が合っているか確かめてください"
+                    "取引に会社が 2 社以上付いていて、主の会社が決まっていません。宛名の会社名は取引名にしています。合っているか確かめてください"
                         .into(),
                 );
+            } else if company_name.is_none() {
+                mail_warnings
+                    .push("会社の名前が読めなかったので、宛名の会社名は取引名にしています".into());
             }
             if start.is_none() {
                 mail_warnings.push(
@@ -1613,9 +1610,14 @@ mod tests {
             {"id": "601", "type": "deal_to_company_unlabeled"},
             {"id": "602", "type": "deal_to_company_unlabeled"}
         ]});
-        let (hs, _st) = start(fake).await;
+        let (hs, st) = start(fake).await;
         let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
         let mail = find(&drafts, "mail");
+        // 主の会社が決まっていなければ、1 社目の名前を使わない・読みに行かない
+        let body = mail.body_text.as_deref().unwrap();
+        assert!(!body.contains("架空株式会社"), "{body}");
+        let calls = st.lock().unwrap().calls.clone();
+        assert!(!calls.iter().any(|c| c.contains("companies/")), "{calls:?}");
         for text in ["送る相手を選んで", "2 社以上", "日時がそろっていません"]
         {
             assert!(

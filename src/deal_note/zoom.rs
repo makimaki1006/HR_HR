@@ -451,7 +451,7 @@ pub fn vtt_to_text(vtt: &str) -> String {
         .join("\n")
 }
 
-fn is_internal(email: &str) -> bool {
+pub(crate) fn is_internal(email: &str) -> bool {
     let e = email.to_lowercase();
     !e.is_empty()
         && INTERNAL_DOMAINS
