@@ -1114,6 +1114,10 @@ impl ResolvedRule {
     }
 }
 
+/// 決まりを止めたときの `problems` の文の決まった部分 (朝の知らせが、数に入っていない決まりを見分けるのに使う)
+pub const NAME_MISMATCH: &str = "設定の名前が HubSpot と合わないため止めています";
+pub const NO_PROPERTY: &str = "項目が無いため判定できません";
+
 /// 決まりのステージを ID に直す。見つからない決まりは止め (返す一覧に入れない)、理由を `problems` に足す。
 /// 止めてある決まり (`enabled: false`) は黙って外す
 pub fn resolve(cfg: &FlowConfig, pipelines: &Pipelines) -> (Vec<ResolvedRule>, Vec<String>) {
@@ -1182,7 +1186,7 @@ pub fn resolve(cfg: &FlowConfig, pipelines: &Pipelines) -> (Vec<ResolvedRule>, V
             });
         } else {
             problems.push(format!(
-                "「{}」: 設定の名前が HubSpot と合わないため止めています: {}",
+                "「{}」: {NAME_MISMATCH}: {}",
                 rule.label,
                 miss.join("、")
             ));
@@ -1255,7 +1259,7 @@ pub fn check_properties(
                 "flow: 決まりが使う項目が HubSpot に無いため止めています"
             );
             problems.push(format!(
-                "「{}」: 項目が無いため判定できません（HubSpot に無い項目が {} 個あります）",
+                "「{}」: {NO_PROPERTY}（HubSpot に無い項目が {} 個あります）",
                 rule.rule.label,
                 missing.len()
             ));

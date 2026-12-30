@@ -85,9 +85,8 @@ pub(super) fn view(mut body: FlowDraftResponse, owner: bool, admin: bool) -> Flo
     if owner {
         return body;
     }
-    // 承認の理由には顧客の事情が入る
-    body.records
-        .retain(|r| r.kind != crate::flow::records::CANCEL_APPROVAL);
+    // 記録の値・入れた人のメールは、入力の欄と同じく担当と管理者だけ
+    body.records.clear();
     for g in &mut body.groups {
         let before = g.drafts.len();
         g.drafts.retain(|d| d.audience == FlowAudience::All);

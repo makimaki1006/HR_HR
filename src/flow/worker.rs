@@ -116,7 +116,7 @@ struct RuleRecords {
 /// 記録に添える注意 (集計が古いなど) も一緒に渡す
 pub type Fed = Result<(Vec<FlowRecord>, Vec<String>), String>;
 
-type Owners = Arc<HashMap<String, OwnerInfo>>;
+pub type Owners = Arc<HashMap<String, OwnerInfo>>;
 /// 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻)
 type OwnerCounts = HashMap<String, (Vec<FlowRecord>, DateTime<FixedOffset>)>;
 
@@ -172,6 +172,26 @@ struct Inner {
     attempted: HashSet<String>,
 }
 
+impl Snapshot {
+    /// 2 周回分より古い (まだ一度も回っていないときも)
+    pub fn is_old(&self, now: DateTime<FixedOffset>) -> bool {
+        self.as_of
+            .is_none_or(|at| (now - at).num_seconds() > 2 * self.cadence_minutes.max(1) as i64 * 60)
+    }
+
+    /// 担当者の一覧。読み直しの間隔の 2 倍より古ければ使わない (異動した人を前のユニットに入れないため)
+    pub fn fresh_owners(&self, now: DateTime<FixedOffset>) -> Option<Owners> {
+        self.owners
+            .as_ref()
+            .filter(|(at, _)| age(now, *at) <= 2 * OWNERS_TTL)
+            .map(|(_, o)| o.clone())
+    }
+}
+
+/// `problems` の文の決まった部分 (朝の知らせが、件数が足りないことを見分けるのに使う)
+pub const NEVER_JUDGED: &str = "まだ一度も判定できていません";
+pub const CUT_SHORT: &str = "読み取りの上限で途中までしか数えていません";
+
 /// 今の一覧 (応答に使う)
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
@@ -193,6 +213,8 @@ pub struct Snapshot {
     pub go_live: Option<chrono::NaiveDate>,
     /// まだ一度も読めていない決まりの数
     pub unread_rules: u32,
+    /// 担当者の一覧と、それを読んだ時刻 (まだ読めていなければ None)
+    pub owners: Option<(DateTime<FixedOffset>, Owners)>,
 }
 
 /// 見張り役の状態 (プロセスに 1 つ)
@@ -738,10 +760,9 @@ impl FlowState {
                                 "「{}」: HubSpot を読めなかったので、前に読めた結果を出しています",
                                 rule.rule.label
                             ),
-                            None => format!(
-                                "「{}」: HubSpot を読めず、まだ一度も判定できていません",
-                                rule.rule.label
-                            ),
+                            None => {
+                                format!("「{}」: HubSpot を読めず、{NEVER_JUDGED}", rule.rule.label)
+                            }
                         });
                     }
                 }
@@ -1127,10 +1148,7 @@ impl FlowState {
             if let Some(r) = rec {
                 problems.extend(r.problems.iter().cloned());
                 if r.truncated {
-                    problems.push(format!(
-                        "「{}」: 件数が多く、読み取りの上限で途中までしか数えていません",
-                        rule.rule.label
-                    ));
+                    problems.push(format!("「{}」: 件数が多く、{CUT_SHORT}", rule.rule.label));
                 }
             }
             if out.missing_start > 0 {
@@ -1217,6 +1235,7 @@ impl FlowState {
             .iter()
             .map(|(id, o)| (id.clone(), o.email.to_ascii_lowercase()))
             .collect();
+        let owners = inner.owners.clone();
         drop(inner);
         let snap = Snapshot {
             as_of: ever_complete.then_some(now),
@@ -1230,6 +1249,7 @@ impl FlowState {
             made_at: Some(Instant::now()),
             go_live: cfg.go_live_date,
             unread_rules,
+            owners,
         };
         if let Ok(mut s) = self.snapshot.write() {
             *s = snap;
@@ -1250,13 +1270,7 @@ impl FlowState {
             };
         }
         let snap = self.snapshot();
-        let stale = match snap.as_of {
-            None => true,
-            Some(at) => {
-                snap.failed
-                    || (now - at).num_seconds() > 2 * snap.cadence_minutes.max(1) as i64 * 60
-            }
-        };
+        let stale = snap.failed || snap.is_old(now);
         // as_of が空 (全部の決まりをまだ一度も読めていない) のときの案内は画面が出す
         let problems = snap.problems.clone();
         FlowTasksResponse {
