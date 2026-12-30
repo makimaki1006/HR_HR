@@ -43,7 +43,7 @@
 | 15c | `RIKUROZI_BRANCHES_CSV` | 未設定 | HRハッカーの店舗一覧 (店舗管理の「ファイル出力」) のパス。転載案のリクロジメディアで、勤務先名と住所を入れるのに使う | 勤務先名・住所が空欄の要確認になる | `src/handlers/job_copy_live/transfer.rs` |
 | 15d | `PLACEMENT_PERMIT_COMPANY` / `PLACEMENT_PERMIT_NUMBER` | 未設定 | 紹介会社の名前と、その会社の有料職業紹介の許可番号 (`00-ユ-000000` の形)。必ず両方入れる。転載案のアイデム・ジモティーで、元の求人の紹介会社がこの会社のときだけ番号を入れる。変えると、作り済みの案は確認し直しになる | 番号を入れずに「人が入れる」と出し、書くまで確認済みにできない (片方だけ・形が違うとき、紹介会社が違う・分からないときも同じ) | `src/handlers/job_copy_live/transfer.rs` |
 | 15e | `NOTICE_DM_ENABLED` | - | `1` で、平日の朝に知らせを 1 通にまとめて Slack の DM で届ける (ADR-050)。ほかに `TALK_REVIEW_SLACK_BOT_TOKEN`・`TALK_REVIEW_SLACK_ROUTING_SHEET_ID`・`GOOGLE_SA_KEY_B64`・監査 DB が要る。変更後は再起動 | **送らない** | `src/handlers/job_copy_live/notice_dm.rs` |
-| 15f | `NOTICE_DM_OWNER_EMAIL` | - | 知らせの DM の宛先 (1 人だけ)。`CONSULTING_TESTER_EMAILS` にもあること | 動かさない (error のログ) | `src/handlers/job_copy_live/notice_dm.rs` |
+| 15f | `NOTICE_DM_OWNER_EMAIL` | - | 知らせの DM の宛先 (オーナー 1 人)。`CONSULTING_TESTER_EMAILS` にもあること。ほかの人にも送るときは「朝の知らせの宛先」の `NOTICE_DM_RECIPIENTS` | 動かさない (error のログ) | `src/handlers/job_copy_live/notice_dm.rs` |
 | 15g | `NOTICE_DM_TIME` | `08:45` | 知らせの DM を送る時刻 (日本時間、06:00〜21:59)。既定は仮の値 | 既定の時刻 | `src/handlers/job_copy_live/notice_dm.rs` |
 | 15h | `NOTICE_DM_AIRWORK_LOG_SHEET_ID` | - | AirWork の取得の記録 (タブ「実行ログ」) があるシートの ID。サービスアカウントに閲覧の権限が要る。ブルルは `LISTING_PATROL_SHEET_ID`、アカウントの一覧は `BRURU_SHEET_ID`・`BRURU_SHEET_GID` を使う | 知らせに「AirWork のログインの記録（設定がありません）は読めませんでした」と書く | `src/handlers/job_copy_live/notice_dm/logins.rs` |
 | 15i | `WEEKLY_REVIEW_WRITES_ENABLED` | - | `1` か `true` で、週 1 の案件の見直しの「次の手」を HubSpot の取引 (CSアクション予定日 `actionyotei`・CSアクション内容 `actionnaiyou`) へ保存する。保存は案件管理の既存の書き込みの経路 (`PATCH /api/crm/deals/{id}`) を通るので、`CRM_WRITES_ENABLED` も同じに開く必要がある | **保存しない** (画面は「まだ保存されません」と出し、次の手はこの画面の下書きだけ。HubSpot にも台帳にも触らない) | `src/handlers/job_copy_live/weekly_review.rs` |
@@ -130,7 +130,7 @@
 
 | # | 変数 | デフォルト | 用途 | 未設定時影響 | 参照 |
 |---|------|----------|------|-------------|------|
-| 27 | `CRM_WRITES_ENABLED` | `""` (OFF) | `1` で `PATCH /api/crm/deals/{id}` を全案件で開く | 閉じている。許可リストの案件以外は 403 `writes_disabled` (HubSpot も監査 DB も触らない) | `src/crm/write.rs` |
+| 27 | `CRM_WRITES_ENABLED` | `""` (OFF) | `1` で `PATCH /api/crm/deals/{id}` を全案件で開く (CRM の画面・案件管理の初回 MTG の目標と契約の欄・「やること」のボタン)。応募の保存 `PATCH /api/crm/applicants/{id}` も開く (許可リストでは開かない) | 閉じている。許可リストの案件以外は 403 `writes_disabled` (HubSpot も監査 DB も触らない) | `src/crm/write.rs` |
 | 28 | `CRM_WRITE_DEAL_ALLOWLIST` | `""` | 栓が閉じていても書ける案件 ID (カンマ区切り)。本番で 1 件だけ試すときに使う | 空 | `src/crm/write.rs` |
 | 29 | `CRM_PENDING_MAX` | `50000` | 一時障害で再送待ち (`crm_pending_operations.status = 'pending'`) にできる件数の上限。超えたら 503 `queue_full` で何も積まない | 既定 | `src/crm/write.rs` |
 | 29b | `CRM_WRITE_RATE_PER_MIN` | `200` | 1 人あたりの保存受付の上限 (1 分あたり、最小 1)。超えたら 429 `rate_limited` で何も保存しない (再送待ちにも積まない) | 既定。0・数でない値も既定 | `src/crm/write.rs` |
@@ -623,9 +623,198 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 手元の 10 人・10 分の試験 (Linux の debug ビルド、同じ乱数) で、負荷の終わりの RSS 208→174MB、
 無負荷 3 分後 182→144MB。1 回 3 ミリ秒で、操作の応答時間は変わらなかった。
 
+### 表に無かった変数 (2026-12-30 にコードと照らして足した)
+
+コードを読んで書いた。分からない意味は「未確認」とした。鍵の値はリポジトリに書かない。
+
+| 変数 | デフォルト | 用途 | 未設定時の動き | 参照 |
+|------|----------|------|-------------|------|
+| `CONSULTING_FIRST_MTG_GOALS_WRITE` | - | 夜の更新が、初回 MTG の目標の案を HubSpot に書くための設定 (`1`)。今のビルドはコードの定数でも止めてあり、`1` を入れても書かない | 書かない | `src/consulting_sync/mtg/first_goals.rs` |
+| `CONSULTING_ZOOM_FETCH_LIMIT` | `2000` | 夜の更新が 1 回に Zoom へ取りに行く会議の数の上限 | 既定 | `src/consulting_sync/mtg/ledger.rs` |
+| `CONSULTING_MAIL_LLM` | 使う | `0` で、保存済みの MiniMax の読みを使わない | 使う | `src/consulting_sync/mail/mod.rs` |
+| `CONSULTING_MAIL_NO_KIND_SINCE` | `2026-10-01` | この日以降のメールに「種類なし」を出す。空にすると出さない | 既定 | `src/consulting_sync/mail/mod.rs` |
+| `CONSULTING_SYNC_APP_URL` | - | 夜の更新を別に動かすときに、版を比べるアプリの URL | 動かさない (error のログ) | `src/consulting_sync/nightly.rs` |
+| `CONSULTING_SYNC_EXTRAS_SHEET_ID` | - | 書かない突き合わせのときに、台帳のタブを読む別のシート | 同じシートから読む | `src/bin/consulting_sync.rs` |
+| `CONSULTING_SYNC_PREVIOUS_DUMP` | - | 書かない突き合わせのときに、前の夜の表を読むファイル | シートから読む | `src/bin/consulting_sync.rs` |
+| `CRM_EMAIL_REPLY_INTERVAL_SECS` | `600` | 返信を取り込む間隔 (秒)。60〜86400 | 既定 | `src/crm/email/replies.rs` |
+| `JOB_COPY_DRAFT_WRITES_ENABLED` | OFF | `true` のときだけ、求人の下書きを HubSpot に保存する (全部の求人)。`1` では入らない | 保存しない | `src/handlers/job_copy_live/drafts.rs` |
+| `JOB_COPY_DRAFT_WRITE_ALLOWLIST` | - | 上が OFF でも保存を許す求人の ID (数字、カンマ区切り) | 許す求人なし | `src/handlers/job_copy_live/drafts.rs` |
+| `JOB_COPY_CAPTURE_PATH` | - | 求人文面の画面が読む、媒体の取得結果のファイル | 読まない | `src/handlers/job_copy_capture.rs` |
+| `JOB_COPY_MOC_PATH` | - | 非公開の確認用データの手元のファイル。下の 2 つがあればそちらを使う | 読まない | `src/handlers/job_copy_live.rs` |
+| `JOB_COPY_MOC_DRIVE_FILE_ID`・`JOB_COPY_MOC_DRIVE_SHA256` | - | 非公開の確認用データの Google ドライブの ID と、中身の SHA256。両方入れる | 読まない | `src/handlers/job_copy_live.rs` |
+| `JOB_COPY_DRIVE_LISTINGS` | - | 画像を読んでよい求人の ID (カンマ区切り) | 許す求人なし | `src/handlers/job_copy_live.rs` |
+| `LISTING_FIX_HINT_MODEL` | `MiniMax-M3` | 求人の直し方の案のモデル | 既定 | `src/handlers/job_copy_live/listing_fix_hints.rs` |
+| `REPORT_SLIDES_REDIRECT_URL` | 本番の `/api/job-copy/report/slides/callback` | 報告書を Google スライドに出すときの、Google の許可の戻り先 | 既定 | `src/handlers/job_copy_live/report_slides.rs` |
+| `RIKUROZI_MODEL` | `MiniMax-M3` | リクロジ向けの案のモデル | 既定 | `src/handlers/job_copy_live/rikurozi.rs` |
+| `RIKUROZI_OVERLAP_THRESHOLD`・`RIKUROZI_MIN_SENTENCE_CHARS` | `0.2`・`8` | リクロジ向けの案が、掲載中の求人と重なる割合の上限と、比べる文の短さの下限 | 既定。読めない値なら 503 | `src/handlers/job_copy_live/rikurozi.rs` |
+| `GEMINI_API_KEY` | - | Gemini の鍵 | Gemini を使う機能は使えない | `src/gemini.rs` |
+| `GEMINI_MODEL` | `gemini-flash-lite-latest` | Gemini のモデル | 既定 | `src/gemini.rs` |
+| `JOBGEN_AUTO_MODEL` | `MiniMax-M3` | 求人の自動作成と「MTG から求人の修正案」のモデル | 既定 | `src/job_gen/auto.rs`・`src/handlers/job_copy_live/fix_from_mtg.rs` |
+| `JOBGEN_AUTO_GEMINI_POLISH` | 使う | `0` で、求人の仕上げの Gemini を止める | `GEMINI_API_KEY` があれば使う | `src/job_gen/finish.rs` |
+| `KNOWLEDGE_DIR` | 埋め込みの辞書 | NG ワードなどの辞書を読むフォルダ | 既定 | `src/job_gen/handlers.rs` |
+| `CENTROIDS_PATH` | `data/media_engine/municipality_centroids.csv` | 市区町村の位置の表 | 既定 | `src/job_gen/commute.rs` |
+| `API_AUTH_TOKEN` | - | 求人票生成などの API に、`x-api-token` の一致を求める | 求めない | `src/job_gen/handlers.rs` |
+| `GOOGLE_ADS_DEVELOPER_TOKEN`・`GOOGLE_ADS_CLIENT_ID`・`GOOGLE_ADS_CLIENT_SECRET`・`GOOGLE_ADS_REFRESH_TOKEN`・`GOOGLE_ADS_LOGIN_CUSTOMER_ID` | - | Google 広告の API の鍵とアカウント (キーワードの検索数) | 空のまま。画面の見え方は未確認 | `src/media_engine/config.rs` |
+| `GOOGLE_ADS_CUSTOMER_ID` | `GOOGLE_ADS_LOGIN_CUSTOMER_ID` | 照会に使うアカウント | 既定 | `src/media_engine/config.rs` |
+| `GOOGLE_ADS_API_VERSION` | `v23` | Google 広告の API の版 | 既定 | `src/media_engine/config.rs` |
+| `SERPAPI_API_KEY` | - | SerpApi の鍵 | 空のまま。画面の見え方は未確認 | `src/media_engine/config.rs` |
+| `SERPAPI_MONTHLY_CAP` | `240` | SerpApi を 1 か月に呼ぶ上限 | 既定 | `src/media_engine/store.rs` |
+| `SERPAPI_CACHE_DIR` | `../data/serpapi_cache` | SerpApi の結果を置くフォルダ。あるときだけ使う | 既定 | `src/media_engine/store.rs` |
+| `SCOUT_TURSO_URL`・`SCOUT_TURSO_TOKEN` | - | スカウト用の DB | つながらない | `src/config.rs` |
+| `SCOUT_ADMIN_TOKEN` | - | スカウトの管理の口の鍵 (`x-admin-token`) | 口は 403 | `src/scout/mod.rs` |
+| `SCOUT_CREDENTIALS_KEY` | - | スカウトの認証情報を暗号化する鍵 (32 バイトを base64) | 認証情報の保存と読み出しが 503 | `src/scout/mod.rs` |
+| `INDEED_DB_PATH` | `data/indeed_insights.db` | Indeed の採用市場のデータ | 既定 | `src/config.rs` |
+| `INDEED_PUBLIC` | OFF | `on`・`1`・`true` で、顧客向けのレポートの口を開く | 閉じる | `src/indeed/mod.rs` |
+| `INDEED_CONTACT` | - | レポートに出す問い合わせ先 (URL か `mailto:`) | 出さない | `src/handlers/indeed/report.rs` |
+| `SALES_KPI_HUBSPOT_DIRECT` | OFF | `1`・`true` で、営業KPI が HubSpot を直接読む | シートを読む | `src/handlers/sales_kpi/hubspot_direct.rs` |
+| `PDF_CHROMIUM_PATH`・`PDF_NODE_PATH`・`PDF_PLAYWRIGHT_MODULE` | 画像の中の場所・`node`・`node_modules/playwright-core` | PDF を作るブラウザ・Node・部品の場所 | 既定 | `src/handlers/competitor_pdf.rs` |
+
+試験・手元の確かめだけで使うもの: `GOOGLE_OIDC_DISCOVERY_URL_DEBUG` (debug ビルドだけ)・`REPORT_FIXED_TIMESTAMP`・`SALES_KPI_FIXTURE_DIR`・`SALES_KPI_FIXTURE_TODAY`・`UPDATE_MAIL_HISTORY_FIXTURE`。
+
+### 架電の点 (既定 OFF、2026-12-30、`src/crm/call_rank.rs`)
+
+架電一覧の「つながりやすさ順」に使う点 (業種 × 曜日 × 時間帯の接触率) を、起動時と毎朝に作り直す。点はプロセス内だけに持ち、保存しない。HubSpot と監査 DB を読むだけ。変更後は再起動。範囲の外・読めない値は既定を使う。
+
+| 変数 | デフォルト | 用途 |
+|------|----------|------|
+| `CALL_RANK_ENABLED` | 未設定 (OFF) | `1` のときだけ点を作る。それ以外は点を作らず、点順を選ぶと 503 `score_not_ready` (HubSpot を読む前に断る) |
+| `CALL_RANK_LOOKBACK_DAYS` | `90` | さかのぼる日数。1〜366 |
+| `CALL_RANK_MIN_COUNT` | `20` | 枠の件数がこれ未満なら、広い枠の率に寄せる。1 以上 |
+| `CALL_RANK_PRIOR_WEIGHT` | `20` | 寄せる強さ (件数換算)。0 以上 |
+| `CALL_RANK_SLOT_HOURS` | `1` | 時間帯の枠の長さ (時間)。1〜12 |
+| `CALL_RANK_INDUSTRY_PROPERTY` | `gyoukai` | 業種を読む取引の項目 (英数字と `_` だけ) |
+| `CALL_RANK_WINDOW` | `200` | 点順に並べるときに読む件数。1〜200 |
+| `CALL_RANK_REBUILD_HOUR_JST` | `7` | 作り直す時刻 (日本時間の時)。0〜23 |
+| `CALL_RANK_SETTLE_DAYS` | `2` | 判定が済んでいないとみなして外す日数。0〜30 |
+
+### 朝の知らせの宛先 (ADR-050 の追記、`src/handlers/job_copy_live/notice_dm.rs`)
+
+| 変数 | デフォルト | 用途 | 未設定時影響 |
+|------|----------|------|-------------|
+| `NOTICE_DM_RECIPIENTS` | - | オーナーに加えて送る人。`メール:役割` をカンマで並べる (例 `a@example.com:cs,b@example.com:manager`)。`cs` は自分が担当の案件だけ、`manager` は全員分。宛先 1 人につき 1 通。`CONSULTING_TESTER_EMAILS` に無い人・HubSpot の担当が 1 つに決まらない人には送らず、オーナーの知らせに 1 行出す。**1 つでも書き方が違えば、宛先を 0 人にしてオーナーだけに送る**。変更後は再起動 | オーナー 1 人だけ |
+| `NOTICE_DM_DRY_RUN_RECIPIENTS` | - | `1` で試し。宛先には送らず、だれに何件届くかだけをオーナーの知らせに入れる (取引名は出さない)。**空・`0` のときだけ本当に送る**。`true`・`on` などほかの値は、宛先を 0 人にしてオーナーに知らせる | 宛先に送る |
+| `NOTICE_DM_FLOW_SECTION` | 出す | `0` で、朝の知らせの「やること」の欄だけ止める。欄が出るのは `FLOW_ENABLED=1` のときだけ | 出す |
+| `NOTICE_DM_FLOW_MAX_ROWS` | `30` | 1 通に並べる行数。残りは件数だけ。0・数でない値は既定 | 既定 |
+
+### リクロジの毎朝の数を夜の機械で動かす設定 (2026-12-30)
+
+`RIKUROZI_OPS_DB_PATH`・`RIKUROZI_OPS_SHEET_COPY`・`RIKUROZI_OPS_SHEET_REAL`・`RIKUROZI_OPS_SHEET_ID_MIN_LEN`・`RIKUROZI_OPS_ALLOW_REAL_SHEET` の 5 つ。道具 (`src/bin/rikurozi_ops.rs`) が読む。`RIKUROZI_OPS_DB_PATH` だけは、アプリの目標の案と 1on1 の材料も読む (読むだけ。無ければ「材料が無い」と出し、数を推測しない)。意味と手順は [`rikurozi_ops/night-machine.md`](rikurozi_ops/night-machine.md) 2 章。
+
 ## 流れの見張り役 (ADR-051)
+
+どれも既定では、HubSpot への書き込み・会議の作成・投稿・AI の呼び出しをしない。変更後は再起動。
+
+### 土台
 
 | 変数 | デフォルト | 用途 | 未設定時影響 | 参照 |
 |------|----------|------|-------------|------|
-| `FLOW_ENABLED` | - | `1` で、流れの見張り役が HubSpot を読み (読むだけ)、つなぎ目の「やること」を作る (ADR-051)。周回の間隔は決まりの表の `cadence_minutes` (既定 15 分)。監査 DB があれば決まりの表と「済み」の印を読み書きする。変更後は再起動 | **HubSpot を 1 回も読まない**。`GET /api/flow/tasks` は `enabled: false` | `src/flow/worker.rs` |
+| `FLOW_ENABLED` | - | `1` で、流れの見張り役が HubSpot を読み (読むだけ)、つなぎ目の「やること」を作る。周回の間隔は決まりの表の `cadence_minutes` (既定 15 分)。監査 DB があれば決まりの表と「済み」の印を読み書きする | **HubSpot を 1 回も読まない**。`GET /api/flow/tasks` は `enabled: false`。下のスイッチも、「やること」が無いので使う所が無い | `src/flow/worker.rs` |
 | `FLOW_FALLBACK_EMAIL` | - | 担当が決まらない行の行き先のメール。決まりの表の `fallback_email` より先に使う | 決まりの表の値 (空なら行き先なしで「担当がいない」と出す) | `src/flow/worker.rs` |
+
+### 書く・送る・AI のスイッチ (`src/flow/drafts/switch.rs`)
+
+値は `off` / `button` / `auto`。`button` は人が押したときだけ、`auto` は周回も動かす。**未設定・空・知らない値・その変数で開けられない値は `off`** (`1`・`on`・`true` も `off`)。`off` でも、書く値・送る文は画面で見られる。
+
+| 変数 | 開けられる値 | on にすると | on に要るもの | 参照 |
+|------|------------|-----------|-------------|------|
+| `FLOW_WRITE_YOMI` | `button` | 商談メモから出した案 (ヨミのステージ・次回アクション日) を取引に書くボタン | `CRM_WRITES_ENABLED` | `src/flow/drafts/meeting_followup.rs` |
+| `FLOW_WRITE_STAGES` | `button` | 「商談実施処理」「商談未実施処理」へ移すボタンと、次回架電日を書くボタン。未実施は記録から決めず、人が分かったときだけ押す | `CRM_WRITES_ENABLED` | `src/flow/drafts/bpo_outcome.rs` |
+| `FLOW_WRITE_REPORT_DRAFT` | `button` | 定期 MTG の報告書の下書きを取引に保存するボタン | `CRM_WRITES_ENABLED` | `src/flow/drafts/regular_report.rs` |
+| `FLOW_ZOOM_CREATE` | `button` | アポの引き継ぎで Zoom の会議を作るボタン | `ZOOM_ACCOUNT_ID`・`ZOOM_CLIENT_ID`・`ZOOM_CLIENT_SECRET` と、Zoom のアプリに会議を作る・予定を読む権限 | `src/flow/drafts/apo_handover.rs` |
+| `FLOW_ZOOM_CREATE_FIRST_MTG` | `button` | 初回 MTG の Zoom の会議を作るボタン | `FLOW_ZOOM_CREATE` と同じ | `src/flow/drafts/first_meeting.rs` |
+| `FLOW_MAEKAKU_SLACK` | `button`・`auto` | 前日確認のまとめの投稿 | `FLOW_ENABLED=1`・監査 DB・Bot のトークン・投稿先のチャンネル (Bot を入れておく)。`auto` で、営業日の朝に 1 日 1 通送る (時刻は設定 `maekaku.slack_time`、既定 08:00) | `src/flow/drafts/premeeting.rs` |
+| `FLOW_MAEKAKU_AI` | `auto` (`button` では呼ばない) | 前日確認の判定に MiniMax を使う。呼ぶのは、人が下書きを開いたときと、`FLOW_MAEKAKU_SLACK=auto` の朝のまとめを作るとき | `MINIMAX_API_KEY` | `src/flow/drafts/premeeting.rs` |
+| `FLOW_MEETING_PREP_AI` | `button`・`auto` | 商談の下調べの 1 枚に MiniMax を使い、会社のサイトも読む | `MINIMAX_API_KEY` | `src/flow/drafts/meeting_prep.rs` |
+| `FLOW_ONE_ON_ONE_AI` | `auto` (`button` では呼ばない) | 1on1 の材料に MiniMax のまとめを足す | `MINIMAX_API_KEY` | `src/flow/drafts/one_on_one.rs` |
+| `FLOW_WRITE_OWNER` | なし (何を書いても `off`) | 取引の担当は書かない。案を見せるだけで、人が HubSpot で直す | - | `src/flow/drafts/apo_handover.rs` |
+| `FLOW_WRITE_TARGETS` | なし (何を書いても `off`) | 目標の表には書かない。案をファイルで渡すだけ | - | `src/flow/drafts/targets.rs` |
+
+### 補助の値
+
+| 変数 | デフォルト | 用途 | 未設定時影響 | 参照 |
+|------|----------|------|-------------|------|
+| `FLOW_MAEKAKU_SLACK_CHANNEL` | - | 前日確認のまとめの投稿先のチャンネル ID。設定 `maekaku.slack_channel` があればそちらを使う | 投稿先なし (画面に注意を出す) | `src/flow/drafts/premeeting.rs` |
+| `FLOW_MAEKAKU_SLACK_TOKEN` | `TALK_REVIEW_SLACK_BOT_TOKEN` | 前日確認のまとめを投稿する Bot のトークン | 既定。どちらも無ければ送らない | `src/flow/drafts/premeeting_morning.rs` |
+| `CLOUDSIGN_CLIENT_ID` | - | 返った申込書を CloudSign から読む鍵 (読むだけ) | 申込書を読まない。画面に「設定が無い」と出す | `src/flow/order/cloudsign.rs` |
+| `CLOUDSIGN_ENV` | `production` | `production` か `sandbox`。ほかの値ではつながらない | 既定 | `src/flow/order/cloudsign.rs` |
+| `FLOW_PAYMENTS_SHEET_ID` | - | 入金の記録のシートの ID (読むだけ) | 「入金を確かめられない」と出す | `src/flow/order/source.rs` |
+| `FLOW_MAEKAKU_MODEL` | `CALL_REVIEW_MODEL`、無ければトークの振り返りの既定 | 前日確認の判定のモデル。接続先は `MINIMAX_BASE_URL` | 既定 | `src/flow/drafts/premeeting.rs` |
+| `FLOW_LIST_INTAKE_MAX_BYTES` | `31457280` (30 MB) | 受け取るリストのファイルの上限 (バイト)。0・数でない値は既定。口の全体の上限は 32 MB | 既定 | `src/flow/list_intake.rs` |
+| `FLOW_LIST_INTAKE_MAX_ROWS` | `50000` | 受け取るリストの行数の上限。0・数でない値は既定 | 既定 | `src/flow/list_intake.rs` |
+| `FLOW_LIST_INTAKE_ASSIGN` | - | 配る案の設定の JSON。`fs_assignees`・`bpo_assignees` (担当のメールか名前の配列)・`bpo_share_percent` (0〜100。省略すると担当全員の件数を均等にする)・`rules` (配る基準の配列。`industries`・`regions`・`employees_min`・`employees_max`・`team` (`fs` / `bpo`)・`assignees`。上から見て最初に当たったものを使い、条件の無い基準は誤りとして扱う)。人の名前が入るので、値はリポジトリに書かない | 担当なしで件数だけ。読めない JSON なら 500 で断る | `src/flow/list_intake.rs` |
+
+文面・件数・しきい値は環境変数ではなく、管理者が画面で変える設定 (監査 Turso の `flow_settings`) に置く。一覧は `GET /api/flow/draft-settings`。
+
+### 土台の止まりの見張り (`src/flow/watch.rs`・`heartbeat.rs`)
+
+止まっている背景の処理・毎朝の回・GAS・GitHub Actions を、朝の知らせ (オーナー) に出す。読むだけ。
+
+| 変数 | デフォルト | 用途 | 未設定時影響 |
+|------|----------|------|-------------|
+| `FLOW_GITHUB_READ_TOKEN` | - | GitHub を読むだけのトークン (Actions と Contents の読み取り)。朝の知らせの前と、管理者が画面を開いたときに、ワークフローの定期の設定・最後の実行・その月の実行時間と、本番に出ている版を読む | GitHub は「設定が無くて見張れていない」 |
+| `FLOW_WATCH_GITHUB_REPOS` | - | 見張るリポジトリ (`持ち主/名前` をカンマ区切り) | トークンがあっても見張らない |
+| `FLOW_WATCH_EXPECTED_OFF` | - | 止めてあると分かっているもの。`名前=2026-12-20 理由` をカンマ区切り。名前はワークフローの `ファイル名` か `持ち主/名前:ファイル名`、心拍の名前、`mac`。知らせに出さず、画面では別の表に出す | schedule をコメントにしたもの・GitHub の画面で止めたもの以外は全部見張る |
+| `FLOW_WATCH_GITHUB_GRACE_HOURS` | `12` | 動くはずの時刻からこの時間が過ぎても動いていなければ止まっている | 既定 |
+| `FLOW_WATCH_GITHUB_DISPATCHED` | - | 定期でなく別の所から起動されるワークフロー。`ファイル名:時間` か `ファイル名:時間:平日` をカンマ区切り | 定期のものだけを見張る |
+| `FLOW_WATCH_DEPLOY_HOURS` | `24` | main に次の版が入ってからこの時間が過ぎても本番が古い版のままなら知らせる (直らなければ 7 日ごと) | 既定 |
+| `FLOW_WATCH_ACTIONS_MINUTES_ALERT` | `1400` | その月の実行時間 (分) がこれを超えたら知らせる | 既定 |
+| `FLOW_WATCH_GITHUB_MAX_CALLS` | `150` | 1 回の読み取りで GitHub を呼ぶ回数の上限 | 既定 |
+| `FLOW_WATCH_GITHUB_API` | GitHub の公開の API | 接続先。試験の差し替え用で、本番では入れない | 既定 |
+| `FLOW_WATCH_MAC_SHEET_ID`・`FLOW_WATCH_MAC_RANGE` | - | 毎朝の回の貼り付け先のシートと、最後に貼った時刻のセル (`タブ名!B1`)。結果はオーナーにだけ出す | 毎朝の回は見張らない |
+| `FLOW_WATCH_MAC_MAX_HOURS` | `26` | 最後に貼った時刻がこれ (時間) より古ければ止まっている | 既定 |
+| `FLOW_HEARTBEAT_TOKEN` | - | 心拍の口 `POST /api/flow/heartbeat` の鍵 | 口は 404 |
+| `FLOW_WATCH_HEARTBEAT_NAMES` | - | 受け付ける心拍の名前 (カンマ区切り)。`名前:時間` か `名前:時間:平日` でその時間を超えたら止まっている (既定 26 時間、1〜744) | 心拍を全部断る |
+
+### on にする順 (案)
+
+段 1 → 2 → 3 の順。1 行ずつ入れて再起動し、「確かめること」を見てから次へ進む。段 4 (AI) は、再開が決まるまで入れない。
+
+**共通の戻し方**: 値を外して再起動する。監査 DB の表は残っても害は無い。HubSpot に書いた値・作った会議・送った知らせは、設定を外しても戻らない。
+
+#### 段 1: 読むだけ
+
+HubSpot・シート・CloudSign・GitHub を読むだけ。この段で新しく送る先は無い。ただし朝の知らせ (2-1) がもう動いていれば、オーナーの知らせに「やること」と見張りの結果が増える。
+
+| 順 | 入れる設定 | 入れる前に確かめること | 入れた後に確かめること | 戻し方 |
+|---|-----------|--------------------|--------------------|-------|
+| 1-1 | `FLOW_ENABLED=1`・`FLOW_FALLBACK_EMAIL` | 本番の `/health` の版が、入れたい main と同じ。監査 DB と CRM の HubSpot の鍵がある。段 2〜4 の設定が入っていない (AI の設定が残っていると、下書きを開いた時点で AI が動く)。見る人が `CONSULTING_TESTER_EMAILS` に入っている (管理者は要らない) | 数分待って `/app/flow` の「○時点」が出る。管理者の `GET /api/flow/rules` の `stored` が `false` (`true` なら、前に保存した表が使われていて新しい行や欄が効かない)。画面の注意に、項目が無い・ステージが無い、が出ていない。担当ごとの架電の件数は、初めは「まだ数えていません」と出て、数え終わった次の周回から出る | 共通。「やること」が消える |
+| 1-2 | (設定なし。管理画面の担当の対応表) | 1-1 が動いている | 役割とユニットの所属を人が確かめて保存する。「担当が決まっていない」の行が減る。ユニット長を確かめると 1on1 の行が出る | 画面で確かめを外す |
+| 1-3 | `CALL_RANK_ENABLED=1` | 接触の判定がたまっている | 次の朝、架電一覧の「つながりやすさ順」を選んで並ぶ | 共通。点順を選ぶと「使えない」と出る |
+| 1-4 | `FLOW_LIST_INTAKE_ASSIGN` | 担当の一覧を決める。JSON の形を手元で確かめる | `/app/list-intake` に見本のファイルを入れ、配る案に担当が入る | 共通。担当なしの件数だけになる |
+| 1-5 | `CLOUDSIGN_CLIENT_ID` | 鍵を用意する | 締結済みの数件で、読んだプラン・金額・開始日が書類と同じ。プランの書き方が違えば、設定「1 次チェックの照合」に対応を入れる | 共通。「読む鍵が無い」と出る |
+| 1-6 | `FLOW_PAYMENTS_SHEET_ID` | 入金のシートを、`GOOGLE_SA_KEY_B64` のサービスアカウントに閲覧で共有する | 期日を過ぎた請求の数件が、シートと同じ | 共通。「確かめられない」と出る |
+| 1-7 | `FLOW_GITHUB_READ_TOKEN`・`FLOW_WATCH_*`・`FLOW_HEARTBEAT_TOKEN` | 読むだけのトークンを作る。止めてあるものを `FLOW_WATCH_EXPECTED_OFF` に書く。心拍は、送る側 (GAS) にも同じ鍵を入れる | `/app/flow` の見張りの表 (管理者だけ) に、止まっているものと止めてあるものが分かれて出る | 共通。「設定が無くて見張れていない」と出る |
+
+#### 段 2: 知らせ
+
+社員の Slack に届く。顧客・応募者に送る設定は無い。
+
+| 順 | 入れる設定 | 入れる前に確かめること | 入れた後に確かめること | 戻し方 |
+|---|-----------|--------------------|--------------------|-------|
+| 2-1 | `NOTICE_DM_ENABLED=1`・`NOTICE_DM_OWNER_EMAIL` | もう入っていないかを見る (入っていれば、1-1 を入れた時点で「やること」の欄が増える)。Slack の Bot・宛先の表・`GOOGLE_SA_KEY_B64` (§1 の 15e〜15h) | 次の平日の朝、オーナーに 1 通だけ届く。件数が `/app/flow` と合う | 共通。欄だけ止めるなら `NOTICE_DM_FLOW_SECTION=0` |
+| 2-2 | `NOTICE_DM_RECIPIENTS` と `NOTICE_DM_DRY_RUN_RECIPIENTS=1` を同時に | 全員が `CONSULTING_TESTER_EMAILS` に入っている。役割の書き方 (`cs` / `manager`) | オーナーの 1 通に、だれに何件届くかが出る。書き方の誤りの行が無い | 共通 |
+| 2-3 | `NOTICE_DM_DRY_RUN_RECIPIENTS` を外す | 2-2 の件数と人が合っている | 次の平日の朝、本人に自分の分だけが届く | `NOTICE_DM_DRY_RUN_RECIPIENTS=1` に戻す。止めるなら `NOTICE_DM_RECIPIENTS` も外す |
+| 2-4 | `FLOW_MAEKAKU_SLACK=auto`・`FLOW_MAEKAKU_SLACK_CHANNEL` | **先に、別の仕組みで動いている前日確認の知らせを止める** (止めないと 2 通届く)。Bot をチャンネルに入れる。画面でまとめの文を読む | 次の営業日の朝、チャンネルに 1 通だけ届く | 共通。前の仕組みを動かし直す |
+
+#### 段 3: 書き込みと会議の作成
+
+「やること」のボタンは、どれも人が押したときだけ動く。
+
+**だれが書けるか**: 管理者は全部の取引に書ける。管理者でない人は、HubSpot の「取引担当者」が本人の取引だけ。**コンサル担当 (`consultant`) になっているだけでは書けず**、「担当ではないため保存できません」で断られる。取引担当者が営業の人のままの取引では、報告書の下書き (3-2) と週 1 の見直し (3-4) を CS の人が保存できない。管理者で試すと通ってしまうので、必ず管理者でない、使う本人で試す。
+
+| 順 | 入れる設定 | 入れる前に確かめること | 入れた後に確かめること | 戻し方 |
+|---|-----------|--------------------|--------------------|-------|
+| 3-1 | `CRM_WRITE_DEAL_ALLOWLIST` に試しの取引 1 件 (`CRM_WRITES_ENABLED` が既に `1` なら要らない) | `CRM_WRITES_ENABLED` の今の値。`1` なら、3-2 を入れた時点で、上の「だれが書けるか」の取引の全部に書ける (応募の保存なども、もう開いている)。HubSpot の鍵に取引の書き込みの権限がある | 3-2 で使う | 共通 |
+| 3-2 | `FLOW_WRITE_YOMI=button`・`FLOW_WRITE_STAGES=button`・`FLOW_WRITE_REPORT_DRAFT=button` を 1 つずつ | 画面の「書くはずの値」を、HubSpot の今の値と数件見比べる。使う本人が、試しの取引の HubSpot の取引担当者かを見る | 管理者でない、使う本人が 1 回押す。HubSpot の変更履歴に 1 回だけ残り、HR_HR の操作の記録 (`crm_write`) に押した人が残る。断られたら、その人が使う取引の取引担当者を確かめ、次へ進まない | 共通。書いた値は、HubSpot の変更履歴を見て人が戻す |
+| 3-3 | `CRM_WRITES_ENABLED=1` | 3-2 の試しが合っている。**一緒に開くもの**を使う人に伝えてある: CRM の画面の取引の保存、応募の保存 (担当で絞らず、CRM を使える人はだれでも一次対応の応募に保存できる。許可リストでは開かないので、ここで初めて開く)、案件管理の初回 MTG の目標と契約の欄の保存 (ステージの移動を含む) | 管理者でない人が、取引担当者が本人の取引には書け、ほかの人の取引では断られる。応募を 1 件保存できる | 共通。一緒に開いたものも全部止まる |
+| 3-4 | `WEEKLY_REVIEW_WRITES_ENABLED=1` | 3-3 が入っている。使う本人が HubSpot の取引担当者になっている案件があるかを見る | 管理者でない、使う本人が 1 件保存し、HubSpot の次のアクションに入る | 共通。「まだ保存されません」と出る |
+| 3-5 | `FLOW_ZOOM_CREATE=button` | Zoom のアプリに、会議を作る・予定を読む権限を足す | 試しに 1 件作り、日時・ホストが合い、もう一度押しても 2 つできない | 共通。作った会議は Zoom で消す |
+| 3-6 | `FLOW_ZOOM_CREATE_FIRST_MTG=button` | 3-5 が合っている | 同じ | 同じ |
+
+#### 段 4: AI (再開が決まるまで入れない)
+
+| 順 | 入れる設定 | 入れる前に確かめること | 入れた後に確かめること | 戻し方 |
+|---|-----------|--------------------|--------------------|-------|
+| 4-1 | `FLOW_MEETING_PREP_AI=button`・`FLOW_MAEKAKU_AI=auto`・`FLOW_ONE_ON_ONE_AI=auto` を 1 つずつ | MiniMax の再開が決まっている。`MINIMAX_API_KEY` と枠の残り | 数件を元の文字起こしと読み比べ、引用が合う | 共通。材料だけを出す |
+
+`FLOW_WRITE_OWNER`・`FLOW_WRITE_TARGETS` は、何を入れても動かない。
