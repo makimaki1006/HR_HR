@@ -283,7 +283,8 @@ fn time_warning(raw: &str, minutes: Option<i64>) -> Option<String> {
     }
 }
 
-/// 資料 (メールの本文) にある Zoom の参加 URL の全部 (出てきた順)。推測で埋めない
+/// 資料 (メールの本文) にある Zoom の参加 URL の全部 (出てきた順)。推測で埋めない。
+/// URL のすぐ後ろに続く記号と全角の字 (`:`・`*`・「パスコード」など) は URL に入れない
 fn zoom_join_urls(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut rest = text;
@@ -291,17 +292,43 @@ fn zoom_join_urls(text: &str) -> Vec<String> {
         let tail = &rest[i..];
         let end = tail
             .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '、' | '。')
+                !c.is_ascii_graphic()
+                    || matches!(
+                        c,
+                        '"' | '\''
+                            | '<'
+                            | '>'
+                            | '('
+                            | ')'
+                            | '['
+                            | ']'
+                            | '{'
+                            | '}'
+                            | '*'
+                            | '|'
+                            | '\\'
+                            | '^'
+                            | '`'
+                    )
             })
             .unwrap_or(tail.len());
         let cand = tail[..end].replace("&amp;", "&");
-        let after = &cand["https://".len()..];
+        // html の本文では、URL の後ろの空白や括弧が実体参照で続くことがある
+        let stop = ["&nbsp;", "&#", "&lt;", "&gt;", "&quot;"]
+            .iter()
+            .filter_map(|e| cand.find(e))
+            .min()
+            .unwrap_or(cand.len());
+        let after = &cand["https://".len()..stop.max("https://".len())];
         let (host, path) = after.split_once('/').unwrap_or((after, ""));
         let host = host.to_ascii_lowercase();
         if (host == "zoom.us" || host.ends_with(".zoom.us"))
             && (path.starts_with("j/") || path.starts_with("my/"))
         {
-            out.push(cand.trim_end_matches(['.', ',', ';']).to_string());
+            // 参加 URL の番号とパスコードに `:` は入らない
+            let path = path.split(':').next().unwrap_or("");
+            let path = path.trim_end_matches(['.', ',', ';', '!', '?', '&']);
+            out.push(format!("https://{host}/{path}"));
         }
         rest = &tail[end..];
     }
@@ -378,8 +405,9 @@ pub(super) async fn read_meeting_urls(
                 r.id.clone(),
                 format!(
                     "{}\n{}",
-                    text_of(p, "hs_email_text"),
-                    text_of(p, "hs_email_html")
+                    // 同じ会議は先に見つけた方を使う。html のリンク先は、後ろに文字がくっつかない
+                    text_of(p, "hs_email_html"),
+                    text_of(p, "hs_email_text")
                 ),
             )
         })
@@ -1877,6 +1905,60 @@ mod tests {
         assert_eq!(
             meeting_key("https://a.zoom.us/j/1?pwd=x"),
             meeting_key("https://a.zoom.us/j/1/")
+        );
+    }
+
+    #[test]
+    fn 会議のurlの後ろに続く記号と全角の字は落とす() {
+        let url = "https://example.zoom.us/j/1234567890?pwd=aB3-x_y.1";
+        for after in [
+            ":",
+            "*",
+            "*:",
+            ":*",
+            "：",
+            "：123456",
+            "パスコード: 123456",
+            ":ミーティング ID",
+            "　",
+            "」",
+            "）",
+            "]",
+            ".",
+            "&nbsp;",
+            "&lt;",
+            "&#12288;",
+        ] {
+            assert_eq!(
+                zoom_join_urls(&format!("参加 URL: *{url}{after}")),
+                vec![url],
+                "{after}"
+            );
+        }
+        // 短い形・途中の `&amp;` は変えない
+        assert_eq!(
+            zoom_join_urls("https://example.zoom.us/j/1?pwd=a&amp;am=1*"),
+            vec!["https://example.zoom.us/j/1?pwd=a&am=1"]
+        );
+    }
+
+    /// 文字の側のパスコードが途中で切れていても、html のリンク先を使う
+    #[tokio::test]
+    async fn 同じ会議のurlはhtmlの側を先に使う() {
+        let mut w = world(&[]);
+        let mut mail = email(
+            "701",
+            "2026-12-14T02:00:00.000Z",
+            "参加 URL: https://example.zoom.us/j/1234567890?pwd=ab",
+        );
+        mail["properties"]["hs_email_html"] =
+            json!("<a href=\"https://example.zoom.us/j/1234567890?pwd=abcd.1\">参加</a>");
+        w.emails = vec![mail];
+        let d = &build_with(w).await[1];
+        let body = d.body_text.as_ref().unwrap();
+        assert!(
+            body.contains("参加 URL: https://example.zoom.us/j/1234567890?pwd=abcd.1\n"),
+            "{body}"
         );
     }
 

@@ -381,6 +381,8 @@ pub struct DealFacts {
     pub listings: Vec<ListingFacts>,
     /// 応募 ID → 数える日。`None` は「応募日が読めなかった」。
     pub applications: BTreeMap<String, Option<NaiveDate>>,
+    /// 取引で値が入っていない項目（読めなかったのとは区別する）。
+    pub blank: BTreeSet<&'static str>,
     /// 読めなかった範囲（人に見せる文）。空なら全部読めた。
     pub unread: Vec<String>,
 }
@@ -389,6 +391,15 @@ impl DealFacts {
     /// 求人票も応募も全部読めたか。
     pub fn complete(&self) -> bool {
         self.unread.is_empty()
+    }
+
+    /// 取引の項目の値が無いときに出す文。空なのか、値はあるが読めないのかを分ける。
+    pub fn missing_text(&self, property: &str) -> &'static str {
+        if self.blank.contains(property) {
+            "入っていません"
+        } else {
+            "読めませんでした"
+        }
     }
 
     /// 求人票の数。
@@ -749,6 +760,11 @@ pub async fn read(ctx: &DraftCtx, deal_id: &str) -> Result<DealFacts, DraftError
         saved_report: value(&deal, "teiki_mtg_houkoku_data").map(str::to_owned),
         listings: Vec::new(),
         applications: BTreeMap::new(),
+        blank: DEAL_PROPS
+            .iter()
+            .copied()
+            .filter(|key| value(&deal, key).is_none())
+            .collect(),
         unread: Vec::new(),
     };
 
@@ -987,6 +1003,7 @@ mod tests {
                 .iter()
                 .map(|(id, d)| (id.to_string(), d.map(day_of)))
                 .collect(),
+            blank: BTreeSet::new(),
             unread: Vec::new(),
         }
     }
