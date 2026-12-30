@@ -20,6 +20,8 @@ pub const PREFIX: &str = "record:";
 pub const FIRST_MTG_DATE: &str = "first_mtg_date";
 /// 掲載前の確認をした日 (取引 + 求人ごと、`YYYY-MM-DD`)
 pub const PREPUBLISH_OK: &str = "prepublish_ok";
+/// 申込書を送った日 (取引に 1 つ、`YYYY-MM-DD`)。送り直したら上書きする。J10c (返事の確かめ) の日の元
+pub const ORDER_SENT: &str = "order_sent";
 
 /// 初回 MTG の開始日時 (取引に 1 つ、日本時間の `YYYY-MM-DDTHH:MM`)。会議と案内の文を作るもと。
 /// [`FIRST_MTG_DATE`] を入れると案内の「やること」が消えるので、日時だけを先に持てるように分けてある (D100)
@@ -67,6 +69,11 @@ const KINDS: &[RecordKind] = &[
                 .is_some_and(|a| a.approved_on <= today.format("%Y-%m-%d").to_string())
         },
         message: "承認した人（50 字まで）・承認した日（今日まで）・理由（500 字まで）を全部入れてください",
+    },
+    RecordKind {
+        kind: ORDER_SENT,
+        per_listing: false,
+        check: is_date,
     },
 ];
 
@@ -330,5 +337,27 @@ pub fn attach(records: &mut [FlowRecord], values: &[FlowRecordValue], complete: 
                 *slot = v.value.clone();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod order_sent_tests {
+    use super::*;
+
+    #[test]
+    fn 申込書を送った日は取引に1つの日付() {
+        let k = validate("900", ORDER_SENT, "", "2026-12-11").expect("入る");
+        assert!(!k.per_listing);
+        assert!(is_record_property(&format!("{PREFIX}{ORDER_SENT}")));
+        // 取り消し (空) も入る
+        assert!(validate("900", ORDER_SENT, "", "").is_ok());
+        assert!(matches!(
+            validate("900", ORDER_SENT, "", "12/11"),
+            Err(SaveError::Invalid(_))
+        ));
+        assert!(matches!(
+            validate("900", ORDER_SENT, "77", "2026-12-11"),
+            Err(SaveError::Invalid(_))
+        ));
     }
 }

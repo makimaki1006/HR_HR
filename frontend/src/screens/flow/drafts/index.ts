@@ -24,6 +24,7 @@ export const draftViews: Record<string, View> = {
   // 2-5 商談の後のヨミ・次の期限・フォローの文
 
   // 2-6 申込書の準備
+  order_prep: view(() => import("./OrderSent")),
 
   // 2-7 引き継ぎ
 
@@ -68,4 +69,7 @@ export const draftViews: Record<string, View> = {
   // 5-6 リストの受け取り
 
   // 5-7 応募者への連絡
+
+  // 6-5 受注の抜け
+  order_reply_check: view(() => import("./OrderSent")),
 };
