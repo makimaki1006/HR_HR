@@ -431,6 +431,11 @@ pub struct CallQueueItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub extra: Option<Vec<QueueExtraValue>>,
+    /// つながりやすさの点 (`sort=contact_score_desc` のときだけ付く。`call_rank.rs`)。
+    /// 点と一緒に、枠の件数と寄せた先の件数を返す
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub contact_score: Option<super::call_rank::ContactScore>,
 }
 
 /// 行に添える項目 1 つ分の値
@@ -501,7 +506,8 @@ pub struct CallQueueResponse {
     /// 複数の段階にまたがる並びでは、先頭ページでだけ残りの段階を数えて全体を出す。
     /// 2 ページ目以降と、数えられなかったときは null
     pub total: Option<u32>,
-    /// HubSpot Search の 1 万件上限に達して、これより先を取れないとき true
+    /// HubSpot Search の 1 万件上限に達して、これより先を取れないとき true。
+    /// 点順 (`sort=contact_score_desc`) では、読む枠 (`CALL_RANK_WINDOW` 件) で止まり、枠の外に続きがあるときも true
     pub truncated: bool,
     pub scope: CallQueueScope,
     pub partial: CallQueuePartial,
@@ -569,6 +575,8 @@ enum SortKey {
     LastCallDesc,
     Property,
     CreatedDesc,
+    /// つながりやすさの点の高い順 (`call_rank.rs`。HubSpot では並べられないので、既定の並びで枠を読んで並べ替える)
+    ContactScore,
 }
 
 impl SortKey {
@@ -580,6 +588,7 @@ impl SortKey {
             "next_call_desc" => SortKey::NextCallDesc,
             "last_call_asc" => SortKey::LastCallAsc,
             "last_call_desc" => SortKey::LastCallDesc,
+            "contact_score_desc" => SortKey::ContactScore,
             custom if custom_sort(custom).is_some() => SortKey::Property,
             _ => return None,
         })
@@ -593,6 +602,7 @@ impl SortKey {
             SortKey::LastCallDesc => "last_call_desc",
             SortKey::Property => "property",
             SortKey::CreatedDesc => "created_desc",
+            SortKey::ContactScore => "contact_score_desc",
         }
     }
 }
@@ -1134,7 +1144,7 @@ fn phases(sort: SortKey, due: Due, last_range: bool) -> Vec<Phase> {
             "hs_object_id",
             false,
         )],
-        (SortKey::Default | SortKey::NextCallAsc, Due::All) => {
+        (SortKey::Default | SortKey::NextCallAsc | SortKey::ContactScore, Due::All) => {
             let mut v = vec![p(Scope::Due, LastCall::Any, "bpo_13", false)];
             v.extend(tail(Scope::NotDueAlways));
             v
@@ -1144,7 +1154,7 @@ fn phases(sort: SortKey, due: Due, last_range: bool) -> Vec<Phase> {
             v.extend(tail(Scope::NotDueAlways));
             v
         }
-        (SortKey::Default | SortKey::NextCallAsc, Due::Today) => {
+        (SortKey::Default | SortKey::NextCallAsc | SortKey::ContactScore, Due::Today) => {
             vec![p(Scope::Due, LastCall::Any, "bpo_13", false)]
         }
         (SortKey::NextCallDesc, Due::Today) => vec![p(Scope::Due, LastCall::Any, "bpo_13", true)],
@@ -1338,7 +1348,18 @@ fn property_search_body(
     params: &Params,
     after: Option<u64>,
 ) -> Value {
-    let mut body = search_body(groups, phase, params.limit, after, params.q.as_deref());
+    search_body_with_limit(groups, phase, params, after, params.limit)
+}
+
+/// [`property_search_body`] の、1 回で読む件数を指定する版 (点順の並びは既定の並びで枠を読む)
+fn search_body_with_limit(
+    groups: Vec<Value>,
+    phase: Phase,
+    params: &Params,
+    after: Option<u64>,
+    limit: u32,
+) -> Value {
+    let mut body = search_body(groups, phase, limit, after, params.q.as_deref());
     if params.sort == SortKey::CreatedDesc {
         body["sorts"] = json!([{ "propertyName":"createdate", "direction":"DESCENDING" }]);
     }
@@ -1768,6 +1789,8 @@ fn build_item_for_scope(
                     .collect(),
             )
         },
+        // 点順の並び (`sort=contact_score_desc`) のときだけ、点を付けてから入れる
+        contact_score: None,
     })
 }
 
@@ -1923,6 +1946,15 @@ async fn prepare(
     }
     // 3) 役割。担当者の指定は誰でも自由 (全員分・担当なし・他人も可)。未指定のときの既定だけ役割で変わる
     let role = rbac::resolve_role(&principal);
+    // つながりやすさの点順は、いまはテスターと管理者だけ (既定の並びは変えない)
+    if params.sort == SortKey::ContactScore
+        && !role.is_admin()
+        && crate::auth::consulting_testers::require(session, state)
+            .await
+            .is_err()
+    {
+        return Err(error_json(StatusCode::FORBIDDEN, "score_sort_not_allowed"));
+    }
     let owner = effective_owner(&params.owner, role);
     let email = principal.email.clone().unwrap_or_default();
     // 4) HubSpot 設定
@@ -2266,6 +2298,15 @@ async fn execute(
     let selected = params.stage_ids();
     let rules = params.selected_rules();
     let ranges = Ranges::of(params);
+    // 点順 (`sort=contact_score_desc`) は HubSpot で並べられないので、既定の並びで枠 (window 件) を読んで、
+    // プロセス内で点を付けて並べ替え、枠の中から 1 ページぶんを切り出す。cursor の「段階」は枠の中の位置になる
+    let score_mode = params.sort == SortKey::ContactScore;
+    let window = super::call_rank::window();
+    let read_limit = if score_mode {
+        window.min(super::call_rank::MAX_SEARCH_LIMIT as usize) as u32
+    } else {
+        params.limit
+    };
     let queue_phases = if params.all_deals {
         vec![Phase {
             scope: Scope::Queue,
@@ -2336,21 +2377,28 @@ async fn execute(
     }
     let (start_phase, start_after) = start;
     // 発行した cursor は必ず存在する段階を指す。段階の数が合わないものは使えない
-    if params.cursor.is_some() && start_phase as usize >= active.len() {
+    // (点順の cursor は枠の中の位置なので、段階の数とは比べない)
+    if params.cursor.is_some() && !score_mode && start_phase as usize >= active.len() {
         return Err(error_json(StatusCode::BAD_REQUEST, "cursor_mismatch"));
     }
 
-    let mut phase_idx = start_phase as usize;
-    let mut after = start_after;
+    // 点順は枠の最初から読む (続きのページも、枠を読み直してから位置で切り出す)
+    let (mut phase_idx, mut after) = if score_mode {
+        (0usize, None)
+    } else {
+        (start_phase as usize, start_after)
+    };
     let mut totals: Vec<u64> = Vec::new();
     let mut visited = 0usize;
     let mut truncated = false;
     let mut next: Option<(u32, Option<u64>)> = None;
     let mut page_deals: Vec<HubSpotRecord> = Vec::new();
+    // 点順の枠は段階をまたいで集めるので、同じ取引が 2 つの段階に出ても 1 回だけ入れる
+    let mut window_seen: HashSet<String> = HashSet::new();
 
     while phase_idx < active.len() {
         let (phase, groups) = &active[phase_idx];
-        let body = property_search_body(groups.clone(), *phase, params, after);
+        let body = search_body_with_limit(groups.clone(), *phase, params, after, read_limit);
         let v = client.search("deals", body).await.map_err(&fail)?;
         let page = parse_search(&v).map_err(&fail)?;
         visited += 1;
@@ -2365,6 +2413,23 @@ async fn execute(
             None => None,
         };
         let got_any = !page.deals.is_empty();
+        if score_mode {
+            // 段階ごとに 1 ページだけ読み、枠が埋まるか段階が尽きるまで続ける
+            for d in page.deals {
+                if window_seen.insert(d.id.clone()) {
+                    page_deals.push(d);
+                }
+            }
+            let has_more = more.is_some() || phase_idx + 1 < active.len();
+            if page_deals.len() >= window {
+                if has_more {
+                    truncated = true;
+                }
+                break;
+            }
+            phase_idx += 1;
+            continue;
+        }
         page_deals = page.deals;
         if let Some(n) = more {
             next = Some((phase_idx as u32, Some(n)));
@@ -2528,6 +2593,33 @@ async fn execute(
         partial.missing_contacts = items.iter().filter(|i| i.contact.is_none()).count() as u32;
         partial.missing_companies = items.iter().filter(|i| i.company.is_none()).count() as u32;
         partial.failed = failed;
+    }
+
+    // 点順: 枠の行に点を付けて並べ替え、cursor の位置から 1 ページぶんを切り出す
+    if score_mode && !items.is_empty() {
+        let offset = start.0 as usize;
+        let ranked = match super::call_rank::rank_items(client, items, now).await {
+            Ok(v) => v,
+            Err(super::call_rank::RankError::NotReady) => {
+                return Err(error_json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "score_not_ready",
+                ))
+            }
+        };
+        let end = offset
+            .saturating_add(params.limit as usize)
+            .min(ranked.len());
+        next = if offset < ranked.len() && end < ranked.len() {
+            Some((end as u32, None))
+        } else {
+            None
+        };
+        items = if offset < ranked.len() {
+            ranked[offset..end].to_vec()
+        } else {
+            Vec::new()
+        };
     }
 
     let total = total_all.map(|n| n.min(u64::from(u32::MAX)) as u32);
@@ -2834,5 +2926,36 @@ mod queue_v2_tests {
         ))
         .unwrap();
         assert_ne!(filter_key(&a, "all", 0), filter_key(&changed, "all", 0));
+    }
+    #[test]
+    fn 点順の並びは既定の並びと同じ段階で読み_条件とcursorを分ける() {
+        let p = parse_params("sort=contact_score_desc").unwrap();
+        assert_eq!(p.sort, SortKey::ContactScore);
+        assert_eq!(p.sort_label(), "contact_score_desc");
+        assert!(p.custom_sort.is_none());
+        // 読む段階は既定の並びと同じ (HubSpot では並べられないため、枠を読んでから並べ替える)
+        assert_eq!(
+            phases(p.sort, p.due, false).len(),
+            phases(SortKey::Default, p.due, false).len()
+        );
+        // 既定の並びとは別の条件・別の cursor になる
+        let d = parse_params("").unwrap();
+        assert_ne!(filter_key(&p, "all", 0), filter_key(&d, "all", 0));
+        assert_ne!(
+            condition_hash(
+                "operator@example.invalid",
+                CrmRole::Admin,
+                &p,
+                &OwnerParam::All,
+                0
+            ),
+            condition_hash(
+                "operator@example.invalid",
+                CrmRole::Admin,
+                &d,
+                &OwnerParam::All,
+                0
+            )
+        );
     }
 }

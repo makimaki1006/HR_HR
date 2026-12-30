@@ -111,6 +111,8 @@ mod tests {
             .expect("CrmMetadataResponse の TS 型を書き出せない");
         crate::crm::call_queue::CallQueueResponse::export_all(&cfg)
             .expect("CallQueueResponse の TS 型を書き出せない");
+        crate::crm::call_rank::ContactScore::export_all(&cfg)
+            .expect("ContactScore の TS 型を書き出せない");
         crate::crm::call_queue::CallQueuePipelinesResponse::export_all(&cfg)
             .expect("CallQueuePipelinesResponse の TS 型を書き出せない");
         crate::crm::call_queue::StageBreakdownResponse::export_all(&cfg)

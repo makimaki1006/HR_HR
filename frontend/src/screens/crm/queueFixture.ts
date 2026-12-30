@@ -68,7 +68,7 @@ function fixtureValue(s: Seed, name: string): string | null {
   }
 }
 
-function toItem(s: Seed, shown: readonly string[] = []): CallQueueItem {
+function toItem(s: Seed, shown: readonly string[] = [], scored = false): CallQueueItem {
   const label = fixturePipeline(pipelineOf(s))?.stages.find(x => x.id === s.stage)?.label ?? null;
   return {
     deal_id: s.id, deal_name: `${s.company} 採用支援`, stage_id: s.stage, stage_label: label,
@@ -79,7 +79,16 @@ function toItem(s: Seed, shown: readonly string[] = []): CallQueueItem {
     phone: s.phone, phone_source: s.phone ? 'contact' : null,
     deep_links: { deal: `https://example.invalid/deal/${s.id}`, contact: null, company: null },
     ...(shown.length > 0 ? { extra: shown.map(property => ({ property, value: fixtureValue(s, property) })) } : {}),
+    ...(scored ? { contact_score: fixtureScore(s) } : {}),
   };
+}
+
+/** 架空の点 (実データではない。点順の並びと行の表示の確認用) */
+function fixtureScore(s: Seed): NonNullable<CallQueueItem['contact_score']> {
+  const n = Number(s.id.slice(2));
+  const dials = 20 + (n % 7) * 10;
+  const contacts = Math.round(dials * ((n % 5) * 0.1 + 0.1));
+  return { rate: contacts / dials, dials, contacts, basis: 'cell', prior_dials: 0, prior_contacts: 0 };
 }
 
 /** 架空の 1 行 (詳細画面の架空データの元) */
@@ -130,6 +139,10 @@ export function fixtureQueuePage(f: QueueFilters, cursor: string | null): CallQu
   const byLastDesc = (a: Seed, b: Seed) => (a.last === b.last ? 0 : a.last === null ? 1 : b.last === null ? -1 : asc(b.last, a.last));
   const sorted = [...rows].sort((a, b) => {
     if (f.sort==='created_desc') return Number(b.id.slice(2))-Number(a.id.slice(2));
+    if (f.sort==='contact_score_desc') {
+      const d = fixtureScore(b).rate - fixtureScore(a).rate;
+      return d !== 0 ? d : Number(a.id.slice(2)) - Number(b.id.slice(2));
+    }
     if (f.target==='all' && f.sort.startsWith('next_call')) return f.sort.endsWith('desc')?asc(b.next ?? '',a.next ?? ''):asc(a.next ?? '',b.next ?? '');
 
     const custom = parsePropertySort(f.sort);
@@ -155,7 +168,7 @@ export function fixtureQueuePage(f: QueueFilters, cursor: string | null): CallQu
   const page = sorted.slice(offset, offset + FIXTURE_PAGE_SIZE);
   const end = offset + FIXTURE_PAGE_SIZE;
   return {
-    items: page.map(x => toItem(x, shown)),
+    items: page.map(x => toItem(x, shown, f.sort === 'contact_score_desc')),
     next_cursor: end < sorted.length ? `fx:${String(end)}` : null,
     total: sorted.length, truncated: false,
     scope: {

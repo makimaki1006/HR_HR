@@ -340,6 +340,25 @@ Cookie は保持して回復後に再試行できる。認証 Cookie を使っ�
 
 Zoom のアプリには Zoom Phone の録音・文字起こしを読むスコープを付ける。値は Render の環境変数に設定する (リポジトリには書かない)。
 
+### 架電の点 (既定 OFF、`src/crm/call_rank.rs`)
+
+架電一覧に「つながりやすさ順」の並びを 1 つ足すための点 (業種 × 曜日 × 時間帯の接触率) を、毎朝作り直す。
+点はプロセス内に持ち、保存しない。HubSpot と監査 DB (`AUDIT_TURSO_URL` / `AUDIT_TURSO_TOKEN`) の読み取りだけ。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `CALL_RANK_ENABLED` | 未設定 | `1` のときだけ起動時と毎朝の作り直しが動く。未設定なら点は作らず、点順を選ぶと 503 `score_not_ready` |
+| `CALL_RANK_LOOKBACK_DAYS` | `90` | 点を出すためにさかのぼる日数 (過去 3 か月)。1〜366 |
+| `CALL_RANK_MIN_COUNT` | `20` | 枠の件数がこれ未満なら、その枠の率をそのまま使わない (広い枠の率に寄せる)。1 以上 |
+| `CALL_RANK_PRIOR_WEIGHT` | `20` | 広い枠 (業種 → 全体) の率へ寄せる強さ (件数換算)。`(接触数 + w × 広い枠の率) / (発信数 + w)`。0 なら広い枠の率に置き換える |
+| `CALL_RANK_SLOT_HOURS` | `1` | 時間帯の枠の長さ (時間)。1〜12 |
+| `CALL_RANK_INDUSTRY_PROPERTY` | `gyoukai` | 業種を読む取引の項目名 (既定は 業種_大分類)。読めないときは業種なしとして全体の率に寄せる |
+| `CALL_RANK_WINDOW` | `200` | 架電一覧を点順に並べるときに読む件数 (既定の並びで読み、プロセス内で並べ替える)。1〜200 |
+| `CALL_RANK_REBUILD_HOUR_JST` | `7` | 作り直す時刻 (JST の時)。0〜23 |
+
+確かめの道具 (過去の日で、いまの並びと点の並びの上位の接触率を比べる。学習と確かめる期間を分ける):
+`cargo run --bin call_rank_eval -- --records <JSON>` または `--live` (環境変数はアプリと同じ)。
+
 ### アポの自動判定 (既定 OFF、ADR-035、設計書 §23)
 
 HubSpot・Zoom (`ZOOM_*`)・MiniMax (`MINIMAX_API_KEY` / `MINIMAX_BASE_URL`) の設定は上の表と共通。監査 DB は使わない。

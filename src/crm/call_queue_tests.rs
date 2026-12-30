@@ -4041,3 +4041,97 @@ async fn 納品管理は架電の候補と件数検索に入らない() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// つながりやすさの点順 (作る順番 5-2。点はプロセス内に持ち、HubSpot では並べられない)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 点順はテスターと管理者だけ_点が無ければ503_点があれば点の高い順に並べる() {
+    use super::call_rank::{self, Slot, Table};
+    use crate::auth::consulting_testers::ConsultingTesters;
+
+    // 段階は既定の並びと同じ 3 つ。どの段階にも同じ 2 件を返す (枠の中で同じ取引は 1 回だけ入れる)
+    let mut f = FakeHs::new().page(Page::new(vec![
+        Deal::new("1", UNPROCESSED).p("gyoukai", "製造"),
+        Deal::new("2", UNPROCESSED).p("gyoukai", "物流"),
+    ]));
+    with_relations(&mut f, &["1", "2"]);
+    // 点のために読み直す取引の項目 (パイプラインと業種)
+    f.put("deals", "1", &[("pipeline", PIPELINE), ("gyoukai", "製造")]);
+    f.put("deals", "2", &[("pipeline", PIPELINE), ("gyoukai", "物流")]);
+    let e = env(f).await;
+
+    // 1) 管理者でない・テスターでない人には出さない。HubSpot も呼ばない
+    let (s, v) = e.bpo_get("?sort=contact_score_desc").await;
+    assert_eq!(
+        (s, kind(&v)),
+        (StatusCode::FORBIDDEN, Some("score_sort_not_allowed"))
+    );
+    assert!(e.calls().is_empty(), "HubSpot を呼んだ: {:?}", e.calls());
+
+    // 2) テスター (管理者でない) は通る。点がまだ作れていなければ 503
+    let (client, _hs) =
+        start_hs(FakeHs::new().page(Page::new(vec![Deal::new("9", UNPROCESSED)]))).await;
+    let mut state = test_state(Some(client));
+    Arc::get_mut(&mut state).unwrap().config.consulting_testers = ConsultingTesters::from_list(BPO);
+    let app = make_app(state, now_default());
+    let tester = login(&app, BPO, "google_oidc").await;
+    let (s, _, v) = get_raw(
+        &app,
+        "/api/crm/call-queue?sort=contact_score_desc",
+        Some(&tester),
+    )
+    .await;
+    assert_eq!(
+        (s, kind(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("score_not_ready"))
+    );
+
+    // 3) 管理者も、点がまだ作れていなければ 503
+    let (s, v) = e.admin_get("?sort=contact_score_desc").await;
+    assert_eq!(
+        (s, kind(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("score_not_ready"))
+    );
+
+    // 4) 点が入っていれば、点の高い順に並べ、点と件数を返す
+    //    業種「物流」は 60 本中 60 接触、「製造」は 60 本中 0 接触 (いずれも別の曜日・時間帯の枠)
+    let mut table = Table::default();
+    for _ in 0..60 {
+        table.add(
+            Some("物流"),
+            Slot {
+                weekday: 3,
+                bucket: 9,
+            },
+            true,
+        );
+        table.add(
+            Some("製造"),
+            Slot {
+                weekday: 3,
+                bucket: 9,
+            },
+            false,
+        );
+    }
+    call_rank::install_table_for_test(table, now_default());
+    let (s, v) = e.admin_get("?sort=contact_score_desc").await;
+    call_rank::clear_table_for_test();
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{v}");
+    // 読んだ順は 1 (製造) → 2 (物流)。点の高い順なので 2 が先頭
+    assert_eq!(items[0]["deal_id"], "2");
+    assert_eq!(items[1]["deal_id"], "1");
+    let top = &items[0]["contact_score"];
+    assert!(top["rate"].as_f64().unwrap() > items[1]["contact_score"]["rate"].as_f64().unwrap());
+    // いまの枠は 0 本なので、業種の率に寄せた点になる (何件から出したかも返す)
+    assert_eq!(top["basis"], "blend");
+    assert_eq!(top["dials"], 0);
+    assert_eq!(top["prior_dials"], 60);
+    assert_eq!(top["prior_contacts"], 60);
+    assert_eq!(v["scope"]["sort"], "contact_score_desc");
+    assert_eq!(v["next_cursor"], Value::Null);
+}

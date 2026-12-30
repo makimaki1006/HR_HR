@@ -232,6 +232,14 @@ export const UNSAVED_RECORDED_TITLE = 'HubSpot には保存しました。この
 
 
 /** 行は props が同じなら描き直さない (架電結果を 1 文字打つたび・矢印キーで 1 行動くたびに全行を描き直さない) */
+/** 点の補足 (title)。何件から出したかと、件数が少ない枠を広い枠に寄せたか */
+function scoreNote(s: NonNullable<CallQueueItem['contact_score']>): string {
+  const cell = `この枠 ${String(s.dials)} 件中 ${String(s.contacts)} 接触`;
+  if (s.basis === 'cell') return `${cell}から出した点`;
+  const wide = s.basis === 'industry' ? '業種全体' : s.basis === 'overall' ? '全体' : '広い枠';
+  return `${cell}。件数が少ないので${wide} (${String(s.prior_dials)} 件中 ${String(s.prior_contacts)} 接触) の率に寄せた点`;
+}
+
 const QueueRow = memo(function QueueRow({ item, ownerName, selected, focusable, recorded, leaving, unsaved, stopLabel, onSelect, onHoverStart, onHoverEnd, catalogIndex }: {
   /** ポインタ・フォーカスを置いた (先読みの合図) / 離れた */
   onHoverStart?: ((id: string) => void) | undefined; onHoverEnd?: (() => void) | undefined;
@@ -262,6 +270,8 @@ const QueueRow = memo(function QueueRow({ item, ownerName, selected, focusable, 
         {item.stop.prohibited_reason && <span className="cq-stop-badge" title={item.stop.prohibited_reason}>架電禁止</span>}
         {item.stop.block_reason && <span className="cq-stop-badge" title={item.stop.block_reason}>ブロック</span>}
         {flag && <span className="cq-flag" title={`不通時チェック: ${flag}`} aria-label={`不通時チェック: ${flag}`}>不通チェック</span>}
+        {item.contact_score && <span className="cq-score" data-testid="queue-row-score" title={scoreNote(item.contact_score)}
+          aria-label={`つながりやすさ ${String(Math.round(item.contact_score.rate * 100))}%`}>つながりやすさ {String(Math.round(item.contact_score.rate * 100))}% ({String(item.contact_score.dials)}件)</span>}
         <span className="cq-stage" title={item.stage_label ?? undefined}>{item.stage_label ?? '(ステージ不明)'}</span>
       </span>
       <span className="cq-row-l2">
@@ -470,6 +480,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   // 誰がログインしているか分かった時点で 1 回読み、書き込めるかを試す。以後は変えるたびに書いた結果で更新する。
   // 残せなかったら (誰か分からないときも) 画面に赤で出す (headless-crm-design §12。保存できたように見せない)
   const currentUser = useCurrentUser(userFetcher);
+  const canRank = currentUser.phase === 'ready' && currentUser.canRank;
   const storeOwner = currentUser.phase === 'ready' ? currentUser.email : currentUser.phase === 'error' ? null : undefined;
   const [{ store, persistFailed, loadedFor }, setPersisted] = useState<{ store: DraftStore; persistFailed: boolean; loadedFor: string | null | undefined }>(
     () => ({ store: emptyStore(), persistFailed: false, loadedFor: undefined }));
@@ -854,7 +865,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
     selectedPipelineIds(filters).map(id => { const p = pipelines.pipelines.find(p => p.id === id) ?? findPipeline(id); return p ? pipelineName(p) : 'パイプラインを確認'; }).join('、'),
     filters.target === 'all' ? 'すべての取引' : '架電対象だけ',
     summaryOwner === 'all' ? '全員分' : summaryOwner ? ownerScopeLabel(summaryOwner, ownerNames) : '担当を確認中',
-    filters.sort === 'default' ? '標準' : sortsFor(filters).find(s => s.value === filters.sort)?.label ?? `${catalog.state.phase === 'ready' ? catalog.state.index.deals.get(parsePropertySort(filters.sort)?.property ?? '')?.prop.label ?? '選んだ項目' : '選んだ項目'} ${parsePropertySort(filters.sort)?.direction === 'desc' ? '降順' : '昇順'}`,
+    filters.sort === 'default' ? '標準' : sortsFor(filters, canRank).find(s => s.value === filters.sort)?.label ?? `${catalog.state.phase === 'ready' ? catalog.state.index.deals.get(parsePropertySort(filters.sort)?.property ?? '')?.prop.label ?? '選んだ項目' : '選んだ項目'} ${parsePropertySort(filters.sort)?.direction === 'desc' ? '降順' : '昇順'}`,
     filters.q.trim() ? `検索「${filters.q.trim()}」` : '',
     filters.due === 'today' ? '次回日が来たものだけ' : '',
     detailCount > 0 ? `詳細条件 ${String(detailCount)}` : '',
@@ -990,7 +1001,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
         </label>
         <label className="cq-field">並び
         <select className={`cq-sort${filters.sort !== 'default' ? ' is-set' : ''}`} aria-label="並び替え" value={filters.sort} onChange={e => { if (e.target.value === 'other') { setSortOpen(true); setPanelOpen(false); } else update({ sort: e.target.value as QueueSort }); }}>
-          {sortsFor(filters).map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
+          {sortsFor(filters, canRank).map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
           {parsePropertySort(filters.sort) !== null && <option value={filters.sort}>{catalog.state.phase === 'ready' ? catalog.state.index.deals.get(parsePropertySort(filters.sort)?.property ?? '')?.prop.label ?? '選んだ項目' : '選んだ項目'} {parsePropertySort(filters.sort)?.direction === 'desc' ? '降順' : '昇順'}</option>}<option value="other">ほかの項目で並べ替え…</option></select></label>
         {filters.target !== 'all' && <label className="cq-toggle"><input type="checkbox" checked={filters.due === 'today'}
           onChange={e => { update({ due: (e.target.checked ? 'today' : 'all') }); }} />次回日が来たものだけ</label>}

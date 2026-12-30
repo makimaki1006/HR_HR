@@ -60,6 +60,16 @@ describe('fixtureQueuePage (fictional data)', () => {
     expect(desc.at(-1)).toBeNull();
   });
 
+  it('sorts by the fictional score and carries it on each row (点順の並び)', () => {
+    const got = all(f({ sort: 'contact_score_desc' }));
+    expect(got.length).toBeGreaterThan(0);
+    const rates = got.map(i => i.contact_score?.rate ?? -1);
+    expect([...rates].sort((a, b) => b - a)).toEqual(rates);
+    expect(got.every(i => typeof i.contact_score?.dials === 'number' && i.contact_score.basis === 'cell')).toBe(true);
+    // ほかの並びでは点を付けない
+    expect(all(DEFAULT_FILTERS).every(i => i.contact_score === undefined)).toBe(true);
+  });
+
   it('never contains a real-looking phone number or id (0300000000 range only, example.invalid links)', () => {
     for (const i of all(DEFAULT_FILTERS)) {
       expect(i.deep_links.deal.startsWith('https://example.invalid/')).toBe(true);
