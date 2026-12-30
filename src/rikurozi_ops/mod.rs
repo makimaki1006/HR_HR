@@ -22,6 +22,7 @@ pub mod ingest;
 pub mod link;
 pub mod link_export;
 pub mod meeting_import;
+pub mod night;
 pub mod org;
 pub mod pace_export;
 pub mod quality_export;
@@ -41,6 +42,8 @@ mod views_wide;
 
 #[cfg(test)]
 mod tests_fs_exclude;
+#[cfg(test)]
+mod tests_night;
 #[cfg(test)]
 mod tests_rl01;
 #[cfg(test)]
