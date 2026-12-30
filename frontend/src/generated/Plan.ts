@@ -16,4 +16,9 @@ per_assignee: Array<AssigneeCount>,
 /**
  * 担当が決まらない行の数
  */
-unassigned: number, };
+unassigned: number, 
+/**
+ * 同じリストの中の先の行と同じ会社かもしれないので、同じ担当にまとめた行の数
+ * (`total` には入れない。取り込み用の CSV にも入れない)
+ */
+same_company: number, };

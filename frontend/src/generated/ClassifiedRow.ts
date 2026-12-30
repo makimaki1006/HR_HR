@@ -6,7 +6,7 @@ import type { Team } from "./Team";
 /**
  * 判定した 1 行。
  */
-export type ClassifiedRow = { row_no: number, company_name: string, address: string, phone: string, has_job: boolean | null, bucket: OverlapBucket, 
+export type ClassifiedRow = { row_no: number, company_name: string, address: string, phone: string, has_job: boolean | null, industry: string, employees: number | null, bucket: OverlapBucket, 
 /**
  * 判定の理由 (必ず 1 つ以上)
  */
@@ -24,7 +24,7 @@ duplicate_of: number | null,
  */
 matched: Array<MatchedEntry>, 
 /**
- * 配る案の行き先 (新しい行だけ)
+ * 配る案の行き先 (新しい行と、その行と同じ会社かもしれない同じリストの中の行)
  */
 team: Team | null, 
 /**

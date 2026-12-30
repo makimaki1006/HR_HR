@@ -34,6 +34,8 @@ fn row(row_no: u32, name: &str, phone: &str) -> ReceivedRow {
         address: String::new(),
         phone: phone.to_string(),
         has_job: None,
+        industry: String::new(),
+        employees: None,
     }
 }
 
@@ -630,9 +632,10 @@ fn 配る案は新しい行だけをfsとbpoに分ける() {
     // 判断が要る行を 1 件混ぜる (配る案には入らない)
     rows[3].bucket = OverlapBucket::NeedsReview;
     let cfg = AssignConfig {
-        bpo_share_percent: 50,
+        bpo_share_percent: Some(50),
         fs_assignees: vec!["fs-a".to_string(), "fs-b".to_string()],
         bpo_assignees: vec!["bpo-a".to_string()],
+        ..AssignConfig::default()
     };
     let plan = build_plan(&mut rows, &cfg);
     assert_eq!(plan.total, 3);
@@ -694,7 +697,7 @@ fn bpoの割合は設定で変える() {
         ("テスト物流", "011-000-0004"),
     ]);
     let all_fs = AssignConfig {
-        bpo_share_percent: 0,
+        bpo_share_percent: Some(0),
         ..AssignConfig::default()
     };
     let plan = build_plan(&mut rows, &all_fs);
@@ -707,7 +710,7 @@ fn bpoの割合は設定で変える() {
         ("テスト物流", "011-000-0004"),
     ]);
     let all_bpo = AssignConfig {
-        bpo_share_percent: 100,
+        bpo_share_percent: Some(100),
         ..AssignConfig::default()
     };
     let plan = build_plan(&mut rows, &all_bpo);
@@ -718,7 +721,7 @@ fn bpoの割合は設定で変える() {
 fn 割り方の設定は壊れていたら既定にしない() {
     let cfg =
         AssignConfig::from_json(r#"{"bpo_share_percent":30,"fs_assignees":["fs-a"]}"#).unwrap();
-    assert_eq!(cfg.bpo_share_percent, 30);
+    assert_eq!(cfg.bpo_share_percent, Some(30));
     assert_eq!(cfg.fs_assignees, vec!["fs-a".to_string()]);
     assert!(cfg.bpo_assignees.is_empty());
 
@@ -769,6 +772,8 @@ fn 取り込み用のcsvは新しい行だけで式として読まれない() {
                 address: "東京都".to_string(),
                 phone: "+81-3-0000-0001".to_string(),
                 has_job: Some(true),
+                industry: String::new(),
+                employees: None,
             },
             ReceivedRow {
                 row_no: 2,
@@ -776,6 +781,8 @@ fn 取り込み用のcsvは新しい行だけで式として読まれない() {
                 address: "大阪府".to_string(),
                 phone: "06-0000-0002".to_string(),
                 has_job: None,
+                industry: String::new(),
+                employees: None,
             },
             ReceivedRow {
                 row_no: 3,
@@ -783,6 +790,8 @@ fn 取り込み用のcsvは新しい行だけで式として読まれない() {
                 address: "福岡県".to_string(),
                 phone: "092-000-0003".to_string(),
                 has_job: Some(false),
+                industry: String::new(),
+                employees: None,
             },
         ],
         Some(&[]),
@@ -790,9 +799,10 @@ fn 取り込み用のcsvは新しい行だけで式として読まれない() {
     );
     rows[2].bucket = OverlapBucket::NeedsReview;
     let cfg = AssignConfig {
-        bpo_share_percent: 0,
+        bpo_share_percent: Some(0),
         fs_assignees: vec!["-fs".to_string()],
         bpo_assignees: vec![],
+        ..AssignConfig::default()
     };
     build_plan(&mut rows, &cfg);
     let out = to_csv(&rows);
@@ -1132,4 +1142,127 @@ fn 別の会社の支店と店で終わる社名は新しいのまま() {
         let out = classify(&rows, Some(&[]), PORTAL);
         assert_eq!(out[1].bucket, OverlapBucket::New, "{a} / {b}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// 均等な割り方 (D103) と、番号なしの一覧 (D101)
+// ---------------------------------------------------------------------------
+
+fn assign(json: &str) -> AssignConfig {
+    AssignConfig::from_json(json).unwrap()
+}
+
+/// 当たり合わない社名を n 件 (先頭の 4 文字が全部違う)
+fn many(n: u32) -> Vec<ReceivedRow> {
+    (0..n)
+        .map(|i| {
+            let c = |k: u32| char::from_u32(0x4e00 + i * 7 + k).unwrap();
+            let name: String = (0..5).map(c).collect();
+            row(i + 1, &name, &format!("03-{:04}-{:04}", i + 1, i + 1))
+        })
+        .collect()
+}
+
+#[test]
+fn 割合の設定が無ければfsとbpoの全員で件数を均等にする() {
+    let cfg = assign(r#"{"fs_assignees":["fs-a"],"bpo_assignees":["bpo-a","bpo-b","bpo-c"]}"#);
+    let mut rows = classify(&many(10), Some(&[]), PORTAL);
+    let plan = build_plan(&mut rows, &cfg);
+    assert_eq!((plan.total, plan.unassigned), (10, 0));
+    let counts: Vec<u32> = plan.per_assignee.iter().map(|a| a.count).collect();
+    assert_eq!(counts, [3, 3, 2, 2], "多い人と少ない人の差は 1 件まで");
+    assert_eq!((plan.fs_count, plan.bpo_count), (3, 7));
+}
+
+#[test]
+fn 同じ会社かもしれない行は先の行と同じ担当にまとめて件数に入れない() {
+    let cfg = assign(r#"{"fs_assignees":["fs-a","fs-b"],"bpo_assignees":["bpo-a"]}"#);
+    let mut rows = classified(&[
+        ("サンプル測量", "03-0000-0001"),
+        ("テスト商事", "06-0000-0002"),
+        ("サンプル測量 東京支店", "03-0000-0003"),
+        ("サンプル測量", ""),
+    ]);
+    let plan = build_plan(&mut rows, &cfg);
+    assert_eq!((plan.total, plan.same_company), (2, 1));
+    assert_eq!(rows[2].duplicate_of, Some(1));
+    assert_eq!(rows[2].assignee, rows[0].assignee);
+    assert_ne!(rows[1].assignee, rows[0].assignee);
+    assert_eq!(rows[3].team, None, "番号なしの行は配らない");
+    assert!(
+        !to_csv(&rows).contains("東京支店"),
+        "人が見るまで取り込まない"
+    );
+}
+
+#[test]
+fn 配る基準は設定で足せて既定は空() {
+    assert!(AssignConfig::default().rules.is_empty());
+    let cfg = assign(
+        r#"{"fs_assignees":["fs-a"],"bpo_assignees":["bpo-a","bpo-b"],"rules":[
+            {"industries":["製造"],"employees_min":100,"team":"fs"},
+            {"regions":["京都"],"team":"bpo","assignees":["bpo-b"]}
+        ]}"#,
+    );
+    let data = "会社名,所在地,電話番号,業種,従業員数\n\
+        甲乙丙丁,大阪府,03-0000-0001,製造業,\"1,200名\"\n\
+        春夏秋冬,大阪府,03-0000-0002,製造業,100〜300名\n\
+        東西南北,〒600-0000 京都府,03-0000-0003,運送,30\n\
+        山川草木,東京都,03-0000-0004,運送,30\n";
+    let parsed = parse_received(data.as_bytes(), &limits()).unwrap();
+    let employees: Vec<_> = parsed.rows.iter().map(|r| r.employees).collect();
+    assert_eq!(employees, [Some(1200), None, Some(30), Some(30)]);
+    let mut rows = classify(&parsed.rows, Some(&[]), PORTAL);
+    build_plan(&mut rows, &cfg);
+    assert_eq!(rows[0].assignee.as_deref(), Some("fs-a"));
+    // 人数が読めない会社は基準に当てず、均等な割り方に回す
+    assert_eq!(rows[1].assignee.as_deref(), Some("bpo-a"));
+    assert_eq!(rows[2].assignee.as_deref(), Some("bpo-b"));
+    // 「東京都」は「京都」に当たらない
+    assert!(!cfg.rules[1].matches(&rows[3]));
+
+    for bad in [
+        r#"{"rules":[{"team":"fs"}]}"#,
+        r#"{"rules":[{"regions":[""],"team":"fs"}]}"#,
+    ] {
+        assert!(AssignConfig::from_json(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn 番号なしの一覧は番号を入れてそのまま読み込み直せる() {
+    let data = csv(&[
+        "サンプル測量,東京都,,あり",
+        "テスト商事,大阪府,06-0000-0002,なし",
+        "=架空工業,福岡県,12345,",
+    ]);
+    let res = build_response(&data, None, &AssignConfig::default(), &limits(), PORTAL).unwrap();
+    let list = res.no_phone_csv;
+    assert_eq!(list.lines().count(), 3, "見出しと番号なしの 2 件: {list}");
+    assert!(!list.contains("テスト商事"));
+    assert!(list.contains("'=架空工業"), "式として読ませない");
+
+    let filled = list.replace("サンプル測量,東京都,,", "サンプル測量,東京都,03-0000-0001,");
+    let again = parse_received(filled.as_bytes(), &limits()).unwrap();
+    assert_eq!(again.rows[0].company_name, "サンプル測量");
+    assert_eq!(
+        phone_tail9(&again.rows[0].phone).as_deref(),
+        Some("300000001")
+    );
+
+    let none = csv(&["テスト商事,大阪府,06-0000-0002,なし"]);
+    let res = build_response(&none, None, &AssignConfig::default(), &limits(), PORTAL).unwrap();
+    assert!(res.no_phone_csv.is_empty());
+}
+
+#[test]
+fn 取り込み用のcsvはhubspotを読み切ったときだけ作る() {
+    let data = csv(&["サンプル測量,東京都,03-0000-0001,あり"]);
+    let parsed = parse_received(&data, &limits()).unwrap();
+    let cfg = AssignConfig::default();
+    let of = |source| respond(&parsed, Some(&[]), source, 500, &cfg, &limits(), PORTAL);
+    let res = of(HubspotSource::Hubspot);
+    assert!(res.csv.contains("サンプル測量"));
+    assert_eq!(res.existing_count, 500);
+    assert!(of(HubspotSource::Request).csv.is_empty());
 }
