@@ -71,7 +71,8 @@ impl Drafter for RegularReport {
     }
 
     fn junctions(&self) -> &'static [&'static str] {
-        &["J22"]
+        // J22d は、定期 MTG の予定日が分かる案件の行 (2 営業日前。6-2)
+        &["J22", "J22d"]
     }
 
     fn settings(&self) -> Vec<&'static SettingSpec> {
@@ -814,5 +815,15 @@ mod tests {
             usable.iter().map(|(d, _)| *d).collect::<Vec<_>>(),
             [day("2026-12-01")]
         );
+    }
+
+    #[test]
+    fn 予定日の分かる行と継続の確かめの行にも付く() {
+        for j in ["J22", "J22d"] {
+            assert!(for_junction(j).any(|d| d.id() == "regular_report"), "{j}");
+        }
+        for j in ["J23", "J24"] {
+            assert!(for_junction(j).any(|d| d.id() == "renewal_proposal"), "{j}");
+        }
     }
 }

@@ -91,6 +91,7 @@ pub mod renewal_proposal;
 pub mod winback;
 
 // 3-3 目標の案
+pub mod targets;
 
 // 3-5 掲載前の確認
 pub mod prepublish;
@@ -113,6 +114,7 @@ pub mod payments;
 pub mod meeting_prep;
 
 // 5-4 1on1 の材料
+pub mod one_on_one;
 
 // 3-4 議事の約束
 pub mod mtg_promise;
@@ -158,7 +160,7 @@ static ALL: &[&dyn Drafter] = &[
     // 2-13 再契約の先
     &winback::DRAFTER,
     // 3-3 目標の案
-
+    &targets::DRAFTER,
     // 3-5 掲載前の確認
     &prepublish::DRAFTER,
     // 4-1 返った申込書
@@ -175,7 +177,7 @@ static ALL: &[&dyn Drafter] = &[
     // 5-3 商談の下調べ
     &meeting_prep::DRAFTER,
     // 5-4 1on1 の材料
-
+    &one_on_one::DRAFTER,
     // 3-4 議事の約束
     &mtg_promise::DRAFTER,
     // 5-5 応募数の見込み

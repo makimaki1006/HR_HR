@@ -340,6 +340,36 @@ fn targets_are_replaced_for_the_months_in_the_file() {
     );
 }
 
+/// 部門ごとに置き換える。ファイルに無い部門の、同じ月の目標は残す。
+#[test]
+fn targets_of_departments_not_in_the_file_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = migrated_db(&dir);
+    import(&path, &fixture_dir()).unwrap();
+    let org = copy_fixtures(&dir);
+    let write = |rows: &str| {
+        std::fs::write(
+            org.join("targets.csv"),
+            format!("month,scope_type,scope_id,metric,target_value\n{rows}"),
+        )
+        .unwrap();
+        import(&path, &org).unwrap();
+    };
+    write("2027-01,department,bpo,appointments,50\n");
+    write("2027-01,department,fs,appointments,30\n");
+    assert_eq!(
+        rows(
+            &path,
+            "SELECT month, scope_type, scope_id, metric, target_value
+               FROM ops_monthly_targets ORDER BY scope_type, scope_id, metric"
+        ),
+        to_strings(&[
+            vec!["2027-01", "department", "bpo", "appointments", "50"],
+            vec!["2027-01", "department", "fs", "appointments", "30"],
+        ])
+    );
+}
+
 #[test]
 fn members_missing_from_the_file_are_kept() {
     let dir = tempfile::tempdir().unwrap();

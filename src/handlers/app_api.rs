@@ -119,6 +119,8 @@ mod tests {
             .expect("CallQueuePipelinesResponse の TS 型を書き出せない");
         crate::crm::call_queue::StageBreakdownResponse::export_all(&cfg)
             .expect("StageBreakdownResponse の TS 型を書き出せない");
+        crate::crm::call_queue::WinbackListResponse::export_all(&cfg)
+            .expect("WinbackListResponse の書き出し");
         crate::crm::call_queue::ListSegmentsResponse::export_all(&cfg)
             .expect("ListSegmentsResponse の TS 型を書き出せない");
         crate::crm::caller_metrics::TodayMetricsResponse::export_all(&cfg)

@@ -1031,6 +1031,66 @@ async fn 役割の候補の人は担当とみなさない() {
     assert_eq!(e.draft(&c, true).await["viewer_is_owner"], false);
 }
 
+/// ユニット長を替えたら、一覧と覚えている下書きが前のままでも、前の人には見せず、新しい人には自分のユニットだけ見せる
+#[tokio::test(flavor = "multi_thread")]
+async fn ユニットごとの下書きは今のユニット長だけが見られ_担当が替われば作り直す() {
+    let e = env().await;
+    let unit_task = |unit: &str, email: &str| FlowTask {
+        key: format!("J05b:cal:{unit}:2026-12-18"),
+        junction: "J05b".into(),
+        object_id: String::new(),
+        assignee_email: Some(email.into()),
+        ..task(DEAL)
+    };
+    let lead = |unit: &str, email: &str| {
+        let roles = json!({ format!("ユニット長:{unit}"): email }).to_string();
+        e.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO flow_settings VALUES ('roles', ?1, 'x', 'x')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [roles],
+            )
+            .unwrap();
+    };
+    let (one, two) = (e.login(TESTER).await, e.login(TESTER2).await);
+    let open = |who: String, unit: &str| {
+        let uri = format!(
+            "/api/flow/tasks/{}/draft",
+            urlencoding::encode(&format!("J05b:cal:{unit}:2026-12-18"))
+        );
+        let e = &e;
+        async move {
+            let (s, v) = e.send("GET", &uri, Some(&who), false, Value::Null).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            v
+        }
+    };
+    e.flow
+        .set_tasks_for_test(vec![unit_task("第1", TESTER), unit_task("第2", TESTER2)]);
+    lead("第1", TESTER);
+    let d = open(one.clone(), "第1").await;
+    assert_eq!(d["viewer_is_owner"], true, "{d}");
+    // 一覧の担当でも、今の対応で確かめていないユニットは見られない
+    assert_eq!(open(two.clone(), "第2").await["viewer_is_owner"], false);
+    // 第1 のユニット長を替えた (一覧はまだ前の人のまま)
+    lead("第1", TESTER2);
+    let d = open(one.clone(), "第1").await;
+    assert_eq!(d["viewer_is_owner"], false);
+    assert_eq!(d["groups"][0]["drafts"], json!([]));
+    assert_eq!(open(two.clone(), "第1").await["viewer_is_owner"], true);
+    // 一覧の担当が替わったら、覚えている下書きを使わずに作り直す
+    let before = open(two.clone(), "第1").await["built_at"].clone();
+    assert_eq!(open(two.clone(), "第1").await["built_at"], before);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    e.flow.set_tasks_for_test(vec![unit_task("第1", TESTER2)]);
+    assert_ne!(open(two.clone(), "第1").await["built_at"], before);
+    // 役割の表が読めなければ見せない
+    lead("", TESTER2);
+    assert_eq!(open(two, "第1").await["viewer_is_owner"], false);
+}
+
 // ---------------------------------------------------------------------------
 // 「分からない」の後
 // ---------------------------------------------------------------------------

@@ -5,12 +5,15 @@
 //!   (`deal_access`、ADR-046。取引のコンサル担当。取引の担当者 (営業) は入らない)
 //! - 営業側の行 (J01〜J18・J25) と、取引が 1 件に決まらない行・応募の行: その「やること」の担当と、
 //!   取引の HubSpot の担当 (`hubspot_owner_id`)
+//! - ユニットごとの行 (J05b): **今の**そのユニットのユニット長だけ。一覧や覚えている下書きが前の人のままでも、
+//!   見せる直前に保存された役割を読んで確かめる
 //! - 決まらない・読めないときは見せない側に倒す
 
 use std::sync::Arc;
 
 use super::build::is_deal;
 use super::*;
+use crate::flow::detect::unit_of_key;
 use crate::flow::worker::FlowState;
 use crate::flow::AssigneeSource;
 use crate::handlers::job_copy_live::deal_access::deal_access;
@@ -59,6 +62,10 @@ pub(super) async fn is_owner(
 ) -> bool {
     if v.admin {
         return true;
+    }
+    if let Some(unit) = unit_of_key(&task.junction, &task.key) {
+        let lead = flow.unit_lead_now(state.audit.as_ref(), unit).await;
+        return same(lead.as_deref(), &v.email);
     }
     if is_deal(task) && !sales_side(&task.junction) {
         return deal_access(state, &task.object_id, &v.email)
