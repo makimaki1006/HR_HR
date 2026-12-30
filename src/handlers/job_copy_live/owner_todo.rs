@@ -53,6 +53,13 @@ const FACTS_TTL: Duration = Duration::from_secs(60 * 60);
 const OWNER_TTL: Duration = Duration::from_secs(10 * 60);
 const RETRY: Duration = Duration::from_secs(30);
 
+/// 担当者の ID。`,` で区切って複数も受ける (ユニットの人の分を 1 つの画面で見る。50 人まで)。
+pub(super) fn valid_ids(ids: &str) -> Result<(), ReadError> {
+    if ids.split(',').count() > 50 {
+        return Err(ReadError(StatusCode::BAD_REQUEST, "invalid_record_id"));
+    }
+    ids.split(',').try_for_each(valid_id)
+}
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub(super) struct OwnerQuery {
     pub(super) owner_field: Option<String>,
@@ -72,7 +79,7 @@ impl OwnerQuery {
             .as_deref()
             .filter(|id| !["all", "me"].contains(id))
         {
-            valid_id(id)?;
+            valid_ids(id)?;
         }
         Ok(())
     }
@@ -238,6 +245,16 @@ pub(super) async fn set_snapshot_for_test(
             ..Snapshot::for_index(deals, owners)
         }),
     ));
+}
+/// 手元の一覧の取引に、取引の担当者を入れる。
+#[cfg(test)]
+pub(super) async fn set_deal_owner_for_test(service: &JobReadService, deal: &str, owner: &str) {
+    let mut state = service.owner_todo.state.lock().await;
+    let (at, snapshot) = state.snapshot.take().expect("snapshot");
+    let mut snapshot = Snapshot::clone(&snapshot);
+    let assignment = &mut snapshot.deals.get_mut(deal).expect("deal").assignment;
+    assignment.hubspot_owner_id = Some(owner.into());
+    state.snapshot = Some((at, Arc::new(snapshot)));
 }
 /// 初回も待たない。取得中は UI が集計中と表示し、次回の要求で結果を読む。
 pub(super) async fn view(service: &JobReadService) -> View {
@@ -629,7 +646,8 @@ impl Snapshot {
         owner.is_none_or(|id| {
             self.deals
                 .get(deal)
-                .is_some_and(|d| d.assignment.assigned(field) == Some(id))
+                .and_then(|d| d.assignment.assigned(field))
+                .is_some_and(|assigned| id.split(',').any(|id| id == assigned))
         })
     }
     pub(super) fn scope(&self, query: &OwnerQuery, email: &str) -> Value {

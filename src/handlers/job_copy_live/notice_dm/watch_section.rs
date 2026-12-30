@@ -46,7 +46,9 @@ pub(super) fn read(w: &WatchResponse) -> Read {
     let mut weekly = BTreeMap::new();
     let mut gaps = Vec::new();
     let mut not_configured = Vec::new();
-    for r in &w.rows {
+    // 知らせが届かなかった宛先は、別の欄 (`Kind::Undelivered`) に書く。
+    let rows = w.rows.iter();
+    for r in rows.filter(|r| r.name != crate::flow::watch::NOTICE_RECIPIENTS) {
         let name = esc(&format!("{}「{}」", r.source, r.name));
         match r.state {
             WatchState::Stopped if r.source == watch_deploy::SOURCE => {

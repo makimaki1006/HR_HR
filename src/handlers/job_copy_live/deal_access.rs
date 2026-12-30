@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 /// ふだんは画面の要求のときに 5 分、開く人がいない間も 30 分おきに読み直している。
 const MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
+/// 担当を持つ取引の項目。
+const CONSULTANT: &str = "consultant";
+const DEAL_OWNER: &str = "hubspot_owner_id";
+
 /// この案件の本文を見られるか。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DealAccess {
@@ -61,7 +65,16 @@ pub(crate) async fn deal_access_with(
         return DealAccess::Unknown;
     };
     let view = owner_todo::view(service).await;
-    owner_access(view.snapshot.as_deref(), view.read_at, deal, email)
+    let snapshot = view.snapshot.as_deref();
+    owner_access(snapshot, view.read_at, deal, email, CONSULTANT)
+}
+
+/// 取引の担当者（HubSpot の取引の「担当者」。営業）か。担当の決め方は [`deal_access_with`] と同じ。
+/// MTG で決まったことの中身は、コンサル担当・管理者のほかに、この人にも見せる（D146）。
+pub(super) async fn is_deal_owner(service: &JobReadService, deal: &str, email: &str) -> bool {
+    let view = owner_todo::view(service).await;
+    let snapshot = view.snapshot.as_deref();
+    owner_access(snapshot, view.read_at, deal, email, DEAL_OWNER).is_full()
 }
 
 fn owner_access(
@@ -69,6 +82,7 @@ fn owner_access(
     read_at: Option<Instant>,
     deal: &str,
     email: &str,
+    field: &str,
 ) -> DealAccess {
     // 全件を読み終える前の、索引から仮に作った分には、読んだ時刻が無い。
     let fresh = read_at.is_some_and(|at| at.elapsed() < MAX_AGE);
@@ -78,7 +92,7 @@ fn owner_access(
     let query = owner_todo::OwnerQuery::default();
     match snapshot.selection(&query, email).0 {
         // `selection` の None は「全員」の意味（本人の担当者が無い・2 つ以上ある）なので、担当とはみなさない。
-        Some(me) if snapshot.matches(deal, query.field(), Some(&me)) => DealAccess::Full,
+        Some(me) if snapshot.matches(deal, field, Some(&me)) => DealAccess::Full,
         _ => DealAccess::Limited,
     }
 }
@@ -86,6 +100,32 @@ fn owner_access(
 /// 登録した案件管理の読み取りで判定する（案件管理の外から呼ぶとき）。
 pub(crate) async fn deal_access(state: &AppState, deal: &str, email: &str) -> DealAccess {
     deal_access_with(state, SERVICE.get().map(Arc::as_ref), deal, email).await
+}
+
+/// 続いている契約のどれかのコンサル担当か。手元の控えだけを見て、読み直しは始めない。
+/// 担当の情報をまだ読めていない・古すぎるときは None。
+pub(crate) async fn is_consultant(email: &str) -> Option<bool> {
+    let (read_at, snapshot) = owner_todo::held(SERVICE.get()?).await?;
+    consults(&snapshot, read_at, email)
+}
+
+fn consults(snapshot: &owner_todo::Snapshot, read_at: Instant, email: &str) -> Option<bool> {
+    if !snapshot.complete || read_at.elapsed() >= MAX_AGE {
+        return None;
+    }
+    Some(snapshot.deals.values().any(|d| {
+        let ended = d
+            .record
+            .value("dealstage")
+            .is_some_and(|s| owner_todo::ENDED_STAGES.contains(&s));
+        !ended
+            && d.assignment.consultant.as_deref().is_some_and(|id| {
+                snapshot
+                    .owners
+                    .iter()
+                    .any(|o| o.id == id && o.is_email(email))
+            })
+    }))
 }
 
 #[cfg(test)]

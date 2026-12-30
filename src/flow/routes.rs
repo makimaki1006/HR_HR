@@ -27,6 +27,7 @@ use super::rules::{resolve, split_role_key, Assignee, FlowConfig, Pipelines, Res
 use super::worker::{save_mark, save_settings, unconfirmed_units, FlowState};
 use super::FlowTask;
 use crate::crm::rbac::{self, CrmAccess};
+use crate::handlers::job_copy_live::deal_access;
 use crate::AppState;
 
 struct Ctx {
@@ -180,7 +181,14 @@ async fn tasks(
         let snap = ctx.flow.snapshot();
         let mine: Vec<&FlowTask> = snap.tasks.iter().filter(|t| is_mine(t, &w.email)).collect();
         let cfg = FlowState::effective(&settings);
-        body.problems.retain(|p| concerns(p, &cfg, &mine, &w.email));
+        let consultant = deal_access::is_consultant(&w.email).await;
+        // 出す行が 0 件のとき (前から残っているもの・「済み」の行だけのとき) は、行が無い人と同じに、
+        // 担当の項目で決まる決まりの注意を全部返す (0 件と言い切る根拠が足りないことを隠さない)
+        let none_shown = body.tasks.is_empty();
+        body.problems.retain(|p| {
+            concerns(p, &cfg, &mine, &w.email, consultant)
+                || (none_shown && concerns(p, &cfg, &[], &w.email, consultant))
+        });
     }
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
@@ -197,8 +205,16 @@ fn is_mine(t: &FlowTask, email: &str) -> bool {
 /// 自分の行と同じ担当の項目 (取引の担当・コンサル担当など) で決まる決まりなら関わる。
 /// 見出しの無い注意 (HubSpot を読めないなど) は全員に関わる。
 /// 自分の行から担当の項目が 1 つも分からない人 (行が無い・役割の行だけの人) は、役割を持っていても、
-/// 項目で決まる決まりは全部関わるとみなす (たまたま 0 件のときに、読めていないことを隠さない)
-pub(super) fn concerns(problem: &str, cfg: &FlowConfig, mine: &[&FlowTask], email: &str) -> bool {
+/// 項目で決まる決まりは全部関わるとみなす (たまたま 0 件のときに、読めていないことを隠さない)。
+/// `consultant` は、続いている契約のコンサル担当か。取引の担当の行だけがある人でも、コンサル担当なら
+/// コンサル担当の決まりの注意を出す。分からない (None) ときも、隠さずに出す
+pub(super) fn concerns(
+    problem: &str,
+    cfg: &FlowConfig,
+    mine: &[&FlowTask],
+    email: &str,
+    consultant: Option<bool>,
+) -> bool {
     let Some(label) = problem
         .strip_prefix('「')
         .and_then(|p| p.split_once("」:"))
@@ -229,6 +245,10 @@ pub(super) fn concerns(problem: &str, cfg: &FlowConfig, mine: &[&FlowTask], emai
         .collect();
     // 議事の約束は決まりの表に無い (コンサル担当の仕事)
     if mine.iter().any(|t| t.junction == super::external::JUNCTION) {
+        my_properties.push("consultant".into());
+    }
+    // 空のままなら全部出すので、ほかの項目が分かっているときだけ足す
+    if !my_properties.is_empty() && consultant != Some(false) {
         my_properties.push("consultant".into());
     }
     let mut named: Vec<(&str, Vec<String>, bool)> = cfg

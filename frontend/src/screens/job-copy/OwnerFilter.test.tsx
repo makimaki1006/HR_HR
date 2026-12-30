@@ -26,6 +26,15 @@ it('フォーカスで空にして今の名前を薄く出し、打った途中�
   expect(owner()).toBe('12');
 });
 
+it('担当が2人以上のときは「ユニットの人」と出し、1人を選べる', () => {
+  render(<OwnerFilter work={{ ...demoOwnerTodo, owner: '11,22' }} />);
+  const input = screen.getByRole<HTMLInputElement>('combobox', { name: '担当者' });
+  expect(input.value).toBe('ユニットの人');
+  fireEvent.focus(input);
+  fireEvent.input(input, { target: { value: '合成担当B（退職）' }, inputType: 'insertReplacementText' });
+  expect(owner()).toBe('22');
+});
+
 it('候補から選んだとき（文字の入力でないとき）はすぐ切り替える', () => {
   render(<OwnerFilter work={demoOwnerTodo} />);
   const input = screen.getByRole<HTMLInputElement>('combobox', { name: '担当者' });

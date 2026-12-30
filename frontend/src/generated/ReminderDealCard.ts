@@ -16,7 +16,15 @@ minutes_date: string | null,
 /**
  * 議事についての説明（「議事が無い」、議事の後に議事の無い MTG があること）。
  */
-minutes_note: string, items: Array<ReminderItem>, 
+minutes_note: string, 
+/**
+ * 決まったこと（担当と管理者でない人には空。[`hide_promises`]）。
+ */
+items: Array<ReminderItem>, 
+/**
+ * 決まったことを外したときの件数（担当と管理者でない人だけ。予定を書いただけの文は数えない）。
+ */
+hidden_items: number | null, 
 /**
  * 最後の MTG（無ければ直近 30 日）からのメール（件名だけ）。
  */

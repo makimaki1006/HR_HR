@@ -152,6 +152,119 @@ pub(super) async fn before(
     Ok(out)
 }
 
+/// 知らせが届かなかった理由。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Why {
+    /// 送れなかった。
+    Failed,
+    /// 届いたか分からない。
+    Unknown,
+    /// 送る前に、宛先から外した。
+    Removed,
+}
+
+/// 知らせが届かなかった宛先 1 人の 1 日。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Missed {
+    pub(super) day: NaiveDate,
+    pub(super) to: String,
+    pub(super) why: Why,
+    /// 届いたオーナーの知らせに書いてある。
+    pub(super) told: bool,
+    /// 宛先の行が無く、オーナーの行にだけ残っている (送る時間の間なら、まだ送り直している)。
+    pub(super) no_row: bool,
+}
+
+/// 最後に `owner` へ届いた日 (無ければ 7 日前) から `until` の前日までに、届かなかった宛先 (日・宛先の順)。
+/// - 宛先の行: 送れなかった・届いたか分からない。送りかけのまま [`super::STUCK_MIN`] 分たった行も分からないとする
+/// - オーナーの行にだけ残っている宛先: 行を作れないまま終わった人 (記録の失敗・停止・宛先から外した)
+pub(super) async fn undelivered(
+    audit: &AuditDb,
+    owner: &str,
+    until: NaiveDate,
+    now: DateTime<Utc>,
+) -> Result<Vec<Missed>, String> {
+    let week = (until - Span::days(7)).to_string();
+    let (me, until) = (owner.to_string(), until.to_string());
+    let rows = blocking(audit, move |t| {
+        t.query(
+            "SELECT day,recipient,status,seen,updated_at FROM notice_dm_sends \
+             WHERE day<?1 AND recipient<>?2 AND day>=COALESCE((SELECT MAX(day) FROM notice_dm_sends \
+             WHERE recipient=?3 AND status='sent' AND day<?1),?4) ORDER BY day,recipient",
+            &[&until, &SWITCH, &me, &week],
+        )
+    })
+    .await?;
+    let day = |r: &HashMap<String, Value>| -> Result<NaiveDate, String> {
+        text(r, "day").parse().map_err(|e| format!("day: {e}"))
+    };
+    // オーナーの行に残した宛先 (日, 宛先) → 届いた知らせに書いたか。
+    let mut listed: BTreeMap<(NaiveDate, String), bool> = BTreeMap::new();
+    for r in rows.iter().filter(|r| text(r, "recipient") == owner) {
+        let sent = text(r, "status") == SENT;
+        for (to, state) in roster_of(r)? {
+            listed.insert((day(r)?, to), sent && state == super::TOLD);
+        }
+    }
+    let mut out = Vec::new();
+    for r in rows.iter().filter(|r| text(r, "recipient") != owner) {
+        let key = (day(r)?, text(r, "recipient"));
+        let told = listed.remove(&key).unwrap_or(false);
+        let why = match text(r, "status").as_str() {
+            FAILED => Why::Failed,
+            UNKNOWN => Why::Unknown,
+            SENDING => {
+                let at = DateTime::parse_from_rfc3339(&text(r, "updated_at"))
+                    .map_err(|e| format!("updated_at: {e}"))?;
+                if now - at.to_utc() < Span::minutes(super::STUCK_MIN) {
+                    continue;
+                }
+                Why::Unknown
+            }
+            _ => continue,
+        };
+        out.push(Missed {
+            day: key.0,
+            to: key.1,
+            why,
+            told,
+            no_row: false,
+        });
+    }
+    out.extend(listed.into_iter().map(|((day, to), told)| Missed {
+        day,
+        to,
+        why: Why::Failed,
+        told,
+        no_row: true,
+    }));
+    out.sort_by(|a, b| (a.day, &a.to).cmp(&(b.day, &b.to)));
+    Ok(out)
+}
+
+fn roster_of(r: &HashMap<String, Value>) -> Result<BTreeMap<String, String>, String> {
+    let mut seen: Seen =
+        serde_json::from_str(&text(r, "seen")).map_err(|e| format!("seen: {e}"))?;
+    Ok(seen.remove(super::ROSTER).unwrap_or_default())
+}
+
+/// その日のオーナーの行に残した、朝の宛先 (行が無ければ空)。
+pub(super) async fn roster(
+    audit: &AuditDb,
+    day: NaiveDate,
+    owner: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let (day, owner) = (day.to_string(), owner.to_string());
+    let rows = blocking(audit, move |t| {
+        t.query(
+            "SELECT seen FROM notice_dm_sends WHERE day=?1 AND recipient=?2",
+            &[&day, &owner],
+        )
+    })
+    .await?;
+    rows.first().map_or(Ok(BTreeMap::new()), roster_of)
+}
+
 /// 動かし始めた・止めたことを残す。前と同じなら書かない。一度も動かしていなければ、止まっていることは書かない。
 pub(super) async fn switch(
     audit: &AuditDb,

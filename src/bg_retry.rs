@@ -50,6 +50,10 @@ pub struct BgTaskStatus {
     pub next_try_at: Option<String>,
     /// 最後に成功した時刻 (RFC 3339)。この起動でまだ一度も成功していなければ null
     pub last_ok_at: Option<String>,
+    /// 管理者の見張りの表に出す説明 ([`describe`]。この応答には出さない)
+    #[serde(skip)]
+    #[ts(skip)]
+    pub detail: String,
 }
 
 #[derive(Default)]
@@ -60,6 +64,7 @@ struct Entry {
     last_ok_at: Option<DateTime<Utc>>,
     /// この回数から「止まっている」とみなす。無ければ `ALERT_AFTER`
     stuck_from: Option<u32>,
+    detail: String,
 }
 
 static TASKS: Mutex<BTreeMap<&'static str, Entry>> = Mutex::new(BTreeMap::new());
@@ -115,9 +120,15 @@ pub fn report(
                 next_try_at: None,
                 last_ok_at,
                 stuck_from: Some(stuck_from),
+                detail: String::new(),
             },
         );
     });
+}
+
+/// [`report`] で書いた処理に、管理者の見張りの表に出す説明を添える
+pub fn describe(name: &'static str, detail: String) {
+    with_tasks(|t| t.entry(name).or_default().detail = detail);
 }
 
 fn to_status(name: &str, e: &Entry) -> BgTaskStatus {
@@ -135,6 +146,7 @@ fn to_status(name: &str, e: &Entry) -> BgTaskStatus {
         failing_since: ts(e.failing_since),
         next_try_at: ts(e.next_try_at),
         last_ok_at: ts(e.last_ok_at),
+        detail: e.detail.clone(),
     }
 }
 

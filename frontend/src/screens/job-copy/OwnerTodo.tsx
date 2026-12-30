@@ -72,7 +72,7 @@ export function OwnerFilter({ work }: { work: OwnerWork }) {
   const self = useSelfOwner();
   useEffect(() => { publishOwnerNames(work.owners); }, [work.owners]);
   const options = ownerOptions(work.owners);
-  const currentLabel = work.owner === 'all' ? '' : options.find(o => o.id === work.owner)?.label ?? '選択中の担当者（該当案件なし）';
+  const currentLabel = work.owner === 'all' ? '' : work.owner.includes(',') ? 'ユニットの人' : options.find(o => o.id === work.owner)?.label ?? '選択中の担当者（該当案件なし）';
   // 入力中の文字。null の間は今の担当者名を出す（フォーカス中は空にして、候補を全員分出す）。
   const [text, setText] = useState<string | null>(null);
   if (placed === null) return null;
