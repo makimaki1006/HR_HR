@@ -757,30 +757,39 @@ async fn get_records(
     }
 }
 
-/// 初回 MTG の日時を変えたとき、記録済みの予定日も同じ日に合わせる (予定日がまだ無ければ何もしない)
-async fn sync_first_mtg_date(
+/// 初回 MTG の日時を変えたとき、記録済みの予定日も同じ日に合わせる (予定日がまだ無ければ何もしない)。
+///
+/// 続けて別の人が日時を直していたら何もしない (先の人の分が後から動いて、予定日を戻さないように)
+pub(crate) async fn sync_first_mtg_date(
     audit: &AuditDb,
     deal_id: &str,
     at: &str,
     who: &records::Who,
 ) -> Result<(), SaveError> {
-    let Some(at) = records::date_time(at.trim()) else {
+    let at = at.trim();
+    let Some(day) = records::date_time(at).map(|t| t.format("%Y-%m-%d").to_string()) else {
         return Ok(());
     };
-    let day = at.format("%Y-%m-%d").to_string();
-    let old = records::of_deal(audit, deal_id)
-        .await
-        .map_err(SaveError::Unavailable)?
-        .into_iter()
-        .find(|r| r.kind == records::FIRST_MTG_DATE)
-        .map(|r| r.value);
-    match old {
-        Some(old) if old != day => {
-            let kind = records::FIRST_MTG_DATE;
-            records::save(audit, deal_id, kind, "", &day, Some(&old), who).await
+    // 予定日が同時に変わったら、日時から読み直す
+    for _ in 0..3 {
+        let now = records::of_deal(audit, deal_id)
+            .await
+            .map_err(SaveError::Unavailable)?;
+        let value = |kind: &str| now.iter().find(|r| r.kind == kind).map(|r| &r.value);
+        if value(records::FIRST_MTG_AT).is_none_or(|v| v != at) {
+            return Ok(());
         }
-        _ => Ok(()),
+        let old = match value(records::FIRST_MTG_DATE) {
+            Some(old) if *old != day => old,
+            _ => return Ok(()),
+        };
+        let kind = records::FIRST_MTG_DATE;
+        match records::save(audit, deal_id, kind, "", &day, Some(old), who).await {
+            Err(SaveError::Conflict) => {}
+            r => return r,
+        }
     }
+    Err(SaveError::Conflict)
 }
 
 async fn put_record(

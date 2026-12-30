@@ -4,7 +4,7 @@
 //! - 記録の種類は [`records::kinds`] から並べるので、種類が増えればここにも出る
 //! - 見せるのは担当と管理者だけ (`drafts::routes` が確かめてから呼ぶ)。HubSpot には書かない
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, FixedOffset, Utc};
 use serde::{Deserialize, Serialize};
@@ -109,8 +109,9 @@ fn view_of(k: &records::RecordKind) -> FlowRecordKind {
 
 /// 直した跡 (新しい順)。
 ///
-/// 跡は書く前に残すので、同時に直して書けなかった分も行がある。今の値からさかのぼり、
-/// つながらない行は「実際には変わっていない」として外す
+/// 跡は書く前に残すので、書けなかった分も行がある。同時に直して書けなかった行は印
+/// ([`records::UNSAVED`]) で外す。印の無い行のうち、今の値より新しい (まだ書いていない・DB の失敗で
+/// 書けなかった) 行は、後の値が今の値と違うので外す
 async fn history(
     audit: &AuditDb,
     deal_id: &str,
@@ -129,16 +130,17 @@ async fn history(
         )
     })
     .await?;
-    let mut expect: HashMap<(String, String), String> = now
-        .iter()
-        .map(|r| ((r.kind.clone(), r.sub_id.clone()), r.value.clone()))
-        .collect();
+    // 今の値まで届いた記録
+    let mut reached: HashSet<(String, String)> = HashSet::new();
     let mut out = Vec::new();
     for r in rows {
         let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let Ok(meta) = serde_json::from_str::<Value>(&s("meta")) else {
             continue;
         };
+        if meta[records::UNSAVED] == true {
+            continue;
+        }
         let m = |k: &str| meta[k].as_str().unwrap_or("").to_string();
         let c = FlowRecordChange {
             kind: m("kind"),
@@ -150,11 +152,13 @@ async fn history(
                 .unwrap_or_else(|| s("account_id")),
             at: s("at"),
         };
-        let slot = expect
-            .entry((c.kind.clone(), c.sub_id.clone()))
-            .or_default();
-        if *slot == c.after {
-            slot.clone_from(&c.before);
+        let key = (c.kind.clone(), c.sub_id.clone());
+        let current = now
+            .iter()
+            .find(|r| r.kind == c.kind && r.sub_id == c.sub_id)
+            .map_or("", |r| r.value.as_str());
+        if reached.contains(&key) || current == c.after {
+            reached.insert(key);
             out.push(c);
         }
     }

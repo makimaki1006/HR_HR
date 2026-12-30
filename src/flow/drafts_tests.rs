@@ -936,6 +936,76 @@ async fn 行が消えた後でも案件の記録を開いて直せ_直した人�
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn 同時に同じ値へ直したら_跡には書けた人だけが出る() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    let a = e.login(ADMIN).await;
+    let who = |n: &str| Who {
+        email: format!("{n}@example.com"),
+        account_id: format!("{n}@example.com"),
+        ..Default::default()
+    };
+    let save = |v: &'static str, base: &'static str, n: &'static str| {
+        let (audit, who) = (e.audit.clone(), who(n));
+        async move { records::save(&audit, DEAL, "first_mtg_date", "", v, Some(base), &who).await }
+    };
+    save("2099-12-20", "", "first").await.unwrap();
+    // late が跡を残してから書くまでの間に、first が同じ値へ直し終えた
+    e.conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            r#"CREATE TRIGGER race AFTER INSERT ON activity_logs WHEN NEW.account_id = 'late@example.com'
+               BEGIN
+                 INSERT INTO activity_logs (id, account_id, at, event_type, target_type, target_id, meta)
+                 VALUES ('race', 'first@example.com', NEW.at, 'flow_record', 'deal', NEW.target_id,
+                   '{"kind":"first_mtg_date","sub_id":"","before":"2099-12-20","after":"2099-12-22"}');
+                 UPDATE activity_logs SET at = '9999' WHERE id = NEW.id;
+                 UPDATE flow_records SET value = '2099-12-22', by_email = 'first@example.com';
+               END;"#,
+        )
+        .unwrap();
+    assert_eq!(
+        save("2099-12-22", "2099-12-20", "late").await,
+        Err(SaveError::Conflict)
+    );
+    let uri = format!("/api/flow/records/{DEAL}");
+    let (_, d) = e.send("GET", &uri, Some(&a), false, Value::Null).await;
+    assert_eq!(d["records"][0]["by"], "first@example.com");
+    let by: Vec<&str> = d["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["by"].as_str().unwrap())
+        .collect();
+    assert_eq!(by, ["first@example.com", "first@example.com"], "{d}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 先に直した人の予定日の合わせは_後の人の日時を戻さない() {
+    let (audit, _conn) = start_sqlite_audit().await;
+    let who = Who::default();
+    for (kind, v) in [
+        ("first_mtg_date", "2099-12-20"),
+        ("first_mtg_at", "2099-12-23T10:00"),
+    ] {
+        records::save(&audit, DEAL, kind, "", v, None, &who)
+            .await
+            .unwrap();
+    }
+    let day = || async {
+        records::of_deal(&audit, DEAL).await.unwrap()[1]
+            .value
+            .clone()
+    };
+    let sync = super::drafts::routes::sync_first_mtg_date;
+    sync(&audit, DEAL, "2099-12-22T10:00", &who).await.unwrap();
+    assert_eq!(day().await, "2099-12-20");
+    sync(&audit, DEAL, "2099-12-23T10:00", &who).await.unwrap();
+    assert_eq!(day().await, "2099-12-23");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn 担当でない人の下書きの応答には記録の値と入れた人が入らない() {
     let _sw = Switches::set(None).await;
     let e = env().await;
