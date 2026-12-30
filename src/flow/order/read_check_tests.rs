@@ -672,6 +672,7 @@ fn base_form() -> OrderForm {
             quote: None,
         }],
         unreadable: Vec::new(),
+        unread: Vec::new(),
         quotes: Default::default(),
     }
 }
@@ -1022,6 +1023,133 @@ fn period_match_when_only_months_are_readable() {
         .unwrap_or("")
         .contains("満了日は読めませんでした"));
     assert_eq!(r.verdict, Verdict::AllMatch);
+}
+
+// ----- 2 回目のレビュー 1: 期間の片方しか比べていない -----
+
+#[test]
+fn one_sided_period_is_compared_by_start_and_months() {
+    let check = |f: &OrderForm, deal: &DealValues| {
+        let r = first_check(f, deal, &FirstCheckConfig::default());
+        let row = row_of(&r, CheckField::Period).clone();
+        (r.verdict, row)
+    };
+    // 書類に利用期間が無く、取引の満了日が「開始日 + 12 か月」と違う
+    let mut f = base_form();
+    f.lines[0].period = None;
+    let mut deal = base_deal();
+    deal.end = Some(d(2026, 12, 31));
+    let (verdict, row) = check(&f, &deal);
+    assert_eq!(verdict, Verdict::NeedsReview, "{row:?}");
+    assert!(row.note.unwrap().contains("2026-12-31"));
+    // 開始日 + 月数と合えば「合っている」
+    deal.end = Some(d(2027, 8, 9));
+    assert_eq!(check(&f, &deal).0, Verdict::AllMatch);
+
+    // 書類に数量が無く利用期間が 1 年、取引の月数が 6 か月
+    let mut f = base_form();
+    f.lines[0].months = None;
+    let mut deal = base_deal();
+    deal.months = Some(6);
+    let (verdict, row) = check(&f, &deal);
+    assert_eq!(verdict, Verdict::NeedsReview, "{row:?}");
+    // 取引の開始日が無ければ、比べられないので人が確かめる
+    deal.months = Some(12);
+    assert_eq!(check(&f, &deal).0, Verdict::AllMatch);
+    deal.start = None;
+    let (_, row) = check(&f, &deal);
+    assert_ne!(row.outcome, CheckOutcome::Match);
+}
+
+// ----- 2 回目のレビュー 2: 開始日と利用期間の始まり -----
+
+#[test]
+fn start_date_and_period_start_must_agree() {
+    let text = LABELED.replace("2026/8/10 ～ 2027/8/9", "2026/9/1 ～ 2027/8/31");
+    let f = read_form_text(&text, &labels());
+    let mut deal = base_deal();
+    deal.end = Some(d(2027, 8, 31));
+    let r = first_check(&f, &deal, &FirstCheckConfig::default());
+    assert_ne!(r.verdict, Verdict::AllMatch, "{r:?}");
+    assert!(r.problems.iter().any(|p| p.contains("利用期間の始まり")));
+}
+
+// ----- 2 回目のレビュー 3・4: 読み残した文字 -----
+
+#[test]
+fn any_text_left_unread_blocks_all_match_and_is_shown() {
+    let check = |text: &str| {
+        let f = read_form_text(text, &labels());
+        first_check(&f, &base_deal(), &FirstCheckConfig::default())
+    };
+    assert_eq!(check(LABELED).verdict, Verdict::AllMatch);
+    let row = "123,000 12 か月";
+    let plan = "プラン 架空プランA";
+    let no_unit = "\
+株式会社テスト興業御中
+品目 利用期間 数量
+架空プランA 2026/8/10 ～ 2027/8/9 12 か月
+発行日 2026/8/1
+架空オプション 2026/8/10 ～ 2027/8/9 12 か月
+小計(税別) 1,476,000
+消費税 147,600
+総計(税込) 1,623,600
+";
+    for (text, left) in [
+        // 明細の行の終わり
+        (CLEAN.replace(row, &format!("{row} 初月無料")), "初月無料"),
+        (
+            CLEAN.replace(row, &format!("{row} オプションB付き")),
+            "オプションB付き",
+        ),
+        // プランの行の後ろ
+        (
+            LABELED.replace(plan, &format!("{plan} 12か月 初月無料")),
+            "初月無料",
+        ),
+        (
+            LABELED.replace(plan, &format!("{plan} 12か月 + 架空オプション")),
+            "架空オプション",
+        ),
+        // 小計の後に、見出しの無い明細
+        (
+            format!("{CLEAN}架空オプション 2026/8/10 ～ 2027/8/9 45,000 12 か月 540,000\n"),
+            "架空オプション",
+        ),
+        // 値だけの明細・同じ明細がもう 1 行
+        (
+            format!("{CLEAN}2026/8/10 ～ 2027/8/9 45,000 12 か月\n"),
+            "45,000",
+        ),
+        (
+            format!("{CLEAN}架空プランA 2026/8/10 ～ 2027/8/9 123,000 12 か月\n"),
+            "架空プランA",
+        ),
+        // ページの下の文字で表が止まり、次のページに見出し無しで続く (単価の列が無い)
+        (no_unit.to_string(), "架空オプション"),
+        // 拾う言葉の一覧に無い条件
+        (format!("{CLEAN}備考 初月は半額とする\n"), "初月は半額"),
+    ] {
+        let r = check(&text);
+        assert_ne!(r.verdict, Verdict::AllMatch, "{text}");
+        assert!(
+            r.problems
+                .iter()
+                .any(|p| p.contains("読んでいない文字") && p.contains(left)),
+            "{left}: {:?}",
+            r.problems
+        );
+    }
+}
+
+#[test]
+fn ignored_labels_and_known_lines_are_configurable() {
+    let text = format!("{CLEAN}住所 架空県架空市1-2-3\nお客様控え\n");
+    assert_eq!(read_form_text(&text, &labels()).unread.len(), 2);
+    let mut l = labels();
+    l.ignored_labels = vec!["住所".into()];
+    l.known_lines.push("お客様控え".into());
+    assert!(read_form_text(&text, &l).unread.is_empty());
 }
 
 #[test]

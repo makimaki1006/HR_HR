@@ -75,6 +75,15 @@ pub struct FormLabels {
     /// ほかの見出し (住所・担当など)。値の途中で切って、続きを値に混ざらせない
     #[serde(default = "d_extra")]
     pub extra: Vec<String>,
+    /// 明細の列のうち、値を読まない見出し (合計など)
+    #[serde(default = "d_line_other")]
+    pub line_other: Vec<String>,
+    /// 決まった文 (書類の題など)。行の全体がこれと同じなら、読み残しに数えない
+    #[serde(default = "d_known_lines")]
+    pub known_lines: Vec<String>,
+    /// 行ごと読み飛ばしてよい見出し (住所など)。実物を見て決めるまで空 (= 全部を読み残しとして出す)
+    #[serde(default)]
+    pub ignored_labels: Vec<String>,
     /// 読む明細の行数の上限 (シートの明細は 5 行)
     #[serde(default = "d_max_lines")]
     pub max_lines: usize,
@@ -174,6 +183,12 @@ fn d_extra() -> Vec<String> {
         "有効期限".into(),
     ]
 }
+fn d_line_other() -> Vec<String> {
+    vec!["合計".into(), "金額".into()]
+}
+fn d_known_lines() -> Vec<String> {
+    vec!["【「リクロジ」サービス利用申込書兼見積書】".into()]
+}
 fn d_max_lines() -> usize {
     5
 }
@@ -198,6 +213,9 @@ impl Default for FormLabels {
             line_start: d_line_start(),
             line_stop: d_line_stop(),
             extra: d_extra(),
+            line_other: d_line_other(),
+            known_lines: d_known_lines(),
+            ignored_labels: Vec::new(),
             max_lines: d_max_lines(),
             lookahead: d_lookahead(),
         }
@@ -221,6 +239,9 @@ struct Labels {
     line_start: Vec<String>,
     line_stop: Vec<String>,
     extra: Vec<String>,
+    line_other: Vec<String>,
+    known_lines: Vec<String>,
+    ignored_labels: Vec<String>,
     max_lines: usize,
     lookahead: usize,
 }
@@ -262,6 +283,9 @@ impl FormLabels {
             line_start: compact_all(&self.line_start),
             line_stop: compact_all(&self.line_stop),
             extra: compact_all(&self.extra),
+            line_other: compact_all(&self.line_other),
+            known_lines: compact_all(&self.known_lines),
+            ignored_labels: compact_all(&self.ignored_labels),
             max_lines: self.max_lines.max(1),
             lookahead: self.lookahead,
         }
@@ -392,6 +416,9 @@ pub struct OrderForm {
     pub lines: Vec<FormLine>,
     /// 読めなかった欄 (人に見せる文)
     pub unreadable: Vec<String>,
+    /// どの欄にも読んでいない文字がある行 (そのままの文字)。1 つでもあれば「全項目一致」にしない
+    #[serde(default)]
+    pub unread: Vec<String>,
     /// 根拠 (欄の鍵 → 読んだ行の文字)
     pub quotes: BTreeMap<String, String>,
 }
@@ -1582,7 +1609,137 @@ pub fn read_form_text(text: &str, labels: &FormLabels) -> OrderForm {
 
     read_lines(&lines, &cfg, &all, &mut form);
     note_conditions(&lines, &mut form);
+    note_unread(&lines, &cfg, &all, &mut form);
     form
+}
+
+/// 読み残した文字がある行を、そのまま残す。
+///
+/// 値を読んだ行 (見出しの行・明細の行・宛名の行) からは、読んだ値と見出しを消し、文字が残れば読み残しとする
+/// (「架空プランA 12か月 初月無料」の「初月無料」)。それ以外の行は、決まった文でなければ全部が読み残し
+/// (小計の後に見出し無しで続く明細など)。
+fn note_unread(lines: &[String], cfg: &Labels, all: &[(FormField, String)], form: &mut OrderForm) {
+    // 読んだ値
+    let mut texts: Vec<String> = [&form.addressee, &form.corporate_name]
+        .into_iter()
+        .chain(form.lines.iter().map(|l| &l.plan))
+        .flatten()
+        .cloned()
+        .collect();
+    texts.sort_by_key(|t| std::cmp::Reverse(t.len()));
+    let mut numbers: Vec<i64> = [form.subtotal, form.tax, form.total]
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut dates: Vec<NaiveDate> = Vec::new();
+    let mut months: Vec<u32> = Vec::new();
+    for l in &form.lines {
+        numbers.extend(l.unit_price);
+        if let (Some(u), Some(m)) = (l.unit_price, l.months) {
+            numbers.push(u * i64::from(m));
+        }
+        dates.extend(l.start);
+        dates.extend(l.period.map(|(a, _)| a));
+        dates.extend(l.period.map(|(_, b)| b));
+        months.extend(l.months);
+    }
+    let mut names: Vec<String> = all.iter().map(|(_, l)| l.clone()).collect();
+    names.extend(cfg.line_other.iter().cloned());
+    let field_names: Vec<String> = all.iter().map(|(_, l)| l.clone()).collect();
+
+    // 明細の行は、読んだ回数だけ「読んだ行」とする (同じ行がもう 1 つあれば読み残し)
+    let mut rows: Vec<&String> = form.lines.iter().filter_map(|l| l.quote.as_ref()).collect();
+    let mut unread = Vec::new();
+    for line in lines {
+        let c = compact(line);
+        if cfg.known_lines.contains(&c)
+            || (!cfg.ignored_labels.is_empty()
+                && find_label_at_start(line, &cfg.ignored_labels).is_some())
+        {
+            continue;
+        }
+        let row = rows.iter().position(|q| *q == line);
+        if let Some(i) = row {
+            rows.remove(i);
+        }
+        let read = row.is_some()
+            || find_label_at_start(line, &field_names).is_some()
+            || form.addressee.as_deref().is_some_and(|a| compact(a) == c)
+            || [
+                FormField::Addressee,
+                FormField::CorporateName,
+                FormField::Subtotal,
+                FormField::Tax,
+                FormField::Total,
+            ]
+            .iter()
+            .any(|f| form.quotes.get(f.key()) == Some(line));
+        let left = if read {
+            let line = if row.is_some() {
+                strip_row_number(line)
+            } else {
+                line.clone()
+            };
+            has_text(&without_read(
+                &line, &texts, &numbers, &dates, &months, &names,
+            ))
+        } else {
+            has_text(line)
+        };
+        if left && !unread.contains(line) {
+            unread.push(line.clone());
+        }
+    }
+    form.unread = unread;
+}
+
+fn has_text(s: &str) -> bool {
+    s.chars().any(char::is_alphanumeric)
+}
+
+/// 行から、読んだ値と見出しを消した残り。読んだ値と違う日付・金額・月数は残る
+fn without_read(
+    line: &str,
+    texts: &[String],
+    numbers: &[i64],
+    dates: &[NaiveDate],
+    months: &[u32],
+    names: &[String],
+) -> String {
+    let mut s = line.to_string();
+    for t in texts {
+        s = s.replacen(t.as_str(), " ", 1);
+    }
+    for h in scan_dates(&s).iter().rev() {
+        if dates.contains(&h.date) {
+            s.replace_range(h.start..h.end, " ");
+        }
+    }
+    s = months_re()
+        .replace_all(&s, |c: &regex::Captures| {
+            let known = c[1].parse::<u32>().is_ok_and(|m| months.contains(&m));
+            if known {
+                " ".to_string()
+            } else {
+                c[0].to_string()
+            }
+        })
+        .into_owned();
+    while let Some((a, b)) = find_label_bounded(&s, names) {
+        s.replace_range(a..b, " ");
+    }
+    amount_re()
+        .replace_all(&s, |c: &regex::Captures| {
+            let known = parse_amount(&c[0]).is_some_and(|n| {
+                numbers.contains(&n) || u32::try_from(n).is_ok_and(|n| months.contains(&n))
+            });
+            if known {
+                " ".to_string()
+            } else {
+                c[0].to_string()
+            }
+        })
+        .into_owned()
 }
 
 /// 「初月無料」「割引」などの条件は、欄の値には出ない。読んでいない行にあれば、人が見るように残す。

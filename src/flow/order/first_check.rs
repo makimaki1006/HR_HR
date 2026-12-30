@@ -686,12 +686,40 @@ fn check_start(doc: Option<NaiveDate>, deal: Option<NaiveDate>) -> CheckRow {
     }
 }
 
-fn check_period(
-    doc_months: Option<u32>,
-    doc_end: Option<NaiveDate>,
-    deal_months: Option<u32>,
-    deal_end: Option<NaiveDate>,
-) -> CheckRow {
+/// 期間の片方の値 (開始日・月数・満了日)
+#[derive(Clone, Copy)]
+struct Period {
+    start: Option<NaiveDate>,
+    months: Option<u32>,
+    end: Option<NaiveDate>,
+}
+
+/// 月数だけがある側の「開始日 + 月数」と、満了日だけがある側の満了日を比べる。
+/// 合えば Ok、違えば Err(Some)、比べられなければ Err(None)
+fn months_against_end(a: Period, b: Period) -> Result<String, Option<String>> {
+    let derived = a
+        .start
+        .zip(a.months)
+        .and_then(|(s, m)| expected_end(s, m))
+        .ok_or(None::<String>)?;
+    let end = b.end.ok_or(None::<String>)?;
+    if derived == end {
+        Ok(format!(
+            "開始日と月数から出した満了日 {} で比べました",
+            day(end)
+        ))
+    } else {
+        Err(Some(format!(
+            "開始日と月数から出した満了日 {} と、もう片方の満了日 {} が違います",
+            day(derived),
+            day(end)
+        )))
+    }
+}
+
+fn check_period(doc: Period, deal: Period) -> CheckRow {
+    let (doc_months, doc_end) = (doc.months, doc.end);
+    let (deal_months, deal_end) = (deal.months, deal.end);
     let doc_text = match (doc_months, doc_end) {
         (Some(m), Some(e)) => Some(format!("{}か月（{} まで）", m, day(e))),
         (Some(m), None) => Some(format!("{}か月", m)),
@@ -749,13 +777,16 @@ fn check_period(
             ),
         );
     }
+    // 片方にしか無い値は、開始日 + 月数で出した満了日と突き合わせる
+    let mut one_sided: Vec<Result<String, Option<String>>> = Vec::new();
     match (doc_months, deal_months) {
         (Some(a), Some(b)) if a != b => {
             diffs.push(format!("月数が違います（書類 {}か月 / 取引 {}か月）", a, b))
         }
         (Some(_), Some(_)) => {}
         (None, None) => notes.push("月数は読めませんでした".to_string()),
-        _ => notes.push("月数は片方しか読めませんでした".to_string()),
+        (Some(_), None) => one_sided.push(months_against_end(doc, deal)),
+        (None, Some(_)) => one_sided.push(months_against_end(deal, doc)),
     }
     match (doc_end, deal_end) {
         (Some(a), Some(b)) if a != b => diffs.push(format!(
@@ -765,7 +796,8 @@ fn check_period(
         )),
         (Some(_), Some(_)) => {}
         (None, None) => notes.push("満了日は読めませんでした".to_string()),
-        _ => notes.push("満了日は片方しか読めませんでした".to_string()),
+        (Some(_), None) => one_sided.push(months_against_end(deal, doc)),
+        (None, Some(_)) => one_sided.push(months_against_end(doc, deal)),
     }
     if !diffs.is_empty() {
         return row(
@@ -775,6 +807,25 @@ fn check_period(
             deal_text,
             true,
             Some(diffs.join("。")),
+        );
+    }
+    let mut unsure = Vec::new();
+    for r in one_sided {
+        match r {
+            Ok(note) => notes.push(note),
+            Err(Some(why)) => unsure.push(why),
+            Err(None) => unsure
+                .push("月数か満了日が片方にしか無く、開始日と月数からも比べられません".to_string()),
+        }
+    }
+    if !unsure.is_empty() {
+        return row(
+            CheckField::Period,
+            CheckOutcome::Mismatch,
+            doc_text,
+            deal_text,
+            false,
+            Some(format!("{}。人が確かめてください", unsure.join("。"))),
         );
     }
     row(
@@ -854,11 +905,28 @@ pub fn first_check(
             }
         }
     }
+    // 開始日 と 利用期間の始まり
+    for (i, l) in form.lines.iter().enumerate() {
+        if let (Some(start), Some((from, _))) = (l.start, l.period) {
+            if start != from {
+                problems.push(format!(
+                    "明細{}行目: 開始日 {} と 利用期間の始まり {} が違います",
+                    i + 1,
+                    day(start),
+                    day(from)
+                ));
+            }
+        }
+    }
     // 読めなかった欄 (見出しが無かっただけの欄は除く) は、人が確かめる
     for u in &form.unreadable {
         if !u.ends_with("見出しが見つかりません") {
             problems.push(format!("書類: {u}"));
         }
+    }
+    // どの欄にも読んでいない文字は、条件かもしれないので、そのまま出して人が確かめる
+    for u in &form.unread {
+        problems.push(format!("書類に、読んでいない文字があります（{u}）"));
     }
 
     let company = check_company(form, deal, &mut problems);
@@ -941,10 +1009,16 @@ pub fn first_check(
             check_amount(form, deal, cfg),
             check_start(single.and_then(|l| l.start), deal.start),
             check_period(
-                single.and_then(|l| l.months),
-                single.and_then(|l| l.period.map(|(_, e)| e)),
-                deal.months,
-                deal.end,
+                Period {
+                    start: single.and_then(|l| l.start),
+                    months: single.and_then(|l| l.months),
+                    end: single.and_then(|l| l.period.map(|(_, e)| e)),
+                },
+                Period {
+                    start: deal.start,
+                    months: deal.months,
+                    end: deal.end,
+                },
             ),
         )
     };
