@@ -256,10 +256,11 @@ export function buildFixtureResponse(today: string = todayJst()): FlowTasksRespo
     problems: [],
     tasks,
     carried: [],
+    unread_rules: 0,
   };
 }
 
 /** 「やること 0 件」の見本（読めたが 1 件も無い）。 */
 export function buildEmptyResponse(today: string = todayJst()): FlowTasksResponse {
-  return { as_of: at(today, "09:15"), stale: false, enabled: true, problems: [], tasks: [], carried: [] };
+  return { as_of: at(today, "09:15"), stale: false, enabled: true, problems: [], tasks: [], carried: [], unread_rules: 0 };
 }

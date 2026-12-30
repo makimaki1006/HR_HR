@@ -116,7 +116,7 @@ fn 部品が使う番号は全部_決まりの表か議事の約束にある() {
     }
 }
 
-/// 決まりの表の番号は、全部、画面の工程の分け方 (`flowModel.ts` の `JUNCTION_STAGE`) にある
+/// 決まりの表と議事の約束の番号は、全部、画面の工程の分け方 (`flowModel.ts` の `JUNCTION_STAGE`) にある
 /// (無いと画面の「そのほか」に出る)
 #[test]
 fn 決まりの表の番号は全部_画面の工程の分け方にある() {
@@ -130,6 +130,7 @@ fn 決まりの表の番号は全部_画面の工程の分け方にある() {
         .rules
         .iter()
         .map(|r| r.id.clone())
+        .chain(std::iter::once(external::JUNCTION.to_string()))
         .filter(|id| !body.contains(&format!("\n  {id}: \"")))
         .collect();
     assert!(

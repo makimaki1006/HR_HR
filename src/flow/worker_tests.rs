@@ -558,6 +558,30 @@ async fn 最初の周回で読めない決まりがあっても_ほかの結果�
 }
 
 #[tokio::test]
+async fn 最初の周回で全部の決まりが読めなければas_ofを空にし_読めていない数を出す() {
+    let (client, st) = start_fake(Fake {
+        results: vec![("1095457875".into(), bpo_apo("60"))],
+        // Search はどれも filterGroups を持つので、全部 500 にする
+        fail: Some("filterGroups".into()),
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |_| true);
+    // 1 つも読めていないうちは、「0 件」と読ませない
+    assert!(r.as_of.is_empty(), "{:?}", r.problems);
+    assert!(r.unread_rules > 0);
+    // 1 つでも読めれば as_of を出し、読めていない数も減る
+    st.lock().unwrap().fail = None;
+    let later = at("2026-12-16T10:15:00+09:00");
+    flow.run_cycle(&client, None, later, "1234").await;
+    let r = flow.response(later, |_| true);
+    assert!(!r.as_of.is_empty());
+    assert_eq!(r.unread_rules, 0, "{:?}", r.problems);
+}
+
+#[tokio::test]
 async fn 一度の条件で10000件を超えたら窓を割って読む_割れなければ途中までと出す() {
     // 30 日より広い窓は多すぎる、と答える偽物
     let (client, st) = start_fake(Fake {

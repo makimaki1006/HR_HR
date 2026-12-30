@@ -185,6 +185,8 @@ pub struct Snapshot {
     pub made_at: Option<Instant>,
     /// 動かし始める日 (応答で `carried` に分ける)
     pub go_live: Option<chrono::NaiveDate>,
+    /// まだ一度も読めていない決まりの数
+    pub unread_rules: u32,
 }
 
 /// 見張り役の状態 (プロセスに 1 つ)
@@ -1133,19 +1135,31 @@ impl FlowState {
         sort_tasks(&mut tasks);
         // 定義・担当者を読めて、記録を読む決まり全部を一度は読もうとしたか (担当ごとの件数は数え終わりを待たない)。
         // 読めなかった決まりは problems に出し、ほかの決まりの結果と as_of は出す
+        // 全部が読めなかった最初の周回は「0 件」と読ませないよう、少なくとも 1 つ読めるまで as_of を出さない
+        let waited: Vec<&ResolvedRule> = rules
+            .iter()
+            // HR_HR の中の計算を待つ決まり・預かりは、読めない理由を problems に出すので待たない
+            .filter(|r| {
+                r.rule.kind != RuleKind::Calendar
+                    && r.rule.source.is_none()
+                    && r.rule.aggregate != Some(Aggregate::Holding)
+            })
+            .collect();
+        // 記録を Search で読む決まりのうち、まだ一度も読めていないもの
+        let searched: Vec<&ResolvedRule> = rules.iter().filter(|r| reads_records(r)).collect();
+        let unread_rules = searched
+            .iter()
+            .filter(|r| !inner.records.contains_key(&r.rule.id))
+            .count() as u32;
         let complete = pipelines.is_some()
             && inner.owners.is_some()
-            && rules
-                .iter()
-                // HR_HR の中の計算を待つ決まり・預かりは、読めない理由を problems に出すので待たない
-                .filter(|r| {
-                    r.rule.kind != RuleKind::Calendar
-                        && r.rule.source.is_none()
-                        && r.rule.aggregate != Some(Aggregate::Holding)
-                })
-                .all(|r| {
-                    inner.records.contains_key(&r.rule.id) || inner.attempted.contains(&r.rule.id)
-                });
+            && waited.iter().all(|r| {
+                inner.records.contains_key(&r.rule.id) || inner.attempted.contains(&r.rule.id)
+            })
+            && (searched.is_empty()
+                || searched
+                    .iter()
+                    .any(|r| inner.records.contains_key(&r.rule.id)));
         inner.ever_complete |= complete;
         let ever_complete = inner.ever_complete;
         let owner_emails = owners
@@ -1164,6 +1178,7 @@ impl FlowState {
             deal_owners,
             made_at: Some(Instant::now()),
             go_live: cfg.go_live_date,
+            unread_rules,
         };
         if let Ok(mut s) = self.snapshot.write() {
             *s = snap;
@@ -1201,6 +1216,7 @@ impl FlowState {
             stale,
             enabled: true,
             problems,
+            unread_rules: snap.unread_rules,
             carried: snap
                 .tasks
                 .iter()
@@ -1230,14 +1246,21 @@ fn reads_records(r: &ResolvedRule) -> bool {
         )
 }
 
-/// 動かし始める日より前に始まっていた「やること」か
+/// 動かし始める日より前から残っている「やること」か (D108: 始まりも期限も動かし始める日より前のものだけ。
+/// 期限が動かし始める日以降なら普通に出し、過ぎれば期限切れにする)
 pub fn is_carried(t: &FlowTask, go_live: Option<chrono::NaiveDate>) -> bool {
     let Some(g) = go_live else {
         return false;
     };
-    DateTime::parse_from_rfc3339(&t.started_at)
+    let started_before = DateTime::parse_from_rfc3339(&t.started_at)
         .map(|d| d.with_timezone(&jst()).date_naive() < g)
-        .unwrap_or(false)
+        .unwrap_or(false);
+    // 期限の無い行 (担当ごとの件数など) は始まりだけで決める
+    let due_before = match chrono::NaiveDate::parse_from_str(&t.due_on, "%Y-%m-%d") {
+        Ok(d) => d < g,
+        Err(_) => t.due_on.is_empty(),
+    };
+    started_before && due_before
 }
 
 /// 範囲より前の件数を数える決まりか (取り込みの集計と、元の日が過ぎたら消える決まりは数えない)

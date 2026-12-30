@@ -381,6 +381,19 @@ function Carried({
   );
 }
 
+/** やることが 0 件のときの文。読めていない決まりがあるとき・前から残っているものだけのときは言い切らない */
+function zeroMessage(scope: Scope, unreadRules: number, carriedRows: number): string {
+  if (unreadRules > 0) {
+    return `いま出せるやることは 0 件です。ただし、まだ一度も読めていない決まりが ${String(unreadRules)} 個あるので、ほかにもあるかもしれません。`;
+  }
+  if (carriedRows > 0) {
+    return "新しく始まったやることは 0 件です。動かし始める前から残っているものは、下の「前から残っているもの」にあります。";
+  }
+  return scope === "unassigned"
+    ? "担当が決まっていない行はありません（0 件）。"
+    : "いま、やることはありません（0 件）。";
+}
+
 function Body({
   data,
   groups,
@@ -411,10 +424,7 @@ function Body({
   const showAssignee = scope !== "me";
   const openAll =
     groups.reduce((sum, group) => sum + group.tasks.length, 0) <= SMALL_LIST_ROWS;
-  const zeroText =
-    scope === "unassigned"
-      ? "担当が決まっていない行はありません（0 件）。"
-      : "いま、やることはありません（0 件）。";
+  const zeroText = zeroMessage(scope, data.unread_rules, carried.length);
   return (
     <>
       {(data.stale || data.problems.length > 0) && (

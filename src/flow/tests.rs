@@ -591,7 +591,9 @@ fn j03_架電していない未済を1000件以上持つ人は預かりとして
 #[test]
 fn 動かし始める前からの分は担当ごとに分けて残し_期限切れに数えない() {
     let mut run = Run::new();
-    run.go_live = Some(NaiveDate::from_ymd_opt(2026, 12, 5).unwrap());
+    // 12/01・12/02 に始まった分は期限 (12/15・12/16) も動かし始める日より前。
+    // 12/08 に始まった分は期限 (12/22) が動かし始める日の後なので、普通の行に出す (D108)
+    run.go_live = Some(NaiveDate::from_ymd_opt(2026, 12, 21).unwrap());
     // 同じ担当に、前から (12/01) の 2 件と、新しく (12/08) 始まった 1 件
     let recs = [
         unworked("1", "301", "2026-12-01T01:00:00Z", ""),
@@ -632,6 +634,13 @@ fn 動かし始める前からの分は担当ごとに分けて残し_期限切�
     run.go_live = None;
     let out = run.at("J06", later, &[bpo_apo("10", "301", "301")]);
     assert!(out.tasks[0].overdue_days > 0);
+    // 始まりは前でも、期限 (12/16) が動かし始める日以降なら普通の行にし、過ぎれば期限切れに数える (D108)
+    run.go_live = Some(NaiveDate::from_ymd_opt(2026, 12, 16).unwrap());
+    let out = run.at("J06", later, &[bpo_apo("10", "301", "301")]);
+    assert_eq!(out.tasks[0].due_on, "2026-12-16");
+    assert!(out.tasks[0].overdue_days > 0);
+    assert!(!out.tasks[0].key.ends_with(super::detect::CARRIED_SUFFIX));
+    assert!(!super::worker::is_carried(&out.tasks[0], run.go_live));
 }
 
 fn unworked(id: &str, owner: &str, assigned: &str, last_call: &str) -> FlowRecord {
@@ -1224,6 +1233,7 @@ fn 応答の形はjsonで仕様のとおり() {
         problems: vec![],
         tasks: vec![t],
         carried: vec![],
+        unread_rules: 0,
     })
     .unwrap();
     let keys: Vec<&str> = v["tasks"][0]
@@ -1268,7 +1278,15 @@ fn 応答の形はjsonで仕様のとおり() {
     top.sort();
     assert_eq!(
         top,
-        ["as_of", "carried", "enabled", "problems", "stale", "tasks"]
+        [
+            "as_of",
+            "carried",
+            "enabled",
+            "problems",
+            "stale",
+            "tasks",
+            "unread_rules"
+        ]
     );
     let _ = jst();
 }

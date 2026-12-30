@@ -547,9 +547,11 @@ fn object_type(o: ObjectKind) -> FlowObjectType {
 /// 動かし始める前から残っていた集計の行の key の末尾
 pub const CARRIED_SUFFIX: &str = ":before";
 
-/// 動かし始める日 (`go_live_date`) より前に始まっていたか
-fn is_carried(start: DateTime<FixedOffset>, ctx: &DetectCtx) -> bool {
-    ctx.go_live.is_some_and(|g| start.date_naive() < g)
+/// 動かし始める日 (`go_live_date`) より前から残っていたか (D108: 始まりも期限もその日より前のものだけ。
+/// 期限がその日以降なら普通の行にし、過ぎれば期限切れに数える)
+fn is_carried(start: DateTime<FixedOffset>, due: NaiveDate, ctx: &DetectCtx) -> bool {
+    ctx.go_live
+        .is_some_and(|g| start.date_naive() < g && due < g)
 }
 
 struct Base {
@@ -565,7 +567,7 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
     // 集計の行は代表の記録の項目で期限を決めない
     let due = due_of(rule, r.filter(|_| b.count.is_none()), b.visible, ctx);
     let (email, name, missing, source) = assignee_of(rule, r, ctx);
-    let carried = is_carried(b.start, ctx);
+    let carried = is_carried(b.start, due, ctx);
     FlowTask {
         key: b.key,
         junction: rule.rule.id.clone(),
@@ -670,8 +672,10 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
                     r.prop("hs_object_source_detail_1"),
                 ),
             };
+            // 集計の行の期限は代表の記録の項目で決めない (make_task と同じ)
+            let carried = is_carried(start, due_of(rule, None, visible, ctx), ctx);
             let e = groups
-                .entry((group, is_carried(start, ctx)))
+                .entry((group, carried))
                 .or_insert((0, start, visible, r));
             e.0 += r.weight.unwrap_or(1);
             if start < e.1 {
