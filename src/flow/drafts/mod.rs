@@ -107,7 +107,6 @@ static ALL: &[&dyn Drafter] = &[
     &sample::DRAFTER,
     // 2-2 BPO のアポを FS に渡す
     &apo_handover::DRAFTER,
-
     // 2-3 前日の確認
 
     // 2-4 BPO の取引の実施・未実施
@@ -130,7 +129,6 @@ static ALL: &[&dyn Drafter] = &[
 
     // 2-13 再契約の先
     &winback::DRAFTER,
-
     // 3-3 目標の案
 
     // 3-5 掲載前の確認
