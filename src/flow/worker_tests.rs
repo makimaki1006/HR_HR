@@ -980,3 +980,197 @@ async fn 済みの印は読めるまで周回ごとに読み直す() {
     );
     assert!(r.tasks.iter().all(|t| t.key != key));
 }
+
+#[tokio::test]
+async fn 議事の約束をやることに足し_読めなくなっても前の分を残して知らせる() {
+    use super::external::{ExternalPromise, ExternalWho, PhoneRead, PromiseRead};
+    let promise = |who| ExternalPromise {
+        deal_id: "7001".into(),
+        deal_name: "架空取引".into(),
+        text: "求人票を直す".into(),
+        who,
+        due: Some("2026-12-14".into()),
+        said_on: "2026-12-10".into(),
+        from_minutes: true,
+        evidence: None,
+        event: false,
+        old: false,
+        mark: "abc".into(),
+        quote: None,
+        link: None,
+        link_label: String::new(),
+        stale: None,
+        assignee: Some(("cs1@example.com".into(), "架空 二郎".into())),
+        as_of: Some("12/16 07:10".into()),
+    };
+    let day = at(NOW).date_naive();
+    let read = |list, phone, has_phone| {
+        Ok(Some(PromiseRead {
+            list,
+            stamp: None,
+            phone,
+            has_phone,
+        }))
+    };
+    let (client, st) = start_fake(Fake::default()).await;
+    let flow = flow_with_config().await;
+    let own = |flow: &FlowState| -> Vec<super::FlowTask> {
+        flow.snapshot()
+            .tasks
+            .into_iter()
+            .filter(|t| t.junction == super::external::JUNCTION)
+            .collect()
+    };
+    // まだ読めていないとき: 「無い」とは言わない
+    flow.set_promises(Err("案件の一覧を準備しています".into()), day);
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let problems = flow.snapshot().problems.join("／");
+    assert!(own(&flow).is_empty());
+    assert!(
+        problems.contains("準備しています（まだ出せていません）"),
+        "{problems}"
+    );
+    // 読めた: 弊社の分だけが、担当つきで出る。文は一覧に出ない
+    let before = searches(&st);
+    flow.set_promises(
+        read(
+            vec![promise(ExternalWho::Ours), promise(ExternalWho::Customer)],
+            PhoneRead::Read,
+            true,
+        ),
+        day,
+    );
+    assert_eq!(searches(&st), before);
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let tasks = own(&flow);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].assignee_email.as_deref(), Some("cs1@example.com"));
+    assert!(tasks[0].action.contains("12/16 07:10 に読んだ記録"));
+    assert!(!serde_json::to_string(&tasks)
+        .unwrap()
+        .contains("求人票を直す"));
+    // 「済み」を押すと消える
+    let shown = |flow: &FlowState| {
+        flow.response(at(NOW), |t| t.junction == super::external::JUNCTION)
+            .tasks
+            .len()
+    };
+    assert_eq!(shown(&flow), 1);
+    flow.mark_done_local(&tasks[0].key);
+    assert_eq!(shown(&flow), 0);
+    // 次の引き直しが失敗しても、前に読めた分を残す
+    flow.set_promises(Err("案件の記録を読めませんでした".into()), day);
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    assert_eq!(own(&flow).len(), 1);
+    assert!(flow
+        .snapshot()
+        .problems
+        .iter()
+        .any(|p| p.contains("前に読めた分を出しています")));
+
+    // 電話の要約だけ読めない: 議事の分は新しくし、前の電話の約束は残して知らせる
+    let phone = |said_on: &str, mark: &str| ExternalPromise {
+        from_minutes: false,
+        said_on: said_on.into(),
+        mark: mark.into(),
+        ..promise(ExternalWho::Ours)
+    };
+    let unread = |flow: &FlowState| {
+        flow.snapshot()
+            .problems
+            .iter()
+            .any(|p| p.contains("電話の約束を読めていません"))
+    };
+    flow.set_promises(
+        read(
+            vec![phone("2026-12-11", "p1"), phone("2026-11-01", "p2")],
+            PhoneRead::Read,
+            true,
+        ),
+        day,
+    );
+    for (phone, has_phone) in [(PhoneRead::Failed, false), (PhoneRead::Held, false)] {
+        flow.set_promises(
+            read(vec![promise(ExternalWho::Ours)], phone, has_phone),
+            day,
+        );
+        flow.run_cycle(&client, None, at(NOW), "1234").await;
+        let mut keys: Vec<String> = own(&flow).into_iter().map(|t| t.key).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["J20c:7001:2026-12-10:abc", "J20c:7001:2026-12-11:p1"]
+        );
+        assert!(unread(&flow));
+    }
+    // 読めたら、注意は消える
+    flow.set_promises(read(vec![], PhoneRead::Read, true), day);
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    assert!(own(&flow).is_empty() && !unread(&flow));
+}
+
+#[tokio::test]
+async fn 議事の約束の元を取り直すのは営業日の朝1回_失敗したら9時までに2回まで() {
+    let (hd, hy) = super::rules::FlowConfig::default_rules().holiday_set();
+    let cal = super::detect::BusinessCalendar::new(hd, hy);
+    let long = Duration::from_secs(3600);
+    // (時刻, 起動してからの時間, 読むか, 読んだら全部読めたか)
+    let run = |flow: Arc<FlowState>, steps: &[(&str, Duration, bool, bool)]| {
+        for (now, uptime, due, ok) in steps {
+            assert_eq!(
+                flow.promises_refresh_due(at(now), *uptime, &cal),
+                *due,
+                "{now}"
+            );
+            if *due && *ok {
+                flow.promises_refreshed();
+            }
+        }
+    };
+    // 読めた日は 1 回だけ。休みの日と夜は読まない
+    run(
+        flow_with_config().await,
+        &[
+            ("2026-12-14T06:59:00+09:00", long, false, true),
+            ("2026-12-14T07:05:00+09:00", long, true, true),
+            ("2026-12-14T07:20:00+09:00", long, false, true),
+            ("2026-12-14T09:00:00+09:00", long, false, true),
+            ("2026-12-15T07:00:00+09:00", long, true, true),
+            ("2026-12-19T07:10:00+09:00", long, false, true),
+            ("2026-12-30T07:10:00+09:00", long, false, true),
+            // 周回の間隔が長くて 7 時台を飛ばしても、その日の分は読む
+            ("2027-01-04T10:30:00+09:00", long, true, true),
+        ],
+    );
+    // 失敗したら 15 分以上空けて 2 回まで
+    run(
+        flow_with_config().await,
+        &[
+            ("2026-12-14T07:00:00+09:00", long, true, false),
+            ("2026-12-14T07:10:00+09:00", long, false, false),
+            ("2026-12-14T07:15:00+09:00", long, true, false),
+            ("2026-12-14T07:30:00+09:00", long, true, false),
+            ("2026-12-14T07:45:00+09:00", long, false, false),
+            // 次の日はまた最初から。9 時を過ぎたらやり直さない
+            ("2026-12-15T08:50:00+09:00", long, true, false),
+            ("2026-12-15T09:05:00+09:00", long, false, false),
+        ],
+    );
+    // 再起動: 5 分たってから、営業日の 7〜19 時だけ 1 回
+    let min = |m: u64| Duration::from_secs(m * 60);
+    run(
+        flow_with_config().await,
+        &[
+            ("2026-12-14T14:00:00+09:00", min(2), false, false),
+            ("2026-12-14T14:03:00+09:00", min(5), true, false),
+            ("2026-12-14T14:20:00+09:00", min(22), false, false),
+        ],
+    );
+    run(
+        flow_with_config().await,
+        &[
+            ("2026-12-14T19:00:00+09:00", min(5), false, false),
+            ("2026-12-19T14:00:00+09:00", min(5), false, false),
+        ],
+    );
+}

@@ -68,7 +68,10 @@ mod listing_retry;
 mod listing_status;
 mod listings;
 // 5-5 の下書き（質問の画面と同じ計算）と、3-4 の議事の約束が使う
-pub(crate) use listings::tools::{mtg_reminder::promises as mtg_promises, similar, ToolError};
+pub(crate) use listings::tools::{
+    mtg_reminder::{promises as mtg_promises, refresh_promise_sources, PromiseStamp},
+    similar, ToolError,
+};
 
 /// 議事・電話の要約の文の、名前と会議番号・パスコードを伏せる（MTG の前の知らせと同じ決まり、ADR-048）。
 /// 社員の名前の一覧は渡さないので、社員の名前も伏せることがある（迷うときは伏せる）。流れの見張り役の下書きが使う。

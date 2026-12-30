@@ -80,6 +80,7 @@ describe("工程の順", () => {
     expect(stageOf("J18")).toBe("handover");
     expect(stageOf("J19")).toBe("first");
     expect(stageOf("J20")).toBe("listing");
+    expect(stageOf("J20c")).toBe("operation");
     expect(stageOf("J21")).toBe("applicant");
     expect(stageOf("J22")).toBe("operation");
     expect(stageOf("J24")).toBe("renewal");

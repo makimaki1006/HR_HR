@@ -230,6 +230,30 @@ pub(super) async fn set_snapshot_for_test(
 pub(super) async fn view(service: &JobReadService) -> View {
     view_inner(service, false).await
 }
+/// 手元の取引の一覧 (読み終えた時刻つき)。期限を過ぎていても、読み直しを始めない。
+pub(super) async fn held(service: &JobReadService) -> Option<(Instant, Arc<Snapshot>)> {
+    service.owner_todo.state.lock().await.snapshot.clone()
+}
+/// 手元の担当者の一覧。期限を過ぎていても、読み直さない。
+pub(super) async fn held_owners(service: &JobReadService) -> Option<Vec<Owner>> {
+    let held = service.owner_todo.owners.lock().await;
+    held.as_ref().map(|(_, owners)| owners.clone())
+}
+/// 取引の一覧と担当者を読み直し、終わるまで待つ (見張り役が営業日の朝に呼ぶ)。
+/// 失敗したら待つのをやめて false (手元の値は残る)。
+pub(super) async fn refresh_and_wait(service: &JobReadService) -> bool {
+    let mut service = service.clone();
+    service.hs = service.hs.background();
+    let owners_read = owners(&service).await.is_ok();
+    loop {
+        let v = view(&service).await;
+        let fresh = v.read_at.is_some_and(|at| at.elapsed() < TTL);
+        if fresh || v.failed {
+            return fresh && owners_read;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
 /// 重い応募の更新は、ホーム／次にやることを開く要求だけが開始する。
 pub(super) async fn work_view(service: &JobReadService) -> View {
     view_inner(service, true).await
