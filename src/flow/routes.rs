@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tower_sessions::Session;
 
-use super::detect::jst;
+use super::detect::{jst, BusinessCalendar};
+use super::read::search_limit_problems;
 use super::rules::{resolve, FlowConfig};
 use super::worker::{save_mark, save_settings, unconfirmed_units, FlowState};
 use crate::crm::rbac::{self, CrmAccess};
@@ -343,11 +344,26 @@ async fn put_rules(
             "HubSpot のパイプライン定義をまだ読めていないので、保存できません。何も保存されていません",
         );
     };
-    let problems = resolve(&cfg, &pipelines).1;
+    let (rules, problems) = resolve(&cfg, &pipelines);
     if !problems.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "unknown_stages", "message": "ステージの名前が HubSpot と合いません。何も保存されていません", "problems": problems })),
+        )
+            .into_response();
+    }
+    let (days, yearly) = cfg.holiday_set();
+    let problems = search_limit_problems(
+        &rules,
+        &pipelines,
+        chrono::Utc::now().with_timezone(&jst()).date_naive(),
+        &BusinessCalendar::new(days, yearly),
+        cfg.lookback_days,
+    );
+    if !problems.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "too_many_conditions", "message": "条件が多すぎて HubSpot で検索できない決まりがあります。何も保存されていません", "problems": problems })),
         )
             .into_response();
     }

@@ -919,6 +919,24 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(v["error"], "unknown_stages");
+    // 検索の条件が多すぎる → 400 (担当を名指しする分も数える)
+    let mut cfg = FlowConfig::default_rules();
+    let j04 = cfg.rules.iter_mut().find(|r| r.id == "J04").unwrap();
+    j04.conditions.push(super::rules::Condition::NotEmpty {
+        property: "dealname".into(),
+    });
+    let (s, v) = call(
+        &app,
+        "PUT",
+        "/api/flow/rules",
+        Some(&admin),
+        true,
+        &serde_json::to_string(&cfg).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "too_many_conditions");
+    assert_eq!(v["problems"].as_array().unwrap().len(), 1, "{v}");
     // 形もステージ名も正しいが監査 DB が無い → 503
     let (s, v) = call(
         &app,

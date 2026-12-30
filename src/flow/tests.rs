@@ -2398,3 +2398,63 @@ fn 毎日1回読む決まりは朝の時刻を過ぎた最初の周回で読む(
     r.read_daily_at = Some("7時半".into());
     assert!(cfg.validate().is_err());
 }
+
+fn search_limits(cfg: &FlowConfig) -> Vec<String> {
+    let (days, yearly) = cfg.holiday_set();
+    super::read::search_limit_problems(
+        &resolved(cfg),
+        &pipelines(),
+        at(NOW).date_naive(),
+        &BusinessCalendar::new(days, yearly),
+        cfg.lookback_days,
+    )
+}
+
+#[test]
+fn 既定の表の検索はhubspotの上限に収まる() {
+    assert_eq!(search_limits(&config()), Vec::<String>::new());
+    assert_eq!(
+        search_limits(&FlowConfig::default_rules()),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn 条件が多すぎる決まりは名前を挙げて知らせる() {
+    use super::rules::Condition;
+    let with = |id: &str, n: usize| {
+        let mut cfg = config();
+        let r = cfg.rules.iter_mut().find(|r| r.id == id).unwrap();
+        for i in 0..n {
+            r.conditions.push(Condition::NotEmpty {
+                property: format!("kakuu_{i}"),
+            });
+        }
+        search_limits(&cfg)
+    };
+    // J04 は担当を名指しする条件を入れてちょうど 6 個。1 つ足すと 7 個
+    let j04 = with("J04", 1);
+    assert_eq!(j04.len(), 1, "{j04:?}");
+    assert!(j04[0].contains("「配ったリストに架電する」"), "{j04:?}");
+    assert!(j04[0].contains("条件が 7 個（上限 6 個"), "{j04:?}");
+    // 記録を読む決まりも同じ
+    assert_eq!(with("J10", 6).len(), 1);
+}
+
+#[test]
+fn 担当の条件が無い表では_名指しする分を足して数える() {
+    use super::rules::Condition;
+    let mut cfg = config();
+    let r = cfg.rules.iter_mut().find(|r| r.id == "J04").unwrap();
+    for c in &mut r.conditions {
+        if matches!(c, Condition::NotEmpty { property } if property == "hubspot_owner_id") {
+            *c = Condition::NotEmpty {
+                property: "kakuu".into(),
+            };
+        }
+    }
+    // 表に書いた条件だけなら 6 個。担当 1 人ずつの検索は 7 個
+    let got = search_limits(&cfg);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].contains("7 個"), "{got:?}");
+}
