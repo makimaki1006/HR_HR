@@ -8,7 +8,11 @@
 //! この取引が商談の日以降に商談後のステージへ入ったこと・同じ会社の別の取引の記録は「参考」として見せるだけで、
 //! 実施とは判定しない。別の取引は、商談予定日がこの取引と同じときだけ出す (予定日が空なら出さない)。
 //!
-//! 移すボタンを出すのは、「商談実施処理」の必須の項目がそろったときだけ (D62)。足りなければ、項目の名前と
+//! 証拠が無いときは、下書きを 2 つに分ける。1 つ目は「証拠が無い」とだけ出す。2 つ目 (`not_held`) は、
+//! **商談が無かったと人が分かったときだけ**押す「商談未実施処理」への案で、次回架電日の案を一緒に書く。
+//! 商談後のステージ・別の日の商談メモなど、商談があったかもしれない記録があれば 2 つ目は作らない。
+//!
+//! 移すボタンを出すのは、移す先のステージの必須の項目がそろったときだけ (D62)。足りなければ、項目の名前と
 //! HubSpot の取引へのリンクを出す。押せるのは取引の担当か管理者だけ (CRM の書き込みの決まり)。
 //!
 //! 環境の変数: `FLOW_WRITE_STAGES` (`off` 既定 / `button`)。`auto` は開けない。
@@ -41,6 +45,9 @@ const BPO_PIPELINE: &str = "753186575";
 /// 移す先 (名前で `stage_rules.json` から ID に直す)
 const DONE_LABEL: &str = "商談実施処理";
 const NOT_DONE_LABEL: &str = "商談未実施処理";
+
+/// 次回架電日 (BPO の架電一覧は、この日が今日以前の「商談未実施処理」を出す)
+const NEXT_CALL: &str = "bpo_13";
 
 /// 商談後のステージ (営業 KPI の `JISSHI` と同じ)
 const AFTER_STAGES: [&str; 6] = [
@@ -138,6 +145,114 @@ fn stage_by_label(label: &str) -> Option<(String, Vec<String>)> {
     Some((r.stage_id.clone(), rules.required(&r.stage_id)))
 }
 
+/// 「商談未実施処理」へ移す案 (商談が無かったと人が分かったときだけ押す)。
+/// 必須の項目が足りなければ、書く値は出さず、項目の名前とリンクだけを出す
+fn not_held_draft(
+    task: &FlowTask,
+    props: &BTreeMap<String, Option<String>>,
+    stage: Option<(String, Vec<String>)>,
+    today: NaiveDate,
+    who: String,
+) -> FlowDraft {
+    let mut d = FlowDraft {
+        id: "not_held".into(),
+        kind: FlowDraftKind::StageMove,
+        title: format!("商談が無かったと分かったとき：「{NOT_DONE_LABEL}」へ移す案"),
+        warnings: vec![
+            "商談が無かったことを、出る予定だった人か先方に確かめてから押してください。記録からは決めていません"
+                .to_string(),
+        ],
+        sources: vec![FlowDraftSource {
+            label: "取引（HubSpot）".into(),
+            url: Some(task.hubspot_url.clone()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let Some((stage_id, required)) = stage else {
+        d.warnings.push(format!(
+            "「{NOT_DONE_LABEL}」がステージの一覧に見つかりません。管理者に知らせてください。ステージは書きません"
+        ));
+        return d;
+    };
+
+    // 次回架電日: 空か過ぎた日なら翌営業日の案。今日以降の日が入っていれば、人が決めた日なので変えない
+    let raw = props.get(NEXT_CALL).cloned().flatten();
+    let text = raw.as_deref().unwrap_or("").trim().to_string();
+    let current = parse_hubspot_time(&text).map(|t| t.date_naive());
+    let next = super::cs_assigned::calendar(&[]).add(today + chrono::Duration::days(1), 0);
+    let unreadable = !text.is_empty() && current.is_none();
+    let propose = !unreadable && current.is_none_or(|c| c < today);
+    d.fields.push(field(
+        "次回架電日",
+        current.map(|c| c.to_string()),
+        propose.then(|| next.to_string()),
+        if propose {
+            "次の営業日。別の日にするときは、移した後に取引で直してください"
+        } else if unreadable {
+            "入っている日が読めないので変えません"
+        } else {
+            "今日以降の日が入っているので変えません"
+        },
+    ));
+    if unreadable {
+        d.warnings
+            .push("次回架電日が読めません。HubSpot の取引で確かめてください".to_string());
+    }
+
+    let missing: Vec<String> = required
+        .into_iter()
+        .filter(|p| text_of(props, p).is_empty() && !(p == NEXT_CALL && propose))
+        .collect();
+    if !missing.is_empty() {
+        d.warnings.push(format!(
+            "「{NOT_DONE_LABEL}」へ移すのに要る項目が空です: {}。HubSpot の取引で入れると、作り直したときに移すボタンが出ます",
+            labels(&missing)
+        ));
+        for m in &missing {
+            d.fields.push(field(
+                property_label(m).unwrap_or(m),
+                None,
+                Some("（空。HubSpot で入れてください）".to_string()),
+                "「商談未実施処理」へ移すのに要る項目",
+            ));
+        }
+        return d;
+    }
+    d.fields.push(field(
+        "ステージを移せる人",
+        None,
+        Some(who),
+        "HubSpot への書き込みの決まり（取引の担当か管理者だけ）",
+    ));
+    d.would_write.push(WouldWrite {
+        label: "ステージ".into(),
+        object: "deals".into(),
+        id: task.object_id.clone(),
+        property: "dealstage".into(),
+        from: Some(text_of(props, "dealstage")),
+        to: stage_id,
+        from_text: Some("アポ日確定".into()),
+        to_text: Some(NOT_DONE_LABEL.into()),
+        pipeline_id: Some(BPO_PIPELINE.into()),
+    });
+    if propose {
+        d.would_write.push(WouldWrite {
+            label: "次回架電日".into(),
+            object: "deals".into(),
+            id: task.object_id.clone(),
+            property: NEXT_CALL.into(),
+            from: raw,
+            to: next.to_string(),
+            from_text: current.map(|c| c.to_string()),
+            to_text: Some(next.to_string()),
+            pipeline_id: None,
+        });
+    }
+    d.switch = Some(WRITE_STAGES.read());
+    d
+}
+
 /// 項目の内部名の並びを、画面に出す名前にする
 fn labels(names: &[String]) -> String {
     names
@@ -189,6 +304,7 @@ impl Drafter for BpoOutcome {
                 "pipeline".into(),
                 "dealstage".into(),
                 "hubspot_owner_id".into(),
+                NEXT_CALL.into(),
                 maekaku::DATE_PROPS[0].into(),
                 maekaku::DATE_PROPS[1].into(),
             ];
@@ -211,6 +327,8 @@ impl Drafter for BpoOutcome {
             // 実施の証拠と、参考 (判定には使わない)
             let mut evidences: Vec<FlowDraftSource> = Vec::new();
             let mut hints: Vec<FlowDraftSource> = Vec::new();
+            // 商談があったかもしれない記録 (別の日・日時の読めない商談メモ)
+            let mut maybe_held = false;
 
             if text_of(props, "dealstage") != APPO_STAGE {
                 return Ok(vec![FlowDraft {
@@ -258,6 +376,7 @@ impl Drafter for BpoOutcome {
                         continue;
                     };
                     let Some(day) = note.at.map(|t| t.date_naive()) else {
+                        maybe_held = true;
                         warnings.push(
                             "商談日時が読めない商談メモが 1 件あります。証拠にしていません"
                                 .to_string(),
@@ -265,6 +384,8 @@ impl Drafter for BpoOutcome {
                         continue;
                     };
                     if day != meeting {
+                        // 商談予定日より前のメモは、前の商談の記録
+                        maybe_held |= day > meeting;
                         warnings.push(format!(
                             "この取引に別の日（{day}）の商談メモがあります。商談が別の日に動いたかを確かめてください。この商談の証拠にはしていません"
                         ));
@@ -343,6 +464,7 @@ impl Drafter for BpoOutcome {
             }
 
             let held = !evidences.is_empty();
+            maybe_held |= !hints.is_empty();
             let mut fields = vec![
                 field(
                     "判定",
@@ -383,10 +505,9 @@ impl Drafter for BpoOutcome {
                     "証拠が無いため「未実施」とは決めつけていません。ステージは書きません"
                         .to_string(),
                 );
-                if let Some((_, required)) = &not_done_stage {
+                if maybe_held {
                     warnings.push(format!(
-                        "「{NOT_DONE_LABEL}」へ移す場合に要る項目: {}",
-                        labels(required)
+                        "商談があったかもしれない記録があるため、「{NOT_DONE_LABEL}」へ移す案は出していません"
                     ));
                 }
                 "証拠が無い（人が確かめる）".to_string()
@@ -437,21 +558,24 @@ impl Drafter for BpoOutcome {
             };
 
             // だれが押せるか。この「やること」の担当 (SV など) が取引の担当とは限らない
+            let who = super::premeeting::read_owner_name(hs, &text_of(props, "hubspot_owner_id"))
+                .await
+                .map(|n| format!("取引の担当（{n}さん）か管理者"))
+                .unwrap_or_else(|| "取引の担当か管理者".to_string());
+            let mut not_held = None;
             if held {
-                let owner =
-                    super::premeeting::read_owner_name(hs, &text_of(props, "hubspot_owner_id"))
-                        .await
-                        .map(|n| format!("取引の担当（{n}さん）か管理者"))
-                        .unwrap_or_else(|| "取引の担当か管理者".to_string());
                 fields.push(field(
                     "ステージを移せる人",
                     None,
-                    Some(owner),
+                    Some(who),
                     "HubSpot への書き込みの決まり（取引の担当か管理者だけ）",
                 ));
+            } else if !maybe_held {
+                let today = ctx.now.date_naive();
+                not_held = Some(not_held_draft(task, props, not_done_stage, today, who));
             }
 
-            Ok(vec![FlowDraft {
+            let mut drafts = vec![FlowDraft {
                 id: "stage".into(),
                 kind: FlowDraftKind::StageMove,
                 title,
@@ -461,7 +585,9 @@ impl Drafter for BpoOutcome {
                 switch,
                 sources,
                 ..Default::default()
-            }])
+            }];
+            drafts.extend(not_held);
+            Ok(drafts)
         })
     }
 }
@@ -692,7 +818,7 @@ mod tests {
     #[tokio::test]
     async fn 証拠が無ければ未実施と決めつけない() {
         let (drafts, seen) = build(world(deal(&[]))).await;
-        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts.len(), 2);
         let d = &drafts[0];
         assert_eq!(d.title, "証拠が無い（人が確かめる）");
         assert!(d.would_write.is_empty(), "ステージを書かない");
@@ -707,9 +833,77 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("「未実施」とは決めつけていません")));
-        // 人が移す場合に要る項目を出す
-        assert!(d.warnings.iter().any(|w| w.contains("「商談未実施理由」")));
+        // 人が移す場合に要る項目を出す。そろうまで書く値もボタンも出さない
+        let n = &drafts[1];
+        assert_eq!(n.id, "not_held");
+        assert!(n.warnings[0].contains("確かめてから押してください"));
+        assert!(n.warnings.iter().any(|w| w.contains("「商談未実施理由」")));
+        assert!(n.would_write.is_empty() && n.switch.is_none());
         no_writes(&seen);
+    }
+
+    /// 「商談未実施処理」の必須項目がそろった取引
+    const NOT_HELD: [(&str, &str); 4] = [
+        ("shoudanmijisshiriyuu", "先方都合"),
+        ("shitsuchuujiki", "未定"),
+        ("shoudanmijisshiriyuushousai", "当日に連絡がつかない"),
+        ("bposashimodoshi", "はい"),
+    ];
+
+    #[tokio::test]
+    async fn 未実施の案は要る項目がそろったときだけ_次回架電日と一緒に出す() {
+        // 今日は 2026-12-15 (火)。空・過ぎた日なら翌営業日、今日以降・読めない日なら変えない
+        for (now, from, to) in [
+            (None, None, Some("2026-12-16")),
+            (Some("2026-12-01"), Some("2026-12-01"), Some("2026-12-16")),
+            (Some("2026-12-15"), Some("2026-12-15"), None),
+            (Some("2026-12-20"), Some("2026-12-20"), None),
+            (Some("来週"), None, None),
+        ] {
+            let mut props = NOT_HELD.to_vec();
+            props.extend(now.map(|v| (NEXT_CALL, v)));
+            let (drafts, seen) = build(world(deal(&props))).await;
+            let d = &drafts[1];
+            assert_eq!(d.id, "not_held", "{now:?}");
+            assert_eq!(d.fields[0].current.as_deref(), from, "{now:?}");
+            assert_eq!(d.fields[0].proposed.as_deref(), to, "{now:?}");
+            assert_eq!(d.would_write[0].property, "dealstage");
+            assert_eq!(d.would_write[0].to, "1330563334");
+            assert_eq!(
+                d.would_write
+                    .get(1)
+                    .map(|w| (w.property.as_str(), w.to.as_str())),
+                to.map(|t| (NEXT_CALL, t)),
+                "{now:?}"
+            );
+            let sw = d.switch.as_ref().unwrap();
+            assert_eq!(
+                (sw.name.as_str(), sw.mode),
+                ("FLOW_WRITE_STAGES", FlowSwitchMode::Off)
+            );
+            no_writes(&seen);
+        }
+    }
+
+    #[tokio::test]
+    async fn 商談があったかもしれない記録があれば未実施の案を出さない() {
+        let mut moved = world(deal(&NOT_HELD));
+        moved.notes = vec![note("301", "2026-12-17 14:00", true)];
+        let mut entered = NOT_HELD.to_vec();
+        entered.push(("hs_v2_date_entered_52035887", "2026-12-16"));
+        for w in [moved, world(deal(&entered))] {
+            let (drafts, _) = build(w).await;
+            assert_eq!(drafts.len(), 1);
+            assert!(drafts[0].would_write.is_empty());
+            assert!(drafts[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("商談があったかもしれない記録")));
+        }
+        // 前の商談のメモだけなら、案は出す
+        let mut before = world(deal(&NOT_HELD));
+        before.notes = vec![note("301", "2026-12-10 14:00", true)];
+        assert_eq!(build(before).await.0.len(), 2);
     }
 
     #[tokio::test]

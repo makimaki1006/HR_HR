@@ -1089,6 +1089,7 @@ mod tests {
         /// 取引の関連 (contacts / companies)
         associations: Value,
         contacts: Vec<Value>,
+        emails: Vec<Value>,
         company: Value,
         owners: Vec<Value>,
         /// 検索で返す取引
@@ -1149,6 +1150,11 @@ mod tests {
         Json(json!({"results": s.contacts.clone()})).into_response()
     }
 
+    async fn hs_emails(State(st): State<Shared>) -> Response {
+        let s = st.lock().unwrap();
+        Json(json!({"results": s.emails.clone()})).into_response()
+    }
+
     async fn hs_search(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
         let mut s = st.lock().unwrap();
         s.searched.push(body);
@@ -1161,6 +1167,7 @@ mod tests {
         let router = Router::new()
             .route("/crm/v3/objects/{o}/{id}", get(hs_get))
             .route("/crm/v3/objects/contacts/batch/read", post(hs_contacts))
+            .route("/crm/v3/objects/emails/batch/read", post(hs_emails))
             .route("/crm/v3/objects/deals/search", post(hs_search))
             .route("/crm/v3/owners/{id}", get(hs_owner))
             .route("/crm/v3/owners", get(hs_owners))
@@ -1204,6 +1211,7 @@ mod tests {
                 "companies": {"results": [{"id": "601", "type": "deal_to_company"}]}
             }),
             contacts: vec![record("501", json!({"email": "customer@example.com"}))],
+            emails: vec![],
             company: json!({"name": "架空株式会社"}),
             owners: vec![
                 owner("301", "bpo1", "BPO_リクロジ"),
@@ -1616,5 +1624,96 @@ mod tests {
             .unwrap()
             .calls
             .contains(&"GET companies/602".to_string()));
+    }
+
+    // ── FS が受け取ったアポ・新規営業のアポ ──
+
+    /// 担当が 101 (新規営業) の取引。送った案内メールの会議 URL を `urls` の数だけ付ける
+    fn received_fake(sales: bool, urls: &[&str]) -> Fake {
+        let mut f = base_fake();
+        f.deal["hubspot_owner_id"] = json!("101");
+        if sales {
+            f.deal["pipeline"] = json!("21724969");
+            f.deal["dealstage"] = json!("52035886");
+            f.deal["bpo_26"] = Value::Null;
+            f.deal["hs_v2_date_entered_52035886"] = json!("2026-12-14T01:00:00Z");
+        } else {
+            f.deal["hs_v2_date_entered_1095457875"] = json!("2026-12-14T01:00:00Z");
+        }
+        let ids: Vec<String> = (0..urls.len()).map(|i| format!("70{i}")).collect();
+        f.associations["emails"] = json!({"results": ids
+            .iter()
+            .map(|i| json!({"id": i, "type": "deal_to_email"}))
+            .collect::<Vec<_>>()});
+        f.emails = ids
+            .iter()
+            .zip(urls)
+            .map(|(id, url)| {
+                record(
+                    id,
+                    json!({
+                        "hs_email_direction": "EMAIL",
+                        "hs_email_status": "SENT",
+                        "hs_timestamp": "2026-12-14T02:00:00Z",
+                        "hs_email_html": format!("<p>参加 URL: {url}</p>"),
+                        "hs_email_text": format!("参加 URL: {url}")
+                    }),
+                )
+            })
+            .collect();
+        f
+    }
+
+    async fn build_as(junction: &str, fake: Fake) -> (Vec<FlowDraft>, Shared) {
+        let (hs, st) = start(fake).await;
+        let mut t = task();
+        t.junction = junction.into();
+        let drafts = DRAFTER.build(&t, &ctx_with(hs, &[])).await.unwrap();
+        (drafts, st)
+    }
+
+    #[tokio::test]
+    async fn 担当がもうfsなら_担当を選ぶ案を出さず会議と案内だけを出す() {
+        for (junction, sales) in [("J06b", false), ("J06c", true)] {
+            let (drafts, st) = build_as(junction, received_fake(sales, &[])).await;
+            assert!(!drafts.iter().any(|d| d.id == "owner"), "{junction}");
+            let zoom = find(&drafts, "zoom");
+            assert_eq!(zoom.would_send.len(), 1, "{junction}: {:?}", zoom.warnings);
+            assert_eq!(zoom.switch.as_ref().unwrap().mode, FlowSwitchMode::Off);
+            let shown = serde_json::to_string(zoom).unwrap();
+            assert!(shown.contains("fs1"), "ホストは取引の担当: {shown}");
+            let body = find(&drafts, "mail").body_text.clone().unwrap();
+            assert!(body.contains("fs1"), "{body}");
+            // 候補を選ばないので、同じ日の商談は数えない
+            assert!(st.lock().unwrap().searched.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn 担当がアポを取った人のままなら候補を並べる() {
+        let (drafts, _) = build_as("J06b", base_fake()).await;
+        assert!(drafts.iter().any(|d| d.id == "owner"));
+    }
+
+    #[tokio::test]
+    async fn 送った案内に会議のurlがあれば本文に写す() {
+        let url = "https://example.zoom.us/j/1234567890";
+        let (drafts, _) = build_as("J06b", received_fake(false, &[url])).await;
+        let body = find(&drafts, "mail").body_text.clone().unwrap();
+        assert!(body.contains(url), "{body}");
+        assert!(find(&drafts, "zoom")
+            .warnings
+            .iter()
+            .any(|w| w.contains("2 つ")));
+    }
+
+    #[tokio::test]
+    async fn 前日の行では_会議のurlが無いときだけ会議の案を出す() {
+        let (drafts, _) = build_as("J07", received_fake(true, &[])).await;
+        assert_eq!(drafts.len(), 1);
+        assert!(drafts[0].id.starts_with("zoom@"), "{}", drafts[0].id);
+        let url = "https://example.zoom.us/j/1234567890";
+        let (drafts, _) = build_as("J07", received_fake(true, &[url])).await;
+        assert!(drafts.is_empty());
     }
 }
