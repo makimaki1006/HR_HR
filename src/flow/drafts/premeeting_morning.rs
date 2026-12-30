@@ -416,6 +416,14 @@ mod tests {
         ]
     }
 
+    /// 関連が無いことの答え
+    fn none(ids: &[&str]) -> Value {
+        json!([{
+            "subCategory": "crm.associations.NO_ASSOCIATIONS_FOUND",
+            "context": {"fromObjectId": ids}
+        }])
+    }
+
     async fn text_with(deals: Vec<Value>) -> Result<String, DraftError> {
         let (base, seen) = spawn_fake(Arc::new(
             move |_m: &str, path: &str, _b: &Value| match path {
@@ -423,7 +431,10 @@ mod tests {
                 "/crm/v3/owners/9" => json!({"id": "9", "lastName": "担当", "firstName": "一号"}),
                 "/crm/v4/associations/deals/calls/batch/read" => json!({"results": [
                     {"from": {"id": "12"}, "to": [{"toObjectId": "501"}]}
-                ]}),
+                ], "errors": none(&["11"])}),
+                "/crm/v4/associations/deals/contacts/batch/read" => {
+                    json!({"results": [], "errors": none(&["11", "12"])})
+                }
                 // 形が違う応答 = 読めない
                 "/crm/v3/objects/calls/batch/read" => json!("壊れた応答"),
                 _ => json!({"results": []}),
