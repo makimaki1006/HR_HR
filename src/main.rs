@@ -431,6 +431,8 @@ async fn main() {
     rust_dashboard::crm::call_rank::spawn_worker(state.clone());
     // 商談後メモの自動投稿 (GAS から移したもの。DEAL_NOTE_ENABLED=1 のときだけ。既定は読むだけ)
     rust_dashboard::deal_note::spawn_worker(state.clone());
+    // 流れの見張り役 (FLOW_ENABLED=1 のときだけ。読むだけ)
+    rust_dashboard::flow::worker::spawn_worker(state.clone());
     // 営業KPI のシートの日次同期 (GitHub Actions から移したもの。SALES_KPI_SYNC_ENABLED=1 のときだけ。既定は数えるだけ)
     rust_dashboard::sales_kpi_sync::spawn_worker();
     // コンサルKPI の夜の更新 (Python の夜の更新から移すもの。CONSULTING_SYNC_ENABLED=1 のときだけ。既定は作って数えるだけ)
