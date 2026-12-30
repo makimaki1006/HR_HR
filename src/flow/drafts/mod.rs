@@ -73,6 +73,7 @@ pub mod handover;
 
 // 2-8 担当決定の知らせ
 pub mod cs_assigned;
+pub mod first_meeting;
 
 // 2-9 掲載の状態
 pub mod listing_status;
@@ -101,6 +102,9 @@ pub mod prepublish_check;
 
 // 4-2 1 次チェックの照合
 pub mod first_check;
+
+// 6-2 キャンセルの承認の記録
+pub mod cancel_approval;
 
 // 4-3 会計ソフトのファイル
 pub mod accounting_file;
@@ -150,6 +154,7 @@ static ALL: &[&dyn Drafter] = &[
     &handover::DRAFTER,
     // 2-8 担当決定の知らせ
     &cs_assigned::DRAFTER,
+    &first_meeting::DRAFTER,
     // 2-9 掲載の状態
     &listing_status::DRAFTER,
     // 2-10 応募者の報告
@@ -169,6 +174,9 @@ static ALL: &[&dyn Drafter] = &[
 
     // 4-2 1 次チェックの照合
     &first_check::DRAFTER,
+
+    // 6-2 キャンセルの承認の記録
+    &cancel_approval::DRAFTER,
     // 4-3 会計ソフトのファイル
     &accounting_file::DRAFTER,
     // 4-4 請求書・入金・未入金
