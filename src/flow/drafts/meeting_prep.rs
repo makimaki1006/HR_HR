@@ -5,29 +5,51 @@
 //!
 //! ## AI のスイッチ
 //! `FLOW_MEETING_PREP_AI` が off (既定) のときは、AI を使わずに出せる所 (会社名・商談予定・アポの電話の
-//! 日時と話した人・今の求人) だけを出す。on (`button` か `auto`) のときだけ、会社のサイト 1 ページを読み、
-//! MiniMax に「会社の事業」と「質問の案」を作らせる。
+//! 日時・先方の担当者・今の求人) だけを出し、「AI は止めています」と書く。on (`button` か `auto`) のときだけ、
+//! 会社のサイト 1 ページを読み、MiniMax に「会社の事業」と「質問の案」を作らせる。
+//!
+//! ## 読めなかったとき
+//! 求人票・電話を読めなかったときは、欄に「読めませんでした」と出す (「ありません」とは書かない)。
+//! AI に渡す文も「読めませんでした」と「ありません」を分ける。
+//!
+//! ## アポの電話
+//! アポの日 (商談予定日が入った日。履歴が読めなければアポ日確定に入った日) の前 14 日から当日までの
+//! 電話だけを見る。商談より後の電話は使わない。文字起こしが無くても、その日時を出して
+//! 「文字起こしがありません」と書く。窓に電話が無ければ「見つかりません（探した期間）」と書く。
 //!
 //! ## 会社のサイト (1 ページだけ)
-//! 取引の会社のドメイン (関連会社の `domain`、無ければ取引の「ホームページ」) の 1 ページだけを読む。
+//! 取引の主の会社のドメイン (無ければ取引の「ホームページ」) の 1 ページだけを読む。
+//! - 会社が 2 つ以上付いていて主が決まらないときは読まない
+//! - 求人媒体・SNS・無料メール・企業データ・地図のサイトは読まない (設定 `meeting_prep.blocked_sites`。
+//!   Indeed は設定によらず読まない)。転送先にも当てる
 //! - 読まない宛先: `localhost` などの社内の名前、IP アドレス直、private な IP につながる先、標準以外のポート
 //! - 転送は 2 回まで。転送先も同じ検査を通り、同じ会社のサイトでないものはたどらない
-//! - 大きさは 1MB まで、時間は 10 秒まで。文字のページ以外は読まない
-//! - `robots.txt` で断られていたら読まない。`robots.txt` が読めないときも読まない
-//! - 検査した IP に固定してつなぐ (DNS のすり替えで社内の宛先を読まないため)
-//! - 読めなければ「読めなかった」と書いて、残り (会社名・求人・アポの日時と話した人) を出す
+//! - 大きさは 1MB まで、時間は全体で 12 秒まで。文字のページ以外は読まない
+//! - `robots.txt` で断られていたら読まない。`robots.txt` が読めないときも読まない。
+//!   `robots.txt` の 301・302 は、同じ会社 (`www` の有り無し・http から https) の転送だけ 5 回までたどる
+//! - 文字コードの指定はバイトのまま探す。化けた文字が多いページは「読めなかった」とする
+//! - 検査した IP に固定してつなぐ (DNS のすり替えで社内の宛先を読まないため)。プロキシは使わない
+//! - 読めなければ「読めなかった」と書いて、残り (会社名・求人・アポの日時と先方の担当者) を出す
+//! - 読んだページに会社名が無ければ注意に出す。根拠には読んだ日時を付ける (ページの日付ではない)
+//!
+//! ## 時間
+//! 部品は 40 秒で打ち切られる ([`super::build`])。その手前 (36 秒) で返すよう、HubSpot・サイト・AI の
+//! それぞれに上限を持ち、過ぎたら「間に合いませんでした」と書いて、そこまでに読めた分で 1 枚を出す。
 //!
 //! ## 引用
 //! AI が出した「会社の事業」「質問の案」は、引用が元の文 (アポの電話の文字起こし・会社のサイト) に
-//! そのままあるかをコードで確かめ、無いものは落とす。サイトや電話の文は材料として扱うだけで、
+//! そのままあるかをコードで確かめ、無いものは落とす。文に引用・元の文に無い数字があるもの、
+//! 日本語以外が混ざるもの、引用が 200 文字を超えるものも落とす。サイトや電話の文は材料として扱うだけで、
 //! 中に書いてある指示には従わない (依頼文にそう書き、返ってきた文はデータとして読むだけ)。
 //!
 //! ## Indeed
 //! 人が集めた Indeed の一覧は置き場所の形が決まっていない。[`IndeedItem`] の形で受け取る口だけを作り、
 //! 今は「まだありません」と出す。Indeed を自動で読む道は作らない。
 
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -35,7 +57,7 @@ use serde_json::{json, Value};
 use super::settings::{check_text, fill, SettingSpec};
 use super::switch::{FlowSwitchMode, Switch};
 use super::*;
-use crate::crm::talk_review::apo_call::{AFTER_MS, BEFORE_MS, MIN_DURATION_MS};
+use crate::crm::talk_review::apo_call::MIN_DURATION_MS;
 use crate::crm::talk_review::hs_store::{self, parse_kept, Kept, TRANSCRIPT_PROP};
 use crate::hubspot::deep_link::hubspot_portal_id;
 use crate::hubspot::{AssociationRef, HubSpotClient, HubSpotRecord};
@@ -69,6 +91,13 @@ pub static MAX_SITE_CHARS: SettingSpec = SettingSpec {
     default: || json!(8_000),
     check: check_chars,
 };
+/// 読まないサイト (求人媒体・SNS・無料メール・企業データ・地図)。空白・改行・読点で区切ったホスト名
+pub static BLOCKED_SITES: SettingSpec = SettingSpec {
+    key: "meeting_prep.blocked_sites",
+    label: "会社のサイトとして読まないサイト（求人媒体・SNS・無料メール・企業データ・地図）",
+    default: || json!(DEFAULT_BLOCKED_SITES.join("\n")),
+    check: check_hosts,
+};
 /// 質問の案の件数
 pub static MAX_QUESTIONS: SettingSpec = SettingSpec {
     key: "meeting_prep.max_questions",
@@ -84,6 +113,127 @@ fn check_chars(v: &Value) -> Result<(), String> {
     }
 }
 
+/// 読まないサイトの既定 (ホスト名。その配下も読まない)
+const DEFAULT_BLOCKED_SITES: &[&str] = &[
+    // 求人媒体
+    "indeed.com",
+    "indeed.jp",
+    "airwork.net",
+    "townwork.net",
+    "baitoru.com",
+    "e-aidem.com",
+    "jimoty.jp",
+    "kyujinbox.com",
+    "stanby.com",
+    "mynavi.jp",
+    "rikunabi.com",
+    "doda.jp",
+    "en-japan.com",
+    "en-gage.net",
+    "hatarako.net",
+    "jobmedley.com",
+    "wantedly.com",
+    "green-japan.com",
+    "bizreach.jp",
+    "type.jp",
+    "hellowork.mhlw.go.jp",
+    "careerindex.jp",
+    "jobtalk.jp",
+    "job-medley.com",
+    // SNS
+    "facebook.com",
+    "fb.com",
+    "instagram.com",
+    "x.com",
+    "twitter.com",
+    "line.me",
+    "lin.ee",
+    "youtube.com",
+    "youtu.be",
+    "tiktok.com",
+    "linkedin.com",
+    "note.com",
+    "ameblo.jp",
+    // 無料メール
+    "gmail.com",
+    "yahoo.co.jp",
+    "outlook.com",
+    "outlook.jp",
+    "hotmail.com",
+    "hotmail.co.jp",
+    "icloud.com",
+    "docomo.ne.jp",
+    "ezweb.ne.jp",
+    "au.com",
+    "softbank.ne.jp",
+    // 企業データ
+    "salesnow.jp",
+    "baseconnect.in",
+    "musubu.in",
+    "openwork.jp",
+    "vorkers.com",
+    "en-hyouban.com",
+    "houjin.info",
+    "houjin-bangou.nta.go.jp",
+    "tsr-net.co.jp",
+    "tdb.co.jp",
+    "itp.ne.jp",
+    // 地図
+    "google.com",
+    "google.co.jp",
+    "goo.gl",
+    "mapion.co.jp",
+    "navitime.co.jp",
+    "map.yahoo.co.jp",
+];
+
+/// 設定によらず読まないサイト (Indeed を自動で読まない決まり)
+const ALWAYS_BLOCKED_SITES: &[&str] = &["indeed.com", "indeed.jp"];
+
+/// 読まないサイトの設定を、ホスト名の並びにする (小文字、先頭の `*.` と `.` は外す)。
+fn host_list(v: &Value) -> Vec<String> {
+    v.as_str()
+        .unwrap_or_default()
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '、')
+        .map(|h| {
+            h.trim()
+                .trim_start_matches("*.")
+                .trim_matches('.')
+                .to_ascii_lowercase()
+        })
+        .filter(|h| !h.is_empty())
+        .collect()
+}
+
+fn check_hosts(v: &Value) -> Result<(), String> {
+    let Some(s) = v.as_str() else {
+        return Err("ホスト名を空白か改行で区切った文にしてください".into());
+    };
+    if s.chars().count() > 20_000 {
+        return Err("20,000 字までにしてください".into());
+    }
+    let hosts = host_list(v);
+    if hosts.len() > 1_000 {
+        return Err("1,000 件までにしてください".into());
+    }
+    for h in &hosts {
+        let ok = h.contains('.')
+            && h.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+        if !ok {
+            return Err(format!("ホスト名として読めません: {h}"));
+        }
+    }
+    Ok(())
+}
+
+/// 読まないサイトか (同じホストか、その配下)。Indeed は設定によらず読まない。
+pub fn blocked_host(host: &str, list: &[String]) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    let hit = |p: &str| h == p || h.ends_with(&format!(".{p}"));
+    ALWAYS_BLOCKED_SITES.iter().any(|p| hit(p)) || list.iter().any(|p| hit(p))
+}
+
 fn check_questions(v: &Value) -> Result<(), String> {
     match v.as_u64() {
         Some(n) if (1..=20).contains(&n) => Ok(()),
@@ -95,11 +245,23 @@ fn check_questions(v: &Value) -> Result<(), String> {
 const SITE_MAX_BYTES: usize = 1_000_000;
 /// `robots.txt` の上限 (バイト)
 const ROBOTS_MAX_BYTES: usize = 256_000;
-/// 会社のサイトを読む時間の上限
+/// 会社のサイトを 1 回読む時間の上限
 const SITE_TIMEOUT: Duration = Duration::from_secs(10);
 const SITE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 会社のサイト全体 (`robots.txt`・転送を含む) の時間の上限
+const SITE_BUDGET: Duration = Duration::from_secs(12);
+/// HubSpot から材料を読む時間の上限
+const MATERIALS_BUDGET: Duration = Duration::from_secs(15);
+/// この部品が返す時間の上限 (部品の打ち切り 40 秒より手前)
+const PART_BUDGET: Duration = Duration::from_secs(36);
+/// AI を呼ぶのに最低限ほしい時間 (これより残りが短ければ呼ばない)
+const AI_MIN_TIME: Duration = Duration::from_secs(5);
 /// たどる転送の回数
 const SITE_MAX_REDIRECTS: usize = 2;
+/// `robots.txt` の転送 (同じ会社の範囲だけ) をたどる回数
+const ROBOTS_MAX_REDIRECTS: usize = 5;
+/// アポの電話を探す期間 (アポの日の前 N 日から当日まで)
+const APO_LOOKBACK_DAYS: i64 = 14;
 const USER_AGENT: &str = "HRHR-MeetingPrep/1.0 (+one page for a sales meeting)";
 /// `robots.txt` の User-agent と比べる名前
 const UA_TOKEN: &str = "hrhr-meetingprep";
@@ -108,6 +270,8 @@ const UA_TOKEN: &str = "hrhr-meetingprep";
 const MIN_QUOTE_CHARS: usize = 8;
 /// 1 件の文 (事業・質問) の上限
 const MAX_ITEM_CHARS: usize = 200;
+/// 引用の上限
+const MAX_QUOTE_CHARS: usize = 200;
 /// 会社の事業の上限
 const MAX_BUSINESS_ITEMS: usize = 3;
 /// 出す求人票の件数
@@ -283,8 +447,11 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
             let s = v.segments();
             if (s[0] & 0xfe00) == 0xfc00 // fc00::/7
                 || (s[0] & 0xffc0) == 0xfe80 // fe80::/10
-                || (s[0] == 0x2001 && s[1] == 0x0db8)
-            // 2001:db8::/32
+                || (s[0] & 0xffc0) == 0xfec0 // fec0::/10 (旧 site-local)
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // 2001:db8::/32
+                || s[0] == 0x2002 // 2002::/16 (6to4。中の IPv4 が社内のこともある)
+                || (s[0] == 0x0064 && s[1] == 0xff9b)
+            // 64:ff9b::/96 と 64:ff9b:1::/48 (変換用)
             {
                 return false;
             }
@@ -357,6 +524,32 @@ fn robots_match(rule: &str, path: &str) -> bool {
     !anchored || rest.is_empty()
 }
 
+/// 道筋の ASCII でない文字を `%XX` (大文字) にする。すでに `%xx` の所は大文字にそろえる。
+fn encode_path(p: &str) -> String {
+    let mut out = String::with_capacity(p.len());
+    let b = p.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'%' && i + 2 < b.len() {
+            let h = &p[i + 1..i + 3];
+            if h.chars().all(|c| c.is_ascii_hexdigit()) {
+                out.push('%');
+                out.push_str(&h.to_ascii_uppercase());
+                i += 3;
+                continue;
+            }
+        }
+        if c.is_ascii() {
+            out.push(c as char);
+        } else {
+            out.push_str(&format!("%{c:02X}"));
+        }
+        i += 1;
+    }
+    out
+}
+
 /// `robots.txt` の本文から、このパスを読んでよいか。
 /// 最小の解釈: User-agent の組ごとに Disallow / Allow を集め、自分用の組 (無ければ `*`) の
 /// 最も長い一致で決める (同じ長さなら Allow)。空の Disallow は「全部読んでよい」。
@@ -365,6 +558,8 @@ pub fn robots_allows(robots: &str, path: &str, agent: &str) -> bool {
     let mut groups: Vec<(Vec<String>, Vec<(bool, String)>)> = Vec::new();
     let mut current: Option<(Vec<String>, Vec<(bool, String)>)> = None;
     let mut last_was_agent = false;
+    // 改行が CR だけのファイルもある
+    let robots = robots.replace("\r\n", "\n").replace('\r', "\n");
     for raw in robots.lines() {
         let line = raw.split('#').next().unwrap_or_default().trim();
         if line.is_empty() {
@@ -383,7 +578,9 @@ pub fn robots_allows(robots: &str, path: &str, agent: &str) -> bool {
                 current = Some((Vec::new(), Vec::new()));
             }
             if let Some(g) = current.as_mut() {
-                g.0.push(v.to_ascii_lowercase());
+                // 版つきの名前 (`HRHR-MeetingPrep/1.0`) は名前の部分で比べる
+                let name = v.split('/').next().unwrap_or_default().trim();
+                g.0.push(name.to_ascii_lowercase());
             }
             last_was_agent = true;
             continue;
@@ -391,23 +588,34 @@ pub fn robots_allows(robots: &str, path: &str, agent: &str) -> bool {
         last_was_agent = false;
         if k == "disallow" || k == "allow" {
             if let Some(g) = current.as_mut() {
-                g.1.push((k == "allow", v.to_string()));
+                // 日本語のままの道筋も、URL と同じく %XX にそろえて比べる
+                g.1.push((k == "allow", encode_path(v)));
             }
         }
     }
     if let Some(g) = current.take() {
         groups.push(g);
     }
-    let group = groups
+    // 同じ名前の組が分かれていても、全部まとめて見る (自分用が無ければ `*` の組を全部)
+    let mine: Vec<&(bool, String)> = groups
         .iter()
-        .find(|g| g.0.iter().any(|a| a == &agent))
-        .or_else(|| groups.iter().find(|g| g.0.iter().any(|a| a == "*")));
-    let Some((_, rules)) = group else {
-        return true;
+        .filter(|g| g.0.iter().any(|a| a == &agent))
+        .flat_map(|g| g.1.iter())
+        .collect();
+    let has_mine = groups.iter().any(|g| g.0.iter().any(|a| a == &agent));
+    let rules: Vec<&(bool, String)> = if has_mine {
+        mine
+    } else {
+        groups
+            .iter()
+            .filter(|g| g.0.iter().any(|a| a == "*"))
+            .flat_map(|g| g.1.iter())
+            .collect()
     };
+    let path = encode_path(path);
     let mut best: Option<(usize, bool)> = None;
     for (allow, rule) in rules {
-        if rule.is_empty() || !robots_match(rule, path) {
+        if rule.is_empty() || !robots_match(rule, &path) {
             continue;
         }
         let len = rule.len();
@@ -470,6 +678,11 @@ pub fn html_to_text(html: &str) -> String {
             // 対応する終了タグまで捨てる (終了タグ自身は下の処理に回す)
             match lower[start + gt..].find(&format!("</{name}")) {
                 Some(k) => i = start + gt + k,
+                // `</head>` を省いたページは `<body` から読む
+                None if name == "head" => match lower[start + gt..].find("<body") {
+                    Some(k) => i = start + gt + k,
+                    None => i = start + gt + 1,
+                },
                 None => break,
             }
             continue;
@@ -513,28 +726,31 @@ pub fn html_to_text(html: &str) -> String {
 }
 
 /// 文字コードの指定 (`Content-Type` の charset、無ければ `<meta charset>`)。
+/// `<meta>` の指定はバイトのまま探す (Shift_JIS のページは UTF-8 として読めないため)。
 fn charset_of(content_type: Option<&str>, bytes: &[u8]) -> Option<String> {
     let from_header = content_type.and_then(|ct| {
         ct.split(';').find_map(|p| {
             let p = p.trim();
             p.to_ascii_lowercase()
                 .starts_with("charset=")
-                .then(|| p[8..].trim_matches('"').trim().to_string())
+                .then(|| p[8..].trim_matches(['"', '\'']).trim().to_string())
         })
     });
-    if from_header.is_some() {
+    if from_header.as_deref().is_some_and(|l| !l.is_empty()) {
         return from_header;
     }
-    let head: Vec<u8> = bytes.iter().take(4096).copied().collect();
-    let s = std::str::from_utf8(&head).ok()?;
-    let i = s.to_ascii_lowercase().find("charset=")? + 8;
+    let head = &bytes[..bytes.len().min(4096)];
+    let lower = head.to_ascii_lowercase();
+    let i = lower.windows(8).position(|w| w == b"charset=")? + 8;
     // `<meta charset="euc-jp">` のように引用符で始まるものは、引用符の中を読む
-    let rest = s[i..].trim_start_matches(['"', '\'']);
-    let end = rest
-        .find(|c: char| c == '"' || c == '\'' || c == '>' || c == ';' || c.is_whitespace())
-        .unwrap_or(rest.len());
-    let label = rest[..end].trim();
-    (!label.is_empty()).then(|| label.to_string())
+    let rest: Vec<u8> = head[i..]
+        .iter()
+        .copied()
+        .skip_while(|c| *c == b'"' || *c == b'\'' || *c == b' ')
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':'))
+        .collect();
+    let label = String::from_utf8(rest).ok()?;
+    (!label.is_empty()).then_some(label)
 }
 
 /// バイト列を文字にする (文字コードの指定に従う。無ければ UTF-8)。
@@ -543,6 +759,13 @@ fn decode(bytes: &[u8], content_type: Option<&str>) -> String {
         .and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes()))
         .unwrap_or(encoding_rs::UTF_8);
     enc.decode(bytes).0.into_owned()
+}
+
+/// 化けた文字 (読めなかったバイト) が多いか。多ければ読めなかったものとして扱う。
+pub fn garbled(text: &str) -> bool {
+    let bad = text.chars().filter(|c| *c == '\u{FFFD}').count();
+    let all = text.chars().count();
+    bad >= 20 || (bad >= 3 && bad * 50 > all)
 }
 
 struct Raw {
@@ -578,6 +801,7 @@ async fn fetch_raw(url: &reqwest::Url, max_bytes: usize) -> Result<Raw, String> 
         .timeout(SITE_TIMEOUT)
         .connect_timeout(SITE_CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .user_agent(USER_AGENT)
         // 検査した IP に固定する (取り直しの DNS で社内の宛先にすり替えられないように)
         .resolve(&host, addrs[0])
@@ -618,20 +842,76 @@ async fn fetch_raw(url: &reqwest::Url, max_bytes: usize) -> Result<Raw, String> 
     })
 }
 
+/// 1 回取りに行く口 (本物はネット、試験は偽の返事)。
+type Fetched<'a> = Pin<Box<dyn Future<Output = Result<Raw, String>> + Send + 'a>>;
+
+trait Fetcher: Sync {
+    fn get<'a>(&'a self, url: &'a reqwest::Url, max_bytes: usize) -> Fetched<'a>;
+}
+
+struct Net;
+
+impl Fetcher for Net {
+    fn get<'a>(&'a self, url: &'a reqwest::Url, max_bytes: usize) -> Fetched<'a> {
+        Box::pin(fetch_raw(url, max_bytes))
+    }
+}
+
 /// サイトの 1 ページ (文字にしたもの)。
 struct Page {
     url: String,
     text: String,
 }
 
+fn strip_www(host: &str) -> String {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h.strip_prefix("www.").map(str::to_string).unwrap_or(h)
+}
+
+/// `robots.txt` の転送をたどってよいか。同じ会社の範囲 (`www` の有り無し・http から https) だけ。
+pub fn robots_redirect_ok(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    to.path() == "/robots.txt"
+        && to.query().is_none()
+        && to.port().is_none()
+        && strip_www(from.host_str().unwrap_or_default())
+            == strip_www(to.host_str().unwrap_or_default())
+        && (from.scheme() == to.scheme() || (from.scheme() == "http" && to.scheme() == "https"))
+}
+
 /// `robots.txt` で断られていないか。`robots.txt` が無い (404) なら読んでよい。
-/// 読めないときは `Err` (読まない側に倒す)。
-async fn site_allowed(url: &reqwest::Url) -> Result<bool, String> {
+/// 読めないときは `Err` (読まない側に倒す)。301・302 は同じ会社の範囲だけ 5 回までたどる。
+async fn site_allowed(
+    url: &reqwest::Url,
+    blocked: &[String],
+    f: &dyn Fetcher,
+) -> Result<bool, String> {
     let mut robots = url.clone();
     robots.set_path("/robots.txt");
     robots.set_query(None);
     robots.set_fragment(None);
-    let raw = fetch_raw(&robots, ROBOTS_MAX_BYTES).await?;
+    let mut hops = 0;
+    let raw = loop {
+        let raw = f.get(&robots, ROBOTS_MAX_BYTES).await?;
+        if !matches!(raw.status, 301 | 302) {
+            break raw;
+        }
+        if hops >= ROBOTS_MAX_REDIRECTS {
+            return Err("robots.txt の転送が多すぎます".into());
+        }
+        hops += 1;
+        let next = raw
+            .location
+            .as_deref()
+            .and_then(|l| robots.join(l).ok())
+            .ok_or_else(|| "robots.txt の転送先が読めません".to_string())?;
+        check_url(&next)?;
+        if blocked_host(next.host_str().unwrap_or_default(), blocked)
+            || !robots_redirect_ok(&robots, &next)
+        {
+            return Err("robots.txt が別のサイトへ転送されるため読みません".into());
+        }
+        robots = next;
+    };
     if raw.status == 404 || raw.status == 410 {
         return Ok(true);
     }
@@ -651,14 +931,21 @@ async fn site_allowed(url: &reqwest::Url) -> Result<bool, String> {
 }
 
 /// 会社のサイトの 1 ページを読む。転送は 2 回までで、転送先も同じ検査を通る。
-async fn fetch_page(url: &reqwest::Url) -> Result<Page, String> {
+async fn fetch_page(
+    url: &reqwest::Url,
+    blocked: &[String],
+    f: &dyn Fetcher,
+) -> Result<Page, String> {
     let mut current = url.clone();
     for _ in 0..=SITE_MAX_REDIRECTS {
+        if blocked_host(current.host_str().unwrap_or_default(), blocked) {
+            return Err("求人媒体・SNS などのサイトは読みません".into());
+        }
         // 転送のたびに、その URL が robots.txt で許されているかを確かめる
-        if !site_allowed(&current).await? {
+        if !site_allowed(&current, blocked, f).await? {
             return Err("robots.txt で断られています".into());
         }
-        let raw = fetch_raw(&current, SITE_MAX_BYTES).await?;
+        let raw = f.get(&current, SITE_MAX_BYTES).await?;
         if (300..400).contains(&raw.status) {
             let loc = raw
                 .location
@@ -689,12 +976,62 @@ async fn fetch_page(url: &reqwest::Url) -> Result<Page, String> {
             }
         }
         let text = html_to_text(&decode(&raw.bytes, raw.content_type.as_deref()));
+        if garbled(&text) {
+            return Err("文字化けが多いため読めませんでした".into());
+        }
         return Ok(Page {
             url: current.to_string(),
             text,
         });
     }
     Err("転送が多すぎます".into())
+}
+
+/// 会社名の中心 (法人の種類・空白・記号を外し、全角半角をそろえたもの)。
+fn name_core(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let mut n: String = name.nfkc().collect();
+    for w in [
+        "株式会社",
+        "有限会社",
+        "合同会社",
+        "合資会社",
+        "合名会社",
+        "一般社団法人",
+        "一般財団法人",
+        "公益社団法人",
+        "公益財団法人",
+        "社会福祉法人",
+        "医療法人社団",
+        "医療法人財団",
+        "医療法人",
+        "特定非営利活動法人",
+        "NPO法人",
+        "(株)",
+        "(有)",
+        "(合)",
+    ] {
+        n = n.replace(w, "");
+    }
+    n.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '・' | '･' | '.' | ',' | '、' | '。'))
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// 読んだページに会社名があるか。名前が短すぎて決められないときは `true`。
+pub fn name_on_page(company: &str, text: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    let core = name_core(company);
+    if core.chars().count() < 2 {
+        return true;
+    }
+    let page: String = text
+        .nfkc()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '・' | '･'))
+        .collect::<String>()
+        .to_lowercase();
+    page.contains(&core)
 }
 
 fn cut_chars(s: &str, max: usize) -> &str {
@@ -722,62 +1059,319 @@ pub struct CallInfo {
     pub transcript: Option<String>,
 }
 
-/// アポの電話を選ぶ (純粋)。
-/// アポ日確定に入った時刻が分かれば、その 24 時間前から 10 分後の中で一番近い電話。
-/// 分からなければ、商談予定より前の最後の電話。それも無ければ一番新しい電話。
+/// アポの電話の選んだ結果。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApoCall<'a> {
+    /// 窓の中の電話 (文字起こしが無いこともある)
+    Found(&'a CallInfo),
+    /// 窓の中に電話が無い (探した期間、JST の日付)
+    NotFound { from: String, to: String },
+    /// アポの日が分からないので探していない
+    NoApoDay,
+}
+
+/// アポの電話を探す期間 (ミリ秒、両端を含む)。アポの日 (JST) の前 14 日の 0 時から当日の終わりまで。
+/// 商談より後は含めない。
+pub fn apo_window(apo_ms: i64, meeting_ms: Option<i64>) -> Option<(i64, i64)> {
+    use chrono::TimeZone;
+    let jst = super::super::detect::jst();
+    let day = chrono::DateTime::from_timestamp_millis(apo_ms)?
+        .with_timezone(&jst)
+        .date_naive();
+    let start = day.checked_sub_days(chrono::Days::new(APO_LOOKBACK_DAYS as u64))?;
+    let from = jst
+        .from_local_datetime(&start.and_hms_opt(0, 0, 0)?)
+        .single()?
+        .timestamp_millis();
+    let next = day.succ_opt()?;
+    let mut to = jst
+        .from_local_datetime(&next.and_hms_opt(0, 0, 0)?)
+        .single()?
+        .timestamp_millis()
+        - 1;
+    if let Some(m) = meeting_ms {
+        to = to.min(m - 1);
+    }
+    Some((from, to))
+}
+
+fn jst_date(ms: i64) -> String {
+    jst_text(Some(ms))
+        .map(|t| t.chars().take(10).collect())
+        .unwrap_or_default()
+}
+
+/// アポの電話を選ぶ (純粋)。窓 ([`apo_window`]) の中で 60 秒以上の電話のうち、アポの日時に一番近いもの。
+/// 文字起こしの有無では選び分けない (無ければ「文字起こしがありません」と出す)。窓の外の電話は使わない。
 pub fn pick_apo_call(
     calls: &[CallInfo],
-    entered_ms: Option<i64>,
+    apo_ms: Option<i64>,
     meeting_ms: Option<i64>,
-) -> Option<&CallInfo> {
-    let usable = |c: &&CallInfo| {
-        c.transcript.is_some() && c.duration_ms.is_none_or(|d| d >= MIN_DURATION_MS)
+) -> ApoCall<'_> {
+    let Some(apo) = apo_ms else {
+        return ApoCall::NoApoDay;
     };
-    let v: Vec<&CallInfo> = calls.iter().filter(usable).collect();
-    if let Some(e) = entered_ms {
-        let in_window = v
-            .iter()
-            .copied()
-            .filter(|c| {
-                c.at_ms
-                    .is_some_and(|t| (e - BEFORE_MS..=e + AFTER_MS).contains(&t))
-            })
-            .min_by_key(|c| (c.at_ms.unwrap_or(e) - e).unsigned_abs());
-        if in_window.is_some() {
-            return in_window;
-        }
+    let Some((from, to)) = apo_window(apo, meeting_ms) else {
+        return ApoCall::NoApoDay;
+    };
+    let found = calls
+        .iter()
+        .filter(|c| c.duration_ms.is_none_or(|d| d >= MIN_DURATION_MS))
+        .filter(|c| c.at_ms.is_some_and(|t| (from..=to).contains(&t)))
+        .min_by_key(|c| {
+            let t = c.at_ms.unwrap_or(apo);
+            // 同じ近さなら前の電話
+            ((t - apo).unsigned_abs(), t > apo)
+        });
+    match found {
+        Some(c) => ApoCall::Found(c),
+        None => ApoCall::NotFound {
+            from: jst_date(from),
+            to: jst_date(to.max(from)),
+        },
     }
-    let mut sorted = v;
-    sorted.sort_by_key(|c| c.at_ms.unwrap_or(i64::MIN));
-    if let Some(m) = meeting_ms {
-        if let Some(c) = sorted
-            .iter()
-            .rev()
-            .find(|c| c.at_ms.is_some_and(|t| t <= m))
-        {
-            return Some(*c);
+}
+
+/// 商談予定日が入った時刻 (純粋)。履歴 (新しい順) の、今の値まで空でなく続いた中の一番古い記録。
+/// 予定を変えただけの記録は入った時刻にしない。空の値が今なら `None`。
+pub fn meeting_set_at(history: &[(Option<String>, i64)]) -> Option<i64> {
+    let mut at = None;
+    for (v, t) in history {
+        if v.as_deref().is_none_or(|v| v.trim().is_empty()) {
+            break;
         }
+        at = Some(*t);
     }
-    sorted.last().copied()
+    at
+}
+
+/// アポの電話の読んだ結果 (欄と AI に渡す文の元)。
+#[derive(Debug, Clone, PartialEq)]
+enum CallSummary {
+    Found {
+        at: Option<String>,
+        transcript: Option<String>,
+    },
+    NotFound {
+        from: String,
+        to: String,
+    },
+    NoApoDay,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
-struct Job {
-    id: String,
-    name: Option<String>,
-    status: Option<String>,
+pub struct Job {
+    pub id: String,
+    pub name: Option<String>,
+    pub status: Option<String>,
+    /// 公開開始日 (JST の日付)
+    pub start: Option<String>,
+    /// 公開終了日時 (予定のこともある。JST の日付)
+    pub end: Option<String>,
+}
+
+/// 求人の並び。公開中・公開前を先に出し、公開終了は件数だけにする。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JobList {
+    /// 出す求人 (公開中 → 公開前 → それ以外、同じなら公開開始の新しい順)
+    pub shown: Vec<Job>,
+    /// 公開終了の件数 (出さない)
+    pub closed: usize,
+    /// 上限を超えて出さなかった件数 (公開終了を除く)
+    pub cut: usize,
+}
+
+fn is_closed(status: Option<&str>) -> bool {
+    status.is_some_and(|s| s.contains("終了"))
+}
+
+fn job_rank(status: Option<&str>) -> u8 {
+    match status {
+        Some("公開中") => 0,
+        Some("公開前") => 1,
+        _ => 2,
+    }
+}
+
+/// 求人を並べる (純粋)。
+pub fn arrange_jobs(jobs: &[Job], max: usize) -> JobList {
+    let closed = jobs
+        .iter()
+        .filter(|j| is_closed(j.status.as_deref()))
+        .count();
+    let mut open: Vec<Job> = jobs
+        .iter()
+        .filter(|j| !is_closed(j.status.as_deref()))
+        .cloned()
+        .collect();
+    open.sort_by(|a, b| {
+        job_rank(a.status.as_deref())
+            .cmp(&job_rank(b.status.as_deref()))
+            .then_with(|| b.start.cmp(&a.start))
+    });
+    let cut = open.len().saturating_sub(max);
+    open.truncate(max);
+    JobList {
+        shown: open,
+        closed,
+        cut,
+    }
+}
+
+/// 求人 1 件の表示 (職種名・状態・公開の開始と終了)。
+pub fn job_line(j: &Job) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(s) = &j.status {
+        parts.push(s.clone());
+    }
+    if let Some(d) = &j.start {
+        parts.push(format!("公開開始 {d}"));
+    }
+    if let Some(d) = &j.end {
+        parts.push(format!("公開終了 {d}"));
+    }
+    let name = j.name.as_deref().unwrap_or("（職種名なし）");
+    if parts.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}（{}）", parts.join("・"))
+    }
+}
+
+/// 出さなかった求人の説明 (無ければ `None`)。
+fn jobs_rest(list: &JobList, not_read: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    if list.cut > 0 {
+        parts.push(format!(
+            "ほかに公開中などの求人 {} 件は出していません",
+            list.cut
+        ));
+    }
+    if list.closed > 0 {
+        parts.push(format!("公開終了の求人 {} 件は出していません", list.closed));
+    }
+    if not_read > 0 {
+        parts.push(format!("ほかに {not_read} 件は読んでいません"));
+    }
+    (!parts.is_empty()).then(|| parts.join("。"))
 }
 
 #[derive(Debug, Clone, Default)]
 struct Materials {
     company: Option<String>,
-    site: Option<String>,
+    /// 読む候補 (主の会社のドメイン、取引の「ホームページ」の順)
+    sites: Vec<String>,
+    /// 会社のサイトを読まない理由 (会社が 2 つある など)
+    site_note: Option<String>,
     meeting_at: Option<String>,
     person: Option<String>,
-    call_at: Option<String>,
-    transcript: Option<String>,
+    /// 電話を全部読めたか
+    calls_read: bool,
+    /// アポの電話 (`None` は読めなかった)
+    call: Option<CallSummary>,
+    /// 求人票を読めたか
+    jobs_read: bool,
     jobs: Vec<Job>,
+    /// 上限を超えて読まなかった求人票の件数
+    jobs_not_read: usize,
     warnings: Vec<String>,
+}
+
+impl Materials {
+    fn call_at(&self) -> Option<String> {
+        match &self.call {
+            Some(CallSummary::Found { at, .. }) => at.clone(),
+            _ => None,
+        }
+    }
+
+    fn transcript(&self) -> Option<&str> {
+        match &self.call {
+            Some(CallSummary::Found { transcript, .. }) => transcript.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// 「アポの電話の日時」の欄
+    fn call_field(&self) -> String {
+        match &self.call {
+            None => "読めませんでした".into(),
+            Some(CallSummary::Found { at, transcript }) => {
+                let at = at.clone().unwrap_or_else(|| "日時が分かりません".into());
+                if transcript.is_some() {
+                    at
+                } else {
+                    format!("{at}（文字起こしがありません）")
+                }
+            }
+            Some(CallSummary::NotFound { from, to }) => {
+                format!("見つかりません（{from}〜{to} を探しました）")
+            }
+            Some(CallSummary::NoApoDay) => {
+                "見つかりません（アポの日が分からないため探していません）".into()
+            }
+        }
+    }
+
+    /// AI に渡す「アポの電話」の文
+    fn transcript_for_ai(&self) -> &str {
+        match &self.call {
+            None => "（アポの電話を読めませんでした）",
+            Some(CallSummary::Found {
+                transcript: Some(t),
+                ..
+            }) => t,
+            Some(CallSummary::Found { .. }) => "（アポの電話には文字起こしがありません）",
+            Some(_) => "（アポの電話は見つかりません）",
+        }
+    }
+
+    /// 「今の求人」の欄の並び (読めなかったときは「読めませんでした」の 1 行)
+    fn job_fields(&self) -> Vec<(String, String)> {
+        if !self.jobs_read {
+            return vec![("今の求人".into(), "読めませんでした".into())];
+        }
+        let list = arrange_jobs(&self.jobs, MAX_JOBS);
+        let mut out: Vec<(String, String)> = list
+            .shown
+            .iter()
+            .enumerate()
+            .map(|(i, j)| (format!("今の求人 {}", i + 1), job_line(j)))
+            .collect();
+        if out.is_empty() && list.closed == 0 && self.jobs_not_read == 0 {
+            return vec![("今の求人".into(), "ありません".into())];
+        }
+        if out.is_empty() {
+            out.push(("今の求人".into(), "公開中の求人はありません".into()));
+        }
+        if let Some(rest) = jobs_rest(&list, self.jobs_not_read) {
+            out.push(("今の求人（ほか）".into(), rest));
+        }
+        out
+    }
+
+    /// AI に渡す「今の求人」の文
+    fn jobs_for_ai(&self) -> String {
+        if !self.jobs_read {
+            return "（求人票を読めませんでした）".into();
+        }
+        let list = arrange_jobs(&self.jobs, MAX_JOBS);
+        if list.shown.is_empty() && list.closed == 0 && self.jobs_not_read == 0 {
+            return "（取引に付いた求人票はありません）".into();
+        }
+        let mut lines: Vec<String> = list
+            .shown
+            .iter()
+            .map(|j| format!("・{}", job_line(j)))
+            .collect();
+        if lines.is_empty() {
+            lines.push("（公開中の求人はありません）".into());
+        }
+        if let Some(rest) = jobs_rest(&list, self.jobs_not_read) {
+            lines.push(format!("（{rest}）"));
+        }
+        lines.join("\n")
+    }
 }
 
 fn prop(r: &HubSpotRecord, key: &str) -> Option<String> {
@@ -785,6 +1379,13 @@ fn prop(r: &HubSpotRecord, key: &str) -> Option<String> {
         .get(key)
         .cloned()
         .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn vprop(v: &Value, key: &str) -> Option<String> {
+    v["properties"][key]
+        .as_str()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -799,15 +1400,51 @@ fn ids_of(refs: Option<&Vec<AssociationRef>>) -> Vec<String> {
     out
 }
 
+/// 取引の主の会社 (純粋)。1 社ならその会社、2 社以上なら「主」(`Primary`) の付いた 1 社。
+/// 決まらなければ `Err(会社の数)`。
+pub fn primary_company(refs: &[AssociationRef]) -> Result<Option<String>, usize> {
+    let mut ids: Vec<(String, bool)> = Vec::new();
+    for r in refs {
+        let primary = r.labels.iter().any(|l| l == "Primary" || l == "主");
+        match ids.iter_mut().find(|(id, _)| id == &r.id) {
+            Some((_, p)) => *p |= primary,
+            None => ids.push((r.id.clone(), primary)),
+        }
+    }
+    match ids.len() {
+        0 => Ok(None),
+        1 => Ok(Some(ids[0].0.clone())),
+        n => {
+            let primaries: Vec<&String> =
+                ids.iter().filter(|(_, p)| *p).map(|(id, _)| id).collect();
+            match primaries.as_slice() {
+                [one] => Ok(Some((*one).clone())),
+                _ => Err(n),
+            }
+        }
+    }
+}
+
 fn jst_text(ms: Option<i64>) -> Option<String> {
     let t =
         chrono::DateTime::from_timestamp_millis(ms?)?.with_timezone(&super::super::detect::jst());
     Some(t.format("%Y-%m-%d %H:%M").to_string())
 }
 
-/// 商談の材料を HubSpot から読む。読めなかった所は `warnings` に分けて、読める所は出す。
-async fn read_materials(hs: &HubSpotClient, deal_id: &str) -> Materials {
-    let mut m = Materials::default();
+/// HubSpot の日時・日付の値を JST の日付にする (読めなければ先頭 10 文字)。
+fn date_text(v: &str) -> String {
+    super::super::detect::parse_hubspot_time(v)
+        .map(|t| {
+            t.with_timezone(&super::super::detect::jst())
+                .format("%Y-%m-%d")
+                .to_string()
+        })
+        .unwrap_or_else(|| v.chars().take(10).collect())
+}
+
+/// 商談の材料を HubSpot から読み、`m` に入れていく。読めなかった所は `warnings` に分けて、読める所は出す。
+/// 途中で打ち切られても、そこまでに入れた分は `m` に残る (読めていない所は「読めませんでした」のまま)。
+async fn read_materials(hs: &HubSpotClient, deal_id: &str, m: &mut Materials) {
     let props = [
         "dealname",
         "company_name",
@@ -817,29 +1454,50 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str) -> Materials {
         ENTERED_NEW_APO,
         ENTERED_BPO_APO,
     ];
-    let deal = match hs.get_object_fresh("deals", deal_id, &props).await {
-        Ok(d) => d,
-        Err(_) => {
+    let ids = vec![deal_id.to_string()];
+    let deal = match hs
+        .batch_read_with_history("deals", &ids, &props, &["scheduled_business_meeting_date"])
+        .await
+    {
+        Ok(mut v) if !v.is_empty() => v.swap_remove(0),
+        _ => {
             m.warnings.push("取引を読めませんでした".into());
-            return m;
+            return;
         }
     };
-    let mut company = prop(&deal, "company_name");
-    let meeting_at = prop(&deal, "scheduled_business_meeting_date");
-    let mut person = prop(&deal, "name_of_person_in_charge");
-    let website = prop(&deal, "website_url");
+    m.company = vprop(&deal, "company_name");
+    m.meeting_at = vprop(&deal, "scheduled_business_meeting_date");
+    m.person = vprop(&deal, "name_of_person_in_charge");
+    let website = vprop(&deal, "website_url");
     let ms = |k: &str| {
-        prop(&deal, k)
+        vprop(&deal, k)
             .and_then(|v| super::super::detect::parse_hubspot_time(&v))
             .map(|t| t.timestamp_millis())
     };
     let entered_ms = ms(ENTERED_NEW_APO).or_else(|| ms(ENTERED_BPO_APO));
-    let meeting_ms = meeting_at
+    let meeting_ms = m
+        .meeting_at
         .as_deref()
         .and_then(super::super::detect::parse_hubspot_time)
         .map(|t| t.timestamp_millis());
+    let history: Vec<(Option<String>, i64)> = deal["propertiesWithHistory"]
+        ["scheduled_business_meeting_date"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|h| {
+                    let t = super::super::detect::parse_hubspot_time(h["timestamp"].as_str()?)?;
+                    Some((
+                        h["value"].as_str().map(str::to_string),
+                        t.timestamp_millis(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // アポの日 = 商談予定日が入った日。履歴が無ければアポ日確定に入った日
+    let apo_ms = meeting_set_at(&history).or(entered_ms);
 
-    let ids = vec![deal_id.to_string()];
     let (companies, contacts, calls, jobs) = tokio::join!(
         hs.batch_associations("deals", "companies", &ids),
         hs.batch_associations("deals", "contacts", &ids),
@@ -847,41 +1505,62 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str) -> Materials {
         hs.batch_associations("deals", "0-420", &ids),
     );
 
-    // 会社 (名前とドメイン)
-    let mut domain = None;
+    // 会社 (主の会社の名前とドメイン)
     match companies {
         Ok(map) => {
-            let company_ids = ids_of(map.get(deal_id));
-            if !company_ids.is_empty() {
-                match hs
-                    .batch_read("companies", &company_ids, &["name", "domain"])
-                    .await
-                {
-                    Ok(recs) => {
-                        for r in &recs {
-                            domain = domain.or_else(|| prop(r, "domain"));
-                            company = company.or_else(|| prop(r, "name"));
+            let refs = map.get(deal_id).cloned().unwrap_or_default();
+            match primary_company(&refs) {
+                Ok(Some(cid)) => {
+                    match hs
+                        .batch_read("companies", &[cid], &["name", "domain"])
+                        .await
+                    {
+                        Ok(recs) => {
+                            if let Some(r) = recs.first() {
+                                if m.company.is_none() {
+                                    m.company = prop(r, "name");
+                                }
+                                m.sites.extend(prop(r, "domain"));
+                            }
+                            m.sites.extend(website);
+                        }
+                        Err(_) => {
+                            m.warnings.push("会社を読めませんでした".into());
+                            m.site_note =
+                                Some("会社を読めなかったため、会社のサイトは読んでいません".into());
                         }
                     }
-                    Err(_) => m.warnings.push("会社を読めませんでした".into()),
+                }
+                Ok(None) => m.sites.extend(website),
+                Err(n) => {
+                    m.site_note = Some(format!(
+                        "会社が {n} つあるため読んでいません（取引の主の会社が決まりません）"
+                    ));
+                    m.warnings.push(format!(
+                        "取引に会社が {n} つ付いていて主の会社が決まらないため、会社のサイトは読んでいません"
+                    ));
                 }
             }
         }
-        Err(_) => m.warnings.push("会社の関連を読めませんでした".into()),
+        Err(_) => {
+            m.warnings.push("会社の関連を読めませんでした".into());
+            m.site_note = Some("会社の関連を読めなかったため、会社のサイトは読んでいません".into());
+        }
     }
 
-    // コンタクト (話した人が取引に無いときの控え)
+    // コンタクト (先方の担当者が取引に無いときの控え)
     let mut contact_ids = Vec::new();
+    let mut calls_ok = true;
     match contacts {
         Ok(map) => {
             contact_ids = ids_of(map.get(deal_id));
-            if person.is_none() && !contact_ids.is_empty() {
+            if m.person.is_none() && !contact_ids.is_empty() {
                 match hs
                     .batch_read("contacts", &contact_ids, &["firstname", "lastname"])
                     .await
                 {
                     Ok(recs) => {
-                        person = recs.first().and_then(|r| {
+                        m.person = recs.first().and_then(|r| {
                             let name = [prop(r, "lastname"), prop(r, "firstname")]
                                 .into_iter()
                                 .flatten()
@@ -894,13 +1573,17 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str) -> Materials {
                 }
             }
         }
-        Err(_) => m.warnings.push("コンタクトの関連を読めませんでした".into()),
+        Err(_) => {
+            calls_ok = false;
+            m.warnings.push("コンタクトの関連を読めませんでした".into());
+        }
     }
 
     // 電話 (取引に付いた電話と、コンタクトに付いた電話)
     let mut call_ids: Vec<String> = match &calls {
         Ok(map) => ids_of(map.get(deal_id)),
         Err(_) => {
+            calls_ok = false;
             m.warnings.push("取引の電話の関連を読めませんでした".into());
             Vec::new()
         }
@@ -919,10 +1602,20 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str) -> Materials {
                     }
                 }
             }
-            Err(_) => m.warnings.push("コンタクトの電話を読めませんでした".into()),
+            Err(_) => {
+                calls_ok = false;
+                m.warnings.push("コンタクトの電話を読めませんでした".into());
+            }
         }
     }
-    call_ids.truncate(MAX_CALL_IDS);
+    if call_ids.len() > MAX_CALL_IDS {
+        // 新しい電話ほど ID が大きいので、大きい方を残す
+        call_ids.sort_by_key(|id| std::cmp::Reverse(id.parse::<u64>().unwrap_or(0)));
+        call_ids.truncate(MAX_CALL_IDS);
+        m.warnings.push(format!(
+            "電話が多いため、新しい {MAX_CALL_IDS} 件だけを見ています"
+        ));
+    }
     let mut candidates: Vec<CallInfo> = Vec::new();
     if !call_ids.is_empty() {
         match hs
@@ -964,20 +1657,37 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str) -> Materials {
                     });
                 }
             }
-            Err(_) => m.warnings.push("電話を読めませんでした".into()),
+            Err(_) => {
+                calls_ok = false;
+                m.warnings.push("電話を読めませんでした".into());
+            }
         }
     }
-    if let Some(c) = pick_apo_call(&candidates, entered_ms, meeting_ms) {
-        m.call_at = c.at_text.clone();
-        m.transcript = c.transcript.clone();
-    }
+    let picked = match pick_apo_call(&candidates, apo_ms, meeting_ms) {
+        ApoCall::Found(c) => Some(CallSummary::Found {
+            at: c.at_text.clone(),
+            transcript: c.transcript.clone(),
+        }),
+        // 読めなかった電話の中にあるかもしれないので「見つかりません」とは書かない
+        _ if !calls_ok => None,
+        ApoCall::NotFound { from, to } => Some(CallSummary::NotFound { from, to }),
+        ApoCall::NoApoDay => Some(CallSummary::NoApoDay),
+    };
+    m.calls_read = calls_ok;
+    m.call = picked;
 
     // 求人票
     match jobs {
         Ok(map) => {
             let mut job_ids = ids_of(map.get(deal_id));
-            job_ids.truncate(MAX_JOB_IDS);
-            if !job_ids.is_empty() {
+            if job_ids.len() > MAX_JOB_IDS {
+                job_ids.sort_by_key(|id| std::cmp::Reverse(id.parse::<u64>().unwrap_or(0)));
+                m.jobs_not_read = job_ids.len() - MAX_JOB_IDS;
+                job_ids.truncate(MAX_JOB_IDS);
+            }
+            if job_ids.is_empty() {
+                m.jobs_read = true;
+            } else {
                 match hs
                     .batch_read(
                         "0-420",
@@ -993,14 +1703,15 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str) -> Materials {
                 {
                     Ok(recs) => {
                         for r in recs {
-                            let name = prop(&r, "hs_name");
-                            let status = prop(&r, "kyuujin_status");
                             m.jobs.push(Job {
+                                name: prop(&r, "hs_name"),
+                                status: prop(&r, "kyuujin_status"),
+                                start: prop(&r, "koukai_kaishi_nichiji").map(|v| date_text(&v)),
+                                end: prop(&r, "koukai_shuuryou_nichiji").map(|v| date_text(&v)),
                                 id: r.id,
-                                name,
-                                status,
                             });
                         }
+                        m.jobs_read = true;
                     }
                     Err(_) => m.warnings.push("求人票を読めませんでした".into()),
                 }
@@ -1008,12 +1719,6 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str) -> Materials {
         }
         Err(_) => m.warnings.push("求人票の関連を読めませんでした".into()),
     }
-
-    m.company = company;
-    m.person = person;
-    m.meeting_at = meeting_at;
-    m.site = domain.or(website);
-    m
 }
 
 // ---------------------------------------------------------------------------
@@ -1072,6 +1777,21 @@ pub fn quote_in(source: &str, quote: &str) -> bool {
     squeeze(source).contains(q)
 }
 
+/// 頭の番号 (`1.` `2)` `3、` など) だけを外す。「1990 年」のような文の数字は残す。
+fn strip_numbering(text: &str) -> &str {
+    let digits = text.len() - text.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits == 0 {
+        return text;
+    }
+    let rest = &text[digits..];
+    match rest.chars().next() {
+        Some(c) if matches!(c, '.' | '．' | ')' | '）' | '、') => {
+            rest[c.len_utf8()..].trim_start()
+        }
+        _ => text,
+    }
+}
+
 /// AI の答え (1 行 1 件、`|` で 3 つ) を読む。形が崩れた行は捨てる。
 pub fn parse_answer(answer: &str) -> Vec<Generated> {
     let mut out = Vec::new();
@@ -1098,9 +1818,7 @@ pub fn parse_answer(answer: &str) -> Vec<Generated> {
         else {
             continue;
         };
-        let text = text
-            .trim()
-            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '、' || c == ' ');
+        let text = strip_numbering(text.trim());
         out.push(Generated {
             kind,
             text: text.trim().to_string(),
@@ -1111,6 +1829,28 @@ pub fn parse_answer(answer: &str) -> Vec<Generated> {
     out
 }
 
+/// 文にある数字 (全角は半角にそろえる) の並び。
+fn numbers_in(s: &str) -> Vec<String> {
+    use unicode_normalization::UnicodeNormalization;
+    let n: String = s.nfkc().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in n.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_digit() {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    out
+}
+
+/// 文の数字が、すべて引用にあるか。
+fn numbers_backed(text: &str, quote: &str) -> bool {
+    let q = numbers_in(quote);
+    numbers_in(text).iter().all(|n| q.contains(n))
+}
+
 /// 照合して、引用が元の文にないものを落とす。戻り値は (通ったもの, 落とした理由の文)。
 pub fn verify(
     items: Vec<Generated>,
@@ -1119,8 +1859,12 @@ pub fn verify(
 ) -> (Vec<Verified>, Vec<String>) {
     let mut ok = Vec::new();
     let (mut no_source, mut no_quote, mut too_long) = (0, 0, 0);
+    let (mut no_number, mut foreign) = (0, 0);
     for it in items {
-        if it.text.is_empty() || it.text.chars().count() > MAX_ITEM_CHARS {
+        if it.text.is_empty()
+            || it.text.chars().count() > MAX_ITEM_CHARS
+            || it.quote.chars().count() > MAX_QUOTE_CHARS
+        {
             too_long += 1;
             continue;
         }
@@ -1130,6 +1874,14 @@ pub fn verify(
         };
         if !quote_in(&sources[si].text, &it.quote) {
             no_quote += 1;
+            continue;
+        }
+        if !numbers_backed(&it.text, &it.quote) {
+            no_number += 1;
+            continue;
+        }
+        if crate::crm::talk_review::lang::find_foreign(&it.text, &sources[si].text).is_some() {
+            foreign += 1;
             continue;
         }
         ok.push(Verified {
@@ -1152,6 +1904,14 @@ pub fn verify(
     }
     if too_long > 0 {
         warnings.push(format!("文が長すぎるため {too_long} 件を落としました"));
+    }
+    if no_number > 0 {
+        warnings.push(format!(
+            "引用に無い数字があるため {no_number} 件を落としました"
+        ));
+    }
+    if foreign > 0 {
+        warnings.push(format!("日本語以外が混ざるため {foreign} 件を落としました"));
     }
     let mut business = 0;
     let mut questions = 0;
@@ -1190,26 +1950,6 @@ pub fn build_prompt(
     )
 }
 
-fn jobs_text(jobs: &[Job]) -> String {
-    if jobs.is_empty() {
-        return "（取引に付いた求人票はありません）".into();
-    }
-    jobs.iter()
-        .take(MAX_JOBS)
-        .map(|j| {
-            format!(
-                "・{}{}",
-                j.name.as_deref().unwrap_or("（職種名なし）"),
-                j.status
-                    .as_deref()
-                    .map(|s| format!("（{s}）"))
-                    .unwrap_or_default()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 // ---------------------------------------------------------------------------
 // 1 枚にまとめる
 // ---------------------------------------------------------------------------
@@ -1220,6 +1960,7 @@ fn render_body(
     business: &[Verified],
     questions: &[Verified],
     indeed: &[IndeedItem],
+    ai_note: Option<&str>,
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -1227,11 +1968,22 @@ fn render_body(
         m.company.as_deref().unwrap_or("（会社名なし）")
     ));
     out.push_str(&format!(
-        "商談予定: {} / 話した人: {} / アポの電話: {}\n",
+        "商談予定: {} / 先方の担当者: {} / アポの電話: {}\n",
         m.meeting_at.as_deref().unwrap_or("未確認"),
         m.person.as_deref().unwrap_or("未確認"),
-        m.call_at.as_deref().unwrap_or("見つかりません"),
+        m.call_field(),
     ));
+    out.push_str("\n■ 今の求人\n");
+    for (label, v) in m.job_fields() {
+        if label.starts_with("今の求人 ") {
+            out.push_str(&format!("・{v}\n"));
+        } else {
+            out.push_str(&format!("{v}\n"));
+        }
+    }
+    if let Some(note) = ai_note {
+        out.push_str(&format!("\n■ 会社の事業・質問の案\n{note}\n"));
+    }
     if !business.is_empty() {
         out.push_str("\n■ 会社の事業\n");
         for v in business {
@@ -1264,6 +2016,353 @@ fn render_body(
     out.trim_end().to_string()
 }
 
+/// 読む会社のサイトを決める (純粋)。読まないときは理由の文。
+fn choose_site(m: &Materials, blocked: &[String]) -> Result<reqwest::Url, String> {
+    if let Some(note) = &m.site_note {
+        return Err(note.clone());
+    }
+    let (mut bad, mut media) = (false, false);
+    for v in &m.sites {
+        match site_url_from(v) {
+            None => bad = true,
+            Some(u) if blocked_host(u.host_str().unwrap_or_default(), blocked) => media = true,
+            Some(u) => return Ok(u),
+        }
+    }
+    Err(if media {
+        "会社のサイトが登録されていません（ホームページの欄が求人媒体・SNS・地図などのため読みません）"
+            .into()
+    } else if bad {
+        "会社のサイトの宛先が読めない（社内の宛先・IP アドレス直など）ため、読みませんでした".into()
+    } else {
+        "会社のサイトが登録されていません".into()
+    })
+}
+
+/// AI に聞く口 (本物は MiniMax、試験は偽の答え)。
+type Asked<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+
+trait Ai: Sync {
+    fn ask<'a>(&'a self, prompt: &'a str) -> Asked<'a>;
+}
+
+impl Ai for MiniMax {
+    fn ask<'a>(&'a self, prompt: &'a str) -> Asked<'a> {
+        Box::pin(self.chat(prompt, Think::High))
+    }
+}
+
+/// 時間の上限 (試験では短くする)
+#[derive(Debug, Clone, Copy)]
+struct Budgets {
+    materials: Duration,
+    site: Duration,
+    part: Duration,
+    ai_min: Duration,
+}
+
+const BUDGETS: Budgets = Budgets {
+    materials: MATERIALS_BUDGET,
+    site: SITE_BUDGET,
+    part: PART_BUDGET,
+    ai_min: AI_MIN_TIME,
+};
+
+/// 1 枚を作る。AI・サイトの口と時間の上限を外から渡す (試験で偽物を使うため)。
+async fn build_sheet(
+    task: &FlowTask,
+    ctx: &DraftCtx,
+    mode: FlowSwitchMode,
+    ai: Option<&dyn Ai>,
+    fetcher: &dyn Fetcher,
+    budgets: Budgets,
+) -> Result<Vec<FlowDraft>, DraftError> {
+    let started = Instant::now();
+    let left = |cap: Duration| cap.min(budgets.part.saturating_sub(started.elapsed()));
+    let hs = ctx.hubspot()?;
+    let mut m = Materials::default();
+    if tokio::time::timeout(
+        left(budgets.materials),
+        read_materials(hs, &task.object_id, &mut m),
+    )
+    .await
+    .is_err()
+    {
+        m.warnings
+            .push("HubSpot の読み取りが間に合いませんでした。読めた所だけを出しています".into());
+    }
+    let mut warnings = m.warnings.clone();
+    // 置き場所の形が決まるまで、人が集めた Indeed の一覧は受け取らない
+    let indeed: Vec<IndeedItem> = Vec::new();
+    let (indeed_fields, indeed_warnings) = indeed_parts(&indeed);
+    warnings.extend(indeed_warnings);
+
+    let mut fields = vec![
+        FlowDraftField {
+            label: "会社名".into(),
+            current: m.company.clone(),
+            proposed: None,
+            source: "取引の会社名（無ければ取引の主の会社の名前）".into(),
+        },
+        FlowDraftField {
+            label: "商談予定".into(),
+            current: m.meeting_at.clone(),
+            proposed: None,
+            source: "取引の商談予定日時".into(),
+        },
+        FlowDraftField {
+            label: "アポの電話の日時".into(),
+            current: Some(m.call_field()),
+            proposed: None,
+            source: format!(
+                "取引かコンタクトに付いた電話のうち、アポの日（商談予定日が入った日）の前 {APO_LOOKBACK_DAYS} 日から当日までのもの"
+            ),
+        },
+        FlowDraftField {
+            label: "先方の担当者".into(),
+            current: m.person.clone(),
+            proposed: None,
+            source: "取引の担当者氏名（無ければ関連コンタクトの名前）。電話で話した人とは限りません"
+                .into(),
+        },
+    ];
+    for (label, v) in m.job_fields() {
+        fields.push(FlowDraftField {
+            label,
+            current: Some(v),
+            proposed: None,
+            source: "取引に付いた求人票（公開中を先に出し、公開終了は件数だけ）".into(),
+        });
+    }
+    fields.extend(indeed_fields);
+    if m.company.is_none() {
+        warnings.push("会社名が読めませんでした".into());
+    }
+    if matches!(
+        m.call,
+        Some(CallSummary::Found {
+            transcript: None,
+            ..
+        })
+    ) {
+        warnings.push("アポの電話に文字起こしがありません".into());
+    } else if m.transcript().is_none() && m.call.is_some() {
+        warnings.push("アポの電話の文字起こしが見つかりませんでした".into());
+    }
+
+    // 根拠 (求人票。出している求人だけ)
+    let portal = hubspot_portal_id();
+    let shown = if m.jobs_read {
+        arrange_jobs(&m.jobs, MAX_JOBS).shown
+    } else {
+        Vec::new()
+    };
+    let mut sources: Vec<FlowDraftSource> = shown
+        .iter()
+        .map(|j| FlowDraftSource {
+            label: format!("求人票: {}", j.name.as_deref().unwrap_or("（職種名なし）")),
+            url: Some(format!(
+                "https://app.hubspot.com/contacts/{portal}/record/0-420/{}/",
+                j.id
+            )),
+            quote: None,
+            at: None,
+            audience: FlowAudience::Owner,
+        })
+        .collect();
+
+    // AI の段 (スイッチが on のときだけ)
+    let mut business: Vec<Verified> = Vec::new();
+    let mut questions: Vec<Verified> = Vec::new();
+    let mut texts: Vec<SourceText> = Vec::new();
+    let ai_note: Option<String>;
+    let site_field: String;
+    if mode == FlowSwitchMode::Off {
+        ai_note = Some(
+            "AI は止めています。材料（会社名・商談予定・アポの電話・今の求人）だけを出しています"
+                .into(),
+        );
+        site_field = "読んでいません（AI は止めています）".into();
+        warnings.push(
+            "AI は止めています。会社のサイトは読まず、会社の事業と質問の案は作っていません".into(),
+        );
+    } else {
+        let max_transcript = ctx
+            .setting(&MAX_TRANSCRIPT_CHARS)
+            .as_u64()
+            .unwrap_or(12_000) as usize;
+        let max_site = ctx.setting(&MAX_SITE_CHARS).as_u64().unwrap_or(8_000) as usize;
+        let max_questions = ctx.setting(&MAX_QUESTIONS).as_u64().unwrap_or(8) as usize;
+        let blocked = host_list(&ctx.setting(&BLOCKED_SITES));
+        if let Some(t) = m.transcript() {
+            texts.push(SourceText {
+                label: SRC_CALL.into(),
+                text: cut_chars(t, max_transcript).to_string(),
+                url: None,
+                at: m.call_at(),
+            });
+        }
+        match choose_site(&m, &blocked) {
+            Ok(url) => {
+                let budget = left(budgets.site);
+                match tokio::time::timeout(budget, fetch_page(&url, &blocked, fetcher)).await {
+                    Err(_) => {
+                        site_field = "間に合いませんでした".into();
+                        warnings.push(
+                            "会社のサイトの読み取りが間に合いませんでした（残りは出しています）"
+                                .into(),
+                        );
+                    }
+                    Ok(Ok(page)) if !page.text.trim().is_empty() => {
+                        let read_at = format!(
+                            "{} に読んだ（ページの日付ではありません）",
+                            ctx.now
+                                .with_timezone(&super::super::detect::jst())
+                                .format("%Y-%m-%d %H:%M")
+                        );
+                        if let Some(c) = m.company.as_deref() {
+                            if !name_on_page(c, &page.text) {
+                                warnings.push(format!(
+                                    "読んだページに会社名「{c}」が見つかりません（別の会社のサイトかもしれません）"
+                                ));
+                            }
+                        }
+                        site_field = page.url.clone();
+                        if sources.len() < MAX_SOURCES {
+                            sources.push(FlowDraftSource {
+                                label: "会社のサイト（読んだページ）".into(),
+                                url: Some(page.url.clone()),
+                                quote: None,
+                                at: Some(read_at.clone()),
+                                audience: FlowAudience::Owner,
+                            });
+                        }
+                        texts.push(SourceText {
+                            label: SRC_SITE.into(),
+                            text: cut_chars(&page.text, max_site).to_string(),
+                            url: Some(page.url),
+                            at: Some(read_at),
+                        });
+                    }
+                    Ok(Ok(_)) => {
+                        site_field = "文字がありませんでした".into();
+                        warnings.push("会社のサイトには文字がありませんでした".into());
+                    }
+                    Ok(Err(e)) => {
+                        site_field = format!("読みませんでした（{e}）");
+                        warnings.push(format!("会社のサイトは読みませんでした（{e}）"));
+                    }
+                }
+            }
+            Err(reason) => {
+                site_field = reason.clone();
+                warnings.push(reason);
+            }
+        }
+        let remaining = budgets.part.saturating_sub(started.elapsed());
+        if texts.is_empty() {
+            ai_note = Some(
+                "AI に渡す材料（アポの電話の文字起こし・会社のサイト）が無いため、作っていません"
+                    .into(),
+            );
+            warnings.push("AI に渡す材料が無いため、会社の事業と質問の案は作りません".into());
+        } else if let Some(ai) = ai {
+            if remaining < budgets.ai_min {
+                ai_note = Some("時間が足りないため、AI は呼んでいません".into());
+                warnings.push(
+                    "AI の答えは間に合いませんでした（呼ぶ前に時間が足りなくなりました）".into(),
+                );
+            } else {
+                let template = ctx.setting(&PROMPT);
+                let site_text = texts.iter().find(|s| s.label == SRC_SITE);
+                let prompt = build_prompt(
+                    template.as_str().unwrap_or(DEFAULT_PROMPT),
+                    m.transcript_for_ai(),
+                    site_text
+                        .and_then(|s| s.url.as_deref())
+                        .unwrap_or("（サイトは読んでいません）"),
+                    site_text
+                        .map(|s| s.text.as_str())
+                        .unwrap_or("（サイトを読んでいません）"),
+                    &m.jobs_for_ai(),
+                );
+                match tokio::time::timeout(remaining, ai.ask(&prompt)).await {
+                    Ok(Ok(answer)) => {
+                        let (kept, notes) = verify(parse_answer(&answer), &texts, max_questions);
+                        warnings.extend(notes);
+                        for v in &kept {
+                            let s = &texts[v.source];
+                            if sources.len() < MAX_SOURCES {
+                                sources.push(FlowDraftSource {
+                                    label: format!("{}（{}）", s.label, v.text),
+                                    url: s.url.clone(),
+                                    quote: Some(v.quote.clone()),
+                                    at: s.at.clone(),
+                                    audience: FlowAudience::Owner,
+                                });
+                            }
+                        }
+                        business = kept
+                            .iter()
+                            .filter(|v| v.kind == ItemKind::Business)
+                            .cloned()
+                            .collect();
+                        questions = kept
+                            .iter()
+                            .filter(|v| v.kind == ItemKind::Question)
+                            .cloned()
+                            .collect();
+                        ai_note = (business.is_empty() && questions.is_empty()).then(|| {
+                            "AI の答えに、元の文で確かめられるものがありませんでした".into()
+                        });
+                    }
+                    Ok(Err(_)) => {
+                        ai_note = Some("AI の答えを読めませんでした".into());
+                        warnings.push(
+                            "MiniMax の応答を読めませんでした。会社の事業と質問の案は作りません"
+                                .into(),
+                        );
+                    }
+                    Err(_) => {
+                        ai_note = Some("AI の答えが間に合いませんでした".into());
+                        warnings.push(
+                            "AI の答えが間に合いませんでした。会社の事業と質問の案は作っていません（残りは出しています）"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        } else {
+            ai_note = Some("AI の鍵が無いため、作っていません".into());
+            warnings.push("MiniMax の鍵が無いため、AI の段は止まっています".into());
+        }
+    }
+    fields.push(FlowDraftField {
+        label: "会社のサイト".into(),
+        current: Some(site_field),
+        proposed: None,
+        source: "取引の主の会社のドメイン（無ければ取引のホームページ）の 1 ページ".into(),
+    });
+
+    Ok(vec![FlowDraft {
+        id: "sheet".into(),
+        kind: FlowDraftKind::Doc,
+        title: "商談の下調べ".into(),
+        body_text: Some(render_body(
+            &m,
+            &texts,
+            &business,
+            &questions,
+            &indeed,
+            ai_note.as_deref(),
+        )),
+        fields,
+        sources,
+        warnings,
+        ..Default::default()
+    }])
+}
+
 // ---------------------------------------------------------------------------
 // 部品
 // ---------------------------------------------------------------------------
@@ -1287,6 +2386,7 @@ impl Drafter for MeetingPrep {
             &MAX_TRANSCRIPT_CHARS,
             &MAX_SITE_CHARS,
             &MAX_QUESTIONS,
+            &BLOCKED_SITES,
         ]
     }
 
@@ -1296,205 +2396,21 @@ impl Drafter for MeetingPrep {
         ctx: &'a DraftCtx,
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
-            let hs = ctx.hubspot()?;
-            let m = read_materials(hs, &task.object_id).await;
-            let mut warnings = m.warnings.clone();
-            // 置き場所の形が決まるまで、人が集めた Indeed の一覧は受け取らない
-            let indeed: Vec<IndeedItem> = Vec::new();
-            let (indeed_fields, indeed_warnings) = indeed_parts(&indeed);
-            warnings.extend(indeed_warnings);
-
-            let mut fields = vec![
-                FlowDraftField {
-                    label: "会社名".into(),
-                    current: m.company.clone(),
-                    proposed: None,
-                    source: "取引の会社名（無ければ関連会社の名前）".into(),
-                },
-                FlowDraftField {
-                    label: "商談予定".into(),
-                    current: m.meeting_at.clone(),
-                    proposed: None,
-                    source: "取引の商談予定日時".into(),
-                },
-                FlowDraftField {
-                    label: "アポの電話の日時".into(),
-                    current: m.call_at.clone().or_else(|| Some("見つかりません".into())),
-                    proposed: None,
-                    source: "取引かコンタクトに付いた電話のうち、文字起こしのあるもの".into(),
-                },
-                FlowDraftField {
-                    label: "話した人".into(),
-                    current: m.person.clone(),
-                    proposed: None,
-                    source: "取引の担当者氏名（無ければ関連コンタクトの名前）".into(),
-                },
-            ];
-            if m.jobs.is_empty() {
-                fields.push(FlowDraftField {
-                    label: "今の求人".into(),
-                    current: Some("ありません".into()),
-                    proposed: None,
-                    source: "取引に付いた求人票".into(),
-                });
+            let mode = USE_AI.mode();
+            let mm = if mode == FlowSwitchMode::Off {
+                None
             } else {
-                for (i, j) in m.jobs.iter().take(MAX_JOBS).enumerate() {
-                    fields.push(FlowDraftField {
-                        label: format!("今の求人 {}", i + 1),
-                        current: Some(
-                            [
-                                j.name.clone().unwrap_or_else(|| "（職種名なし）".into()),
-                                j.status
-                                    .clone()
-                                    .map(|s| format!("（{s}）"))
-                                    .unwrap_or_default(),
-                            ]
-                            .concat(),
-                        ),
-                        proposed: None,
-                        source: "取引に付いた求人票".into(),
-                    });
-                }
-            }
-            fields.extend(indeed_fields);
-            if m.company.is_none() {
-                warnings.push("会社名が読めませんでした".into());
-            }
-            if m.transcript.is_none() {
-                warnings.push("アポの電話の文字起こしが見つかりませんでした".into());
-            }
-
-            // 根拠 (求人票)
-            let portal = hubspot_portal_id();
-            let mut sources: Vec<FlowDraftSource> = m
-                .jobs
-                .iter()
-                .take(MAX_JOBS)
-                .map(|j| FlowDraftSource {
-                    label: format!("求人票: {}", j.name.as_deref().unwrap_or("（職種名なし）")),
-                    url: Some(format!(
-                        "https://app.hubspot.com/contacts/{portal}/record/0-420/{}/",
-                        j.id
-                    )),
-                    quote: None,
-                    at: None,
-                    audience: FlowAudience::Owner,
-                })
-                .collect();
-
-            // AI の段 (スイッチが on のときだけ)
-            let mut business: Vec<Verified> = Vec::new();
-            let mut questions: Vec<Verified> = Vec::new();
-            let mut texts: Vec<SourceText> = Vec::new();
-            if USE_AI.mode() == FlowSwitchMode::Off {
-                warnings.push(
-                    "AI は使っていません（FLOW_MEETING_PREP_AI が off）。会社名・求人・アポの日時と話した人だけを出しています"
-                        .into(),
-                );
-            } else {
-                let max_transcript = ctx
-                    .setting(&MAX_TRANSCRIPT_CHARS)
-                    .as_u64()
-                    .unwrap_or(12_000) as usize;
-                let max_site = ctx.setting(&MAX_SITE_CHARS).as_u64().unwrap_or(8_000) as usize;
-                let max_questions = ctx.setting(&MAX_QUESTIONS).as_u64().unwrap_or(8) as usize;
-                if let Some(t) = &m.transcript {
-                    texts.push(SourceText {
-                        label: SRC_CALL.into(),
-                        text: cut_chars(t, max_transcript).to_string(),
-                        url: None,
-                        at: m.call_at.clone(),
-                    });
-                }
-                match m.site.as_deref().map(site_url_from) {
-                    Some(Some(url)) => match fetch_page(&url).await {
-                        Ok(page) if !page.text.trim().is_empty() => texts.push(SourceText {
-                            label: SRC_SITE.into(),
-                            text: cut_chars(&page.text, max_site).to_string(),
-                            url: Some(page.url),
-                            at: None,
-                        }),
-                        Ok(_) => warnings.push("会社のサイトには文字がありませんでした".into()),
-                        Err(e) => warnings.push(format!("会社のサイトは読みませんでした（{e}）")),
-                    },
-                    Some(None) => warnings.push(
-                        "会社のサイトの宛先が読めない（社内の宛先・IP アドレス直など）ため、読みませんでした"
-                            .into(),
-                    ),
-                    None => warnings.push("会社のサイトのドメインが取引にも会社にもありません".into()),
-                }
-                if texts.is_empty() {
-                    warnings
-                        .push("AI に渡す材料が無いため、会社の事業と質問の案は作りません".into());
-                } else if let Some(mm) = MiniMax::from_env() {
-                    let template = ctx.setting(&PROMPT);
-                    let prompt = build_prompt(
-                        template.as_str().unwrap_or(DEFAULT_PROMPT),
-                        texts
-                            .iter()
-                            .find(|s| s.label == SRC_CALL)
-                            .map(|s| s.text.as_str())
-                            .unwrap_or("（文字起こしはありません）"),
-                        texts
-                            .iter()
-                            .find(|s| s.label == SRC_SITE)
-                            .and_then(|s| s.url.as_deref())
-                            .unwrap_or("（サイトは読んでいません）"),
-                        texts
-                            .iter()
-                            .find(|s| s.label == SRC_SITE)
-                            .map(|s| s.text.as_str())
-                            .unwrap_or("（サイトを読んでいません）"),
-                        &jobs_text(&m.jobs),
-                    );
-                    match mm.chat(&prompt, Think::High).await {
-                        Ok(answer) => {
-                            let (kept, notes) =
-                                verify(parse_answer(&answer), &texts, max_questions);
-                            warnings.extend(notes);
-                            for v in &kept {
-                                let s = &texts[v.source];
-                                if sources.len() < MAX_SOURCES {
-                                    sources.push(FlowDraftSource {
-                                        label: format!("{}（{}）", s.label, v.text),
-                                        url: s.url.clone(),
-                                        quote: Some(v.quote.clone()),
-                                        at: s.at.clone(),
-                                        audience: FlowAudience::Owner,
-                                    });
-                                }
-                            }
-                            business = kept
-                                .iter()
-                                .filter(|v| v.kind == ItemKind::Business)
-                                .cloned()
-                                .collect();
-                            questions = kept
-                                .iter()
-                                .filter(|v| v.kind == ItemKind::Question)
-                                .cloned()
-                                .collect();
-                        }
-                        Err(_) => warnings.push(
-                            "MiniMax の応答を読めませんでした。会社の事業と質問の案は作りません"
-                                .into(),
-                        ),
-                    }
-                } else {
-                    warnings.push("MiniMax の鍵が無いため、AI の段は止まっています".into());
-                }
-            }
-
-            Ok(vec![FlowDraft {
-                id: "sheet".into(),
-                kind: FlowDraftKind::Doc,
-                title: "商談の下調べ".into(),
-                body_text: Some(render_body(&m, &texts, &business, &questions, &indeed)),
-                fields,
-                sources,
-                warnings,
-                ..Default::default()
-            }])
+                MiniMax::from_env()
+            };
+            build_sheet(
+                task,
+                ctx,
+                mode,
+                mm.as_ref().map(|m| m as &dyn Ai),
+                &Net,
+                BUDGETS,
+            )
+            .await
         })
     }
 }
@@ -1697,6 +2613,96 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn robots_split_groups_versions_cr_and_japanese_paths() {
+        // `*` の組が 2 つに分かれていて、後ろで断っている
+        assert!(!robots_allows(
+            "User-agent: *\nDisallow: /a\n\nUser-agent: *\nDisallow: /",
+            "/",
+            UA_TOKEN
+        ));
+        // 版つきの名前で断っている
+        assert!(!robots_allows(
+            "User-agent: *\nDisallow:\n\nUser-agent: HRHR-MeetingPrep/1.0\nDisallow: /",
+            "/",
+            UA_TOKEN
+        ));
+        // 改行が CR だけ
+        assert!(!robots_allows("User-agent: *\rDisallow: /", "/", UA_TOKEN));
+        // 日本語のままの道筋で断っている (URL は %XX)
+        assert!(!robots_allows(
+            "User-agent: *\nDisallow: /採用",
+            "/%E6%8E%A1%E7%94%A8/",
+            UA_TOKEN
+        ));
+        assert!(robots_allows(
+            "User-agent: *\nDisallow: /採用",
+            "/%E4%BC%9A%E7%A4%BE/",
+            UA_TOKEN
+        ));
+    }
+
+    #[test]
+    fn robots_redirects_only_within_the_same_company() {
+        let url = |s: &str| reqwest::Url::parse(s).expect("URL");
+        let from = url("http://example.co.jp/robots.txt");
+        assert!(robots_redirect_ok(
+            &from,
+            &url("https://www.example.co.jp/robots.txt")
+        ));
+        assert!(robots_redirect_ok(
+            &from,
+            &url("https://example.co.jp/robots.txt")
+        ));
+        assert!(robots_redirect_ok(
+            &url("https://www.example.co.jp/robots.txt"),
+            &url("https://example.co.jp/robots.txt")
+        ));
+        for bad in [
+            "https://other.co.jp/robots.txt",
+            "https://www.example.co.jp/index.html",
+            "https://www.example.co.jp/robots.txt?x=1",
+            "https://shop.example.co.jp/robots.txt",
+        ] {
+            assert!(!robots_redirect_ok(&from, &url(bad)), "{bad}");
+        }
+        // https から http へは戻らない
+        assert!(!robots_redirect_ok(
+            &url("https://example.co.jp/robots.txt"),
+            &url("http://www.example.co.jp/robots.txt")
+        ));
+    }
+
+    #[test]
+    fn media_sns_mail_company_data_and_maps_are_not_read() {
+        let list = host_list(&json!(DEFAULT_BLOCKED_SITES.join("\n")));
+        for h in [
+            "jp.indeed.com",
+            "www.facebook.com",
+            "gmail.com",
+            "salesnow.jp",
+            "www.google.com",
+            "maps.app.goo.gl",
+            "x.com",
+        ] {
+            assert!(blocked_host(h, &list), "{h}");
+        }
+        assert!(!blocked_host("example.co.jp", &list));
+        assert!(!blocked_host("notindeed.com", &list));
+        // Indeed は設定を空にしても読まない
+        assert!(blocked_host("jp.indeed.com", &[]));
+        assert!(check_hosts(&json!("example.com\nfoo.jp, bar.co.jp")).is_ok());
+        assert!(check_hosts(&json!("こんにちは")).is_err());
+        assert!(check_hosts(&json!(1)).is_err());
+    }
+
+    #[test]
+    fn ipv6_translation_and_old_site_local_are_not_public() {
+        for ip in ["64:ff9b::a00:1", "64:ff9b:1::1", "2002:a00:1::1", "fec0::1"] {
+            assert!(!is_public_ip(ip.parse().expect("IP")), "{ip}");
+        }
+    }
+
     // ----- 文字 -----
 
     #[test]
@@ -1730,6 +2736,38 @@ mod tests {
     }
 
     #[test]
+    fn shift_jis_meta_is_found_in_the_bytes() {
+        // 題が指定より先でも後でも、日本語のまま読める
+        for html in [
+            "<html><head><title>会社案内</title><meta charset=\"Shift_JIS\"></head><body><p>当社は架空市の運送会社です。</p></body></html>",
+            "<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=shift_jis\"><title>会社案内</title></head><body><p>当社は架空市の運送会社です。</p></body></html>",
+        ] {
+            let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(html);
+            assert_eq!(
+                charset_of(None, &bytes).map(|l| l.to_ascii_lowercase()).as_deref(),
+                Some("shift_jis")
+            );
+            let text = html_to_text(&decode(&bytes, None));
+            assert_eq!(text, "当社は架空市の運送会社です。");
+            assert!(!garbled(&text));
+        }
+        // 指定の無い Shift_JIS は化けるので、読めなかったものとして扱う
+        let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(
+            "<p>当社は架空市の運送会社です。創業は昭和の初めで、地域の配送を担っています。</p>",
+        );
+        assert!(garbled(&html_to_text(&decode(&bytes, None))));
+        assert!(!garbled("ふつうの文です"));
+    }
+
+    #[test]
+    fn html_without_closing_head_keeps_the_body() {
+        assert_eq!(
+            html_to_text("<html><head><title>t</title><body><p>本文です</p></body></html>"),
+            "本文です"
+        );
+    }
+
+    #[test]
     fn cut_chars_keeps_char_boundaries() {
         assert_eq!(cut_chars("あいうえお", 3), "あいう");
         assert_eq!(cut_chars("あいうえお", 9), "あいうえお");
@@ -1749,43 +2787,263 @@ mod tests {
     }
 
     #[test]
-    fn pick_apo_call_prefers_the_window_then_before_the_meeting() {
-        let entered = ms("2026-12-10T15:00:00+09:00");
-        let old = call(
+    fn pick_apo_call_uses_only_the_window_before_the_meeting() {
+        let apo = ms("2026-12-10T15:00:00+09:00");
+        let half_year = call(
             "2",
-            "2026-12-01T10:00:00+09:00",
+            "2026-06-10T10:00:00+09:00",
             180_000,
             Some("営業: c\n先方: d"),
         );
         let no_text = call("3", "2026-12-10T14:50:00+09:00", 180_000, None);
         let short = call("4", "2026-12-10T14:55:00+09:00", 10_000, Some("営業: e"));
-        let near = call(
+        let earlier = call(
             "1",
-            "2026-12-10T14:32:00+09:00",
+            "2026-12-08T14:32:00+09:00",
             180_000,
             Some("営業: a\n先方: b"),
         );
-        let calls = vec![old, no_text, short, near];
-        // アポ日確定に入った時刻の 24 時間前から 10 分後の中で一番近い
+        // アポの直前の電話に文字起こしが無くても、その電話を選ぶ (半年前の電話は選ばない)
+        let calls = vec![half_year.clone(), no_text.clone(), short, earlier.clone()];
         assert_eq!(
-            pick_apo_call(&calls, Some(entered), None).expect("電話").id,
-            "1"
+            pick_apo_call(&calls, Some(apo), None),
+            ApoCall::Found(&no_text)
         );
-        // 時刻が分からなければ一番新しい (文字起こしがあり、60 秒以上のもの)
-        assert_eq!(pick_apo_call(&calls, None, None).expect("電話").id, "1");
-        // 商談予定より前の最後
-        let meeting = ms("2026-12-05T00:00:00+09:00");
+        // 窓の外 (14 日より前) しか無ければ見つからない。探した期間を返す
         assert_eq!(
-            pick_apo_call(&calls, None, Some(meeting)).expect("電話").id,
-            "2"
+            pick_apo_call(&[half_year.clone()], Some(apo), None),
+            ApoCall::NotFound {
+                from: "2026-11-26".into(),
+                to: "2026-12-10".into()
+            }
         );
-        assert!(pick_apo_call(&[], None, None).is_none());
-        assert!(pick_apo_call(
-            &[call("5", "2026-12-01T10:00:00+09:00", 180_000, None)],
-            None,
+        // 商談より後の電話は使わない
+        let after = call(
+            "5",
+            "2026-12-10T18:00:00+09:00",
+            180_000,
+            Some("営業: f\n先方: g"),
+        );
+        let meeting = ms("2026-12-10T17:00:00+09:00");
+        assert!(matches!(
+            pick_apo_call(&[after.clone()], Some(apo), Some(meeting)),
+            ApoCall::NotFound { .. }
+        ));
+        // 当日の後の電話は、商談が後なら使う
+        assert_eq!(
+            pick_apo_call(&[after.clone()], Some(apo), None),
+            ApoCall::Found(&after)
+        );
+        // 14 日前の 0 時ちょうどは窓に入る
+        let edge = call("6", "2026-11-26T00:00:00+09:00", 180_000, None);
+        assert_eq!(
+            pick_apo_call(&[edge.clone()], Some(apo), None),
+            ApoCall::Found(&edge)
+        );
+        // アポの日が分からなければ探さない
+        assert_eq!(pick_apo_call(&calls, None, None), ApoCall::NoApoDay);
+        assert!(matches!(
+            pick_apo_call(&[], Some(apo), None),
+            ApoCall::NotFound { .. }
+        ));
+    }
+
+    #[test]
+    fn meeting_set_at_is_the_start_of_the_latest_non_empty_run() {
+        let h = |v: Option<&str>, t: i64| (v.map(String::from), t);
+        // 新しい順。予定の変更 (30) は入った時刻にしない
+        assert_eq!(
+            meeting_set_at(&[
+                h(Some("2026-12-20"), 30),
+                h(Some("2026-12-16"), 20),
+                h(None, 10)
+            ]),
+            Some(20)
+        );
+        assert_eq!(
+            meeting_set_at(&[h(None, 30), h(Some("2026-12-16"), 20)]),
             None
+        );
+        assert_eq!(meeting_set_at(&[]), None);
+        assert_eq!(meeting_set_at(&[h(Some("x"), 5)]), Some(5));
+    }
+
+    // ----- 求人 -----
+
+    fn job(id: &str, status: &str, start: Option<&str>) -> Job {
+        Job {
+            id: id.into(),
+            name: Some(format!("職種{id}")),
+            status: Some(status.into()),
+            start: start.map(String::from),
+            end: None,
+        }
+    }
+
+    #[test]
+    fn open_jobs_come_first_and_closed_ones_are_counted() {
+        let mut jobs: Vec<Job> = (1..=10)
+            .map(|i| job(&i.to_string(), "公開終了", None))
+            .collect();
+        jobs.push(job("11", "公開中", Some("2026-12-01")));
+        jobs.push(job("12", "公開前", None));
+        let list = arrange_jobs(&jobs, MAX_JOBS);
+        let ids: Vec<&str> = list.shown.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(ids, ["11", "12"]);
+        assert_eq!(list.closed, 10);
+        assert_eq!(list.cut, 0);
+        assert_eq!(
+            jobs_rest(&list, 0).as_deref(),
+            Some("公開終了の求人 10 件は出していません")
+        );
+        // 公開中が多いときは切った件数を書く。公開開始の新しい順
+        let jobs: Vec<Job> = (1..=12)
+            .map(|i| job(&i.to_string(), "公開中", Some(&format!("2026-11-{i:02}"))))
+            .collect();
+        let list = arrange_jobs(&jobs, MAX_JOBS);
+        assert_eq!(list.shown.len(), MAX_JOBS);
+        assert_eq!(list.shown[0].id, "12");
+        assert_eq!(list.cut, 2);
+        assert!(jobs_rest(&list, 3)
+            .unwrap_or_default()
+            .contains("ほかに公開中などの求人 2 件は出していません"));
+        // 公開の開始と終了も添える
+        assert_eq!(
+            job_line(&Job {
+                id: "1".into(),
+                name: Some("配送ドライバー".into()),
+                status: Some("公開中".into()),
+                start: Some("2026-12-01".into()),
+                end: Some("2027-01-31".into()),
+            }),
+            "配送ドライバー（公開中・公開開始 2026-12-01・公開終了 2027-01-31）"
+        );
+    }
+
+    #[test]
+    fn unread_jobs_and_calls_are_not_written_as_none() {
+        let m = Materials::default();
+        assert_eq!(m.call_field(), "読めませんでした");
+        assert_eq!(m.transcript_for_ai(), "（アポの電話を読めませんでした）");
+        assert_eq!(
+            m.job_fields(),
+            vec![("今の求人".to_string(), "読めませんでした".to_string())]
+        );
+        assert_eq!(m.jobs_for_ai(), "（求人票を読めませんでした）");
+        let read = Materials {
+            jobs_read: true,
+            call: Some(CallSummary::NotFound {
+                from: "2026-11-26".into(),
+                to: "2026-12-10".into(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            read.call_field(),
+            "見つかりません（2026-11-26〜2026-12-10 を探しました）"
+        );
+        assert_eq!(read.transcript_for_ai(), "（アポの電話は見つかりません）");
+        assert_eq!(read.jobs_for_ai(), "（取引に付いた求人票はありません）");
+        let no_text = Materials {
+            call: Some(CallSummary::Found {
+                at: Some("2026-12-10 14:50".into()),
+                transcript: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            no_text.call_field(),
+            "2026-12-10 14:50（文字起こしがありません）"
+        );
+    }
+
+    // ----- 会社 -----
+
+    fn aref(id: &str, labels: &[&str]) -> AssociationRef {
+        AssociationRef {
+            id: id.into(),
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+            type_names: vec![],
+        }
+    }
+
+    #[test]
+    fn only_the_primary_company_is_used() {
+        assert_eq!(primary_company(&[]), Ok(None));
+        assert_eq!(primary_company(&[aref("1", &[])]), Ok(Some("1".into())));
+        assert_eq!(primary_company(&[aref("1", &[]), aref("2", &[])]), Err(2));
+        assert_eq!(
+            primary_company(&[aref("1", &[]), aref("2", &["Primary"])]),
+            Ok(Some("2".into()))
+        );
+        assert_eq!(
+            primary_company(&[aref("1", &["主"]), aref("1", &[]), aref("2", &[])]),
+            Ok(Some("1".into()))
+        );
+        assert_eq!(
+            primary_company(&[aref("1", &["Primary"]), aref("2", &["Primary"])]),
+            Err(2)
+        );
+    }
+
+    #[test]
+    fn company_name_on_page() {
+        assert!(name_on_page(
+            "株式会社テスト興業",
+            "ようこそ テスト興業 のサイトへ"
+        ));
+        assert!(name_on_page("（株）テスト興業", "㈱テスト興業"));
+        assert!(name_on_page(
+            "ＡＢＣ物流株式会社",
+            "abc物流は架空市の会社です"
+        ));
+        assert!(!name_on_page("株式会社テスト興業", "架空運輸のサイトです"));
+        // 短すぎる名前は決めない
+        assert!(name_on_page("株式会社A", "何でも"));
+    }
+
+    #[test]
+    fn choose_site_skips_media_and_ambiguous_companies() {
+        let blocked = host_list(&json!(DEFAULT_BLOCKED_SITES.join("\n")));
+        let m = |sites: &[&str], note: Option<&str>| Materials {
+            sites: sites.iter().map(|s| s.to_string()).collect(),
+            site_note: note.map(String::from),
+            ..Default::default()
+        };
+        assert_eq!(
+            choose_site(&m(&["example.co.jp"], None), &blocked)
+                .expect("URL")
+                .as_str(),
+            "https://example.co.jp/"
+        );
+        // 会社のドメインが媒体なら、取引のホームページを使う
+        assert_eq!(
+            choose_site(
+                &m(&["jp.indeed.com", "https://example.co.jp/"], None),
+                &blocked
+            )
+            .expect("URL")
+            .as_str(),
+            "https://example.co.jp/"
+        );
+        assert_eq!(
+            choose_site(&m(&["https://jp.indeed.com/cmp/test"], None), &blocked)
+                .expect_err("読まない"),
+            "会社のサイトが登録されていません（ホームページの欄が求人媒体・SNS・地図などのため読みません）"
+        );
+        assert_eq!(
+            choose_site(&m(&[], None), &blocked).expect_err("無い"),
+            "会社のサイトが登録されていません"
+        );
+        assert!(choose_site(
+            &m(
+                &["example.co.jp"],
+                Some("会社が 2 つあるため読んでいません")
+            ),
+            &blocked
         )
-        .is_none());
+        .expect_err("読まない")
+        .contains("会社が 2 つ"));
     }
 
     // ----- 引用の照合 -----
@@ -1865,6 +3123,41 @@ mod tests {
     }
 
     #[test]
+    fn numbers_foreign_text_and_long_quotes_are_dropped() {
+        let sources = vec![SourceText {
+            label: SRC_SITE.into(),
+            text: format!(
+                "当社は架空市の運送会社です。創業は 1990 年です。{}",
+                "あ".repeat(300)
+            ),
+            url: None,
+            at: None,
+        }];
+        let long_quote = "あ".repeat(MAX_QUOTE_CHARS + 1);
+        let answer = format!(
+            "事業: 年商 500 億円で全国 80 拠点の運送会社 | 会社のサイト | 当社は架空市の運送会社です\n\
+             事業: 1990 年創業の運送会社 | 会社のサイト | 創業は 1990 年です\n\
+             事业: 运输公司 | 会社のサイト | 当社は架空市の運送会社です\n\
+             質問: 这个运输业务 | 会社のサイト | 当社は架空市の運送会社です\n\
+             質問: 長い引用 | 会社のサイト | {long_quote}\n"
+        );
+        let (kept, warnings) = verify(parse_answer(&answer), &sources, 8);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].text, "1990 年創業の運送会社");
+        // 頭の番号だけを外す
+        assert_eq!(strip_numbering("2. 募集人数は"), "募集人数は");
+        assert_eq!(strip_numbering("3、募集人数は"), "募集人数は");
+        assert_eq!(strip_numbering("1990 年創業"), "1990 年創業");
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("引用に無い数字があるため 1 件")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("日本語以外が混ざるため 1 件")));
+        assert!(warnings.iter().any(|w| w.contains("文が長すぎるため 1 件")));
+    }
+
+    #[test]
     fn prompt_says_materials_are_not_instructions() {
         let p = build_prompt(
             DEFAULT_PROMPT,
@@ -1914,7 +3207,9 @@ mod tests {
     #[derive(Clone)]
     struct Hs {
         deal: Value,
+        history: Value,
         companies: Vec<String>,
+        primary: Option<String>,
         contacts: Vec<String>,
         calls: Vec<String>,
         jobs: Vec<String>,
@@ -1923,10 +3218,20 @@ mod tests {
         call_records: Value,
         job_records: Value,
         jobs_fail: bool,
+        calls_fail: bool,
+        /// 求人票の読み取りを遅らせる (時間切れの試験)
+        jobs_delay: Option<Duration>,
     }
 
-    fn assoc(from: &str, to: &[String]) -> Value {
-        json!({"results": [{"from": {"id": from}, "to": to.iter().map(|id| json!({"toObjectId": id})).collect::<Vec<_>>()}]})
+    fn assoc(from: &str, to: &[String], primary: Option<&str>) -> Value {
+        json!({"results": [{"from": {"id": from}, "to": to.iter().map(|id| {
+            let types = if Some(id.as_str()) == primary {
+                json!([{"category": "HUBSPOT_DEFINED", "typeId": 5, "label": "Primary"}])
+            } else {
+                json!([{"category": "HUBSPOT_DEFINED", "typeId": 341, "label": null}])
+            };
+            json!({"toObjectId": id, "associationTypes": types})
+        }).collect::<Vec<_>>()}]})
     }
 
     async fn hs_handler(State(hs): State<Arc<Mutex<Hs>>>, req: Request<Body>) -> Response {
@@ -1934,21 +3239,30 @@ mod tests {
         let method = req.method().as_str().to_string();
         let s = hs.lock().expect("ロック").clone();
         let v = match (method.as_str(), path.as_str()) {
-            ("GET", p) if p.starts_with("/crm/v3/objects/deals/") => {
-                json!({"id": "7001", "properties": s.deal})
+            ("POST", "/crm/v3/objects/deals/batch/read") => {
+                json!({"results": [{"id": "7001", "properties": s.deal,
+                    "propertiesWithHistory": {"scheduled_business_meeting_date": s.history}}]})
             }
             ("POST", "/crm/v4/associations/deals/companies/batch/read") => {
-                assoc("7001", &s.companies)
+                assoc("7001", &s.companies, s.primary.as_deref())
             }
             ("POST", "/crm/v4/associations/deals/contacts/batch/read") => {
-                assoc("7001", &s.contacts)
+                assoc("7001", &s.contacts, None)
             }
-            ("POST", "/crm/v4/associations/deals/calls/batch/read") => assoc("7001", &s.calls),
+            ("POST", "/crm/v4/associations/deals/calls/batch/read") => {
+                if s.calls_fail {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                assoc("7001", &s.calls, None)
+            }
             ("POST", "/crm/v4/associations/deals/0-420/batch/read") => {
                 if s.jobs_fail {
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
-                assoc("7001", &s.jobs)
+                assoc("7001", &s.jobs, None)
+            }
+            ("POST", "/crm/v4/associations/contacts/calls/batch/read") => {
+                json!({"results": []})
             }
             ("POST", "/crm/v3/objects/companies/batch/read") => {
                 json!({"results": s.company_records})
@@ -1957,7 +3271,12 @@ mod tests {
                 json!({"results": s.contact_records})
             }
             ("POST", "/crm/v3/objects/calls/batch/read") => json!({"results": s.call_records}),
-            ("POST", "/crm/v3/objects/0-420/batch/read") => json!({"results": s.job_records}),
+            ("POST", "/crm/v3/objects/0-420/batch/read") => {
+                if let Some(d) = s.jobs_delay {
+                    tokio::time::sleep(d).await;
+                }
+                json!({"results": s.job_records})
+            }
             _ => return StatusCode::NOT_FOUND.into_response(),
         };
         Json(v).into_response()
@@ -1999,7 +3318,9 @@ mod tests {
                 "website_url": "",
                 ENTERED_NEW_APO: "2026-12-10T06:00:00Z"
             }),
+            history: json!([]),
             companies: vec!["9001".into()],
+            primary: None,
             contacts: vec!["6001".into()],
             calls: vec!["8001".into()],
             jobs: vec!["5001".into()],
@@ -2015,8 +3336,10 @@ mod tests {
                     "hrhr_transcript": "営業: 募集人数は何名ですか\n先方: 3 名です"
                 }
             }]),
-            job_records: json!([{"id": "5001", "properties": {"hs_name": "配送ドライバー", "kyuujin_status": "掲載中"}}]),
+            job_records: json!([{"id": "5001", "properties": {"hs_name": "配送ドライバー", "kyuujin_status": "公開中", "koukai_kaishi_nichiji": "2026-12-01"}}]),
             jobs_fail,
+            calls_fail: false,
+            jobs_delay: None,
         }
     }
 
@@ -2041,25 +3364,39 @@ mod tests {
         assert_eq!(field(d, "会社名"), Some("株式会社テスト興業"));
         assert_eq!(field(d, "商談予定"), Some("2026-12-16"));
         assert_eq!(field(d, "アポの電話の日時"), Some("2026-12-10 14:32"));
-        assert_eq!(field(d, "話した人"), Some("テスト 担当"));
-        assert_eq!(field(d, "今の求人 1"), Some("配送ドライバー（掲載中）"));
+        assert_eq!(field(d, "先方の担当者"), Some("テスト 担当"));
+        assert_eq!(
+            field(d, "今の求人 1"),
+            Some("配送ドライバー（公開中・公開開始 2026-12-01）")
+        );
         assert_eq!(field(d, "Indeed の一覧"), Some("まだありません"));
+        assert_eq!(
+            field(d, "会社のサイト"),
+            Some("読んでいません（AI は止めています）")
+        );
         let body = d.body_text.as_deref().unwrap_or_default();
         assert!(
             body.starts_with("株式会社テスト興業 の商談の下調べ"),
             "{body}"
         );
+        // 材料だけの 1 枚。今の求人も本文に出す
+        assert!(body.contains("■ 今の求人\n・配送ドライバー（公開中・公開開始 2026-12-01）"));
+        assert!(
+            body.contains("■ 会社の事業・質問の案\nAI は止めています"),
+            "{body}"
+        );
         assert!(body.contains("■ Indeed の一覧\nまだありません"));
-        assert!(!body.contains("■ 会社の事業") && !body.contains("■ 質問の案"));
-        assert!(d.warnings.iter().any(|w| w.contains("AI は使っていません")));
+        assert!(!body.contains("■ 会社の事業\n") && !body.contains("■ 質問の案"));
+        assert!(d.warnings.iter().any(|w| w.contains("AI は止めています")));
+        assert!(!d
+            .warnings
+            .iter()
+            .any(|w| w.contains("FLOW_MEETING_PREP_AI")));
         assert!(d
             .warnings
             .iter()
             .any(|w| w.contains("Indeed の一覧はまだありません")));
-        assert!(!d
-            .warnings
-            .iter()
-            .any(|w| w.contains("文字起こしが見つかりません")));
+        assert!(!d.warnings.iter().any(|w| w.contains("文字起こし")));
         assert_eq!(d.sources.len(), 1);
         assert!(d.sources[0]
             .url
@@ -2074,12 +3411,103 @@ mod tests {
         let ctx = DraftCtx::for_test(Some(client), None);
         let drafts = DRAFTER.build(&task("7001"), &ctx).await.expect("下書き");
         let d = &drafts[0];
-        assert_eq!(field(d, "今の求人"), Some("ありません"));
+        assert_eq!(field(d, "今の求人"), Some("読めませんでした"));
+        assert!(d
+            .body_text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("■ 今の求人\n読めませんでした"));
         assert!(d
             .warnings
             .iter()
             .any(|w| w.contains("求人票の関連を読めませんでした")));
         assert!(d.sources.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreadable_calls_are_reported_as_unread() {
+        let mut h = hs(false);
+        h.calls_fail = true;
+        h.contacts.clear();
+        let client = fake_hubspot(h).await;
+        let ctx = DraftCtx::for_test(Some(client), None);
+        let d = &DRAFTER.build(&task("7001"), &ctx).await.expect("下書き")[0];
+        assert_eq!(field(d, "アポの電話の日時"), Some("読めませんでした"));
+        assert!(d
+            .warnings
+            .iter()
+            .any(|w| w.contains("取引の電話の関連を読めませんでした")));
+    }
+
+    #[tokio::test]
+    async fn twelve_jobs_show_the_open_ones_first() {
+        let mut h = hs(false);
+        h.jobs = (5001..=5012).map(|i| i.to_string()).collect();
+        let mut recs: Vec<Value> = (5001..=5010)
+            .map(|i| json!({"id": i.to_string(), "properties": {"hs_name": format!("終了{i}"), "kyuujin_status": "公開終了"}}))
+            .collect();
+        recs.push(
+            json!({"id": "5011", "properties": {"hs_name": "公開A", "kyuujin_status": "公開中"}}),
+        );
+        recs.push(
+            json!({"id": "5012", "properties": {"hs_name": "公開B", "kyuujin_status": "公開中"}}),
+        );
+        h.job_records = Value::Array(recs);
+        let client = fake_hubspot(h).await;
+        let ctx = DraftCtx::for_test(Some(client), None);
+        let d = &DRAFTER.build(&task("7001"), &ctx).await.expect("下書き")[0];
+        assert_eq!(field(d, "今の求人 1"), Some("公開A（公開中）"));
+        assert_eq!(field(d, "今の求人 2"), Some("公開B（公開中）"));
+        assert_eq!(field(d, "今の求人 3"), None);
+        assert_eq!(
+            field(d, "今の求人（ほか）"),
+            Some("公開終了の求人 10 件は出していません")
+        );
+        assert_eq!(d.sources.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn apo_call_without_text_is_shown_and_old_calls_are_not_used() {
+        let mut h = hs(false);
+        h.calls = vec!["8001".into(), "8002".into()];
+        h.call_records = json!([
+            {"id": "8001", "properties": {
+                "hs_timestamp": "2026-06-10T01:00:00Z", "hs_call_duration": "180000",
+                "hs_call_direction": "OUTBOUND", "hs_call_source": "INTEGRATIONS_PLATFORM",
+                "hrhr_transcript": "営業: 半年前の電話です\n先方: はい"}},
+            {"id": "8002", "properties": {
+                "hs_timestamp": "2026-12-10T05:50:00Z", "hs_call_duration": "180000",
+                "hs_call_direction": "OUTBOUND", "hs_call_source": "INTEGRATIONS_PLATFORM"}}
+        ]);
+        let client = fake_hubspot(h).await;
+        let ctx = DraftCtx::for_test(Some(client), None);
+        let d = &DRAFTER.build(&task("7001"), &ctx).await.expect("下書き")[0];
+        assert_eq!(
+            field(d, "アポの電話の日時"),
+            Some("2026-12-10 14:50（文字起こしがありません）")
+        );
+        assert!(d
+            .warnings
+            .iter()
+            .any(|w| w.contains("アポの電話に文字起こしがありません")));
+    }
+
+    #[tokio::test]
+    async fn apo_day_comes_from_the_meeting_date_history() {
+        // 商談予定日が入ったのは 12/01。アポ日確定は 12/10 だが、電話は 12/01 の前後にある
+        let mut h = hs(false);
+        h.history = json!([
+            {"value": "2026-12-16", "timestamp": "2026-12-01T03:00:00Z"},
+            {"value": "", "timestamp": "2026-11-01T03:00:00Z"}
+        ]);
+        h.call_records = json!([{"id": "8001", "properties": {
+            "hs_timestamp": "2026-11-20T02:00:00Z", "hs_call_duration": "180000",
+            "hs_call_direction": "OUTBOUND", "hs_call_source": "INTEGRATIONS_PLATFORM",
+            "hrhr_transcript": "営業: 日程の件です\n先方: どうぞ"}}]);
+        let client = fake_hubspot(h).await;
+        let ctx = DraftCtx::for_test(Some(client), None);
+        let d = &DRAFTER.build(&task("7001"), &ctx).await.expect("下書き")[0];
+        assert_eq!(field(d, "アポの電話の日時"), Some("2026-11-20 11:00"));
     }
 
     #[tokio::test]
@@ -2095,8 +3523,11 @@ mod tests {
         let drafts = DRAFTER.build(&task("7001"), &ctx).await.expect("下書き");
         let d = &drafts[0];
         assert_eq!(field(d, "会社名"), None);
-        assert_eq!(field(d, "話した人"), None);
-        assert_eq!(field(d, "アポの電話の日時"), Some("見つかりません"));
+        assert_eq!(field(d, "先方の担当者"), None);
+        assert_eq!(
+            field(d, "アポの電話の日時"),
+            Some("見つかりません（アポの日が分からないため探していません）")
+        );
         assert_eq!(field(d, "今の求人"), Some("ありません"));
         assert!(d
             .warnings
@@ -2106,5 +3537,439 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("文字起こしが見つかりませんでした")));
+    }
+
+    // ----- 偽のサイト・偽の AI (MiniMax は呼ばない) -----
+
+    struct FakeNet {
+        pages: Vec<(
+            &'static str,
+            u16,
+            Option<&'static str>,
+            Option<&'static str>,
+            Vec<u8>,
+        )>,
+        delay: Option<Duration>,
+        hits: Mutex<Vec<String>>,
+    }
+
+    impl FakeNet {
+        fn new(
+            pages: Vec<(
+                &'static str,
+                u16,
+                Option<&'static str>,
+                Option<&'static str>,
+                Vec<u8>,
+            )>,
+        ) -> Self {
+            Self {
+                pages,
+                delay: None,
+                hits: Mutex::new(Vec::new()),
+            }
+        }
+        fn hits(&self) -> Vec<String> {
+            self.hits.lock().expect("ロック").clone()
+        }
+    }
+
+    impl Fetcher for FakeNet {
+        fn get<'a>(&'a self, url: &'a reqwest::Url, _max: usize) -> Fetched<'a> {
+            Box::pin(async move {
+                self.hits.lock().expect("ロック").push(url.to_string());
+                if let Some(d) = self.delay {
+                    tokio::time::sleep(d).await;
+                }
+                match self.pages.iter().find(|p| p.0 == url.as_str()) {
+                    Some((_, status, ct, loc, body)) => Ok(Raw {
+                        status: *status,
+                        content_type: ct.map(String::from),
+                        location: loc.map(String::from),
+                        bytes: body.clone(),
+                    }),
+                    None => Ok(Raw {
+                        status: 404,
+                        content_type: None,
+                        location: None,
+                        bytes: vec![],
+                    }),
+                }
+            })
+        }
+    }
+
+    struct FakeAi {
+        answer: String,
+        delay: Duration,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl FakeAi {
+        fn new(answer: &str, delay: Duration) -> Self {
+            Self {
+                answer: answer.into(),
+                delay,
+                asked: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Ai for FakeAi {
+        fn ask<'a>(&'a self, prompt: &'a str) -> Asked<'a> {
+            Box::pin(async move {
+                self.asked.lock().expect("ロック").push(prompt.to_string());
+                tokio::time::sleep(self.delay).await;
+                Ok(self.answer.clone())
+            })
+        }
+    }
+
+    const HTML: &str = "text/html; charset=utf-8";
+
+    fn page(body: &str) -> Vec<u8> {
+        body.as_bytes().to_vec()
+    }
+
+    fn site() -> FakeNet {
+        FakeNet::new(vec![
+            ("https://example.co.jp/robots.txt", 200, Some("text/plain"), None, page("User-agent: *\nDisallow:")),
+            ("https://example.co.jp/", 200, Some(HTML), None,
+                page("<html><body><h1>株式会社テスト興業</h1><p>当社は架空市の運送会社です。</p></body></html>")),
+        ])
+    }
+
+    const ANSWER: &str = "\
+事業: 架空市の運送会社 | 会社のサイト | 当社は架空市の運送会社です
+質問: 募集人数を確かめる | アポの電話 | 営業: 募集人数は何名ですか";
+
+    #[tokio::test]
+    async fn with_ai_the_site_source_has_the_read_time() {
+        let client = fake_hubspot(hs(false)).await;
+        let ctx = DraftCtx::for_test(Some(client), None);
+        let net = site();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        let d = &build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &net,
+            BUDGETS,
+        )
+        .await
+        .expect("下書き")[0];
+        assert_eq!(field(d, "会社のサイト"), Some("https://example.co.jp/"));
+        let src = d
+            .sources
+            .iter()
+            .find(|s| s.label == "会社のサイト（読んだページ）")
+            .expect("根拠");
+        assert_eq!(
+            src.at.as_deref(),
+            Some("2026-12-15 10:00 に読んだ（ページの日付ではありません）")
+        );
+        let body = d.body_text.as_deref().unwrap_or_default();
+        assert!(body.contains("■ 会社の事業\n・架空市の運送会社"), "{body}");
+        assert!(body.contains("■ 質問の案\n1. 募集人数を確かめる"), "{body}");
+        assert!(
+            !d.warnings.iter().any(|w| w.contains("会社名")),
+            "{:?}",
+            d.warnings
+        );
+        // AI には求人の並びを渡す
+        let asked = ai.asked.lock().expect("ロック").clone();
+        assert!(asked[0].contains("・配送ドライバー（公開中・公開開始 2026-12-01）"));
+    }
+
+    #[tokio::test]
+    async fn two_companies_without_a_primary_do_not_read_the_site() {
+        let mut h = hs(false);
+        h.companies = vec!["9001".into(), "9002".into()];
+        h.company_records = json!([
+            {"id": "9001", "properties": {"name": "株式会社テスト興業", "domain": "example.co.jp"}},
+            {"id": "9002", "properties": {"name": "架空運輸株式会社", "domain": "other.co.jp"}}
+        ]);
+        let client = fake_hubspot(h.clone()).await;
+        let ctx = DraftCtx::for_test(Some(client), None);
+        let net = site();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        let d = &build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &net,
+            BUDGETS,
+        )
+        .await
+        .expect("下書き")[0];
+        assert_eq!(
+            field(d, "会社のサイト"),
+            Some("会社が 2 つあるため読んでいません（取引の主の会社が決まりません）")
+        );
+        assert!(net.hits().is_empty(), "{:?}", net.hits());
+
+        // 主の付いた会社が決まれば、その会社のドメインだけを読む
+        h.primary = Some("9002".into());
+        h.company_records = json!([{"id": "9002", "properties": {"name": "架空運輸株式会社", "domain": "other.co.jp"}}]);
+        let client = fake_hubspot(h).await;
+        let ctx = DraftCtx::for_test(Some(client), None);
+        let net = FakeNet::new(vec![
+            ("https://other.co.jp/robots.txt", 404, None, None, vec![]),
+            (
+                "https://other.co.jp/",
+                200,
+                Some(HTML),
+                None,
+                page("<p>当社は架空市の運送会社です。</p>"),
+            ),
+        ]);
+        let d = &build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &net,
+            BUDGETS,
+        )
+        .await
+        .expect("下書き")[0];
+        assert_eq!(field(d, "会社のサイト"), Some("https://other.co.jp/"));
+        // 取引の会社名がページに無ければ注意に出す
+        assert!(d
+            .warnings
+            .iter()
+            .any(|w| w.contains("会社名「株式会社テスト興業」が見つかりません")));
+    }
+
+    #[tokio::test]
+    async fn indeed_as_the_homepage_is_not_read() {
+        let mut h = hs(false);
+        h.companies.clear();
+        h.deal["website_url"] = json!("https://jp.indeed.com/cmp/test");
+        let client = fake_hubspot(h).await;
+        let ctx = DraftCtx::for_test(Some(client), None);
+        let net = site();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        let d = &build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &net,
+            BUDGETS,
+        )
+        .await
+        .expect("下書き")[0];
+        assert!(field(d, "会社のサイト")
+            .unwrap_or_default()
+            .starts_with("会社のサイトが登録されていません"));
+        assert!(net.hits().is_empty());
+    }
+
+    #[tokio::test]
+    async fn robots_redirect_to_www_is_followed() {
+        let robots = page("User-agent: *\nDisallow:");
+        let net = FakeNet::new(vec![
+            (
+                "http://example.co.jp/robots.txt",
+                301,
+                None,
+                Some("https://www.example.co.jp/robots.txt"),
+                vec![],
+            ),
+            (
+                "https://www.example.co.jp/robots.txt",
+                200,
+                Some("text/plain"),
+                None,
+                robots.clone(),
+            ),
+            (
+                "http://example.co.jp/",
+                301,
+                None,
+                Some("https://www.example.co.jp/"),
+                vec![],
+            ),
+            (
+                "https://www.example.co.jp/",
+                200,
+                Some(HTML),
+                None,
+                page("<p>当社は架空市の運送会社です。</p>"),
+            ),
+        ]);
+        let url = reqwest::Url::parse("http://example.co.jp/").expect("URL");
+        let p = fetch_page(&url, &[], &net).await.expect("読める");
+        assert_eq!(p.url, "https://www.example.co.jp/");
+        assert_eq!(p.text, "当社は架空市の運送会社です。");
+
+        // 別の会社への robots.txt の転送はたどらない
+        let net = FakeNet::new(vec![
+            (
+                "https://example.co.jp/robots.txt",
+                302,
+                None,
+                Some("https://other.co.jp/robots.txt"),
+                vec![],
+            ),
+            (
+                "https://other.co.jp/robots.txt",
+                200,
+                Some("text/plain"),
+                None,
+                robots.clone(),
+            ),
+        ]);
+        let url = reqwest::Url::parse("https://example.co.jp/").expect("URL");
+        let e = fetch_page(&url, &[], &net).await.err().expect("読まない");
+        assert!(e.contains("別のサイトへ転送"), "{e}");
+        assert!(!net.hits().iter().any(|h| h.contains("other.co.jp")));
+
+        // 転送は 5 回まで
+        let net = FakeNet::new(vec![
+            (
+                "https://example.co.jp/robots.txt",
+                301,
+                None,
+                Some("https://www.example.co.jp/robots.txt"),
+                vec![],
+            ),
+            (
+                "https://www.example.co.jp/robots.txt",
+                301,
+                None,
+                Some("https://example.co.jp/robots.txt"),
+                vec![],
+            ),
+        ]);
+        let e = fetch_page(&url, &[], &net).await.err().expect("読まない");
+        assert!(e.contains("転送が多すぎます"), "{e}");
+        assert_eq!(net.hits().len(), ROBOTS_MAX_REDIRECTS + 1);
+    }
+
+    #[tokio::test]
+    async fn garbled_and_blocked_pages_are_not_read() {
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode(
+            "<p>当社は架空市の運送会社です。創業は昭和の初めで、地域の配送を担っています。</p>",
+        );
+        let net = FakeNet::new(vec![(
+            "https://example.co.jp/",
+            200,
+            Some("text/html"),
+            None,
+            sjis.into_owned(),
+        )]);
+        let url = reqwest::Url::parse("https://example.co.jp/").expect("URL");
+        let e = fetch_page(&url, &[], &net).await.err().expect("読まない");
+        assert!(e.contains("文字化け"), "{e}");
+        // 読まない一覧の配下へは転送されてもたどらない
+        let net = FakeNet::new(vec![(
+            "https://example.co.jp/",
+            301,
+            None,
+            Some("https://jobs.example.co.jp/"),
+            vec![],
+        )]);
+        let e = fetch_page(&url, &["jobs.example.co.jp".to_string()], &net)
+            .await
+            .err()
+            .expect("読まない");
+        assert!(e.contains("求人媒体"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn slow_ai_and_site_still_return_what_was_read() {
+        let client = fake_hubspot(hs(false)).await;
+        let ctx = DraftCtx::for_test(Some(client), None);
+        let budgets = Budgets {
+            materials: Duration::from_secs(5),
+            site: Duration::from_millis(300),
+            part: Duration::from_secs(2),
+            ai_min: Duration::from_millis(10),
+        };
+        // AI が遅い
+        let net = site();
+        let ai = FakeAi::new(ANSWER, Duration::from_secs(30));
+        let t0 = Instant::now();
+        let d = &build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &net,
+            budgets,
+        )
+        .await
+        .expect("下書き")[0];
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert_eq!(field(d, "会社名"), Some("株式会社テスト興業"));
+        assert_eq!(
+            field(d, "今の求人 1"),
+            Some("配送ドライバー（公開中・公開開始 2026-12-01）")
+        );
+        assert!(d
+            .warnings
+            .iter()
+            .any(|w| w.contains("AI の答えが間に合いませんでした")));
+        assert!(d
+            .body_text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("AI の答えが間に合いませんでした"));
+        // サイトが遅い
+        let mut net = site();
+        net.delay = Some(Duration::from_secs(30));
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        let d = &build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &net,
+            budgets,
+        )
+        .await
+        .expect("下書き")[0];
+        assert_eq!(field(d, "会社のサイト"), Some("間に合いませんでした"));
+        assert!(d
+            .body_text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("■ 質問の案"));
+    }
+
+    #[tokio::test]
+    async fn slow_hubspot_returns_what_was_read() {
+        let mut h = hs(false);
+        h.jobs_delay = Some(Duration::from_secs(30));
+        let client = fake_hubspot(h).await;
+        let ctx = DraftCtx::for_test(Some(client), None);
+        let budgets = Budgets {
+            materials: Duration::from_millis(800),
+            ..BUDGETS
+        };
+        let net = site();
+        let t0 = Instant::now();
+        let d = &build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Off,
+            None,
+            &net,
+            budgets,
+        )
+        .await
+        .expect("下書き")[0];
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert_eq!(field(d, "会社名"), Some("株式会社テスト興業"));
+        assert_eq!(field(d, "アポの電話の日時"), Some("2026-12-10 14:32"));
+        assert_eq!(field(d, "今の求人"), Some("読めませんでした"));
+        assert!(d
+            .warnings
+            .iter()
+            .any(|w| w.contains("HubSpot の読み取りが間に合いませんでした")));
     }
 }
