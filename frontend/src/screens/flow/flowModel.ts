@@ -1,0 +1,202 @@
+// やることの画面の見せ方（純粋関数）。API の応答を、工程の順・期限の順に並べる。
+//
+// 工程の順は「つなぎ目の番号」（J01〜J25 と J15b）から決める。番号ごとにどの工程へ入れるかは
+// 1-1 の決まりの表と同じ番号で割り当てた。表に無い番号（J26・J27 など）や、こちらが知らない
+// 番号は最後の「そのほか」に出す。行は落とさない。
+import type { FlowTask } from "../../generated/FlowTask";
+
+export type StageId =
+  | "list"
+  | "call"
+  | "apo"
+  | "meeting"
+  | "order"
+  | "handover"
+  | "first"
+  | "listing"
+  | "applicant"
+  | "operation"
+  | "renewal"
+  | "recontract"
+  | "other";
+
+/** 工程の順（リスト → 架電 → … → 再契約 → そのほか）。 */
+export const STAGES: readonly { id: StageId; label: string }[] = [
+  { id: "list", label: "リスト" },
+  { id: "call", label: "架電" },
+  { id: "apo", label: "アポ" },
+  { id: "meeting", label: "商談" },
+  { id: "order", label: "受注" },
+  { id: "handover", label: "引き継ぎ" },
+  { id: "first", label: "初回" },
+  { id: "listing", label: "掲載" },
+  { id: "applicant", label: "応募" },
+  { id: "operation", label: "運用" },
+  { id: "renewal", label: "継続" },
+  { id: "recontract", label: "再契約" },
+  { id: "other", label: "そのほか" },
+];
+
+const OTHER: StageId = "other";
+
+/**
+ * つなぎ目の番号 → 工程。J01〜J25 と J15b だけを書いている（1-1 の決まりの表が使う番号）。
+ * ここに無い番号は「そのほか」に出す（落とさない）。1-1 の表に番号が足えたら、ここに 1 行足す。
+ */
+const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
+  J01: "list", // 月初: 目標 → リストの量を決める
+  J02: "list", // リストを集める → HubSpot に入れる
+  J03: "list", // 取り込み → FS と BPO に配る
+  J04: "call", // 配った → 架電を始める
+  J05: "call", // 架電 → アポ日確定
+  J11: "call", // 失注 → 期間を空けて架電に戻る
+  J06: "apo", // BPO のアポ → FS に渡す
+  J07: "apo", // アポ日確定 → 商談の前日の確認
+  J08: "meeting", // 商談の翌営業日、まだアポ日確定のまま
+  J09: "meeting", // 商談日が来た → BPO の取引を実施処理・未実施処理へ
+  J10: "order", // 商談 → A ヨミ（申込書を送る）
+  J12: "order", // A ヨミ → 申込書を作って送る
+  J13: "order", // 申込書が返る → 成約
+  J14: "order", // 成約 → 計上の取引・納品管理へ
+  J15: "order", // 計上: 1 次チェック待ち
+  J15b: "order", // 計上: キャンセル発生
+  J16: "order", // 計上済 → 請求・入金
+  J17: "handover", // 成約 → CS の担当を決める
+  J18: "handover", // 担当が決まった → FS から CS へ引き継ぐ
+  J19: "first", // 契約開始日 → 初回 MTG
+  J20: "listing", // 初回 MTG → 議事・宿題 → 求人の初稿 → 掲載
+  J21: "applicant", // 掲載 → 応募 → 一次対応
+  J22: "operation", // 運用 → 定期 MTG
+  J23: "renewal", // 満了 90 日前 → 継続の情報
+  J24: "renewal", // 満了 60 日前 → 継続 MTG
+  J25: "recontract", // 解約 → 3 か月 → FS の架電リストへ戻す
+};
+
+/** つなぎ目の番号が入る工程。知らない番号・空文字は「そのほか」。 */
+export function stageOf(junction: string): StageId {
+  return JUNCTION_STAGE[junction] ?? OTHER;
+}
+
+const JUNCTION_NUMBER = /^J(\d+)([a-z]?)$/;
+
+/**
+ * 同じ工程の中の並び用。J15 → J15b → J16 の順に並ぶよう、番号の 10 倍に枝の文字を足す
+ * （J15 = 150、J15b = 152、J16 = 160）。読めない番号は最後。
+ */
+export function junctionRank(junction: string): number {
+  const matched = JUNCTION_NUMBER.exec(junction);
+  if (!matched) return Number.MAX_SAFE_INTEGER;
+  const number = Number(matched[1]);
+  const branch = matched[2] ?? "";
+  const branchRank = branch === "" ? 0 : branch.charCodeAt(0) - 96;
+  return number * 10 + branchRank;
+}
+
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+/** 日本時間の今日（YYYY-MM-DD）。 */
+export function todayJst(now: Date = new Date()): string {
+  return new Date(now.getTime() + JST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+/**
+ * 期限を過ぎているか。サーバの `overdue_days`（営業日）が 1 以上なら過ぎている。
+ * 営業日で 0 日でも、期限の日が今日より前なら「過ぎている」とする（表示の区切りを 1 つに保つため）。
+ */
+export function isOverdue(task: FlowTask, today: string): boolean {
+  if (task.overdue_days > 0) return true;
+  return DATE.test(task.due_on) && task.due_on < today;
+}
+
+export type Bucket = "overdue" | "today" | "later";
+
+/** 上の 3 つの区切り。3 つで全件を分ける（どれにも入らない行を作らない）。 */
+export function bucketOf(task: FlowTask, today: string): Bucket {
+  if (isOverdue(task, today)) return "overdue";
+  return task.due_on === today ? "today" : "later";
+}
+
+export interface Summary {
+  overdue: number;
+  today: number;
+  later: number;
+}
+
+/** 「期限を過ぎた N 件・今日 N 件・あと N 件」。 */
+export function summarize(tasks: readonly FlowTask[], today: string): Summary {
+  const summary: Summary = { overdue: 0, today: 0, later: 0 };
+  for (const task of tasks) summary[bucketOf(task, today)] += 1;
+  return summary;
+}
+
+/**
+ * 行の並び。期限を過ぎた行を先頭に、その後は期限の日の順、同じ日はつなぎ目の番号順。
+ */
+export function compareTasks(a: FlowTask, b: FlowTask, today: string): number {
+  const overdue = Number(isOverdue(b, today)) - Number(isOverdue(a, today));
+  if (overdue !== 0) return overdue;
+  if (a.due_on !== b.due_on) return a.due_on < b.due_on ? -1 : 1;
+  const rank = junctionRank(a.junction) - junctionRank(b.junction);
+  if (rank !== 0) return rank;
+  if (a.junction !== b.junction) return a.junction < b.junction ? -1 : 1;
+  if (a.key !== b.key) return a.key < b.key ? -1 : 1;
+  return 0;
+}
+
+export interface TaskGroup {
+  stage: StageId;
+  label: string;
+  tasks: FlowTask[];
+  overdue: number;
+  today: number;
+}
+
+/**
+ * 工程ごとにまとめる。工程の順（STAGES）に並べ、行は 1 件も落とさない。
+ * 行が無い工程は出さない。
+ */
+export function groupTasks(tasks: readonly FlowTask[], today: string): TaskGroup[] {
+  const byStage = new Map<StageId, FlowTask[]>();
+  for (const task of tasks) {
+    const stage = stageOf(task.junction);
+    const list = byStage.get(stage);
+    if (list) list.push(task);
+    else byStage.set(stage, [task]);
+  }
+  const groups: TaskGroup[] = [];
+  for (const stage of STAGES) {
+    const list = byStage.get(stage.id);
+    if (!list || list.length === 0) continue;
+    const sorted = [...list].sort((a, b) => compareTasks(a, b, today));
+    const summary = summarize(sorted, today);
+    groups.push({
+      stage: stage.id,
+      label: stage.label,
+      tasks: sorted,
+      overdue: summary.overdue,
+      today: summary.today,
+    });
+  }
+  return groups;
+}
+
+/** 担当の決まり方（画面に文字で出す 3 つ）。 */
+export type AssigneeState = "confirmed" | "candidate" | "fallback";
+
+/**
+ * 担当の決まり方。
+ * `"candidate"` は「担当は候補」、`"fallback"`（または `assignee_missing`）は「担当が決まっていない」。
+ * `"deal_field"` は取引の項目で決めた担当なので、印は出さない。
+ */
+export function assigneeState(task: FlowTask): AssigneeState {
+  const source = task.assignee_source;
+  if (source === "fallback" || task.assignee_missing) return "fallback";
+  if (source === "candidate") return "candidate";
+  return "confirmed";
+}
+
+/** 担当が決まっていない行だけ（管理者の「担当が決まっていない」用）。 */
+export function unassignedOnly(tasks: readonly FlowTask[]): FlowTask[] {
+  return tasks.filter((task) => assigneeState(task) === "fallback");
+}

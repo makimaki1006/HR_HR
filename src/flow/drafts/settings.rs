@@ -3,7 +3,12 @@
 //! 既定はコードに置き、管理者が保存した値 (監査 Turso の `flow_settings`、キーの頭は `draft:`) があればそれを使う。
 //! 公開リポジトリなので、既定に社員のアドレス・顧客名・シートの ID を書かない。
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Value};
+
+use crate::audit::AuditDb;
+use crate::crm::talk_review::store::blocking;
 
 /// `flow_settings` のキーの頭 (決まりの表のキーと混ざらないように)
 pub const KEY_PREFIX: &str = "draft:";
@@ -17,6 +22,58 @@ pub struct SettingSpec {
     pub default: fn() -> Value,
     /// 保存の前と読むときの形の検査。`Err` は人に見せる文
     pub check: fn(&Value) -> Result<(), String>,
+}
+
+/// 下書きを覚える時間 (分)
+pub static DRAFT_CACHE_MINUTES: SettingSpec = SettingSpec {
+    key: "draft_cache_minutes",
+    label: "下書きを覚える時間（分）",
+    default: || json!(30),
+    check: |v| match v.as_u64() {
+        Some(1..=1440) => Ok(()),
+        _ => Err("1〜1440 の整数にしてください".into()),
+    },
+};
+
+/// 保存された設定の全部 (キーの頭は外す)
+pub async fn load(audit: &AuditDb) -> Result<BTreeMap<String, Value>, String> {
+    blocking(audit, |t| {
+        let rows = t.query(
+            "SELECT key, value FROM flow_settings WHERE key LIKE 'draft:%'",
+            &[],
+        )?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| {
+                let key = r.get("key")?.as_str()?.strip_prefix(KEY_PREFIX)?;
+                let value = serde_json::from_str(r.get("value")?.as_str()?).ok()?;
+                Some((key.to_string(), value))
+            })
+            .collect())
+    })
+    .await
+}
+
+/// 設定を保存する (形は呼ぶ前に確かめる)
+pub async fn save(
+    audit: &AuditDb,
+    spec: &SettingSpec,
+    value: &Value,
+    by: &str,
+) -> Result<(), String> {
+    let (key, value, by) = (
+        format!("{KEY_PREFIX}{}", spec.key),
+        value.to_string(),
+        by.to_string(),
+    );
+    blocking(audit, move |t| {
+        t.execute(
+            "INSERT INTO flow_settings (key, value, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            &[&key, &value, &by, &crate::audit::now_iso8601()],
+        )
+    })
+    .await
 }
 
 /// 保存された値の形が合えばそれ、無い・合わなければ既定

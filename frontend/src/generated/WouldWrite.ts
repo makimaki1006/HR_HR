@@ -9,7 +9,7 @@ export type WouldWrite = {
  */
 label: string, 
 /**
- * `deals` (取引) か `0-421` (応募)。ほかは書けない
+ * `deals` (取引)。ほかは見せるだけで、押しても書けない
  */
 object: string, id: string, 
 /**
@@ -25,6 +25,6 @@ from: string | null, to: string,
  */
 from_text: string | null, to_text: string | null, 
 /**
- * `dealstage` のときだけ: 移す先のパイプライン
+ * `dealstage` のときだけ: 移す先のパイプライン (今のステージは `from` に入れる。再送のときも比べる)
  */
 pipeline_id: string | null, };
