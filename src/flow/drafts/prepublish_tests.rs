@@ -77,7 +77,7 @@ fn 記録の状態ごとに次にやることを出す() {
     );
     assert_eq!(
         field(d, "合成求人1002（求人 1002）").proposed.as_deref(),
-        Some("CS が案件管理で「掲載前の確認をした」を押します")
+        Some("CS が「掲載前の検査」の欄で「掲載前の確認をした」を押します")
     );
     assert_eq!(
         field(d, "合成求人1004（求人 1004）").current.as_deref(),

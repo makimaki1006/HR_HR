@@ -1,0 +1,421 @@
+//! 6-2 掲載前の検査 (J20b)。媒体に出す前の原稿に、決まりの検査を当てて「確かめる所」を並べる。
+//!
+//! - AI は呼ばない。求人の自動作成の仕上げ ([`finish::check`])・求人チェック・転載案と同じ決まりを使う
+//! - 見る原稿は、保存してある求人の案 (見送りでないもの) が先、無ければ HubSpot の本文。どちらを見たかを出す
+//! - **検査は止めない**。指摘があっても無くても、最後に確かめて記録するのは CS
+//! - 原稿が無い・読めないときは「指摘なし」と言わない
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::LazyLock;
+
+use super::super::records::PREPUBLISH_OK;
+use super::listing_status::{listing_label, read_listings, ListingRow, MAX_LISTINGS};
+use super::prepublish::{confirmed_day, is_target};
+use super::*;
+use crate::handlers::job_copy_live::transfer::{stops_of, TransferStops};
+use crate::hubspot::deep_link::hubspot_portal_id;
+use crate::hubspot::HubSpotRecord;
+use crate::job_gen::drafts::{compose_body, hash, DraftSnapshot, DraftStatus, FACTS};
+use crate::job_gen::hrhacker::GENERATION_FIELD_SPECS;
+use crate::job_gen::ng_words::NgRules;
+use crate::job_gen::{finish, handlers::load_ng_rules};
+use crate::{listing_airwork_check, listing_salary_check, listing_text_check};
+
+const LISTING: &str = "0-420";
+const HRH_BODY: &str = "hrh_kyuujinhyou_honbun";
+const AIR_BODY: &str = "aw_kyuujinhyou_honbun";
+const PREFECTURE: &str = "todoufuken";
+/// 1 求人に出す指摘の数
+const MAX_FINDINGS: usize = 30;
+/// 仕事内容の検査の種類。人の原稿は条件の節を含んでよいので「条件を書かない」の検査は外す
+const BODY_KIND: &str = "body_with_conditions";
+
+static NG: LazyLock<Option<NgRules>> = LazyLock::new(|| load_ng_rules().ok());
+
+pub static DRAFTER: PrepublishCheck = PrepublishCheck;
+
+pub struct PrepublishCheck;
+
+impl Drafter for PrepublishCheck {
+    fn id(&self) -> &'static str {
+        "prepublish_check"
+    }
+    fn label(&self) -> &'static str {
+        "掲載前の検査"
+    }
+    fn junctions(&self) -> &'static [&'static str] {
+        &["J20b"]
+    }
+    fn build<'a>(
+        &'a self,
+        task: &'a FlowTask,
+        ctx: &'a DraftCtx,
+    ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
+        Box::pin(async move {
+            if task.object_type != super::super::FlowObjectType::Deal || task.object_id.is_empty() {
+                return Err(DraftError(
+                    "この下書きは取引の「やること」にだけ出せます".into(),
+                ));
+            }
+            let ng = NG.as_ref().ok_or_else(|| {
+                DraftError("使えない言葉の一覧を読めなかったため、検査していません".into())
+            })?;
+            let (listings, truncated) = read_listings(ctx, &task.object_id).await?;
+            let targets: Vec<ListingRow> = listings.into_iter().filter(is_target).collect();
+            let ids: Vec<String> = targets.iter().map(|l| l.id.clone()).collect();
+            let records: HashMap<String, HubSpotRecord> = if ids.is_empty() {
+                HashMap::new()
+            } else {
+                ctx.hubspot()?
+                    .batch_read(LISTING, &ids, &[HRH_BODY, AIR_BODY, PREFECTURE, FACTS])
+                    .await?
+                    .into_iter()
+                    .map(|r| (r.id.clone(), r))
+                    .collect()
+            };
+            let stops = stops_of(&ctx.state, &ids).await;
+            let mut out: Vec<FlowDraft> = targets
+                .iter()
+                .map(|l| {
+                    let record = ctx
+                        .records
+                        .iter()
+                        .find(|r| r.kind == PREPUBLISH_OK && r.sub_id == l.id);
+                    let copy = manuscript(records.get(&l.id));
+                    let stops = stops
+                        .as_ref()
+                        .map(|s| s.iter().filter(|s| s.listing_id == l.id).collect());
+                    assemble(l, &copy, stops, record, ctx.unread, ng)
+                })
+                .collect();
+            if out.is_empty() {
+                out.push(FlowDraft {
+                    id: "none".into(),
+                    title: "掲載前の検査".into(),
+                    warnings: vec![
+                        "検査する求人がありません（求人票が無いか、全部が公開終了です）。".into(),
+                    ],
+                    ..Default::default()
+                });
+            }
+            if truncated {
+                out[0].warnings.insert(
+                    0,
+                    format!("求人が {MAX_LISTINGS} 件を超えています。最初の {MAX_LISTINGS} 件だけ検査しています。"),
+                );
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// 検査する原稿
+#[derive(Debug, Clone, PartialEq)]
+enum Copy {
+    /// HRハッカーの 84 列。`source` は、数字などを照らすもとの資料 (案だけにある)
+    Hrh {
+        from: String,
+        row: BTreeMap<String, String>,
+        source: Option<String>,
+        prefecture: String,
+        warnings: Vec<String>,
+    },
+    Air {
+        body: String,
+    },
+    /// 原稿を見られない理由
+    None(String),
+}
+
+fn prop<'a>(r: &'a HubSpotRecord, name: &str) -> &'a str {
+    r.properties
+        .get(name)
+        .and_then(|v| v.as_deref())
+        .unwrap_or("")
+}
+
+fn manuscript(record: Option<&HubSpotRecord>) -> Copy {
+    let Some(r) = record else {
+        return Copy::None("求人票を読めませんでした。検査していません。".into());
+    };
+    let body = prop(r, HRH_BODY);
+    let prefecture = prop(r, PREFECTURE).trim().to_string();
+    let saved = prop(r, FACTS).trim();
+    let mut warnings = vec![];
+    if !saved.is_empty() {
+        match serde_json::from_str::<DraftSnapshot>(saved)
+            .ok()
+            .filter(DraftSnapshot::valid)
+        {
+            Some(d) if d.review_status != DraftStatus::Rejected => {
+                if d.manual_edit
+                    .as_ref()
+                    .is_some_and(|e| e.published_hash != hash(body))
+                {
+                    warnings.push(
+                        "この案を直したあとに、掲載中の本文が変わっています。どちらを出すか確かめてください。"
+                            .into(),
+                    );
+                }
+                let day = chrono::DateTime::parse_from_rfc3339(&d.created_at)
+                    .map(|t| {
+                        t.with_timezone(&crate::flow::detect::jst())
+                            .format("%Y-%m-%d")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let from = format!(
+                    "保存してある求人の案（{day}・{}・{}）",
+                    if d.manual_edit.is_some() {
+                        "人が直した案"
+                    } else {
+                        "作ったままの案。人が直した記録はありません"
+                    },
+                    if d.review_status == DraftStatus::Adopted {
+                        "採用"
+                    } else {
+                        "確認待ち"
+                    }
+                );
+                let source = format!("{}\n{body}", d.source_text.as_deref().unwrap_or(""));
+                return Copy::Hrh {
+                    from,
+                    row: d.row,
+                    source: Some(source),
+                    prefecture,
+                    warnings,
+                };
+            }
+            Some(_) => {}
+            None => warnings.push(
+                "保存してある求人の案を読めませんでした。HubSpot の本文だけを検査しています。"
+                    .into(),
+            ),
+        }
+    }
+    if !body.trim().is_empty() {
+        return Copy::Hrh {
+            from: "HubSpot の求人の本文（HRハッカー）".into(),
+            row: listing_salary_check::parse_body(body)
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+            source: None,
+            prefecture,
+            warnings,
+        };
+    }
+    let air = prop(r, AIR_BODY);
+    if !air.trim().is_empty() {
+        return Copy::Air { body: air.into() };
+    }
+    Copy::None(if warnings.is_empty() {
+        "HubSpot に、この求人の案も本文もありません。検査していません。媒体か原稿のファイルで確かめてください。".into()
+    } else {
+        "保存してある求人の案を読めず、本文もありません。検査していません。".into()
+    })
+}
+
+/// 仕上げの検査の文を、画面の言葉に直す
+fn plain(issue: &str) -> String {
+    issue
+        .replace("原文に無い数字", "ほかの欄・元の資料に無い数字")
+        .replace("NGワード", "求人に使えない言葉")
+        .replace("作り方の説明", "原稿に入らない説明")
+        .replace("作り方の言葉が混じった", "原稿に入らない言葉")
+}
+
+/// 文章の欄を、求人の自動作成の仕上げと同じ決まりで見る
+fn text_issues(copy: &Copy, ng: &NgRules) -> Vec<String> {
+    let none = finish::no_extra();
+    let mut out = vec![];
+    let mut push = |column: &str, issues: Vec<String>| {
+        out.extend(issues.iter().map(|i| format!("{column}: {}", plain(i))));
+    };
+    match copy {
+        Copy::Hrh { row, source, .. } => {
+            for spec in GENERATION_FIELD_SPECS.iter() {
+                let text = row.get(spec.column).map_or("", |v| v.as_str());
+                if text.trim().is_empty() {
+                    continue; // 空の欄は求人チェックが見る
+                }
+                // 案は、ほかの欄と元の資料に照らす。本文だけのときは照らすもとが無いので、本文そのもの
+                let source = match source {
+                    Some(s) => {
+                        let mut others = row.clone();
+                        others.remove(spec.column);
+                        format!("{}\n{s}", compose_body(&others))
+                    }
+                    None => compose_body(row),
+                };
+                let kind = if spec.key == "job_description" {
+                    BODY_KIND
+                } else {
+                    spec.key
+                };
+                push(
+                    spec.column,
+                    finish::check(spec.key, kind, text, Some(spec.max_len), &source, ng, &none),
+                );
+            }
+        }
+        Copy::Air { body } => {
+            for (column, text) in listing_airwork_check::parse_body(body) {
+                if !["キャッチコピー", "仕事内容", "職種", "求める人材"].contains(&column)
+                    || text.trim().is_empty()
+                {
+                    continue;
+                }
+                push(
+                    column,
+                    finish::check(column, BODY_KIND, &text, None, body, ng, &none),
+                );
+            }
+        }
+        Copy::None(_) => {}
+    }
+    out
+}
+
+/// 求人チェックと同じ決まり (給与・書きかけ・空の欄など)
+fn listing_issues(copy: &Copy) -> Vec<String> {
+    let found = match copy {
+        Copy::Hrh {
+            row, prefecture, ..
+        } => {
+            let body = compose_body(row);
+            let mut f = listing_salary_check::check(
+                Some(prefecture.as_str()).filter(|p| !p.is_empty()),
+                &body,
+            );
+            f.extend(listing_text_check::check(&body));
+            f
+        }
+        Copy::Air { body } => listing_airwork_check::check(body),
+        Copy::None(_) => vec![],
+    };
+    found
+        .iter()
+        .map(|f| format!("{}: {}", f.category.label(), f.detail))
+        .collect()
+}
+
+/// 求人 1 件の下書き。`id` は画面が「掲載前の確認をした」を記録するときに求人の番号を読む
+fn assemble(
+    l: &ListingRow,
+    copy: &Copy,
+    stops: Result<Vec<&TransferStops>, ()>,
+    record: Option<&FlowRecordValue>,
+    unread: bool,
+    ng: &NgRules,
+) -> FlowDraft {
+    let mut warnings = vec![];
+    let from = match copy {
+        Copy::Hrh {
+            from, warnings: w, ..
+        } => {
+            warnings.extend(w.iter().cloned());
+            from.clone()
+        }
+        Copy::Air { .. } => "HubSpot の求人の本文（AirWork）".into(),
+        Copy::None(why) => {
+            warnings.push(why.clone());
+            "見られませんでした".into()
+        }
+    };
+    let mut findings = listing_issues(copy);
+    findings.extend(text_issues(copy, ng));
+    let transfer = match &stops {
+        Err(()) => {
+            warnings.push(
+                "転載案の記録を読めませんでした。転載案があるかどうかも分かりません。".into(),
+            );
+            "読めませんでした".to_string()
+        }
+        Ok(s) if s.is_empty() => "転載案なし".to_string(),
+        Ok(s) => {
+            for t in s {
+                findings.extend(
+                    t.stops
+                        .iter()
+                        .map(|x| format!("転載案（{}）{x}", t.medium_name)),
+                );
+            }
+            s.iter()
+                .map(|t| format!("{}: 直す所 {} 件", t.medium_name, t.stops.len()))
+                .collect::<Vec<_>>()
+                .join("、")
+        }
+    };
+    findings.sort();
+    findings.dedup();
+    let total = findings.len();
+    findings.truncate(MAX_FINDINGS);
+    if total > MAX_FINDINGS {
+        warnings.push(format!(
+            "指摘が {total} 件あります。{MAX_FINDINGS} 件だけ出しています。"
+        ));
+    }
+    let checked = !matches!(copy, Copy::None(_));
+    let body_text = if total > 0 {
+        findings
+            .iter()
+            .map(|f| format!("・{}", f.split_whitespace().collect::<Vec<_>>().join(" ")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else if checked {
+        "決まりの検査で見つかった所はありません。事実の誤りや言い回しは見ていないので、原稿を読んで確かめてください。"
+            .into()
+    } else {
+        "検査していません。".into()
+    };
+    let confirmed = match record {
+        _ if unread => "読めませんでした".to_string(),
+        None => "まだ".into(),
+        Some(r) => confirmed_day(r).map_or_else(
+            || "記録が読めません".into(),
+            |d| format!("{d}（{}）", r.by.trim()),
+        ),
+    };
+    let row = |label: &str, current: String, source: &str| FlowDraftField {
+        label: label.into(),
+        current: Some(current),
+        proposed: None,
+        source: source.into(),
+    };
+    FlowDraft {
+        id: format!("listing-{}", l.id),
+        kind: FlowDraftKind::Checklist,
+        title: format!("{}（求人 {}）", listing_label(l), l.id),
+        body_text: Some(body_text),
+        fields: vec![
+            row("見た原稿", from, "HubSpot の求人票"),
+            row(
+                "指摘",
+                if checked || total > 0 {
+                    format!("{total} 件")
+                } else {
+                    "検査していません".into()
+                },
+                "決まりの検査（AI は使わない）",
+            ),
+            row("転載案", transfer, "HR_HR の転載案"),
+            row("掲載前の確認", confirmed, "HR_HR の記録"),
+        ],
+        sources: vec![FlowDraftSource {
+            label: "求人票（HubSpot）".into(),
+            url: Some(format!(
+                "https://app.hubspot.com/contacts/{}/record/{LISTING}/{}/",
+                hubspot_portal_id(),
+                l.id
+            )),
+            ..Default::default()
+        }],
+        warnings,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+#[path = "prepublish_check_tests.rs"]
+mod tests;

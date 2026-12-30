@@ -131,18 +131,18 @@ pub fn assemble(task: &FlowTask, rows: &[Row], truncated: bool, unread: bool) ->
         let (state, next) = match &row.record {
             None if unread => (
                 "読めませんでした".to_string(),
-                "案件管理で記録を確かめてください".to_string(),
+                "少し待ってから作り直してください".to_string(),
             ),
             None => (
                 "記録なし".to_string(),
-                "CS が案件管理で「掲載前の確認をした」を押します".to_string(),
+                "CS が「掲載前の検査」の欄で「掲載前の確認をした」を押します".to_string(),
             ),
             Some(r) => match confirmed_day(r) {
                 None => {
                     unreadable += 1;
                     (
                         "記録が読めません".to_string(),
-                        "案件管理で記録を確かめてください".to_string(),
+                        "少し待ってから作り直してください".to_string(),
                     )
                 }
                 Some(day) => {
@@ -204,7 +204,7 @@ pub fn assemble(task: &FlowTask, rows: &[Row], truncated: bool, unread: bool) ->
 
     let mut sources = vec![
         FlowDraftSource {
-            label: "案件管理（掲載前の確認を押す画面）".into(),
+            label: "案件管理（求人の原稿）".into(),
             url: Some(format!("/app/job-copy?deal={}", task.object_id)),
             quote: None,
             at: None,
