@@ -77,6 +77,11 @@ pub(crate) const MAX_OTHER_DEALS: usize = 100;
 pub(crate) const MANY_COMPANY_DEALS: usize = crate::flow::detect::COMPANY_DEALS_LIMIT;
 /// [`MANY_COMPANY_DEALS`] の会社に添える注意
 pub(crate) const MANY_COMPANY_DEALS_NOTE: &str = crate::flow::detect::MANY_COMPANY_DEALS_NOTE;
+/// 取引の多い会社で、架電禁止・ブロックを確かめるために読むほかの取引の上限 (仮)。これより多い会社は
+/// 全部は確かめられないとして出さない。100 件ずつ読むので、上限まで読むと 1 社 20 回
+pub(crate) const MAX_MANY_COMPANY_DEALS: usize = 2000;
+/// 取引の多い会社で、ほかの取引を全部は読めなかったときの案の代わりの文 (D147)
+pub(crate) const MANY_UNVERIFIED: &str = "同じ会社に取引が多く付いていて、架電禁止・担当者ブロック・着信拒否の取引が無いかを全部は確かめられなかったため、再契約の案を出しません";
 
 pub struct Winback;
 
@@ -171,6 +176,8 @@ struct Others {
     cut: bool,
     /// 取引の多い会社 ([`MANY_COMPANY_DEALS`])
     many: bool,
+    /// 取引の多い会社で、ほかの取引を全部は読めなかった (案を出さない)
+    unverified: bool,
 }
 
 async fn read_others(
@@ -189,21 +196,46 @@ async fn read_others(
         .collect();
     ids.sort();
     ids.dedup();
-    let cut = ids.len() > MAX_OTHER_DEALS;
-    ids.truncate(MAX_OTHER_DEALS);
+    // 取引の多い会社は「契約中」で外さないので、架電禁止・ブロックを全部確かめる (D147)。読み切れなければ案を出さない
+    let unverified = Others {
+        rows: vec![],
+        cut: false,
+        many,
+        unverified: true,
+    };
+    if many && ids.len() > MAX_MANY_COMPANY_DEALS {
+        return Ok(unverified);
+    }
+    let cut = !many && ids.len() > MAX_OTHER_DEALS;
+    if cut {
+        ids.truncate(MAX_OTHER_DEALS);
+    }
     if ids.is_empty() {
         return Ok(Others {
             rows: vec![],
             cut: false,
             many,
+            unverified: false,
         });
     }
-    let rows = hs.batch_read("deals", &ids, OTHER_PROPS).await?;
+    let rows = match hs.batch_read("deals", &ids, OTHER_PROPS).await {
+        Ok(rows) => rows,
+        Err(_) if many => return Ok(unverified),
+        Err(e) => return Err(e.into()),
+    };
     // 返らなかった取引に架電禁止のものがあるかもしれないので、一部でも欠けたら「読めない」にする
     if rows.len() < ids.len() {
+        if many {
+            return Ok(unverified);
+        }
         return Err(DraftError("同じ会社の取引の一部を読めませんでした".into()));
     }
-    Ok(Others { rows, cut, many })
+    Ok(Others {
+        rows,
+        cut,
+        many,
+        unverified: false,
+    })
 }
 
 /// 応募の数の読めた結果
@@ -296,10 +328,17 @@ impl Drafter for Winback {
                     rows: vec![],
                     cut: false,
                     many: false,
+                    unverified: false,
                 })
             } else {
                 read_others(hs, &company_ids, &task.object_id).await
             };
+            if let Ok(Others {
+                unverified: true, ..
+            }) = &others
+            {
+                return Ok(no_proposal(MANY_UNVERIFIED.to_string(), source_deal));
+            }
             if let Ok(Others { rows, .. }) = &others {
                 let hit = rows
                     .iter()
@@ -601,6 +640,8 @@ mod tests {
         /// 会社の取引の関連を読めない
         company_deals_down: bool,
         other_deals: Vec<Value>,
+        /// ほかの取引の読み取りで、頼まれた最後の 1 件を返さない
+        drop_last_other: bool,
         owners: Vec<Value>,
         /// 退職者 (archived=true でだけ返る)
         retired: Vec<Value>,
@@ -683,10 +724,24 @@ mod tests {
         Json(json!({ "results": rows })).into_response()
     }
 
-    async fn hs_deals_batch(State(st): State<Shared>) -> Response {
+    async fn hs_deals_batch(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
         let mut s = st.lock().unwrap();
         s.calls.push("POST deals/batch/read".into());
-        Json(json!({"results": s.other_deals.clone()})).into_response()
+        // 頼まれた取引だけを返す (100 件ずつの読み取りで重ねない)
+        let mut want: Vec<&str> = body["inputs"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|i| i["id"].as_str()).collect())
+            .unwrap_or_default();
+        if s.drop_last_other {
+            want.pop();
+        }
+        let rows: Vec<Value> = s
+            .other_deals
+            .iter()
+            .filter(|d| d["id"].as_str().is_some_and(|id| want.contains(&id)))
+            .cloned()
+            .collect();
+        Json(json!({ "results": rows })).into_response()
     }
 
     async fn hs_owners(State(st): State<Shared>) -> Response {
@@ -775,6 +830,7 @@ mod tests {
                 ("802".into(), vec!["9002".into(), "9003".into()]),
             ],
             company_deals_down: false,
+            drop_last_other: false,
             company_deals: vec!["2001".into(), "2002".into()],
             other_deals: vec![json!({
                 "id": "2002",
@@ -1048,6 +1104,51 @@ mod tests {
         let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
         assert_eq!(drafts.len(), 1);
         assert!(drafts[0].warnings[0].contains("架電禁止理由"), "{drafts:?}");
+    }
+
+    /// D147 の確認の直し: 取引の多い会社はほかの取引を全部読み、101 件目より後ろの架電禁止でも案を出さない。
+    /// 全部は読めなかった (一部が返らない・上限を超える) 会社にも案を出さない
+    #[tokio::test]
+    async fn 取引の多い会社は全部読み_後ろの架電禁止と読み切れないときは案を出さない() {
+        let many = |size: usize, blocked_at: Option<usize>| {
+            let mut fake = base_fake();
+            for i in 3..=size {
+                let id = format!("{}", 2000 + i);
+                fake.company_deals.push(id.clone());
+                let mut props = json!({"pipeline": "21596025", "dealstage": "52016158"});
+                if blocked_at == Some(i) {
+                    props["bpo_3"] = json!("架空の理由");
+                }
+                fake.other_deals
+                    .push(json!({"id": id, "properties": props}));
+            }
+            fake
+        };
+        // 150 件の会社の 140 件目に架電禁止
+        let (hs, _st) = start(many(150, Some(140))).await;
+        let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+        assert_eq!(drafts.len(), 1, "{drafts:?}");
+        assert!(drafts[0].warnings[0].contains("架電禁止理由"), "{drafts:?}");
+        // 架電禁止が無ければ、注意を添えて案を出し、「100 件までしか見ていません」は出さない
+        let (hs, _st) = start(many(150, None)).await;
+        let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+        assert!(drafts.len() > 1, "{drafts:?}");
+        assert!(drafts.iter().all(|d| d
+            .warnings
+            .iter()
+            .all(|w| !w.contains("件までしか見ていません"))));
+        // 一部が返らない
+        let mut fake = many(150, None);
+        fake.drop_last_other = true;
+        let (hs, _st) = start(fake).await;
+        let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+        assert_eq!(drafts.len(), 1, "{drafts:?}");
+        assert_eq!(drafts[0].warnings[0], MANY_UNVERIFIED);
+        // 上限を超える
+        let (hs, _st) = start(many(MAX_MANY_COMPANY_DEALS + 2, None)).await;
+        let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+        assert_eq!(drafts.len(), 1, "{drafts:?}");
+        assert_eq!(drafts[0].warnings[0], MANY_UNVERIFIED);
     }
 
     /// 担当者ブロックの疑いなら案は出し、確かめるよう書く。closedwon はパイプラインも見る

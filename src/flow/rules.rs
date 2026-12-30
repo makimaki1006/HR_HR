@@ -249,8 +249,15 @@ pub enum Condition {
         other: String,
         days: u32,
     },
-    /// 日付の項目の `days` 日後が今日以前 (空・読めなければ成り立つ)。例: 契約開始から 14 日たつまで継続 MTG を出さない (D139)
-    DaysPassedSince { property: String, days: u32 },
+    /// 日付の項目の `days` 日後が今日以前 (空・読めなければ成り立つ)。例: 契約開始から 14 日たつまで継続 MTG を出さない (D139)。
+    /// 出す日・期限・「前から残っているもの」の判定は、元の始まりとこの日の遅い方から決める。
+    /// `unless_after` の日付より後の日付 (契約開始が満了より後などの入力の誤り) は、分からないとして待たない
+    DaysPassedSince {
+        property: String,
+        days: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unless_after: Option<String>,
+    },
     /// 始まりの日 (日本時間) に作られたメモが取引にある。読み取り側が、始まりの日が今日の取引だけ調べて渡す
     /// (調べられなかったら読み取りごと失敗にし、次の周回でやり直す)。例: 商談の日に商談メモが付いた
     NoteOnStartDay,
@@ -300,6 +307,10 @@ impl Condition {
             Condition::SameAs { other, .. }
             | Condition::NotSameDay { other, .. }
             | Condition::SpanLongerThan { other, .. } => out.push(other),
+            Condition::DaysPassedSince {
+                unless_after: Some(other),
+                ..
+            } => out.push(other),
             Condition::ContractNotCancelled { .. } | Condition::NoNextContract { .. } => {
                 out.push(CONTRACT_START)
             }
@@ -694,9 +705,11 @@ pub struct ShortContractSpec {
 }
 
 impl ShortContractSpec {
-    /// 始まりと終わりの間が `days` 日以下か (どちらかが空・読めなければ `None`)
+    /// 始まりと終わりの間が `days` 日以下か (どちらかが空・読めない・終わりが始まりより前なら `None`)
     pub fn is_short(&self, start: Option<NaiveDate>, end: Option<NaiveDate>) -> Option<bool> {
-        Some((end? - start?).num_days() <= i64::from(self.days))
+        let (start, end) = (start?, end?);
+        // 終わりが始まりより前 (入力の誤り) は、長さが分からないとする
+        (end >= start).then(|| (end - start).num_days() <= i64::from(self.days))
     }
 }
 
@@ -716,10 +729,9 @@ impl FlowConfig {
             .collect()
     }
 
-    /// 保存された表に、後から既定に足した `live_listing` が無い決まりの見出し (D133)。
-    /// 管理者がわざと外したのかは見分けられないので、値は足さずに知らせるだけにする
     /// 保存された表に、後から既定に足した短い契約の扱い (D139) が無い決まりの見出し。
-    /// 既定の決まりの `short_contract` と、短い契約を外す・遅らせる条件のどれかが欠けていれば挙げる
+    /// 既定の決まりの `short_contract` と、短い契約を外す・遅らせる条件の種類のどれかが欠けていれば挙げる。
+    /// 日数・項目を直しただけの表は挙げない (種類だけ見る)
     pub fn rules_without_short_contract(&self) -> Vec<&str> {
         let default = Self::default_rules();
         let span = |c: &&Condition| {
@@ -728,6 +740,11 @@ impl FlowConfig {
                 Condition::SpanLongerThan { .. } | Condition::DaysPassedSince { .. }
             )
         };
+        let has_kind = |r: &Rule, c: &Condition| {
+            r.conditions
+                .iter()
+                .any(|x| std::mem::discriminant(x) == std::mem::discriminant(c))
+        };
         self.rules
             .iter()
             .filter(|r| {
@@ -735,16 +752,15 @@ impl FlowConfig {
                     && default.rules.iter().any(|d| {
                         d.id == r.id
                             && ((d.short_contract.is_some() && r.short_contract.is_none())
-                                || d.conditions
-                                    .iter()
-                                    .filter(span)
-                                    .any(|c| !r.conditions.contains(c)))
+                                || d.conditions.iter().filter(span).any(|c| !has_kind(r, c)))
                     })
             })
             .map(|r| r.label.as_str())
             .collect()
     }
 
+    /// 保存された表に、後から既定に足した `live_listing` が無い決まりの見出し (D133)。
+    /// 管理者がわざと外したのかは見分けられないので、値は足さずに知らせるだけにする
     pub fn rules_without_live_listing(&self) -> Vec<&str> {
         let default = Self::default_rules();
         self.rules

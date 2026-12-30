@@ -4213,6 +4213,72 @@ async fn 再契約の先は取引の多い会社では契約中と新しい取�
     );
 }
 
+/// D147 の確認の直し: 取引の多い会社は、101 件目より後ろの架電禁止も見つけて外す。
+/// 全部は確かめられない (上限を超える) 会社は出さず「確かめられなかった」に数える
+#[tokio::test(flavor = "multi_thread")]
+async fn 再契約の先は取引の多い会社の取引を全部読み_後ろの架電禁止で外し_読み切れなければ出さない()
+{
+    use crate::flow::drafts::winback::MAX_MANY_COMPANY_DEALS;
+    const CS: &str = "21596025";
+    const ENDED: &str = "52016159";
+    let entered = format!("hs_v2_date_entered_{ENDED}");
+    let ended = |id: &str| {
+        Deal::new(id, ENDED)
+            .p("pipeline", CS)
+            .p("kaiyaku", "架空の理由")
+            .p(&entered, "2026-06-01T01:00:00Z")
+    };
+    let mut f = FakeHs::new().page(Page::new(vec![ended("1"), ended("2"), ended("3")]));
+    let stage = |id: &str, label: &str| json!({"id": id, "label": label, "displayOrder": 0});
+    f.extra_pipelines = vec![
+        json!({"id": CS, "label": "納品管理", "displayOrder": 1, "stages": [
+            stage("90598807", "解約済（充足）"),
+            stage(ENDED, "解約済(成果不足)"),
+            stage("52016158", "解約済(会社方針・その他)"),
+        ]}),
+    ];
+    let old = ("createdate", "2025-01-01T00:00:00Z");
+    // 会社 601 (取引 1) は 150 件、602 (取引 2) は 150 件、603 (取引 3) は上限を超える
+    let sizes = [
+        (1u64, 150u64),
+        (2, 150),
+        (3, MAX_MANY_COMPANY_DEALS as u64 + 2),
+    ];
+    for (n, size) in sizes {
+        let base = n * 100_000;
+        let (deal, company) = (n.to_string(), format!("60{n}"));
+        f.link(&deal, "contacts", &[(700 + n, None)]);
+        f.contact(&format!("70{n}"), &[("lastname", "架空")]);
+        f.link(&deal, "companies", &[(600 + n, None)]);
+        f.company(&company, &[("name", "架空会社")]);
+        let mut deals = vec![(n, None)];
+        for i in 1..size {
+            deals.push((base + i, None));
+            f.put("deals", &(base + i).to_string(), &[old]);
+        }
+        f.assocs
+            .insert(("companies".into(), "deals".into(), company), deals);
+    }
+    // 1 の会社: 140 件目に架電禁止の取引がある (100 件までしか読まないと見落とす)
+    f.put("deals", "100140", &[old, ("bpo_3", "架空の理由")]);
+    let e = env(f).await;
+    let (s, v) = e.admin_get("/winback").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ids: Vec<&str> = (v["items"].as_array().unwrap().iter())
+        .map(|i| i["deal_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["2"]);
+    assert_eq!(
+        v["partial"]["winback"],
+        json!({"days": 90, "blocked": 1, "contracted": 0, "newer_deal": 0, "unread": 1, "no_phone": 0})
+    );
+    // 全部読んだので「100 件までしか確かめていません」は出ない
+    assert_eq!(
+        v["items"][0]["winback"]["notices"],
+        json!([crate::flow::drafts::winback::MANY_COMPANY_DEALS_NOTE])
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn 再契約の先は架電禁止と新しい取引のある会社を外し_何も書かない() {
     const CS: &str = "21596025";
