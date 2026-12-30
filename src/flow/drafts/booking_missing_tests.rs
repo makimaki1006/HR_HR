@@ -96,6 +96,8 @@ async fn 何も見つからないときは探した条件と理由の候補と�
     assert!(field(&d, "探した所 2: 同じ会社の取引").ends_with(": 0 件"));
     let reasons = field(&d, "見つからなかった理由の候補");
     assert!(reasons.contains("ワークフローが動かなかった"), "{reasons}");
+    // 成約のときの、ほかのステージへすぐ移す動きはいつものこと (理由に出さない)
+    assert!(!reasons.contains("すぐほかのステージ"), "{reasons}");
     assert!(!reasons.contains("701"), "{reasons}");
     assert!(d
         .body_text
@@ -118,6 +120,8 @@ async fn 同じ会社に成約のころの計上の取引があれば関連の�
             "/crm/v4/objects/companies/50/associations/deals",
             &["900", "800", "702"],
         ),
+        // 候補の計上の取引は、ほかの取引と結び付いていない
+        assoc("/crm/v4/objects/deals/702/associations/deals", &["900"]),
         deals(&[
             // 関連はあるが計上でない (オプションの取引など)
             (
@@ -209,6 +213,136 @@ async fn 会社を読めなくても関連の分で出す() {
         field(&d, "探した所 2: 同じ会社の取引"),
         "取引の会社を読めなかったため、探していません"
     );
-    // 会社を読めていないので「ワークフローが動かなかった」とは言い切らない
-    assert!(field(&d, "見つからなかった理由の候補").contains("会社を読めなかった"));
+    // 会社を読めていないので、全部は探せていないと言う
+    assert!(field(&d, "見つからなかった理由の候補").contains("全部は探せていません"));
+}
+
+/// 同じ会社が続けて 2 件成約した形。702 は別の契約 (950) の計上、703 は分割払い (960) とだけ結び付く
+fn two_contracts(extra: Vec<(String, Value)>) -> Vec<(String, Value)> {
+    let mut r = vec![
+        me(),
+        assoc("/crm/v4/objects/deals/900/associations/deals", &[]),
+        assoc("/crm/v4/objects/deals/900/associations/companies", &["50"]),
+        assoc(
+            "/crm/v4/objects/companies/50/associations/deals",
+            &["900", "950", "702", "703", "704"],
+        ),
+        assoc("/crm/v4/objects/deals/702/associations/deals", &["950"]),
+        deals(&[
+            ("950", "架空取引950", "21596025", "2026-12-10T01:00:00Z"),
+            (
+                "960",
+                "架空取引950_分割",
+                "21755268",
+                "2026-12-10T01:30:00Z",
+            ),
+            (
+                "702",
+                "架空取引950_計上",
+                "22417753",
+                "2026-12-10T02:00:00Z",
+            ),
+            (
+                "703",
+                "架空取引900_計上",
+                "22417753",
+                "2026-12-11T05:00:00Z",
+            ),
+            // 成約の 2 日後に作られた計上は候補にしない
+            ("704", "架空取引_計上", "22417753", "2026-12-12T05:00:00Z"),
+        ]),
+    ];
+    r.extend(extra);
+    r
+}
+
+#[tokio::test]
+async fn 別の契約の計上は候補から外し_分割払いとだけ結び付くものは候補に残す() {
+    let (d, _) = run(two_contracts(vec![assoc(
+        "/crm/v4/objects/deals/703/associations/deals",
+        &["960"],
+    )]))
+    .await;
+    assert!(field(&d, "探した所 2: 同じ会社の取引").ends_with("翌日までに作られたもの: 2 件"));
+    let reasons = field(&d, "見つからなかった理由の候補");
+    assert!(
+        reasons.contains("ほかの契約とも結び付いていません（架空取引900_計上（取引 703）"),
+        "{reasons}"
+    );
+    assert!(
+        reasons.contains("別の契約の取引と結び付いているため、候補から外しました（架空取引950_計上（取引 702）・商談管理_計上・2026-12-10 に作成（取引 950 の契約）"),
+        "{reasons}"
+    );
+    assert!(!reasons.contains("704"), "{reasons}");
+    assert!(!reasons.contains("ワークフローが動かなかった"), "{reasons}");
+}
+
+#[tokio::test]
+async fn 候補が別の契約のものだけならワークフローの候補を出す() {
+    let (d, _) = run(two_contracts(vec![assoc(
+        "/crm/v4/objects/deals/703/associations/deals",
+        &["950"],
+    )]))
+    .await;
+    let reasons = field(&d, "見つからなかった理由の候補");
+    assert!(reasons.contains("候補から外しました"), "{reasons}");
+    assert!(reasons.contains("ワークフローが動かなかった"), "{reasons}");
+    assert!(
+        !reasons.contains("関連が付いていないのかもしれません"),
+        "{reasons}"
+    );
+}
+
+#[tokio::test]
+async fn 候補の関連を読めなければ別の契約か確かめられないと言う() {
+    let (d, _) = run(two_contracts(vec![(
+        "/crm/v4/objects/deals/703/associations/deals".to_string(),
+        Value::Null,
+    )]))
+    .await;
+    let reasons = field(&d, "見つからなかった理由の候補");
+    assert!(
+        reasons.contains("（架空取引900_計上（取引 703）・商談管理_計上・2026-12-11 に作成）。その取引の関連を読めなかったため、別の契約のものか確かめられません"),
+        "{reasons}"
+    );
+    assert!(!reasons.contains("ワークフローが動かなかった"), "{reasons}");
+}
+
+#[tokio::test]
+async fn 一部しか読めないときは数の欄にも読めなかった数を書く() {
+    let (d, _) = run(vec![
+        me(),
+        assoc(
+            "/crm/v4/objects/deals/900/associations/deals",
+            &["800", "801"],
+        ),
+        assoc(
+            "/crm/v4/objects/deals/900/associations/companies",
+            &["50", "51"],
+        ),
+        assoc("/crm/v4/objects/companies/50/associations/deals", &["900"]),
+        (
+            "/crm/v4/objects/companies/51/associations/deals".to_string(),
+            Value::Null,
+        ),
+        // 801 は返らない (消えた取引など)
+        deals(&[(
+            "800",
+            "架空取引900_オプション",
+            "21596025",
+            "2026-12-10T02:00:00Z",
+        )]),
+    ])
+    .await;
+    assert_eq!(
+        field(&d, "探した所 1: 関連する取引"),
+        "読めた分の中では、関連する取引 2 件のうち、計上のパイプライン（商談管理_計上）にあるもの: 0 件（1 件は読めませんでした）"
+    );
+    let f2 = field(&d, "探した所 2: 同じ会社の取引");
+    assert!(
+        f2.starts_with("読めた分の中では、会社 1 社の取引のうち"),
+        "{f2}"
+    );
+    assert!(f2.ends_with("（1 社は読めませんでした）"), "{f2}");
+    assert!(field(&d, "見つからなかった理由の候補").contains("全部は探せていません"));
 }
