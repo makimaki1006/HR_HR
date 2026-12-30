@@ -377,9 +377,6 @@ pub fn overdue_notices(
                 effective_due.format("%Y-%m-%d")
             ));
         }
-        if r.company.trim().is_empty() {
-            warnings.push("会社名が空です。宛先を確かめてください".to_string());
-        }
         if r.contact_name
             .as_deref()
             .map(str::trim)
@@ -429,6 +426,9 @@ pub fn overdue_notices(
             .map(str::to_string);
         if invoice_no.is_none() {
             hold_reasons.push("請求書番号がありません".to_string());
+        }
+        if r.company.trim().is_empty() {
+            hold_reasons.push("会社名が空です。宛先を確かめてください".to_string());
         }
 
         let (action, reminder_text) = if hold_reasons.is_empty() {

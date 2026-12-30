@@ -488,7 +488,8 @@ pub fn build(entries: &[AccountingEntry], settings: &AccountingSettings) -> Acco
     };
     let mut warnings: Vec<String> = vec![settings.money.amount_basis_note()];
     let mut months: BTreeSet<String> = BTreeSet::new();
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    // 出した取引（取引 ID と計上月 → 金額）
+    let mut seen: BTreeMap<(String, String), Yen> = BTreeMap::new();
     let mut inner_tax_dropped = false;
     let mut total: Yen = 0;
     let mut tax_total: Yen = 0;
@@ -505,14 +506,6 @@ pub fn build(entries: &[AccountingEntry], settings: &AccountingSettings) -> Acco
             continue;
         };
         let month_label = months_label(month);
-        // 同じ取引・同じ計上月は 1 件だけ出す（取り込むたびに新しい仕訳が登録され、上書きされないため）
-        let deal_key = e.deal_id.trim();
-        if !deal_key.is_empty() && !seen.insert((deal_key.to_string(), month_label.clone())) {
-            warnings.push(format!(
-                "{label}: 同じ取引・同じ計上月（{month_label}）が 2 回入っています。1 件だけ出しました"
-            ));
-            continue;
-        }
         if e.company.trim().is_empty() {
             warnings.push(format!("{label}: 会社名が空です。取引先を確かめてください"));
         }
@@ -531,6 +524,22 @@ pub fn build(entries: &[AccountingEntry], settings: &AccountingSettings) -> Acco
             continue;
         };
         let class = class.clone();
+        // 同じ取引・同じ計上月は 1 件だけ出す（取り込むたびに新しい仕訳が登録され、上書きされないため）
+        let key = (e.deal_id.trim().to_string(), month_label.clone());
+        if let Some(first) = seen.get(&key).filter(|_| !key.0.is_empty()) {
+            let differs = if *first == e.amount {
+                String::new()
+            } else {
+                format!(
+                    "。金額が違います（出した {first} 円・出さなかった {} 円）",
+                    e.amount
+                )
+            };
+            warnings.push(format!(
+                "{label}: 同じ取引・同じ計上月（{month_label}）が 2 回入っています。1 件だけ出しました{differs}"
+            ));
+            continue;
+        }
         if no > MAX_NO {
             warnings.push(format!(
                 "{label}: 取引No が 9 桁を超えます（{}）。出しませんでした",
@@ -538,6 +547,7 @@ pub fn build(entries: &[AccountingEntry], settings: &AccountingSettings) -> Acco
             ));
             continue;
         }
+        seen.insert(key, e.amount);
         months.insert(format!("{:04}-{:02}", month.year(), month.month()));
 
         let date = match e.accounting_date {
@@ -1199,6 +1209,25 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("同じ取引・同じ計上月") && w.contains("取引 1001")));
+    }
+
+    #[test]
+    fn 同じ取引で金額が違えば_出さなかった金額も注意に出す() {
+        let entries = vec![
+            // 出せない行（0 円）は、後の行を止めない
+            entry("1001", MIDORI, 0, "2026-11"),
+            entry("1001", MIDORI, 110_000, "2026-11"),
+            entry("1001", MIDORI, 55_000, "2026-11"),
+        ];
+        let f = build(&entries, &AccountingSettings::default());
+        assert_eq!((f.count, f.total), (1, 110_000));
+        assert!(
+            f.warnings
+                .iter()
+                .any(|w| w.contains("金額が違います") && w.contains("55000")),
+            "{:?}",
+            f.warnings
+        );
     }
 
     #[test]

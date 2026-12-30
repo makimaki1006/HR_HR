@@ -11,7 +11,7 @@
 //! |---|---|
 //! | 請求書番号が 1 件だけ一致し、金額も合う | 合った（`InvoiceNumber`） |
 //! | 請求先コードと金額が一致する先が 1 件 | 合った（`BillingCodeAndAmount`） |
-//! | 名称がしきい値以上で、金額が一致する先が 1 件 | 合った（`NameAndAmount`） |
+//! | 名称が法人格と拠点名を除いて同じで、金額が一致する先が 1 件（ほかに合う組が無い） | 合った（`NameAndAmount`） |
 //! | 1 回の入金 = 複数の請求の合計（組が 1 通り） | 合った（`CombinedDeposit`） |
 //! | 複数の入金 = 1 件の請求（組が 1 通り） | 合った（`SplitDeposit`） |
 //! | 金額は合うが名义が違う | 要確認（`NameDiffers`） |
@@ -299,6 +299,10 @@ impl MatchReport {
         let mut pending: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut unmatched: Vec<String> = Vec::new();
         for res in &self.results {
+            // 出金など 0 円以下の行は入金ではない（これで全部の催促が止まらないように）
+            if res.deposit_amount <= 0 {
+                continue;
+            }
             match res.verdict {
                 Verdict::Matched => {}
                 Verdict::Review => {
@@ -538,7 +542,9 @@ pub fn match_deposits(
                 }),
                 _ => false,
             };
-            if !solutions.is_empty() || combined_exhausted {
+            // 請求書番号が指す請求と金額が合うなら、ほかの組では迷わない（番号が決め手）
+            let by_number = kind == MatchKind::InvoiceNumber && c.amount_ok;
+            if !by_number && (!solutions.is_empty() || combined_exhausted) {
                 result.verdict = Verdict::Review;
                 result.kind = MatchKind::MultipleCandidates;
                 result.candidates = candidates_of(&cands, &recs);
@@ -1212,14 +1218,27 @@ const KANJI_ABBR: &[&str] = &["株", "有", "同", "合", "資", "名", "医", "
 /// 法人格（正式名）と末尾の拠点名、**括弧の付いた略号**（「カ）」「（カ」「(株)」）だけ外す。
 /// 漢字・数字・カタカナ・英字は残す（「テスト1ゴウテン」と「テスト2ゴウテン」、「鈴木」と「佐藤」は別になる）。
 pub fn exact_keys(raw: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for src in sources_of(raw) {
-        if let Some(k) = exact_key(&src) {
-            out.insert(k);
-        }
-    }
-    out
+    // 空白の後ろを落とした形は使わない（「アオゾラ サービス」と「アオゾラ」を同じ会社にしないため。候補には挙がる）
+    exact_key(raw).into_iter().collect()
 }
+
+/// 「合った」の根拠で外してよい拠点名。社名の一部になる語（製作所・センター・事務所・工房など）は入れない
+const EXACT_BRANCHES: &[&str] = &[
+    "支店",
+    "営業所",
+    "出張所",
+    "支社",
+    "本社",
+    "本店",
+    "工場",
+    "シテン",
+    "エイギヨウシヨ",
+    "シユツチヨウシヨ",
+    "シシヤ",
+    "ホンシヤ",
+    "ホンテン",
+    "コウジヨウ",
+];
 
 /// 法人格と拠点名を除いた形（2 文字未満なら None）
 fn exact_key(raw: &str) -> Option<String> {
@@ -1227,8 +1246,12 @@ fn exact_key(raw: &str) -> Option<String> {
     let s: String = s.chars().map(to_large_kana).collect();
     let s = strip_bracketed_abbr(&s);
     let s = strip_forms(&s);
-    let s = strip_branch(&s);
     let s = drop_punct(&s);
+    let s = EXACT_BRANCHES
+        .iter()
+        .find_map(|b| s.strip_suffix(b).filter(|x| x.chars().count() >= 2))
+        .map(str::to_string)
+        .unwrap_or(s);
     if s.chars().count() >= 2 {
         Some(s)
     } else {
@@ -1688,7 +1711,6 @@ mod tests {
             "カ）テストミドリ",
             "(株)テストミドリ",
             "カブシキガイシャテストミドリ",
-            "テストミドリ ヤマダ タロウ",
             "テストミドリ",
             "株式会社テストミドリ工場",
         ];
@@ -2073,6 +2095,54 @@ mod tests {
             assert!(res.deal_ids.is_empty(), "{payer} → {company}");
             assert_eq!(rep.unpaid.len(), 1, "{payer} → {company}");
         }
+    }
+
+    #[test]
+    fn 社名の一部だけが同じ入金は人に渡す() {
+        // 空白の後ろ（担当者名か、社名の続きか分からない）・社名の一部になる語が違えば「合った」にしない
+        for (payer, company) in [
+            ("テストミドリ ヤマダ タロウ", MIDORI),
+            ("カ）アオゾラ サービス", "株式会社アオゾラ"),
+            ("架空製作所", "株式会社架空"),
+            ("架空事務所", "架空センター"),
+        ] {
+            let recs = vec![rec("1001", company, "", 110_000)];
+            let deps = vec![dep("d1", day(2026, 12, 1), 110_000, payer)];
+            let rep = run(&deps, &recs);
+            let res = &rep.results[0];
+            assert_eq!(res.verdict, Verdict::Review, "{payer} → {company}: {res:?}");
+            assert_eq!(res.candidates.len(), 1, "{payer} → {company}");
+            assert_eq!(rep.unpaid[0].pending_deposit_ids, vec!["d1".to_string()]);
+        }
+    }
+
+    #[test]
+    fn 請求書番号と金額が合えば_同じ会社のほかの請求では迷わない() {
+        let mut a = rec("1001", MIDORI, MIDORI_KANA, 200_000);
+        a.invoice_no = Some("T-90001".to_string());
+        let recs = vec![
+            a,
+            rec("1002", MIDORI, MIDORI_KANA, 100_000),
+            rec("1003", MIDORI, MIDORI_KANA, 100_000),
+        ];
+        let mut d = dep("d1", day(2026, 12, 1), 200_000, "カ）テストミドリ");
+        d.invoice_no = Some("T-90001".to_string());
+        let rep = run(&[d], &recs);
+        assert_eq!(
+            rep.results[0].verdict,
+            Verdict::Matched,
+            "{:?}",
+            rep.results[0]
+        );
+        assert_eq!(rep.results[0].deal_ids, vec!["1001".to_string()]);
+    }
+
+    #[test]
+    fn 出金の行は当たらない入金に数えない() {
+        let recs = vec![rec("1001", MIDORI, MIDORI_KANA, 110_000)];
+        let deps = vec![dep("d1", day(2026, 12, 1), -5_000, "フリカエ")];
+        let rep = run(&deps, &recs);
+        assert!(rep.deposit_state(None).unmatched_deposit_ids.is_empty());
     }
 
     #[test]
