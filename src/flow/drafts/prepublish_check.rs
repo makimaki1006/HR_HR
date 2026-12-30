@@ -275,13 +275,12 @@ fn check(
         out.extend(run(&masked).into_iter().filter(|i| is_expression(i)));
     }
     // 「主婦（夫）限定」のように、言葉そのものは使えても応募できる人を絞る書き方。
-    // 年齢・性別は、もう指摘が出ていれば重ねない
-    let aged = out.iter().any(|i| i.starts_with("年齢・性別の条件"));
-    for (age_or_gender, text) in applicant_limits(text) {
-        if !(age_or_gender && aged) {
-            out.push(text);
-        }
-    }
+    // 年齢の書き方は、もう指摘に出ている言葉だけのものなら重ねない
+    let shown = out
+        .iter()
+        .find_map(|i| i.strip_prefix("年齢・性別の条件: "))
+        .map(str::to_string);
+    out.extend(applicant_limits(text, shown.as_deref()));
     out
 }
 

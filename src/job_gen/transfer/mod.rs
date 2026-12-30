@@ -2000,20 +2000,32 @@ fn about_benefit(line: &str, at: usize) -> bool {
         && !["応募", "募集"].iter().any(|w| rest.contains(w))
 }
 /// 応募できる人を年齢・家族の状況・性別・国籍で絞ると読める書き方 (掲載前の検査が使う。転載案と同じ決まり)。
-/// 1 つめは、年齢か性別の話か
-pub(crate) fn applicant_limits(value: &str) -> Vec<(bool, String)> {
-    let mut out: Vec<(bool, String)> = narrowing_lines(value)
+/// `shown` は、もう年齢・性別の指摘に出した言葉。年齢の書き方は、その言葉だけのものなら重ねない。
+/// 性別は、同じ欄に年齢の指摘があっても必ず出す (指摘に出る言葉は 1 つだけで、「30代」の陰に隠れるため)
+pub(crate) fn applicant_limits(value: &str, shown: Option<&str>) -> Vec<String> {
+    // 出した言葉を文字でない印に置き換えて、それでも残る年齢の書き方だけを見る
+    const SHOWN: &str = "\u{E000}";
+    let shown = shown.filter(|w| !w.is_empty()).unwrap_or(SHOWN);
+    let rest = value.replace(shown, SHOWN);
+    let ages = narrowing_lines(&rest)
         .into_iter()
-        .map(|(what, line)| (what == CALLS_AGE, format!("{what}「{line}」")))
+        .filter(|(what, _)| *what == CALLS_AGE)
+        .map(|(what, line)| (what, line.replace(SHOWN, shown)));
+    let others = narrowing_lines(value)
+        .into_iter()
+        .filter(|(what, _)| *what != CALLS_AGE);
+    let mut out: Vec<String> = ages
+        .chain(others)
+        .map(|(what, line)| format!("{what}「{line}」"))
         .collect();
     if let Some(m) = GENDER.find(value) {
-        out.push((
-            true,
-            format!("応募を性別で限る書き方に読めます。「{}」", m.as_str()),
+        out.push(format!(
+            "応募を性別で限る書き方に読めます。「{}」",
+            m.as_str()
         ));
     }
     if let Some(m) = nationality_limit(value) {
-        out.push((false, format!("応募を国籍で限る書き方に読めます。「{m}」")));
+        out.push(format!("応募を国籍で限る書き方に読めます。「{m}」"));
     }
     out
 }
@@ -2258,6 +2270,18 @@ pub(crate) fn without_allowed(value: &str) -> String {
         regex::Regex::new(r"(?:1\d|2[0-2]|１[０-９]|２[０-２])[歳才](?:以下|まで|未満)")
             .expect("regex")
     });
+    // 「23歳未満の子」は、税の扶養の区切り。手当の名前のほかに養う人の言葉がある区切りでだけ伏せる
+    // (「家族手当：23歳まで」は、応募の年齢かもしれないので残す)。
+    static UNDER_23: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:満)?(?:23|２３)[歳才](?:未満|まで|迄)").expect("regex")
+    });
+    static OF_CHILD: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"[歳才](?:未満|まで|迄)の子(?:$|[^一-龠])").expect("regex")
+    });
+    static KIN_ALLOWANCE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:扶養家族|家族|扶養|子供|子ども|子育て|配偶者)(?:支援)?手当")
+            .expect("regex")
+    });
     static AGE: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"[0-9０-９]{1,2}[歳才](?:以下)?").expect("regex"));
     let value = PAIR.replace_all(value, "＿＿");
@@ -2289,7 +2313,14 @@ pub(crate) fn without_allowed(value: &str) -> String {
                     .into_iter()
                     .map(|part| {
                         if KIN.is_match(part) {
-                            AGE.replace_all(part, |c: &regex::Captures| keep_or_mask(c, kin))
+                            let part = if OF_CHILD.is_match(part)
+                                || KIN.is_match(&KIN_ALLOWANCE.replace_all(part, "手当"))
+                            {
+                                UNDER_23.replace_all(part, "＿＿")
+                            } else {
+                                part.into()
+                            };
+                            AGE.replace_all(&part, |c: &regex::Captures| keep_or_mask(c, kin))
                                 .replace("子供", "＿＿")
                         } else {
                             part.to_owned()
