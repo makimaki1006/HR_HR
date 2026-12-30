@@ -8,9 +8,10 @@
 //! ただし納品管理のパイプラインは架電一覧の対象外 (`crm::queue_pipelines` の表に無い) なので、
 //! **担当を替えただけでは架電一覧には出ない**。そのことは下書きに必ず書く。
 //!
-//! ## 架電禁止・ブロックの理由があれば、案を出さない
-//! この取引か同じ会社のほかの取引に、架電禁止理由 (`bpo_3`) かブロック理由 (`bpo_4`) が入っていれば、
-//! 1 枚も付け替えの案も出さず、理由を 1 行だけ出す。
+//! ## 架電禁止・ブロックなら、案を出さない
+//! この取引か同じ会社のほかの取引が、次のどれか 1 つにでも当たれば、1 枚も付け替えの案も出さず、理由を 1 行だけ出す。
+//! - 架電禁止理由 (`bpo_3`)・ブロック理由 (`bpo_4`)・架電禁止先 (`forbidden_destination_of_call`) に値がある
+//! - 架電禁止のステージにいる (決まりの表の `no_call_stages`。項目が空のままのものが多いので、項目だけでは拾えない)
 //!
 //! ## 担当の書き込みはしない (スイッチは常に off)
 //! 2-2 と同じ ([`super::apo_handover::OWNER_WRITE_REASON`])。案と理由と HubSpot の取引を開くリンクまで。
@@ -27,6 +28,8 @@ use super::switch::Switch;
 use super::*;
 use crate::crm::queue_pipelines::{find_pipeline, StageRule};
 use crate::flow::detect::parse_hubspot_time;
+use crate::flow::rules::NoCallStage;
+use crate::flow::worker::FlowState;
 use crate::hubspot::deep_link::{hubspot_portal_id, record_url};
 use crate::hubspot::types::RecordType;
 use crate::hubspot::HubSpotRecord;
@@ -52,6 +55,7 @@ const DEAL_PROPS: &[&str] = &[
     "bpo_3",
     "bpo_4",
     "bpo_13",
+    "forbidden_destination_of_call",
 ];
 /// 同じ会社のほかの取引から読む項目
 const OTHER_PROPS: &[&str] = &[
@@ -62,6 +66,7 @@ const OTHER_PROPS: &[&str] = &[
     "contract_expiration_date",
     "bpo_3",
     "bpo_4",
+    "forbidden_destination_of_call",
 ];
 /// 読む求人・ほかの取引の件数の上限
 const MAX_LISTINGS: usize = 50;
@@ -69,13 +74,25 @@ const MAX_OTHER_DEALS: usize = 100;
 
 pub struct Winback;
 
-/// 架電禁止・ブロックの理由 (どちらも無ければ None)
-fn blocked_reason(props: &BTreeMap<String, Option<String>>) -> Option<String> {
+/// 架電禁止・ブロックに当たるときの文 (「架電禁止理由（…）が入っている」など)。どれにも当たらなければ None
+fn blocked_reason(
+    props: &BTreeMap<String, Option<String>>,
+    no_call: &[NoCallStage],
+) -> Option<String> {
+    let value = |key: &str| {
+        let v = props.get(key)?.as_deref()?.trim();
+        (!v.is_empty()).then_some(v)
+    };
     [("bpo_3", "架電禁止理由"), ("bpo_4", "ブロック理由")]
         .iter()
-        .find_map(|(key, label)| {
-            let v = props.get(*key)?.as_deref()?.trim();
-            (!v.is_empty()).then(|| format!("{label}（{v}）"))
+        .find_map(|(key, label)| Some(format!("{label}（{}）が入っている", value(key)?)))
+        .or_else(|| {
+            let id = value("dealstage")?;
+            let s = no_call.iter().find(|s| s.stage_id == id)?;
+            Some(format!("架電禁止のステージ（{}）にある", s.stage))
+        })
+        .or_else(|| {
+            value("forbidden_destination_of_call").map(|_| "架電禁止先の印が付いている".into())
         })
 }
 
@@ -123,7 +140,7 @@ async fn read_others(
         return Ok((vec![], false));
     }
     let rows = hs.batch_read("deals", &ids, OTHER_PROPS).await?;
-    // 返らなかった取引に架電禁止の理由が付いているかもしれないので、一部でも欠けたら「読めない」にする
+    // 返らなかった取引に架電禁止のものがあるかもしれないので、一部でも欠けたら「読めない」にする
     if rows.len() < ids.len() {
         return Err(DraftError("同じ会社の取引の一部を読めませんでした".into()));
     }
@@ -162,6 +179,8 @@ impl Drafter for Winback {
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
             let hs = ctx.hubspot()?;
+            let settings = FlowState::global().settings(ctx.audit.as_ref()).await;
+            let no_call = FlowState::effective(&settings).no_call_stages;
             let (deal, assoc) = hs
                 .get_object_with_associations("deals", &task.object_id, DEAL_PROPS, &["companies"])
                 .await?;
@@ -196,14 +215,14 @@ impl Drafter for Winback {
                 at: None,
                 ..Default::default()
             };
-            if let Some(why) = blocked_reason(&deal.properties) {
+            if let Some(why) = blocked_reason(&deal.properties, &no_call) {
                 return Ok(no_proposal(
-                    format!("この取引に{why}が入っているため、再契約の案を出しません"),
+                    format!("この取引は{why}ため、再契約の案を出しません"),
                     source_deal,
                 ));
             }
 
-            // ── 同じ会社のほかの取引 (架電禁止の理由が付いていないかも見る) ──
+            // ── 同じ会社のほかの取引 (架電禁止のものが無いかも見る) ──
             let (companies, _) = assoc.get("companies").cloned().unwrap_or_default();
             let company = companies
                 .iter()
@@ -216,11 +235,11 @@ impl Drafter for Winback {
             if let Ok((rows, _)) = &others {
                 let hit = rows
                     .iter()
-                    .find_map(|r| Some((r, blocked_reason(&r.properties)?)));
+                    .find_map(|r| Some((r, blocked_reason(&r.properties, &no_call)?)));
                 if let Some((r, why)) = hit {
                     return Ok(no_proposal(
                         format!(
-                            "同じ会社の取引「{}」に{why}が入っているため、再契約の案を出しません",
+                            "同じ会社の取引「{}」は{why}ため、再契約の案を出しません",
                             name_of(r)
                         ),
                         source_deal,
@@ -297,14 +316,14 @@ impl Drafter for Winback {
             let others_text = match &others {
                 _ if company.is_none() => {
                     warnings.push(
-                        "取引に会社が付いていないので、同じ会社の取引に架電禁止の理由が無いかは確かめていません"
+                        "取引に会社が付いていないので、同じ会社の取引が架電禁止でないかは確かめていません"
                             .into(),
                     );
                     "取引に会社が付いていないので分かりません".to_string()
                 }
                 Err(_) => {
                     warnings.push(
-                        "同じ会社の取引を読めませんでした。架電禁止の理由が付いた取引が無いか、HubSpot で確かめてください"
+                        "同じ会社の取引を読めませんでした。架電禁止の取引が無いか、HubSpot で確かめてください"
                             .into(),
                     );
                     "読めませんでした".to_string()
@@ -312,7 +331,7 @@ impl Drafter for Winback {
                 Ok((rows, cut)) => {
                     if *cut {
                         warnings.push(format!(
-                            "同じ会社の取引が多すぎて {MAX_OTHER_DEALS} 件までしか見ていません。残りに架電禁止の理由が無いか確かめてください"
+                            "同じ会社の取引が多すぎて {MAX_OTHER_DEALS} 件までしか見ていません。残りに架電禁止の取引が無いか確かめてください"
                         ));
                     }
                     if rows.is_empty() {
@@ -960,6 +979,31 @@ mod tests {
         }
     }
 
+    /// 理由の項目が空でも、架電禁止のステージにいるか、架電禁止先の印があれば案を出さない
+    #[tokio::test]
+    async fn 項目が空でも架電禁止のステージなら再契約の案を出さない() {
+        let stages = crate::flow::rules::FlowConfig::default_rules().no_call_stages;
+        assert_eq!(stages.len(), 5);
+        let marks = stages
+            .iter()
+            .map(|s| ("dealstage", s.stage_id.as_str(), s.stage.as_str()))
+            .chain([("forbidden_destination_of_call", "x", "架電禁止先の印")]);
+        for (key, value, text) in marks {
+            let mut own = base_fake();
+            own.deal[key] = json!(value);
+            let mut other = base_fake();
+            other.other_deals[0]["properties"][key] = json!(value);
+            for (fake, whose) in [(own, "この取引"), (other, "架空取引2002")] {
+                let (hs, _st) = start(fake).await;
+                let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+                assert_eq!(drafts.len(), 1, "{value} {whose}");
+                assert_eq!(drafts[0].title, "再契約の案は出しません");
+                let w = &drafts[0].warnings;
+                assert!(w[0].contains(whose) && w[0].contains(text), "{w:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn 求人が無いのと応募0件を分ける() {
         for (listings, text) in [
@@ -1002,6 +1046,6 @@ mod tests {
         assert!(sheet
             .warnings
             .iter()
-            .any(|w| w.contains("架電禁止の理由が付いた取引が無いか")));
+            .any(|w| w.contains("架電禁止の取引が無いか")));
     }
 }

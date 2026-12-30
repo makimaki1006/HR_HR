@@ -280,6 +280,19 @@ fn 既定の決まりの表は形の検査を通り21行ある() {
 }
 
 #[test]
+fn 前に保存された表に架電禁止のステージが無ければ既定を使い_空にはできない() {
+    let mut v = serde_json::to_value(FlowConfig::default_rules()).unwrap();
+    v.as_object_mut().unwrap().remove("no_call_stages");
+    let mut cfg = FlowConfig::parse(&v.to_string()).unwrap();
+    assert_eq!(
+        cfg.no_call_stages,
+        FlowConfig::default_rules().no_call_stages
+    );
+    cfg.no_call_stages.clear();
+    assert!(cfg.validate().is_err());
+}
+
+#[test]
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
