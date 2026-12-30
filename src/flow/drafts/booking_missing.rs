@@ -189,21 +189,34 @@ impl Drafter for BookingMissing {
                     Err(_) => Err(()),
                 };
             for (row, l) in links {
-                let state = match (l, &pipelines) {
-                    (Ok(ids), Ok(p)) => match ids
-                        .iter()
-                        .find(|id| p.get(*id).is_some_and(|pl| DELIVERY.contains(&pl.as_str())))
-                    {
-                        Some(id) => Link::OtherContract(id.clone()),
-                        None => Link::None,
-                    },
-                    _ => Link::Unknown,
-                };
+                let state = link_state(&l, &pipelines);
                 read.candidates.push(Candidate { row, link: state });
             }
             Ok(assemble(task, &read))
         })
     }
+}
+
+/// 候補の関連 (`ids`) と、関連の先の取引のパイプライン (`pipelines`) から、結び付きを決める。
+/// 納品管理の取引が見つからず、関連の先に読めなかった取引 (`batch_read` が返さなかったもの) が 1 つでもあれば、
+/// 「結び付いていない」とは言わず「確かめられません」にする (別の契約の計上とつなげないため)
+fn link_state(
+    ids: &Result<BTreeSet<String>, ()>,
+    pipelines: &Result<std::collections::BTreeMap<String, String>, ()>,
+) -> Link {
+    let (Ok(ids), Ok(p)) = (ids, pipelines) else {
+        return Link::Unknown;
+    };
+    if let Some(id) = ids
+        .iter()
+        .find(|id| p.get(*id).is_some_and(|pl| DELIVERY.contains(&pl.as_str())))
+    {
+        return Link::OtherContract(id.clone());
+    }
+    if ids.iter().any(|id| !p.contains_key(id)) {
+        return Link::Unknown;
+    }
+    Link::None
 }
 
 /// 取引を読む (空なら呼ばない)。頼んでいない ID の行は捨てる

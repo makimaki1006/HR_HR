@@ -99,18 +99,138 @@ fn 書類は会社名で探し_締結済みの申込書だけにする() {
     assert_eq!(ids("（株）架空"), ["a"]);
     assert!(ids("株式会社別会社").is_empty());
     assert!(ids("").is_empty());
-    // 外した覚書は、題名を注意に並べる
+    // 外した覚書があれば、全部合っても一致にせず人が確かめる (D69)
     let other: Vec<String> = same_company(&docs, "株式会社架空")
         .1
         .iter()
         .map(|d| d.title.clone())
         .collect();
     assert_eq!(other, ["【覚書】株式会社架空御中"]);
-    let mut d = run(FORM, 1_476_000);
-    warn_other(&mut d, &other);
-    assert!(d
+    let (form, deal) = (
+        read_form_text(FORM, &FormLabels::default()),
+        deal(1_476_000),
+    );
+    let mut r = first_check(&form, &deal, &FirstCheckConfig::default());
+    assert_eq!(r.verdict, Verdict::AllMatch);
+    apply_others(&mut r, &Ok(other));
+    assert_eq!(r.verdict, Verdict::NeedsReview);
+    assert!(
+        r.problems.iter().any(|p| p.contains("【覚書】")),
+        "{:?}",
+        r.problems
+    );
+    let d = drafts("https://app.hubspot.com/x", &deal, "t", &form, &r);
+    assert_eq!(d.len(), 1, "進めてよい案を出さない");
+    assert_eq!(d[0].title, "申込書と取引を、人が確かめてください");
+    // ほかの書類を探せなかったときも一致にしない
+    let mut r = first_check(&form, &deal, &FirstCheckConfig::default());
+    apply_others(&mut r, &Err("取引の会社名が空です".into()));
+    assert_eq!(r.verdict, Verdict::NeedsReview);
+    assert!(r.problems.iter().any(|p| p.contains("確かめていません")));
+    // ほかに無ければそのまま
+    let mut r = first_check(&form, &deal, &FirstCheckConfig::default());
+    apply_others(&mut r, &Ok(vec![]));
+    assert_eq!(r.verdict, Verdict::AllMatch);
+}
+
+#[test]
+fn 書類の一覧が途中で空になったら全部は見られていないとする() {
+    assert!(more_pages(0, Some(150), 100).is_err());
+    assert_eq!(more_pages(100, Some(150), 100), Ok(true));
+    assert_eq!(more_pages(50, Some(150), 150), Ok(false));
+    assert_eq!(more_pages(0, Some(0), 0), Ok(false));
+    assert_eq!(more_pages(100, None, 100), Ok(true));
+    assert_eq!(more_pages(40, None, 140), Ok(false));
+}
+
+#[test]
+fn 中身が同じ取引は自分を除いて数える() {
+    let me = deal(1_476_000);
+    let mut other_plan = deal(1_476_000);
+    other_plan.plan = Some("別プラン".into());
+    let mut legal = deal(1_476_000);
+    legal.company = Some("（株）架空".into());
+    let rows = vec![
+        ("1".to_string(), deal(1_476_000)),
+        ("2".to_string(), legal),
+        ("3".to_string(), other_plan),
+        ("4".to_string(), deal(900_000)),
+    ];
+    // 1 は自分。2 は法人格の書き方だけ違う同じ中身。3・4 は別の中身
+    assert_eq!(count_twins("1", &me, &rows), 1);
+    assert_eq!(count_twins("9", &me, &rows), 2);
+}
+
+/// 同じ中身の取引を探す Search の応答 (`rows` は (ID, 金額))
+fn search(rows: &[(&str, &str)]) -> (String, serde_json::Value) {
+    (
+        "/crm/v3/objects/deals/search".into(),
+        json!({"results": rows.iter().map(|(id, amount)| json!({"id": id, "properties": {
+            "company_name": "株式会社架空",
+            "contract_plan": "架空プラン",
+            "sales_amount": amount,
+            "contract_start_date": "2026-08-10",
+            "contract_period": "12",
+            "contract_expiration_date": "2027-08-09",
+        }})).collect::<Vec<_>>()}),
+    )
+}
+
+#[tokio::test]
+async fn 全部合っても同じ中身の取引がほかにあれば一致にしない() {
+    use super::super::meeting_followup::meeting_note::test_support::spawn;
+    let deal = deal(1_476_000);
+    let form = read_form_text(FORM, &FormLabels::default());
+    let check = || first_check(&form, &deal, &FirstCheckConfig::default());
+
+    // 自分だけなら一致のまま
+    let (hs, fake) = spawn(vec![search(&[("1", "1476000")])]).await;
+    let mut r = check();
+    apply_twins(&hs, "1", &deal, &[source::PIPELINE], false, &mut r).await;
+    assert_eq!(r.verdict, Verdict::AllMatch);
+    assert_eq!(fake.calls(), ["/crm/v3/objects/deals/search"]);
+
+    // 同じ中身の別の取引があれば、人が確かめる
+    let (hs, _) = spawn(vec![search(&[("1", "1476000"), ("2", "1476000")])]).await;
+    let mut r = check();
+    apply_twins(&hs, "1", &deal, &[source::PIPELINE], false, &mut r).await;
+    assert_eq!(r.verdict, Verdict::NeedsReview);
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("ほかに 1 件あり、どちらの申込書か決められません")),
+        "{:?}",
+        r.problems
+    );
+
+    // 探せなかったときも一致にしない
+    let (hs, _) = spawn(vec![]).await;
+    let mut r = check();
+    apply_twins(&hs, "1", &deal, &[source::PIPELINE], false, &mut r).await;
+    assert_eq!(r.verdict, Verdict::NeedsReview);
+    assert!(r
+        .problems
         .iter()
-        .all(|d| d.warnings.iter().any(|w| w.contains("【覚書】"))));
+        .any(|p| p.contains("確かめられませんでした")));
+
+    // 一致でなければ探さない
+    let (hs, fake) = spawn(vec![]).await;
+    let mut r = first_check(
+        &read_form_text(FORM, &FormLabels::default()),
+        &self::deal(900_000),
+        &FirstCheckConfig::default(),
+    );
+    apply_twins(
+        &hs,
+        "1",
+        &self::deal(900_000),
+        &[source::PIPELINE],
+        false,
+        &mut r,
+    )
+    .await;
+    assert_eq!(r.verdict, Verdict::Mismatch);
+    assert!(fake.calls().is_empty());
 }
 
 #[test]
