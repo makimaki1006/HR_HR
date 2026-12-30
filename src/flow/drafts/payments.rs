@@ -204,6 +204,9 @@ fn drafts(m: &Matched, dropped: usize) -> Vec<FlowDraft> {
         let mut warnings = n.warnings.clone();
         warnings
             .push("送る前に、口座の入金をもう一度確かめてください。HR_HR からは送りません".into());
+        warnings.push(
+            "ほかの会社の名義でまとめて払われた分は、見分けられないことがあります。グループ会社などの名義の入金も見てください".into(),
+        );
         out.push(FlowDraft {
             id: format!("remind-{}", n.deal_id),
             kind: FlowDraftKind::Mail,
