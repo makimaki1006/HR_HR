@@ -17,7 +17,7 @@ export default function Targets(props: DraftViewProps) {
         {text !== null && (
           <>
             <p>
-              直近 3 か月の月平均と、割った案です。数を直すときは、ファイルか、コピーして貼った表で直してください。この画面からは保存しません。
+              直近 3 か月の月平均と、割った案です。数を直すときは、下のファイルか、コピーして貼った表で直してください。この画面からは保存しません。
             </p>
             <CopyButton text={text} label="表をコピー" />
             <div style={{ overflowX: "auto" }}>
@@ -38,7 +38,7 @@ export default function Targets(props: DraftViewProps) {
                       {row.map((value, j) => (
                         <td
                           key={head[j]}
-                          style={{ whiteSpace: "nowrap", ...(j > 1 ? { textAlign: "right" } : {}) }}
+                          style={{ whiteSpace: "nowrap", ...(/^\d+$/.test(value) ? { textAlign: "right" } : {}) }}
                         >
                           {cell(value)}
                         </td>

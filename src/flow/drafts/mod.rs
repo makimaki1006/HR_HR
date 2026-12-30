@@ -137,7 +137,6 @@ static ALL: &[&dyn Drafter] = &[
 
     // 3-3 目標の案
     &targets::DRAFTER,
-
     // 3-5 掲載前の確認
 
     // 4-1 返った申込書
@@ -154,7 +153,6 @@ static ALL: &[&dyn Drafter] = &[
 
     // 5-4 1on1 の材料
     &one_on_one::DRAFTER,
-
     // 5-5 応募数の見込み
 
     // 5-6 リストの受け取り
