@@ -129,7 +129,25 @@ pub async fn read_owners(
                 } else {
                     name
                 };
-                out.insert(id, OwnerInfo { email, name });
+                let teams = r
+                    .get("teams")
+                    .and_then(Value::as_array)
+                    .map(|ts| {
+                        ts.iter()
+                            .map(|t| text(t, "name"))
+                            .filter(|n| !n.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.insert(
+                    id,
+                    OwnerInfo {
+                        email,
+                        name,
+                        teams,
+                        active: !archived,
+                    },
+                );
             }
             after = page
                 .pointer("/paging/next/after")
@@ -336,28 +354,50 @@ pub fn plan(
         lo_ms = day_start_ms(NaiveDate::from_ymd_opt(2000, 1, 1)?);
         hi_ms = day_end_ms(today);
     }
+    let stage_groups = || {
+        stages_of(rule, pipelines)
+            .into_iter()
+            .map(|s| GroupSpec {
+                extra: vec![f(o.stage_property(), "EQ", s.clone())],
+                time_prop: format!("hs_v2_date_entered_{s}"),
+            })
+            .collect::<Vec<_>>()
+    };
     let searches = match (&source, fallback) {
-        // 始まりが項目 (またはステージに入った時刻が無いときの項目) なら、その項目で窓を切る
-        (_, Some(fb)) | (DateSource::Property { property: fb }, None) => {
+        // ステージに入った時刻 (無ければ項目): ステージごとのまとまりに、項目の窓のまとまりを OR で足す。
+        // 項目 (作成日など) だけで窓を切ると、前に作られて最近ステージに入った記録を読み落とす
+        (DateSource::CurrentStageEntered, Some(fb)) => {
+            let mut groups = stage_groups();
+            if groups.is_empty() {
+                return None;
+            }
+            let mut extra = Vec::new();
+            stage_in(&mut extra);
+            groups.push(GroupSpec {
+                extra,
+                time_prop: fb.clone(),
+            });
+            chunk(base, groups)
+        }
+        // 始まりが項目なら、その項目で窓を切る (無いときの項目があれば、その窓のまとまりも OR で足す)
+        (DateSource::Property { property }, fb) => {
             let mut b = base;
             stage_in(&mut b);
-            chunk(
-                b,
-                vec![GroupSpec {
+            let mut groups = vec![GroupSpec {
+                extra: vec![],
+                time_prop: property.clone(),
+            }];
+            if let Some(fb) = fb.filter(|fb| *fb != property) {
+                groups.push(GroupSpec {
                     extra: vec![],
                     time_prop: fb.clone(),
-                }],
-            )
+                });
+            }
+            chunk(b, groups)
         }
         // ステージに入った時刻: ステージごとのまとまり
         (DateSource::CurrentStageEntered, None) => {
-            let groups = stages_of(rule, pipelines)
-                .into_iter()
-                .map(|s| GroupSpec {
-                    extra: vec![f(o.stage_property(), "EQ", s.clone())],
-                    time_prop: format!("hs_v2_date_entered_{s}"),
-                })
-                .collect::<Vec<_>>();
+            let groups = stage_groups();
             if groups.is_empty() {
                 return None;
             }
@@ -434,6 +474,7 @@ fn record_of(rule: &ResolvedRule, r: &Value) -> Option<FlowRecord> {
         stage: get(o.stage_property()),
         props,
         newer_company_deal: None,
+        weight: None,
     })
 }
 
@@ -573,8 +614,8 @@ pub async fn read_rule(
         if let Err(e) = mark_newer_company_deals(client, &mut out.records, stats).await {
             tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 同じ会社の取引を読めませんでした");
             out.problems.push(format!(
-                "{}（{}）: 同じ会社の新しい取引を確かめられませんでした（確かめずに出しています）",
-                rule.rule.id, rule.rule.label
+                "「{}」: 同じ会社の新しい取引を確かめられませんでした（確かめずに出しています）",
+                rule.rule.label
             ));
         }
     }
@@ -613,6 +654,64 @@ pub async fn count_out_of_range(
         n += total_of(&v);
     }
     Ok(Some(n))
+}
+
+/// 担当者 1 人の件数を Search の total で数える (記録は 1 件だけ読む)。
+/// 返すのは、一番早い始まりの記録に件数を `weight` として載せたもの。0 件なら None
+#[allow(clippy::too_many_arguments)]
+pub async fn count_for_owner(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    pipelines: &Pipelines,
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+    default_lookback: u32,
+    owner_property: &str,
+    owner_id: &str,
+    stats: &mut ReadStats,
+) -> Result<Option<FlowRecord>, HubSpotError> {
+    let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
+        return Ok(None);
+    };
+    let object = rule.rule.object.api_name();
+    let props = rule.properties();
+    let mut n: u64 = 0;
+    let mut first: Option<(i64, FlowRecord)> = None;
+    for sp in &p.searches {
+        for g in &sp.groups {
+            let mut one = SearchPlan {
+                base: sp.base.clone(),
+                groups: vec![g.clone()],
+            };
+            one.base.push(f(owner_property, "EQ", owner_id));
+            let mut b = body(&one, p.lo_ms, p.hi_ms, &props, 1, None);
+            // 一番早い始まりの 1 件を返させる (期限はそこから数える)
+            b["sorts"] = json!([{ "propertyName": g.time_prop, "direction": "ASCENDING" }]);
+            stats.searches += 1;
+            let v = client.search(object, b).await?;
+            n += total_of(&v);
+            let r = v
+                .get("results")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|r| record_of(rule, r));
+            if let Some(r) = r {
+                let t = r
+                    .props
+                    .get(&g.time_prop)
+                    .and_then(|s| parse_hubspot_time(s))
+                    .map(|t| t.timestamp_millis())
+                    .unwrap_or(i64::MAX);
+                if first.as_ref().is_none_or(|(ft, _)| t < *ft) {
+                    first = Some((t, r));
+                }
+            }
+        }
+    }
+    Ok(first.filter(|_| n > 0).map(|(_, mut r)| {
+        r.weight = Some(n.min(u32::MAX as u64) as u32);
+        r
+    }))
 }
 
 /// 解約の取引の会社に、解約 (今のステージに入った時刻) より後に作られた別の取引があるか

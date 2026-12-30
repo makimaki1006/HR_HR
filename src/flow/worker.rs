@@ -8,7 +8,7 @@
 //! - 範囲より前の件数は 6 時間おきに Search の total だけで数え、`problems` に出す
 //! - 単一インスタンス前提 (一覧・「済み」の印の写しはプロセス内)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,9 @@ use tokio::sync::Mutex;
 use super::detect::{detect, jst, sort_tasks, BusinessCalendar, DetectCtx, FlowRecord, OwnerInfo};
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
-use super::rules::{resolve, FlowConfig, Pipelines, ResolvedRule, RuleKind};
+use super::rules::{
+    parse_confirmed_roles, resolve, Aggregate, FlowConfig, Pipelines, ResolvedRule, RuleKind,
+};
 use super::{FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
 use crate::hubspot::HubSpotClient;
@@ -31,6 +33,10 @@ const OWNERS_TTL: Duration = Duration::from_secs(30 * 60);
 const RANGE_TTL: Duration = Duration::from_secs(6 * 3600);
 /// 範囲より前の件数を 1 周に数える決まりの数 (1 周の呼び出しの山を下げるため分ける。仮)
 pub const RANGE_PER_CYCLE: usize = 6;
+/// 1 周の Search の目安の上限。担当ごとの件数 (J04) は、ほかの決まりを読んだ残りの枠だけで数える (仮)
+pub const CYCLE_SEARCH_BUDGET: u32 = 30;
+/// 担当ごとの件数を 1 周に数える人数の上限 (仮)
+pub const OWNER_COUNTS_PER_CYCLE: usize = 10;
 /// 設定を覚える時間
 const SETTINGS_TTL: Duration = Duration::from_secs(60);
 /// 「済み」の印を残す日数 (これより古い印は監査の掃除で消える)
@@ -41,6 +47,8 @@ const FIRST_DELAY: Duration = Duration::from_secs(90);
 const OWNER_MAX_AGE: Duration = Duration::from_secs(90 * 60);
 /// 設定のキー
 pub const SETTINGS_KEY: &str = "config";
+/// 担当の対応表 (3-2) が確かめた役割を入れる鍵 (JSON: 役割名 → メール)
+pub const ROLES_KEY: &str = "roles";
 
 /// `FLOW_ENABLED` が `1` / `true` / `on` / `yes` か
 /// `now` から見た経過時間 (時計が戻ったときは 0)。周回の時刻を引数で受けるので、試験でも同じに動く
@@ -50,7 +58,7 @@ fn age(now: DateTime<FixedOffset>, at: DateTime<FixedOffset>) -> Duration {
 
 pub fn enabled_from(v: Option<&str>) -> bool {
     v.map(|v| v.trim().to_ascii_lowercase())
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"))
+        .is_some_and(|v| v == "1")
 }
 
 /// 担当が決まらないときの出し先。環境変数 `FLOW_FALLBACK_EMAIL` があれば設定より先に使う
@@ -70,6 +78,10 @@ pub struct StoredSettings {
     pub unreadable: bool,
     pub updated_by: String,
     pub updated_at: String,
+    /// 担当の対応表 (3-2) が確かめた役割 (鍵 `roles`)。決まりの表の roles より先に使う
+    pub confirmed_roles: Option<BTreeMap<String, String>>,
+    /// 鍵 `roles` があるが読めなかった (決まりの表の roles を使っている)
+    pub roles_unreadable: bool,
 }
 
 /// 決まり 1 つの最後に読めた記録
@@ -82,6 +94,8 @@ struct RuleRecords {
 }
 
 type Owners = Arc<HashMap<String, OwnerInfo>>;
+/// 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻)
+type OwnerCounts = HashMap<String, (Option<FlowRecord>, DateTime<FixedOffset>)>;
 
 #[derive(Default)]
 struct Inner {
@@ -94,8 +108,12 @@ struct Inner {
     own_records: Option<Vec<FlowRecordValue>>,
     /// 求人ごとの記録が、対象の求人の全部にそろっている取引 (最後に読めたもの)
     complete_listings: HashSet<String>,
+    /// 担当ごとの件数 (決まりID → 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻))
+    owner_counts: HashMap<String, OwnerCounts>,
     /// 決まりの表が変わった (次の周回は全部読み直す)
     dirty: bool,
+    /// 全部の決まりを一度は読めた (それまでは応答の as_of を空にし、「0 件」と読ませない)
+    ever_complete: bool,
 }
 
 /// 今の一覧 (応答に使う)
@@ -126,6 +144,8 @@ pub struct FlowState {
     settings: std::sync::Mutex<Option<(Instant, StoredSettings)>>,
     /// 周回が 2 つ同時に走らない
     cycle: Mutex<()>,
+    /// 「済み」の印を監査 DB から読めた (読めるまで周回ごとに読み直す)
+    marks_loaded: std::sync::atomic::AtomicBool,
 }
 
 impl FlowState {
@@ -133,6 +153,7 @@ impl FlowState {
         Self {
             enabled,
             inner: Mutex::new(Inner::default()),
+            marks_loaded: std::sync::atomic::AtomicBool::new(false),
             snapshot: std::sync::RwLock::new(Snapshot::default()),
             done: std::sync::RwLock::new(HashSet::new()),
             settings: std::sync::Mutex::new(None),
@@ -233,9 +254,18 @@ impl FlowState {
         s
     }
 
-    /// 今使っている決まりの表 (保存された値が無い・読めなければ既定)
-    pub fn effective(s: &StoredSettings) -> FlowConfig {
+    /// 保存された決まりの表 (無い・読めなければ既定)。確かめた役割は重ねない
+    pub fn base_config(s: &StoredSettings) -> FlowConfig {
         s.config.clone().unwrap_or_else(FlowConfig::default_rules)
+    }
+
+    /// 判定に使う決まりの表 (保存された表に、確かめた役割を重ねたもの)
+    pub fn effective(s: &StoredSettings) -> FlowConfig {
+        let mut cfg = Self::base_config(s);
+        for (role, email) in s.confirmed_roles.iter().flatten() {
+            cfg.roles.insert(role.clone(), email.trim().to_string());
+        }
+        cfg
     }
 
     /// 今のパイプライン定義 (保存の前の検査に使う)
@@ -249,7 +279,8 @@ impl FlowState {
     }
 
     /// 「済み」の印を監査 DB から読み直す (起動時に 1 回)
-    pub async fn load_marks(&self, audit: &AuditDb) {
+    /// 「済み」の印を読む。読めたら true (以後は読まない)
+    pub async fn load_marks(&self, audit: &AuditDb) -> bool {
         let audit = audit.clone();
         let since = (chrono::Utc::now() - chrono::Duration::days(MARK_KEEP_DAYS)).to_rfc3339();
         let keys = tokio::task::spawn_blocking(move || {
@@ -271,8 +302,14 @@ impl FlowState {
                 if let Ok(mut d) = self.done.write() {
                     d.extend(keys);
                 }
+                self.marks_loaded
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                true
             }
-            _ => tracing::warn!("flow: 「済み」の印を読めませんでした (次の起動で読み直します)"),
+            _ => {
+                tracing::warn!("flow: 「済み」の印を読めませんでした (次の周回で読み直します)");
+                false
+            }
         }
     }
 
@@ -288,10 +325,27 @@ impl FlowState {
         let mut stats = ReadStats::default();
         let mut problems: Vec<String> = Vec::new();
         let mut failed = false;
+        // 「済み」の印は読めるまで周回ごとに読み直す
+        if let Some(a) = audit {
+            if !self.marks_loaded.load(std::sync::atomic::Ordering::Relaxed)
+                && !self.load_marks(a).await
+            {
+                problems.push(
+                    "「済み」の印をまだ読めていません（前に済みにした行が出ていることがあります）"
+                        .to_string(),
+                );
+            }
+        }
         let settings = self.settings(audit).await;
         if settings.unreadable {
             problems
                 .push("保存された決まりの表が読めないので、既定の決まりを使っています".to_string());
+        }
+        if settings.roles_unreadable {
+            problems.push(
+                "確かめた役割（担当の対応表）が読めないので、決まりの表の役割を使っています"
+                    .to_string(),
+            );
         }
         let cfg = Self::effective(&settings);
         let (hd, hy) = cfg.holiday_set();
@@ -375,9 +429,33 @@ impl FlowState {
         let dirty = std::mem::take(&mut inner.dirty);
         let cadence = Duration::from_secs(cfg.cadence_minutes as u64 * 60);
 
+        // 間隔の長い決まり (60 分おきなど) は、初めて読むときに周回 1 つ分ずつずらし、同じ周回に重ねない
+        let mut phase: HashMap<String, Duration> = HashMap::new();
+        {
+            let mut slow: Vec<&ResolvedRule> = rules
+                .iter()
+                .filter(|r| {
+                    r.rule.kind != RuleKind::Calendar
+                        && r.rule.aggregate != Some(Aggregate::Owner)
+                        && r.rule
+                            .refresh_minutes
+                            .is_some_and(|m| m > cfg.cadence_minutes)
+                })
+                .collect();
+            slow.sort_by(|a, b| a.rule.id.cmp(&b.rule.id));
+            for (i, r) in slow.iter().enumerate() {
+                let every = r.rule.refresh_minutes.unwrap_or(cfg.cadence_minutes) as u64;
+                let steps = (every / cfg.cadence_minutes.max(1) as u64).max(1);
+                let off = (i as u64 % steps) * cfg.cadence_minutes as u64;
+                phase.insert(r.rule.id.clone(), Duration::from_secs(off * 60));
+            }
+        }
+
         // 決まりごとに読み直す
         if let Some(p) = &pipelines {
-            for rule in rules.iter().filter(|r| r.rule.kind != RuleKind::Calendar) {
+            for rule in rules.iter().filter(|r| {
+                r.rule.kind != RuleKind::Calendar && r.rule.aggregate != Some(Aggregate::Owner)
+            }) {
                 let every = rule
                     .rule
                     .refresh_minutes
@@ -395,10 +473,20 @@ impl FlowState {
                 match read::read_rule(client, rule, p, today, &cal, cfg.lookback_days, &mut s).await
                 {
                     Ok(r) => {
+                        // 初めて読んだときだけ、読んだ時刻をずらして覚える (次に読む周回が決まりごとに分かれる)
+                        let at = match (
+                            inner.records.contains_key(&rule.rule.id),
+                            phase.get(&rule.rule.id),
+                        ) {
+                            (false, Some(off)) => {
+                                now - chrono::Duration::from_std(*off).unwrap_or_default()
+                            }
+                            _ => now,
+                        };
                         inner.records.insert(
                             rule.rule.id.clone(),
                             RuleRecords {
-                                at: now,
+                                at,
                                 records: Arc::new(r.records),
                                 truncated: r.truncated,
                                 problems: r.problems,
@@ -410,12 +498,12 @@ impl FlowState {
                         tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 決まりの読み取りに失敗しました");
                         problems.push(match inner.records.get(&rule.rule.id) {
                             Some(_) => format!(
-                                "{}（{}）: HubSpot を読めなかったので、前に読めた結果を出しています",
-                                rule.rule.id, rule.rule.label
+                                "「{}」: HubSpot を読めなかったので、前に読めた結果を出しています",
+                                rule.rule.label
                             ),
                             None => format!(
-                                "{}（{}）: HubSpot を読めず、まだ一度も判定できていません",
-                                rule.rule.id, rule.rule.label
+                                "「{}」: HubSpot を読めず、まだ一度も判定できていません",
+                                rule.rule.label
                             ),
                         });
                     }
@@ -522,6 +610,100 @@ impl FlowState {
             }
         }
 
+        // 担当ごとの件数 (J04)。記録を全部読むと多すぎるので、担当者 1 人ずつ Search の total で数える。
+        // 1 周の Search が目安の上限を超えないよう、ほかの決まりを読んだ残りの枠だけ数え、続きは次の周回で数える
+        if let Some(p) = &pipelines {
+            if dirty {
+                inner.owner_counts.clear();
+            }
+            for rule in rules
+                .iter()
+                .filter(|r| r.rule.aggregate == Some(Aggregate::Owner))
+            {
+                let Some(prop) = rule.rule.aggregate_owner_property().map(str::to_string) else {
+                    continue;
+                };
+                let every = rule
+                    .rule
+                    .refresh_minutes
+                    .map(|m| Duration::from_secs(m as u64 * 60))
+                    .unwrap_or(cadence);
+                let mut active: Vec<String> = owners
+                    .iter()
+                    .filter(|(_, o)| o.active)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                active.sort();
+                let mut counts = inner.owner_counts.remove(&rule.rule.id).unwrap_or_default();
+                counts.retain(|id, _| active.contains(id));
+                let mut todo: Vec<(Option<DateTime<FixedOffset>>, String)> = active
+                    .iter()
+                    .map(|id| (counts.get(id).map(|(_, at)| *at), id.clone()))
+                    .filter(|(at, _)| {
+                        at.is_none_or(|at| age(now, at) + Duration::from_secs(30) >= every)
+                    })
+                    .collect();
+                // まだ数えていない人を先に、次に数えたのが古い人
+                todo.sort();
+                let room = CYCLE_SEARCH_BUDGET.saturating_sub(stats.searches) as usize;
+                let mut count_failed = false;
+                for (_, id) in todo.into_iter().take(room.min(OWNER_COUNTS_PER_CYCLE)) {
+                    let mut s = ReadStats::default();
+                    let r = read::count_for_owner(
+                        client,
+                        rule,
+                        p,
+                        today,
+                        &cal,
+                        cfg.lookback_days,
+                        &prop,
+                        &id,
+                        &mut s,
+                    )
+                    .await;
+                    stats.add(s);
+                    match r {
+                        Ok(r) => {
+                            counts.insert(id, (r, now));
+                        }
+                        Err(e) => {
+                            tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 担当ごとの件数を数えられませんでした");
+                            failed = true;
+                            count_failed = true;
+                            break;
+                        }
+                    }
+                }
+                let mut rp = Vec::new();
+                if count_failed {
+                    rp.push(format!(
+                        "「{}」: HubSpot を読めなかったので、前に数えた件数を出しています",
+                        rule.rule.label
+                    ));
+                }
+                let missing = active.iter().filter(|id| !counts.contains_key(*id)).count();
+                if missing > 0 {
+                    rp.push(format!(
+                        "「{}」: 担当者 {} 人のうち {missing} 人はまだ数えていません（次の周回から順に数えます）",
+                        rule.rule.label,
+                        active.len()
+                    ));
+                }
+                let records: Vec<FlowRecord> =
+                    counts.values().filter_map(|(r, _)| r.clone()).collect();
+                inner.owner_counts.insert(rule.rule.id.clone(), counts);
+                inner.records.insert(
+                    rule.rule.id.clone(),
+                    RuleRecords {
+                        at: now,
+                        records: Arc::new(records),
+                        truncated: false,
+                        problems: rp,
+                    },
+                );
+            }
+        }
+
         // 判定 (全部の決まりを、最後に読めた記録で)
         let done = self.done_set();
         let empty = Arc::new(Vec::new());
@@ -555,15 +737,32 @@ impl FlowState {
                 );
                 if old_records {
                     problems.push(format!(
-                        "{}（{}）: HR_HR 側の記録を読めなかったので、前に読めた記録で出しています",
-                        rule.rule.id, rule.rule.label
+                        "「{}」: HR_HR 側の記録を読めなかったので、前に読めた記録で出しています",
+                        rule.rule.label
                     ));
                 }
             }
             if rule.rule.kind != RuleKind::Calendar && rec.is_none() {
                 continue;
             }
-            let out = detect(rule, &records, &ctx);
+            let mut out = detect(rule, &records, &ctx);
+            // 担当ごとの件数は 1 日 1 回なので、いつ数えた件数かを添える
+            if rule.rule.aggregate == Some(Aggregate::Owner) {
+                if let Some(counts) = inner.owner_counts.get(&rule.rule.id) {
+                    let prefix = format!("{}:owner:", rule.rule.id);
+                    for t in &mut out.tasks {
+                        let at = t
+                            .key
+                            .strip_prefix(&prefix)
+                            .and_then(|id| counts.get(id))
+                            .map(|(_, at)| *at);
+                        if let Some(at) = at {
+                            t.title =
+                                format!("{}（{}時点の件数）", t.title, at.format("%m/%d %H:%M"));
+                        }
+                    }
+                }
+            }
             if rec.is_some_and(|r| age(now, r.at) < OWNER_MAX_AGE) {
                 let by_id: HashMap<&str, &str> = records
                     .iter()
@@ -587,15 +786,15 @@ impl FlowState {
                 problems.extend(r.problems.iter().cloned());
                 if r.truncated {
                     problems.push(format!(
-                        "{}（{}）: 件数が多く、読み取りの上限で途中までしか数えていません",
-                        rule.rule.id, rule.rule.label
+                        "「{}」: 件数が多く、読み取りの上限で途中までしか数えていません",
+                        rule.rule.label
                     ));
                 }
             }
             if out.missing_start > 0 {
                 problems.push(format!(
-                    "{}（{}）: 始まりの日時が読めない取引が {} 件あります（やることには出していません）",
-                    rule.rule.id, rule.rule.label, out.missing_start
+                    "「{}」: 始まりの日時が読めない取引が {} 件あります（やることには出していません）",
+                    rule.rule.label, out.missing_start
                 ));
             }
         }
@@ -603,21 +802,29 @@ impl FlowState {
             if let Some((n, at)) = inner.range.get(&rule.rule.id).filter(|(n, _)| *n > 0) {
                 let days = rule.rule.lookback_days.unwrap_or(cfg.lookback_days);
                 problems.push(format!(
-                    "{}（{}）: {days} 日より前から止まっている取引が {n} 件あります（やることには出していません。{}時点、目安）",
-                    rule.rule.id,
+                    "「{}」: {days} 日より前から止まっている取引が {n} 件あります（やることには出していません。{}時点、目安）",
                     rule.rule.label,
                     at.format("%m/%d %H:%M")
                 ));
             }
         }
         sort_tasks(&mut tasks);
+        // 定義・担当者と、記録を読む決まり全部を一度は読めたか (担当ごとの件数は数え終わりを待たない)
+        let complete = pipelines.is_some()
+            && inner.owners.is_some()
+            && rules
+                .iter()
+                .filter(|r| r.rule.kind != RuleKind::Calendar)
+                .all(|r| inner.records.contains_key(&r.rule.id));
+        inner.ever_complete |= complete;
+        let ever_complete = inner.ever_complete;
         let owner_emails = owners
             .iter()
             .map(|(id, o)| (id.clone(), o.email.to_ascii_lowercase()))
             .collect();
         drop(inner);
         let snap = Snapshot {
-            as_of: Some(now),
+            as_of: ever_complete.then_some(now),
             failed,
             problems,
             tasks,
@@ -653,13 +860,8 @@ impl FlowState {
                     || (now - at).num_seconds() > 2 * snap.cadence_minutes.max(1) as i64 * 60
             }
         };
-        let mut problems = snap.problems.clone();
-        if snap.as_of.is_none() {
-            problems.insert(
-                0,
-                "まだ 1 回も確かめていません。数分後に開き直してください".into(),
-            );
-        }
+        // as_of が空 (全部の決まりをまだ一度も読めていない) のときの案内は画面が出す
+        let problems = snap.problems.clone();
         FlowTasksResponse {
             as_of: snap
                 .as_of
@@ -679,47 +881,63 @@ impl FlowState {
 }
 
 /// 範囲より前の件数を数える決まりか (取り込みの集計と、元の日が過ぎたら消える決まりは数えない)
-fn counts_out_of_range(rule: &ResolvedRule) -> bool {
-    use super::rules::{Aggregate, Condition, DateSource};
+pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
+    use super::rules::{Aggregate, Condition};
     if rule.rule.kind == RuleKind::Calendar
         || rule.rule.aggregate == Some(Aggregate::ImportName)
-        || rule.record_dated()
+        || rule.uses_records()
     {
         return false;
     }
-    let base = match &rule.rule.date {
-        Some(DateSource::Property { property }) => Some(property.as_str()),
-        _ => None,
-    };
-    !rule.rule.conditions.iter().any(
-        |c| matches!(c, Condition::DateNotPassed { property } if Some(property.as_str()) == base),
-    )
+    // 範囲より前の件数は Search の total で数えるので、Search に入れられる条件 (空・値) だけの決まりに限る。
+    // ほかの条件 (始まりより後の架電・同じ会社の新しい取引・2 つの項目が同じ・チーム・日付) を持つ決まりは、
+    // 消えるはずの取引まで「止まっている」に数えてしまうので数えない
+    rule.rule.conditions.iter().all(|c| {
+        matches!(
+            c,
+            Condition::Empty { .. }
+                | Condition::NotEmpty { .. }
+                | Condition::Eq { .. }
+                | Condition::In { .. }
+        )
+    })
 }
 
 fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
     let rows = audit
         .turso()
         .query(
-            "SELECT value, updated_by, updated_at FROM flow_settings WHERE key = ?1",
-            &[&SETTINGS_KEY],
+            "SELECT key, value, updated_by, updated_at FROM flow_settings WHERE key IN (?1, ?2)",
+            &[&SETTINGS_KEY, &ROLES_KEY],
         )
         .ok()?;
-    let Some(row) = rows.into_iter().next() else {
-        return Some(StoredSettings::default());
-    };
-    let s = |k: &str| {
-        row.get(k)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
-    let parsed = FlowConfig::parse(&s("value"));
-    Some(StoredSettings {
-        unreadable: parsed.is_err(),
-        config: parsed.ok(),
-        updated_by: s("updated_by"),
-        updated_at: s("updated_at"),
-    })
+    let mut out = StoredSettings::default();
+    for row in rows {
+        let s = |k: &str| {
+            row.get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        match s("key").as_str() {
+            SETTINGS_KEY => {
+                let parsed = FlowConfig::parse(&s("value"));
+                out.unreadable = parsed.is_err();
+                out.config = parsed.ok();
+                out.updated_by = s("updated_by");
+                out.updated_at = s("updated_at");
+            }
+            ROLES_KEY => match parse_confirmed_roles(&s("value")) {
+                Ok(m) => out.confirmed_roles = Some(m),
+                Err(e) => {
+                    tracing::warn!(reason = %e, "flow: 確かめた役割を読めませんでした");
+                    out.roles_unreadable = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    Some(out)
 }
 
 /// 設定を保存する (管理者だけ。書き込みはこのときだけ)
@@ -740,6 +958,7 @@ pub fn save_settings(
         unreadable: false,
         updated_by: by.to_string(),
         updated_at: at,
+        ..Default::default()
     })
 }
 
@@ -772,9 +991,6 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
     tracing::info!("流れの見張り役: 有効");
     tokio::spawn(async move {
         tokio::time::sleep(FIRST_DELAY).await;
-        if let Some(audit) = state.audit.as_ref() {
-            flow.load_marks(audit).await;
-        }
         loop {
             let started = Instant::now();
             let now = chrono::Utc::now().with_timezone(&jst());

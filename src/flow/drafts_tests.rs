@@ -884,6 +884,7 @@ fn 記録を日付の元にした決まりが始まり_記録とステージで�
                 .into_iter()
                 .collect(),
             newer_company_deal: None,
+            weight: None,
         }];
         let own: Vec<FlowRecordValue> = date
             .map(|d| FlowRecordValue {
@@ -1470,6 +1471,7 @@ fn 求人ごとの確認は対象の全部にそろったときだけ取引に�
         stage: String::new(),
         props: Default::default(),
         newer_company_deal: None,
+        weight: None,
     }];
     records::attach(&mut recs, &own, &Default::default());
     assert_eq!(recs[0].prop("record:prepublish_ok"), None);
