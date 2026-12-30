@@ -185,11 +185,11 @@ fn searches(st: &Shared) -> usize {
 /// 役割の対応を入れた設定で周回する状態
 async fn flow_with_config() -> Arc<FlowState> {
     let flow = Arc::new(FlowState::new(true));
-    // HR_HR 側の記録を使う決まり (J17b・J20b) は監査 DB の無いこの試験では判定できないので止める
+    // HR_HR 側の記録を使う決まり (J07・J17b・J20b) は監査 DB の無いこの試験では判定できないので止める
     // (記録を使う決まりは「周回はhr_hr側の記録を日付の元に使い…」の試験で見る)
     let mut cfg = config();
     for r in &mut cfg.rules {
-        if matches!(r.id.as_str(), "J17b" | "J20b") {
+        if matches!(r.id.as_str(), "J07" | "J17b" | "J20b") {
             r.enabled = false;
         }
     }

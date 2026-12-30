@@ -56,7 +56,9 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J06b: "apo", // FS に渡った BPO のアポ → 会議と案内を用意する
   J07: "apo", // アポ日確定 → 商談の前日の確認
   J08: "meeting", // 商談の翌営業日、まだアポ日確定のまま
+  J08c: "meeting", // ヨミの商談が止まっている（毎週月曜から）
   J09: "meeting", // 商談日が来た → BPO の取引を実施処理・未実施処理へ
+  J09b: "meeting", // 商談が実施できなかった → 取り直すか、次回架電日を入れる
   J10: "order", // 商談 → A ヨミ（申込書を送る）
   J12: "order", // A ヨミ → 申込書を作って送る
   J13: "order", // 申込書が返る → 成約
@@ -80,6 +82,8 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J22d: "operation", // 定期 MTG の予定日の 2 営業日前
   J23: "renewal", // 満了 90 日前 → 継続の情報
   J24: "renewal", // 満了 60 日前 → 継続 MTG
+  J24b: "renewal", // 継続のヨミのまま満了 → 続けるか終わるかを決める
+  J24c: "renewal", // 継続済 → 次の契約の取引を作る
   J25: "recontract", // 解約 → 3 か月 → FS の架電リストへ戻す
 };
 

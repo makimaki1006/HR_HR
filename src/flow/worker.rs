@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, FixedOffset};
 use tokio::sync::Mutex;
 
-use super::detect::{detect, jst, sort_tasks, BusinessCalendar, DetectCtx, FlowRecord, OwnerInfo};
+use super::detect::{
+    detect, jst, sort_tasks, BusinessCalendar, CompanyDeal, DetectCtx, FlowRecord, OwnerInfo,
+};
 use super::external::{self, ExternalPromise, PhoneRead, PromiseRead};
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
@@ -31,6 +33,8 @@ use crate::hubspot::HubSpotClient;
 const PIPELINES_TTL: Duration = Duration::from_secs(6 * 3600);
 /// 担当者の一覧を読み直す間隔 (仮)
 const OWNERS_TTL: Duration = Duration::from_secs(30 * 60);
+/// 同じ会社の取引を読み直すまでの時間 (キャンセルが見えるまでの遅れ)
+const COMPANY_DEALS_TTL: Duration = Duration::from_secs(3600);
 /// 範囲より前の件数を数え直す間隔
 const RANGE_TTL: Duration = Duration::from_secs(6 * 3600);
 /// 範囲より前の件数を 1 周に数える決まりの数 (1 周の呼び出しの山を下げるため分ける。仮)
@@ -156,6 +160,8 @@ struct Inner {
     own_records: Option<Vec<FlowRecordValue>>,
     /// 求人ごとの記録が、対象の求人の全部にそろっている取引 (最後に読めたもの)
     complete_listings: HashSet<String>,
+    /// 同じ会社のほかの取引 (取引ID → 一覧)。キャンセル・次の契約を見る決まりが使う
+    company_deals: HashMap<String, (Arc<Vec<CompanyDeal>>, DateTime<FixedOffset>)>,
     /// 担当ごとの件数 (決まりID → 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻))
     owner_counts: HashMap<String, OwnerCounts>,
     /// 決まりの表が変わった (次の周回は全部読み直す)
@@ -886,6 +892,45 @@ impl FlowState {
             }
         }
 
+        // 同じ会社の取引 (キャンセル・次の契約を見る決まりが、今読んでいる取引の分だけ)。
+        // 決まりをまたいで 1 回にまとめ、COMPANY_DEALS_TTL おきに読み直す (Search は使わない)
+        if rules.iter().any(|r| r.uses_company_deals()) {
+            let mut ids: Vec<String> = rules
+                .iter()
+                .filter(|r| r.uses_company_deals())
+                .filter_map(|r| inner.records.get(&r.rule.id))
+                .flat_map(|r| r.records.iter().map(|x| x.id.clone()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            inner
+                .company_deals
+                .retain(|id, _| ids.binary_search(id).is_ok());
+            ids.retain(|id| {
+                inner
+                    .company_deals
+                    .get(id)
+                    .is_none_or(|(_, at)| age(now, *at) >= COMPANY_DEALS_TTL)
+            });
+            if !ids.is_empty() {
+                let mut s = ReadStats::default();
+                match read::company_deals(client, &ids, &mut s).await {
+                    Ok(v) => inner
+                        .company_deals
+                        .extend(v.into_iter().map(|(id, d)| (id, (d, now)))),
+                    Err(e) => {
+                        failed = true;
+                        tracing::warn!(
+                            error_kind = e.error_kind(),
+                            "flow: 同じ会社の取引を読めませんでした"
+                        );
+                        problems.push("同じ会社の取引を読めなかったので、キャンセルと次の契約は前の結果か、確かめずに出しています".to_string());
+                    }
+                }
+                stats.add(s);
+            }
+        }
+
         // 担当ごとの件数 (J04)。記録を全部読むと多すぎるので、担当者 1 人ずつ Search の total で数える。
         // 1 周の Search が目安の上限を超えないよう、ほかの決まりを読んだ残りの枠だけ数え、続きは次の周回で数える
         if let Some(p) = &pipelines {
@@ -1031,6 +1076,11 @@ impl FlowState {
                         "「{}」: HR_HR 側の記録を読めなかったので、前に読めた記録で出しています",
                         rule.rule.label
                     ));
+                }
+            }
+            if rule.uses_company_deals() {
+                for r in Arc::make_mut(&mut records) {
+                    r.company_deals = inner.company_deals.get(&r.id).map(|(d, _)| d.clone());
                 }
             }
             if rule.rule.kind != RuleKind::Calendar && rec.is_none() {
@@ -1287,6 +1337,8 @@ pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
                 | Condition::NotEmpty { .. }
                 | Condition::Eq { .. }
                 | Condition::In { .. }
+                // キャンセルになった契約は年に数件なので、混じっても目安の数を変えない
+                | Condition::ContractNotCancelled { .. }
         )
     })
 }

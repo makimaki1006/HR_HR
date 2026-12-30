@@ -181,8 +181,20 @@ pub struct FlowRecord {
     pub props: BTreeMap<String, String>,
     /// `NoNewerCompanyDeal` の答え。読み取り側が調べられなかったら None (条件は成り立つとみなす)
     pub newer_company_deal: Option<bool>,
+    /// 同じ会社のほかの取引。読み取り側が調べられなかったら None (それを見る条件は成り立つとみなす)
+    pub company_deals: Option<std::sync::Arc<Vec<CompanyDeal>>>,
     /// 集計の決まりで、この 1 件が何件ぶんか (担当ごとの件数を Search の total で数えたとき)。None は 1 件
     pub weight: Option<u32>,
+}
+
+/// 同じ会社のほかの取引 1 件
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompanyDeal {
+    pub id: String,
+    pub pipeline: String,
+    pub stage: String,
+    pub created_ms: i64,
+    pub contract_start: Option<NaiveDate>,
 }
 
 impl FlowRecord {
@@ -341,6 +353,9 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         // 時刻による条件は始まりが決まってから見る
         Condition::DateNotPassed { .. }
         | Condition::NotAfterStart { .. }
+        | Condition::NotSameDay { .. }
+        | Condition::ContractNotCancelled { .. }
+        | Condition::NoNextContract { .. }
         | Condition::NoNewerCompanyDeal => true,
     }
 }
@@ -375,7 +390,54 @@ fn time_conditions_hold(
                 })
         }
         Condition::NoNewerCompanyDeal => r.newer_company_deal != Some(true),
+        Condition::NotSameDay { property, other } => {
+            let day = |p: &str| {
+                r.prop(p)
+                    .and_then(parse_hubspot_time)
+                    .map(|t| t.date_naive())
+            };
+            day(property).is_none_or(|d| day(other) != Some(d))
+        }
+        Condition::ContractNotCancelled {
+            pipeline,
+            stage_ids,
+        } => !cancelled(r, pipeline, stage_ids),
+        Condition::NoNextContract {
+            pipelines,
+            not_stage_ids,
+        } => !has_next_contract(r, pipelines, not_stage_ids),
         _ => true,
+    })
+}
+
+fn contract_start(r: &FlowRecord) -> Option<NaiveDate> {
+    r.prop(super::rules::CONTRACT_START)
+        .and_then(parse_hubspot_time)
+        .map(|t| t.date_naive())
+}
+
+/// 同じ会社・同じ契約開始日の計上の取引のうち、一番新しいものがキャンセルか
+/// (計上を直すために一度キャンセルして作り直した契約は、キャンセルとみなさない)
+fn cancelled(r: &FlowRecord, pipeline: &str, stage_ids: &[String]) -> bool {
+    let (Some(deals), Some(start)) = (&r.company_deals, contract_start(r)) else {
+        return false;
+    };
+    deals
+        .iter()
+        .filter(|d| d.pipeline == pipeline && d.contract_start == Some(start))
+        .max_by_key(|d| (d.created_ms, d.id.parse::<u64>().unwrap_or(0)))
+        .is_some_and(|d| stage_ids.contains(&d.stage))
+}
+
+/// 同じ会社に、この契約より後に始まる取引があるか
+fn has_next_contract(r: &FlowRecord, pipelines: &[String], not_stage_ids: &[String]) -> bool {
+    let (Some(deals), Some(start)) = (&r.company_deals, contract_start(r)) else {
+        return false;
+    };
+    deals.iter().any(|d| {
+        pipelines.contains(&d.pipeline)
+            && !not_stage_ids.contains(&d.stage)
+            && d.contract_start.is_some_and(|s| s > start)
     })
 }
 
@@ -425,14 +487,44 @@ pub fn read_date(src: &DateSource, r: &FlowRecord) -> Option<DateTime<FixedOffse
     match src {
         DateSource::Property { property } => r.prop(property).and_then(parse_hubspot_time),
         DateSource::CurrentStageEntered => current_stage_entered(r),
+        DateSource::NextAction {
+            next,
+            idle,
+            idle_days,
+        } => {
+            let entered = current_stage_entered(r)?;
+            let last = |props: &[String]| {
+                props
+                    .iter()
+                    .filter_map(|p| r.prop(p).and_then(parse_hubspot_time))
+                    .max()
+            };
+            // 今のステージに入る前の日が残っているだけのものは、予定とみなさない
+            if let Some(n) = last(next).filter(|n| n.date_naive() >= entered.date_naive()) {
+                return Some(midnight(n.date_naive()));
+            }
+            let moved = last(idle).map_or(entered, |i| i.max(entered));
+            Some(midnight(
+                moved.date_naive() + Duration::days(i64::from(*idle_days)),
+            ))
+        }
     }
 }
 
 /// 出す日 (始まり + 「この営業日を過ぎてから」)
 fn visible_from(rule: &ResolvedRule, start: NaiveDate, ctx: &DetectCtx) -> NaiveDate {
-    match rule.rule.show_after_business_days {
+    let day = match rule.rule.show_after_business_days {
         0 => start,
         n => ctx.cal.add(start, n),
+    };
+    // 毎週の曜日から出す決まりは、次のその曜日 (休みならその後の営業日) まで待つ
+    match rule.rule.show_on.as_deref().and_then(parse_weekday) {
+        Some(w) => {
+            let wait = w.num_days_from_monday() + 7 - day.weekday().num_days_from_monday();
+            ctx.cal
+                .on_or_after(day + Duration::days(i64::from(wait % 7)))
+        }
+        None => day,
     }
 }
 
