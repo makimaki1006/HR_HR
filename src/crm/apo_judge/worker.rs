@@ -16,10 +16,10 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
-use super::judge::{judge_apo, ApoJudgement};
+use super::judge::{included_turns, judge_apo, ApoJudgement, FailKind, JudgeFailure};
 use super::{ApoJudgeConfig, PROP_CALL_ID, PROP_GRADE, PROP_JUDGED_AT, PROP_REASON, PROP_SCORE};
 use crate::crm::caller_metrics::flt;
-use crate::crm::talk_review::judge::{Completer, JudgeError, MiniMaxJudge};
+use crate::crm::talk_review::judge::{Completer, MiniMaxJudge};
 use crate::crm::talk_review::transcript::{extract_call_log_id, has_both_sides};
 use crate::crm::talk_review::types::TalkTurn;
 use crate::crm::talk_review::worker::GONE_AFTER;
@@ -37,8 +37,38 @@ pub const BEFORE_MS: i64 = crate::crm::talk_review::apo_call::BEFORE_MS;
 pub const START_AFTER: chrono::Duration = chrono::Duration::minutes(30);
 /// 電話の候補を見る件数 (新しい順)
 const MAX_CANDIDATES: usize = 3;
-/// 判定が続けて失敗したら諦める回数
+/// 答えの形が崩れて判定できなかったのが続いたら諦める回数
 const MAX_JUDGE_FAILURES: u32 = 3;
+/// 接続の失敗で判定できなかったのがこの回数になったら諦める (間隔は `retry_after`)。
+/// 枠切れは取引ごとに数えない (全部の判定を休むだけ。取引は Search の範囲から外れるまで待つ)
+pub const MAX_TRANSIENT_FAILURES: u32 = 12;
+/// 1 周の中で接続の失敗がこの回数続いたら、その周回を打ち切る。
+/// 応答が無いと 1 取引で最大約 15 分 (`complete_json` の 300 秒 × 3 回) かかる。
+/// 1 回はその取引だけの失敗 (長い文字起こしで時間切れなど) のことがあるので次の取引へ進むが、
+/// 別の取引で 2 回続けば MiniMax 側が止まっているとみなし、それ以上待たずに次の周回 (5 分後) に回す
+pub const MAX_CONNECTION_FAILURES_PER_CYCLE: u32 = 2;
+/// MiniMax の枠切れのとき、全部の判定を休む時間 (続けて枠切れなら倍々、`QUOTA_PAUSE_MAX` まで)
+pub const QUOTA_PAUSE: chrono::Duration = chrono::Duration::minutes(30);
+pub const QUOTA_PAUSE_MAX: chrono::Duration = chrono::Duration::hours(2);
+
+/// 接続の失敗で判定できなかった取引を、次にやり直すまでの間 (n 回目の失敗のあと)。15・30・60 分、以降 2 時間
+pub fn retry_after(n: u32) -> chrono::Duration {
+    chrono::Duration::minutes(match n {
+        0 | 1 => 15,
+        2 => 30,
+        3 => 60,
+        _ => 120,
+    })
+}
+
+/// 続けて n 回目の枠切れのあとに休む時間。30 分・60 分、以降 2 時間
+pub fn quota_pause(streak: u32) -> chrono::Duration {
+    let mut d = QUOTA_PAUSE;
+    for _ in 1..streak {
+        d = (d * 2).min(QUOTA_PAUSE_MAX);
+    }
+    d
+}
 /// 待ちになった取引を次に読み直すまでの間 (待ちの取引を周回のたびに読み直さない)
 pub const RECHECK_AFTER: chrono::Duration = chrono::Duration::minutes(15);
 /// 1 周に電話を読む取引の数の上限は、判定する数 (`APO_JUDGE_MAX_PER_CYCLE`) のこの倍
@@ -355,8 +385,8 @@ pub enum Outcome {
     Verdict(Verdict),
     /// 次の周回でやり直す (理由の短い記号)
     Wait(&'static str),
-    /// 判定が失敗した (回数は呼び出し側が数える)
-    JudgeError,
+    /// 判定できなかった (2 票そろわなかった。回数・間隔は呼び出し側が決める)
+    JudgeError(JudgeFailure),
 }
 
 enum Fetched {
@@ -451,6 +481,14 @@ pub async fn process_deal<H: ApoHubSpot, Z: TranscriptSource, C: Completer>(
     let Some((call, turns)) = found else {
         return Outcome::Verdict(Verdict::NoTranscript("transcript_unavailable"));
     };
+    // 渡す範囲 (前から `MAX_TRANSCRIPT_CHARS` 字) に先方の発言が無いときは判定しない
+    // (最初の発言 1 つが長すぎるなど。営業の発言だけで判定すると、条件が全部「ない」になる)
+    if !included_turns(&turns)
+        .iter()
+        .any(|t| t.speaker == "customer")
+    {
+        return Outcome::Verdict(Verdict::NoTranscript("transcript_too_long"));
+    }
     match judge_apo(judge, &turns).await {
         Ok(j) => Outcome::Verdict(Verdict::Scored {
             j,
@@ -459,7 +497,7 @@ pub async fn process_deal<H: ApoHubSpot, Z: TranscriptSource, C: Completer>(
             turns: turns.len(),
             chars: turns.iter().map(|t| t.text.chars().count()).sum(),
         }),
-        Err(JudgeError::Transient(_) | JudgeError::NotConfigured) => Outcome::JudgeError,
+        Err(f) => Outcome::JudgeError(f),
     }
 }
 
@@ -468,6 +506,9 @@ fn no_transcript_text(why: &str) -> &'static str {
         "no_contact" => "取引に関連する担当者が見つかりませんでした",
         "no_call" => "アポ日確定より前の発信の記録が見つかりませんでした",
         "transcript_unavailable" => "発信の録音・文字起こしを取得できませんでした",
+        "transcript_too_long" => {
+            "文字起こしの最初の発言が長すぎて、先方の発言を判定に渡せませんでした"
+        }
         _ => "文字起こしを取得できませんでした",
     }
 }
@@ -516,6 +557,14 @@ pub struct DryRunDetail {
     pub layers: Option<String>,
     pub turns: Option<u64>,
     pub chars: Option<u64>,
+    /// 票の割れ方 (例 `budget:2/3 timing:0/3 ...`)
+    pub votes: Option<String>,
+    /// 失敗した回の種類 (例 `shape:1`。無ければ空)
+    pub vote_failures: Option<String>,
+    /// 根拠の発言番号が合わず「ない」と数え直した数
+    pub evidence_dropped: Option<u64>,
+    /// MiniMax を呼んだ回数
+    pub minimax_calls: Option<u64>,
 }
 
 pub fn dry_run_detail(v: &Verdict, entered_ms: i64) -> DryRunDetail {
@@ -541,6 +590,10 @@ pub fn dry_run_detail(v: &Verdict, entered_ms: i64) -> DryRunDetail {
         layers: Some(j.excluded_keys.join(",")),
         turns: Some(*turns as u64),
         chars: Some(*chars as u64),
+        votes: Some(j.tally.votes_text()),
+        vote_failures: Some(j.tally.failures_text()),
+        evidence_dropped: Some(u64::from(j.tally.dropped)),
+        minimax_calls: Some(u64::from(j.tally.calls)),
     }
 }
 
@@ -554,9 +607,16 @@ pub struct Cycle {
     done: HashSet<String>,
     /// 判定は済んだが書き込みに失敗したもの。次の周回で書き込みだけやり直す (再判定しない)
     unwritten: HashMap<String, Verdict>,
+    /// 答えの形が崩れて判定できなかった回数
     judge_failures: HashMap<String, u32>,
-    /// 待ちになった取引と、次に読み直してよい時刻 (`RECHECK_AFTER` の後)
+    /// 接続の失敗で判定できなかった回数 (枠切れは数えない)
+    transient_failures: HashMap<String, u32>,
+    /// 待ちになった取引と、次に読み直してよい時刻 (`RECHECK_AFTER` / `retry_after` の後)
     next_check: HashMap<String, DateTime<Utc>>,
+    /// MiniMax の枠切れで、全部の判定を休む終わりの時刻
+    quota_until: Option<DateTime<Utc>>,
+    /// 続けて枠切れになった回数 (判定できたら 0 に戻す)
+    quota_streak: u32,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -595,7 +655,22 @@ impl Cycle {
         let mut reads = 0;
         // 1 周の中で同じ取引を 2 回扱わない
         let mut seen: HashSet<String> = HashSet::new();
-        for deal in deals {
+        // やり直し待ちの取引は後ろへ回し、新しいアポを先に判定する (並びはそれぞれ保つ)
+        let (fresh, retries): (Vec<Deal>, Vec<Deal>) = deals.into_iter().partition(|d| {
+            !self.judge_failures.contains_key(&d.id) && !self.transient_failures.contains_key(&d.id)
+        });
+        let mut paused = self.quota_until.is_some_and(|t| t > now);
+        // この周回で続けて接続の失敗になった数 (MiniMax が答えたら 0 に戻す)
+        let mut connection_streak = 0u32;
+        for deal in fresh.into_iter().chain(retries) {
+            // MiniMax が続けて答えない周回は、残りの取引を次の周回に回す
+            if connection_streak >= MAX_CONNECTION_FAILURES_PER_CYCLE {
+                tracing::warn!(
+                    failures = connection_streak,
+                    "apo judge: MiniMax not answering; ending this cycle"
+                );
+                break;
+            }
             if self.done.contains(&deal.id) || !seen.insert(deal.id.clone()) {
                 continue;
             }
@@ -606,6 +681,11 @@ impl Cycle {
             }
             // 待ちになった取引は `RECHECK_AFTER` たつまで読み直さない
             if self.next_check.get(&deal.id).is_some_and(|t| *t > now) {
+                stats.waiting += 1;
+                continue;
+            }
+            // 枠切れで休んでいる間は MiniMax を呼ばないので、電話も読まない (書き込みのやり直しだけ進める)
+            if paused && !self.unwritten.contains_key(&deal.id) {
                 stats.waiting += 1;
                 continue;
             }
@@ -623,6 +703,11 @@ impl Cycle {
                 match process_deal(hs, zoom, judge, cfg, &deal, now).await {
                     Outcome::Verdict(v) => {
                         self.next_check.remove(&deal.id);
+                        self.transient_failures.remove(&deal.id);
+                        if matches!(v, Verdict::Scored { .. }) {
+                            self.quota_streak = 0;
+                            connection_streak = 0;
+                        }
                         judged += 1;
                         v
                     }
@@ -632,12 +717,50 @@ impl Cycle {
                         stats.waiting += 1;
                         continue;
                     }
-                    Outcome::JudgeError => {
+                    Outcome::JudgeError(f) => {
                         self.next_check.remove(&deal.id);
                         judged += 1;
-                        let n = self.judge_failures.entry(deal.id.clone()).or_default();
-                        *n += 1;
-                        if *n < MAX_JUDGE_FAILURES {
+                        tracing::info!(
+                            deal = %deal.id,
+                            kind = f.kind.key(),
+                            vote_failures = %f.tally.failures_text(),
+                            votes = f.tally.votes,
+                            minimax_calls = f.tally.calls,
+                            "apo judge: could not judge"
+                        );
+                        let give_up = match f.kind {
+                            // 答えの形が崩れた: 次の周回でやり直し、続けて MAX_JUDGE_FAILURES 回で諦める
+                            FailKind::Shape => {
+                                connection_streak = 0;
+                                let n = self.judge_failures.entry(deal.id.clone()).or_default();
+                                *n += 1;
+                                *n >= MAX_JUDGE_FAILURES
+                            }
+                            // 枠切れ: 取引ごとには数えず、全部の判定を休む (取引は Search の範囲から外れるまで待つ)
+                            FailKind::Quota => {
+                                self.quota_streak += 1;
+                                let until = now + quota_pause(self.quota_streak);
+                                tracing::warn!(
+                                    pause_min = (until - now).num_minutes(),
+                                    streak = self.quota_streak,
+                                    "apo judge: MiniMax quota; pausing judgements"
+                                );
+                                self.quota_until = Some(until);
+                                paused = true;
+                                false
+                            }
+                            // 接続: 判定の失敗には数えず、取引ごとに間をあけてやり直す
+                            FailKind::Connection => {
+                                connection_streak += 1;
+                                let n = self.transient_failures.entry(deal.id.clone()).or_default();
+                                *n += 1;
+                                let n = *n;
+                                self.next_check
+                                    .insert(deal.id.clone(), now + retry_after(n));
+                                n >= MAX_TRANSIENT_FAILURES
+                            }
+                        };
+                        if !give_up {
                             stats.waiting += 1;
                             continue;
                         }
@@ -667,6 +790,10 @@ impl Cycle {
                     layers = d.layers.as_deref(),
                     turns = d.turns,
                     chars = d.chars,
+                    votes = d.votes.as_deref(),
+                    vote_failures = d.vote_failures.as_deref(),
+                    evidence_dropped = d.evidence_dropped,
+                    minimax_calls = d.minimax_calls,
                     "apo judge (dry run): not written"
                 );
                 self.done.insert(deal.id);
@@ -675,7 +802,18 @@ impl Cycle {
             }
             match hs.write(&deal.id, props_for(&verdict, now)).await {
                 Ok(()) => {
+                    if let Verdict::Scored { j, .. } = &verdict {
+                        tracing::info!(
+                            deal = %deal.id,
+                            grade = j.grade.value(),
+                            score = j.score,
+                            votes = %j.tally.votes_text(),
+                            vote_failures = %j.tally.failures_text(),
+                            "apo judge: written"
+                        );
+                    }
                     self.judge_failures.remove(&deal.id);
+                    self.transient_failures.remove(&deal.id);
                     self.done.insert(deal.id);
                     stats.written += 1;
                 }
@@ -737,6 +875,7 @@ pub fn spawn_worker(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crm::talk_review::judge::JudgeError;
     use crate::crm::talk_review::types::TalkTurn;
     use std::sync::Mutex;
 
@@ -753,11 +892,11 @@ mod tests {
     fn good_json() -> Value {
         json!({
             "conditions": {
-                "budget": {"present": true, "quote": "月30万円"},
-                "timing": {"present": true, "quote": "来月から"},
-                "decision_maker": {"present": true, "quote": "社長です"},
-                "vacancy_reason": {"present": true, "quote": "退職"},
-                "competing": {"present": false, "quote": null}
+                "budget": {"present": true, "turn": 2, "quote": "月30万円"},
+                "timing": {"present": true, "turn": 2, "quote": "来月から"},
+                "decision_maker": {"present": true, "turn": 2, "quote": "社長です"},
+                "vacancy_reason": {"present": true, "turn": 2, "quote": "退職"},
+                "competing": {"present": false, "turn": null, "quote": null}
             },
             "excluded_layers": [],
             "reason": "予算と時期が具体的です。"
@@ -852,16 +991,26 @@ mod tests {
         }
     }
 
+    /// 返す答えを順に並べた偽の MiniMax。最後の 1 つが答え (Ok) なら、それを何度でも返す (多数決の票の分)。
+    /// 空なら「答えの形が崩れた」(`json`) を返す
     struct FakeJudge(Mutex<Vec<Result<Value, JudgeError>>>);
     impl Completer for FakeJudge {
         async fn complete(&self, _: &str) -> Result<Value, JudgeError> {
             let mut q = self.0.lock().unwrap();
-            if q.is_empty() {
-                Err(JudgeError::Transient("empty".into()))
-            } else {
-                q.remove(0)
+            match q.len() {
+                0 => Err(JudgeError::Transient("json".into())),
+                1 if q[0].is_ok() => q[0].clone(),
+                _ => q.remove(0),
             }
         }
+    }
+
+    fn quota_err() -> Result<Value, JudgeError> {
+        Err(JudgeError::Transient("base_resp 2056".into()))
+    }
+
+    fn conn_err() -> Result<Value, JudgeError> {
+        Err(JudgeError::Transient("http 503".into()))
     }
 
     fn call(id: &str, age_min: i64, secs: i64, body: &str) -> CallRef {
@@ -1541,20 +1690,330 @@ mod tests {
         assert_eq!(got, vec![d("1", 30), d("2", 20), d("3", 5)]);
     }
 
+    #[tokio::test]
+    async fn quota_pauses_all_judging_then_resumes() {
+        let mut hs = hs_with(
+            vec![deal_id("A", 40), deal_id("B", 40)],
+            vec![call("C", 50, 120, &url_body())],
+        );
+        hs.calls_by_deal.clear();
+        let zoom = FakeZoom::ok();
+        let mut cycle = Cycle::default();
+        let at = |m: i64| now() + chrono::Duration::minutes(m);
+        // A で枠切れ: 呼ぶのは 1 回でやめ、B の電話も読まない。判定の失敗にはしない
+        let s = cycle
+            .run_once(
+                &hs,
+                &zoom,
+                &FakeJudge(Mutex::new(vec![quota_err()])),
+                &cfg(),
+                at(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!((s.written, s.waiting), (0, 2));
+        assert_eq!(*hs.call_reads.lock().unwrap(), vec!["A"]);
+        // 休みの 30 分の間は何も読まない
+        let good = || FakeJudge(Mutex::new(vec![Ok(good_json())]));
+        let s = cycle
+            .run_once(&hs, &zoom, &good(), &cfg(), at(29))
+            .await
+            .unwrap();
+        assert_eq!((s.written, s.waiting), (0, 2));
+        assert_eq!(hs.call_reads.lock().unwrap().len(), 1);
+        // 明けたら両方判定する (枠切れは取引のやり直しに数えないので、並びはそのまま)
+        let s = cycle
+            .run_once(&hs, &zoom, &good(), &cfg(), at(30))
+            .await
+            .unwrap();
+        assert_eq!(s.written, 2);
+        assert_eq!(*hs.call_reads.lock().unwrap(), vec!["A", "A", "B"]);
+        assert!(hs
+            .written
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, p)| p["apo_ai_grade"].as_deref() == Some("attend")));
+    }
+
+    #[tokio::test]
+    async fn quota_is_not_counted_as_a_failure_of_the_deal() {
+        // 枠切れが何回続いても、その取引を「判定失敗」にしない (休みが明けるたびに試す)
+        let hs = hs_with(
+            vec![deal_id("A", 40)],
+            vec![call("C", 50, 120, &url_body())],
+        );
+        let zoom = FakeZoom::ok();
+        let mut cycle = Cycle::default();
+        let mut t = now();
+        for streak in 1..=(MAX_TRANSIENT_FAILURES + 3) {
+            let s = cycle
+                .run_once(
+                    &hs,
+                    &zoom,
+                    &FakeJudge(Mutex::new(vec![quota_err()])),
+                    &cfg(),
+                    t,
+                )
+                .await
+                .unwrap();
+            assert_eq!(s.written, 0, "streak={streak}");
+            t += quota_pause(streak);
+        }
+        assert!(hs.written.lock().unwrap().is_empty());
+        assert_eq!(
+            hs.call_reads.lock().unwrap().len() as u32,
+            MAX_TRANSIENT_FAILURES + 3
+        );
+        // 枠が戻れば判定して書く
+        let s = cycle
+            .run_once(
+                &hs,
+                &zoom,
+                &FakeJudge(Mutex::new(vec![Ok(good_json())])),
+                &cfg(),
+                t,
+            )
+            .await
+            .unwrap();
+        assert_eq!(s.written, 1);
+        assert_eq!(
+            hs.written.lock().unwrap()[0].1["apo_ai_grade"].as_deref(),
+            Some("attend")
+        );
+    }
+
+    #[tokio::test]
+    async fn two_connection_failures_in_a_row_end_the_cycle() {
+        let mut hs = hs_with(
+            vec![deal_id("A", 40), deal_id("B", 40), deal_id("C", 40)],
+            vec![call("X", 50, 120, &url_body())],
+        );
+        hs.calls_by_deal.clear();
+        let zoom = FakeZoom::ok();
+        let mut cycle = Cycle::default();
+        let s = cycle
+            .run_once(
+                &hs,
+                &zoom,
+                &FakeJudge(Mutex::new(vec![conn_err(), conn_err(), conn_err()])),
+                &cfg(),
+                now(),
+            )
+            .await
+            .unwrap();
+        // A・B で続けて答えが無ければ、C は読まずに次の周回へ
+        assert_eq!(*hs.call_reads.lock().unwrap(), vec!["A", "B"]);
+        assert_eq!(s.written, 0);
+        // 次の周回は、間をあけている A・B を飛ばして C から
+        let s = cycle
+            .run_once(
+                &hs,
+                &zoom,
+                &FakeJudge(Mutex::new(vec![Ok(good_json())])),
+                &cfg(),
+                now() + chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*hs.call_reads.lock().unwrap(), vec!["A", "B", "C"]);
+        assert_eq!(s.written, 1);
+    }
+
+    #[tokio::test]
+    async fn one_connection_failure_does_not_end_the_cycle() {
+        let mut hs = hs_with(
+            vec![deal_id("A", 40), deal_id("B", 40)],
+            vec![call("X", 50, 120, &url_body())],
+        );
+        hs.calls_by_deal.clear();
+        let zoom = FakeZoom::ok();
+        let s = run(
+            &hs,
+            &zoom,
+            vec![conn_err(), Ok(good_json())],
+            &cfg(),
+            &mut Cycle::default(),
+        )
+        .await;
+        assert_eq!(*hs.call_reads.lock().unwrap(), vec!["A", "B"]);
+        assert_eq!(s.written, 1);
+    }
+
+    #[tokio::test]
+    async fn a_transcript_whose_first_turn_is_too_long_is_not_judged() {
+        // 営業の最初の発言 1 つで上限を超え、先方の発言を渡せない
+        let hs = hs_with(vec![deal(40)], vec![call("C", 50, 120, &url_body())]);
+        let mut zoom = FakeZoom::ok();
+        zoom.fetch = Ok(vec![
+            TalkTurn {
+                n: 1,
+                speaker: "rep".into(),
+                text: "あ".repeat(super::super::judge::MAX_TRANSCRIPT_CHARS + 10),
+            },
+            TalkTurn {
+                n: 2,
+                speaker: "customer".into(),
+                text: "月30万円で来月から".into(),
+            },
+        ]);
+        let judge = FakeJudge(Mutex::new(vec![Ok(good_json())]));
+        let out = process_deal(&hs, &zoom, &judge, &cfg(), &deal(40), now()).await;
+        assert!(matches!(
+            out,
+            Outcome::Verdict(Verdict::NoTranscript("transcript_too_long"))
+        ));
+        // 先方の最初の発言が長いときは、切って判定する
+        zoom.fetch = Ok(vec![
+            TalkTurn {
+                n: 1,
+                speaker: "customer".into(),
+                text: "い".repeat(super::super::judge::MAX_TRANSCRIPT_CHARS + 10),
+            },
+            TalkTurn {
+                n: 2,
+                speaker: "rep".into(),
+                text: "はい".into(),
+            },
+        ]);
+        let out = process_deal(&hs, &zoom, &judge, &cfg(), &deal(40), now()).await;
+        assert!(matches!(out, Outcome::Verdict(Verdict::Scored { .. })));
+    }
+
+    #[test]
+    fn quota_pauses_double_up_to_two_hours_and_retries_back_off() {
+        assert_eq!(quota_pause(1).num_minutes(), 30);
+        assert_eq!(quota_pause(2).num_minutes(), 60);
+        assert_eq!(quota_pause(3).num_minutes(), 120);
+        assert_eq!(quota_pause(9).num_minutes(), 120);
+        let m: Vec<i64> = (1..=5).map(|n| retry_after(n).num_minutes()).collect();
+        assert_eq!(m, [15, 30, 60, 120, 120]);
+    }
+
+    #[tokio::test]
+    async fn connection_errors_back_off_and_give_up_only_after_the_limit() {
+        let hs = hs_with(
+            vec![deal_id("A", 40)],
+            vec![call("C", 50, 120, &url_body())],
+        );
+        let zoom = FakeZoom::ok();
+        let mut cycle = Cycle::default();
+        let errs = || FakeJudge(Mutex::new(vec![conn_err(), conn_err(), conn_err()]));
+        let mut t = now();
+        cycle
+            .run_once(&hs, &zoom, &errs(), &cfg(), t)
+            .await
+            .unwrap();
+        assert_eq!(hs.call_reads.lock().unwrap().len(), 1);
+        // 15 分たつまでは読み直さない
+        let s = cycle
+            .run_once(
+                &hs,
+                &zoom,
+                &errs(),
+                &cfg(),
+                t + chrono::Duration::minutes(14),
+            )
+            .await
+            .unwrap();
+        assert_eq!((s.written, s.waiting), (0, 1));
+        assert_eq!(hs.call_reads.lock().unwrap().len(), 1);
+        // 上限の回数までは「判定失敗」にしない
+        for n in 1..MAX_TRANSIENT_FAILURES {
+            t += retry_after(n);
+            let s = cycle
+                .run_once(&hs, &zoom, &errs(), &cfg(), t)
+                .await
+                .unwrap();
+            if n + 1 < MAX_TRANSIENT_FAILURES {
+                assert_eq!(s.written, 0, "n={n}");
+            } else {
+                assert_eq!(s.written, 1);
+            }
+        }
+        assert_eq!(
+            hs.call_reads.lock().unwrap().len() as u32,
+            MAX_TRANSIENT_FAILURES
+        );
+        assert_eq!(
+            hs.written.lock().unwrap()[0].1["apo_ai_grade"].as_deref(),
+            Some("judge_failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_wait_behind_new_appointments() {
+        let mut hs = hs_with(
+            vec![deal_id("R", 40)],
+            vec![call("C", 50, 120, &url_body())],
+        );
+        let zoom = FakeZoom::ok();
+        let mut c = cfg();
+        c.max_per_cycle = 1;
+        let mut cycle = Cycle::default();
+        let errs = FakeJudge(Mutex::new(vec![conn_err(), conn_err(), conn_err()]));
+        cycle.run_once(&hs, &zoom, &errs, &c, now()).await.unwrap();
+        // R がやり直しの時刻になっても、後から来た F を先に判定する
+        hs.deals = vec![deal_id("R", 40), deal_id("F", 40)];
+        let t = now() + chrono::Duration::minutes(15);
+        let s = cycle
+            .run_once(
+                &hs,
+                &zoom,
+                &FakeJudge(Mutex::new(vec![Ok(good_json())])),
+                &c,
+                t,
+            )
+            .await
+            .unwrap();
+        assert_eq!(s.written, 1);
+        assert_eq!(hs.written.lock().unwrap()[0].0, "F");
+    }
+
+    #[tokio::test]
+    async fn majority_votes_reach_the_written_reason() {
+        let hs = hs_with(vec![deal(40)], vec![call("C", 50, 120, &url_body())]);
+        let mut split = good_json();
+        split["conditions"]["budget"] = json!({"present": false, "turn": null, "quote": null});
+        let mut cycle = Cycle::default();
+        run(
+            &hs,
+            &FakeZoom::ok(),
+            vec![Ok(good_json()), Ok(split.clone()), Ok(split)],
+            &cfg(),
+            &mut cycle,
+        )
+        .await;
+        let w = hs.written.lock().unwrap();
+        // 予算は 1/3 なので採らない: 3 点で同席推奨
+        assert_eq!(w[0].1["apo_ai_score"].as_deref(), Some("3"));
+        assert_eq!(w[0].1["apo_ai_grade"].as_deref(), Some("attend"));
+    }
+
     #[test]
     fn dry_run_detail_has_ids_flags_and_counts_but_no_text() {
-        let j = super::super::judge::parse_judgement(&json!({
+        use super::super::judge::{decide, parse_vote};
+        let t = turns();
+        let a = json!({
             "conditions": {
-                "budget": {"present": true, "quote": "月30万円"},
-                "timing": {"present": false, "quote": null},
-                "decision_maker": {"present": true, "quote": "社長です"},
-                "vacancy_reason": {"present": false, "quote": null},
-                "competing": {"present": false, "quote": null}
+                "budget": {"present": true, "turn": 2, "quote": "月30万円"},
+                "timing": {"present": false, "turn": null, "quote": null},
+                "decision_maker": {"present": true, "turn": 2, "quote": "社長です"},
+                "vacancy_reason": {"present": false, "turn": null, "quote": null},
+                // 営業の発言を根拠にしたので数えない
+                "competing": {"present": true, "turn": 1, "quote": null}
             },
-            "excluded_layers": ["no_issue", "hq_managed"],
+            "excluded_layers": [{"layer": "no_issue", "turn": 2}, {"layer": "hq_managed", "turn": 2}],
             "reason": "理由の文"
-        }))
-        .unwrap();
+        });
+        let mut b = a.clone();
+        b["conditions"]["decision_maker"] = json!({"present": false, "turn": null, "quote": null});
+        let votes = vec![
+            parse_vote(&a, &t).unwrap(),
+            parse_vote(&a, &t).unwrap(),
+            parse_vote(&b, &t).unwrap(),
+        ];
+        let j = decide(&votes, "src", 3, vec![]);
         let e = NOW_MS - 40 * 60_000;
         let v = Verdict::Scored {
             j,
@@ -1579,6 +2038,10 @@ mod tests {
                 layers: Some("hq_managed,no_issue".into()),
                 turns: Some(12),
                 chars: Some(345),
+                votes: Some("budget:3/3 timing:0/3 decision_maker:2/3 vacancy_reason:0/3 competing:0/3 hq_managed:3/3 no_issue:3/3".into()),
+                vote_failures: Some(String::new()),
+                evidence_dropped: Some(3),
+                minimax_calls: Some(3),
             }
         );
         // 文字起こしなし・判定失敗は何も足さない

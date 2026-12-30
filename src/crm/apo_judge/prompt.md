@@ -4,7 +4,8 @@
 
 # 1. 受注確度の 5 条件
 各条件について、先方の発言から読み取れるときだけ present を true にします。
-読み取れない・曖昧なときは false にします。quote には根拠にした発言をそのまま短く(60 字以内)引用します。false のときは null にします。
+読み取れない・曖昧なときは false にします。
+present を true にするときは、根拠にした**先方(先)の発言の番号**を turn に必ず入れ、quote にその発言をそのまま短く(60 字以内)引用します。営業(営)の発言は根拠にしません。先方の発言で示せないときは false にします。false のときは turn と quote を null にします。
 
 - budget: 採用にかけられる費用の金額の目安が先方から出ている(月額・年額・1 人あたりなど、数字で)。求人の給与の話、営業が説明した料金に相づちを打っただけは false
 - timing: 入社(採用したい時期)が 3 か月以内である。繁忙期の話・採用がうまくいっていない期間の話は時期ではないので false
@@ -14,6 +15,7 @@
 
 # 2. アポ化しない層
 次のいずれかに当たると文脈から判断できるものだけを、excluded_layers に入れます。迷うときは入れません。絞り込みすぎないでください。
+入れるときは、根拠にした**先方(先)の発言の番号**を turn に必ず入れます。先方の発言で示せないときは入れません。
 
 - not_recruiting: いま募集していない・当面募集の予定がない
 - no_budget: 採用に費用をかけられない・かけない方針(予算がゼロ、無料の範囲でしかやらない、本社が費用を出さない)。求人の給与の話は入れない
@@ -25,15 +27,13 @@
 次の JSON だけを返します。説明やコードブロックは付けません。
 
 {"conditions": {
-   "budget":         {"present": true/false, "quote": "..." または null},
-   "timing":         {"present": true/false, "quote": "..." または null},
-   "decision_maker": {"present": true/false, "quote": "..." または null},
-   "vacancy_reason": {"present": true/false, "quote": "..." または null},
-   "competing":      {"present": true/false, "quote": "..." または null}
+   "budget":         {"present": true/false, "turn": 先方の発言の番号 または null, "quote": "..." または null},
+   "timing":         {"present": true/false, "turn": 先方の発言の番号 または null, "quote": "..." または null},
+   "decision_maker": {"present": true/false, "turn": 先方の発言の番号 または null, "quote": "..." または null},
+   "vacancy_reason": {"present": true/false, "turn": 先方の発言の番号 または null, "quote": "..." または null},
+   "competing":      {"present": true/false, "turn": 先方の発言の番号 または null, "quote": "..." または null}
  },
- "excluded_layers": ["not_recruiting", ...],
- "score": 条件のうち present が true の数(0〜5),
- "grade": "警告" / "通常" / "同席推奨" のどれか(アポ化しない層があれば警告、score が 4 以上なら同席推奨、それ以外は通常),
+ "excluded_layers": [{"layer": "not_recruiting", "turn": 先方の発言の番号}, ...],
  "reason": "この電話の評価を平易な日本語 1〜2 文で"}
 
 reason は日本語だけで書きます。
