@@ -8,6 +8,7 @@ import { recheckSelfOwner } from './selfOwner';
 import type { MoreActions } from './MoreMenu';
 import type { WorkReady } from './OwnerTodo';
 import { updateJobCopyQuery, useJobCopySearch } from './navigation';
+import { useConsultingTester, useNavAdmin } from '../../shell/consultingTester';
 import { originMenuView, originOf } from './origin';
 import { publishOwnerNames } from './ownerNames';
 import './consultant-risk.css';
@@ -42,6 +43,8 @@ function ConsultantScopeFilter() {
 }
 /** 上のメニュー（2026-11-20 に 6 つ）。外した画面は URL の view= で開け、置き場所のメニューから移れる。 */
 const MENU_ITEMS = [[null, 'サマリー'], ['risk', 'アラート案件'], ['good', '順調な案件'], ['deals', '案件一覧'], ['houjin', '法人管理'], ['listings', '求人一覧']] as const;
+/** 週 1 の案件の見直し（view=weekly）。テスターと管理者だけに出す（サーバー側でも断る）。 */
+const WEEKLY_ITEM = ['weekly', '今週の見直し'] as const;
 const menuOf = (view: string | null): string | null => view === 'occupations' || view === 'reasons' ? 'listings' : view === 'unlinked' || view === 'applicants' ? null : view;
 const ConsultantHeaderContent = createContext<ReactNode>(null);
 export function ConsultantMenuHeader() { return useContext(ConsultantHeaderContent); }
@@ -56,6 +59,10 @@ export function ConsultantMenu({ children, inlineHeader = false, onNavigate }: {
   // 職種の指定を案件（deal）で開いている間は、担当では絞らない。
   const dealOnly = selected === 'occupations' && !!query.get('deal')?.trim();
   const [ownerTarget, setOwnerTarget] = useState<HTMLDivElement | null>(null);
+  // 週 1 の見直しはテスターと管理者だけ。ほかの人のメニューには出さない。
+  const tester = useConsultingTester();
+  const admin = useNavAdmin();
+  const menuItems = tester || admin ? [...MENU_ITEMS, WEEKLY_ITEM] : MENU_ITEMS;
   const [moreActions, setMoreActions] = useState<MoreActions | null>(null);
   // 上に貼り付くメニューの高さ（折り返すと変わる）を測り、その下に貼り付く切り替えの位置に使う。
   const shell = useRef<HTMLDivElement>(null);
@@ -78,7 +85,7 @@ export function ConsultantMenu({ children, inlineHeader = false, onNavigate }: {
   const goHome = (fixed: boolean) => { updateJobCopyQuery({ ...viewParams(), view: null, company: null, deal: null, listing: null, job: null, risk_deal: null, report: null, from: null, source: fixed ? 'fixed' : null, data: null, demo: null }); onNavigate?.(); };
   const owner = nativeOwner ? <div ref={setOwnerTarget} className="cm-owner" /> : dealOnly ? <DisabledOwnerFilter reason="案件で絞っている間は担当で絞りません" /> : <ConsultantScopeFilter />;
   const menu = <OwnerFilterPlacement value={undefined}><div className="cm-menu">{owner}<nav aria-label="案件管理のメニュー">
-    {MENU_ITEMS.map(([view, label]) => <button type="button" key={label} aria-current={!query.has('report') && highlighted === view ? 'page' : undefined} onClick={() => { updateJobCopyQuery({ ...viewParams(), view, company: null, deal: null, listing: null, job: null, risk_deal: null, report: null, from: null, ...(view === null ? { source: null, data: null, demo: null } : {}) }); onNavigate?.(); }}>{label}</button>)}
+    {menuItems.map(([view, label]) => <button type="button" key={label} aria-current={!query.has('report') && highlighted === view ? 'page' : undefined} onClick={() => { updateJobCopyQuery({ ...viewParams(), view, company: null, deal: null, listing: null, job: null, risk_deal: null, report: null, from: null, ...(view === null ? { source: null, data: null, demo: null } : {}) }); onNavigate?.(); }}>{label}</button>)}
   </nav><div className="cm-right"><MoreMenu actions={moreActions} onGoHome={goHome} /></div></div></OwnerFilterPlacement>;
   return <div className="jc-app cm-shell" ref={shell}><MoreActionsProvider value={setMoreActions}><ConsultantHeaderContent value={inlineHeader ? menu : null}>{!inlineHeader && menu}<OwnerFilterPlacement value={nativeOwner ? ownerTarget : null}>{children}</OwnerFilterPlacement></ConsultantHeaderContent></MoreActionsProvider></div>;
 }

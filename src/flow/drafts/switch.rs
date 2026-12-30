@@ -34,15 +34,23 @@ pub struct FlowSwitch {
 #[derive(Debug, Clone, Copy)]
 pub struct Switch {
     pub name: &'static str,
-    allow_auto: bool,
+    max: FlowSwitchMode,
 }
 
 impl Switch {
+    /// 開けられない (案を見せるだけで、人が HubSpot などで直す)。取引の担当の付け替えはこれ
+    pub const fn off_only(name: &'static str) -> Self {
+        Self {
+            name,
+            max: FlowSwitchMode::Off,
+        }
+    }
+
     /// `button` までしか開けない (HubSpot への書き込みはこれ)。`auto` と書いても `off` になる
     pub const fn button(name: &'static str) -> Self {
         Self {
             name,
-            allow_auto: false,
+            max: FlowSwitchMode::Button,
         }
     }
 
@@ -50,7 +58,7 @@ impl Switch {
     pub const fn up_to_auto(name: &'static str) -> Self {
         Self {
             name,
-            allow_auto: true,
+            max: FlowSwitchMode::Auto,
         }
     }
 
@@ -60,8 +68,8 @@ impl Switch {
 
     pub fn mode_from(&self, value: Option<&str>) -> FlowSwitchMode {
         match value.map(str::trim) {
-            Some("button") => FlowSwitchMode::Button,
-            Some("auto") if self.allow_auto => FlowSwitchMode::Auto,
+            Some("button") if self.max != FlowSwitchMode::Off => FlowSwitchMode::Button,
+            Some("auto") if self.max == FlowSwitchMode::Auto => FlowSwitchMode::Auto,
             None | Some("" | "off") => FlowSwitchMode::Off,
             Some(_) => {
                 tracing::warn!(switch = self.name, "知らない値なので off として扱います");

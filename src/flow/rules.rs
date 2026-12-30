@@ -19,14 +19,16 @@ use serde::{Deserialize, Serialize};
 /// 既定の決まりの表 (値はすべて仮)。
 pub const DEFAULT_RULES_JSON: &str = include_str!("default_rules.json");
 
-/// 役割の名前 (この 6 つだけ。書き間違いを検査で止めるため)。
-pub const KNOWN_ROLES: [&str; 6] = [
+/// 役割の名前 (この 7 つだけ。書き間違いを検査で止めるため)。
+/// 「ユニット長」は担当の対応表 (3-2) が確かめた役割を入れるための名前で、既定の決まりからはまだ使わない
+pub const KNOWN_ROLES: [&str; 7] = [
     "事業部長",
     "マネージャー",
     "SV",
     "業務管理部",
     "経理",
     "管理",
+    "ユニット長",
 ];
 
 const DEFAULT_CADENCE_MINUTES: u32 = 15;
@@ -157,6 +159,13 @@ pub enum Condition {
     NotAfterStart { property: String },
     /// 同じ会社に、始まりの元の日 (解約) より後に作られた取引が無い。読み取り側が調べて渡す
     NoNewerCompanyDeal,
+    /// 担当者を選ぶ項目の人が、HubSpot のこのチームのどれかにいる
+    OwnerInTeam {
+        property: String,
+        teams: Vec<String>,
+    },
+    /// 中の条件のどれかが成り立つ。中に書けるのは、今いる所の条件 (空・値・同じ・チーム) だけ
+    AnyOf { conditions: Vec<Condition> },
 }
 
 impl Condition {
@@ -168,9 +177,38 @@ impl Condition {
             | Condition::In { property, .. }
             | Condition::SameAs { property, .. }
             | Condition::DateNotPassed { property }
-            | Condition::NotAfterStart { property } => Some(property),
-            Condition::NoNewerCompanyDeal => None,
+            | Condition::NotAfterStart { property }
+            | Condition::OwnerInTeam { property, .. } => Some(property),
+            Condition::NoNewerCompanyDeal | Condition::AnyOf { .. } => None,
         }
+    }
+
+    /// 読む項目 (2 つ目の項目・中の条件も含む)
+    pub fn properties(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self.property().into_iter().collect();
+        match self {
+            Condition::SameAs { other, .. } => out.push(other),
+            Condition::AnyOf { conditions } => {
+                for c in conditions {
+                    out.extend(c.properties());
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// 始まりが決まる前に見られる (今いる所の) 条件か
+    fn is_scope(&self) -> bool {
+        matches!(
+            self,
+            Condition::Empty { .. }
+                | Condition::NotEmpty { .. }
+                | Condition::Eq { .. }
+                | Condition::In { .. }
+                | Condition::SameAs { .. }
+                | Condition::OwnerInTeam { .. }
+        )
     }
 }
 
@@ -194,13 +232,16 @@ pub struct Offset {
 }
 
 /// 期限。出た日から `business_days` 営業日後 (0 = 当日)。`month_end` ならその月の最後の営業日
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Due {
     #[serde(default)]
     pub business_days: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub month_end: bool,
+    /// 期限にする日付の項目 (契約開始日など)。空の記録は `business_days` で数える
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property: Option<String>,
 }
 
 /// 担当の決め方。上から順に試し、決まらなければ fallback。
@@ -440,17 +481,36 @@ impl Rule {
         }
         let mut props: Vec<&str> = Vec::new();
         for c in &self.conditions {
-            props.extend(c.property());
-            match c {
-                Condition::SameAs { other, .. } => props.push(other),
-                Condition::In { values, .. } if values.is_empty() => {
-                    e.push(p("in の条件に値がありません".into()))
+            props.extend(c.properties());
+            let nested: &[Condition] = match c {
+                Condition::AnyOf { conditions } => {
+                    if conditions.is_empty() || conditions.iter().any(|x| !x.is_scope()) {
+                        e.push(p(
+                            "any_of の中には、空・値・同じ・チームの条件を 1 つ以上書いてください"
+                                .into(),
+                        ));
+                    }
+                    conditions
                 }
-                _ => {}
+                _ => std::slice::from_ref(c),
+            };
+            for c in nested {
+                match c {
+                    Condition::In { values, .. } if values.is_empty() => {
+                        e.push(p("in の条件に値がありません".into()))
+                    }
+                    Condition::OwnerInTeam { teams, .. }
+                        if teams.is_empty() || teams.iter().any(|t| t.trim().is_empty()) =>
+                    {
+                        e.push(p("owner_in_team の条件にチームの名前がありません".into()))
+                    }
+                    _ => {}
+                }
             }
         }
         props.extend(self.start_property.as_deref());
         props.extend(self.start_fallback_property.as_deref());
+        props.extend(self.due.property.as_deref());
         if let Some(DateSource::Property { property }) = &self.date {
             props.push(property);
         }
@@ -463,6 +523,13 @@ impl Rule {
                     }
                 }
             }
+        }
+        if props.iter().any(|x| super::records::is_record_property(x))
+            && (self.object != ObjectKind::Deal || self.stages.is_empty())
+        {
+            e.push(p(
+                "record: の記録を使う決まりは、取引で、ステージを書いてください".into(),
+            ));
         }
         for x in props {
             if !valid_property(x) {
@@ -592,10 +659,32 @@ pub(crate) fn parse_weekday(s: &str) -> Option<chrono::Weekday> {
 }
 
 fn valid_property(s: &str) -> bool {
+    // HR_HR 側の記録 (`record:first_mtg_date` など) は、決まった種類だけ
+    if let Some(kind) = s.strip_prefix(super::records::PREFIX) {
+        return super::records::kind(kind).is_some();
+    }
     !s.is_empty()
         && s.len() <= 100
         && s.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// 担当の対応表 (3-2) が `flow_settings` の鍵 `roles` に入れる、確かめた役割 (役割名 → メール)。
+/// 知らない役割名・アドレスの形でない値があれば全体を読めないものとする
+pub fn parse_confirmed_roles(json: &str) -> Result<BTreeMap<String, String>, String> {
+    let m: BTreeMap<String, String> = serde_json::from_str(json)
+        .map_err(|_| "役割名とメールの組の形ではありません".to_string())?;
+    for (role, email) in &m {
+        if !KNOWN_ROLES.contains(&role.as_str()) {
+            return Err(format!("役割「{role}」は決まった名前ではありません"));
+        }
+        if !email.trim().is_empty() && !looks_like_email(email) {
+            return Err(format!(
+                "役割「{role}」のメールがアドレスの形ではありません"
+            ));
+        }
+    }
+    Ok(m)
 }
 
 fn looks_like_email(s: &str) -> bool {
@@ -640,6 +729,9 @@ pub struct ResolvedRule {
     /// (パイプライン ID, ステージ ID)
     pub stages: BTreeSet<(String, String)>,
     pub not_stages: BTreeSet<(String, String)>,
+    /// 今のステージに入った時刻を読むステージ (`current_stage_entered` で使う)。
+    /// `stages` を書いていなければ、`pipelines` の全ステージ (`not_stages` を除く)
+    pub entered_stages: BTreeSet<(String, String)>,
 }
 
 impl ResolvedRule {
@@ -650,14 +742,16 @@ impl ResolvedRule {
         out.insert(o.pipeline_property().into());
         out.insert(o.stage_property().into());
         out.extend(o.title_property().map(String::from));
-        for (_, s) in &self.stages {
+        if o == ObjectKind::Deal {
+            // 下書きを見せてよい人 (取引の担当) を決めるため
+            out.insert("hubspot_owner_id".into());
+        }
+        for (_, s) in self.stages.iter().chain(&self.entered_stages) {
             out.insert(format!("hs_v2_date_entered_{s}"));
         }
+        out.extend(self.rule.due.property.clone());
         for c in &self.rule.conditions {
-            out.extend(c.property().map(String::from));
-            if let Condition::SameAs { other, .. } = c {
-                out.insert(other.clone());
-            }
+            out.extend(c.properties().into_iter().map(String::from));
         }
         out.extend(self.rule.start_property.clone());
         out.extend(self.rule.start_fallback_property.clone());
@@ -673,7 +767,38 @@ impl ResolvedRule {
             out.insert("hs_object_source".into());
             out.insert("hs_object_source_detail_1".into());
         }
+        out.retain(|p| !super::records::is_record_property(p));
         out.into_iter().collect()
+    }
+
+    /// HR_HR 側の記録 (`record:...`) を日付の元・条件・期限のどれかに使うか
+    pub fn uses_records(&self) -> bool {
+        self.uses_property(super::records::is_record_property)
+    }
+
+    /// 求人ごとの記録 (`record:prepublish_ok` など) を使うか
+    pub fn uses_listing_records(&self) -> bool {
+        self.uses_property(|p| {
+            p.strip_prefix(super::records::PREFIX)
+                .and_then(super::records::kind)
+                .is_some_and(|k| k.per_listing)
+        })
+    }
+
+    fn uses_property(&self, r: impl Fn(&str) -> bool) -> bool {
+        matches!(self.rule.date_source(), Some(DateSource::Property { property }) if r(&property))
+            || self.rule.due.property.as_deref().is_some_and(&r)
+            || self.rule.start_fallback_property.as_deref().is_some_and(&r)
+            || self.rule.conditions.iter().any(|c| {
+                c.property().is_some_and(&r)
+                    || matches!(c, Condition::SameAs { other, .. } if r(other))
+            })
+    }
+
+    /// 始まり・元の日が HR_HR 側の記録か (HubSpot の Search では日付で絞れない)
+    pub fn record_dated(&self) -> bool {
+        matches!(self.rule.date_source(), Some(DateSource::Property { property })
+            if super::records::is_record_property(&property))
     }
 }
 
@@ -722,15 +847,30 @@ pub fn resolve(cfg: &FlowConfig, pipelines: &Pipelines) -> (Vec<ResolvedRule>, V
             }
         }
         if miss.is_empty() {
+            let entered_stages = if rule.date_source() != Some(DateSource::CurrentStageEntered) {
+                BTreeSet::new()
+            } else if !stages.is_empty() {
+                stages.clone()
+            } else {
+                defs.iter()
+                    .filter(|p| rule.pipelines.contains(&p.id))
+                    .flat_map(|p| {
+                        p.stages
+                            .iter()
+                            .map(move |(id, _)| (p.id.clone(), id.clone()))
+                    })
+                    .filter(|k| !not_stages.contains(k))
+                    .collect()
+            };
             out.push(ResolvedRule {
                 rule: rule.clone(),
                 stages,
                 not_stages,
+                entered_stages,
             });
         } else {
             problems.push(format!(
-                "{}（{}）: 設定の名前が HubSpot と合わないため止めています: {}",
-                rule.id,
+                "「{}」: 設定の名前が HubSpot と合わないため止めています: {}",
                 rule.label,
                 miss.join("、")
             ));

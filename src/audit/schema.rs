@@ -188,6 +188,25 @@ const TABLE_DDL: &[&str] = &[
         account_email TEXT PRIMARY KEY, encrypted_refresh_token TEXT NOT NULL,
         scopes TEXT NOT NULL, granted_at TEXT NOT NULL, revoked_at TEXT
     )"#,
+    // ADR-051: 流れの見張り役の設定 (決まりの表・役割の対応) と「済み」の印。「やること」そのものは保存しない
+    r#"CREATE TABLE IF NOT EXISTS flow_settings (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL
+    )"#,
+    r#"CREATE TABLE IF NOT EXISTS flow_task_marks (
+        key TEXT PRIMARY KEY, marked_by TEXT NOT NULL, marked_at TEXT NOT NULL
+    )"#,
+    // ADR-051 補足: 下書きから押した動きを一度だけにする記録 (1 年で消す) と、HubSpot に項目を作らずに持つ記録
+    r#"CREATE TABLE IF NOT EXISTS flow_actions (
+        action_key TEXT PRIMARY KEY, task_key TEXT NOT NULL, drafter TEXT NOT NULL, draft_id TEXT NOT NULL,
+        state TEXT NOT NULL, claim TEXT NOT NULL, by_email TEXT NOT NULL,
+        reserved_at TEXT NOT NULL, updated_at TEXT NOT NULL, result TEXT NOT NULL,
+        kind TEXT NOT NULL, choice TEXT NOT NULL, choice_label TEXT NOT NULL,
+        settled_by TEXT NOT NULL, settled_at TEXT NOT NULL
+    )"#,
+    r#"CREATE TABLE IF NOT EXISTS flow_records (
+        deal_id TEXT NOT NULL, kind TEXT NOT NULL, sub_id TEXT NOT NULL, value TEXT NOT NULL,
+        by_email TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (deal_id, kind, sub_id)
+    )"#,
     // ADR-019: 求人本文の複製DBではなく、書き込みの再送と冪等性だけの台帳。
     r#"CREATE TABLE IF NOT EXISTS job_copy_draft_operations (
         operation_id TEXT PRIMARY KEY, operator_email TEXT NOT NULL, listing_id TEXT NOT NULL,
@@ -253,6 +272,7 @@ const TABLE_DDL: &[&str] = &[
 ];
 
 const INDEX_DDL: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_flow_actions_task ON flow_actions(task_key)",
     "CREATE INDEX IF NOT EXISTS idx_call_contact_marks_call_at ON call_contact_marks(call_at)",
     "CREATE INDEX IF NOT EXISTS idx_call_contact_marks_retry ON call_contact_marks(status, next_retry_at)",
     "CREATE INDEX IF NOT EXISTS idx_talk_apo_events_day ON talk_apo_events(entered_day, deal_id)",

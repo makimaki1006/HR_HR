@@ -15,6 +15,10 @@ drafter: string, label: string,
  */
 error: string | null, drafts: Array<FlowDraft>, 
 /**
+ * 担当でない人に見せていない下書きの数
+ */
+hidden_drafts: number, 
+/**
  * 前に押した動きの結果
  */
 actions: Array<FlowActionStatus>, };

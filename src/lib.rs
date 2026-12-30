@@ -1003,6 +1003,12 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         // 商談メモの保留の録画の取引を人が選ぶ (/api/admin/deal-note/holds*)。管理者だけ。
         // 認可は各ハンドラ (CRM と同じ + 管理者だけ)、書き込みの CSRF も各ハンドラで行う
         .merge(deal_note::holds::router(crm::rbac::CrmAccess::from_env()))
+        // 流れの見張り役 (/api/flow/*)。テスターと管理者だけ。認可と書き込みの CSRF は各ハンドラで行う
+        .merge(flow::routes::router(crm::rbac::CrmAccess::from_env()))
+        // 「やること」の下書き・押した動き・HR_HR 側の記録。認可と CSRF は各ハンドラで行う
+        .merge(flow::drafts::routes::router(
+            crm::rbac::CrmAccess::from_env(),
+        ))
         .merge(protected_routes)
         .merge(admin_routes)
         .merge(jobgen_routes)

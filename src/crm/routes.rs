@@ -280,15 +280,15 @@ pub(super) fn router_with_write(
     )
 }
 
-fn router_full(
+pub(super) fn new_ctx(
     access: CrmAccess,
     queue: super::call_queue::CallQueueState,
     workspace_cache: super::workspace_cache::WorkspaceCache,
     write: super::write::WriteConfig,
     caller_metrics: Arc<super::caller_metrics::CallerMetricsState>,
-) -> Router<Arc<AppState>> {
+) -> Arc<CrmCtx> {
     let write_rate = super::write::WriteRateLimiter::new(write.rate_per_min);
-    let ctx = Arc::new(CrmCtx {
+    Arc::new(CrmCtx {
         access,
         applicants: super::applicants::ApplicantsState::default(),
         metadata_cache: MetadataCache::with_refresh_floor(METADATA_REFRESH_FLOOR),
@@ -305,7 +305,17 @@ fn router_full(
         caller_metrics,
         metric_prefs: super::metric_prefs::PrefsStore::default(),
         custom_metrics: Arc::new(super::custom_metrics::CustomMetricsCache::default()),
-    });
+    })
+}
+
+fn router_full(
+    access: CrmAccess,
+    queue: super::call_queue::CallQueueState,
+    workspace_cache: super::workspace_cache::WorkspaceCache,
+    write: super::write::WriteConfig,
+    caller_metrics: Arc<super::caller_metrics::CallerMetricsState>,
+) -> Router<Arc<AppState>> {
+    let ctx = new_ctx(access, queue, workspace_cache, write, caller_metrics);
     // 管理者の失敗の一覧が、同じ定義のキャッシュで項目の表示名を引く (テストは明示的に差し込む)
     #[cfg(not(test))]
     super::write::register_label_source(ctx.clone());
