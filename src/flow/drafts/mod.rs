@@ -78,10 +78,14 @@ pub mod cs_assigned;
 pub mod listing_status;
 
 // 2-10 応募者の報告
+pub mod applicant_report;
 
 // 2-11 定期の報告書
+pub mod contract_numbers;
+pub mod regular_report;
 
 // 2-12 継続の提案
+pub mod renewal_proposal;
 
 // 2-13 再契約の先
 pub mod winback;
@@ -103,6 +107,7 @@ pub mod prepublish_check;
 // 5-2 架電の順
 
 // 5-3 商談の下調べ
+pub mod meeting_prep;
 
 // 5-4 1on1 の材料
 
@@ -142,11 +147,11 @@ static ALL: &[&dyn Drafter] = &[
     // 2-9 掲載の状態
     &listing_status::DRAFTER,
     // 2-10 応募者の報告
-
+    &applicant_report::DRAFTER,
     // 2-11 定期の報告書
-
+    &regular_report::DRAFTER,
     // 2-12 継続の提案
-
+    &renewal_proposal::DRAFTER,
     // 2-13 再契約の先
     &winback::DRAFTER,
     // 3-3 目標の案
@@ -165,7 +170,7 @@ static ALL: &[&dyn Drafter] = &[
     // 5-2 架電の順
 
     // 5-3 商談の下調べ
-
+    &meeting_prep::DRAFTER,
     // 5-4 1on1 の材料
 
     // 3-4 議事の約束
