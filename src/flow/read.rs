@@ -39,6 +39,8 @@ const MAX_SPLIT_DEPTH: u32 = 8;
 pub struct ReadStats {
     pub searches: u32,
     pub other_calls: u32,
+    /// `searches` のうち、範囲より前の件数を数えた分 (普段の枠とは別の枠で数える。D135)
+    pub range_searches: u32,
 }
 
 impl ReadStats {
@@ -48,6 +50,7 @@ impl ReadStats {
     pub fn add(&mut self, o: ReadStats) {
         self.searches += o.searches;
         self.other_calls += o.other_calls;
+        self.range_searches += o.range_searches;
     }
 }
 
@@ -737,13 +740,9 @@ pub async fn read_rule(
         .any(|c| matches!(c, Condition::NoNewerCompanyDeal))
         && !out.records.is_empty()
     {
-        if let Err(e) = mark_newer_company_deals(client, &mut out.records, stats).await {
-            tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 同じ会社の取引を読めませんでした");
-            out.problems.push(format!(
-                "「{}」: 同じ会社の新しい取引を確かめられませんでした（確かめずに出しています）",
-                rule.rule.label
-            ));
-        }
+        // 確かめられなければ読み取りごと失敗にする (前に読めた結果を残し、次の周回でやり直す。D136)。
+        // 確かめないまま出すと、新しい取引のある会社の取引まで出る
+        mark_newer_company_deals(client, &mut out.records, stats).await?;
     }
     if rule
         .rule
@@ -755,6 +754,16 @@ pub async fn read_rule(
         // 確かめられなければ読み取りごと失敗にする (前に読めた結果を残し、次の周回でやり直す)。
         // 確かめないまま「計上の取引が無い」にすると、間違った行が出る
         mark_booking_deals(client, &mut out.records, stats).await?;
+    }
+    if rule.rule.live_listing.is_some() && !out.records.is_empty() {
+        // 読めなくても失敗にしない (印を入れず、今の形のまま出す。D133)
+        if let Err(e) = mark_listing_states(client, &mut out.records, stats).await {
+            tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 求人の公開の状態を読めませんでした");
+            out.problems.push(format!(
+                "「{}」: 求人の公開の状態を読めなかったので、前に読めた状態で出しています（一度も読めていない取引は、公開中の求人があるかを見ずに出しています）",
+                rule.rule.label
+            ));
+        }
     }
     if rule
         .rule
@@ -1000,6 +1009,54 @@ struct Count {
     first: Option<(i64, FlowRecord)>,
 }
 
+/// 求人 (0-420) の `kyuujin_status` の値
+const LISTING_PUBLISHED: &str = "公開中";
+const LISTING_ENDED: &str = "公開終了";
+
+/// 取引に結び付いた求人 (0-420) のうち、公開中のものと、これから公開するもの (公開中でも公開終了でもない) があるか。
+/// 状態を読めなかった求人は「これから公開する」に数える (出さない側に倒さない)
+async fn mark_listing_states(
+    client: &HubSpotClient,
+    records: &mut [FlowRecord],
+    stats: &mut ReadStats,
+) -> Result<(), HubSpotError> {
+    const STATUS: &str = "kyuujin_status";
+    let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
+    stats.other_calls += ids.len().div_ceil(500) as u32;
+    let linked = client
+        .batch_association_ids_complete("deals", "0-420", &ids)
+        .await?;
+    let listings: Vec<String> = linked
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut status: HashMap<String, String> = HashMap::new();
+    if !listings.is_empty() {
+        stats.other_calls += listings.len().div_ceil(100) as u32;
+        for r in client.batch_read("0-420", &listings, &[STATUS]).await? {
+            let v = (r.properties.get(STATUS).cloned().flatten()).unwrap_or_default();
+            status.insert(r.id, v.trim().to_string());
+        }
+    }
+    for r in records.iter_mut() {
+        let mine: Vec<Option<&str>> = (linked.get(&r.id).into_iter().flatten())
+            .map(|l| status.get(l).map(String::as_str))
+            .collect();
+        let live = mine.contains(&Some(LISTING_PUBLISHED));
+        let pending = mine
+            .iter()
+            .any(|s| !matches!(s, Some(LISTING_PUBLISHED | LISTING_ENDED)));
+        let yn = |b: bool| if b { "yes" } else { "no" }.to_string();
+        r.props.insert(super::detect::LIVE_LISTING.into(), yn(live));
+        r.props
+            .insert(super::detect::PENDING_LISTING.into(), yn(pending));
+    }
+    Ok(())
+}
+
 /// 解約の取引の会社に、解約 (今のステージに入った時刻) より後に作られた別の取引があるか
 async fn mark_newer_company_deals(
     client: &HubSpotClient,
@@ -1008,8 +1065,9 @@ async fn mark_newer_company_deals(
 ) -> Result<(), HubSpotError> {
     let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
     stats.other_calls += ids.len().div_ceil(500) as u32;
+    // 一部の取引・会社だけ読めなかったときも失敗にする (読めなかった分を「新しい取引が無い」にしない)
     let companies = client
-        .batch_association_ids("deals", "companies", &ids)
+        .batch_association_ids_complete("deals", "companies", &ids)
         .await?;
     let all_companies: Vec<String> = companies
         .values()
@@ -1023,21 +1081,26 @@ async fn mark_newer_company_deals(
     } else {
         stats.other_calls += all_companies.len().div_ceil(500) as u32;
         client
-            .batch_association_ids("companies", "deals", &all_companies)
+            .batch_association_ids_complete("companies", "deals", &all_companies)
             .await?
     };
+    let many = many_companies(&deals_of);
     let others: Vec<String> = deals_of
-        .values()
-        .flatten()
+        .iter()
+        .filter(|(c, _)| !many.contains(c.as_str()))
+        .flat_map(|(_, d)| d)
         .filter(|d| !ids.contains(d))
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
     let mut created: HashMap<String, i64> = HashMap::new();
+    // まとめ読みは、読めなかった取引を黙って抜いて返す。返った取引を覚え、返らなかった取引のある会社は確かめられないとする
+    let mut returned: BTreeSet<String> = BTreeSet::new();
     if !others.is_empty() {
         stats.other_calls += others.len().div_ceil(100) as u32;
         for r in client.batch_read("deals", &others, &["createdate"]).await? {
+            returned.insert(r.id.clone());
             if let Some(t) = r
                 .properties
                 .get("createdate")
@@ -1055,6 +1118,11 @@ async fn mark_newer_company_deals(
             .and_then(|s| parse_hubspot_time(s))
             .map(|t| t.timestamp_millis());
         let Some(churned) = churned else { continue };
+        if (companies.get(&r.id).into_iter().flatten()).any(|c| many.contains(c.as_str())) {
+            r.props
+                .insert(super::detect::MANY_COMPANY_DEALS.into(), "yes".into());
+            continue;
+        }
         let newer = companies
             .get(&r.id)
             .into_iter()
@@ -1062,17 +1130,49 @@ async fn mark_newer_company_deals(
             .flat_map(|c| deals_of.get(c).into_iter().flatten())
             .filter(|d| **d != r.id)
             .any(|d| created.get(d).is_some_and(|t| *t > churned));
+        let unread = (companies.get(&r.id).into_iter().flatten())
+            .flat_map(|c| deals_of.get(c).into_iter().flatten())
+            .any(|d| !ids.contains(d) && !returned.contains(d));
+        // 読めた取引に新しい取引があれば、返らない取引が残っていても答えは決まる
+        if unread && !newer {
+            // 新しい取引か分からない。周回が前の結果を使うか、外して数える
+            r.props
+                .insert(super::detect::COMPANY_UNVERIFIED.into(), "yes".into());
+            continue;
+        }
         r.newer_company_deal = Some(newer);
     }
     Ok(())
 }
 
-/// 取引ごとの、同じ会社のほかの取引 (キャンセル・次の契約を見るため)。会社が無い取引は空の一覧
+/// 取引が [`COMPANY_DEALS_LIMIT`](super::detect::COMPANY_DEALS_LIMIT) 件以上付いた会社
+fn many_companies(deals_of: &HashMap<String, Vec<String>>) -> BTreeSet<&str> {
+    deals_of
+        .iter()
+        .filter(|(_, d)| d.len() >= super::detect::COMPANY_DEALS_LIMIT)
+        .map(|(c, _)| c.as_str())
+        .collect()
+}
+
+/// 取引 1 件の、同じ会社のほかの取引
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DealCompanies {
+    /// 同じ会社のほかの取引。確かめられなければ None
+    pub deals: Option<std::sync::Arc<Vec<CompanyDeal>>>,
+    /// 会社のどれかに取引が多く付いている (別の契約を見分けない。D134)
+    pub many: bool,
+    /// 会社はあるが、ほかの取引の一部が読み取りで返らなかった (この回は確かめられていない)
+    pub unverified: bool,
+    /// `unverified` のとき、返ってきた取引だけの一覧 (これだけで答えが決まるなら使う)
+    pub partial: Option<std::sync::Arc<Vec<CompanyDeal>>>,
+}
+
+/// 取引ごとの、同じ会社のほかの取引 (キャンセル・次の契約を見るため)。会社が無い取引は確かめられない (None)
 pub async fn company_deals(
     client: &HubSpotClient,
     ids: &[String],
     stats: &mut ReadStats,
-) -> Result<HashMap<String, Option<std::sync::Arc<Vec<CompanyDeal>>>>, HubSpotError> {
+) -> Result<HashMap<String, DealCompanies>, HubSpotError> {
     let uniq = |it: Vec<String>| -> Vec<String> {
         it.into_iter()
             .collect::<BTreeSet<_>>()
@@ -1092,7 +1192,14 @@ pub async fn company_deals(
             .batch_association_ids_complete("companies", "deals", &all_companies)
             .await?
     };
-    let others = uniq(deals_of.values().flatten().cloned().collect());
+    let many = many_companies(&deals_of);
+    // 取引の多い会社の取引は読まない (見分けに使わないので)
+    let others = uniq(
+        (deals_of.iter())
+            .filter(|(c, _)| !many.contains(c.as_str()))
+            .flat_map(|(_, d)| d.iter().cloned())
+            .collect(),
+    );
     let mut read: HashMap<String, CompanyDeal> = HashMap::new();
     if !others.is_empty() {
         stats.other_calls += others.len().div_ceil(100) as u32;
@@ -1121,31 +1228,50 @@ pub async fn company_deals(
     Ok(ids
         .iter()
         .map(|id| {
+            let mine = companies.get(id).filter(|c| !c.is_empty());
+            if mine.is_some_and(|c| c.iter().any(|c| many.contains(c.as_str()))) {
+                let v = DealCompanies {
+                    many: true,
+                    ..Default::default()
+                };
+                return (id.clone(), v);
+            }
             // 会社が付いていない・返らなかった取引がある: 確かめられない
-            let list: Option<BTreeMap<&str, CompanyDeal>> =
-                companies.get(id).filter(|c| !c.is_empty()).and_then(|c| {
-                    c.iter()
-                        .flat_map(|c| deals_of.get(c).into_iter().flatten())
-                        .filter(|d| *d != id)
-                        .map(|d| read.get(d).map(|r| (d.as_str(), r.clone())))
-                        .collect()
-                });
-            (
-                id.clone(),
-                list.map(|l| std::sync::Arc::new(l.into_values().collect())),
-            )
+            let list: Option<BTreeMap<&str, CompanyDeal>> = mine.and_then(|c| {
+                c.iter()
+                    .flat_map(|c| deals_of.get(c).into_iter().flatten())
+                    .filter(|d| *d != id)
+                    .map(|d| read.get(d).map(|r| (d.as_str(), r.clone())))
+                    .collect()
+            });
+            let unverified = mine.is_some() && list.is_none();
+            let partial = unverified.then(|| {
+                let got: BTreeMap<&str, CompanyDeal> = (mine.into_iter().flatten())
+                    .flat_map(|c| deals_of.get(c).into_iter().flatten())
+                    .filter(|d| *d != id)
+                    .filter_map(|d| read.get(d).map(|r| (d.as_str(), r.clone())))
+                    .collect();
+                std::sync::Arc::new(got.into_values().collect())
+            });
+            let v = DealCompanies {
+                unverified,
+                partial,
+                deals: list.map(|l| std::sync::Arc::new(l.into_values().collect())),
+                many: false,
+            };
+            (id.clone(), v)
         })
         .collect())
 }
 
 /// 求人ごとの記録が、対象の求人の全部にそろっている取引。
-/// 対象 = 取引に結び付いた求人 (0-420) のうち、公開が終わっていないもの。終わった求人に記録が無くてもよい
+/// 対象 = 取引に結び付いた求人 (0-420) のうち、これから公開するもの (公開中でも公開終了でもない)。
+/// 公開中・公開終了の求人に記録が無くてもよい (D148)
 pub async fn complete_listing_records(
     client: &HubSpotClient,
     recorded: &HashMap<&str, std::collections::HashSet<&str>>,
     stats: &mut ReadStats,
 ) -> Result<std::collections::HashSet<String>, HubSpotError> {
-    const ENDED: &str = "公開終了";
     if recorded.is_empty() {
         return Ok(Default::default());
     }
@@ -1155,7 +1281,8 @@ pub async fn complete_listing_records(
     let linked = client
         .batch_association_ids_complete("deals", "0-420", &deals)
         .await?;
-    // 記録の無い求人だけ、公開が終わっているかを読む
+    // 記録の無い求人だけ、公開が終わっているか・もう公開中かを読む。
+    // 記録を求めるのはこれから公開する求人だけ (公開中の求人には求めない。D148)
     let missing = |deal: &str| -> Vec<String> {
         let has = recorded.get(deal);
         linked
@@ -1176,13 +1303,8 @@ pub async fn complete_listing_records(
             .batch_read("0-420", &ids, &["kyuujin_status"])
             .await?
         {
-            if r.properties
-                .get("kyuujin_status")
-                .cloned()
-                .flatten()
-                .as_deref()
-                == Some(ENDED)
-            {
+            let status = r.properties.get("kyuujin_status").cloned().flatten();
+            if matches!(status.as_deref(), Some(LISTING_ENDED | LISTING_PUBLISHED)) {
                 ended.insert(r.id);
             }
         }

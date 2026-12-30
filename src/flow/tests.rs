@@ -1956,6 +1956,80 @@ fn j20b_掲載前の確認はそろうまで出て_j20より期限が先() {
     run.none("J20b", &[deal("2026-12-14")]);
 }
 
+/// D133: 公開中の求人がある取引は、J20 を「ステージを進める」にし、J20b はこれから公開する求人が残っているときだけ出す。
+/// 求人を読めなかった (印が無い) ときは今の形のまま出す
+#[test]
+fn j20とj20bは公開中の求人があれば形を変え_読めなければ今のまま() {
+    use super::detect::{LIVE_LISTING, PENDING_LISTING};
+    let run = Run::new();
+    let deal = |live: Option<&str>, pending: Option<&str>| {
+        let mut r = staged(
+            "92",
+            NOU,
+            "52016154",
+            "2026-12-10T01:00:00Z",
+            &[("consultant", "201"), ("record:prepublish_ok", "")],
+        );
+        for (k, v) in [(LIVE_LISTING, live), (PENDING_LISTING, pending)] {
+            if let Some(v) = v {
+                r.props.insert(k.into(), v.into());
+            }
+        }
+        r
+    };
+    let usual = run.rule("J20").rule.action.clone();
+    let live = run
+        .rule("J20")
+        .rule
+        .live_listing
+        .clone()
+        .unwrap()
+        .action
+        .unwrap();
+    assert!(live.contains("掲載中のステージへ進める"), "{live}");
+    for (l, p, want) in [
+        (Some("yes"), Some("no"), &live),
+        (Some("yes"), Some("yes"), &live),
+        (Some("no"), Some("yes"), &usual),
+        (None, None, &usual),
+    ] {
+        assert_eq!(&run.one("J20", &[deal(l, p)]).action, want, "{l:?} {p:?}");
+    }
+    run.none("J20b", &[deal(Some("yes"), Some("no"))]);
+    run.one("J20b", &[deal(Some("yes"), Some("yes"))]);
+    run.one("J20b", &[deal(Some("no"), Some("no"))]);
+    run.one("J20b", &[deal(None, None)]);
+}
+
+/// D133: 保存した決まりの表に新しい欄 (live_listing) が無ければ、今までの形で出し、画面に知らせる
+#[test]
+fn 保存した表にlive_listingが無ければ今の形で出して知らせる() {
+    let mut cfg = super::rules::FlowConfig::default_rules();
+    assert!(cfg.rules_without_live_listing().is_empty());
+    for r in &mut cfg.rules {
+        if r.id == "J20" || r.id == "J20b" {
+            r.live_listing = None;
+        }
+    }
+    assert_eq!(
+        cfg.rules_without_live_listing(),
+        ["掲載前の確認", "求人を掲載する"]
+    );
+    // 取引以外の決まり・中身の無い欄は保存できない
+    let mut bad = super::rules::FlowConfig::default_rules();
+    for r in &mut bad.rules {
+        if r.id == "J21" || r.id == "J20" {
+            r.live_listing = Some(Default::default());
+        }
+    }
+    let e = bad.validate().unwrap_err();
+    assert_eq!(
+        e.iter().filter(|m| m.contains("live_listing")).count(),
+        2,
+        "{e:?}"
+    );
+}
+
 #[test]
 fn j18とj19は境目の日に両方出ず_すき間も無い() {
     let run = Run::new();
@@ -2176,6 +2250,73 @@ fn j17からj19はキャンセルになった契約を出さない() {
         unknown.company_deals = None;
         run.one(id, &[unknown]);
     }
+}
+
+/// D134: 取引が多く付いた会社では「別の契約がある」の見分けを使わず、行を出して注意を添える
+#[test]
+fn 取引の多い会社は別の契約を見分けず_行に注意を添える() {
+    let run = Run::new();
+    let start = "2026-12-10";
+    let many = |mut r: FlowRecord| {
+        r.props
+            .insert(super::detect::MANY_COMPANY_DEALS.into(), "yes".into());
+        r
+    };
+    let note = super::detect::MANY_COMPANY_DEALS_NOTE;
+    // キャンセルの取引が付いていても、印があれば出す (J17b・J18)
+    let cancel = other_deal(KEI, "53282380", 2, start);
+    for (id, my_start) in [("J17b", start), ("J18", "2026-12-20")] {
+        let mut r = staged(
+            "70",
+            NOU,
+            "52016153",
+            "2026-12-08T01:00:00Z",
+            &[
+                ("consultant", "201"),
+                ("contract_start_date", my_start),
+                ("hubspot_owner_id", "101"),
+            ],
+        );
+        let mut c = cancel.clone();
+        c.contract_start = NaiveDate::parse_from_str(my_start, "%Y-%m-%d").ok();
+        r.company_deals = Some(std::sync::Arc::new(vec![c]));
+        run.none(id, &[r.clone()]);
+        let t = run.one(id, &[many(r)]);
+        assert!(
+            t.action.ends_with(&format!("（{note}）")),
+            "{id}: {}",
+            t.action
+        );
+    }
+    // 次の契約が付いていても、印があれば出す (J24c)。確かめられない (None) でも印があれば出す
+    let mut r = staged(
+        "80",
+        NOU,
+        "66848546",
+        "2026-12-11T01:00:00Z",
+        &[("contract_start_date", "2026-09-20")],
+    );
+    r.company_deals = Some(std::sync::Arc::new(vec![other_deal(
+        NOU,
+        "52016155",
+        4,
+        "2026-12-20",
+    )]));
+    run.none("J24c", &[r.clone()]);
+    let t = run.one("J24c", &[many(r.clone())]);
+    assert!(t.action.contains(note), "{}", t.action);
+    r.company_deals = None;
+    let t = run.one("J24c", &[many(r)]);
+    assert!(t.action.contains(note), "{}", t.action);
+    // 同じ会社の新しい取引 (J25)
+    let mut r = staged("94", NOU, "52016159", "2026-09-10T01:00:00Z", &[]);
+    r.newer_company_deal = Some(true);
+    run.none("J25", &[r.clone()]);
+    let t = run.one("J25", &[many(r)]);
+    assert!(t.action.contains(note), "{}", t.action);
+    // 別の契約を見ない決まりには添えない
+    let t = run.one("J24", &[many(expiring("52016157", "2027-02-10", ""))]);
+    assert!(!t.action.contains(note), "{}", t.action);
 }
 
 /// D111: 継続のヨミのまま満了日を過ぎたら、翌営業日の期限で出る

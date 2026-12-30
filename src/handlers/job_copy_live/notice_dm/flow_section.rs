@@ -21,7 +21,9 @@ use crate::audit::AuditDb;
 use crate::flow::detect::jst;
 use crate::flow::rules::{NAME_MISMATCH, NO_PROPERTY};
 use crate::flow::units::{self, Units};
-use crate::flow::worker::{FlowState, CUT_SHORT, NEVER_JUDGED, NOT_COUNTED};
+use crate::flow::worker::{
+    FlowState, CARRIED_NOTE, CUT_SHORT, NEVER_JUDGED, NOT_COUNTED, NOT_VERIFIED,
+};
 use crate::flow::{AssigneeSource, FlowTask};
 use crate::handlers::job_copy_live::weekly_review::Flagged;
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
@@ -29,8 +31,10 @@ use std::collections::{BTreeMap, HashMap};
 
 /// 見張り役の「うまくいっていないこと」のうち、その決まり・約束の行がまだ 1 件も出ていないことを表す言葉。
 /// 見張り役の側の文が変わったら試験で気づく (`the_watch_words_are_still_used_by_the_worker`)。
-const NOT_SHOWN: [&str; 3] = [
+const NOT_SHOWN: [&str; 4] = [
     NEVER_JUDGED,
+    // 同じ会社の取引を確かめられず、外した取引がある (前の内容も無い)
+    NOT_VERIFIED,
     "まだ出せていません",
     "この決まりのやることは出していません",
 ];
@@ -509,6 +513,11 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
         notes.push(format!(
             "⚠ 判定を止めていて、{place}に入っていないもの: {}",
             stopped.join("・")
+        ));
+    }
+    if let Some(names) = labels(&[CARRIED_NOTE]) {
+        notes.push(format!(
+            "⚠ 同じ会社の取引の一部を読めず、前に確かめた結果（24 時間まで）で出しているもの: {names}"
         ));
     }
     if let Some(names) = labels(&[CUT_SHORT]) {
@@ -1066,6 +1075,38 @@ mod tests {
         assert!(out[2].ends_with(": 別のつなぎ目"));
         assert!(out[4].starts_with("⚠ 担当ごとの件数をまだ数えている途中"));
         assert!(out[4].ends_with(": 数える前のつなぎ目"), "{}", out[4]);
+    }
+
+    /// 同じ会社の取引を確かめられず外した取引がある回は、「前に読めた内容」とは書かず、抜けていることを書く
+    /// 前に確かめた結果で出している取引がある回は、朝の知らせにもそう書く
+    #[test]
+    fn deals_judged_with_an_earlier_result_are_written() {
+        let problems = vec![format!("「CS の担当を決める」: {CARRIED_NOTE} 2 件")];
+        let i = Input {
+            problems: &problems,
+            ..input(&[], Role::Cs, ME)
+        };
+        assert_eq!(
+            lines(&i),
+            ["⚠ 同じ会社の取引の一部を読めず、前に確かめた結果（24 時間まで）で出しているもの: CS の担当を決める"]
+        );
+    }
+
+    #[test]
+    fn deals_left_out_for_unverified_companies_are_written() {
+        let problems = vec![format!(
+            "「次の契約の取引を作る」: 同じ会社の取引を{NOT_VERIFIED}が 3 件あります（やることには出していません。次の周回で確かめます）"
+        )];
+        let i = Input {
+            partial: true,
+            problems: &problems,
+            ..input(&[], Role::Cs, ME)
+        };
+        assert_eq!(
+            lines(&i),
+            ["⚠ まだ確かめられていないものがあり、下に入っていません: 次の契約の取引を作る"]
+        );
+        assert!(about(&i).ends_with("（読めていない決まりがあり、件数は足りません）"));
     }
 
     #[test]

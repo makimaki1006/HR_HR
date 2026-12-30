@@ -330,6 +330,17 @@ fn in_scope(rule: &ResolvedRule, r: &FlowRecord, owners: &HashMap<String, OwnerI
     if !rule.rule.pipelines.is_empty() && !rule.rule.pipelines.contains(&r.pipeline) {
         return false;
     }
+    // 公開中の求人があり、これから公開する求人が残っていない取引には出さない (D133。読めなければ印が無いので出る)
+    if rule
+        .rule
+        .live_listing
+        .as_ref()
+        .is_some_and(|l| l.only_pending)
+        && r.prop(LIVE_LISTING) == Some("yes")
+        && r.prop(PENDING_LISTING) == Some("no")
+    {
+        return false;
+    }
     // 記録の入った取引には出さない (周回は、記録を読めたときだけ記録を付ける。読めなければ付かないので出る)
     if rule
         .rule
@@ -406,7 +417,9 @@ fn time_conditions_hold(
                     (false, Some(d)) => d <= start,
                 })
         }
-        Condition::NoNewerCompanyDeal => r.newer_company_deal != Some(true),
+        Condition::NoNewerCompanyDeal => {
+            many_company_deals(r) || r.newer_company_deal != Some(true)
+        }
         Condition::NotSameDay { property, other } => {
             let day = |p: &str| {
                 r.prop(p)
@@ -448,6 +461,9 @@ fn contract_start(r: &FlowRecord) -> Option<NaiveDate> {
 /// キャンセルは、元の計上を残したまま別の取引で足される。計上し直した契約と、同じ日に始まる契約がほかに続いている会社は、
 /// キャンセルとみなさない (どの契約のキャンセルかは分からないので、出しておく)
 fn cancelled(r: &FlowRecord, pipeline: &str, stage_ids: &[String]) -> bool {
+    if many_company_deals(r) {
+        return false;
+    }
     let (Some(deals), Some(start)) = (&r.company_deals, contract_start(r)) else {
         return false;
     };
@@ -470,6 +486,9 @@ fn has_next_contract(
     pipelines: &[String],
     not_stage_ids: &[String],
 ) -> Option<bool> {
+    if many_company_deals(r) {
+        return Some(false);
+    }
     let (deals, start) = (r.company_deals.as_ref()?, contract_start(r)?);
     Some(deals.iter().any(|d| {
         pipelines.contains(&d.pipeline)
@@ -481,6 +500,49 @@ fn has_next_contract(
 /// [`Condition::NoBookingDeal`] の答えを読み取り側が記録に入れる所 (HubSpot の項目ではない)。
 /// `"yes"` = 計上の取引が関連にある、`"no"` = 無い。調べられなかった取引には入れない
 pub const BOOKING_DEAL: &str = "flow_booking_deal";
+
+/// 取引が多く付いた会社 (D134)。この件数以上の取引が付いた会社では、「別の契約がある」の見分けを使わない (仮)。
+/// 何百件も取引が付いた会社では、ほかの取引のどれかが当たって、出すべき行が出なくなるため
+pub const COMPANY_DEALS_LIMIT: usize = 100;
+
+/// 取引の会社のどれかに [`COMPANY_DEALS_LIMIT`] 件以上の取引が付いていることを、読み取り側が記録に入れる所 (`"yes"`)。
+/// この印がある取引は、別の契約を見る条件 (キャンセル・次の契約・同じ会社の新しい取引) を成り立つとみなし、行に注意を添える
+pub const MANY_COMPANY_DEALS: &str = "flow_many_company_deals";
+
+/// 同じ会社のほかの取引の一部が読み取りで返らず、同じ会社の新しい取引があるかを確かめられなかった取引 (`"yes"`)。
+/// 読み取り側が入れ、周回が前に確かめた結果に置き換えるか、やることから外して数える
+pub const COMPANY_UNVERIFIED: &str = "flow_company_unverified";
+
+/// 同じ会社の新しい取引を最後に確かめた時刻 (RFC 3339)。周回が入れ、前の結果を使ってよいかを見るのに使う
+pub const COMPANY_CHECKED_AT: &str = "flow_company_checked_at";
+
+/// [`MANY_COMPANY_DEALS`] の取引の行に添える注意
+pub const MANY_COMPANY_DEALS_NOTE: &str =
+    "この会社には取引が多く付いていて、別の契約があるか確かめられません";
+
+/// 取引に公開中の求人があるか (`"yes"` / `"no"`)。[`Rule::live_listing`](super::rules::Rule::live_listing) の
+/// 決まりだけ読み取り側が入れる。求人を読めなければ入れない (今の形のまま出す。D133)
+pub const LIVE_LISTING: &str = "flow_live_listing";
+
+/// 取引に、これから公開する求人 (公開中でも公開終了でもない求人) が残っているか (`"yes"` / `"no"`)。入れ方は [`LIVE_LISTING`] と同じ
+pub const PENDING_LISTING: &str = "flow_pending_listing";
+
+/// 同じ会社の取引 (`r.company_deals`) だけで、次の契約を見る条件が「出さない」に決まるか。
+/// 一部の取引が返らなかった回に、返った取引だけで答えが決まるかを見る。
+/// キャンセルは見ない (返らない取引が計上し直しの契約なら答えが逆になるので、返った取引だけでは決まらない)
+pub(crate) fn other_contracts_rule_out(rule: &ResolvedRule, r: &FlowRecord) -> bool {
+    rule.rule.conditions.iter().any(|c| match c {
+        Condition::NoNextContract {
+            pipelines,
+            not_stage_ids,
+        } => has_next_contract(r, pipelines, not_stage_ids) == Some(true),
+        _ => false,
+    })
+}
+
+pub(crate) fn many_company_deals(r: &FlowRecord) -> bool {
+    r.prop(MANY_COMPANY_DEALS) == Some("yes")
+}
 
 /// [`Condition::NoteOnStartDay`] の答えを読み取り側が記録に入れる所 (HubSpot の項目ではない)。
 /// `"yes"` = 始まりの日に作られたメモがある、`"no"` = 無い。始まりの日が今日でない取引には入れない
@@ -789,7 +851,7 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         junction: rule.rule.id.clone(),
         junction_label: rule.rule.label.clone(),
         step_from: rule.rule.step_from.clone(),
-        action: rule.rule.action.clone(),
+        action: row_action(rule, one),
         assignee_email: email,
         assignee_name: name,
         assignee_missing: missing,
@@ -814,6 +876,27 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
             .and_then(|r| day_of(r, MEETING_DATE))
             .map(|d| d.to_string()),
         can_mark_done: rule.rule.can_mark_done,
+    }
+}
+
+/// 行のやること。公開中の求人がある取引は決まりの文を置き換え (D133)、別の契約を見分けられない取引には注意を添える (D134)
+fn row_action(rule: &ResolvedRule, r: Option<&FlowRecord>) -> String {
+    let live = (rule.rule.live_listing.as_ref())
+        .and_then(|l| l.action.as_deref())
+        .filter(|_| r.is_some_and(|r| r.prop(LIVE_LISTING) == Some("yes")));
+    let base = live.unwrap_or(&rule.rule.action).to_string();
+    match r {
+        Some(r)
+            if many_company_deals(r)
+                && rule
+                    .rule
+                    .conditions
+                    .iter()
+                    .any(Condition::uses_other_contracts) =>
+        {
+            format!("{base}（{MANY_COMPANY_DEALS_NOTE}）")
+        }
+        _ => base,
     }
 }
 

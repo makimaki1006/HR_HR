@@ -267,6 +267,68 @@ async fn reverse_proof_no_retry_gives_rate_limited() {
     assert_eq!(fake.count(), 1);
 }
 
+/// D136: 裏の読み取りだけ、429 のときにやり直しを足し、待ちを延ばす。画面の読み取りは今までどおり。
+/// 延ばした待ちの合計が上限に達したら、ふだんの待ち方に戻る
+#[tokio::test]
+async fn patience_extends_429_retries_only_for_background() {
+    // 4 回 429 のあと 200
+    let four_then_ok: Responder = Arc::new(|i, _| {
+        if i < 4 {
+            Resp::json(429, json!({})).header("retry-after", "0")
+        } else {
+            Resp::json(200, contact_json())
+        }
+    });
+    let total = Duration::from_secs(5);
+    // 画面の読み取り: 2 回のやり直しで尽きる
+    let (base, fake) = spawn_fake(four_then_ok.clone()).await;
+    let c = client(&base, fast_opts()).with_rate_limit_patience(total);
+    let err = c
+        .get_object("contacts", "101", &["email"])
+        .await
+        .unwrap_err();
+    assert_eq!(err, HubSpotError::RateLimited);
+    assert_eq!(fake.count(), 3);
+    // 裏の読み取り: 足したやり直しで読める。待ちは 2・4・8・16 倍 (20ms の最低待ちの)
+    let (base, fake) = spawn_fake(four_then_ok.clone()).await;
+    let c = client(&base, fast_opts())
+        .background()
+        .with_rate_limit_patience(total);
+    c.get_object("contacts", "101", &["email"]).await.unwrap();
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 5);
+    let gap = |i: usize| calls[i + 1].at.duration_since(calls[i].at);
+    assert!(gap(0) >= Duration::from_millis(40), "{:?}", gap(0));
+    assert!(gap(3) >= Duration::from_millis(320), "{:?}", gap(3));
+    // 延ばす合計が尽きた: ふだんの 2 回で終わる
+    let (base, fake) = spawn_fake(four_then_ok).await;
+    let c = client(&base, fast_opts())
+        .background()
+        .with_rate_limit_patience(Duration::from_millis(50));
+    let err = c
+        .get_object("contacts", "101", &["email"])
+        .await
+        .unwrap_err();
+    assert_eq!(err, HubSpotError::RateLimited);
+    assert_eq!(fake.count(), 3);
+    assert_eq!(super::PATIENT_EXTRA_RETRIES, 3);
+}
+
+/// 429 以外の失敗 (5xx) は、裏の読み取りでも延ばさない
+#[tokio::test]
+async fn patience_does_not_extend_server_errors() {
+    let (base, fake) = spawn_fake(always(503, json!({}))).await;
+    let c = client(&base, fast_opts())
+        .background()
+        .with_rate_limit_patience(Duration::from_secs(5));
+    let err = c
+        .get_object("contacts", "101", &["email"])
+        .await
+        .unwrap_err();
+    assert_eq!(err, HubSpotError::Upstream { status: 503 });
+    assert_eq!(fake.count(), 3);
+}
+
 #[tokio::test]
 async fn retry_after_is_honored_over_base_delay() {
     // base delay は 1ms。Retry-After: 1 (秒) を守れば 2 回目の受信は 1 秒以上後

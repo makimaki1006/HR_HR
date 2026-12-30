@@ -214,7 +214,14 @@ pub struct HubSpotClient {
     priority: Priority,
     /// 読み取りの回数の上限 (付けた複製だけ。[`Self::with_budget`])
     budget: Option<Arc<Budget>>,
+    /// 429 のときに長く待つ時間の残り (付けた複製だけ。[`Self::with_rate_limit_patience`])
+    patience: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
+
+/// [`HubSpotClient::with_rate_limit_patience`] の複製が、429 のときに足すやり直しの回数
+pub const PATIENT_EXTRA_RETRIES: u32 = 3;
+/// [`HubSpotClient::with_rate_limit_patience`] の複製の、429 のやり直し 1 回の待ちの上限
+pub const PATIENT_MAX_WAIT: Duration = Duration::from_secs(30);
 
 /// 回数の上限。使った回数と、上限に当たって断ったか
 struct Budget {
@@ -454,6 +461,7 @@ impl HubSpotClient {
             }),
             priority: Priority::Interactive,
             budget: None,
+            patience: None,
         })
     }
 
@@ -522,7 +530,39 @@ impl HubSpotClient {
             inner: self.inner.clone(),
             priority,
             budget: self.budget.clone(),
+            patience: self.patience.clone(),
         }
+    }
+
+    /// 裏の読み取り ([`Priority::Background`]) だけ、429 のときに長く待つ複製 (D136)。
+    /// やり直しを [`PATIENT_EXTRA_RETRIES`] 回足し、待ちを `rate_limited_min_wait` の 2・4・8… 倍 (上限 [`PATIENT_MAX_WAIT`]) に延ばす。
+    /// 延ばした待ちの合計が `total` に達したら、ふだんの待ち方に戻す (周回が長くなりすぎないように)。
+    /// 画面の操作の優先度 ([`Priority::Interactive`] など) では何も変わらない
+    pub fn with_rate_limit_patience(&self, total: Duration) -> Self {
+        Self {
+            patience: Some(Arc::new(std::sync::atomic::AtomicU64::new(
+                total.as_millis() as u64,
+            ))),
+            ..self.clone()
+        }
+    }
+
+    /// 429 のやり直し `attempt` 回目 (0 から) を長く待つなら、その待ち時間。残りがあれば差し引く
+    fn patient_wait(&self, attempt: u32, normal: Duration) -> Option<Duration> {
+        if self.priority != Priority::Background
+            || attempt >= self.inner.opts.max_retries + PATIENT_EXTRA_RETRIES
+        {
+            return None;
+        }
+        let left = self.patience.as_ref()?;
+        let wait = (self.inner.opts.rate_limited_min_wait)
+            .saturating_mul(2u32.saturating_pow(attempt + 1))
+            .max(normal)
+            .min(PATIENT_MAX_WAIT);
+        let ms = wait.as_millis() as u64;
+        left.fetch_update(Ordering::AcqRel, Ordering::Acquire, |r| r.checked_sub(ms))
+            .ok()
+            .map(|_| wait)
     }
 
     pub fn priority(&self) -> Priority {
@@ -1708,12 +1748,6 @@ impl HubSpotClient {
                 Attempt::Ok(v) => return Ok(v),
                 Attempt::Fatal(e) => return Err(e),
                 Attempt::Retryable { err, wait } => {
-                    if attempt >= self.inner.opts.max_retries {
-                        return Err(err);
-                    }
-                    if let Some(b) = &self.budget {
-                        b.used.fetch_add(1, Ordering::AcqRel);
-                    }
                     let exp = self
                         .inner
                         .opts
@@ -1725,6 +1759,17 @@ impl HubSpotClient {
                         backoff = backoff.max(self.inner.opts.rate_limited_min_wait);
                     }
                     let backoff = backoff.min(MAX_RETRY_WAIT);
+                    // 裏の読み取りは、混んでいる (429) ときだけ長く待ってやり直す
+                    let patient = (err == HubSpotError::RateLimited)
+                        .then(|| self.patient_wait(attempt, backoff))
+                        .flatten();
+                    if attempt >= self.inner.opts.max_retries && patient.is_none() {
+                        return Err(err);
+                    }
+                    if let Some(b) = &self.budget {
+                        b.used.fetch_add(1, Ordering::AcqRel);
+                    }
+                    let backoff = patient.unwrap_or(backoff);
                     tracing::warn!(
                         error_kind = err.error_kind(),
                         attempt = attempt + 1,
