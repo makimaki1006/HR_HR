@@ -12,7 +12,7 @@ import {
   summarize,
   unassignedOnly,
 } from "./flowModel";
-import type { FlowTask } from "./types";
+import type { FlowTask } from "../../generated/FlowTask";
 
 const TODAY = "2026-12-30";
 
@@ -26,6 +26,8 @@ function task(over: Partial<FlowTask> & { junction: string }): FlowTask {
     assignee_email: "synthetic@example.test",
     assignee_name: "合成担当",
     assignee_missing: false,
+    assignee_source: "confirmed",
+    has_draft: false,
     object_type: "deal",
     object_id: "1",
     title: "合成案件",
@@ -128,8 +130,7 @@ describe("期限の区切り", () => {
 
 
 describe("担当の決まり方", () => {
-  it("応答に assignee_source が無いときは confirmed と読む", () => {
-    expect(assigneeState(task({ junction: "J04" }))).toBe("confirmed");
+  it("confirmed と取引の項目で決めた担当は印を出さない", () => {
     expect(
       assigneeState(task({ junction: "J04", assignee_source: "confirmed" })),
     ).toBe("confirmed");
@@ -165,13 +166,10 @@ describe("担当の決まり方", () => {
     expect(unassignedOnly(rows).map((row) => row.object_id)).toEqual(["1"]);
   });
 
-  it("見本に候補・決まっていない・項目なしの行がそれぞれある", () => {
+  it("見本に候補・決まっていないの行がそれぞれある", () => {
     const fixture = buildFixtureResponse(TODAY);
     expect(fixture.tasks.filter((t) => assigneeState(t) === "candidate")).toHaveLength(1);
     expect(fixture.tasks.filter((t) => assigneeState(t) === "fallback")).toHaveLength(1);
-    expect(
-      fixture.tasks.filter((t) => t.assignee_source === undefined && t.has_draft === undefined),
-    ).toHaveLength(1);
   });
 });
 

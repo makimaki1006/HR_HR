@@ -6,9 +6,10 @@ import type { FlowActRequest } from "../../generated/FlowActRequest";
 import type { FlowActResponse } from "../../generated/FlowActResponse";
 import type { FlowDraft } from "../../generated/FlowDraft";
 import type { FlowDraftResponse } from "../../generated/FlowDraftResponse";
+import type { FlowSettleRequest } from "../../generated/FlowSettleRequest";
 import type { FlowTask } from "../../generated/FlowTask";
 import { formatDateTimeJst } from "../job-copy/format";
-import { DraftCard, type DraftViewProps } from "./draftParts";
+import { DraftCard, OWNER_ONLY, type DraftViewProps } from "./draftParts";
 import "./drafts.css";
 import { draftViews } from "./drafts";
 
@@ -23,7 +24,12 @@ function errorText(error: ApiError, fallback: string): string {
   return fallback;
 }
 
+/** 行ごとに別の部品にする（別のやることに替わったとき、前の下書きを残さない）。 */
 export function DraftPanel({ task }: { task: FlowTask }) {
+  return <Panel key={task.key} task={task} />;
+}
+
+function Panel({ task }: { task: FlowTask }) {
   const [data, setData] = useState<FlowDraftResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -91,15 +97,27 @@ export function DraftPanel({ task }: { task: FlowTask }) {
     setBusy(false);
   }
 
+  async function settle(drafter: string, draftId: string, done: boolean, result: string) {
+    setBusy(true);
+    setNotice(null);
+    const body: FlowSettleRequest = { drafter, draft_id: draftId, done, result };
+    const res = await apiPost<FlowActResponse>(`${base}/settle`, body);
+    if (!res.ok) setNotice(errorText(res.error, "結果を残せませんでした。"));
+    apply(await fetchDraft(true));
+    setBusy(false);
+  }
+
   async function saveRecord(kind: string, value: string, subId = ""): Promise<boolean> {
     setBusy(true);
     setNotice(null);
     const res = await apiPut<unknown>(`/api/flow/records/${encodeURIComponent(task.object_id)}/${encodeURIComponent(kind)}`, {
       value,
       sub_id: subId,
+      // 見ていた値。ほかの人が先に変えていたら、書かずに知らせる
+      base: data?.records.find((r) => r.kind === kind && r.sub_id === subId)?.value ?? "",
     });
     if (!res.ok) setNotice(errorText(res.error, "記録を残せませんでした。"));
-    else apply(await fetchDraft(true));
+    apply(await fetchDraft(true));
     setBusy(false);
     return res.ok;
   }
@@ -111,6 +129,11 @@ export function DraftPanel({ task }: { task: FlowTask }) {
       {data === null && error === null && <p role="status">下書きを作っています…</p>}
       {data !== null && (
         <>
+          {data.problems.map((p) => (
+            <p key={p} role="alert">
+              {p}
+            </p>
+          ))}
           {data.groups.length === 0 && <p>このやることに下書きはありません。</p>}
           {data.groups.map((group) => {
             const props: DraftViewProps = {
@@ -120,19 +143,21 @@ export function DraftPanel({ task }: { task: FlowTask }) {
               busy,
               act: (draft, choice) => act(group.drafter, draft, choice),
               saveRecord,
+              settle: (draftId, done, result) => settle(group.drafter, draftId, done, result),
             };
             const View = draftViews[group.drafter];
             return (
               <section key={group.drafter} aria-label={group.label}>
                 <h3>{group.label}</h3>
                 {group.error !== null && <p role="alert">{group.error}</p>}
-                {group.error === null && View !== undefined ? (
+                {group.hidden_drafts > 0 && <p className="flow-off">{OWNER_ONLY}</p>}
+                {group.error === null && group.drafts.length > 0 && View !== undefined ? (
                   <Suspense fallback={<p role="status">読み込み中…</p>}>
                     <View {...props} />
                   </Suspense>
                 ) : (
                   group.drafts.map((draft) => (
-                    <DraftCard key={draft.id} draft={draft} group={group} busy={busy} act={props.act} />
+                    <DraftCard key={draft.id} draft={draft} {...props} />
                   ))
                 )}
               </section>

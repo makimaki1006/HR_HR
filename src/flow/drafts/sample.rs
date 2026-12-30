@@ -16,6 +16,9 @@ pub static TEXT: SettingSpec = SettingSpec {
     check: check_text,
 };
 
+/// この題名の「やること」では、わざと落ちる
+pub const PANIC_TITLE: &str = "落ちる";
+
 pub struct Sample;
 
 impl Drafter for Sample {
@@ -31,28 +34,60 @@ impl Drafter for Sample {
     fn settings(&self) -> Vec<&'static SettingSpec> {
         vec![&TEXT]
     }
+    fn prebuild(&self) -> bool {
+        true
+    }
     fn build<'a>(
         &'a self,
         task: &'a FlowTask,
         ctx: &'a DraftCtx,
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
+            assert!(task.title != PANIC_TITLE, "見本の部品を落とす");
             let deal = ctx
                 .hubspot()?
-                .get_object_fresh("deals", &task.object_id, &["bpo_16"])
+                .get_object_fresh(
+                    "deals",
+                    &task.object_id,
+                    &["bpo_16", "scheduled_business_meeting_date"],
+                )
                 .await?;
             let now = deal.properties.get("bpo_16").cloned().flatten();
             let text = ctx.setting(&TEXT);
+            // 会議の下書きの名前に商談の日時を入れる (日時が変わったら作り直せる)
+            let at = deal
+                .properties
+                .get("scheduled_business_meeting_date")
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| "2026-12-20T14:00:00+09:00".into());
+            let at = chrono::DateTime::parse_from_rfc3339(&at)
+                .map_err(|_| DraftError("商談の日時を読めません".into()))?;
+            let zoom = meeting_id("zoom", at);
             // 前に会議を作っていれば、その URL を本文に入れる
             let url = ctx
-                .action(self.id(), "zoom")
+                .action(self.id(), &zoom)
                 .filter(|a| a.state == super::super::actions::FlowActionState::Done)
                 .map(|a| a.result.clone());
             Ok(vec![
                 FlowDraft {
                     id: "memo".into(),
                     kind: FlowDraftKind::Fields,
+                    // だれが見てもよい下書きにだけ付ける。会議・メールは付けない (担当と管理者だけ)
+                    audience: FlowAudience::All,
                     title: "メモの案".into(),
+                    sources: vec![
+                        FlowDraftSource {
+                            label: "取引".into(),
+                            audience: FlowAudience::All,
+                            ..Default::default()
+                        },
+                        FlowDraftSource {
+                            label: "過去の連絡".into(),
+                            quote: Some("架空の本文".into()),
+                            ..Default::default()
+                        },
+                    ],
                     would_write: vec![WouldWrite {
                         label: "タスクメモ".into(),
                         object: "deals".into(),
@@ -66,7 +101,7 @@ impl Drafter for Sample {
                     ..Default::default()
                 },
                 FlowDraft {
-                    id: "zoom".into(),
+                    id: zoom,
                     kind: FlowDraftKind::Zoom,
                     title: "会議の案".into(),
                     would_send: vec![WouldSend {
@@ -82,6 +117,11 @@ impl Drafter for Sample {
                     id: "mail".into(),
                     kind: FlowDraftKind::Mail,
                     title: "案内メール".into(),
+                    files: vec![FlowDraftFile::new(
+                        "架空.csv",
+                        FlowFileKind::Csv,
+                        "項目,値\n".into(),
+                    )?],
                     body_text: Some(format!(
                         "{}{}",
                         fill(text.as_str().unwrap_or(""), &[("担当", "担当1")]),

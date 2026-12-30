@@ -268,6 +268,11 @@ fn stage_only_allowed(api: &str, name: &str, stage: Option<&StageMove>) -> bool 
 pub struct CrmStageMove {
     pub pipeline_id: String,
     pub stage_id: String,
+    /// 見ていたときのステージ。入れると、今のステージがこれ (か移す先) と違えば書かない。**再送のときも比べる**
+    /// (再送を待つ間に人が別のステージへ動かしたものを、戻さないため)。CRM の画面は入れない (今までどおり)
+    #[serde(default)]
+    #[ts(optional)]
+    pub from_stage_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -894,10 +899,21 @@ pub async fn prepare_owned(
             changed.push(k.clone());
         }
     }
+    let mut shown: Vec<String> = step.set.keys().cloned().collect();
+    if let Some((s, from)) = step
+        .stage
+        .as_ref()
+        .and_then(|s| Some((s, s.from_stage_id.as_deref()?)))
+    {
+        let now = cur_of("dealstage");
+        if now.as_deref() != Some(from) && now.as_deref() != Some(s.stage_id.as_str()) {
+            changed.push("dealstage".into());
+            shown.push("dealstage".into());
+        }
+    }
     if !changed.is_empty() {
-        let current = step
-            .set
-            .keys()
+        let current = shown
+            .iter()
             .map(|k| (k.clone(), cur_of(k)))
             .collect::<BTreeMap<_, _>>();
         return Err(Stop::Conflict {
@@ -1274,6 +1290,7 @@ async fn build_steps(
                 stage_move = Some(StageMove {
                     pipeline_id: s.pipeline_id.clone(),
                     stage_id: s.stage_id.clone(),
+                    from_stage_id: s.from_stage_id.clone(),
                 });
             }
             _ => {
