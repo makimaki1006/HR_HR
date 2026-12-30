@@ -1,0 +1,262 @@
+//! 3-5 掲載前の確認の日の記録（取引 + 求人ごと）。
+//!
+//! CS が原稿を最後に確かめた日を、HubSpot に項目を作らず HR_HR 側の記録（`flow_records` の
+//! `prepublish_ok`、D02）に残す。表と口（`PUT /api/flow/records/{取引}/{種類}`）は 2-0（`records.rs`）にある。
+//! ここは今の状態を出す下書き。
+//!
+//! ## 記録の形（2-0 の `records.rs` と同じ）
+//! - 値は確認した日（`YYYY-MM-DD`）1 つ。押した人と時刻は、記録の `by` / `at`（保存の口が入れる）
+//! - 取り消しは空の値で保存する。空の記録は読まれないので「記録なし」に戻る。前後の値は 2-0 が `activity_logs` に残す
+//! - 確認した日は J20 を「入稿」の「やること」に分けるときの日の元（2-0 の周回が `record:prepublish_ok` で読む）
+//!
+//! ## やらないこと
+//! HubSpot に項目を作らない。公開しない。確認済みでも自動では入稿しない（媒体に入れるのは人）。
+
+use chrono::NaiveDate;
+
+use super::super::records::PREPUBLISH_OK;
+use super::listing_status::{read_listings, ListingRow, MAX_LISTINGS};
+use super::*;
+use crate::hubspot::deep_link;
+use crate::hubspot::RecordType;
+
+/// 求人ごとの状態を sources に出す上限。
+const MAX_LISTING_SOURCES: usize = 10;
+/// 掲載前の確認の対象から外す求人の状態（`kyuujin_status`）。公開を終えた求人は確かめる原稿が無いので数えない
+/// （D64。2-0 の周回の `complete_listing_records` と同じ）。
+pub const NOT_TARGET_STATUS: &str = "公開終了";
+
+/// 掲載前の確認の対象か（公開終了でない求人）。
+pub fn is_target(listing: &ListingRow) -> bool {
+    listing.status != NOT_TARGET_STATUS
+}
+
+/// 記録の値（確認した日）。`YYYY-MM-DD` でなければ None。
+pub fn confirmed_day(record: &FlowRecordValue) -> Option<NaiveDate> {
+    let v = record.value.trim();
+    (v.len() == 10)
+        .then(|| NaiveDate::parse_from_str(v, "%Y-%m-%d").ok())
+        .flatten()
+}
+
+pub static DRAFTER: Prepublish = Prepublish;
+
+pub struct Prepublish;
+
+impl Drafter for Prepublish {
+    fn id(&self) -> &'static str {
+        "prepublish"
+    }
+    fn label(&self) -> &'static str {
+        "掲載前の確認の記録"
+    }
+    fn junctions(&self) -> &'static [&'static str] {
+        &["J20"]
+    }
+    fn build<'a>(
+        &'a self,
+        task: &'a FlowTask,
+        ctx: &'a DraftCtx,
+    ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
+        Box::pin(async move {
+            if task.object_type != super::super::FlowObjectType::Deal || task.object_id.is_empty() {
+                return Err(DraftError(
+                    "この下書きは取引の「やること」にだけ出せます".into(),
+                ));
+            }
+            let (listings, truncated) = read_listings(ctx, &task.object_id).await?;
+            let rows: Vec<Row> = listings
+                .into_iter()
+                .map(|listing| Row {
+                    record: ctx
+                        .records
+                        .iter()
+                        .find(|r| r.kind == PREPUBLISH_OK && r.sub_id == listing.id)
+                        .cloned(),
+                    listing,
+                })
+                .collect();
+            Ok(assemble(task, &rows, truncated, ctx.unread))
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 組み立て（純粋。読むのは rows だけ）
+// ---------------------------------------------------------------------------
+
+/// 求人 1 件と、その求人に対する掲載前の確認の記録（保存された値）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub listing: ListingRow,
+    pub record: Option<FlowRecordValue>,
+}
+
+/// 同じ求人名が 2 つあることもあるので、欄の名前に求人の番号を添える。
+fn row_label(l: &ListingRow) -> String {
+    if l.title.is_empty() {
+        format!("求人 {}", l.id)
+    } else {
+        format!("{}（求人 {}）", l.title, l.id)
+    }
+}
+
+/// 下書きを組み立てる。確認した記録は、確認した日と、押した人・時刻を出す。
+/// `unread` は HR_HR 側の記録を読めなかったとき（記録が無いとは言えない）。
+pub fn assemble(task: &FlowTask, rows: &[Row], truncated: bool, unread: bool) -> Vec<FlowDraft> {
+    let portal = deep_link::hubspot_portal_id();
+    let mut warnings: Vec<String> = Vec::new();
+    if truncated {
+        warnings.push(format!(
+            "求人が {MAX_LISTINGS} 件を超えています。最初の {MAX_LISTINGS} 件だけ見ています"
+        ));
+    }
+    if rows.is_empty() {
+        warnings.push("この案件に求人がありません。".into());
+    }
+    let mut unreadable = 0;
+    let mut confirmed = 0;
+    let targets = rows.iter().filter(|r| is_target(&r.listing)).count();
+    let mut fields = Vec::with_capacity(rows.len() + 1);
+    for row in rows {
+        if !is_target(&row.listing) {
+            fields.push(FlowDraftField {
+                label: row_label(&row.listing),
+                current: Some(format!("対象外（{NOT_TARGET_STATUS}）")),
+                proposed: None,
+                source: "HubSpot の求人票の kyuujin_status".into(),
+            });
+            continue;
+        }
+        let (state, next) = match &row.record {
+            None if unread => (
+                "読めませんでした".to_string(),
+                "案件管理で記録を確かめてください".to_string(),
+            ),
+            None => (
+                "記録なし".to_string(),
+                "CS が案件管理で「掲載前の確認をした」を押します".to_string(),
+            ),
+            Some(r) => match confirmed_day(r) {
+                None => {
+                    unreadable += 1;
+                    (
+                        "記録が読めません".to_string(),
+                        "案件管理で記録を確かめてください".to_string(),
+                    )
+                }
+                Some(day) => {
+                    confirmed += 1;
+                    let who = if r.by.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("・{}", r.by.trim())
+                    };
+                    let at = if r.at.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("・{}", r.at.trim())
+                    };
+                    (
+                        format!("確認済み（{day}{who}{at}）"),
+                        "媒体に入稿します（公開は人が押します）".to_string(),
+                    )
+                }
+            },
+        };
+        fields.push(FlowDraftField {
+            label: row_label(&row.listing),
+            current: Some(state),
+            proposed: Some(next),
+            source: "HR_HR の記録（flow_records の prepublish_ok）".into(),
+        });
+    }
+    if unread {
+        warnings.push(
+            "HR_HR 側の記録を読めませんでした。「確認済み」の数は、記録が入っていても 0 に見えることがあります。"
+                .into(),
+        );
+    }
+    if unreadable > 0 {
+        warnings.push(format!(
+            "記録が読めない求人が {unreadable} 件あります。確認済みとは扱いません。"
+        ));
+    }
+    let mut all = vec![FlowDraftField {
+        label: "確認済みの求人".into(),
+        current: Some(if targets == 0 && !rows.is_empty() {
+            format!(
+                "対象の求人がありません（{NOT_TARGET_STATUS}の {} 件は数えない）",
+                rows.len()
+            )
+        } else if targets == rows.len() {
+            format!("{confirmed} / {targets} 件")
+        } else {
+            format!(
+                "{confirmed} / {targets} 件（{NOT_TARGET_STATUS}の {} 件は数えない）",
+                rows.len() - targets
+            )
+        }),
+        proposed: None,
+        source: "HR_HR の記録（flow_records の prepublish_ok）".into(),
+    }];
+    all.extend(fields);
+
+    let mut sources = vec![
+        FlowDraftSource {
+            label: "案件管理（掲載前の確認を押す画面）".into(),
+            url: Some(format!("/app/job-copy?deal={}", task.object_id)),
+            quote: None,
+            at: None,
+            audience: FlowAudience::Owner,
+        },
+        FlowDraftSource {
+            label: "取引（HubSpot）".into(),
+            url: Some(deep_link::record_url(
+                &portal,
+                RecordType::Deal,
+                &task.object_id,
+            )),
+            quote: None,
+            at: None,
+            audience: FlowAudience::Owner,
+        },
+    ];
+    for row in rows.iter().take(MAX_LISTING_SOURCES) {
+        sources.push(FlowDraftSource {
+            label: row_label(&row.listing),
+            url: Some(format!(
+                "https://app.hubspot.com/contacts/{portal}/record/0-420/{}/",
+                row.listing.id
+            )),
+            quote: None,
+            at: None,
+            audience: FlowAudience::Owner,
+        });
+    }
+    if rows.len() > MAX_LISTING_SOURCES {
+        warnings.push(format!(
+            "求人が {} 件あります。求人ごとのリンクは最初の {MAX_LISTING_SOURCES} 件だけ出しています",
+            rows.len()
+        ));
+    }
+
+    vec![FlowDraft {
+        id: "records".into(),
+        kind: FlowDraftKind::Checklist,
+        title: "掲載前の確認の記録（取引 + 求人ごと）".into(),
+        body_text: Some(
+            "「掲載前の確認をした」を押すと、確認した日と押した人・時刻が HR_HR の記録に残ります。\
+             取り消すと記録は空に戻り、前の値は HR_HR の操作の記録に残ります。HubSpot には書きません。"
+                .into(),
+        ),
+        fields: all,
+        warnings,
+        sources,
+        ..Default::default()
+    }]
+}
+
+#[cfg(test)]
+#[path = "prepublish_tests.rs"]
+mod tests;

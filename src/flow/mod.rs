@@ -17,12 +17,18 @@
 pub mod actions;
 pub mod detect;
 pub mod drafts;
+pub mod external;
+pub mod list_intake;
+pub mod maekaku;
 pub mod order;
 pub mod read;
 pub mod records;
+pub mod roles;
+pub mod roles_guess;
 pub mod routes;
 pub mod rules;
 pub mod worker;
+pub mod zoom_meeting;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -114,6 +120,8 @@ pub(crate) fn export_ts(cfg: &ts_rs::Config) {
 
 #[cfg(test)]
 pub(crate) mod drafts_tests;
+#[cfg(test)]
+mod registry_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

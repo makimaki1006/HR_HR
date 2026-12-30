@@ -70,7 +70,23 @@ pub struct FlowConfig {
     /// 役割 → メールの候補 (組織の対応表 (3-2) から作る。画面の表示だけに使い、`assignee_source = "candidate"`)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub role_candidates: BTreeMap<String, String>,
+    /// 架電禁止のステージ (営業の先として案を出さない取引)。保存された表に無ければ既定の表のもの
+    #[serde(default = "d_no_call_stages")]
+    pub no_call_stages: Vec<NoCallStage>,
     pub rules: Vec<Rule>,
+}
+
+/// 架電禁止のステージ 1 つ。判定は ID、名前は人が読むためと、画面に出す理由に使う
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoCallStage {
+    pub stage: String,
+    pub stage_id: String,
+}
+
+/// 前に保存された表 (この欄が無い) でも、架電禁止を見落とさない
+fn d_no_call_stages() -> Vec<NoCallStage> {
+    FlowConfig::default_rules().no_call_stages
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -420,6 +436,20 @@ impl FlowConfig {
             if parse_holiday(h).is_none() {
                 e.push(format!(
                     "休みの日「{h}」は YYYY-MM-DD か MM-DD で書いてください"
+                ));
+            }
+        }
+        if self.no_call_stages.is_empty() {
+            e.push("架電禁止のステージ (no_call_stages) を空にはできません".into());
+        }
+        for n in &self.no_call_stages {
+            if n.stage.trim().is_empty()
+                || n.stage_id.is_empty()
+                || !n.stage_id.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                e.push(format!(
+                    "架電禁止のステージ「{}」には、名前と ID (stage_id) の両方を書いてください",
+                    n.stage
                 ));
             }
         }

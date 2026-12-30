@@ -165,6 +165,10 @@ pub(crate) struct Item {
     /// 古い宿題（決まった日が `OLD_DAYS` 日より前か、期限を `OVERDUE_OLD_DAYS` 日以上過ぎた）。
     /// 消さずに、画面では「古い宿題」に畳む。
     pub(crate) old: bool,
+    /// 約束を見分ける印（名前を伏せる前の文の要約値の頭。文は戻せない）。画面には返さない。
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) mark: String,
 }
 
 /// 要約の無い電話（決まったことが抜けているかもしれない）。
@@ -1405,6 +1409,152 @@ pub(crate) fn page_url(deal: &str) -> String {
     format!("/app/job-copy?deal={deal}")
 }
 
+/// 3-4（external の決まり）用。取引のカードから「決まったこと」を一覧にして返す。
+/// 文面は `card` の中で `mask_names` を通した伏せ済みの文（応募者・顧客の担当者の名前は出さない）。
+/// 対象を絞る（弊社の分・期限があるものだけ）のは、受け取る側（`flow::external`）の役目。
+pub(crate) fn promises_of(card: &DealCard) -> Vec<crate::flow::external::ExternalPromise> {
+    use crate::flow::external::{ExternalPromise, ExternalWho};
+    card.items
+        .iter()
+        .map(|i| ExternalPromise {
+            deal_id: card.deal_id.clone(),
+            deal_name: card.deal_name.clone(),
+            text: i.text.clone(),
+            who: match i.who {
+                Who::Ours => ExternalWho::Ours,
+                Who::Customer => ExternalWho::Customer,
+                Who::Both => ExternalWho::Both,
+                Who::Unknown => ExternalWho::Unknown,
+            },
+            due: i.due.clone(),
+            said_on: i.said_on.clone(),
+            from_minutes: matches!(i.from, ItemFrom::Minutes),
+            evidence: i.evidence.clone(),
+            event: i.event,
+            old: i.old,
+            mark: i.mark.clone(),
+            quote: i.quote.clone(),
+            link: i.link.clone(),
+            link_label: i.link_label.clone(),
+            stale: i.stale.clone(),
+        })
+        .collect()
+}
+
+/// 約束の一覧（`only` があればその取引だけ）。画面と同じ記録・同じ組み立てから作る。
+///
+/// Zoom の予定は見ない（約束には要らない）。コンサルKPI のシートは手元の値を使い、「見ている人がいる」とは
+/// 伝えない（見張り役の周回が、夜・休日の取り直しを起こさないため）。
+pub(crate) async fn promises(
+    service: &JobReadService,
+    only: Option<&str>,
+) -> Result<Vec<crate::flow::external::ExternalPromise>, ToolError> {
+    let today = today();
+    let view = owner_todo::view(service).await;
+    let Some(snapshot) = view.snapshot.filter(|s| s.complete) else {
+        return Err(ToolError::Preparing);
+    };
+    let owners = owner_todo::owners(service).await?;
+    let deals: Vec<DealIn> = snapshot
+        .deals
+        .iter()
+        .filter(|(id, d)| active(d) && only.is_none_or(|o| o == id.as_str()))
+        .map(|(id, d)| DealIn {
+            id: id.clone(),
+            name: d.record.value("dealname").unwrap_or("").to_string(),
+            ..Default::default()
+        })
+        .collect();
+    if deals.is_empty() {
+        return Ok(vec![]);
+    }
+    let assigned: BTreeSet<&str> = snapshot
+        .deals
+        .values()
+        .filter(|d| active(d))
+        .filter_map(|d| d.assignment.consultant.as_deref())
+        .collect();
+    let staff: Vec<String> = owners
+        .iter()
+        .filter(|o| assigned.contains(o.id.as_str()))
+        .map(|o| o.name.clone())
+        .collect();
+    let cq = crate::handlers::call_quality::routes::cq_state()
+        .map_err(|_| ToolError::Cannot("コンサルKPI のシートが設定されていません".into()))?;
+    let sheets = cs::load(&cq.client, &cq.store)
+        .await
+        .map_err(|_| ToolError::Cannot("コンサルKPI のシートを読めませんでした".into()))?;
+    let summary = cs::load_call_summary(&cq.client, &cq.store, false).await;
+    let listing = listing_changes(service).await;
+    tokio::task::spawn_blocking(move || {
+        let internal = internal_of(&staff, &sheets);
+        deals
+            .iter()
+            .flat_map(|d| {
+                promises_of(&card_of(
+                    d,
+                    vec![],
+                    &sheets,
+                    summary.as_deref(),
+                    listing.as_ref(),
+                    &internal,
+                    today,
+                ))
+            })
+            .collect()
+    })
+    .await
+    .map_err(|_| ToolError::Cannot("取引の記録を組み立てられませんでした".into()))
+}
+
+/// 直近 7 日に変わった求人（取引 → (日, 求人名, 項目)）。集計が無ければ None。読み直しは始めない。
+type ListingChanges = HashMap<String, Vec<(NaiveDate, String, Vec<&'static str>)>>;
+
+async fn listing_changes(service: &JobReadService) -> Option<ListingChanges> {
+    let (_, by) = super::super::recent_changes::changes_by_deal(service).await?;
+    Some(
+        by.into_iter()
+            .map(|(deal, v)| {
+                let rows = v
+                    .into_iter()
+                    .map(|c| {
+                        let title = c.title.unwrap_or_else(|| format!("番号 {}", c.listing_id));
+                        (jst(c.at).0, title, c.fields)
+                    })
+                    .collect();
+                (deal, rows)
+            })
+            .collect(),
+    )
+}
+
+/// 社内の人の名前（コンサル担当と、MTG のホスト）。
+fn internal_of(staff: &[String], sheets: &cs::Sheets) -> Internal {
+    let mtg = &sheets.mtg;
+    Internal::new(
+        staff
+            .iter()
+            .map(String::as_str)
+            .chain(mtg.rows.iter().map(|r| mtg.get(r, "ホスト氏名"))),
+    )
+}
+
+/// 取引 1 件の記録を読み、カードにする。
+fn card_of(
+    deal: &DealIn,
+    upcoming: Vec<Upcoming>,
+    sheets: &cs::Sheets,
+    summary: Option<&crate::handlers::call_quality::sheets::SheetData>,
+    listing: Option<&ListingChanges>,
+    internal: &Internal,
+    today: NaiveDate,
+) -> DealCard {
+    let detail = cs::deal_detail::build_deal_detail(sheets, summary, Some(&deal.id), None, today);
+    let events = detail["events"].as_array().cloned().unwrap_or_default();
+    let changes = listing.map(|m| m.get(&deal.id).map_or(&[][..], Vec::as_slice));
+    card(deal, upcoming, &events, changes, internal, today)
+}
+
 /// 取引の出来事（`cs_dashboard::deal_detail` の `events`。新しい順）から、カードを作る。
 pub(crate) fn card(
     deal: &DealIn,
@@ -1754,6 +1904,8 @@ fn item(
     internal: &Internal,
     today: NaiveDate,
 ) -> Item {
+    // 伏せ方の決まりや社員の一覧が変わっても、同じ約束は同じ印になるように、伏せる前の文から作る
+    let mark = crate::flow::external::short_hash(&text);
     let text = mask_names(&text, internal);
     let due_date = match due {
         Due::Date(d) => Some(d),
@@ -1776,6 +1928,7 @@ fn item(
         }
     }
     Item {
+        mark,
         event,
         old,
         limit,
@@ -2345,7 +2498,7 @@ pub(crate) struct Loaded {
     /// Zoom の予定と、読めなかった担当。Zoom の設定が無ければ None。
     pub(crate) zoom: Option<(Vec<ZoomPlan>, Vec<String>)>,
     /// 取引 → 直近 7 日に変わった求人 (日, 求人名, 項目)。集計が無ければ None。
-    pub(crate) listing: Option<HashMap<String, Vec<(NaiveDate, String, Vec<&'static str>)>>>,
+    pub(crate) listing: Option<ListingChanges>,
     pub(crate) notes: Vec<String>,
 }
 
@@ -2373,12 +2526,7 @@ pub(crate) fn assemble(l: Loaded) -> ReminderAnswer {
     let scope: HashSet<String> = l.deals.iter().map(|d| d.id.clone()).collect();
     let mut plans: Plans = BTreeMap::new();
     let mtg = &l.sheets.mtg;
-    let internal = Internal::new(
-        l.staff
-            .iter()
-            .map(String::as_str)
-            .chain(mtg.rows.iter().map(|r| mtg.get(r, "ホスト氏名"))),
-    );
+    let internal = internal_of(&l.staff, &l.sheets);
     let minutes_rows: Vec<(String, NaiveDate, String)> = mtg
         .rows
         .iter()
@@ -2473,30 +2621,18 @@ pub(crate) fn assemble(l: Loaded) -> ReminderAnswer {
             "求人の変更の記録（直近 7 日）をまだ読めていません。求人の約束は「確かめてください」のままです".into(),
         );
     }
-    let empty = Vec::new();
     let summaries_known = l.summary.is_some();
     let mut cards: Vec<DealCard> = l
         .deals
         .iter()
         .filter(|d| near.contains_key(&d.id))
         .map(|d| {
-            let detail = cs::deal_detail::build_deal_detail(
-                &l.sheets,
-                l.summary.as_deref(),
-                Some(&d.id),
-                None,
-                l.today,
-            );
-            let events = detail["events"].as_array().cloned().unwrap_or_default();
-            let changes = l
-                .listing
-                .as_ref()
-                .map(|m| m.get(&d.id).unwrap_or(&empty).as_slice());
-            let mut c = card(
+            let mut c = card_of(
                 d,
                 near.get(&d.id).cloned().unwrap_or_default(),
-                &events,
-                changes,
+                &l.sheets,
+                l.summary.as_deref(),
+                l.listing.as_ref(),
                 &internal,
                 l.today,
             );
@@ -2659,22 +2795,7 @@ pub(crate) async fn run(
     let zoom = zoom_plans(&hosts).await.ok();
 
     // ---- 求人の変更（直近 7 日の集計。読み直しは始めない） ----
-    let listing = super::super::recent_changes::changes_by_deal(service)
-        .await
-        .map(|(_, by)| {
-            by.into_iter()
-                .map(|(deal, v)| {
-                    let rows = v
-                        .into_iter()
-                        .map(|c| {
-                            let title = c.title.unwrap_or_else(|| format!("番号 {}", c.listing_id));
-                            (jst(c.at).0, title, c.fields)
-                        })
-                        .collect();
-                    (deal, rows)
-                })
-                .collect()
-        });
+    let listing = listing_changes(service).await;
     let mut notes = Vec::new();
     if view.refreshing {
         notes.push("取引の一覧を読み直しています。少し古いことがあります".into());

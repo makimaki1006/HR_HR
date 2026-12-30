@@ -334,6 +334,14 @@ fn expected_end(start: NaiveDate, months: u32) -> Option<NaiveDate> {
     }
 }
 
+/// 利用期間の月数。月の数でちょうど割り切れなければ None
+fn months_of_period(from: NaiveDate, to: NaiveDate) -> Option<u32> {
+    let near = (to.year() - from.year()) * 12 + to.month() as i32 - from.month() as i32;
+    (near.max(1)..=near + 1)
+        .map(|m| m as u32)
+        .find(|m| expected_end(from, *m) == Some(to))
+}
+
 fn norm_plan(s: &str) -> String {
     s.nfkc()
         .filter(|c| !c.is_whitespace())
@@ -880,19 +888,35 @@ pub fn first_check(
             ));
         }
     }
+    // 明細の月数。書かれていなければ利用期間から数える
+    let months: Vec<Option<u32>> = form
+        .lines
+        .iter()
+        .map(|l| {
+            l.months
+                .or_else(|| l.period.and_then(|(from, to)| months_of_period(from, to)))
+        })
+        .collect();
+    for (i, l) in form.lines.iter().enumerate() {
+        if let (None, Some((from, to))) = (months[i], l.period) {
+            problems.push(format!(
+                "明細{}行目: 月数が書かれておらず、利用期間（{} ～ {}）からも決まらないため、単価と小計を比べられません",
+                i + 1,
+                day(from),
+                day(to)
+            ));
+        }
+    }
     // 明細の単価 × 月数 と 小計
     if let Some(s) = form.subtotal {
-        let complete = !form.lines.is_empty()
-            && form
-                .lines
-                .iter()
-                .all(|l| l.unit_price.is_some() && l.months.is_some());
-        if complete {
-            let sum: i64 = form
-                .lines
-                .iter()
-                .map(|l| l.unit_price.unwrap_or(0) * l.months.unwrap_or(0) as i64)
-                .sum();
+        let rows: Option<Vec<i64>> = form
+            .lines
+            .iter()
+            .zip(&months)
+            .map(|(l, m)| Some(l.unit_price? * i64::from((*m)?)))
+            .collect();
+        if let Some(rows) = rows.filter(|r| !r.is_empty()) {
+            let sum: i64 = rows.iter().sum();
             if (sum - s).abs() > cfg.tax_tolerance_yen.abs() {
                 problems.push(format!(
                     "明細の単価 × 月数の合計 {}円 と 小計(税別) {}円 が合いません",

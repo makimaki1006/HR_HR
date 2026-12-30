@@ -499,6 +499,19 @@ fn is_leading_sep(c: char) -> bool {
         )
 }
 
+/// 値の前・行の頭にあっても意味を変えない飾り。**これだけ**は、読まなくても読み残しに数えない。
+/// `-` (`～` もここに揃う)・`→`・`▲`・`※` は、幅・変更・マイナス・注記の印のことがあるので入れない
+fn is_decor(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ':' | '=' | '・' | '●' | '■' | '◆')
+}
+
+/// `outer` の中の一部 `inner` の場所 (始まり, 終わり。バイト)
+fn span_in(outer: &str, inner: &str) -> (usize, usize) {
+    let start = inner.as_ptr() as usize - outer.as_ptr() as usize;
+    debug_assert!(start + inner.len() <= outer.len());
+    (start, start + inner.len())
+}
+
 /// 値の途中で切る見出しの、直前に要る区切り (空白かコロン)
 fn is_cut_sep(c: char) -> bool {
     c.is_whitespace() || matches!(c, ':' | '：' | '|' | '｜')
@@ -713,20 +726,18 @@ fn same_value(field: FormField, a: &str, b: &str) -> bool {
     }
 }
 /// 行の頭と終わりの区切りを落とす (文字の欄)。
-fn clean_text(s: &str) -> String {
+fn clean_text(s: &str) -> &str {
     s.trim()
         .trim_matches(|c: char| matches!(c, ':' | '=' | '-' | '>' | '→' | '・' | '、' | '。'))
         .trim()
-        .to_string()
 }
 
 /// 見出しの直後の区切りだけを落とす (金額・日付・月数の欄)。
 /// `-` は負の金額 (値引) なので落とさない。
-fn clean_value(s: &str) -> String {
+fn clean_value(s: &str) -> &str {
     s.trim()
         .trim_start_matches(|c: char| matches!(c, ':' | '=' | '>' | '→'))
         .trim()
-        .to_string()
 }
 
 fn is_text_field(field: FormField) -> bool {
@@ -736,7 +747,7 @@ fn is_text_field(field: FormField) -> bool {
     )
 }
 
-fn clean(field: FormField, s: &str) -> String {
+fn clean(field: FormField, s: &str) -> &str {
     if is_text_field(field) {
         clean_text(s)
     } else {
@@ -744,13 +755,13 @@ fn clean(field: FormField, s: &str) -> String {
     }
 }
 
-/// 明細の行頭に付く行番号 (1〜2 桁) を外す。
-fn strip_row_number(s: &str) -> String {
+/// 明細の行頭に付く行番号 (1〜2 桁) を外す。戻り値は (行番号の文字, 残り)
+fn strip_row_number(s: &str) -> (&str, &str) {
     let digits = s.chars().take_while(|c| c.is_ascii_digit()).count();
-    if (1..=2).contains(&digits) && s.chars().nth(digits).is_some_and(|c| !c.is_ascii_digit()) {
-        s[digits..].trim_start().to_string()
+    if (1..=2).contains(&digits) && s.len() > digits {
+        (&s[..digits], s[digits..].trim_start())
     } else {
-        s.to_string()
+        (&s[..0], s)
     }
 }
 
@@ -1090,27 +1101,19 @@ fn read_labeled(
     all: &[(FormField, String)],
     used: &mut Used,
 ) -> Labeled {
-    let end_of = |s: &str| {
-        if matches!(
-            field,
-            FormField::Subtotal | FormField::Tax | FormField::Total | FormField::LineUnitPrice
-        ) {
-            amount_end(field, s)
-        } else {
-            s.len()
-        }
-    };
     let mut found: Vec<(String, String)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        let Some((_, end)) = find_label_at_start(line, labels) else {
+        let Some((start, end)) = find_label_at_start(line, labels) else {
             continue;
         };
         let rest = &line[end..];
         let rest = cut_position(rest, all, &cfg.extra, field).map_or(rest, |p| &rest[..p]);
-        used.mark(i, 0, end + end_of(rest));
+        used.mark_decor(i, line, 0, start);
+        used.mark(i, start, end);
         let rest = clean(field, rest);
+        used.mark_value(i, line, end, rest, field);
         if !rest.is_empty() {
-            found.push((rest, line.clone()));
+            found.push((rest.to_string(), line.clone()));
             continue;
         }
         // 見出しの行に値がない。ほかの見出しが並んでいるなら (表の見出し) 読めない
@@ -1136,13 +1139,13 @@ fn read_labeled(
             return Labeled::problem(format!("{}: 見出しの次の行に値がありません", field.label()));
         };
         let cand = cut_position(next, all, &cfg.extra, field).map_or(next.as_str(), |p| &next[..p]);
-        used.mark(i + 1, 0, end_of(cand));
         let cand = clean(field, cand);
+        used.mark_value(i + 1, next, 0, cand, field);
         if cand.is_empty() {
             return Labeled::problem(format!("{}: 見出しの次の行に値がありません", field.label()));
         }
         if matches!(field, FormField::Addressee | FormField::CorporateName)
-            && looks_like_address(&cand)
+            && looks_like_address(cand)
         {
             return Labeled::problem(format!(
                 "{}: 次の行が住所のように見えるため読めません（{}）",
@@ -1150,7 +1153,7 @@ fn read_labeled(
                 cand
             ));
         }
-        found.push((cand, next.clone()));
+        found.push((cand.to_string(), next.clone()));
     }
     match found.len() {
         0 => Labeled::not_found(),
@@ -1273,9 +1276,10 @@ enum RowOutcome {
 /// 明細の表 (見出しの行の次に来る、値だけの行) の 1 行を読む。
 ///
 /// 単価は行の最初の金額を読む (シートの並びは 単価 → 合計)。見出しに単価の列が無いときは読まない
-/// (合計を単価と読み違えないため)。
+/// (合計を単価と読み違えないため)。`row_no` は表の何行目か (行番号は、これと同じときだけ読んだとする)。
 fn parse_row(
     line: &str,
+    row_no: usize,
     cfg: &Labels,
     all: &[(FormField, String)],
     read_unit_price: bool,
@@ -1346,10 +1350,16 @@ fn parse_row(
 
     let lead =
         cut_position(line, all, &cfg.extra, FormField::LinePlan).map_or(line, |p| &line[..p]);
-    let plan = strip_row_number(&clean_text(lead));
+    let text = clean_text(lead);
+    let (number, plan) = strip_row_number(text);
 
-    // 読むのに使った場所
-    let mut used = vec![(0, lead.len())];
+    // 読むのに使った場所。プランとして使った文字だけ (捨てた記号・順番の違う行番号は読み残しに出す)
+    let plan_at = span_in(line, plan);
+    let mut used = vec![plan_at];
+    used.extend(decor_spans(line, 0, plan_at.0));
+    if number.parse() == Ok(row_no) {
+        used.push(span_in(line, number));
+    }
     let mut at = |a: &(usize, String)| used.push((a.0, a.0 + a.1.len()));
     if read_unit_price {
         amounts.first().map(&mut at);
@@ -1373,7 +1383,7 @@ fn parse_row(
     }
     RowOutcome::Row {
         line: FormLine {
-            plan: (!plan.is_empty()).then_some(plan),
+            plan: (!plan.is_empty()).then(|| plan.to_string()),
             unit_price,
             months,
             start,
@@ -1402,13 +1412,16 @@ fn is_table_header(line: &str, cfg: &Labels) -> bool {
 /// 表の見出しの行で、知っている列の見出しに印を付ける (同じ列は 1 回だけ)
 fn mark_header(no: usize, line: &str, cfg: &Labels, used: &mut Used) {
     let columns = [
-        &cfg.line_plan,
         &cfg.line_period,
         &cfg.line_unit_price,
         &cfg.line_months,
         &cfg.line_start,
         &cfg.line_other,
     ];
+    if let Some((a, b)) = find_label_at_start(line, &cfg.line_plan) {
+        used.mark_decor(no, line, 0, a);
+        used.mark(no, a, b);
+    }
     for c in columns {
         if let Some((a, b)) = find_label_bounded(line, c) {
             used.mark(no, a, b);
@@ -1447,7 +1460,8 @@ fn read_lines(
                 if !in_table {
                     continue;
                 }
-                match parse_row(line, cfg, all, read_unit_price, read_other) {
+                let row_no = form.lines.len() + 1;
+                match parse_row(line, row_no, cfg, all, read_unit_price, read_other) {
                     RowOutcome::Row {
                         line: row,
                         problems,
@@ -1671,10 +1685,10 @@ pub fn read_form_text(text: &str, labels: &FormLabels) -> OrderForm {
                     // 控えの同じ宛名も、比べて同じと確かめた
                     for (no, x) in lines.iter().enumerate() {
                         if found.contains(&x) {
-                            used.mark(no, 0, x.len());
+                            used.mark_value(no, x, 0, clean_text(x), FormField::Addressee);
                         }
                     }
-                    form.addressee = Some(clean_text(l));
+                    form.addressee = Some(clean_text(l).to_string());
                     form.quotes
                         .insert(FormField::Addressee.key().to_string(), l.clone());
                 }
@@ -1739,6 +1753,34 @@ impl Used {
         self.0.push((line, start, end));
     }
 
+    /// `line` の `start..end` にある飾り ([`is_decor`]) だけに印を付ける
+    fn mark_decor(&mut self, no: usize, line: &str, start: usize, end: usize) {
+        for (a, b) in decor_spans(line, start, end) {
+            self.mark(no, a, b);
+        }
+    }
+
+    /// 値として使った文字 (`value` は `line` の一部) と、`from` から値までの飾りに印を付ける。
+    /// 値を整えるときに捨てた文字 (`～`・`→` など) には付けない
+    fn mark_value(&mut self, no: usize, line: &str, from: usize, value: &str, field: FormField) {
+        let (start, end) = span_in(line, value);
+        self.mark_decor(no, line, from, start);
+        let amount = matches!(
+            field,
+            FormField::Subtotal | FormField::Tax | FormField::Total | FormField::LineUnitPrice
+        );
+        if !amount {
+            self.mark(no, start, end);
+            return;
+        }
+        let read = &value[..amount_end(field, value)];
+        let number = &read[..read.find('(').unwrap_or(read.len())];
+        // 金額の後ろの `-` は、`～` (○円から) を揃えたものかもしれないので読んだとしない
+        let kept = number.trim_end().trim_end_matches('-').len();
+        self.mark(no, start, start + kept);
+        self.mark(no, start + number.len(), start + read.len());
+    }
+
     /// 印の付いていない文字があるか (空白と、列の区切りの縦線は数えない)
     fn has_left(&self, no: usize, line: &str) -> bool {
         line.char_indices().any(|(i, c)| {
@@ -1750,6 +1792,15 @@ impl Used {
                     .any(|(n, a, b)| *n == no && (*a..*b).contains(&i))
         })
     }
+}
+
+/// `line` の `start..end` にある飾りの場所
+fn decor_spans(line: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    line[start..end]
+        .char_indices()
+        .filter(|(_, c)| is_decor(*c))
+        .map(|(i, c)| (start + i, start + i + c.len_utf8()))
+        .collect()
 }
 
 /// 読むのに使っていない文字がある行を、そのままの文字で残す

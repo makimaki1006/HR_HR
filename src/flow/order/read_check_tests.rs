@@ -1212,6 +1212,113 @@ fn tax_must_follow_the_rate() {
     assert!(r.problems.iter().any(|p| p.contains("税額 0円")));
 }
 
+/// 値を整えるときに捨てた文字も読み残しに出す (4 回目のレビュー 1)
+#[test]
+fn characters_dropped_from_a_value_are_unread() {
+    let check = |text: &str| {
+        let f = read_form_text(text, &labels());
+        first_check(&f, &base_deal(), &FirstCheckConfig::default())
+    };
+    let row = "架空プランA 2026";
+    for (text, left) in [
+        // 「○円から」・続き・変わる前と後・マイナス
+        (LABELED.replace("123,000円", "123,000円～"), "123,000円-"),
+        (
+            LABELED.replace("1,476,000円", "1,476,000円～"),
+            "1,476,000円-",
+        ),
+        (
+            LABELED.replace("1,623,600円", "1,623,600円 ～"),
+            "1,623,600円 -",
+        ),
+        (
+            LABELED.replace("1,476,000円", "1,476,000～(税別)"),
+            "1,476,000-",
+        ),
+        (LABELED.replace("単価 ", "単価 → "), "単価 →"),
+        (
+            LABELED.replace("架空プランA", "架空プランA～"),
+            "架空プランA-",
+        ),
+        (
+            LABELED.replace("架空プランA", "→ 架空プランA →"),
+            "→ 架空プランA →",
+        ),
+        (LABELED.replace("小計", "▲小計"), "▲小計"),
+        (LABELED.replace("単価", "※単価"), "※単価"),
+        // 1 行しか読めていないのに 2・3 行目の番号
+        (CLEAN.replace(row, &format!("3 {row}")), "3 架空プランA"),
+        (CLEAN.replace(row, &format!("3{row}")), "3架空プランA"),
+        (CLEAN.replace(row, &format!("② {row}")), "2 架空プランA"),
+        (CLEAN.replace(row, &format!("→ {row}")), "→ 架空プランA"),
+        (
+            CLEAN.replace(row, "架空プランA～ 2026"),
+            "架空プランA- 2026",
+        ),
+    ] {
+        let r = check(&text);
+        assert_ne!(r.verdict, Verdict::AllMatch, "{text}");
+        assert!(
+            r.problems
+                .iter()
+                .any(|p| p.contains("読んでいない文字") && p.contains(left)),
+            "{left}: {:?}",
+            r.problems
+        );
+    }
+    // 意味を変えない飾りと、順番どおりの行番号では止めない
+    for text in [
+        LABELED.replace("単価 ", "■単価: "),
+        LABELED.replace("プラン ", "・プラン = "),
+        LABELED.replace("1,476,000円", "1,476,000円 (税抜)"),
+        CLEAN.replace(row, &format!("1 {row}")),
+        CLEAN.replace(row, &format!("・{row}")),
+        CLEAN.replace("品目", "■品目"),
+    ] {
+        let r = check(&text);
+        assert_eq!(r.verdict, Verdict::AllMatch, "{text}: {:?}", r.problems);
+    }
+}
+
+/// 数量が無ければ、利用期間の月数で単価と小計を比べる (4 回目のレビュー 2)
+#[test]
+fn unit_price_is_checked_by_the_period_when_months_are_missing() {
+    let check = |text: &str| {
+        let f = read_form_text(text, &labels());
+        first_check(&f, &base_deal(), &FirstCheckConfig::default())
+    };
+    let text = LABELED.replace("数量 12 か月\n", "");
+    let r = check(&text);
+    assert_eq!(r.verdict, Verdict::AllMatch, "{:?}", r.problems);
+    for unit in ["23,000円", "0円", "1,476,000円"] {
+        let r = check(&text.replace("123,000円", unit));
+        assert_eq!(r.verdict, Verdict::NeedsReview, "{unit}");
+        assert!(
+            r.problems.iter().any(|p| p.contains("単価 × 月数")),
+            "{unit}: {:?}",
+            r.problems
+        );
+    }
+    // 同じ明細が 2 回書かれ、小計は 1 回分
+    let twice = format!("{text}プラン 架空プランA\n単価 246,000円\n");
+    assert_ne!(check(&twice).verdict, Verdict::AllMatch);
+
+    // 期間が月の数で割り切れなければ、一致とは言わない
+    let mut f = base_form();
+    f.lines[0].months = None;
+    f.lines[0].period = Some((d(2026, 8, 10), d(2027, 8, 20)));
+    let mut deal = base_deal();
+    deal.months = None;
+    deal.end = Some(d(2027, 8, 20));
+    let r = first_check(&f, &deal, &FirstCheckConfig::default());
+    assert_eq!(r.verdict, Verdict::NeedsReview);
+    assert!(
+        r.problems.iter().any(|p| p.contains("決まらないため")),
+        "{:?}",
+        r.problems
+    );
+}
+
 #[test]
 fn ignored_labels_and_known_lines_are_configurable() {
     let text = format!("{CLEAN}住所 架空県架空市1-2-3\nお客様控え\n");

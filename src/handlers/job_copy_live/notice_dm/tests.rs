@@ -928,6 +928,7 @@ fn item(text: &str, who: Who, overdue: bool) -> Item {
         limit: None,
         event: false,
         old: false,
+        mark: String::new(),
     }
 }
 fn card(company: &str, time: Option<&str>, kind: SourceKind, items: Vec<Item>) -> DealCard {
