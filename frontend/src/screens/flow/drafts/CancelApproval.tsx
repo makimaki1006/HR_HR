@@ -1,6 +1,7 @@
 // 6-2 キャンセルの承認の記録（誰が・いつ・理由）。HR_HR の記録に残す（HubSpot は変えない）。
 import { useState } from "react";
 import { formatDateTimeJst } from "../../job-copy/format";
+import { todayJst } from "../../crm/callResultModel";
 import { DraftCard, type DraftViewProps } from "../draftParts";
 
 /** Rust の `records::CANCEL_APPROVAL` と同じ種類名（取引に 1 つ。値は承認した人・日・理由の JSON）。 */
@@ -78,6 +79,7 @@ export default function CancelApproval({
             <input
               type="date"
               value={on}
+              max={todayJst()}
               disabled={busy}
               onChange={(event) => {
                 setOn(event.target.value);
@@ -99,7 +101,7 @@ export default function CancelApproval({
           <button
             type="button"
             className="jc-button"
-            disabled={busy || approver.trim() === "" || on === "" || reason.trim() === ""}
+            disabled={busy || approver.trim() === "" || on === "" || on > todayJst() || reason.trim() === ""}
             onClick={() =>
               void save(
                 JSON.stringify({

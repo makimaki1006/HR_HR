@@ -135,6 +135,11 @@ async fn 押したときだけ担当をホストに作り_過ぎた日時では�
         out[2].body_text.as_deref(),
         Some("https://example.zoom.us/j/1")
     );
+    // 管理者が URL を入れずに「できていた」とした結果は、URL として使わない
+    let settled = assemble(&task(), &input, Some("管理者が確かめました"), off(), c.now);
+    assert_eq!(settled[1].body_text, None);
+    assert_eq!(settled[2].body_text.as_deref(), Some(URL_BLANK));
+    assert!(settled[2].warnings.iter().any(|w| w.contains("URL がまだ")));
     // コンサル担当が読めなければ会議の案は無い
     assert!(out[1].would_send.is_empty());
 

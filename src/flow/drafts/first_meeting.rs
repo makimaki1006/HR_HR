@@ -266,7 +266,7 @@ fn when(at: NaiveDateTime) -> String {
     format!("{}（{w}）{}", at.format("%-m月%-d日"), at.format("%H:%M"))
 }
 
-/// `made` は、この日時で前に作った会議の結果 (URL。管理者が結果だけを入れたときは空のことがある)
+/// `made` は、この日時で前に作った会議の結果 (URL のほか、管理者が入れた文のことがある)
 fn assemble(
     task: &FlowTask,
     input: &Inputs,
@@ -274,6 +274,8 @@ fn assemble(
     switch: FlowSwitch,
     now: DateTime<FixedOffset>,
 ) -> Vec<FlowDraft> {
+    // 管理者が結果だけを入れると「管理者が確かめました」のような文になる。URL だけを URL として使う
+    let made = made.filter(|u| u.starts_with("https://"));
     let mut status = FlowDraft {
         id: "status".into(),
         kind: FlowDraftKind::Fields,
@@ -344,9 +346,7 @@ fn assemble(
         id: meeting_id("zoom", start),
         kind: FlowDraftKind::Zoom,
         title: "Zoom の会議を作る案".into(),
-        body_text: made
-            .filter(|u| !u.is_empty())
-            .map(|u| format!("会議の URL: {u}")),
+        body_text: made.map(|u| format!("会議の URL: {u}")),
         switch: Some(switch),
         ..Default::default()
     };
@@ -381,6 +381,10 @@ fn assemble(
                 "担当の Zoom に同じ日時・同じ件名の会議があれば、新しく作らずその URL を使います。"
                     .into(),
             );
+            zoom.warnings.push(
+                "別の「やること」で作った会議や、日時・担当・件名を変える前の会議は、ここに出ません。前に作った会議が残っていないか、Zoom の予定で確かめてください。"
+                    .into(),
+            );
         }
         _ => zoom
             .warnings
@@ -388,7 +392,7 @@ fn assemble(
     }
 
     let mut warnings = vec![];
-    let url = made.filter(|u| !u.is_empty()).unwrap_or(URL_BLANK);
+    let url = made.unwrap_or(URL_BLANK);
     if url == URL_BLANK {
         warnings.push(
             "会議の URL がまだ入っていません。会議を作ってから作り直すか、手で入れてください。"

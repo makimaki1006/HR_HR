@@ -61,8 +61,12 @@ const KINDS: &[RecordKind] = &[
     RecordKind {
         kind: CANCEL_APPROVAL,
         per_listing: false,
-        check: |s| CancelApproval::parse(s).is_some(),
-        message: "承認した人（50 字まで）・承認した日・理由（500 字まで）を全部入れてください",
+        check: |s| {
+            let today = chrono::Utc::now().with_timezone(&super::detect::jst());
+            CancelApproval::parse(s)
+                .is_some_and(|a| a.approved_on <= today.format("%Y-%m-%d").to_string())
+        },
+        message: "承認した人（50 字まで）・承認した日（今日まで）・理由（500 字まで）を全部入れてください",
     },
 ];
 

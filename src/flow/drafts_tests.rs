@@ -826,6 +826,12 @@ async fn 記録の形が違えば断る() {
             "",
             r#"{"approver":"架空","approved_on":"2026-12-16","reason":" "}"#,
         ),
+        (
+            "7001",
+            "cancel_approval",
+            "",
+            r#"{"approver":"架空","approved_on":"9999-12-31","reason":"先の日付"}"#,
+        ),
     ] {
         let r = records::save(&audit, deal, kind, sub, value, None, &who).await;
         assert!(
