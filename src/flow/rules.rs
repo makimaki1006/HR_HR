@@ -612,10 +612,6 @@ impl Rule {
             .any(|a| matches!(a, Assignee::Role(r) if r == UNIT_LEAD))
     }
 
-    pub fn lookback(&self, cfg: &FlowConfig) -> u32 {
-        self.lookback_days.unwrap_or(cfg.lookback_days)
-    }
-
     /// 始まり (`in_stage`) か元の日 (`date_offset`) をどこから読むか。暦の決まりは None
     pub fn date_source(&self) -> Option<DateSource> {
         match self.kind {
