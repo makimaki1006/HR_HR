@@ -2191,7 +2191,7 @@ pub(crate) fn without_allowed(value: &str) -> String {
         age >= 60
     }
     fn kin(age: i64) -> bool {
-        age <= 22 || age >= 60
+        age <= 21 || age >= 60
     }
     let keep_or_mask = |c: &regex::Captures, ok: fn(i64) -> bool| {
         if ages(&c[0], ok) {
@@ -2267,16 +2267,24 @@ pub(crate) fn without_allowed(value: &str) -> String {
         .expect("regex")
     });
     static CHILD: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?:1\d|2[0-2]|１[０-９]|２[０-２])[歳才](?:以下|まで|未満)")
+        regex::Regex::new(r"(?:1\d|2[01]|１[０-９]|２[０１])[歳才](?:以下|まで|未満)")
             .expect("regex")
     });
-    // 「23歳未満の子」は、税の扶養の区切り。手当の名前のほかに養う人の言葉がある区切りでだけ伏せる
-    // (「家族手当：23歳まで」は、応募の年齢かもしれないので残す)。
+    // 22 歳・23 歳は、高校や大学を出る年齢でもあるので、子・扶養親族・家族手当の対象の年齢だと
+    // 同じ区切りの中で分かるときだけ伏せる（「高校卒業〜23歳まで（各種手当あり）」「家族手当：22歳まで」は残す）。
     static UNDER_23: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?:満)?(?:23|２３)[歳才](?:未満|まで|迄)").expect("regex")
+        regex::Regex::new(concat!(
+            r"(?:満)?(?:(?:22|２２)[歳才](?:以下|未満|まで|迄)?",
+            r"|(?:23|２３)[歳才](?:未満|まで|迄))"
+        ))
+        .expect("regex")
     });
-    static OF_CHILD: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"[歳才](?:未満|まで|迄)の子(?:$|[^一-龠])").expect("regex")
+    static DEPENDENT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"子ども|子供|お子|子女|第[1-9１-９一二三]子|(?:^|[^一-龠ぁ-んァ-ヶー])子(?:$|[^一-龠ァ-ヶー])",
+            r"|[歳才](?:未満|まで|迄|以下)の子(?:$|[^一-龠])|扶養(?:親族|家族|者|し|す)|＿手当の(?:支給)?対象"
+        ))
+        .expect("regex")
     });
     static KIN_ALLOWANCE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?:扶養家族|家族|扶養|子供|子ども|子育て|配偶者)(?:支援)?手当")
@@ -2305,7 +2313,7 @@ pub(crate) fn without_allowed(value: &str) -> String {
                 line = MINOR.replace_all(&line, "＿＿").into_owned();
             }
             if FAMILY.is_match(&line) && !PERSON.is_match(&line) {
-                // 「子供1名につき1,000円（※18歳以下）」。22 歳までの「以下」は、養う子の年齢。
+                // 「子供1名につき1,000円（※18歳以下）」。21 歳までの「以下」は、養う子の年齢。
                 if KIN.is_match(&line) {
                     line = CHILD.replace_all(&line, "＿＿").into_owned();
                 }
@@ -2313,8 +2321,8 @@ pub(crate) fn without_allowed(value: &str) -> String {
                     .into_iter()
                     .map(|part| {
                         if KIN.is_match(part) {
-                            let part = if OF_CHILD.is_match(part)
-                                || KIN.is_match(&KIN_ALLOWANCE.replace_all(part, "手当"))
+                            let part = if DEPENDENT
+                                .is_match(&KIN_ALLOWANCE.replace_all(part, "＿手当"))
                             {
                                 UNDER_23.replace_all(part, "＿＿")
                             } else {
