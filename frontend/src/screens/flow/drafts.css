@@ -17,3 +17,12 @@
 .flow-action-failed, .flow-action-unknown { border-left-color: #d55e00; background: #fdf3ec; }
 .flow-sources q { display: block; margin: 2px 0 6px; color: #33424d; }
 .flow-draft-foot { display: flex; align-items: center; gap: 12px; margin: 8px 0 0; color: var(--jc-muted, #5b6b78); }
+.flow-files { margin: 0 0 8px; padding: 0; list-style: none; }
+.flow-settle { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin: 0 0 8px; padding: 8px 10px; border: 1px solid var(--jc-border, #d5dee5); border-radius: 4px; }
+.flow-settle p { flex-basis: 100%; margin: 0; }
+.flow-settle label { display: grid; gap: 2px; min-width: 0; flex: 1 1 220px; }
+.flow-settle input { width: 100%; padding: 6px 8px; border: 1px solid #8a99a6; border-radius: 4px; font: inherit; }
+.flow-settle button { max-width: 100%; height: auto; white-space: normal; text-align: left; }
+.flow-draft-panel input[type="radio"] { width: auto; margin: 0 6px 0 0; vertical-align: middle; }
+.flow-files { margin-top: 8px; }
+.flow-files a { color: #0b5cad; text-decoration: underline; overflow-wrap: anywhere; }

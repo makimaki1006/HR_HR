@@ -14,6 +14,7 @@
 //! - 空いている枠は見ない。その日の商談の件数だけ参考で添える (読めたときだけ)
 //!
 //! ## 同じアポで会議を 2 つ作らない
+//! 会議の下書きの名前には商談の日時を入れる ([`meeting_id`])。日時が変われば別の下書きになり、作り直せる。
 //! 会議は `FLOW_ZOOM_CREATE` (既定 off) のときだけ作る。作る前に [`crate::flow::zoom_meeting`] が
 //! 同じ時刻・同じ件名の会議を探し、あれば作らない。記録 (`flow_actions`) に結果があるときも作らない。
 
@@ -78,8 +79,6 @@ pub static MAIL_TEMPLATE: SettingSpec = SettingSpec {
 /// 取引から読む項目
 const DEAL_PROPS: &[&str] = &[
     "dealname",
-    "pipeline",
-    "dealstage",
     "hubspot_owner_id",
     "bpo_26",
     "scheduled_business_meeting_date",
@@ -94,9 +93,8 @@ const COUNT_LIMIT: usize = 200;
 const MAX_CONTACTS: usize = 10;
 
 /// 担当の書き込みを HR_HR からしない理由 (画面に出す文)
-pub(crate) const OWNER_WRITE_REASON: &str = "HR_HR からは書きません。いまの HR_HR の決まりでは、\
-ステージを移さない取引担当の書き込み（hubspot_owner_id）は断られます（hubspot_* は書き込み不可。\
-書けるのは「案件差戻」へ移すときだけ）。この決まりは緩めません。HubSpot で取引を開いて手で変えてください。";
+pub(crate) const OWNER_WRITE_REASON: &str =
+    "HR_HR からは取引の担当を書きません（案だけです）。HubSpot で取引を開いて変えてください。";
 
 pub struct ApoHandover {
     /// 会議を作る部品 (試験で差し替える)。無ければ鍵から作る
@@ -172,13 +170,11 @@ impl FsPlan {
     }
 }
 
-/// その日の件数を数える範囲。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DayScope {
-    pub day: NaiveDate,
-    /// 同じパイプラインの取引だけ数える
-    pub pipeline: String,
-}
+/// その日の商談を数えるパイプライン。新規営業の商談と BPO のアポの両方を数える
+/// (BPO だけだと、新規営業が自分で取った商談が抜けて「空いている」ように見える)
+const MEETING_PIPELINES: [&str; 2] = ["21724969", "753186575"];
+/// 商談が無くなったステージ (先方都合キャンセル・当社都合キャンセル・商談未実施処理)。件数に入れない
+const CANCELLED_STAGES: [&str; 3] = ["1422048803", "1422048804", "1330563334"];
 
 #[derive(Debug, Clone)]
 pub(crate) struct OwnerRow {
@@ -271,16 +267,16 @@ pub(crate) enum DayCounts {
 /// 選んだ理由の文 (必ず付ける)。空いている枠は見ないことを明記する
 pub(crate) fn reason_text(basis: FsBasis, counts: DayCounts) -> String {
     let counts = match counts {
-        DayCounts::Shown => "その日の商談の件数は参考で添えていますが、件数では選んでいません。",
+        DayCounts::Shown => "その日の商談の件数（新規営業と BPO の両方の取引の、商談予定日で数えたもの）は参考で添えていますが、件数では選んでいません。",
         DayCounts::Unreadable => "その日の商談の件数は読めませんでした。",
         DayCounts::NotCounted => "その日の商談の件数は数えていません。",
     };
     match basis {
         FsBasis::Rule => format!(
-            "選んだ理由: 決まり（設定 fs_assign）で 1 人に決めました。空いている枠は見ていません。{counts}"
+            "選んだ理由: 決まり（設定「新規営業の割り当て」）で 1 人に決めました。空いている枠は見ていません。{counts}"
         ),
         FsBasis::CandidatesOnly => format!(
-            "選んだ理由: なし。決まり（設定 fs_assign）で 1 人に決まらなかったので、候補を並べるだけにしました\
+            "選んだ理由: なし。決まり（設定「新規営業の割り当て」）で 1 人に決まらなかったので、候補を並べるだけにしました\
              （1 人には決めていません。人が選びます）。空いている枠は見ていません。{counts}"
         ),
     }
@@ -289,7 +285,7 @@ pub(crate) fn reason_text(basis: FsBasis, counts: DayCounts) -> String {
 /// その日の商談の件数 (担当者ごと)。戻り値の bool は上限で切れたか
 async fn meetings_on(
     hs: &HubSpotClient,
-    scope: &DayScope,
+    day: NaiveDate,
     ids: &[String],
 ) -> Result<(BTreeMap<String, u32>, bool), DraftError> {
     let midnight = |d: NaiveDate| {
@@ -300,11 +296,12 @@ async fn meetings_on(
             .timestamp_millis()
     };
     // 日付の項目は時間帯でずれることがあるので、前後に 1 日ずつ広げてから値で絞る
-    let from = midnight(scope.day - Duration::days(1));
-    let to = midnight(scope.day + Duration::days(2));
+    let from = midnight(day - Duration::days(1));
+    let to = midnight(day + Duration::days(2));
     let body = json!({
         "filterGroups": [{"filters": [
-            {"propertyName": "pipeline", "operator": "EQ", "value": scope.pipeline},
+            {"propertyName": "pipeline", "operator": "IN", "values": MEETING_PIPELINES},
+            {"propertyName": "dealstage", "operator": "NOT_IN", "values": CANCELLED_STAGES},
             {"propertyName": "scheduled_business_meeting_date", "operator": "BETWEEN",
              "value": from.to_string(), "highValue": to.to_string()},
             {"propertyName": "hubspot_owner_id", "operator": "IN", "values": ids}
@@ -327,7 +324,7 @@ async fn meetings_on(
         };
         let on_day = text_of(&props, "scheduled_business_meeting_date")
             .and_then(|s| parse_hubspot_time(&s))
-            .is_some_and(|t| t.date_naive() == scope.day);
+            .is_some_and(|t| t.date_naive() == day);
         if on_day {
             *counts.entry(owner).or_insert(0) += 1;
         }
@@ -339,7 +336,7 @@ async fn meetings_on(
 pub(crate) async fn plan_fs(
     ctx: &DraftCtx,
     team: &str,
-    scope: Option<DayScope>,
+    day: Option<NaiveDate>,
 ) -> Result<FsPlan, DraftError> {
     let hs = ctx.hubspot()?;
     let (owners, truncated) = read_owners(hs).await?;
@@ -390,10 +387,10 @@ pub(crate) async fn plan_fs(
                 });
             }
             Some(_) => warnings.push(format!(
-                "決まり（fs_assign）の担当者はチーム「{team}」にいません。1 人に決めず、候補を並べます"
+                "設定「新規営業の割り当て」の担当者はチーム「{team}」にいません。1 人に決めず、候補を並べます"
             )),
             None => warnings.push(
-                "決まり（fs_assign）の担当者番号が、有効な担当者の一覧に見つかりません。1 人に決めず、候補を並べます"
+                "設定「新規営業の割り当て」の担当者番号が、有効な担当者の一覧に見つかりません。1 人に決めず、候補を並べます"
                     .to_string(),
             ),
         }
@@ -406,10 +403,10 @@ pub(crate) async fn plan_fs(
 
     // その日の商談の件数 (参考)。読めなければ警告だけ
     let mut counts_note = DayCounts::NotCounted;
-    if let Some(scope) = scope {
+    if let Some(day) = day {
         if !candidates.is_empty() {
             let ids: Vec<String> = candidates.iter().map(|c| c.id.clone()).collect();
-            match meetings_on(hs, &scope, &ids).await {
+            match meetings_on(hs, day, &ids).await {
                 Ok((counts, cut)) => {
                     counts_note = DayCounts::Shown;
                     for c in candidates.iter_mut() {
@@ -478,26 +475,39 @@ fn when_text(day: Option<NaiveDate>, minutes: Option<i64>) -> String {
     }
 }
 
-/// 取引と関連 (コンタクト・会社) を 1 回で読む
-async fn read_deal(
-    hs: &HubSpotClient,
-    deal_id: &str,
-) -> Result<(HubSpotRecord, Vec<String>, bool, Vec<String>), DraftError> {
-    let (deal, assoc) = hs
+/// 取引と関連 (1 回で読む)
+struct DealRead {
+    deal: HubSpotRecord,
+    contacts: Vec<String>,
+    /// コンタクトが [`MAX_CONTACTS`] 人より多い
+    contacts_more: bool,
+    /// 宛名に使う会社 (主の会社。印が無ければ最初の 1 社)
+    company: Option<String>,
+    /// 主の会社が分からないまま、2 社以上から選んだ
+    company_unsure: bool,
+}
+
+async fn read_deal(hs: &HubSpotClient, deal_id: &str) -> Result<DealRead, DraftError> {
+    let (deal, mut assoc) = hs
         .get_object_with_associations("deals", deal_id, DEAL_PROPS, &["contacts", "companies"])
         .await?;
-    let (contacts, contacts_more) = assoc.get("contacts").cloned().unwrap_or_default();
-    let (companies, _) = assoc.get("companies").cloned().unwrap_or_default();
-    Ok((
+    let (contacts, more) = assoc.remove("contacts").unwrap_or_default();
+    let (companies, _) = assoc.remove("companies").unwrap_or_default();
+    // `deal_to_company` が「主」の印 (無印は `deal_to_company_unlabeled`)
+    let primary = companies
+        .iter()
+        .find(|c| c.type_names.iter().any(|t| t == "deal_to_company"));
+    Ok(DealRead {
         deal,
-        contacts
-            .iter()
+        contacts_more: more || contacts.len() > MAX_CONTACTS,
+        contacts: contacts
+            .into_iter()
             .take(MAX_CONTACTS)
-            .map(|c| c.id.clone())
+            .map(|c| c.id)
             .collect(),
-        contacts_more,
-        companies.iter().take(1).map(|c| c.id.clone()).collect(),
-    ))
+        company_unsure: primary.is_none() && companies.len() > 1,
+        company: primary.or(companies.first()).map(|c| c.id.clone()),
+    })
 }
 
 impl Drafter for ApoHandover {
@@ -524,8 +534,13 @@ impl Drafter for ApoHandover {
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
             let hs = ctx.hubspot()?;
-            let (deal, contact_ids, contacts_more, company_ids) =
-                read_deal(hs, &task.object_id).await?;
+            let DealRead {
+                deal,
+                contacts: contact_ids,
+                contacts_more,
+                company,
+                company_unsure,
+            } = read_deal(hs, &task.object_id).await?;
             let prop = |k: &str| {
                 deal.properties
                     .get(k)
@@ -535,7 +550,6 @@ impl Drafter for ApoHandover {
                     .filter(|s| !s.is_empty())
             };
             let deal_name = prop("dealname").unwrap_or_else(|| task.title.clone());
-            let pipeline = prop("pipeline");
             let owner_id = prop("hubspot_owner_id");
             let apo_id = prop("bpo_26");
             let day = prop("scheduled_business_meeting_date")
@@ -558,14 +572,7 @@ impl Drafter for ApoHandover {
                 .as_str()
                 .unwrap_or("新規営業")
                 .to_string();
-            let scope = match (day, pipeline.clone()) {
-                (Some(d), Some(p)) => Some(DayScope {
-                    day: d,
-                    pipeline: p,
-                }),
-                _ => None,
-            };
-            let plan = plan_fs(ctx, &team, scope).await?;
+            let plan = plan_fs(ctx, &team, day).await?;
 
             let deal_url = record_url(&hubspot_portal_id(), RecordType::Deal, &task.object_id);
             let source_deal = FlowDraftSource {
@@ -573,15 +580,14 @@ impl Drafter for ApoHandover {
                 url: Some(deal_url),
                 quote: None,
                 at: None,
+                ..Default::default()
             };
 
             // ── 取引の担当の付け替えの案 (押すボタンは出さない) ──
             let mut owner_warnings = plan.warnings.clone();
             owner_warnings.push(OWNER_WRITE_REASON.to_string());
             if day.is_none() {
-                owner_warnings.push(
-                    "取引に商談予定日がありません（scheduled_business_meeting_date・bpo_23 とも空）".into(),
-                );
+                owner_warnings.push("取引に商談予定日がありません".into());
             }
             let chosen_name = plan
                 .chosen
@@ -593,25 +599,25 @@ impl Drafter for ApoHandover {
                     label: "取引の担当（いま）".into(),
                     current: plan.owner_name(owner_id.as_deref()),
                     proposed: Some(chosen_name.clone()),
-                    source: "取引の hubspot_owner_id".into(),
+                    source: "取引の担当者".into(),
                 },
                 FlowDraftField {
                     label: "選んだ理由".into(),
                     current: None,
                     proposed: Some(plan.reason.clone()),
-                    source: "設定 fs_assign".into(),
+                    source: "設定「新規営業の割り当て」".into(),
                 },
                 FlowDraftField {
                     label: "アポ獲得者（BPO）".into(),
                     current: plan.owner_name(apo_id.as_deref()),
                     proposed: None,
-                    source: "取引の bpo_26".into(),
+                    source: "取引のアポ獲得者".into(),
                 },
                 FlowDraftField {
                     label: "商談予定日時".into(),
                     current: Some(when_text(day, minutes)),
                     proposed: None,
-                    source: "取引の scheduled_business_meeting_date / bpo_23・jikan".into(),
+                    source: "取引の商談予定日と時刻".into(),
                 },
             ];
             let owner_write = match &plan.chosen {
@@ -648,8 +654,10 @@ impl Drafter for ApoHandover {
                 .filter(|m| *m > 0 && *m <= 24 * 60)
                 .unwrap_or(60) as u32;
             let topic: String = deal_name.chars().take(200).collect();
+            // 日時が変われば名前も変わる (前の日時で作った会議の URL は使わない)
+            let zoom_id = start.map_or_else(|| "zoom".to_string(), |st| meeting_id("zoom", st));
             let made_url = ctx
-                .action(self.id(), "zoom")
+                .action(self.id(), &zoom_id)
                 .filter(|a| a.state == FlowActionState::Done)
                 .map(|a| a.result.clone());
             let mut zoom_warnings = Vec::new();
@@ -674,13 +682,13 @@ impl Drafter for ApoHandover {
                                 label: "開始".into(),
                                 current: None,
                                 proposed: Some(when_text(day, minutes)),
-                                source: "取引の商談予定日・jikan".into(),
+                                source: "取引の商談予定日と時刻".into(),
                             },
                             FlowDraftField {
                                 label: "長さ".into(),
                                 current: None,
                                 proposed: Some(format!("{minutes_setting} 分")),
-                                source: "設定 zoom_minutes".into(),
+                                source: "設定「会議の長さ」".into(),
                             },
                             FlowDraftField {
                                 label: "ホスト".into(),
@@ -708,7 +716,7 @@ impl Drafter for ApoHandover {
                     }
                 }
                 (Some(_), None) => zoom_warnings.push(
-                    "取引に商談の時刻が無いか読めないので（jikan）、会議の案は作りません".into(),
+                    "取引に商談の時刻が無いか読めないので、会議の案は作りません".into(),
                 ),
                 (None, _) => zoom_warnings.push(
                     "商談に出る人が 1 人に決まっていないので、会議の案は作りません（決まりが空のときは人が選びます）"
@@ -716,7 +724,7 @@ impl Drafter for ApoHandover {
                 ),
             }
             let zoom_draft = FlowDraft {
-                id: "zoom".into(),
+                id: zoom_id,
                 kind: FlowDraftKind::Zoom,
                 title: "Zoom の会議の案".into(),
                 body_text: made_url.clone().map(|u| format!("会議の URL: {u}")),
@@ -748,6 +756,12 @@ impl Drafter for ApoHandover {
                             mail_warnings
                                 .push("取引の担当者（コンタクト）にメールがありません。宛先を入れてください".into());
                         }
+                        if to.len() > 1 {
+                            mail_warnings.push(format!(
+                                "取引に付いた担当者 {} 人のメールが宛先に入っています。送る相手を選んでください",
+                                to.len()
+                            ));
+                        }
                         if contacts_more {
                             mail_warnings.push(format!(
                                 "担当者が多すぎて {MAX_CONTACTS} 件までしか見ていません"
@@ -758,8 +772,8 @@ impl Drafter for ApoHandover {
                         .push("取引の担当者（コンタクト）のメールを読めませんでした".into()),
                 }
             }
-            let company_name = match company_ids.first() {
-                Some(cid) => match hs.get_object("companies", cid, &["name"]).await {
+            let company_name = match company {
+                Some(cid) => match hs.get_object("companies", &cid, &["name"]).await {
                     Ok(c) => c
                         .properties
                         .get("name")
@@ -775,7 +789,19 @@ impl Drafter for ApoHandover {
                 mail_warnings
                     .push("会社の名前が読めなかったので、宛名の会社名は取引名にしています".into());
             }
-            let company = company_name.clone().unwrap_or_else(|| deal_name.clone());
+            if company_unsure {
+                mail_warnings.push(
+                    "取引に会社が 2 社以上付いています。宛名の会社名が合っているか確かめてください"
+                        .into(),
+                );
+            }
+            if start.is_none() {
+                mail_warnings.push(
+                    "商談の日時がそろっていません。本文と件名の日時を直してから使ってください"
+                        .into(),
+                );
+            }
+            let company = company_name.unwrap_or_else(|| deal_name.clone());
             let fs_name = plan
                 .chosen
                 .as_ref()
@@ -812,7 +838,10 @@ impl Drafter for ApoHandover {
                 mail: Some(FlowMail {
                     to,
                     cc: Vec::new(),
-                    subject: format!("商談のご案内（{when}）"),
+                    subject: match start {
+                        Some(_) => format!("商談のご案内（{when}）"),
+                        None => "商談のご案内".to_string(),
+                    },
                 }),
                 warnings: mail_warnings,
                 sources: vec![source_deal],
@@ -921,6 +950,8 @@ mod tests {
         owners: Vec<Value>,
         /// 検索で返す取引
         search: Vec<Value>,
+        /// 検索に渡された条件
+        searched: Vec<Value>,
         /// 呼ばれた回数 (HubSpot を呼んでいないことの確かめ)
         calls: Vec<String>,
     }
@@ -975,8 +1006,9 @@ mod tests {
         Json(json!({"results": s.contacts.clone()})).into_response()
     }
 
-    async fn hs_search(State(st): State<Shared>) -> Response {
+    async fn hs_search(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
         let mut s = st.lock().unwrap();
+        s.searched.push(body);
         s.calls.push("POST deals/search".into());
         Json(json!({"total": s.search.len(), "results": s.search.clone()})).into_response()
     }
@@ -1040,6 +1072,7 @@ mod tests {
                 json!({"id": "2", "properties": {"hubspot_owner_id": "101", "scheduled_business_meeting_date": "2026-12-20"}}),
                 json!({"id": "3", "properties": {"hubspot_owner_id": "102", "scheduled_business_meeting_date": "2026-12-21"}}),
             ],
+            searched: Vec::new(),
             calls: Vec::new(),
         }
     }
@@ -1081,10 +1114,27 @@ mod tests {
         ctx
     }
 
+    /// 前に押して、12/20 10:00 の会議を作った記録
+    fn made_before() -> crate::flow::actions::FlowActionStatus {
+        crate::flow::actions::FlowActionStatus {
+            drafter: "apo_handover".into(),
+            draft_id: "zoom@2026-12-20T10:00".into(),
+            state: FlowActionState::Done,
+            by: "sv@example.com".into(),
+            at: "2026-12-18T11:00:00+09:00".into(),
+            result: "https://example.zoom.us/j/9".into(),
+            choice: None,
+            choice_label: String::new(),
+            settled_by: None,
+            settled_at: None,
+            can_settle: false,
+        }
+    }
+
     fn find<'a>(drafts: &'a [FlowDraft], id: &str) -> &'a FlowDraft {
         drafts
             .iter()
-            .find(|d| d.id == id)
+            .find(|d| d.id == id || d.id.starts_with(&format!("{id}@")))
             .unwrap_or_else(|| panic!("下書き {id} が無い"))
     }
 
@@ -1300,14 +1350,7 @@ mod tests {
     async fn 記録に結果があれば会議を作らない() {
         let (hs, _st) = start(base_fake()).await;
         let mut ctx = ctx_with(hs, &[("fs_assign", json!({"owner_id": "102"}))]);
-        ctx.actions = vec![crate::flow::actions::FlowActionStatus {
-            drafter: "apo_handover".into(),
-            draft_id: "zoom".into(),
-            state: FlowActionState::Done,
-            by: "sv@example.com".into(),
-            at: "2026-12-18T11:00:00+09:00".into(),
-            result: "https://example.zoom.us/j/9".into(),
-        }];
+        ctx.actions = vec![made_before()];
         let drafts = DRAFTER.build(&task(), &ctx).await.unwrap();
         let zoom = find(&drafts, "zoom");
         // 下書きの本文に、作った会議の URL が入る
@@ -1341,5 +1384,94 @@ mod tests {
         let zoom = find(&drafts, "zoom");
         assert!(zoom.would_send.is_empty());
         assert!(zoom.warnings.iter().any(|w| w.contains("時刻")));
+    }
+
+    /// 会議の下書きの名前に日時が入り、共通の口の形の検査を通る。日時が変われば別の下書きになる
+    #[tokio::test]
+    async fn 会議の下書きの名前に日時が入り_日時が変われば作り直せる() {
+        let made = made_before();
+        for (time, id, reused) in [
+            ("10:00", "zoom@2026-12-20T10:00", true),
+            ("15:00", "zoom@2026-12-20T15:00", false),
+        ] {
+            let mut fake = base_fake();
+            fake.deal["jikan"] = json!(time);
+            let (hs, _st) = start(fake).await;
+            let mut ctx = ctx_with(hs, &[("fs_assign", json!({"owner_id": "102"}))]);
+            ctx.actions = vec![made.clone()];
+            let drafts = DRAFTER.build(&task(), &ctx).await.unwrap();
+            assert_eq!(super::super::build::check(&task(), &drafts), Ok(()));
+            let zoom = find(&drafts, "zoom");
+            assert_eq!(zoom.id, id);
+            assert_eq!(
+                zoom.body_text.is_some(),
+                reused,
+                "前の日時の URL は使わない"
+            );
+        }
+    }
+
+    /// 新規営業と BPO の両方のパイプラインで数え、取りやめた商談は数えない
+    #[tokio::test]
+    async fn その日の商談は新規営業とbpoの両方で数える() {
+        let (hs, st) = start(base_fake()).await;
+        DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+        let body = st.lock().unwrap().searched[0].clone();
+        let filter = |name: &str| {
+            body["filterGroups"][0]["filters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["propertyName"] == name)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(filter("pipeline")["operator"], "IN");
+        assert_eq!(
+            filter("pipeline")["values"],
+            json!(["21724969", "753186575"])
+        );
+        assert_eq!(filter("dealstage")["operator"], "NOT_IN");
+    }
+
+    #[tokio::test]
+    async fn 宛先が2人以上_会社が2社以上_日時が無いときは注意を出す() {
+        let mut fake = base_fake();
+        fake.contacts
+            .push(record("502", json!({"email": "second@example.com"})));
+        fake.deal["scheduled_business_meeting_date"] = json!("");
+        fake.associations["companies"] = json!({"results": [
+            {"id": "601", "type": "deal_to_company_unlabeled"},
+            {"id": "602", "type": "deal_to_company_unlabeled"}
+        ]});
+        let (hs, _st) = start(fake).await;
+        let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+        let mail = find(&drafts, "mail");
+        for text in ["送る相手を選んで", "2 社以上", "日時がそろっていません"]
+        {
+            assert!(
+                mail.warnings.iter().any(|w| w.contains(text)),
+                "{text}: {:?}",
+                mail.warnings
+            );
+        }
+        assert_eq!(mail.mail.as_ref().unwrap().subject, "商談のご案内");
+
+        // 主の会社があれば、それを使う (注意は出さない)
+        let mut fake = base_fake();
+        fake.associations["companies"] = json!({"results": [
+            {"id": "601", "type": "deal_to_company_unlabeled"},
+            {"id": "602", "type": "deal_to_company_unlabeled"},
+            {"id": "602", "type": "deal_to_company"}
+        ]});
+        let (hs, st) = start(fake).await;
+        let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+        let mail = find(&drafts, "mail");
+        assert!(!mail.warnings.iter().any(|w| w.contains("2 社以上")));
+        assert!(st
+            .lock()
+            .unwrap()
+            .calls
+            .contains(&"GET companies/602".to_string()));
     }
 }

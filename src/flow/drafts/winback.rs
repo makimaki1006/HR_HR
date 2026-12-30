@@ -8,10 +8,14 @@
 //! ただし納品管理のパイプラインは架電一覧の対象外 (`crm::queue_pipelines` の表に無い) なので、
 //! **担当を替えただけでは架電一覧には出ない**。そのことは下書きに必ず書く。
 //!
+//! ## 架電禁止・ブロックの理由があれば、案を出さない
+//! この取引か同じ会社のほかの取引に、架電禁止理由 (`bpo_3`) かブロック理由 (`bpo_4`) が入っていれば、
+//! 1 枚も付け替えの案も出さず、理由を 1 行だけ出す。
+//!
 //! ## 担当の書き込みはしない (スイッチは常に off)
 //! 2-2 と同じ ([`super::apo_handover::OWNER_WRITE_REASON`])。案と理由と HubSpot の取引を開くリンクまで。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use chrono::NaiveDate;
@@ -25,6 +29,7 @@ use crate::crm::queue_pipelines::{find_pipeline, StageRule};
 use crate::flow::detect::parse_hubspot_time;
 use crate::hubspot::deep_link::{hubspot_portal_id, record_url};
 use crate::hubspot::types::RecordType;
+use crate::hubspot::HubSpotRecord;
 
 pub static DRAFTER: Winback = Winback;
 
@@ -55,12 +60,83 @@ const OTHER_PROPS: &[&str] = &[
     "dealstage",
     "contract_start_date",
     "contract_expiration_date",
+    "bpo_3",
+    "bpo_4",
 ];
 /// 読む求人・ほかの取引の件数の上限
 const MAX_LISTINGS: usize = 50;
-const MAX_OTHER_DEALS: usize = 20;
+const MAX_OTHER_DEALS: usize = 100;
 
 pub struct Winback;
+
+/// 架電禁止・ブロックの理由 (どちらも無ければ None)
+fn blocked_reason(props: &BTreeMap<String, Option<String>>) -> Option<String> {
+    [("bpo_3", "架電禁止理由"), ("bpo_4", "ブロック理由")]
+        .iter()
+        .find_map(|(key, label)| {
+            let v = props.get(*key)?.as_deref()?.trim();
+            (!v.is_empty()).then(|| format!("{label}（{v}）"))
+        })
+}
+
+/// 案を出さないときの下書き (理由を 1 行だけ)
+fn no_proposal(why: String, source: FlowDraftSource) -> Vec<FlowDraft> {
+    vec![FlowDraft {
+        id: "sheet".into(),
+        kind: FlowDraftKind::Checklist,
+        title: "再契約の案は出しません".into(),
+        warnings: vec![why],
+        sources: vec![source],
+        ..Default::default()
+    }]
+}
+
+fn text_prop(r: &HubSpotRecord, key: &str) -> String {
+    let v = r.properties.get(key).cloned().flatten();
+    v.map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+fn name_of(r: &HubSpotRecord) -> String {
+    let name = text_prop(r, "dealname");
+    if name.is_empty() {
+        "（名前なし）".into()
+    } else {
+        name
+    }
+}
+
+/// 同じ会社のほかの取引。戻り値の bool は、多すぎて一部しか見ていないか
+async fn read_others(
+    hs: &HubSpotClient,
+    company_id: &str,
+    deal_id: &str,
+) -> Result<(Vec<HubSpotRecord>, bool), DraftError> {
+    let mut ids = hs
+        .batch_association_ids_complete("companies", "deals", &[company_id.to_string()])
+        .await?
+        .remove(company_id)
+        .unwrap_or_default();
+    ids.retain(|id| id != deal_id);
+    let cut = ids.len() > MAX_OTHER_DEALS;
+    ids.truncate(MAX_OTHER_DEALS);
+    if ids.is_empty() {
+        return Ok((vec![], false));
+    }
+    let rows = hs.batch_read("deals", &ids, OTHER_PROPS).await?;
+    // 返らなかった取引に架電禁止の理由が付いているかもしれないので、一部でも欠けたら「読めない」にする
+    if rows.len() < ids.len() {
+        return Err(DraftError("同じ会社の取引の一部を読めませんでした".into()));
+    }
+    Ok((rows, cut))
+}
+
+/// 応募の数の読めた結果
+enum Applicants {
+    Count(usize),
+    /// 取引に求人が付いていない (0 件とは違う)
+    NoListing,
+    Unread,
+}
 
 impl Drafter for Winback {
     fn id(&self) -> &'static str {
@@ -118,7 +194,39 @@ impl Drafter for Winback {
                 url: Some(deal_url),
                 quote: None,
                 at: None,
+                ..Default::default()
             };
+            if let Some(why) = blocked_reason(&deal.properties) {
+                return Ok(no_proposal(
+                    format!("この取引に{why}が入っているため、再契約の案を出しません"),
+                    source_deal,
+                ));
+            }
+
+            // ── 同じ会社のほかの取引 (架電禁止の理由が付いていないかも見る) ──
+            let (companies, _) = assoc.get("companies").cloned().unwrap_or_default();
+            let company = companies
+                .iter()
+                .find(|c| c.type_names.iter().any(|t| t == "deal_to_company"))
+                .or(companies.first());
+            let others: Result<(Vec<HubSpotRecord>, bool), DraftError> = match company {
+                None => Ok((vec![], false)),
+                Some(c) => read_others(hs, &c.id, &task.object_id).await,
+            };
+            if let Ok((rows, _)) = &others {
+                let hit = rows
+                    .iter()
+                    .find_map(|r| Some((r, blocked_reason(&r.properties)?)));
+                if let Some((r, why)) = hit {
+                    return Ok(no_proposal(
+                        format!(
+                            "同じ会社の取引「{}」に{why}が入っているため、再契約の案を出しません",
+                            name_of(r)
+                        ),
+                        source_deal,
+                    ));
+                }
+            }
 
             // ── 解約済に入った日 (ステージに入った時刻。1-1 と同じ項目) ──
             let entered = match stage.as_deref() {
@@ -144,101 +252,86 @@ impl Drafter for Winback {
             }
 
             // ── 前の成果: この取引の求人に来た応募の数 ──
-            let mut applicants: Option<usize> = None;
-            match hs
+            let applicants = match hs
                 .list_associations("deals", &task.object_id, "0-420")
                 .await
             {
+                Ok((refs, _)) if refs.is_empty() => Applicants::NoListing,
                 Ok((refs, more)) => {
                     let ids: Vec<String> = refs
                         .iter()
                         .take(MAX_LISTINGS)
                         .map(|r| r.id.clone())
                         .collect();
-                    match hs.batch_association_ids("0-420", "0-421", &ids).await {
+                    match hs
+                        .batch_association_ids_complete("0-420", "0-421", &ids)
+                        .await
+                    {
                         Ok(map) => {
-                            let set: HashSet<String> =
-                                map.values().flatten().cloned().collect::<HashSet<_>>();
-                            applicants = Some(set.len());
                             if more || refs.len() > MAX_LISTINGS {
                                 warnings.push(format!(
                                     "求人が多すぎて {MAX_LISTINGS} 件までしか見ていません。応募の数は一部です"
                                 ));
                             }
+                            warnings.push(
+                                "応募の数は契約の期間では絞っていません（この取引の求人に来た応募を全部数えています）"
+                                    .into(),
+                            );
+                            let all: HashSet<&String> = map.values().flatten().collect();
+                            Applicants::Count(all.len())
                         }
-                        Err(_) => warnings.push("応募の数が読めませんでした".into()),
+                        Err(_) => Applicants::Unread,
                     }
                 }
-                Err(_) => warnings.push("取引に紐づく求人が読めませんでした".into()),
-            }
-            // 採用と費用は別の台帳・シートにあり、この下書きからは読まない
-            warnings.push("採用の数は読めませんでした（コンサルKPI の台帳にあり、この下書きからは読みません）".into());
-            warnings.push("費用の合計は読めませんでした（媒体の週ごとの実績にあり、この下書きからは読みません）".into());
-            warnings.push("最後の接触は読めませんでした（過去の連絡は別の台帳で、この下書きからは読めません）".into());
+                Err(_) => Applicants::Unread,
+            };
             warnings.push(
-                "応募の数は契約の期間では絞っていません（この取引の求人に来た応募を全部数えています）".into(),
+                "採用の数・費用・最後の接触は、この下書きには入れていません。採用と費用はコンサルKPI、最後の接触は案件管理の「過去の連絡」で見てください"
+                    .into(),
             );
             if reason_raw.is_none() {
-                warnings.push("取引に解約の理由（kaiyaku）がありません".into());
+                warnings.push("取引に解約の理由が入っていません".into());
             }
 
-            // ── 同じ会社のほかの取引 ──
-            let mut others: Vec<String> = Vec::new();
-            let company_ids: Vec<String> = assoc
-                .get("companies")
-                .map(|(refs, _)| refs.iter().take(1).map(|r| r.id.clone()).collect())
-                .unwrap_or_default();
-            match company_ids.first() {
-                Some(cid) => match hs.list_associations("companies", cid, "deals").await {
-                    Ok((refs, more)) => {
-                        let ids: Vec<String> = refs
-                            .iter()
-                            .map(|r| r.id.clone())
-                            .filter(|id| id != &task.object_id)
-                            .take(MAX_OTHER_DEALS)
-                            .collect();
-                        if !ids.is_empty() {
-                            match hs.batch_read("deals", &ids, OTHER_PROPS).await {
-                                Ok(rows) => {
-                                    for r in rows {
-                                        let name = r
-                                            .properties
-                                            .get("dealname")
-                                            .cloned()
-                                            .flatten()
-                                            .unwrap_or_else(|| r.id.clone());
-                                        let from = r
-                                            .properties
-                                            .get("contract_start_date")
-                                            .cloned()
-                                            .flatten()
-                                            .unwrap_or_default();
-                                        let to = r
-                                            .properties
-                                            .get("contract_expiration_date")
-                                            .cloned()
-                                            .flatten()
-                                            .unwrap_or_default();
-                                        others.push(format!("{name}（{from}〜{to}）"));
-                                    }
-                                }
-                                Err(_) => {
-                                    warnings.push("同じ会社のほかの取引を読めませんでした".into())
-                                }
-                            }
-                        }
-                        if more || refs.len() > MAX_OTHER_DEALS {
-                            warnings.push(format!(
-                                "同じ会社の取引が多すぎて {MAX_OTHER_DEALS} 件までしか見ていません"
-                            ));
-                        }
+            // ── 同じ会社のほかの取引の文 ──
+            let others_text = match &others {
+                _ if company.is_none() => {
+                    warnings.push(
+                        "取引に会社が付いていないので、同じ会社の取引に架電禁止の理由が無いかは確かめていません"
+                            .into(),
+                    );
+                    "取引に会社が付いていないので分かりません".to_string()
+                }
+                Err(_) => {
+                    warnings.push(
+                        "同じ会社の取引を読めませんでした。架電禁止の理由が付いた取引が無いか、HubSpot で確かめてください"
+                            .into(),
+                    );
+                    "読めませんでした".to_string()
+                }
+                Ok((rows, cut)) => {
+                    if *cut {
+                        warnings.push(format!(
+                            "同じ会社の取引が多すぎて {MAX_OTHER_DEALS} 件までしか見ていません。残りに架電禁止の理由が無いか確かめてください"
+                        ));
                     }
-                    Err(_) => warnings.push("同じ会社のほかの取引を読めませんでした".into()),
-                },
-                None => warnings.push(
-                    "取引に会社が紐づいていないので、同じ会社のほかの取引は分かりません".into(),
-                ),
-            }
+                    if rows.is_empty() {
+                        "ありません".to_string()
+                    } else {
+                        rows.iter()
+                            .map(|r| {
+                                format!(
+                                    "{}（{}〜{}）",
+                                    name_of(r),
+                                    text_prop(r, "contract_start_date"),
+                                    text_prop(r, "contract_expiration_date")
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    }
+                }
+            };
 
             // ── 付け替え先の FS ──
             let team = ctx
@@ -270,9 +363,11 @@ impl Drafter for Winback {
             let entered_text = entered
                 .map(|t| t.format("%Y/%m/%d").to_string())
                 .unwrap_or_else(|| "読めませんでした".to_string());
-            let applicants_text = applicants
-                .map(|n| format!("{n} 件"))
-                .unwrap_or_else(|| "読めませんでした".to_string());
+            let applicants_text = match applicants {
+                Applicants::Count(n) => format!("{n} 件"),
+                Applicants::NoListing => "求人が付いていないので分かりません".to_string(),
+                Applicants::Unread => "読めませんでした".to_string(),
+            };
             let amount_text = amount
                 .clone()
                 .unwrap_or_else(|| "取引にありません".to_string());
@@ -284,8 +379,7 @@ impl Drafter for Winback {
             body.push_str(&format!("再契約の先：{deal_name}\n\n"));
             body.push_str("前の成果\n");
             body.push_str(&format!("・応募：{applicants_text}\n"));
-            body.push_str("・採用：読めませんでした\n");
-            body.push_str("・費用：読めませんでした\n\n");
+            body.push_str("・採用・費用：この下書きには入れていません\n\n");
             body.push_str(&format!(
                 "解約の理由：{}\n",
                 reason_raw
@@ -293,17 +387,10 @@ impl Drafter for Winback {
                     .unwrap_or_else(|| "取引にありません".to_string())
             ));
             body.push_str(&format!("解約済に入った日：{entered_text}\n"));
-            body.push_str("最後の接触：読めませんでした\n\n");
+            body.push_str("最後の接触：この下書きには入れていません\n\n");
             body.push_str(&format!("契約の期間：{period}\n"));
             body.push_str(&format!("金額：{amount_text}\n"));
-            body.push_str(&format!(
-                "同じ会社のほかの取引：{}\n",
-                if others.is_empty() {
-                    "（ほかに読み取れた取引はありません）".to_string()
-                } else {
-                    others.join("、")
-                }
-            ));
+            body.push_str(&format!("同じ会社のほかの取引：{others_text}\n"));
             body.push_str(&format!("付け替え先の FS：{fs_text}\n"));
 
             let fields = vec![
@@ -311,25 +398,25 @@ impl Drafter for Winback {
                     label: "解約の理由".into(),
                     current: reason_raw.clone(),
                     proposed: None,
-                    source: "取引の kaiyaku（選択肢の値は HubSpot の定義のまま）".into(),
+                    source: "取引の解約の理由".into(),
                 },
                 FlowDraftField {
                     label: "応募の数".into(),
-                    current: applicants.map(|n| format!("{n} 件")),
+                    current: Some(applicants_text.clone()),
                     proposed: None,
-                    source: "取引 → 求人（0-420）→ 応募（0-421）の関連".into(),
+                    source: "この取引の求人に付いた応募".into(),
                 },
                 FlowDraftField {
                     label: "契約の期間".into(),
                     current: Some(period.clone()),
                     proposed: None,
-                    source: "取引の contract_start_date / contract_expiration_date".into(),
+                    source: "取引の契約開始日と満了日".into(),
                 },
                 FlowDraftField {
                     label: "コンサル担当".into(),
                     current: plan.owner_name(consultant.as_deref()),
                     proposed: None,
-                    source: "取引の consultant".into(),
+                    source: "取引のコンサル担当".into(),
                 },
             ];
 
@@ -377,13 +464,13 @@ impl Drafter for Winback {
                             .map(|c| c.name.clone())
                             .unwrap_or_else(|| "候補から人が選ぶ".to_string()),
                     ),
-                    source: "取引の hubspot_owner_id".into(),
+                    source: "取引の担当者".into(),
                 },
                 FlowDraftField {
                     label: "選んだ理由".into(),
                     current: None,
                     proposed: Some(plan.reason.clone()),
-                    source: "設定 fs_assign".into(),
+                    source: "設定「新規営業の割り当て」".into(),
                 },
             ];
             let owner_draft = FlowDraft {
@@ -478,6 +565,8 @@ mod tests {
         /// 求人 → 応募
         applicants: Vec<(String, Vec<String>)>,
         company_deals: Vec<String>,
+        /// 会社の取引の関連を読めない
+        company_deals_down: bool,
         other_deals: Vec<Value>,
         owners: Vec<Value>,
         calls: Vec<String>,
@@ -513,7 +602,6 @@ mod tests {
         s.calls.push(format!("GET {from}/{id} -> {to}"));
         let ids: Vec<String> = match (from.as_str(), to.as_str()) {
             ("deals", "0-420") => s.listings.clone(),
-            ("companies", "deals") => s.company_deals.clone(),
             _ => Vec::new(),
         };
         Json(json!({"results": ids.iter().map(|i| json!({"toObjectId": i, "associationTypes": []})).collect::<Vec<_>>()}))
@@ -531,6 +619,19 @@ mod tests {
             })
             .collect();
         Json(json!({"results": rows})).into_response()
+    }
+
+    async fn hs_company_deals(State(st): State<Shared>) -> Response {
+        let mut s = st.lock().unwrap();
+        s.calls.push("POST companies/deals batch/read".into());
+        if s.company_deals_down {
+            return Json(json!({"results": []})).into_response();
+        }
+        Json(json!({"results": [{
+            "from": {"id": s.companies[0]},
+            "to": s.company_deals.iter().map(|d| json!({"toObjectId": d})).collect::<Vec<_>>()
+        }]}))
+        .into_response()
     }
 
     async fn hs_deals_batch(State(st): State<Shared>) -> Response {
@@ -557,6 +658,10 @@ mod tests {
             .route(
                 "/crm/v4/associations/0-420/0-421/batch/read",
                 post(hs_assoc_batch),
+            )
+            .route(
+                "/crm/v4/associations/companies/deals/batch/read",
+                post(hs_company_deals),
             )
             .route("/crm/v3/owners", get(hs_owners))
             .with_state(st.clone());
@@ -603,6 +708,7 @@ mod tests {
                 ("801".into(), vec!["9001".into(), "9002".into()]),
                 ("802".into(), vec!["9002".into(), "9003".into()]),
             ],
+            company_deals_down: false,
             company_deals: vec!["2001".into(), "2002".into()],
             other_deals: vec![json!({
                 "id": "2002",
@@ -738,8 +844,9 @@ mod tests {
         assert!(body.contains("解約の理由：seikafusoku"), "{body}");
         assert!(body.contains("2025/10/01 〜 2026/09/30"), "{body}");
         assert!(body.contains("架空取引2002"), "{body}");
-        assert!(body.contains("読めませんでした"), "{body}");
-        // 読めなかったものは警告に分けて出す
+        // 読もうとしていないものを「読めませんでした」と書かない
+        assert!(!body.contains("読めませんでした"), "{body}");
+        assert!(body.contains("この下書きには入れていません"), "{body}");
         assert!(
             sheet.warnings.iter().any(|w| w.contains("採用")),
             "{:?}",
@@ -827,5 +934,74 @@ mod tests {
             !calls.iter().any(|c| c.contains("search")),
             "検索は使わない: {calls:?}"
         );
+    }
+
+    /// 架電禁止・ブロックの理由があれば、案を出さず理由を 1 行だけ出す
+    #[tokio::test]
+    async fn 架電禁止の理由があれば再契約の案を出さない() {
+        for key in ["bpo_3", "bpo_4"] {
+            let mut own = base_fake();
+            own.deal[key] = json!("架空の理由");
+            let mut other = base_fake();
+            other.other_deals[0]["properties"][key] = json!("架空の理由");
+            for (fake, whose) in [(own, "この取引"), (other, "架空取引2002")] {
+                let (hs, st) = start(fake).await;
+                let ctx = ctx_with(hs, &[("fs_assign", json!({"owner_id": "101"}))]);
+                let drafts = DRAFTER.build(&task(), &ctx).await.unwrap();
+                assert_eq!(drafts.len(), 1, "{key} {whose}");
+                let d = &drafts[0];
+                assert_eq!(d.title, "再契約の案は出しません");
+                assert!(d.body_text.is_none() && d.would_write.is_empty());
+                assert_eq!(d.warnings.len(), 1);
+                assert!(d.warnings[0].contains(whose), "{:?}", d.warnings);
+                assert!(d.warnings[0].contains("架空の理由"));
+                assert!(!st.lock().unwrap().calls.contains(&"GET owners".to_string()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn 求人が無いのと応募0件を分ける() {
+        for (listings, text) in [
+            (vec![], "応募：求人が付いていないので分かりません"),
+            (vec!["801".to_string()], "応募：0 件"),
+        ] {
+            let mut fake = base_fake();
+            fake.applicants = listings.iter().map(|l| (l.clone(), vec![])).collect();
+            fake.listings = listings;
+            let (hs, _st) = start(fake).await;
+            let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+            let body = find(&drafts, "sheet").body_text.clone().unwrap();
+            assert!(body.contains(text), "{body}");
+        }
+    }
+
+    /// 一部の求人の応募が返らないときに、少ない数を出さない
+    #[tokio::test]
+    async fn 応募の関連が欠けたら読めなかったと出す() {
+        let mut fake = base_fake();
+        fake.applicants.pop();
+        let (hs, _st) = start(fake).await;
+        let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+        let body = find(&drafts, "sheet").body_text.clone().unwrap();
+        assert!(body.contains("応募：読めませんでした"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn 同じ会社の取引が読めないときは_無いと書かない() {
+        let mut fake = base_fake();
+        fake.company_deals_down = true;
+        let (hs, _st) = start(fake).await;
+        let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+        let sheet = find(&drafts, "sheet");
+        let body = sheet.body_text.clone().unwrap();
+        assert!(
+            body.contains("同じ会社のほかの取引：読めませんでした"),
+            "{body}"
+        );
+        assert!(sheet
+            .warnings
+            .iter()
+            .any(|w| w.contains("架電禁止の理由が付いた取引が無いか")));
     }
 }

@@ -13,4 +13,16 @@ built_at: string, groups: Array<FlowDraftGroup>,
 /**
  * この取引の HR_HR 側の記録
  */
-records: Array<FlowRecordValue>, };
+records: Array<FlowRecordValue>, 
+/**
+ * 読めなかったもの (人に見せる文)。空でないときは 1 分だけ覚える
+ */
+problems: Array<string>, 
+/**
+ * 見ている人が担当か管理者 (false なら、担当だけの下書き・根拠を外してあり、押せない)
+ */
+viewer_is_owner: boolean, 
+/**
+ * 「分からない」の結果を入れられる (管理者)
+ */
+viewer_can_settle: boolean, };

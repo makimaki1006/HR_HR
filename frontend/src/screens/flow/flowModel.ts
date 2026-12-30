@@ -3,7 +3,7 @@
 // 工程の順は「つなぎ目の番号」（J01〜J25 と J15b）から決める。番号ごとにどの工程へ入れるかは
 // 1-1 の決まりの表と同じ番号で割り当てた。表に無い番号（J26・J27 など）や、こちらが知らない
 // 番号は最後の「そのほか」に出す。行は落とさない。
-import type { FlowTask } from "./types";
+import type { FlowTask } from "../../generated/FlowTask";
 
 export type StageId =
   | "list"
@@ -185,7 +185,7 @@ export function groupTasks(tasks: readonly FlowTask[], today: string): TaskGroup
 export type AssigneeState = "confirmed" | "candidate" | "fallback";
 
 /**
- * 担当の決まり方。`assignee_source` が応答に無いときは `"confirmed"` と読む。
+ * 担当の決まり方。
  * `"candidate"` は「担当は候補」、`"fallback"`（または `assignee_missing`）は「担当が決まっていない」。
  * `"deal_field"` は取引の項目で決めた担当なので、印は出さない。
  */

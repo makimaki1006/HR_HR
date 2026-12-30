@@ -9,8 +9,9 @@
 //! 記録があるときは [`super::drafts::Drafter::send`] 側が先に止める。
 //!
 //! ## 失敗の分け方
-//! - [`MeetingError::Rejected`] = **確かに**作れていない (4xx。人がもう一度押せる)
-//! - [`MeetingError::Unknown`] = 起きたかどうか分からない (429・5xx・通信断・一覧が読めない)。やり直さない
+//! - [`MeetingError::Rejected`] = **確かに**作れていない (4xx、作る要求を出す前の失敗 = 鍵を取れない・予定が読めない)。
+//!   人がもう一度押せる
+//! - [`MeetingError::Unknown`] = 作る要求を出した後の 429・5xx・通信断。起きたかどうか分からないので、やり直さない
 //!
 //! 鍵・会議の URL・ホストのメールはログに出さない。
 
@@ -28,6 +29,8 @@ pub const TOKEN_URL: &str = "https://zoom.us/oauth/token";
 pub const API_BASE: &str = "https://api.zoom.us/v2";
 /// 「これからの会議」を 1 ページで読む件数
 const PAGE_SIZE: u32 = 100;
+/// 予定を読むページ数の上限。これでも続きがあれば、同じ会議が無いと言い切れないので作らない
+const MAX_PAGES: usize = 10;
 /// 通信を待つ上限
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -57,7 +60,7 @@ pub struct CreatedMeeting {
 pub enum MeetingError {
     /// 鍵が無い
     NotConfigured,
-    /// 確かに何も起きていない (4xx)
+    /// 確かに何も起きていない (4xx・作る要求を出す前の失敗)
     Rejected(String),
     /// 起きたかどうか分からない。やり直さない
     Unknown(String),
@@ -152,6 +155,13 @@ pub fn classify(status: u16) -> MeetingError {
     }
 }
 
+/// 作る要求を出す前の失敗。会議は確かに作れていないので、人がもう一度押せる
+fn before_create(what: &str) -> MeetingError {
+    MeetingError::Rejected(format!(
+        "{what}。会議は作っていません。少し待ってからもう一度押してください"
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // 本物 (Zoom の API)
 // ---------------------------------------------------------------------------
@@ -235,23 +245,18 @@ impl ZoomMeetings {
             .basic_auth(&self.client_id, Some(&self.client_secret))
             .send()
             .await
-            .map_err(|e| {
-                MeetingError::Unknown(format!(
-                    "Zoom の鍵を取りに行けませんでした ({})",
-                    e.without_url()
-                ))
-            })?;
+            .map_err(|_| before_create("Zoom の鍵を取りに行けませんでした"))?;
         if !r.status().is_success() {
-            return Err(classify(r.status().as_u16()));
+            return Err(before_create("Zoom の鍵を取れませんでした"));
         }
         let v: Value = r
             .json()
             .await
-            .map_err(|_| MeetingError::Unknown("Zoom の鍵の応答が読めません".into()))?;
+            .map_err(|_| before_create("Zoom の鍵の応答が読めませんでした"))?;
         let value = v
             .get("access_token")
             .and_then(Value::as_str)
-            .ok_or_else(|| MeetingError::Unknown("Zoom の鍵の応答に令牌がありません".into()))?
+            .ok_or_else(|| before_create("Zoom の鍵の応答が読めませんでした"))?
             .to_string();
         let ttl = v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
         *g = Some((
@@ -261,32 +266,51 @@ impl ZoomMeetings {
         Ok(value)
     }
 
-    /// ホストの「これからの会議」1 ページ
-    async fn upcoming(&self, host_email: &str) -> Result<Value, MeetingError> {
-        let tok = self.bearer().await?;
-        let url = format!("{}/users/{host_email}/meetings", self.base);
+    /// ホストの「これからの会議」から、同じアポの会議を探す (続きのページも読む)
+    async fn find(&self, req: &MeetingRequest) -> Result<Option<CreatedMeeting>, MeetingError> {
+        let url = format!("{}/users/{}/meetings", self.base, req.host_email);
         let page_size = PAGE_SIZE.to_string();
-        let r = self
-            .http
-            .get(&url)
-            .query(&[("type", "upcoming"), ("page_size", page_size.as_str())])
-            .bearer_auth(&tok)
-            .send()
-            .await
-            .map_err(|e| {
-                MeetingError::Unknown(format!(
-                    "Zoom の予定を読めませんでした ({})。二重に作らないため作りません",
-                    e.without_url()
-                ))
-            })?;
-        let st = r.status().as_u16();
-        if !r.status().is_success() {
-            // 一覧が読めないのに作るのは危ない (同じ会議をもう 1 つ作るかもしれない)
-            return Err(classify(st));
+        let mut next = String::new();
+        for _ in 0..MAX_PAGES {
+            let tok = self.bearer().await?;
+            let mut query = vec![("type", "upcoming"), ("page_size", page_size.as_str())];
+            if !next.is_empty() {
+                query.push(("next_page_token", next.as_str()));
+            }
+            let r = self
+                .http
+                .get(&url)
+                .query(&query)
+                .bearer_auth(&tok)
+                .send()
+                .await
+                .map_err(|_| before_create("Zoom の予定を読めませんでした"))?;
+            // 一覧が読めないのに作ると、同じ会議をもう 1 つ作るかもしれない
+            match r.status().as_u16() {
+                200..=299 => {}
+                s @ (401 | 403) => return Err(classify(s)),
+                _ => return Err(before_create("Zoom の予定を読めませんでした")),
+            }
+            let page: Value = r
+                .json()
+                .await
+                .map_err(|_| before_create("Zoom の予定の応答が読めませんでした"))?;
+            if let Some(found) = find_existing(&page, req) {
+                return Ok(Some(found));
+            }
+            next = page
+                .get("next_page_token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if next.is_empty() {
+                return Ok(None);
+            }
         }
-        r.json()
-            .await
-            .map_err(|_| MeetingError::Unknown("Zoom の予定の応答が読めません".into()))
+        Err(MeetingError::Rejected(
+            "ホストの予定が多すぎて、同じ会議が無いかを確かめきれませんでした。会議は作っていません"
+                .into(),
+        ))
     }
 
     async fn create(&self, req: &MeetingRequest) -> Result<CreatedMeeting, MeetingError> {
@@ -327,17 +351,16 @@ impl MeetingCreator for ZoomMeetings {
         Box::pin(async move {
             if !safe_email(&req.host_email) {
                 return Err(MeetingError::Rejected(
-                    "ホストのメールの形でありません。会議を作りません".into(),
+                    "ホストのメールの形が正しくありません。会議は作っていません".into(),
                 ));
             }
             if req.topic.trim().is_empty() || req.minutes == 0 || req.minutes > 24 * 60 {
                 return Err(MeetingError::Rejected(
-                    "件名か会議の長さがおかしいので、会議を作りません".into(),
+                    "件名か会議の長さが正しくありません。会議は作っていません".into(),
                 ));
             }
             // 先に探す。読めないときは作らない (二重に作らないため)
-            let page = self.upcoming(&req.host_email).await?;
-            if let Some(found) = find_existing(&page, req) {
+            if let Some(found) = self.find(req).await? {
                 return Ok(found);
             }
             self.create(req).await
@@ -379,18 +402,48 @@ mod tests {
         lists: usize,
         /// 作る要求が来たときの応答 (既定は 201)
         create_status: Option<u16>,
+        /// 予定の 1 ページの件数 (0 なら 1 ページに全部)
+        per_page: usize,
+        /// 鍵・予定の応答を失敗させる
+        token_down: bool,
+        list_down: bool,
     }
 
     type Shared = Arc<Mutex<Fake>>;
 
-    async fn token() -> Response {
+    async fn token(State(st): State<Shared>) -> Response {
+        if st.lock().unwrap().token_down {
+            return (StatusCode::SERVICE_UNAVAILABLE, "no").into_response();
+        }
         Json(json!({"access_token": "t", "expires_in": 3600})).into_response()
     }
 
-    async fn list(State(st): State<Shared>) -> Response {
+    async fn list(
+        State(st): State<Shared>,
+        axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    ) -> Response {
         let mut s = st.lock().unwrap();
         s.lists += 1;
-        Json(json!({"meetings": s.meetings.clone()})).into_response()
+        if s.list_down {
+            return (StatusCode::SERVICE_UNAVAILABLE, "no").into_response();
+        }
+        let from: usize = q
+            .get("next_page_token")
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(0);
+        let size = if s.per_page == 0 {
+            usize::MAX
+        } else {
+            s.per_page
+        };
+        let page: Vec<Value> = s.meetings.iter().skip(from).take(size).cloned().collect();
+        let to = from + page.len();
+        let next = if to < s.meetings.len() {
+            to.to_string()
+        } else {
+            String::new()
+        };
+        Json(json!({"meetings": page, "next_page_token": next})).into_response()
     }
 
     async fn create(
@@ -428,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn 本文は開始をUTCで送り長さを持つ() {
+    fn 本文は開始をutcで送り長さを持つ() {
         let b = create_body(&req());
         assert_eq!(b["topic"], "架空取引1001");
         assert_eq!(b["type"], 2);
@@ -521,5 +574,61 @@ mod tests {
             Err(MeetingError::Rejected(_))
         ));
         assert_eq!(st.lock().unwrap().lists, 0, "Zoom を 1 回も呼ばない");
+    }
+
+    fn other(id: usize) -> Value {
+        json!({
+            "id": id, "join_url": format!("https://example.zoom.us/j/{id}"),
+            "topic": "別の会議", "start_time": "2026-12-21T01:00:00Z"
+        })
+    }
+
+    #[tokio::test]
+    async fn 続きのページにある同じ会議も見つける() {
+        let mut meetings: Vec<Value> = (1..=4).map(other).collect();
+        meetings.push(json!({
+            "id": 77, "join_url": "https://example.zoom.us/j/77",
+            "topic": "架空取引1001", "start_time": "2026-12-20T01:00:00Z"
+        }));
+        let (zoom, st) = start(Fake {
+            meetings,
+            per_page: 2,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(zoom.create_or_find(&req()).await.unwrap().id, "77");
+        let s = st.lock().unwrap();
+        assert_eq!((s.lists, s.creates), (3, 0));
+    }
+
+    #[tokio::test]
+    async fn 予定を読み切れなければ作らない() {
+        let (zoom, st) = start(Fake {
+            meetings: (1..=MAX_PAGES + 1).map(other).collect(),
+            per_page: 1,
+            ..Default::default()
+        })
+        .await;
+        assert!(matches!(
+            zoom.create_or_find(&req()).await,
+            Err(MeetingError::Rejected(_))
+        ));
+        assert_eq!(st.lock().unwrap().creates, 0);
+    }
+
+    /// 作る要求を出す前の失敗は「できなかった」(人がもう一度押せる)
+    #[tokio::test]
+    async fn 鍵と予定の失敗は確かに作れていない() {
+        for (token_down, list_down) in [(true, false), (false, true)] {
+            let (zoom, st) = start(Fake {
+                token_down,
+                list_down,
+                ..Default::default()
+            })
+            .await;
+            let out = zoom.create_or_find(&req()).await;
+            assert!(matches!(out, Err(MeetingError::Rejected(_))), "{out:?}");
+            assert_eq!(st.lock().unwrap().creates, 0);
+        }
     }
 }

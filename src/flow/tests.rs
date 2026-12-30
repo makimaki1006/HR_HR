@@ -8,7 +8,10 @@ use super::detect::{
     detect, jst, parse_hubspot_time, sort_tasks, BusinessCalendar, DetectCtx, FlowRecord,
     OwnerInfo, RuleOutput,
 };
-use super::rules::{resolve, FlowConfig, PipelineDef, Pipelines, ResolvedRule};
+use super::rules::{
+    parse_confirmed_roles, resolve, FlowConfig, PipelineDef, Pipelines, ResolvedRule,
+    DEFAULT_RULES_JSON,
+};
 use super::{AssigneeSource, FlowObjectType, FlowTask};
 
 const NOU: &str = "21596025";
@@ -30,7 +33,6 @@ fn pipe(id: &str, label: &str, stages: &[(&str, &str)]) -> PipelineDef {
 
 /// パイプライン定義の見本。表示名は本物の HubSpot と同じ (2026-12-30 に確かめた)。
 /// 公開の src に無い ID (エージェントの未済・計上済み・MF計上済み) は作った値
-/// (`drafts_tests`・`worker_tests` からも使うので `pub(super)`)
 pub(super) fn pipelines() -> Pipelines {
     Pipelines {
         deals: vec![
@@ -155,6 +157,12 @@ fn owners() -> HashMap<String, OwnerInfo> {
             OwnerInfo {
                 email: format!("{n}@example.com"),
                 name: format!("担当{n}"),
+                teams: if n.starts_with("bpo") {
+                    vec!["BPO_リクロジ".to_string()]
+                } else {
+                    Vec::new()
+                },
+                active: true,
             },
         )
     })
@@ -179,6 +187,7 @@ fn rec(id: &str, pipeline: &str, stage: &str, props: &[(&str, &str)]) -> FlowRec
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
         newer_company_deal: None,
+        weight: None,
     }
 }
 
@@ -272,19 +281,10 @@ fn 既定の決まりの表は形の検査を通り21行ある() {
 
 #[test]
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
-    // J04 は読み方が決まるまで止めてある
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 20);
-    assert!(!rules.iter().any(|r| r.rule.id == "J04"));
-    // 開けても名前は合う
-    let mut cfg = FlowConfig::default_rules();
-    for r in &mut cfg.rules {
-        r.enabled = true;
-    }
-    let (rules, problems) = resolve(&cfg, &pipelines());
-    assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(rules.len(), 21);
+    assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
 #[test]
@@ -301,10 +301,16 @@ fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに�
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 19);
+    assert_eq!(rules.len(), 20);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
-    assert!(problems[0].starts_with("J16"), "{}", problems[0]);
+    // 番号 (J16) は出さず、やることの名前で書く
+    assert!(
+        problems[0].starts_with("「会計ソフトへの計上」"),
+        "{}",
+        problems[0]
+    );
+    assert!(!problems[0].contains("J16"));
     assert!(problems[0].contains("設定の名前が HubSpot と合わない"));
     assert!(problems[0].contains("計上済"));
 }
@@ -324,7 +330,11 @@ fn パイプラインが無い決まりも止める_止めた決まりは黙っ�
         .iter()
         .any(|r| r.rule.id == "J21" || r.rule.id == "J10"));
     assert_eq!(problems.len(), 1);
-    assert!(problems[0].starts_with("J21"));
+    assert!(
+        problems[0].starts_with("「応募の一次対応」"),
+        "{}",
+        problems[0]
+    );
 }
 
 #[test]
@@ -578,6 +588,9 @@ fn j06_担当がアポ獲得者のままのbpoのアポをsvに出す() {
     );
     // FS に付け替えたら消える
     run.none("J06", &[bpo_apo("10", "101", "301")]);
+    // アポ獲得者が空でも、担当が BPO のチームの人のままなら出る
+    run.one("J06", &[bpo_apo("11", "301", "")]);
+    run.none("J06", &[bpo_apo("11", "101", "")]);
     // ステージから出たら消える
     let mut moved = bpo_apo("10", "301", "301");
     moved.stage = "1325086466".into();
@@ -1177,11 +1190,24 @@ fn j11_ターゲット外は外し_新しい商談実施済リードも見る_�
             &[],
         )],
     );
+    // 再アプローチの必要なしは外す
+    run.none(
+        "J11",
+        &[staged(
+            "66",
+            "913508269",
+            "1388087372",
+            "2026-09-10T01:00:00Z",
+            &[],
+        )],
+    );
     let props = run.rule("J11").properties();
-    for s in ["155012224", "155012221", "1388087372", "1387986832"] {
+    for s in ["155012224", "155012221", "1387986832"] {
         assert!(props.contains(&entered(s)), "{s}: {props:?}");
     }
-    assert!(!props.contains(&entered("155012220")), "{props:?}");
+    for s in ["155012220", "1388087372"] {
+        assert!(!props.contains(&entered(s)), "{s}: {props:?}");
+    }
     assert!(props.contains(&"risuto_kadennbi".to_string()));
 }
 
@@ -1283,4 +1309,53 @@ fn 祝日と振替休日は営業日に数えない() {
     assert!(run.cal.is_business_day(d("2027-01-12")));
     // 1/8 (金) の 1 営業日後は 1/12 (火)。1/11 は成人の日
     assert_eq!(run.cal.add(d("2027-01-08"), 1), d("2027-01-12"));
+}
+
+#[test]
+fn any_ofとowner_in_teamの形の検査() {
+    let mut v: serde_json::Value = serde_json::from_str(DEFAULT_RULES_JSON).unwrap();
+    let j06 = v["rules"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["id"] == "J06")
+        .unwrap();
+    // any_of の中に時刻の条件は書けない、チームの名前が空は書けない
+    j06["conditions"] = serde_json::json!([{ "op": "any_of", "conditions": [
+        { "op": "date_not_passed", "property": "bpo_20" },
+        { "op": "owner_in_team", "property": "hubspot_owner_id", "teams": [] }
+    ]}]);
+    let e = FlowConfig::parse(&v.to_string()).unwrap_err();
+    assert!(e.iter().any(|x| x.contains("any_of")), "{e:?}");
+    assert!(e.iter().any(|x| x.contains("チームの名前")), "{e:?}");
+}
+
+#[test]
+fn 確かめた役割の形の検査() {
+    let m = parse_confirmed_roles(r#"{"SV":"sv2@example.com","ユニット長":""}"#).unwrap();
+    assert_eq!(m.get("SV").map(String::as_str), Some("sv2@example.com"));
+    assert!(parse_confirmed_roles(r#"{"部長":"a@example.com"}"#).is_err());
+    assert!(parse_confirmed_roles(r#"{"SV":"アドレスでない"}"#).is_err());
+    assert!(parse_confirmed_roles("[1,2]").is_err());
+}
+
+#[test]
+fn 退職した人は担当にせず次の決め方へ_最後はfallback() {
+    let mut run = Run::new();
+    run.owners.get_mut("102").unwrap().active = false;
+    let lost = staged(
+        "67",
+        "62583420",
+        "155012224",
+        "2026-09-10T01:00:00Z",
+        &[("hubspot_owner_id", "102")],
+    );
+    // J11 は担当 → 事業部長
+    let t = run.one("J11", &[lost.clone()]);
+    assert_eq!(t.assignee_email.as_deref(), Some("head@example.com"));
+    // 事業部長も空なら fallback
+    run.cfg.roles.insert("事業部長".into(), String::new());
+    let t = run.one("J11", &[lost]);
+    assert_eq!(t.assignee_email.as_deref(), Some("fallback@example.com"));
+    assert!(t.assignee_missing);
 }
