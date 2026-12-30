@@ -85,7 +85,7 @@ const USAGE: &str = "\
   meetings-import [--db PATH] [--recordings DIR] [--invitations DIR]  録画と会議の案内の受け渡しを取り込む（結び付けは link-recordings）
   export-watch [--db PATH] --as-of YYYY-MM-DD --out-dir DIR [--run-status FILE]  業務の決まりの見張り（R1〜R26 の 19 個）を CSV に書き出す
   feedback-import [--db PATH] --file CSV [--allow-empty]  ユニット長の FB の記録（day,target_member_id,issue,next_action）を丸ごと入れ替える（0 件のファイルは --allow-empty のときだけ）
-  night-check --paste-config PATH  夜の機械で毎朝の回を始めてよいか確かめる（貼る先が写しのシートだけであること。DB は開かない。設定は環境変数 RIKUROZI_OPS_DB_PATH・RIKUROZI_OPS_SHEET_COPY・RIKUROZI_OPS_SHEET_REAL）
+  night-check --paste-config PATH  夜の機械で毎朝の回を始めてよいか確かめる（貼る先が写しのシートだけであること。DB は開かない。設定は環境変数 RIKUROZI_OPS_DB_PATH・RIKUROZI_OPS_SHEET_COPY・RIKUROZI_OPS_SHEET_REAL・RIKUROZI_OPS_SHEET_ID_MIN_LEN・RIKUROZI_OPS_ALLOW_REAL_SHEET）
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。

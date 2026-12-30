@@ -5,7 +5,9 @@
 //! - 設定は環境変数で読む。テストでは読む口を差し替える（`night::check`・`cli::night_check_with`）。
 
 use super::{cli, night};
-use night::{ENV_DB_PATH, ENV_SHEET_COPY, ENV_SHEET_REAL};
+use night::{
+    ENV_ALLOW_REAL_SHEET, ENV_DB_PATH, ENV_SHEET_COPY, ENV_SHEET_ID_MIN_LEN, ENV_SHEET_REAL,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -19,9 +21,23 @@ const REAL_A: &str = "fictional-real-sheet-a";
 const REAL_B: &str = "fictional-real-sheet-b";
 /// 写しでも本物でもないシート。架空。
 const UNKNOWN: &str = "fictional-unknown-sheet";
+/// 本物の ID を 1 字だけ間違えたもの（架空）。
+const REAL_A_TYPO: &str = "fictional-real-sheet-x";
+/// 本物の ID を大文字小文字だけ変えたもの（架空）。
+const REAL_A_UPPER: &str = "FICTIONAL-REAL-SHEET-A";
+/// 本物の ID を URL で書いたもの（架空）。
+const REAL_A_URL: &str = "https://docs.google.com/spreadsheets/d/fictional-real-sheet-a/edit";
 
 /// テストに出てくる ID 全部（出力に ID が出ないことの確かめに使う）。
-const ALL_IDS: [&str; 5] = [COPY_A, COPY_B, REAL_A, REAL_B, UNKNOWN];
+const ALL_IDS: [&str; 7] = [
+    COPY_A,
+    COPY_B,
+    REAL_A,
+    REAL_B,
+    UNKNOWN,
+    REAL_A_TYPO,
+    REAL_A_UPPER,
+];
 
 /// 設定を読む口（環境変数の代わり）。
 fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -62,6 +78,37 @@ fn good_env(db: &str) -> impl Fn(&str) -> Option<String> {
         (ENV_SHEET_COPY, copy.as_str()),
         (ENV_SHEET_REAL, real.as_str()),
     ])
+}
+
+/// 写し 2 枚・本物 2 枚に、本物のシートに貼る許可の設定を足した読む口。
+fn env_with_allow(db: &str, allow: Option<&str>) -> impl Fn(&str) -> Option<String> {
+    let copy = format!("{COPY_A},{COPY_B}");
+    let real = format!("{REAL_A},{REAL_B}");
+    let mut pairs: Vec<(&str, &str)> = vec![
+        (ENV_DB_PATH, db),
+        (ENV_SHEET_COPY, copy.as_str()),
+        (ENV_SHEET_REAL, real.as_str()),
+    ];
+    if let Some(allow) = allow {
+        pairs.push((ENV_ALLOW_REAL_SHEET, allow));
+    }
+    env(&pairs)
+}
+
+/// 写しの設定（COPY）と貼り先に本物の ID が入っていて、本物の設定（REAL）だけ間違っている形。
+///
+/// 設定ファイルを Mac から写して ID を差し替え忘れると、この形になる。
+fn real_mistake_report(dir: &TempDir, real: &str) -> night::CheckReport {
+    let db = db_path(dir);
+    let config = write_config(dir, &[REAL_A]);
+    night::check(
+        env(&[
+            (ENV_DB_PATH, db.as_str()),
+            (ENV_SHEET_COPY, REAL_A),
+            (ENV_SHEET_REAL, real),
+        ]),
+        &config,
+    )
 }
 
 /// 止める理由の文に、ID が 1 つも入っていないこと。
@@ -229,7 +276,7 @@ fn 全部写しなら通る() {
     assert!(report.is_ok(), "{:?}", report.problems);
     assert_eq!(
         report.ok_line(),
-        "night-check ok db_path=absolute copy_ids=2 real_ids=2 targets=2"
+        "night-check ok db_path=absolute copy_ids=2 real_ids=2 targets=2 allow_real=off"
     );
     assert_no_ids(&[report.ok_line()]);
 }
@@ -372,6 +419,291 @@ fn 止めるときは複数の理由をまとめて出す() {
 }
 
 // ---------------------------------------------------------------------
+// 本物の ID の書き間違いと、ID の形（2026-12-30 のレビュー）
+// ---------------------------------------------------------------------
+
+#[test]
+fn 本物のIDがURLなら比べずに止める() {
+    let dir = TempDir::new().unwrap();
+    let report = real_mistake_report(&dir, REAL_A_URL);
+
+    assert!(!report.is_ok());
+    assert_eq!(report.problems.len(), 1);
+    assert!(report.problems[0].contains(ENV_SHEET_REAL));
+    assert!(report.problems[0].contains("比べずに止めます"));
+    assert_no_ids(&report.problems);
+}
+
+#[test]
+fn 本物のIDが大文字小文字違いなら止める() {
+    let dir = TempDir::new().unwrap();
+    let report = real_mistake_report(&dir, REAL_A_UPPER);
+
+    assert!(!report.is_ok());
+    assert_eq!(report.problems.len(), 1);
+    assert!(report.problems[0].contains(ENV_SHEET_COPY));
+    assert!(report.problems[0].contains("本物"));
+    assert_no_ids(&report.problems);
+}
+
+#[test]
+fn 本物のIDが1字違うと止められない_残る穴() {
+    // 形も数も正しいので、形と完全一致の比べでは見つからない（手順書 9 章の穴）。
+    // 貼る直前にシートの名前を読む確かめを入れるまでの間、この穴は残る。
+    let dir = TempDir::new().unwrap();
+    let report = real_mistake_report(&dir, REAL_A_TYPO);
+
+    assert!(report.is_ok(), "{:?}", report.problems);
+    assert_no_ids(&[report.ok_line()]);
+}
+
+#[test]
+fn 本物のIDが1枚だけだと止められない_残る穴() {
+    // 本物 2 枚のうち 1 枚だけ REAL に入れ、もう 1 枚の本物が COPY と貼り先にある形。
+    // REAL にもう 1 枚を足せば、写しと本物の重なりとして止まる（REAL は 2 枚とも入れる）。
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let config = write_config(&dir, &[COPY_A, REAL_B]);
+    let copy = format!("{COPY_A},{REAL_B}");
+
+    let report = night::check(
+        env(&[
+            (ENV_DB_PATH, db.as_str()),
+            (ENV_SHEET_COPY, copy.as_str()),
+            (ENV_SHEET_REAL, REAL_A),
+        ]),
+        &config,
+    );
+
+    assert!(report.is_ok(), "{:?}", report.problems);
+}
+
+#[test]
+fn 本物のIDを2枚とも入れると止まる() {
+    // 上の穴は、REAL に 2 枚とも入れれば写しと本物の重なりとして止まる。
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let config = write_config(&dir, &[COPY_A, REAL_B]);
+    let copy = format!("{COPY_A},{REAL_B}");
+    let real = format!("{REAL_A},{REAL_B}");
+
+    let report = night::check(
+        env(&[
+            (ENV_DB_PATH, db.as_str()),
+            (ENV_SHEET_COPY, copy.as_str()),
+            (ENV_SHEET_REAL, real.as_str()),
+        ]),
+        &config,
+    );
+
+    assert!(!report.is_ok());
+    assert_eq!(report.problems.len(), 1);
+    assert!(report.problems[0].contains(ENV_SHEET_COPY));
+    assert_no_ids(&report.problems);
+}
+
+#[test]
+fn COPYとREALを入れ替えると止められない_残る穴() {
+    // 入れ替え（COPY に本物、REAL に写し）も、形では見つからない（手順書 9 章の穴）。
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let config = write_config(&dir, &[REAL_A, REAL_B]);
+    let copy = format!("{REAL_A},{REAL_B}");
+    let real = format!("{COPY_A},{COPY_B}");
+
+    let report = night::check(
+        env(&[
+            (ENV_DB_PATH, db.as_str()),
+            (ENV_SHEET_COPY, copy.as_str()),
+            (ENV_SHEET_REAL, real.as_str()),
+        ]),
+        &config,
+    );
+
+    assert!(report.is_ok(), "{:?}", report.problems);
+}
+
+#[test]
+fn 写しのIDがURLなら止める() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let config = write_config(&dir, &[COPY_A]);
+
+    let report = night::check(
+        env(&[
+            (ENV_DB_PATH, db.as_str()),
+            (
+                ENV_SHEET_COPY,
+                "https://docs.google.com/spreadsheets/d/fictional-copy-sheet-a/edit",
+            ),
+            (ENV_SHEET_REAL, REAL_A),
+        ]),
+        &config,
+    );
+
+    assert!(!report.is_ok());
+    assert_eq!(report.problems.len(), 1);
+    assert!(report.problems[0].contains(ENV_SHEET_COPY));
+    assert_no_ids(&report.problems);
+}
+
+#[test]
+fn 写しのIDが短すぎたら止める() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let config = write_config(&dir, &[COPY_A]);
+
+    let report = night::check(
+        env(&[
+            (ENV_DB_PATH, db.as_str()),
+            (ENV_SHEET_COPY, "copy-a"),
+            (ENV_SHEET_REAL, REAL_A),
+        ]),
+        &config,
+    );
+
+    assert!(!report.is_ok());
+    assert_eq!(report.problems.len(), 1);
+    assert!(report.problems[0].contains(ENV_SHEET_COPY));
+    assert!(report.problems[0].contains("短すぎます"));
+}
+
+#[test]
+fn 貼り先のIDに空白が混じったら止める() {
+    // 貼り付けの道具は空白つきの ID をそのまま使うので、night-check 側で止める。
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let config = write_config_value(
+        &dir,
+        json!({"sheets": [{"label": "貼り先", "view": "all", "spreadsheet_id": " fictional-copy-sheet-a"}]}),
+    );
+
+    let report = night::check(good_env(&db), &config);
+
+    assert!(!report.is_ok());
+    assert_eq!(report.problems.len(), 1);
+    assert!(report.problems[0].contains("1 枚目"));
+    assert!(report.problems[0].contains("形が違います"));
+    assert_no_ids(&report.problems);
+}
+
+#[test]
+fn IDの最小の長さは設定で変えられる() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let config = write_config(&dir, &[COPY_A]);
+
+    // 22 字の ID は、既定（20 字）では通るが、30 字を指定すると短すぎるとして止まる。
+    let report = night::check(
+        env(&[
+            (ENV_DB_PATH, db.as_str()),
+            (ENV_SHEET_COPY, COPY_A),
+            (ENV_SHEET_REAL, REAL_A),
+            (ENV_SHEET_ID_MIN_LEN, "30"),
+        ]),
+        &config,
+    );
+    assert!(!report.is_ok());
+    assert_eq!(report.problems.len(), 1);
+    assert!(report.problems[0].contains(ENV_SHEET_COPY));
+    assert!(report.problems[0].contains("短すぎます"));
+
+    // 10 字を指定すれば通る。
+    let report = night::check(
+        env(&[
+            (ENV_DB_PATH, db.as_str()),
+            (ENV_SHEET_COPY, COPY_A),
+            (ENV_SHEET_REAL, REAL_A),
+            (ENV_SHEET_ID_MIN_LEN, "10"),
+        ]),
+        &config,
+    );
+    assert!(report.is_ok(), "{:?}", report.problems);
+}
+
+#[test]
+fn IDの最小の長さが無効な値なら止める() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let config = write_config(&dir, &[COPY_A]);
+
+    for value in ["0", "-1", "abc", "1.5", "20字"] {
+        let report = night::check(
+            env(&[
+                (ENV_DB_PATH, db.as_str()),
+                (ENV_SHEET_COPY, COPY_A),
+                (ENV_SHEET_REAL, REAL_A),
+                (ENV_SHEET_ID_MIN_LEN, value),
+            ]),
+            &config,
+        );
+        assert!(!report.is_ok(), "{value}");
+        assert_eq!(report.problems.len(), 1, "{value}");
+        assert!(report.problems[0].contains(ENV_SHEET_ID_MIN_LEN), "{value}");
+    }
+}
+
+// ---------------------------------------------------------------------
+// 本物のシートに貼る許可（切り替えのときにだけ入れる設定）
+// ---------------------------------------------------------------------
+
+#[test]
+fn 本物のシートは許可の設定が無いと必ず止まる() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let config = write_config(&dir, &[REAL_A]);
+
+    // `1` 以外（未設定・0・true・on・空・空白つき・11）では、本物のシートは必ず止まる。
+    for allow in [
+        None,
+        Some("0"),
+        Some("true"),
+        Some("on"),
+        Some(""),
+        Some(" 1"),
+        Some("1 "),
+        Some("11"),
+    ] {
+        let report = night::check(env_with_allow(&db, allow), &config);
+        assert!(!report.is_ok(), "{allow:?}");
+        assert_eq!(report.problems.len(), 1, "{allow:?}");
+        assert!(report.problems[0].contains("本物のシートです"), "{allow:?}");
+        assert!(!report.allow_real_sheet, "{allow:?}");
+        assert_no_ids(&report.problems);
+    }
+}
+
+#[test]
+fn 許可の設定が1のときだけ本物のシートに貼れる() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let config = write_config(&dir, &[REAL_A]);
+
+    let report = night::check(env_with_allow(&db, Some("1")), &config);
+
+    assert!(report.is_ok(), "{:?}", report.problems);
+    assert!(report.allow_real_sheet);
+    assert_eq!(
+        report.ok_line(),
+        "night-check ok db_path=absolute copy_ids=2 real_ids=2 targets=1 allow_real=on"
+    );
+    assert_no_ids(&[report.ok_line()]);
+}
+
+#[test]
+fn 許可の設定があっても写しでも本物でもないシートは止まる() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let config = write_config(&dir, &[UNKNOWN]);
+
+    let report = night::check(env_with_allow(&db, Some("1")), &config);
+
+    assert!(!report.is_ok());
+    assert_eq!(report.problems.len(), 1);
+    assert!(report.problems[0].contains("写しのシートではありません"));
+}
+
+// ---------------------------------------------------------------------
 // CLI（`night-check`）
 // ---------------------------------------------------------------------
 
@@ -438,7 +770,7 @@ fn night_checkは通れば0で枚数だけ出す() {
     let stdout = String::from_utf8(out).unwrap();
     assert_eq!(
         stdout,
-        "night-check ok db_path=absolute copy_ids=2 real_ids=2 targets=2\n"
+        "night-check ok db_path=absolute copy_ids=2 real_ids=2 targets=2 allow_real=off\n"
     );
     assert!(err.is_empty());
     assert_no_ids(&[stdout]);
