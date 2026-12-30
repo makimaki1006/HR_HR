@@ -921,12 +921,21 @@ async fn 件数の行の取引は担当と管理者だけに並べる() {
     flow.set_tasks_for_test(vec![
         count_row("J04:owner:101", "J04", TESTER),
         count_row("J11:owner:101", "J11", TESTER),
-        count_row("J03:holding:102", "J03", "head@example.com"),
+        count_row("J03:holding:102", "J03", "fs1@example.com"),
     ]);
     st.lock().unwrap().requests.clear();
     let app = app_with(flow, Some(client));
     let tester = login(&app, TESTER).await;
     let admin = login(&app, ADMIN).await;
+    // ほかの人の番号 (101 = fs1) を指しても、試しの人には自分の分だけを返す
+    for (who, junctions) in [(&tester, vec!["J04", "J11"]), (&admin, vec!["J03"])] {
+        let uri = "/api/flow/tasks?owner=101";
+        let (_, v) = call(&app, "GET", uri, Some(who), false, "").await;
+        let got: Vec<&str> = (v["tasks"].as_array().unwrap().iter())
+            .map(|t| t["junction"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, junctions, "{v}");
+    }
     let get = |key: &'static str, who: &String| {
         let (app, who) = (app.clone(), who.clone());
         async move {
@@ -1069,17 +1078,6 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     assert_eq!(v["carried"], json!([]), "{v}");
     let unconfirmed = |v: &Value| v["problems"].to_string().contains("ユニット長が未確認");
     assert!(!unconfirmed(&v), "{v}");
-    // ほかの人の番号 (101 = fs1) を指しても同じ
-    let (_, v) = call(
-        &app,
-        "GET",
-        "/api/flow/tasks?owner=101",
-        Some(&tester),
-        false,
-        "",
-    )
-    .await;
-    assert_eq!(v["tasks"], json!([]), "{v}");
     let admin = login(&app, ADMIN).await;
     let (_, v) = call(
         &app,
@@ -1091,16 +1089,6 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     )
     .await;
     assert!(v["tasks"].as_array().unwrap().len() >= 3, "{v}");
-    let (_, v) = call(
-        &app,
-        "GET",
-        "/api/flow/tasks?owner=101",
-        Some(&admin),
-        false,
-        "",
-    )
-    .await;
-    assert!(!v["tasks"].as_array().unwrap().is_empty(), "{v}");
     // ユニット長が未確認なことは、管理者にだけ出す
     let (_, v) = call(&app, "GET", "/api/flow/tasks", Some(&admin), false, "").await;
     assert!(unconfirmed(&v), "{v}");
