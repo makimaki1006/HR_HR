@@ -233,6 +233,35 @@ fn 確認が7日を過ぎると確認し直しになりそこに止まる() {
 }
 
 #[test]
+fn 転載案の一部だけ確認済みなら確認で止まる() {
+    let mut second = draft_row("");
+    second.medium = "aidem".into();
+    let mut third = draft_row("");
+    third.medium = "jmty".into();
+    let out = assemble(
+        &task(),
+        &inputs(
+            vec![listing("1001", "公開前")],
+            Some(vec![run("done")]),
+            Some(TransferRows {
+                drafts: vec![draft_row(CONFIRMED), second, third],
+                posts: vec![],
+            }),
+        ),
+    );
+    let d = &out[0];
+    assert_eq!(d.title, "初稿・転載案・掲載の動き（止まっている所: 確認）");
+    assert_eq!(
+        field(d, "確認").current.as_deref(),
+        Some("一部だけ確認済み（確認済み 1 案・未確認 2 案）")
+    );
+    assert_eq!(
+        field(d, "確認").proposed.as_deref(),
+        Some("CS が残りの転載案を確認して「確認した」を押します")
+    );
+}
+
+#[test]
 fn 確認の記録が読めない転載案は未確認として扱いwarningsに出す() {
     let out = assemble(
         &task(),

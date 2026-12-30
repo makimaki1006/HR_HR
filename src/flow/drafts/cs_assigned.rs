@@ -427,7 +427,7 @@ async fn read_zoom(email: &str, now: DateTime<FixedOffset>) -> ZoomState {
     };
     let mut out = Vec::new();
     let mut token = String::new();
-    for _ in 0..ZOOM_MAX_PAGES {
+    for page in 0..ZOOM_MAX_PAGES {
         let mut path = format!(
             "/users/{}/meetings?type=upcoming&page_size=300",
             urlencoding::encode(email)
@@ -444,6 +444,12 @@ async fn read_zoom(email: &str, now: DateTime<FixedOffset>) -> ZoomState {
                 token = v["next_page_token"].as_str().unwrap_or("").to_string();
                 if token.is_empty() {
                     break;
+                }
+                if page + 1 == ZOOM_MAX_PAGES {
+                    // 読み切れなかった予定があるので、空いている枠を決めない
+                    return ZoomState::Failed(format!(
+                        "Zoom の予定が多く、{ZOOM_MAX_PAGES} ページで読み切れませんでした"
+                    ));
                 }
             }
             Err(_) => return ZoomState::Failed("Zoom に一時的につながりませんでした".into()),
@@ -504,7 +510,7 @@ pub fn plan_slots(
     let now = now.with_timezone(&jst());
     let today = now.date_naive();
     let from = cal.sub(base, spec.before).max(today);
-    let to = cal.add(base, spec.after);
+    let mut to = cal.add(base, spec.after);
     let mut warnings = Vec::new();
     if to < from {
         warnings.push(format!(
@@ -512,6 +518,18 @@ pub fn plan_slots(
             spec.before.max(spec.after)
         ));
         return (Vec::new(), warnings);
+    }
+    // Zoom の予定は今から ZOOM_HORIZON_DAYS 日先までしか読まない。その先の日は空きか分からないので候補にしない
+    let known_until = today + Duration::days(ZOOM_HORIZON_DAYS - 1);
+    if to > known_until {
+        to = known_until;
+        warnings.push(format!(
+            "Zoom の予定を見ているのは {} までのため、それより後の日は候補にしていません",
+            known_until.format("%Y年%m月%d日")
+        ));
+        if to < from {
+            return (Vec::new(), warnings);
+        }
     }
     // (始まり, 終わり, 長さが不明か)
     let intervals: Vec<(DateTime<FixedOffset>, DateTime<FixedOffset>, bool)> = busy
@@ -845,14 +863,13 @@ async fn contact_emails(
     Ok((out, truncated))
 }
 
-/// HubSpot の担当者の JSON から氏名（`firstName` + `lastName`）。
+/// HubSpot の担当者の JSON から氏名（姓 + 名。求人・アポへ写す担当名と同じ
+/// `consultant_webhook::owner_display_name` の形）。
 fn owner_name_of(v: &Value) -> Option<String> {
-    let name = format!(
-        "{} {}",
-        v["firstName"].as_str().unwrap_or("").trim(),
-        v["lastName"].as_str().unwrap_or("").trim()
+    let name = crate::hubspot::consultant_webhook::owner_display_name(
+        v["lastName"].as_str().unwrap_or(""),
+        v["firstName"].as_str().unwrap_or(""),
     );
-    let name = name.trim().to_string();
     (!name.is_empty()).then_some(name)
 }
 

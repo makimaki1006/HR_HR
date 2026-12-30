@@ -1,7 +1,14 @@
 //! cs_assigned（2-8）の試験。値はすべて架空（会社名・担当名・メールは作ったもの）。
 
+use std::collections::BTreeSet;
+
 use super::super::listing_status::tests::fake;
 use super::*;
+
+/// 休みは曜日のみ（試験で日付を固定するための暦）
+fn no_holidays() -> BusinessCalendar {
+    BusinessCalendar::new(BTreeSet::new(), BTreeSet::new())
+}
 
 fn day(y: i32, m: u32, d: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(y, m, d).expect("日付")
@@ -179,20 +186,99 @@ fn 前後がすべて過去なら候補は出さない() {
 
 #[test]
 fn 契約開始日が先なら窓は契約開始日の10営業日前から始まる() {
+    // 休みは曜日のみ（既定の決まりの表の休みは次の試験で見る。表に祝日が入ると日付がずれるため）
     let (slots, warnings) = plan_slots(
         &SlotSpec::default(),
-        &calendar(&[]),
+        &no_holidays(),
         day(2027, 1, 20),
         &[],
         at("2026-12-14T09:00:00+09:00"),
     );
     let days: Vec<NaiveDate> = slots.iter().map(|s| s.day).collect();
-    // 1/1〜1/3 は既定の休み。1/6 が 10 営業日前
+    // 1/20（水）から 10 営業日前の 1/6（水）から
     assert_eq!(
         days,
         vec![day(2027, 1, 6), day(2027, 1, 7), day(2027, 1, 8)]
     );
     assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn 既定の決まりの表の休みは候補から外れる() {
+    let cal = calendar(&[]);
+    let spec = SlotSpec {
+        before: 0,
+        after: 20,
+        count: 10,
+        ..SlotSpec::default()
+    };
+    let (slots, _) = plan_slots(
+        &spec,
+        &cal,
+        day(2026, 12, 28),
+        &[],
+        at("2026-12-28T09:00:00+09:00"),
+    );
+    let days: Vec<NaiveDate> = slots.iter().map(|s| s.day).collect();
+    assert_eq!(days.len(), 10, "{days:?}");
+    // 候補は全部、その暦の営業日
+    assert!(days.iter().all(|d| cal.is_business_day(*d)), "{days:?}");
+    // 年末年始（既定の表の休み）には出さない。12/28 の次は 1/4
+    for skipped in [
+        day(2026, 12, 29),
+        day(2026, 12, 30),
+        day(2026, 12, 31),
+        day(2027, 1, 1),
+        day(2027, 1, 2),
+        day(2027, 1, 3),
+    ] {
+        assert!(
+            !days.contains(&skipped),
+            "{skipped} が候補に出ている: {days:?}"
+        );
+    }
+    assert_eq!(days[0], day(2026, 12, 28));
+    assert_eq!(days[1], day(2027, 1, 4));
+}
+
+#[test]
+fn zoomを読んだ範囲より後の日は候補にしない() {
+    // 今日（12/14）から 60 日目より後の予定は読んでいないので、2/11 より後の日は空きか分からない
+    let (slots, warnings) = plan_slots(
+        &SlotSpec {
+            before: 0,
+            ..SlotSpec::default()
+        },
+        &no_holidays(),
+        day(2027, 2, 10),
+        &[],
+        at("2026-12-14T09:00:00+09:00"),
+    );
+    let days: Vec<NaiveDate> = slots.iter().map(|s| s.day).collect();
+    assert_eq!(days, vec![day(2027, 2, 10), day(2027, 2, 11)]);
+    assert!(warnings.contains(
+        &"Zoom の予定を見ているのは 2027年02月11日 までのため、それより後の日は候補にしていません"
+            .to_string()
+    ));
+}
+
+#[test]
+fn 契約開始日がzoomを読んだ範囲より先なら候補は出さない() {
+    let (slots, warnings) = plan_slots(
+        &SlotSpec::default(),
+        &no_holidays(),
+        day(2027, 6, 1),
+        &[],
+        at("2026-12-14T09:00:00+09:00"),
+    );
+    assert!(slots.is_empty());
+    assert_eq!(
+        warnings,
+        vec![
+            "Zoom の予定を見ているのは 2027年02月11日 までのため、それより後の日は候補にしていません"
+                .to_string()
+        ]
+    );
 }
 
 #[test]
@@ -322,10 +408,11 @@ fn zoomの応答の状態() {
 }
 
 #[test]
-fn 担当者の氏名は姓名を空白でつなぐ() {
+fn 担当者の氏名は姓_名の順にする() {
+    // 顧客あての文に入るので、姓（lastName）を先にする（求人・アポへ写す担当名と同じ形）
     assert_eq!(
-        owner_name_of(&json!({"firstName": "担当", "lastName": "一郎"})).as_deref(),
-        Some("担当 一郎")
+        owner_name_of(&json!({"firstName": "一郎", "lastName": "担当"})).as_deref(),
+        Some("担当一郎")
     );
     assert_eq!(
         owner_name_of(&json!({"firstName": "  ", "lastName": ""})),

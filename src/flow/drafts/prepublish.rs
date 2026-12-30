@@ -43,6 +43,14 @@ pub const CANCEL: &str = "cancel";
 pub const MAX_ENTRIES: usize = 500;
 /// 求人ごとの状態を sources に出す上限。
 const MAX_LISTING_SOURCES: usize = 10;
+/// 掲載前の確認の対象から外す求人の状態（`kyuujin_status`）。仮: 公開を終えた求人は確かめる原稿が無いので数えない。
+/// D56 の「対象の求人」は決まっていない。
+pub const NOT_TARGET_STATUS: &str = "公開終了";
+
+/// 掲載前の確認の対象か（仮: 公開終了でない求人）。
+pub fn is_target(listing: &ListingRow) -> bool {
+    listing.status != NOT_TARGET_STATUS
+}
 
 /// 押した動き。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,8 +265,18 @@ pub fn assemble(task: &FlowTask, rows: &[Row], truncated: bool) -> Vec<FlowDraft
     }
     let mut unreadable = 0;
     let mut confirmed = 0;
+    let targets = rows.iter().filter(|r| is_target(&r.listing)).count();
     let mut fields = Vec::with_capacity(rows.len() + 1);
     for row in rows {
+        if !is_target(&row.listing) {
+            fields.push(FlowDraftField {
+                label: row_label(&row.listing),
+                current: Some(format!("対象外（{NOT_TARGET_STATUS}）")),
+                proposed: None,
+                source: "HubSpot の求人票の kyuujin_status".into(),
+            });
+            continue;
+        }
         let (state, next) = match row.record.as_deref() {
             None => (
                 "記録なし".to_string(),
@@ -305,7 +323,14 @@ pub fn assemble(task: &FlowTask, rows: &[Row], truncated: bool) -> Vec<FlowDraft
     }
     let mut all = vec![FlowDraftField {
         label: "確認済みの求人".into(),
-        current: Some(format!("{confirmed} / {} 件", rows.len())),
+        current: Some(if targets == rows.len() {
+            format!("{confirmed} / {targets} 件")
+        } else {
+            format!(
+                "{confirmed} / {targets} 件（{NOT_TARGET_STATUS}の {} 件は数えない）",
+                rows.len() - targets
+            )
+        }),
         proposed: None,
         source: "HR_HR の記録（flow_records の prepublish_ok）".into(),
     }];

@@ -245,6 +245,34 @@ fn 記録の状態ごとに次にやることを出す() {
 }
 
 #[test]
+fn 公開終了の求人は確認の対象に数えない() {
+    let mut ok = PrepublishLog::default();
+    ok.press(BY, AT).unwrap();
+    let mut ended = listing("1002");
+    ended.status = "公開終了".into();
+    let rows = vec![
+        Row {
+            listing: listing("1001"),
+            record: Some(ok.encode()),
+        },
+        Row {
+            listing: ended,
+            record: None,
+        },
+    ];
+    let out = assemble(&task(), &rows, false);
+    let d = &out[0];
+    // 公開終了の求人に記録が無くても、対象の 1 件が確認済みなら全部そろっている
+    assert_eq!(
+        field(d, "確認済みの求人").current.as_deref(),
+        Some("1 / 1 件（公開終了の 1 件は数えない）")
+    );
+    let f = field(d, "合成求人1002（求人 1002）");
+    assert_eq!(f.current.as_deref(), Some("対象外（公開終了）"));
+    assert_eq!(f.proposed, None);
+}
+
+#[test]
 fn 求人が無ければwarningsに出す() {
     let out = assemble(&task(), &[], false);
     assert_eq!(

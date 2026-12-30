@@ -110,7 +110,7 @@ const LISTING_PROPERTIES: [&str; 3] = [
 pub(crate) const MAX_LISTINGS: usize = 50;
 /// 求人ごとの状態を sources に出す上限。
 const MAX_LISTING_SOURCES: usize = 10;
-/// 公開中の求职者の状態（HubSpot の `kyuujin_status`）。
+/// 掲載中の求人の状態の値（HubSpot の `kyuujin_status`）。
 const LIVE: &str = "公開中";
 
 pub static DRAFTER: ListingStatus = ListingStatus;
@@ -491,6 +491,8 @@ fn third_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
         };
     };
     let expired = confirmed.iter().filter(|c| c.expired).count();
+    // 確認の記録が無い・読めない案（1 案でも残れば済みにしない。D56 と同じ考え方）
+    let unconfirmed = transfer.drafts.len().saturating_sub(confirmed.len());
     if confirmed.is_empty() {
         Step {
             label: "確認",
@@ -502,8 +504,23 @@ fn third_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
     } else if expired > 0 {
         Step {
             label: "確認",
-            state: format!("確認が古い（{} 案・7 日超）", expired),
+            state: if unconfirmed > 0 {
+                format!("確認が古い（{expired} 案・7 日超）・未確認 {unconfirmed} 案")
+            } else {
+                format!("確認が古い（{expired} 案・7 日超）")
+            },
             next: Some("CS が確認し直します".into()),
+            source: SOURCE,
+            done: false,
+        }
+    } else if unconfirmed > 0 {
+        Step {
+            label: "確認",
+            state: format!(
+                "一部だけ確認済み（確認済み {} 案・未確認 {unconfirmed} 案）",
+                confirmed.len()
+            ),
+            next: Some("CS が残りの転載案を確認して「確認した」を押します".into()),
             source: SOURCE,
             done: false,
         }
