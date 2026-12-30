@@ -7,7 +7,15 @@ export type FlowUnitSummary = { unit: string,
 /**
  * 確かめたユニット長のメール (いなければ空)
  */
-lead: string, members: number, 
+lead: string, 
+/**
+ * いま使っている人数 (確かめ直しが要る人は入らない)
+ */
+members: number, 
+/**
+ * 確かめ直しが要る人数
+ */
+rechecks: number, 
 /**
  * 気を付けること (無ければ空)
  */

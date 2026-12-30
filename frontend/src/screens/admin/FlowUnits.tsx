@@ -19,7 +19,7 @@ export const UNITS_FIXTURE: FlowUnitsResponse = {
     { email: 'c@example.com', name: '架空 三郎', teams: ['架空チーム A', '架空チーム B'], unit: '', recheck: '', decided_by: '', decided_at: '' },
     { email: 'd@example.com', name: '架空 五郎', teams: [], unit: '', recheck: '', decided_by: '', decided_at: '' },
   ],
-  units: [{ unit: '第1ユニット', lead: '', members: 2, note: 'ユニット長が確かまっていません' }],
+  units: [{ unit: '第1ユニット', lead: '', members: 1, rechecks: 1, note: 'ユニット長が確かまっていません' }],
   problems: [],
 };
 
@@ -83,7 +83,7 @@ export function UnitsView({ data, busy, message, error, onSave, onRefresh }: Vie
       ) : null}
       {recheck > 0 ? (
         <p className="w8-alert" data-testid="flow-units-recheck">
-          確かめ直してほしい人が {recheck} 人います（表の先頭に出しています）。直すまでは、前に確かめたユニットのまま使われます。
+          確かめ直してほしい人が {recheck} 人います（表の先頭に出しています）。直すまでは、どのユニットにも入れません。ほかの画面には「確かめ直しが何人」とだけ出ます。
         </p>
       ) : null}
 
@@ -105,7 +105,10 @@ export function UnitsView({ data, busy, message, error, onSave, onRefresh }: Vie
                 <tr key={u.unit}>
                   <td>{u.unit}</td>
                   <td>{u.lead === '' ? '-' : u.lead}</td>
-                  <td className="w8-right">{u.members}</td>
+                  <td className="w8-right">
+                    {u.members}
+                    {u.rechecks > 0 ? <div className="w8-xs">ほかに確かめ直し {u.rechecks}</div> : null}
+                  </td>
                   <td className="w8-xs">{u.note}</td>
                 </tr>
               ))}

@@ -4,12 +4,14 @@
 //! - 候補は HubSpot の担当者のチームの名前。**管理者が画面で確かめた人だけ** を保存し、ほかの部品にはそれだけを渡す
 //! - HubSpot は担当者の一覧を読むだけ (10 分覚える)。保存は監査 Turso の `flow_settings` の 1 行 (`unit_members`)
 //! - 確かめた後に、チームが変わった・退職した・一覧に見つからない人には「確かめ直してください」と出す。
-//!   保存した所属は自動で書き換えない
+//!   保存した所属は自動で書き換えないが、確かめ直すまではどのユニットにも入れない (D106。異動した人の中身を
+//!   前のユニット長に見せないため)。ほかの部品には、ユニットごとの人数だけを渡す
+//! - ユニット長は、判定に使う決まりの表の役割 (確かめた対応を重ねたもの) から読む ([`leads_of`] の 1 か所)
 //!
 //! ほかの部品が使う口は [`load`] と [`Units`] だけ。ユニットの名前は、ユニット長の鍵
-//! (`roles` の「ユニット長:名前」) と同じ文字で合わせる。
+//! (「ユニット長:名前」) と同じ文字で合わせる。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -18,21 +20,19 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::{routing, Extension, Router};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tower_sessions::Session;
 use ts_rs::TS;
 
-use super::detect::jst;
+use super::detect::{jst, OwnerInfo};
 use super::roles::{csrf_ok, err, json_response, read_owners, who, Ctx};
 use super::roles_guess::OwnerFact;
-use super::worker::ROLES_KEY;
+use super::rules::{split_role_key, UNIT_LEAD};
+use super::worker::{load_settings, FlowState, StoredSettings};
 use crate::audit::AuditDb;
 use crate::AppState;
 
 /// 保存する鍵 (`flow_settings`)
 pub const KEY: &str = "unit_members";
-/// ユニット長の鍵の頭 (`roles` の「ユニット長:名前」)
-const LEAD_PREFIX: &str = "ユニット長:";
 /// ユニットの名前の長さの上限
 const MAX_UNIT_CHARS: usize = 40;
 /// 担当者の一覧を覚える時間
@@ -56,10 +56,12 @@ pub struct Member {
     pub decided_at: String,
 }
 
-/// 確かめた所属と、確かめたユニット長。確かめていない人・ユニットは入らない (= 分からない)。
+/// いま使ってよい所属と、ユニット長。確かめていない人・確かめ直しが要る人は入らない (= 分からない)。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Units {
     members: Vec<Member>,
+    /// ユニット → 確かめ直しが要る人の数
+    rechecks: BTreeMap<String, usize>,
     /// ユニット → ユニット長のメール
     leads: BTreeMap<String, String>,
 }
@@ -78,7 +80,12 @@ impl Units {
             .collect()
     }
 
-    /// その人のユニット。確かめていなければ `None`
+    /// 前にこのユニットで確かめたが、確かめ直すまで入れない人の数
+    pub fn rechecks(&self, unit: &str) -> usize {
+        self.rechecks.get(unit.trim()).copied().unwrap_or(0)
+    }
+
+    /// その人のユニット。確かめていない・確かめ直しが要るなら `None`
     pub fn unit_of(&self, email: &str) -> Option<&str> {
         self.members
             .iter()
@@ -86,75 +93,114 @@ impl Units {
             .map(|m| m.unit.as_str())
     }
 
-    /// 確かめたユニット長のユニットの人 (本人は除く)。ユニット長でなければ空
-    pub fn people_of_lead(&self, email: &str) -> Vec<&str> {
+    /// その人がユニット長のユニット
+    pub fn units_of_lead(&self, email: &str) -> Vec<&str> {
         self.leads
             .iter()
             .filter(|(_, lead)| same(lead, email))
-            .flat_map(|(unit, _)| self.members(unit))
-            .filter(|m| !same(m, email))
+            .map(|(unit, _)| unit.as_str())
             .collect()
     }
 
-    /// 人かユニット長が確かまっているユニットの名前
-    pub fn unit_names(&self) -> Vec<&str> {
-        let names: BTreeSet<&str> = self
-            .members
-            .iter()
-            .map(|m| m.unit.as_str())
-            .chain(self.leads.keys().map(String::as_str))
-            .collect();
-        names.into_iter().collect()
+    /// ユニット長のユニットの人 (本人は除く)。ユニット長でなければ空
+    pub fn people_of_lead(&self, email: &str) -> Vec<&str> {
+        self.units_of_lead(email)
+            .into_iter()
+            .flat_map(|unit| self.members(unit))
+            .filter(|m| !same(m, email))
+            .collect()
     }
 }
 
-/// 保存された値から作る。形が読めなければ `Err` (空とみなして「だれもいない」と出さないため)。
-fn units_from(members: Option<&str>, roles: Option<&str>) -> Result<Units, String> {
-    let mut members: Vec<Member> = match members {
-        None => Vec::new(),
-        Some(raw) => {
-            serde_json::from_str(raw).map_err(|_| "ユニットの所属の形が読めません".to_string())?
-        }
-    };
+/// 保存された所属を読む。形が読めなければ `Err` (空とみなして「だれもいない」と出さないため)
+pub(super) fn parse_members(raw: &str) -> Result<Vec<Member>, String> {
+    let mut members: Vec<Member> =
+        serde_json::from_str(raw).map_err(|_| "ユニットの所属の形が読めません".to_string())?;
     members.sort_by_key(|m| m.email.to_lowercase());
-    let roles: BTreeMap<String, String> = match roles {
-        None => BTreeMap::new(),
-        Some(raw) => serde_json::from_str(raw)
-            .map_err(|_| "確かめた対応 (roles) の形が読めません".to_string())?,
-    };
-    let leads = roles
-        .into_iter()
-        .filter_map(|(key, email)| {
-            let unit = key.strip_prefix(LEAD_PREFIX)?.trim().to_string();
-            (!unit.is_empty() && !email.trim().is_empty()).then(|| (unit, email.trim().to_string()))
-        })
-        .collect();
-    Ok(Units { members, leads })
+    Ok(members)
 }
 
-fn load_with_version(audit: &AuditDb) -> Result<(Units, String), String> {
-    let rows = audit
-        .turso()
-        .query(
-            "SELECT key, value, updated_at FROM flow_settings WHERE key IN (?1, ?2)",
-            &[&KEY, &ROLES_KEY],
-        )
-        .map_err(|e| format!("flow_settings を読めません: {e}"))?;
-    let get = |key: &str, col: &str| {
-        rows.iter()
-            .find(|r| r.get("key").and_then(Value::as_str) == Some(key))
-            .and_then(|r| r.get(col).and_then(Value::as_str))
-    };
-    let units = units_from(get(KEY, "value"), get(ROLES_KEY, "value"))?;
+/// ユニット → ユニット長のメール。ユニット長を読むのはここだけ。
+/// 決まりの表か確かめた対応を読めないときは `None` (だれもユニット長とみなさない)
+pub(super) fn leads_of(s: &StoredSettings) -> Option<BTreeMap<String, String>> {
+    if s.unreadable || s.roles_unreadable {
+        return None;
+    }
+    Some(
+        FlowState::effective(s)
+            .roles
+            .into_iter()
+            .filter_map(|(key, email)| {
+                let (role, unit) = split_role_key(&key);
+                let (unit, email) = (unit.trim(), email.trim());
+                (role == UNIT_LEAD && !unit.is_empty() && !email.is_empty())
+                    .then(|| (unit.to_string(), email.to_string()))
+            })
+            .collect(),
+    )
+}
+
+/// 保存された所属の全部 (確かめ直しが要る人も入る。この中だけで使う)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Stored {
+    members: Vec<Member>,
+    leads: BTreeMap<String, String>,
+}
+
+impl Stored {
+    /// いまの担当者の一覧と比べて、使ってよい分だけにする
+    fn current(self, owners: &Owners) -> Units {
+        let mut rechecks = BTreeMap::new();
+        let mut members = Vec::new();
+        for m in self.members {
+            if recheck_reason(&m, owners).is_empty() {
+                members.push(m);
+            } else {
+                *rechecks.entry(m.unit).or_default() += 1;
+            }
+        }
+        Units {
+            members,
+            rechecks,
+            leads: self.leads,
+        }
+    }
+}
+
+fn load_stored(audit: &AuditDb) -> Result<(Stored, String), String> {
+    let s = load_settings(audit).ok_or("flow_settings を読めません")?;
+    if s.unit_members_unreadable {
+        return Err("ユニットの所属の形が読めません".into());
+    }
+    let leads = leads_of(&s).ok_or("決まりの表か、確かめた対応の形が読めません")?;
     Ok((
-        units,
-        get(KEY, "updated_at").unwrap_or_default().to_string(),
+        Stored {
+            members: s.unit_members,
+            leads,
+        },
+        s.unit_members_version,
     ))
 }
 
-/// 確かめた所属を読む (監査 Turso の SELECT 1 回。`spawn_blocking` の中で呼ぶ)。
-pub fn load(audit: &AuditDb) -> Result<Units, String> {
-    load_with_version(audit).map(|(units, _)| units)
+/// いま使ってよい所属を読む (監査 Turso の SELECT 1 回。`spawn_blocking` の中で呼ぶ)。
+/// `owners` は [`super::read::read_owners`] の結果。チームが変わった・退職した・見つからない人を外すために要る
+pub fn load(audit: &AuditDb, owners: &HashMap<String, OwnerInfo>) -> Result<Units, String> {
+    let list = owners
+        .iter()
+        .map(|(id, o)| OwnerFact {
+            id: id.clone(),
+            email: o.email.clone(),
+            name: o.name.clone(),
+            archived: !o.active,
+            teams: o.teams.clone(),
+            user_id: None,
+        })
+        .collect();
+    let owners = Owners {
+        list,
+        truncated: false,
+    };
+    load_stored(audit).map(|(stored, _)| stored.current(&owners))
 }
 
 // ---------------------------------------------------------------------------
@@ -182,7 +228,10 @@ pub struct FlowUnitSummary {
     pub unit: String,
     /// 確かめたユニット長のメール (いなければ空)
     pub lead: String,
+    /// いま使っている人数 (確かめ直しが要る人は入らない)
     pub members: u32,
+    /// 確かめ直しが要る人数
+    pub rechecks: u32,
     /// 気を付けること (無ければ空)
     pub note: String,
 }
@@ -257,7 +306,7 @@ fn recheck_reason(m: &Member, owners: &Owners) -> &'static str {
 
 /// 画面の中身を作る (純粋関数)。`owners` が無ければ、確かめた人だけを出す。
 fn respond(
-    units: &Units,
+    units: &Stored,
     version: &str,
     owners: Option<&Owners>,
     problems: Vec<String>,
@@ -295,13 +344,21 @@ fn respond(
     people.sort_by(|a, b| {
         (a.recheck.is_empty(), &a.name, &a.email).cmp(&(b.recheck.is_empty(), &b.name, &b.email))
     });
-    let summary = units
-        .unit_names()
+    let names: BTreeSet<&str> = units
+        .members
+        .iter()
+        .map(|m| m.unit.as_str())
+        .chain(units.leads.keys().map(String::as_str))
+        .collect();
+    let summary = names
         .into_iter()
         .map(|unit| {
             let lead = units.leads.get(unit).cloned().unwrap_or_default();
-            let members = units.members(unit).len() as u32;
-            let note = if members == 0 {
+            let all = units.members.iter().filter(|m| m.unit == unit);
+            let (keep, again): (Vec<&Member>, Vec<&Member>) =
+                all.partition(|m| owners.is_none_or(|o| recheck_reason(m, o).is_empty()));
+            let (members, rechecks) = (keep.len() as u32, again.len() as u32);
+            let note = if members + rechecks == 0 {
                 "ユニット長だけが確かまっていて、人がいません。ユニットの名前が違っていないか見てください"
             } else if lead.is_empty() {
                 "ユニット長が確かまっていません"
@@ -312,6 +369,7 @@ fn respond(
                 unit: unit.to_string(),
                 lead,
                 members,
+                rechecks,
                 note: note.to_string(),
             }
         })
@@ -326,7 +384,7 @@ fn respond(
 
 /// 変更を当てる (純粋関数)。1 つでも通らなければ、何も変えない。
 fn apply(
-    units: &Units,
+    units: &Stored,
     changes: &[FlowUnitChange],
     owners: &Owners,
     by: &str,
@@ -432,7 +490,7 @@ fn unavailable(code: &str, message: &str) -> Response {
 }
 
 #[allow(clippy::result_large_err)]
-async fn stored(state: &AppState) -> Result<(AuditDb, Units, String), Response> {
+async fn stored(state: &AppState) -> Result<(AuditDb, Stored, String), Response> {
     let audit = state.audit.clone().ok_or_else(|| {
         unavailable(
             "audit_unavailable",
@@ -440,7 +498,7 @@ async fn stored(state: &AppState) -> Result<(AuditDb, Units, String), Response> 
         )
     })?;
     let db = audit.clone();
-    match tokio::task::spawn_blocking(move || load_with_version(&db)).await {
+    match tokio::task::spawn_blocking(move || load_stored(&db)).await {
         Ok(Ok((units, version))) => Ok((audit, units, version)),
         Ok(Err(e)) => Err(unavailable("units_unreadable", &e)),
         Err(_) => Err(unavailable("units_unreadable", "所属を読めませんでした")),
@@ -524,7 +582,7 @@ async fn put(
         Ok(m) => m,
         Err(e) => return bad(&format!("{e}。何も保存されていません")),
     };
-    let next = Units { members, ..units };
+    let next = Stored { members, ..units };
     let (to_save, stamp) = (next.members.clone(), at.clone());
     let saved =
         tokio::task::spawn_blocking(move || save(&audit, &to_save, &version, &w.email, &stamp))
@@ -579,13 +637,29 @@ mod tests {
             owner(A, &["架空チーム"], false),
             owner(B, &["架空チーム"], false),
         ]);
-        let base = units_from(
-            None,
-            Some(r#"{"ユニット長:第1":"Lead@example.com","SV":"x@example.com"}"#),
-        )
-        .unwrap();
+        // 確かめた対応は、決まりの表の役割に重ねて読む (決まりの表にだけあるユニット長も入る)
+        let mut cfg = crate::flow::rules::FlowConfig::default_rules();
+        cfg.roles
+            .insert("ユニット長:第2".into(), "lead2@example.com".into());
+        let mut settings = StoredSettings {
+            config: Some(cfg),
+            confirmed_roles: Some(BTreeMap::from([
+                ("ユニット長:第1".to_string(), "Lead@example.com".to_string()),
+                ("SV".to_string(), "x@example.com".to_string()),
+            ])),
+            ..Default::default()
+        };
+        let leads = leads_of(&settings).unwrap();
+        assert_eq!(leads.len(), 2);
+        assert_eq!(leads["第2"], "lead2@example.com");
+        settings.roles_unreadable = true;
+        assert!(leads_of(&settings).is_none());
+        let base = Stored {
+            members: vec![],
+            leads,
+        };
         // チームが同じでも、確かめるまでは分からない
-        assert!(base.members("第1").is_empty() && base.unit_of(A).is_none());
+        assert!(base.clone().current(&owners).unit_of(A).is_none());
         let members = apply(
             &base,
             &[
@@ -598,27 +672,28 @@ mod tests {
             "2026-12-30T10:00:00+09:00",
         )
         .unwrap();
-        let units = Units { members, ..base };
+        let stored = Stored { members, ..base };
+        let units = stored.clone().current(&owners);
         assert_eq!(units.members("第1"), [A, LEAD]);
         assert_eq!(units.unit_of("B@EXAMPLE.com"), Some("第2"));
         assert_eq!(units.people_of_lead(LEAD), [A]);
         assert!(units.people_of_lead(A).is_empty());
-        assert_eq!(units.unit_names(), ["第1", "第2"]);
+        assert_eq!(units.people_of_lead("lead2@example.com"), [B]);
         // 移すと前のユニットから外れ、空にすると分からないに戻る
-        let moved = apply(&units, &[set(A, "第2"), set(B, "")], &owners, "x", "t").unwrap();
+        let moved = apply(&stored, &[set(A, "第2"), set(B, "")], &owners, "x", "t").unwrap();
         assert_eq!(moved.iter().filter(|m| m.email == A).count(), 1);
         assert!(!moved.iter().any(|m| m.email == B));
     }
 
     #[test]
-    fn チームが変わった人と退職した人は確かめ直しになり_所属は消えない() {
+    fn 確かめ直しが要る人は_直すまでどのユニットにも入れず人数だけ出す() {
         let member = |email: &str| Member {
             email: email.into(),
             unit: "第1".into(),
             teams: vec!["架空チーム".into()],
             ..Default::default()
         };
-        let units = Units {
+        let units = Stored {
             members: vec![
                 member(A),
                 member(B),
@@ -645,7 +720,10 @@ mod tests {
         assert!(why(&r, B).contains("アーカイブ済み"));
         assert!(why(&r, "gone@example.com").contains("見つかりません"));
         assert_eq!(why(&r, LEAD), "");
-        assert_eq!(r.units[0].members, 4);
+        assert_eq!((r.units[0].members, r.units[0].rechecks), (1, 3));
+        let now = units.clone().current(&owners);
+        assert_eq!(now.members("第1"), [LEAD]);
+        assert_eq!((now.unit_of(A), now.rechecks("第1")), (None, 3));
         assert_eq!(r.units[0].note, "ユニット長が確かまっていません");
         // 一覧が途中までなら、見つからない人を退職とみなさない
         owners.truncated = true;
@@ -672,12 +750,13 @@ mod tests {
         let db = audit.clone();
         let list = vec![member];
         tokio::task::spawn_blocking(move || {
-            assert_eq!(load(&db).unwrap(), Units::default());
+            assert!(load_stored(&db).unwrap().0.members.is_empty());
             assert!(save(&db, &list, "", "x", "t1").unwrap());
             // 古い版からの保存は書かない
             assert!(!save(&db, &[], "", "x", "t2").unwrap());
-            let (units, version) = load_with_version(&db).unwrap();
-            assert_eq!((units.unit_of(A), version.as_str()), (Some("第1"), "t1"));
+            let (stored, version) = load_stored(&db).unwrap();
+            assert_eq!(stored.members[0].unit, "第1");
+            assert_eq!(version, "t1");
             assert!(save(&db, &[], &version, "x", "t3").unwrap());
         })
         .await
@@ -689,9 +768,11 @@ mod tests {
                 [],
             )
             .unwrap();
-        assert!(tokio::task::spawn_blocking(move || load(&audit))
-            .await
-            .unwrap()
-            .is_err());
+        assert!(
+            tokio::task::spawn_blocking(move || load(&audit, &HashMap::new()))
+                .await
+                .unwrap()
+                .is_err()
+        );
     }
 }
