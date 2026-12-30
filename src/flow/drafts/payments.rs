@@ -23,11 +23,11 @@ const MAX_ROWS: usize = 100;
 pub struct Payments;
 
 /// 照らした結果
-struct Matched {
-    data: source::PaymentData,
-    rep: MatchReport,
-    read_until: Option<chrono::NaiveDate>,
-    notices: Vec<OverdueNotice>,
+pub(super) struct Matched {
+    pub(super) data: source::PaymentData,
+    pub(super) rep: MatchReport,
+    pub(super) read_until: Option<chrono::NaiveDate>,
+    pub(super) notices: Vec<OverdueNotice>,
 }
 
 fn work(
@@ -104,6 +104,10 @@ fn confirm(
     before - notices.len()
 }
 
+fn dropped_note(n: usize) -> String {
+    format!("シートでは未入金でも、HubSpot では回収前でなくなっていた請求 {n} 件を外しました（シートの同期が古いようです）")
+}
+
 fn drafts(m: &Matched, dropped: usize) -> Vec<FlowDraft> {
     let Matched {
         data,
@@ -150,9 +154,7 @@ fn drafts(m: &Matched, dropped: usize) -> Vec<FlowDraft> {
     let mut warnings = data.warnings.clone();
     warnings.extend(rep.notes.iter().cloned());
     if dropped > 0 {
-        warnings.push(format!(
-            "シートでは未入金でも、HubSpot では回収前でなくなっていた請求 {dropped} 件を外しました（シートの同期が古いようです）"
-        ));
+        warnings.push(dropped_note(dropped));
     }
     warnings.push(
         "期日の列が無いので、請求日から設定の決まりで数えています。実際の期日と合うか確かめてください"
@@ -230,6 +232,16 @@ fn drafts(m: &Matched, dropped: usize) -> Vec<FlowDraft> {
 }
 
 async fn from_sheet(ctx: &DraftCtx, sheet: &dyn SheetSource) -> Result<Vec<FlowDraft>, DraftError> {
+    let (m, dropped) = checked(ctx, sheet).await?;
+    Ok(drafts(&m, dropped))
+}
+
+/// シートを読んで照らし、催促の案を出す請求は HubSpot の今のステージで確かめる (D68・D93)。
+/// 返すのは (照らした結果, HubSpot で回収前でなくなっていて外した数)。期日を過ぎた入金の行 (J16e) も使う
+pub(super) async fn checked(
+    ctx: &DraftCtx,
+    sheet: &dyn SheetSource,
+) -> Result<(Matched, usize), DraftError> {
     let settings = order_settings::billing(ctx);
     let data = source::read_payments(sheet, &settings)
         .await
@@ -251,7 +263,61 @@ async fn from_sheet(ctx: &DraftCtx, sheet: &dyn SheetSource) -> Result<Vec<FlowD
         Err(_) => None,
     };
     let dropped = confirm(&mut m.notices, stages.as_ref());
-    Ok(drafts(&m, dropped))
+    Ok((m, dropped))
+}
+
+/// 期日を過ぎた請求 (J16e の行にする)
+pub(crate) struct Overdue {
+    /// 入金が無いと言い切れるもの (D68・D93 の条件がそろい、催促の案を出せる)
+    pub(crate) ready: Vec<OverdueNotice>,
+    /// 言い切れないものの数
+    pub(crate) held: usize,
+    /// シートで読めなかった行など (件数だけの文。額・会社名は無い)
+    pub(crate) warnings: Vec<String>,
+}
+
+pub(crate) async fn overdue(
+    ctx: &DraftCtx,
+    sheet: &dyn SheetSource,
+) -> Result<Overdue, DraftError> {
+    let (m, dropped) = checked(ctx, sheet).await?;
+    to_overdue(m, dropped)
+}
+
+fn to_overdue(m: Matched, dropped: usize) -> Result<Overdue, DraftError> {
+    if m.data.receivable_rows == 0 {
+        // 見出しだけのときに「期日を過ぎた請求は無い」と言わない
+        return Err(DraftError(
+            "経理のシートの「HubSpot債権」が 0 行で、請求を読めていません".into(),
+        ));
+    }
+    let mut warnings = m.data.warnings;
+    if dropped > 0 {
+        warnings.push(dropped_note(dropped));
+    }
+    let (ready, held): (Vec<_>, Vec<_>) = (m.notices.into_iter())
+        .partition(|n| n.action == OverdueAction::Reminder && n.reminder_text.is_some());
+    Ok(Overdue {
+        ready,
+        held: held.len(),
+        warnings,
+    })
+}
+
+/// 経理の入金のシート (設定が無い・鍵が無いときは理由の文)
+pub(crate) fn sheet() -> Result<SheetsClient, DraftError> {
+    let id = std::env::var(source::PAYMENTS_SHEET_ENV)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            DraftError(
+                "経理の入金のシートがまだ設定されていないため、入金を確かめられません。催促の案も出していません"
+                    .into(),
+            )
+        })?;
+    SheetsClient::from_env_for(id)
+        .map_err(|_| DraftError("経理のシートを読む鍵がありません".into()))
 }
 
 impl Drafter for Payments {
@@ -273,18 +339,7 @@ impl Drafter for Payments {
         ctx: &'a DraftCtx,
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
-            let id = std::env::var(source::PAYMENTS_SHEET_ENV)
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    DraftError(
-                        "経理の入金のシートがまだ設定されていないため、入金を確かめられません。催促の案も出していません"
-                            .into(),
-                    )
-                })?;
-            let sheet = SheetsClient::from_env_for(id)
-                .map_err(|_| DraftError("経理のシートを読む鍵がありません".into()))?;
+            let sheet = sheet()?;
             from_sheet(ctx, &sheet).await
         })
     }

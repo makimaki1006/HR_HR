@@ -21,6 +21,7 @@ pub mod deal_records;
 pub mod detect;
 pub mod drafts;
 pub mod external;
+pub mod feeds;
 pub mod heartbeat;
 pub mod list_intake;
 pub mod maekaku;
@@ -125,6 +126,10 @@ pub struct FlowTask {
     /// 集計の決まりで、同じ担当 (取り込み) の前から残っている分の件数 (無ければ 0)。1 件ずつの行は null
     #[serde(default)]
     pub carried_count: Option<u32>,
+    /// 商談の日 (YYYY-MM-DD、JST)。決まりが商談の日を読んでいる 1 件ずつの行だけ。無ければ欄ごと省く
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub meeting_on: Option<String>,
     pub can_mark_done: bool,
     /// HubSpot で開く (portal ID とオブジェクト ID から作る。対象が 1 件に決まらないときは一覧)
     pub hubspot_url: String,
@@ -141,6 +146,8 @@ pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     deal_records::FlowDealRecords::export_all(cfg).expect("FlowDealRecords");
 }
 
+#[cfg(test)]
+mod chain_tests;
 #[cfg(test)]
 pub(crate) mod drafts_tests;
 #[cfg(test)]

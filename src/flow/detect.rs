@@ -181,8 +181,23 @@ pub struct FlowRecord {
     pub props: BTreeMap<String, String>,
     /// `NoNewerCompanyDeal` の答え。読み取り側が調べられなかったら None (条件は成り立つとみなす)
     pub newer_company_deal: Option<bool>,
+    /// 「やること」の key の末尾に足す文字。1 つの取引から行を 2 つ以上出すとき・下書きが読む印に使う
+    /// (`:to:ops`・`:doc:<書類の ID>`)。ふつうは空
+    pub key_suffix: String,
+    /// 同じ会社のほかの取引。読み取り側が調べられなかったら None (それを見る条件は成り立つとみなす)
+    pub company_deals: Option<std::sync::Arc<Vec<CompanyDeal>>>,
     /// 集計の決まりで、この 1 件が何件ぶんか (担当ごとの件数を Search の total で数えたとき)。None は 1 件
     pub weight: Option<u32>,
+}
+
+/// 同じ会社のほかの取引 1 件
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompanyDeal {
+    pub id: String,
+    pub pipeline: String,
+    pub stage: String,
+    pub created_ms: i64,
+    pub contract_start: Option<NaiveDate>,
 }
 
 impl FlowRecord {
@@ -239,6 +254,8 @@ pub struct RuleOutput {
     pub out_of_range: usize,
     /// 始まりの日時が読めなかった件数
     pub missing_start: usize,
+    /// 次の契約があるかを確かめられず、出さなかった件数 (`no_next_contract`)
+    pub unverified: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -350,6 +367,10 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         // 時刻による条件は始まりが決まってから見る
         Condition::DateNotPassed { .. }
         | Condition::NotAfterStart { .. }
+        | Condition::NotSameDay { .. }
+        | Condition::UnrecordedSinceGoLive { .. }
+        | Condition::ContractNotCancelled { .. }
+        | Condition::NoNextContract { .. }
         | Condition::NoNewerCompanyDeal
         | Condition::NoBookingDeal
         | Condition::NoteOnStartDay => true,
@@ -386,10 +407,75 @@ fn time_conditions_hold(
                 })
         }
         Condition::NoNewerCompanyDeal => r.newer_company_deal != Some(true),
+        Condition::NotSameDay { property, other } => {
+            let day = |p: &str| {
+                r.prop(p)
+                    .and_then(parse_hubspot_time)
+                    .map(|t| t.date_naive())
+            };
+            day(property).is_none_or(|d| day(other) != Some(d))
+        }
+        Condition::UnrecordedSinceGoLive {
+            property,
+            stage_ids,
+        } => {
+            !stage_ids.contains(&r.stage)
+                || (r.prop(property).is_none_or(|v| v.trim().is_empty())
+                    && current_stage_entered(r)
+                        .is_some_and(|d| ctx.go_live.is_none_or(|g| d.date_naive() >= g)))
+        }
+        Condition::ContractNotCancelled {
+            pipeline,
+            stage_ids,
+        } => !cancelled(r, pipeline, stage_ids),
+        Condition::NoNextContract {
+            pipelines,
+            not_stage_ids,
+        } => has_next_contract(r, pipelines, not_stage_ids) == Some(false),
         Condition::NoBookingDeal => r.prop(BOOKING_DEAL) == Some("no"),
         Condition::NoteOnStartDay => r.prop(NOTE_ON_START_DAY) == Some("yes"),
         _ => true,
     })
+}
+
+fn contract_start(r: &FlowRecord) -> Option<NaiveDate> {
+    r.prop(super::rules::CONTRACT_START)
+        .and_then(parse_hubspot_time)
+        .map(|t| t.date_naive())
+}
+
+/// 同じ会社・同じ契約開始日の計上の取引のうち、一番新しいものがキャンセルで、キャンセルの数がそのほかの計上の数以上か。
+/// キャンセルは、元の計上を残したまま別の取引で足される。計上し直した契約と、同じ日に始まる契約がほかに続いている会社は、
+/// キャンセルとみなさない (どの契約のキャンセルかは分からないので、出しておく)
+fn cancelled(r: &FlowRecord, pipeline: &str, stage_ids: &[String]) -> bool {
+    let (Some(deals), Some(start)) = (&r.company_deals, contract_start(r)) else {
+        return false;
+    };
+    let same: Vec<_> = deals
+        .iter()
+        .filter(|d| d.pipeline == pipeline && d.contract_start == Some(start))
+        .collect();
+    let off = |d: &CompanyDeal| stage_ids.contains(&d.stage);
+    let n = same.iter().filter(|d| off(d)).count();
+    n * 2 >= same.len()
+        && same
+            .iter()
+            .max_by_key(|d| (d.created_ms, d.id.parse::<u64>().unwrap_or(0)))
+            .is_some_and(|d| off(d))
+}
+
+/// 同じ会社に、この契約より後に始まる取引があるか。同じ会社の取引か契約開始日が分からなければ None
+fn has_next_contract(
+    r: &FlowRecord,
+    pipelines: &[String],
+    not_stage_ids: &[String],
+) -> Option<bool> {
+    let (deals, start) = (r.company_deals.as_ref()?, contract_start(r)?);
+    Some(deals.iter().any(|d| {
+        pipelines.contains(&d.pipeline)
+            && !not_stage_ids.contains(&d.stage)
+            && d.contract_start.is_some_and(|s| s > start)
+    }))
 }
 
 /// [`Condition::NoBookingDeal`] の答えを読み取り側が記録に入れる所 (HubSpot の項目ではない)。
@@ -399,6 +485,10 @@ pub const BOOKING_DEAL: &str = "flow_booking_deal";
 /// [`Condition::NoteOnStartDay`] の答えを読み取り側が記録に入れる所 (HubSpot の項目ではない)。
 /// `"yes"` = 始まりの日に作られたメモがある、`"no"` = 無い。始まりの日が今日でない取引には入れない
 pub const NOTE_ON_START_DAY: &str = "flow_note_on_start_day";
+
+/// 計算から受け取る記録のうち、その取引のことだとまだ言い切れないもの (`"yes"`)。
+/// `unless_rule` で外すときは数えない (例: この商談のものか分からない申込書では、返事を待つ行を消さない。D127)
+pub const UNSURE: &str = "unsure";
 
 /// 日付だけの値 (HubSpot の日付型の項目)
 fn is_date_only(v: &str) -> bool {
@@ -455,14 +545,44 @@ pub fn read_date(src: &DateSource, r: &FlowRecord) -> Option<DateTime<FixedOffse
     match src {
         DateSource::Property { property } => r.prop(property).and_then(parse_hubspot_time),
         DateSource::CurrentStageEntered => current_stage_entered(r),
+        DateSource::NextAction {
+            next,
+            idle,
+            idle_days,
+        } => {
+            let entered = current_stage_entered(r)?;
+            let last = |props: &[String]| {
+                props
+                    .iter()
+                    .filter_map(|p| r.prop(p).and_then(parse_hubspot_time))
+                    .max()
+            };
+            // 今のステージに入る前の日が残っているだけのものは、予定とみなさない
+            if let Some(n) = last(next).filter(|n| n.date_naive() >= entered.date_naive()) {
+                return Some(midnight(n.date_naive()));
+            }
+            let moved = last(idle).map_or(entered, |i| i.max(entered));
+            Some(midnight(
+                moved.date_naive() + Duration::days(i64::from(*idle_days)),
+            ))
+        }
     }
 }
 
 /// 出す日 (始まり + 「この営業日を過ぎてから」)
 fn visible_from(rule: &ResolvedRule, start: NaiveDate, ctx: &DetectCtx) -> NaiveDate {
-    match rule.rule.show_after_business_days {
+    let day = match rule.rule.show_after_business_days {
         0 => start,
         n => ctx.cal.add(start, n),
+    };
+    // 毎週の曜日から出す決まりは、次のその曜日 (休みならその後の営業日) まで待つ
+    match rule.rule.show_on.as_deref().and_then(parse_weekday) {
+        Some(w) => {
+            let wait = w.num_days_from_monday() + 7 - day.weekday().num_days_from_monday();
+            ctx.cal
+                .on_or_after(day + Duration::days(i64::from(wait % 7)))
+        }
+        None => day,
     }
 }
 
@@ -616,17 +736,27 @@ pub fn carry_split_day(
     Some(d)
 }
 
-/// 決まりの `keep_if_on_or_after_go_live` の日付が、動かし始める日以降か (D116)
-fn keeps_after_go_live(rule: &ResolvedRule, r: Option<&FlowRecord>, ctx: &DetectCtx) -> bool {
-    let Some(g) = ctx.go_live else {
-        return false;
-    };
-    rule.rule
-        .keep_if_on_or_after_go_live
-        .as_deref()
-        .and_then(|p| r?.prop(p))
-        .and_then(parse_hubspot_time)
-        .is_some_and(|d| d.with_timezone(&jst()).date_naive() >= g)
+/// 商談の日の項目 (行に添えて出す)
+const MEETING_DATE: &str = "scheduled_business_meeting_date";
+
+/// 日付の項目を日本時間の日にする (空・読めない値は無し)
+fn day_of(r: &FlowRecord, property: &str) -> Option<NaiveDate> {
+    let at = parse_hubspot_time(r.prop(property)?)?;
+    Some(at.with_timezone(&jst()).date_naive())
+}
+
+/// 決まりの `keep_if_on_or_after_go_live` の日付が動かし始める日以降なら、見せる期限の下限を返す
+/// (D116・D117: 動かし始める日と「その日付の n 営業日前」の遅い方)。畳んでよい行は無し
+fn kept_due(rule: &ResolvedRule, r: Option<&FlowRecord>, ctx: &DetectCtx) -> Option<NaiveDate> {
+    let g = ctx.go_live?;
+    let day = day_of(r?, rule.rule.keep_if_on_or_after_go_live.as_deref()?)?;
+    if day < g {
+        return None;
+    }
+    Some(match rule.rule.keep_due_business_days_before {
+        Some(n) => g.max(ctx.cal.sub(day, n)),
+        None => g,
+    })
 }
 
 struct Base {
@@ -640,15 +770,16 @@ struct Base {
 
 fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectCtx) -> FlowTask {
     // 集計の行は代表の記録の項目で期限を決めない
-    let due = due_of(rule, r.filter(|_| b.count.is_none()), b.visible, ctx);
+    let one = r.filter(|_| b.count.is_none());
+    let due = due_of(rule, one, b.visible, ctx);
     let (email, name, missing, source) = assignee_of(rule, r, ctx);
-    // 商談日が動かし始める日以降なら畳まず、期限を動かし始める日に直す (D116)
-    let keep = keeps_after_go_live(rule, r.filter(|_| b.count.is_none()), ctx);
-    let due = match ctx.go_live {
-        Some(g) if keep && due < g => g,
+    // 商談日が動かし始める日以降なら畳まず、期限が動かし始める日より前なら直す (D116・D117)
+    let kept = kept_due(rule, one, ctx);
+    let due = match (kept, ctx.go_live) {
+        (Some(d), Some(g)) if due < g => d,
         _ => due,
     };
-    let carried = !keep && is_carried(b.start, due, ctx);
+    let carried = kept.is_none() && is_carried(b.start, due, ctx);
     FlowTask {
         key: b.key,
         junction: rule.rule.id.clone(),
@@ -675,6 +806,9 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         },
         count: b.count,
         carried_count: None,
+        meeting_on: one
+            .and_then(|r| day_of(r, MEETING_DATE))
+            .map(|d| d.to_string()),
         can_mark_done: rule.rule.can_mark_done,
     }
 }
@@ -715,7 +849,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
     > = BTreeMap::new();
     let mut seen = HashSet::new();
     for r in records {
-        if !seen.insert(r.id.as_str()) || !in_scope(rule, r, ctx.owners) {
+        if !seen.insert((r.id.as_str(), r.key_suffix.as_str())) || !in_scope(rule, r, ctx.owners) {
             continue;
         }
         let Some(start) = start_of(rule, r, ctx) else {
@@ -737,7 +871,18 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             continue;
         }
         let visible = visible_from(rule, start_day, ctx);
-        if today < visible || !time_conditions_hold(rule, r, start, ctx) {
+        if today < visible {
+            continue;
+        }
+        let unknown_next = rule.rule.conditions.iter().any(|c| {
+            matches!(c, Condition::NoNextContract { pipelines, not_stage_ids }
+                if has_next_contract(r, pipelines, not_stage_ids).is_none())
+        });
+        if unknown_next {
+            out.unverified += 1;
+            continue;
+        }
+        if !time_conditions_hold(rule, r, start, ctx) {
             continue;
         }
         if let Some(agg) = rule.rule.aggregate {
@@ -767,7 +912,13 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             }
             continue;
         }
-        let key = format!("{}:{}:{}", rule.rule.id, r.id, start.timestamp());
+        let key = format!(
+            "{}:{}:{}{}",
+            rule.rule.id,
+            r.id,
+            start.timestamp(),
+            r.key_suffix
+        );
         if ctx.done.contains(&key) {
             continue;
         }

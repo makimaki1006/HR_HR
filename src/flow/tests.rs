@@ -43,6 +43,7 @@ pub(super) fn pipelines() -> Pipelines {
                     ("1095387442", "未済"),
                     ("1095457875", "アポ日確定"),
                     ("1325086466", "商談実施処理"),
+                    ("1330563334", "商談未実施処理"),
                 ],
             ),
             pipe(
@@ -64,6 +65,10 @@ pub(super) fn pipelines() -> Pipelines {
                 "リクロジ受注管理_商談",
                 &[
                     ("52035886", "アポ日確定"),
+                    ("52035887", "進捗確認"),
+                    ("52035888", "Dヨミ"),
+                    ("52035889", "Cヨミ"),
+                    ("52035890", "Bヨミ"),
                     ("52035891", "Aヨミ：90％（契約手続き中）"),
                     ("52017683", "成約"),
                 ],
@@ -94,6 +99,7 @@ pub(super) fn pipelines() -> Pipelines {
                 &[
                     ("53282375", "1次チェック待ち"),
                     ("53292313", "キャンセル発生"),
+                    ("53282380", "キャンセル計上済"),
                     ("900001", "計上済み"),
                     ("900002", "MF計上済み"),
                 ],
@@ -191,7 +197,9 @@ fn rec(id: &str, pipeline: &str, stage: &str, props: &[(&str, &str)]) -> FlowRec
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
         newer_company_deal: None,
+        company_deals: None,
         weight: None,
+        key_suffix: String::new(),
     }
 }
 
@@ -276,16 +284,17 @@ fn entered(_stage: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn 既定の決まりの表は形の検査を通り35行ある() {
+fn 既定の決まりの表は形の検査を通り45行ある() {
     let cfg = FlowConfig::default_rules();
     cfg.validate().unwrap();
     let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
         ids,
         [
-            "J01", "J01b", "J03", "J04", "J05b", "J06", "J06b", "J06c", "J07", "J08", "J08b",
-            "J09", "J10", "J10c", "J11", "J14b", "J15", "J15b", "J16", "J16b", "J16c", "J16d",
-            "J17", "J17b", "J18", "J19", "J19b", "J20b", "J20", "J21", "J21b", "J22", "J23", "J24",
+            "J01", "J01b", "J03", "J03c", "J04", "J05b", "J06", "J06b", "J06c", "J07", "J08",
+            "J08b", "J08c", "J09", "J09b", "J10", "J10c", "J13", "J11", "J14b", "J15", "J15b",
+            "J16", "J16b", "J16c", "J16d", "J16e", "J17", "J17b", "J18", "J19", "J19b", "J20b",
+            "J20", "J21", "J21b", "J22", "J22b", "J22c", "J22d", "J23", "J24", "J24b", "J24c",
             "J25"
         ]
     );
@@ -317,7 +326,7 @@ fn 前に保存された表に架電禁止のステージが無ければ既定�
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 35);
+    assert_eq!(rules.len(), 45);
     assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
@@ -335,7 +344,7 @@ fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに�
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 34);
+    assert_eq!(rules.len(), 44);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
     // 番号 (J16) は出さず、やることの名前で書く
@@ -710,6 +719,7 @@ fn 商談日が動かし始める日以降の前確は畳まず_期限を動か�
     let t = &out.tasks[0];
     assert_eq!(t.started_at, "2026-12-28T00:00:00+09:00");
     assert_eq!(t.due_on, "2027-01-04");
+    assert_eq!(t.meeting_on.as_deref(), Some("2027-01-04"));
     assert_eq!(t.overdue_days, 0);
     assert!(!t.key.ends_with(super::detect::CARRIED_SUFFIX));
     assert!(!super::worker::is_carried(t, run.go_live));
@@ -737,7 +747,28 @@ fn 商談日が動かし始める日以降の前確は畳まず_期限を動か�
     );
     assert_eq!(out.tasks.len(), 1, "{:?}", out.tasks);
     assert_eq!(out.tasks[0].due_on, "2027-01-04");
+    assert_eq!(out.tasks[0].meeting_on.as_deref(), Some("2027-01-05"));
     assert!(!super::worker::is_carried(&out.tasks[0], run.go_live));
+    // 商談が先なら、期限は商談の 2 営業日前 (1/11 は祝日なので、1/13 の 2 営業日前は 1/8)。D117
+    apo.props.insert(
+        "scheduled_business_meeting_date".into(),
+        "2027-01-13T05:00:00Z".into(),
+    );
+    let out = run.at(
+        "J06b",
+        "2027-01-05T08:00:00+09:00",
+        std::slice::from_ref(&apo),
+    );
+    assert_eq!(out.tasks[0].due_on, "2027-01-08");
+    assert_eq!(out.tasks[0].overdue_days, 0);
+    assert!(!super::worker::is_carried(&out.tasks[0], run.go_live));
+    // 動かし始めた後に受け取ったアポの期限は、今までどおり受け取って 1 営業日
+    let mut later = apo.clone();
+    later
+        .props
+        .insert(entered("1095457875"), "2027-01-05T03:00:00Z".into());
+    let out = run.at("J06b", "2027-01-05T18:00:00+09:00", &[later]);
+    assert_eq!(out.tasks[0].due_on, "2027-01-06");
     // 商談日が前なら畳む
     apo.props.insert(
         "scheduled_business_meeting_date".into(),
@@ -997,6 +1028,33 @@ fn j15_j15b_j16_計上のステージ() {
     );
     assert_eq!(t.due_on, "2026-12-22");
     assert_eq!(t.assignee_email.as_deref(), Some("acct@example.com"));
+    // D124: 直接「キャンセル計上済」に置かれたものは、承認の記録が無く、動かし始める日以降に入ったものだけ
+    let booked = |entered: &str, record: &str| {
+        staged(
+            "73",
+            KEI,
+            "53282380",
+            entered,
+            &[("record:cancel_approval", record)],
+        )
+    };
+    let mut live = Run::new();
+    live.go_live = Some(d("2026-12-15"));
+    let t = live.one("J15b", &[booked("2026-12-14T15:00:00Z", "")]);
+    assert_eq!(t.due_on, "2026-12-22");
+    live.none("J15b", &[booked("2026-12-14T14:59:00Z", "")]);
+    live.none("J15b", &[booked("2026-12-15T01:00:00Z", "{}")]);
+    // 「キャンセル発生」は、動かし始める日の前でも・記録があっても、移すまで出す
+    live.one(
+        "J15b",
+        &[staged(
+            "74",
+            KEI,
+            "53292313",
+            "2026-12-14T01:00:00Z",
+            &[("record:cancel_approval", "{}")],
+        )],
+    );
     // 計上済は月末の営業日 (12/29〜31 は休みなので 12/28)
     let t = run.one(
         "J16",
@@ -1893,6 +1951,252 @@ fn j18とj19は境目の日に両方出ず_すき間も無い() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 通しの試験で見つかった切れ目 (6-6)
+// ---------------------------------------------------------------------------
+
+/// D112: 確かめた商談の日が今の商談日と同じ間だけ、前日の確認が消える
+#[test]
+fn j07_確かめた記録で消え_商談日が変わればまた出る() {
+    let run = Run::new();
+    let with = |confirmed: &str| {
+        let mut m = meeting("20", SHO, "52035886", "2026-12-17");
+        m.props
+            .insert("record:meeting_confirmed".into(), confirmed.into());
+        m
+    };
+    run.one("J07", &[with("")]);
+    run.none("J07", &[with("2026-12-17")]);
+    // 前の商談日の確認は効かない
+    run.one("J07", &[with("2026-12-10")]);
+    // D121 (商談メモが付いたら J08b に譲る) と両方が残っている
+    assert_eq!(run.rule("J07").rule.yield_to, ["J08b"]);
+}
+
+/// D113: 次の予定が過ぎた・予定が無く 14 日動きが無い商談を、担当ごとに 1 行、月曜から出す
+#[test]
+fn j08c_止まっている商談を担当ごとに月曜から出す() {
+    let run = Run::new();
+    let deal = |id: &str, next: &str, moved: &str| {
+        staged(
+            id,
+            SHO,
+            "52035889",
+            "2026-11-16T01:00:00Z",
+            &[
+                ("hubspot_owner_id", "101"),
+                ("risuto_saikadennbi", next),
+                ("notes_last_updated", moved),
+            ],
+        )
+    };
+    let recent = "2026-12-10T01:00:00Z";
+    let monday = "2026-12-21T10:00:00+09:00";
+    let count = |now: &str, d: FlowRecord| {
+        let out = run.at("J08c", now, &[d]);
+        out.tasks.first().map(|t| t.count)
+    };
+    // 予定 (12/15) が過ぎた。水曜の今日はまだ出さず、次の月曜から
+    let passed = deal("1", "2026-12-15", recent);
+    assert_eq!(count(NOW, passed.clone()), None);
+    assert_eq!(count(monday, passed.clone()), Some(Some(1)));
+    // 予定が先にある
+    assert_eq!(count(monday, deal("2", "2026-12-25", recent)), None);
+    // 今のステージに入る前の古い予定は、予定とみなさない。動いてから 14 日は待つ
+    assert_eq!(count(monday, deal("3", "2026-10-01", recent)), None);
+    let old = deal("4", "2026-10-01", "2026-12-01T01:00:00Z");
+    assert_eq!(count(monday, old.clone()), Some(Some(1)));
+    // 動きの日が空なら、ステージに入った日から
+    let silent = deal("5", "", "");
+    let t = run.at("J08c", monday, &[passed, old, silent]);
+    assert_eq!(t.tasks.len(), 1);
+    assert_eq!(t.tasks[0].count, Some(3));
+    assert_eq!(t.tasks[0].key, "J08c:owner:101");
+    assert_eq!(
+        t.tasks[0].assignee_email.as_deref(),
+        Some("fs1@example.com")
+    );
+}
+
+/// D109: 商談未実施処理。次回架電日が過ぎた翌営業日から。空のものはステージに入った翌営業日から
+#[test]
+fn j09b_実施できなかった商談を担当ごとに出す() {
+    let run = Run::new();
+    let deal = |id: &str, entered: &str, next: &str| {
+        staged(
+            id,
+            BPO,
+            "1330563334",
+            entered,
+            &[("hubspot_owner_id", "101"), ("bpo_13", next)],
+        )
+    };
+    let old = "2026-12-01T01:00:00Z";
+    let t = run.one(
+        "J09b",
+        &[
+            deal("1", old, "2026-12-15"),
+            deal("2", old, "2026-12-16"), // 今日が次回架電日
+            deal("3", old, "2026-12-25"), // まだ先
+            deal("4", old, ""),
+            deal("5", old, "2026-11-01"),          // 入る前の古い日
+            deal("6", "2026-12-16T00:00:00Z", ""), // 今日入った
+        ],
+    );
+    assert_eq!(t.count, Some(3));
+    assert_eq!(t.assignee_email.as_deref(), Some("fs1@example.com"));
+}
+
+fn other_deal(
+    pipeline: &str,
+    stage: &str,
+    created_ms: i64,
+    start: &str,
+) -> super::detect::CompanyDeal {
+    super::detect::CompanyDeal {
+        id: created_ms.to_string(),
+        pipeline: pipeline.into(),
+        stage: stage.into(),
+        created_ms,
+        contract_start: NaiveDate::parse_from_str(start, "%Y-%m-%d").ok(),
+    }
+}
+
+/// D110: 計上がキャンセルになった契約は、担当決め・案内・引き継ぎ・初回 MTG を出さない
+#[test]
+fn j17からj19はキャンセルになった契約を出さない() {
+    let run = Run::new();
+    let start = "2026-12-10";
+    let deal = |consultant: &str, start: &str, others: Vec<super::detect::CompanyDeal>| {
+        let mut r = staged(
+            "70",
+            NOU,
+            "52016153",
+            "2026-12-08T01:00:00Z",
+            &[
+                ("consultant", consultant),
+                ("contract_start_date", start),
+                ("hubspot_owner_id", "101"),
+            ],
+        );
+        r.company_deals = Some(std::sync::Arc::new(others));
+        r
+    };
+    let booked = other_deal(KEI, "900002", 1, start);
+    let cancel = other_deal(KEI, "53282380", 2, start);
+    // (決まり, コンサル担当, この契約の開始日)
+    for (id, consultant, my_start) in [
+        ("J17", "", start),
+        ("J17b", "201", start),
+        ("J18", "201", "2026-12-20"),
+        ("J19", "201", start),
+    ] {
+        let at_start = |d: &super::detect::CompanyDeal| super::detect::CompanyDeal {
+            contract_start: NaiveDate::parse_from_str(my_start, "%Y-%m-%d").ok(),
+            ..d.clone()
+        };
+        let (booked, cancel) = (at_start(&booked), at_start(&cancel));
+        run.one(id, &[deal(consultant, my_start, vec![booked.clone()])]);
+        run.none(
+            id,
+            &[deal(
+                consultant,
+                my_start,
+                vec![booked.clone(), cancel.clone()],
+            )],
+        );
+        // キャンセルして計上し直した契約は続いている
+        let mut again = booked.clone();
+        again.created_ms = 3;
+        run.one(
+            id,
+            &[deal(
+                consultant,
+                my_start,
+                vec![booked.clone(), cancel.clone(), again],
+            )],
+        );
+        // 同じ日に始まる契約が 2 つあり、1 つだけキャンセルなら、どちらも出しておく。2 つともなら消える
+        let mut other_booked = booked.clone();
+        other_booked.created_ms = 0;
+        let two = vec![other_booked, booked.clone(), cancel.clone()];
+        run.one(id, &[deal(consultant, my_start, two.clone())]);
+        let mut both = two;
+        both.push(cancel.clone());
+        run.none(id, &[deal(consultant, my_start, both)]);
+        // 別の契約 (開始日が違う) のキャンセルでは消えない
+        let mut other = cancel.clone();
+        other.contract_start = NaiveDate::from_ymd_opt(2026, 6, 1);
+        run.one(id, &[deal(consultant, my_start, vec![other])]);
+        // 調べられなかったときは出しておく
+        let mut unknown = deal(consultant, my_start, vec![]);
+        unknown.company_deals = None;
+        run.one(id, &[unknown]);
+    }
+}
+
+/// D111: 継続のヨミのまま満了日を過ぎたら、翌営業日の期限で出る
+#[test]
+fn j24b_継続のヨミのまま満了したら翌営業日に出る() {
+    let run = Run::new();
+    let t = run.one("J24b", &[expiring("1216616083", "2026-12-15", "")]);
+    assert_eq!(t.due_on, "2026-12-16");
+    assert_eq!(t.assignee_email.as_deref(), Some("cs1@example.com"));
+    run.none("J24b", &[expiring("1216616083", "2026-12-16", "")]);
+    run.none("J24b", &[expiring("66848546", "2026-12-15", "")]); // 継続済
+    run.none("J24b", &[expiring("52016156", "2026-12-15", "")]); // ヨミでない
+}
+
+/// D114: 継続済にして 3 営業日たっても、次の契約の取引が無い
+#[test]
+fn j24c_継続済のあと次の契約の取引が無ければ出る() {
+    let mut run = Run::new();
+    let deal = |entered: &str, others: Vec<super::detect::CompanyDeal>| {
+        let mut r = staged(
+            "80",
+            NOU,
+            "66848546",
+            entered,
+            &[("contract_start_date", "2026-09-20")],
+        );
+        r.company_deals = Some(std::sync::Arc::new(others));
+        r
+    };
+    let entered = "2026-12-11T01:00:00Z"; // 金曜。3 営業日後は水曜 (今日)
+    let same = other_deal(NOU, "52016155", 1, "2026-09-20"); // 同じ時期の別の拠点
+    let option = other_deal(NOU, "1049738304", 2, "2026-12-20"); // オプションは次の契約でない
+    let booked = other_deal(KEI, "900002", 3, "2026-12-20"); // 計上だけ
+    let t = run.one("J24c", &[deal(entered, vec![same, option, booked])]);
+    assert_eq!(t.assignee_email.as_deref(), Some("ops@example.com"));
+    assert!(t.can_mark_done);
+    for (pipeline, stage) in [(NOU, "52016155"), (SHO, "52035891")] {
+        let next = other_deal(pipeline, stage, 4, "2026-12-20");
+        run.none("J24c", &[deal(entered, vec![next])]);
+    }
+    run.none("J24c", &[deal("2026-12-14T01:00:00Z", vec![])]);
+    // 確かめられないもの (読めない・会社が無い・契約開始日が空) は出さず、件数を数える
+    let mut unread = deal(entered, vec![]);
+    unread.company_deals = None;
+    let mut undated = deal(entered, vec![]);
+    undated.props.remove("contract_start_date");
+    undated.id = "81".into();
+    let out = run.run("J24c", &[unread, undated]);
+    assert!(out.tasks.is_empty(), "{:?}", out.tasks);
+    assert_eq!(out.unverified, 2);
+    run.done.insert(t.key);
+    run.none("J24c", &[deal(entered, vec![])]);
+}
+
+/// 2028 年の祝日 (見込み) も営業日に数えない
+#[test]
+fn 暦の表に2028年の祝日がある() {
+    let run = Run::new();
+    for day in ["2028-01-10", "2028-03-20", "2028-07-17", "2028-09-22"] {
+        assert!(!run.cal.is_business_day(d(day)), "{day}");
+    }
+    assert!(run.cal.is_business_day(d("2028-01-11")));
+}
+
 #[test]
 fn j06c_新規営業が自分で取ったアポは当日中に担当へ_bpoのアポとは重ならない() {
     let mut run = Run::new();
@@ -2118,4 +2422,64 @@ fn 毎日1回読む決まりは朝の時刻を過ぎた最初の周回で読む(
     let r = cfg.rules.iter_mut().find(|r| r.id == "J14b").unwrap();
     r.read_daily_at = Some("7時半".into());
     assert!(cfg.validate().is_err());
+}
+
+fn search_limits(cfg: &FlowConfig) -> Vec<String> {
+    let (days, yearly) = cfg.holiday_set();
+    super::read::search_limit_problems(
+        &resolved(cfg),
+        &pipelines(),
+        at(NOW).date_naive(),
+        &BusinessCalendar::new(days, yearly),
+        cfg.lookback_days,
+    )
+}
+
+#[test]
+fn 既定の表の検索はhubspotの上限に収まる() {
+    assert_eq!(search_limits(&config()), Vec::<String>::new());
+    assert_eq!(
+        search_limits(&FlowConfig::default_rules()),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn 条件が多すぎる決まりは名前を挙げて知らせる() {
+    use super::rules::Condition;
+    let with = |id: &str, n: usize| {
+        let mut cfg = config();
+        let r = cfg.rules.iter_mut().find(|r| r.id == id).unwrap();
+        for i in 0..n {
+            r.conditions.push(Condition::NotEmpty {
+                property: format!("kakuu_{i}"),
+            });
+        }
+        search_limits(&cfg)
+    };
+    // J04 は担当を名指しする条件を入れてちょうど 6 個。1 つ足すと 7 個
+    let j04 = with("J04", 1);
+    assert_eq!(j04.len(), 1, "{j04:?}");
+    assert!(j04[0].contains("「配ったリストに架電する」"), "{j04:?}");
+    assert!(j04[0].contains("条件が 7 個（上限 6 個"), "{j04:?}");
+    // 記録を読む決まりも同じ
+    assert_eq!(with("J10", 6).len(), 1);
+}
+
+#[test]
+fn 担当の条件が無い表では_名指しする分を足して数える() {
+    use super::rules::Condition;
+    let mut cfg = config();
+    let r = cfg.rules.iter_mut().find(|r| r.id == "J04").unwrap();
+    for c in &mut r.conditions {
+        if matches!(c, Condition::NotEmpty { property } if property == "hubspot_owner_id") {
+            *c = Condition::NotEmpty {
+                property: "kakuu".into(),
+            };
+        }
+    }
+    // 表に書いた条件だけなら 6 個。担当 1 人ずつの検索は 7 個
+    let got = search_limits(&cfg);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].contains("7 個"), "{got:?}");
 }

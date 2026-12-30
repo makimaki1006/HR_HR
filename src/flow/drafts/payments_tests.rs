@@ -265,3 +265,27 @@ async fn 見出しが無ければ断る() {
         .unwrap_err();
     assert!(e.contains("入金日"), "{e}");
 }
+
+#[test]
+fn 債権のタブが0行なら読めていないとし_シートの注意は渡す() {
+    let settings = BillingSettings::default();
+    let overdue = |rows: usize| {
+        let data = source::PaymentData {
+            receivable_rows: rows,
+            warnings: vec!["読めない請求が 1 件".into()],
+            ..Default::default()
+        };
+        let m = work(
+            data,
+            "2026-12-14".parse().unwrap(),
+            &BusinessCalendar::default(),
+            &settings,
+            &MatchSettings::default(),
+        );
+        to_overdue(m, 2)
+    };
+    assert!(overdue(0).is_err_and(|e| e.0.contains("0 行")));
+    let ok = overdue(3).unwrap_or_else(|e| panic!("{}", e.0));
+    assert!(ok.ready.is_empty());
+    assert_eq!(ok.warnings.len(), 2, "{:?}", ok.warnings);
+}

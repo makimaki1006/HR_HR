@@ -889,6 +889,7 @@ mod tests {
             overdue_days: 0,
             count: None,
             carried_count: None,
+            meeting_on: None,
             can_mark_done: true,
             hubspot_url: String::new(),
             app_url: None,

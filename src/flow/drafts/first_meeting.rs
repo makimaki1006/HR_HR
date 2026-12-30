@@ -97,7 +97,7 @@ impl Drafter for FirstMeeting {
         "初回 MTG の日時・会議・案内"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        &["J17b", "J19"]
+        &["J17b", "J19", "J19b"]
     }
     fn settings(&self) -> Vec<&'static SettingSpec> {
         vec![&SUBJECT, &BODY]
@@ -400,7 +400,7 @@ fn assemble(
         );
     }
     if input.company.is_none() {
-        warnings.push("会社名が取引に結び付いていません。".into());
+        warnings.push("会社名が分かりません（取引に会社が付いていないか、2 社以上あって主の会社が決まっていません）。".into());
     }
     if input.host_name.is_none() {
         warnings.push("担当の氏名が読めませんでした。".into());

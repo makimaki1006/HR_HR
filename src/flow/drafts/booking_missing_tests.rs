@@ -26,6 +26,7 @@ fn task() -> FlowTask {
         overdue_days: 1,
         count: None,
         carried_count: None,
+        meeting_on: None,
         can_mark_done: false,
         hubspot_url: "https://app.hubspot.com/contacts/1/record/0-3/900".into(),
         app_url: None,
@@ -346,4 +347,30 @@ async fn 一部しか読めないときは数の欄にも読めなかった数�
     );
     assert!(f2.ends_with("（1 社は読めませんでした）"), "{f2}");
     assert!(field(&d, "見つからなかった理由の候補").contains("全部は探せていません"));
+}
+
+#[test]
+fn 関連の先の取引が返らなければ結び付いていないと言わない() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let ids: Result<BTreeSet<String>, ()> = Ok(["50".to_string(), "51".to_string()].into());
+    // 51 は batch_read が返さなかった
+    let only_50: Result<BTreeMap<String, String>, ()> =
+        Ok([("50".to_string(), "21755268".to_string())].into());
+    assert_eq!(link_state(&ids, &only_50), Link::Unknown);
+    // 全部返り、納品管理が無ければ「結び付いていない」
+    let both: Result<BTreeMap<String, String>, ()> = Ok([
+        ("50".to_string(), "21755268".to_string()),
+        ("51".to_string(), "default".to_string()),
+    ]
+    .into());
+    assert_eq!(link_state(&ids, &both), Link::None);
+    // 納品管理の取引があれば、ほかが返らなくても別の契約
+    let delivery: Result<BTreeMap<String, String>, ()> =
+        Ok([("50".to_string(), "21596025".to_string())].into());
+    assert_eq!(
+        link_state(&ids, &delivery),
+        Link::OtherContract("50".into())
+    );
+    assert_eq!(link_state(&Err(()), &both), Link::Unknown);
+    assert_eq!(link_state(&ids, &Err(())), Link::Unknown);
 }

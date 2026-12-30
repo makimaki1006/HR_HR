@@ -219,6 +219,29 @@ pub enum Condition {
     NotAfterStart { property: String },
     /// 同じ会社に、始まりの元の日 (解約) より後に作られた取引が無い。読み取り側が調べて渡す
     NoNewerCompanyDeal,
+    /// 2 つの日付の項目が同じ日でない (どちらかが空なら成り立つ)。例: 確かめた商談の日 = 今の商談日 なら消える。
+    /// 商談日が変われば、前の確認は効かなくなる
+    NotSameDay { property: String, other: String },
+    /// `stage_ids` にいる取引は、動かし始める日以降に今のステージに入り、`property` (HR_HR の記録) が空の間だけ
+    /// 成り立つ。ほかのステージの取引はいつも成り立つ。記録を読めない間は、読み取り側が `stage_ids` の取引を外す
+    UnrecordedSinceGoLive {
+        property: String,
+        stage_ids: Vec<String>,
+    },
+    /// この契約がキャンセルになっていない。キャンセルとみなすのは、同じ会社・同じ契約開始日の `pipeline` (計上) の
+    /// 取引のうち、一番新しいものが `stage_ids` (キャンセル) にいて、キャンセルの数がそのほかの数以上のとき。
+    /// 読み取り側が調べて渡す (調べられなければ成り立つ)
+    ContractNotCancelled {
+        pipeline: String,
+        stage_ids: Vec<String>,
+    },
+    /// 同じ会社に、この契約より後に始まる取引が `pipelines` に無い (`not_stage_ids` のものは数えない)。
+    /// 読み取り側が調べて渡す (調べられなければ出さず、件数を `problems` に出す)
+    NoNextContract {
+        pipelines: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        not_stage_ids: Vec<String>,
+    },
     /// 始まりの日 (日本時間) に作られたメモが取引にある。読み取り側が、始まりの日が今日の取引だけ調べて渡す
     /// (調べられなかったら読み取りごと失敗にし、次の周回でやり直す)。例: 商談の日に商談メモが付いた
     NoteOnStartDay,
@@ -244,10 +267,14 @@ impl Condition {
             | Condition::Eq { property, .. }
             | Condition::In { property, .. }
             | Condition::SameAs { property, .. }
+            | Condition::NotSameDay { property, .. }
+            | Condition::UnrecordedSinceGoLive { property, .. }
             | Condition::DateNotPassed { property, .. }
             | Condition::NotAfterStart { property }
             | Condition::OwnerInTeam { property, .. } => Some(property),
             Condition::NoNewerCompanyDeal
+            | Condition::ContractNotCancelled { .. }
+            | Condition::NoNextContract { .. }
             | Condition::NoBookingDeal
             | Condition::NoteOnStartDay
             | Condition::AnyOf { .. }
@@ -259,7 +286,12 @@ impl Condition {
     pub fn properties(&self) -> Vec<&str> {
         let mut out: Vec<&str> = self.property().into_iter().collect();
         match self {
-            Condition::SameAs { other, .. } => out.push(other),
+            Condition::SameAs { other, .. } | Condition::NotSameDay { other, .. } => {
+                out.push(other)
+            }
+            Condition::ContractNotCancelled { .. } | Condition::NoNextContract { .. } => {
+                out.push(CONTRACT_START)
+            }
             Condition::AnyOf { conditions } | Condition::NoneOf { conditions } => {
                 for c in conditions {
                     out.extend(c.properties());
@@ -268,6 +300,14 @@ impl Condition {
             _ => {}
         }
         out
+    }
+
+    /// 同じ会社の取引を調べて判定する条件か
+    pub fn needs_company_deals(&self) -> bool {
+        matches!(
+            self,
+            Condition::ContractNotCancelled { .. } | Condition::NoNextContract { .. }
+        )
     }
 
     /// 始まりが決まる前に見られる (今いる所の) 条件か
@@ -292,7 +332,20 @@ pub enum DateSource {
     Property { property: String },
     /// 今のステージに入った日 ([`CURRENT_STAGE_ENTERED`])。`stages` か `pipelines` で今いる所を絞って使う
     CurrentStageEntered,
+    /// 次の予定の日 (`next` の一番新しい日)。空か、今のステージに入る前の古い日なら予定は無いとみなし、
+    /// 最後の動き (`idle` と今のステージに入った日の新しい方) から `idle_days` 日後。
+    /// 日付では絞って読めないので、`stages` にいる取引を全部読む
+    NextAction {
+        next: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        idle: Vec<String>,
+        #[serde(default)]
+        idle_days: u32,
+    },
 }
+
+/// 契約開始日 (同じ会社の取引と、契約どうしを照らす)
+pub const CONTRACT_START: &str = "contract_start_date";
 
 /// 今のステージに入った日時の項目。ステージごとの `hs_v2_date_entered_<ステージ>` は、
 /// HubSpot でステージの日付の計算をしていないステージには無い (無い項目を検索の条件に入れると検索ごと断られる)。
@@ -353,10 +406,37 @@ pub enum RecordSource {
     /// 報告の記録が見つからない応募がある取引 (案件管理の「応募の報告」と同じ計算)。
     /// 始まりの項目は [`UNREPORTED_SINCE`] (記録が見つからない応募のうち、一番古い応募の日)
     ApplicantReports,
+    /// 運用中なのに掲載中の求人が 0 件の取引。始まりは、最後の求人の掲載が終わった日
+    ZeroLive,
+    /// 掲載中の求人があるのに 7 日応募が無い取引。始まりは、その週の回の日 (金曜)
+    QuietWeek,
+    /// 次の MTG の予定日が分かる取引。始まりは、予定日の 2 営業日前
+    NextMtg,
+    /// 締結した申込書が見つかった商談の取引。始まりは、締結の日時
+    OrderReturned,
+    /// 入金の期日を過ぎた請求 (業務管理部と CS で 1 つずつ)。始まりは、期日
+    OverduePayments,
+    /// FS と BPO の両方に配られた会社 (件数で 1 つ)。始まりは、数えた日
+    DuplicateCompanies,
 }
 
 /// [`RecordSource::ApplicantReports`] の始まりの項目
 pub const UNREPORTED_SINCE: &str = "unreported_since";
+
+impl RecordSource {
+    /// 渡す記録の、始まりの項目の名前 (決まりの表の `start_property`)
+    pub fn start_property(self) -> &'static str {
+        match self {
+            Self::ApplicantReports => UNREPORTED_SINCE,
+            Self::ZeroLive => "live_ended_on",
+            Self::QuietWeek => "quiet_week_on",
+            Self::NextMtg => "mtg_prepare_on",
+            Self::OrderReturned => "order_signed_at",
+            Self::OverduePayments => "payment_due_on",
+            Self::DuplicateCompanies => "counted_on",
+        }
+    }
+}
 
 fn d_holding_threshold() -> u32 {
     1000
@@ -377,6 +457,17 @@ pub struct HoldingSpec {
     /// 件数によらず預かりと見ない人 (担当者 ID かメール)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+}
+
+impl Default for HoldingSpec {
+    fn default() -> Self {
+        Self {
+            from: String::new(),
+            threshold: d_holding_threshold(),
+            include: vec![],
+            exclude: vec![],
+        }
+    }
 }
 
 impl HoldingSpec {
@@ -432,6 +523,10 @@ pub struct Rule {
     /// 記録を HR_HR の中の計算から受け取る (無ければ HubSpot の Search で読む)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<RecordSource>,
+    /// この決まり (計算から受け取る決まりの ID) に記録がある取引は、ここでは出さない
+    /// (予定日の分かる取引の J22d と、分からない取引の J22 を重ねない)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unless_rule: Option<String>,
     /// 今いるステージ (どれか)。`in_stage` では始まりの印、`date_offset` では「ここから出たら消える」
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<StageRef>,
@@ -458,6 +553,9 @@ pub struct Rule {
     /// 始まりからこの営業日を過ぎてから出す (0 = 始まりの日から)
     #[serde(default)]
     pub show_after_business_days: u32,
+    /// 出すのは毎週この曜日から (mon〜sun。休みならその後の営業日)。まとめた行が日ごとに増えないように
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_on: Option<String>,
     #[serde(default)]
     pub due: Due,
     #[serde(default)]
@@ -497,6 +595,10 @@ pub struct Rule {
     /// 前から残っているものに畳まずに出し、期限は動かし始める日に直して見せる (D116)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_if_on_or_after_go_live: Option<String>,
+    /// `keep_if_on_or_after_go_live` で出すときの期限を、動かし始める日と「その日付の n 営業日前」の遅い方にする (D117)。
+    /// 無ければ動かし始める日
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_due_business_days_before: Option<u32>,
 }
 
 impl Rule {
@@ -512,10 +614,6 @@ impl Rule {
         self.assignee
             .iter()
             .any(|a| matches!(a, Assignee::Role(r) if r == UNIT_LEAD))
-    }
-
-    pub fn lookback(&self, cfg: &FlowConfig) -> u32 {
-        self.lookback_days.unwrap_or(cfg.lookback_days)
     }
 
     /// 始まり (`in_stage`) か元の日 (`date_offset`) をどこから読むか。暦の決まりは None
@@ -553,6 +651,29 @@ impl FlowConfig {
             .map_err(|e| vec![format!("決まりの表の形が違います: {e}")])?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// 保存された表に、後から既定に足した `keep_due_business_days_before` が無い決まりの見出し。
+    /// 管理者がわざと外したのかは見分けられないので、値は足さずに知らせるだけにする
+    pub fn rules_without_kept_due(&self) -> Vec<&str> {
+        // 動かし始める日が無ければ、この欄は使わない
+        if self.go_live_date.is_none() {
+            return Vec::new();
+        }
+        let default = Self::default_rules();
+        self.rules
+            .iter()
+            .filter(|r| {
+                r.enabled
+                    && r.keep_if_on_or_after_go_live.is_some()
+                    && r.keep_due_business_days_before.is_none()
+                    && default
+                        .rules
+                        .iter()
+                        .any(|d| d.id == r.id && d.keep_due_business_days_before.is_some())
+            })
+            .map(|r| r.label.as_str())
+            .collect()
     }
 
     /// 休みの日を読む。`validate` を通った表では失敗しない
@@ -627,6 +748,16 @@ impl FlowConfig {
             e.push("決まりが 1 つもありません".into());
         }
         for r in &self.rules {
+            if let Some(other) = &r.unless_rule {
+                let ok = (self.rules.iter())
+                    .any(|x| x.id == *other && x.id != r.id && x.source.is_some());
+                if !ok || r.source.is_some() || r.aggregate.is_some() {
+                    e.push(format!(
+                        "{}: unless_rule「{other}」は、計算から受け取る (source のある) ほかの決まりにしてください",
+                        r.id
+                    ));
+                }
+            }
             if let Some(h) = &r.holding {
                 let ok = self
                     .rules
@@ -706,6 +837,26 @@ impl Rule {
                     Condition::In { values, .. } if values.is_empty() => {
                         e.push(p("in の条件に値がありません".into()))
                     }
+                    Condition::ContractNotCancelled {
+                        pipeline,
+                        stage_ids,
+                    } if pipeline.is_empty() || stage_ids.is_empty() => e.push(p(
+                        "contract_not_cancelled の条件にパイプラインとステージの ID がありません"
+                            .into(),
+                    )),
+                    Condition::UnrecordedSinceGoLive {
+                        property,
+                        stage_ids,
+                    } if stage_ids.is_empty()
+                        || !super::records::is_record_property(property) =>
+                    {
+                        e.push(p(
+                            "unrecorded_since_go_live の条件には record: の記録とステージの ID を書いてください".into(),
+                        ))
+                    }
+                    Condition::NoNextContract { pipelines, .. } if pipelines.is_empty() => {
+                        e.push(p("no_next_contract の条件にパイプラインがありません".into()))
+                    }
                     Condition::OwnerInTeam { teams, .. }
                         if teams.is_empty() || teams.iter().any(|t| t.trim().is_empty()) =>
                     {
@@ -718,8 +869,22 @@ impl Rule {
         props.extend(self.start_property.as_deref());
         props.extend(self.start_fallback_property.as_deref());
         props.extend(self.due.property.as_deref());
-        if let Some(DateSource::Property { property }) = &self.date {
-            props.push(property);
+        match &self.date {
+            Some(DateSource::Property { property }) => props.push(property),
+            Some(DateSource::NextAction {
+                next,
+                idle,
+                idle_days,
+            }) => {
+                props.extend(next.iter().chain(idle).map(String::as_str));
+                if next.is_empty() || *idle_days > 365 || self.stages.is_empty() {
+                    e.push(p(
+                        "next_action には次の予定の項目 (next) とステージを書き、idle_days は 365 日までにしてください"
+                            .into(),
+                    ));
+                }
+            }
+            _ => {}
         }
         for a in &self.assignee {
             match a {
@@ -783,6 +948,13 @@ impl Rule {
         }
         if self.due.business_days > 60 {
             e.push(p("期限は 60 営業日までにしてください".into()));
+        }
+        if self
+            .show_on
+            .as_deref()
+            .is_some_and(|w| parse_weekday(w).is_none())
+        {
+            e.push(p("show_on の曜日は mon〜sun で書いてください".into()));
         }
         if self.show_after_business_days > 60 {
             e.push(p(
@@ -856,15 +1028,17 @@ impl Rule {
                 }
             }
         }
-        if self.source.is_some()
-            && (self.kind != RuleKind::InStage
+        if let Some(source) = self.source {
+            let start = source.start_property();
+            if self.kind != RuleKind::InStage
                 || self.object != ObjectKind::Deal
-                || self.start_property.as_deref() != Some(UNREPORTED_SINCE)
-                || self.aggregate.is_some())
-        {
-            e.push(p(format!(
-                "source を使う決まりは、取引の in_stage で、start_property を {UNREPORTED_SINCE} にしてください"
-            )));
+                || self.start_property.as_deref() != Some(start)
+                || self.aggregate.is_some()
+            {
+                e.push(p(format!(
+                    "source を使う決まりは、取引の in_stage で、start_property を {start} にしてください"
+                )));
+            }
         }
         if matches!(
             self.aggregate,
@@ -1024,8 +1198,15 @@ impl ResolvedRule {
         }
         out.extend(self.rule.start_property.clone());
         out.extend(self.rule.start_fallback_property.clone());
-        if let Some(DateSource::Property { property }) = &self.rule.date {
-            out.insert(property.clone());
+        match &self.rule.date {
+            Some(DateSource::Property { property }) => {
+                out.insert(property.clone());
+            }
+            Some(DateSource::NextAction { next, idle, .. }) => {
+                out.extend(next.iter().chain(idle).cloned());
+                out.insert(CURRENT_STAGE_ENTERED.into());
+            }
+            _ => {}
         }
         for a in &self.rule.assignee {
             if let Assignee::OwnerProperty(p) = a {
@@ -1045,6 +1226,33 @@ impl ResolvedRule {
         self.uses_property(super::records::is_record_property)
     }
 
+    /// HR_HR 側の記録を一度も読めていなくても判定できるか: 記録を使うのが、
+    /// 確かめた印 (`not_same_day`、無い扱いで出す) か `unrecorded_since_go_live` (その分だけ外す) だけ
+    pub fn judges_without_records(&self) -> bool {
+        let mut strict = self.clone();
+        strict.rule.conditions.retain(|c| {
+            !matches!(
+                c,
+                Condition::NotSameDay { .. } | Condition::UnrecordedSinceGoLive { .. }
+            )
+        });
+        !strict.uses_records()
+    }
+
+    /// 記録を読めない間は出さないステージ (`unrecorded_since_go_live` の `stage_ids`)
+    pub fn stages_needing_records(&self) -> Vec<&str> {
+        self.rule
+            .conditions
+            .iter()
+            .filter_map(|c| match c {
+                Condition::UnrecordedSinceGoLive { stage_ids, .. } => Some(stage_ids),
+                _ => None,
+            })
+            .flatten()
+            .map(String::as_str)
+            .collect()
+    }
+
     /// 求人ごとの記録 (`record:prepublish_ok` など) を使うか
     pub fn uses_listing_records(&self) -> bool {
         self.uses_property(|p| {
@@ -1060,8 +1268,21 @@ impl ResolvedRule {
             || self.rule.start_fallback_property.as_deref().is_some_and(&r)
             || self.rule.conditions.iter().any(|c| {
                 c.property().is_some_and(&r)
-                    || matches!(c, Condition::SameAs { other, .. } if r(other))
+                    || matches!(c, Condition::SameAs { other, .. } | Condition::NotSameDay { other, .. } if r(other))
             })
+    }
+
+    /// 同じ会社の取引を調べる条件を使うか
+    pub fn uses_company_deals(&self) -> bool {
+        self.rule
+            .conditions
+            .iter()
+            .any(Condition::needs_company_deals)
+    }
+
+    /// 始まり・元の日を HubSpot の Search では絞れないか (今いるステージの取引を全部読む)
+    pub fn reads_whole_stage(&self) -> bool {
+        self.record_dated() || matches!(self.rule.date, Some(DateSource::NextAction { .. }))
     }
 
     /// 始まり・元の日が HR_HR 側の記録か (HubSpot の Search では日付で絞れない)

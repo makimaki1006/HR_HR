@@ -662,7 +662,7 @@ pub fn assemble(task: &FlowTask, input: &Inputs, settings: &Resolved) -> Vec<Flo
         warnings.push("担当の氏名が読めませんでした。".into());
     }
     if input.company.is_none() {
-        warnings.push("会社名が取引に結び付いていません。".into());
+        warnings.push("会社名が分かりません（取引に会社が付いていないか、2 社以上あって主の会社が決まっていません）。".into());
     }
     if input.contacts.is_empty() {
         warnings.push("宛先になるコンタクトのメールがありません。".into());
@@ -828,14 +828,25 @@ pub fn assemble(task: &FlowTask, input: &Inputs, settings: &Resolved) -> Vec<Flo
 // 読み取り（HubSpot。読むだけ）
 // ---------------------------------------------------------------------------
 
-/// 取引に結び付いた会社（1 件目）の名前。
+/// 取引の主の会社。1 社ならその会社、2 社以上なら「主」の印 (`deal_to_company`) がある会社。
+/// 決められなければ None (別の会社の名前を、お客様に送る文に入れない)
+pub(super) fn main_company(refs: &[AssociationRef]) -> Option<&AssociationRef> {
+    let first = refs.first()?;
+    if refs.iter().all(|r| r.id == first.id) {
+        return Some(first);
+    }
+    refs.iter()
+        .find(|r| r.type_names.iter().any(|t| t == "deal_to_company"))
+}
+
+/// 取引の主の会社の名前。
 pub(super) async fn first_company(
     hubspot: &HubSpotClient,
     assoc: &BTreeMap<String, (Vec<AssociationRef>, bool)>,
 ) -> Result<Option<String>, DraftError> {
     let Some(id) = assoc
         .get("companies")
-        .and_then(|(refs, _)| refs.first())
+        .and_then(|(refs, _)| main_company(refs))
         .map(|r| r.id.clone())
     else {
         return Ok(None);

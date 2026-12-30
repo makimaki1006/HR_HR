@@ -13,6 +13,7 @@ use crate::handlers::cs_dashboard as cs;
 use chrono::{Days, NaiveDate};
 use ts_rs::TS;
 pub(crate) mod applied;
+pub(crate) mod flow_feed;
 pub(crate) mod mtg_reminder;
 pub(crate) mod occupation;
 pub(crate) mod proactive;
