@@ -26,6 +26,10 @@ struct ApplicantReportRow {
     /// 報告の記録が無い応募の数。報告が要るかを担当が決める応募（`screened`）は入れない。
     #[ts(type = "number")]
     unreported: usize,
+    /// 記録が無い応募（応募の番号と日）。画面には返さない（流れの見張り役が使う）。
+    #[serde(skip)]
+    #[ts(skip)]
+    missing: Vec<(String, NaiveDate)>,
     /// 記録が無い応募のうち、最も古い応募の日。
     unreported_since: Option<String>,
     /// その応募の日から今日までの日数。
@@ -278,11 +282,17 @@ fn build(
             let count = |e: Evidence| results.iter().filter(|x| **x == e).count();
             // 古いメールしか無い間は、記録が無いと言い切らない。
             let current = mail.is_some_and(|(_, current)| current);
-            let missing: Vec<NaiveDate> = results
+            let missing: Vec<(String, NaiveDate)> = results
                 .iter()
-                .zip(&known)
+                .zip(
+                    g.apps
+                        .iter()
+                        .zip(&people)
+                        .filter(|(_, who)| who.is_some())
+                        .map(|(app, _)| app),
+                )
                 .filter(|(e, _)| **e == Evidence::None)
-                .map(|(_, (day, _))| *day)
+                .map(|(_, (day, app))| (app.clone(), *day))
                 .collect();
             let unread = match mail {
                 None => 0,
@@ -343,7 +353,11 @@ fn build(
             // 知らせのメールか、記録ありの根拠にしたメールのうち、新しいほう。
             let last = last_report(&found).max(basis.keys().next_back().copied());
             // 並べ替え用: 記録が無い応募の、待たせている日数の合計。
-            let waited: i64 = waiting.iter().map(|d| (today - *d).num_days() + 1).sum();
+            let waited: i64 = waiting
+                .iter()
+                .map(|(_, d)| (today - *d).num_days() + 1)
+                .sum();
+            let since = waiting.iter().map(|(_, d)| *d).min();
             let sheet_url = g.sheet.as_ref().and_then(|(_, url)| web_url(url));
             let row = ApplicantReportRow {
                 deal_name: deal.record.value("dealname").map(str::to_owned),
@@ -356,8 +370,9 @@ fn build(
                 applications: g.apps.len(),
                 latest_application: latest.to_string(),
                 unreported: waiting.len(),
-                unreported_since: waiting.iter().min().map(ToString::to_string),
-                unreported_days: waiting.iter().min().map(|d| (today - *d).num_days()),
+                unreported_since: since.map(|d| d.to_string()),
+                unreported_days: since.map(|d| (today - d).num_days()),
+                missing: waiting,
                 screened,
                 by_stage: count(Evidence::Stage),
                 report,
@@ -402,6 +417,101 @@ fn build(
             .then_with(|| a.deal_id.cmp(&b.deal_id))
     });
     (rows.into_iter().map(|(_, row)| row).collect(), ended)
+}
+
+/// 報告の記録が見つからない応募がある案件（流れの見張り役に渡す。応募者の名前・メールの件名は入れない）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct UnreportedDeal {
+    pub deal_id: String,
+    pub deal_name: String,
+    pub pipeline: String,
+    pub stage: String,
+    /// コンサル担当・取引の担当（HubSpot の担当者の番号）。
+    pub consultant: String,
+    pub owner: String,
+    /// 記録が見つからない応募（番号と応募の日。古い順）。
+    pub missing: Vec<(String, NaiveDate)>,
+    /// 知らせのメールはあるが、この応募のことか決めきれない応募の数。
+    pub uncertain: usize,
+    /// ペルソナ外など、報告が要るかを担当が決める応募の数。
+    pub screened: usize,
+    pub sheet_url: Option<String>,
+    pub sheet_from_other_deal: bool,
+}
+/// 報告の記録を確かめられなかった理由。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReportsUnread {
+    /// 案件管理の読み取りがまだ無い（鍵が無い・起動の途中）。
+    NoService,
+    /// 応募の集計がまだ無い。
+    Applications,
+    /// いまのメールまで読めていない。
+    Mails,
+}
+/// 画面の「記録が無い応募がある」（`unreported`）の行だけ。担当のメールが HubSpot に 1 通も無い案件
+/// （`no_log`）は確かめられないので入れない。
+fn unreported_deals(snapshot: &Snapshot, today: NaiveDate, store: &Store) -> Vec<UnreportedDeal> {
+    let all = OwnerQuery {
+        owner_field: None,
+        owner: Some("all".into()),
+    };
+    let (rows, _) = build(snapshot, &all, "", today, Some((store, true)), None);
+    rows.into_iter()
+        .filter(|r| r.report == "unreported")
+        .filter_map(|r| {
+            let deal = snapshot.deals.get(&r.deal_id)?;
+            let get = |k: &str| deal.record.value(k).unwrap_or("").to_owned();
+            let mut missing = r.missing;
+            missing.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+            Some(UnreportedDeal {
+                deal_name: r.deal_name.unwrap_or_default(),
+                pipeline: get("pipeline"),
+                stage: get("dealstage"),
+                consultant: deal.assignment.consultant.clone().unwrap_or_default(),
+                owner: deal.assignment.hubspot_owner_id.clone().unwrap_or_default(),
+                missing,
+                uncertain: r.uncertain,
+                screened: r.screened,
+                sheet_url: r.sheet_url,
+                sheet_from_other_deal: r.sheet_from_other_deal,
+                deal_id: r.deal_id,
+            })
+        })
+        .collect()
+}
+/// 画面と同じ計算で、報告の記録が見つからない応募がある案件を返す（読み取りだけ）。
+/// 手元のメールが古ければ、読み直しが終わるまで `wait` まで待つ。終わらなければ「無い」とは言わずに断る。
+pub(crate) async fn unreported(
+    internal: Vec<String>,
+    wait: Duration,
+) -> Result<Vec<UnreportedDeal>, ReportsUnread> {
+    let service = super::deal_access::service().ok_or(ReportsUnread::NoService)?;
+    let until = Instant::now() + wait;
+    loop {
+        let view = owner_todo::work_view(service).await;
+        let snapshot = view
+            .snapshot
+            .filter(|s| s.complete && !view.partial)
+            .ok_or(ReportsUnread::Applications)?;
+        let today = owner_todo::today(chrono::Utc::now());
+        let ids = recent(&snapshot, today)
+            .into_keys()
+            .map(str::to_owned)
+            .collect();
+        let mut found = None;
+        service
+            .report_mails
+            .view(&service.hs, ids, internal.clone(), |store, status| {
+                if status == Status::Ready {
+                    found = Some(unreported_deals(&snapshot, today, store));
+                }
+            });
+        match found {
+            Some(rows) => return Ok(rows),
+            None if Instant::now() >= until => return Err(ReportsUnread::Mails),
+            None => tokio::time::sleep(Duration::from_secs(2)).await,
+        }
+    }
 }
 
 pub(super) async fn read(
@@ -647,6 +757,44 @@ mod tests {
         assert_eq!((row.report, row.unreported), ("no_log", 1));
         m.log_for_test("77");
         assert_eq!(run(&s, Some(&m), None)[0].report, "unreported");
+    }
+
+    /// 流れの見張り役に渡す分は、画面の「記録が無い応募」の行・件数と同じで、応募者の名前を含まない。
+    #[test]
+    fn the_flow_gets_the_same_applications_as_the_screen() {
+        let mut s = Snapshot::default();
+        let apps = [
+            ("b", "2026-12-21"),
+            ("a", "2026-12-20"),
+            ("told", "2026-12-19"),
+            ("new", "2026-12-22"),
+        ];
+        add(&mut s, "1", LIVE, "2026-10-01", SHEET, &apps);
+        add(&mut s, "2", LIVE, "2026-10-01", "", &[("c", "2026-12-20")]);
+        s.deals.get_mut("2").unwrap().assignment.consultant = Some("77".into());
+        let people = [
+            ["a", "2026-12-20T10:00:00+09:00", "架空 一郎", "応募受付"],
+            ["b", "2026-12-21T10:00:00+09:00", "合成 花子", "応募受付"],
+            ["told", "2026-12-19T10:00:00+09:00", "見本 次郎", "応募受付"],
+            ["c", "2026-12-20T10:00:00+09:00", "例示 三郎", "応募受付"],
+        ];
+        let news = ["1", "2026-12-19T11:00:00+09:00", NEWS, ""];
+        let m = store(&people, &[news]);
+        let got = unreported_deals(&s, day("2026-12-22"), &m);
+        // 担当のメールが 1 通も無い 2 は、確かめられないので入れない
+        assert_eq!(got.len(), 1);
+        let screen = run(&s, Some(&m), None);
+        let row = screen.iter().find(|r| r.deal_id == "1").unwrap();
+        assert_eq!(got[0].missing.len(), row.unreported);
+        assert_eq!(
+            got[0].missing,
+            [
+                ("a".to_owned(), day("2026-12-20")),
+                ("b".to_owned(), day("2026-12-21"))
+            ]
+        );
+        assert_eq!(got[0].sheet_url.as_deref(), Some(SHEET));
+        assert!(!format!("{got:?}").contains("架空 一郎"));
     }
 
     #[test]

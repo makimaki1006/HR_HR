@@ -70,6 +70,7 @@ pub mod sample;
 // 2-9 掲載の状態
 
 // 2-10 応募者の報告
+pub mod applicant_report;
 
 // 2-11 定期の報告書
 
@@ -126,7 +127,7 @@ static ALL: &[&dyn Drafter] = &[
     // 2-9 掲載の状態
 
     // 2-10 応募者の報告
-
+    &applicant_report::DRAFTER,
     // 2-11 定期の報告書
 
     // 2-12 継続の提案

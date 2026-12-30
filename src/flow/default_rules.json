@@ -618,6 +618,26 @@
    "app_url": "/app/crm?crmMode=applicants&applicant={id}"
   },
   {
+   "id": "J21b",
+   "note": "R11 の続き。応募の日から 1 営業日。案件管理の「応募の報告」と同じ計算 (直近 7 日の応募) を使う。仮",
+   "label": "応募の報告",
+   "step_from": "応募が来た",
+   "action": "応募を顧客に知らせたか確かめ、まだなら知らせる",
+   "kind": "in_stage",
+   "source": "applicant_reports",
+   "start_property": "unreported_since",
+   "show_after_business_days": 1,
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "owner_property": "consultant"
+    }
+   ],
+   "app_url": "/app/job-copy?deal={id}"
+  },
+  {
    "id": "J22",
    "note": "R27（仮）。今のステージ（求人出稿完了・継続_定期実施前（早巻き）・定期 1〜11）に入った日 + 35 日",
    "label": "定期 MTG",

@@ -19,7 +19,8 @@ use super::detect::{detect, jst, sort_tasks, BusinessCalendar, DetectCtx, FlowRe
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
 use super::rules::{
-    parse_confirmed_roles, resolve, Aggregate, FlowConfig, Pipelines, ResolvedRule, RuleKind,
+    parse_confirmed_roles, resolve, Aggregate, FlowConfig, Pipelines, RecordSource, ResolvedRule,
+    RuleKind,
 };
 use super::{FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
@@ -45,6 +46,11 @@ pub const MARK_KEEP_DAYS: i64 = 180;
 const FIRST_DELAY: Duration = Duration::from_secs(90);
 /// 取引の担当が、これより前に読んだものなら担当とみなさない (前の担当に見せ続けないため。仮)
 const OWNER_MAX_AGE: Duration = Duration::from_secs(90 * 60);
+/// HR_HR の中の計算を読めないとき、前に受け取った分を出し続ける時間 (仮)。
+/// 過ぎたら出すのをやめる (古いメールの記録だけで「見つからない」と言い続けないため)
+const FED_KEEP: Duration = Duration::from_secs(60 * 60);
+/// 応募の報告の計算が、メールの読み直しを待つ上限 (仮)
+const REPORTS_WAIT: Duration = Duration::from_secs(45);
 /// 設定のキー
 pub const SETTINGS_KEY: &str = "config";
 /// 担当の対応表 (3-2) が確かめた役割を入れる鍵 (JSON: 役割名 → メール)
@@ -92,6 +98,9 @@ struct RuleRecords {
     truncated: bool,
     problems: Vec<String>,
 }
+
+/// HR_HR の中の計算から受け取った記録 (読めなければ、人に見せる理由)
+pub type Fed = Result<Vec<FlowRecord>, String>;
 
 type Owners = Arc<HashMap<String, OwnerInfo>>;
 /// 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻)
@@ -144,6 +153,8 @@ pub struct FlowState {
     settings: std::sync::Mutex<Option<(Instant, StoredSettings)>>,
     /// 周回が 2 つ同時に走らない
     cycle: Mutex<()>,
+    /// 次の周回で使う、HR_HR の中の計算から受け取った記録 ([`FlowState::feed`])
+    fed: std::sync::Mutex<HashMap<RecordSource, Fed>>,
     /// 「済み」の印を監査 DB から読めた (読めるまで周回ごとに読み直す)
     marks_loaded: std::sync::atomic::AtomicBool,
 }
@@ -158,7 +169,23 @@ impl FlowState {
             done: std::sync::RwLock::new(HashSet::new()),
             settings: std::sync::Mutex::new(None),
             cycle: Mutex::new(()),
+            fed: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 次の周回で使う記録を渡す (HubSpot の Search で読まない決まりの分)
+    pub fn feed(&self, source: RecordSource, fed: Fed) {
+        if let Ok(mut m) = self.fed.lock() {
+            m.insert(source, fed);
+        }
+    }
+
+    /// 今の決まりの表に、この計算を使う決まりがあるか
+    pub async fn uses(&self, source: RecordSource, audit: Option<&AuditDb>) -> bool {
+        Self::effective(&self.settings(audit).await)
+            .rules
+            .iter()
+            .any(|r| r.enabled && r.source == Some(source))
     }
 
     /// プロセスに 1 つの状態 (`FLOW_ENABLED` は最初に読んだ値)
@@ -454,7 +481,9 @@ impl FlowState {
         // 決まりごとに読み直す
         if let Some(p) = &pipelines {
             for rule in rules.iter().filter(|r| {
-                r.rule.kind != RuleKind::Calendar && r.rule.aggregate != Some(Aggregate::Owner)
+                r.rule.kind != RuleKind::Calendar
+                    && r.rule.aggregate != Some(Aggregate::Owner)
+                    && r.rule.source.is_none()
             }) {
                 let every = rule
                     .rule
@@ -550,6 +579,48 @@ impl FlowState {
                     }
                 }
                 stats.add(s);
+            }
+        }
+
+        // HR_HR の中の計算から受け取る決まり。読めなかった周回は、前に受け取った分を FED_KEEP まで使う
+        let mut fed = self
+            .fed
+            .lock()
+            .map(|mut m| std::mem::take(&mut *m))
+            .unwrap_or_default();
+        for rule in &rules {
+            let Some(source) = rule.rule.source else {
+                continue;
+            };
+            match fed.remove(&source) {
+                Some(Ok(records)) => {
+                    inner.records.insert(
+                        rule.rule.id.clone(),
+                        RuleRecords {
+                            at: now,
+                            records: Arc::new(records),
+                            truncated: false,
+                            problems: Vec::new(),
+                        },
+                    );
+                }
+                other => {
+                    let why = match other {
+                        Some(Err(why)) => why,
+                        _ => "まだ確かめていません".to_string(),
+                    };
+                    let old = inner.records.get(&rule.rule.id).map(|r| r.at);
+                    if old.is_some_and(|at| age(now, at) >= FED_KEEP) {
+                        inner.records.remove(&rule.rule.id);
+                    }
+                    let after = match inner.records.get(&rule.rule.id) {
+                        Some(r) => {
+                            format!("{}に確かめた結果を出しています", r.at.format("%m/%d %H:%M"))
+                        }
+                        None => "この決まりのやることは出していません".to_string(),
+                    };
+                    problems.push(format!("「{}」: {why}（{after}）", rule.rule.label));
+                }
             }
         }
 
@@ -814,7 +885,8 @@ impl FlowState {
             && inner.owners.is_some()
             && rules
                 .iter()
-                .filter(|r| r.rule.kind != RuleKind::Calendar)
+                // HR_HR の中の計算を待つ決まりは、読めない理由を problems に出すので待たない
+                .filter(|r| r.rule.kind != RuleKind::Calendar && r.rule.source.is_none())
                 .all(|r| inner.records.contains_key(&r.rule.id));
         inner.ever_complete |= complete;
         let ever_complete = inner.ever_complete;
@@ -886,6 +958,7 @@ pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
     if rule.rule.kind == RuleKind::Calendar
         || rule.rule.aggregate == Some(Aggregate::ImportName)
         || rule.uses_records()
+        || rule.rule.source.is_some()
     {
         return false;
     }
@@ -996,6 +1069,12 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
             let now = chrono::Utc::now().with_timezone(&jst());
             let stats = {
                 let _task = crate::mem_watch::task("flow.cycle");
+                let source = RecordSource::ApplicantReports;
+                if flow.uses(source, state.audit.as_ref()).await {
+                    let domains = state.config.allowed_domains.clone();
+                    let got = super::drafts::applicant_report::read(domains, REPORTS_WAIT).await;
+                    flow.feed(source, got);
+                }
                 flow.run_cycle(&client, state.audit.as_ref(), now, &portal)
                     .await
             };

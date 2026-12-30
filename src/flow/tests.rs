@@ -258,7 +258,7 @@ fn entered(stage: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn 既定の決まりの表は形の検査を通り21行ある() {
+fn 既定の決まりの表は形の検査を通り22行ある() {
     let cfg = FlowConfig::default_rules();
     cfg.validate().unwrap();
     let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
@@ -266,7 +266,7 @@ fn 既定の決まりの表は形の検査を通り21行ある() {
         ids,
         [
             "J01", "J03", "J04", "J06", "J07", "J08", "J09", "J10", "J11", "J15", "J15b", "J16",
-            "J17", "J18", "J19", "J20", "J21", "J22", "J23", "J24", "J25"
+            "J17", "J18", "J19", "J20", "J21", "J21b", "J22", "J23", "J24", "J25"
         ]
     );
     // 役割は空 (誰が SV かを推測で埋めない)、fallback も空 (社員のアドレスを公開リポジトリに書かない)
@@ -283,7 +283,7 @@ fn 既定の決まりの表は形の検査を通り21行ある() {
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 21);
+    assert_eq!(rules.len(), 22);
     assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
@@ -301,7 +301,7 @@ fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに�
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 20);
+    assert_eq!(rules.len(), 21);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
     // 番号 (J16) は出さず、やることの名前で書く

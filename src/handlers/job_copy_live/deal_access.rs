@@ -40,6 +40,11 @@ pub(super) fn register(service: &Arc<JobReadService>) {
     let _ = SERVICE.set(service.clone());
 }
 
+/// 登録した案件管理の読み取り。
+pub(super) fn service() -> Option<&'static Arc<JobReadService>> {
+    SERVICE.get()
+}
+
 /// 担当の情報（担当者と取引のコンサル担当）を持つ案件管理の読み取りを渡して判定する。
 pub(crate) async fn deal_access_with(
     state: &AppState,
