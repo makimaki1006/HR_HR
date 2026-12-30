@@ -203,3 +203,96 @@ async fn 返らなかった求人を黙って消さない() {
         assert!(!shown.contains("求人票が無い"), "{shown}");
     }
 }
+
+/// HRハッカーの本文の仕事内容・AirWork の本文の仕事内容に `text` を入れたときの指摘
+fn issues(text: &str) -> [String; 2] {
+    [
+        (HRH_BODY, "案件名：架空の職種"),
+        (AIR_BODY, "職種：架空の職種"),
+    ]
+    .map(|(key, head)| {
+        made(&[(key, &format!("{head}\n仕事内容：{text}"))])
+            .body_text
+            .unwrap()
+    })
+}
+
+#[test]
+fn 飾り線は言い回しの繰り返しに数えない() {
+    for line in [
+        "____________________",
+        "――――――――――――――――",
+        "ーーーーーーーーーーーーーーー",
+        "■□■□■□■□■□■□■□■□",
+        "＊ ＊ ＊ ＊ ＊ ＊ ＊ ＊ ＊ ＊",
+    ] {
+        let text = format!("{line}\n架空の部品を箱に入れます\n{line}\n____________________仕分け____________________\n{line}\n倉庫の中の作業です");
+        for body in issues(&text) {
+            assert!(!body.contains("繰り返し"), "{line}: {body}");
+        }
+        // 線をはさんでも、本当の繰り返しは見つける
+        let text = format!("架空の部品を箱に入れます\n{line}\n架空の部品を箱に入れます");
+        for body in issues(&text) {
+            assert!(
+                body.contains("同じ言い回しの繰り返し: 「架空の部品を箱に入れます」"),
+                "{line}: {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn 定年と再雇用の説明は年齢の制限としない() {
+    let flagged = |b: &str| b.contains("年齢・性別") || b.contains("使えない言葉");
+    for ok in [
+        "定年60歳、再雇用制度あり（65歳まで）",
+        "・再雇用制度（上限70歳まで）",
+        "60歳定年制",
+    ] {
+        for body in issues(&format!("架空の部品を運びます\n{ok}")) {
+            assert!(!flagged(&body), "{ok}: {body}");
+        }
+    }
+    // 同じ行・ほかの行の本当の年齢の制限は、今までどおり出す
+    for (ng, age) in [
+        ("35歳まで", "35歳"),
+        ("定年60歳／35歳まで", "35歳"),
+        (
+            "定年60歳、再雇用制度あり（65歳まで）\n20代の方を募集",
+            "20代",
+        ),
+        ("再雇用制度あり。40歳以下", "40歳"),
+    ] {
+        for body in issues(&format!("架空の部品を運びます\n{ng}")) {
+            assert!(
+                body.contains(&format!("年齢・性別の条件: {age}")),
+                "{ng}: {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn 応募できる人を絞る書き方は指摘に出す() {
+    for (text, want) in [
+        ("主婦（夫）限定のお仕事です", "応募できる人を絞る"),
+        ("学生不可", "応募できる人を絞る"),
+        ("日本人の方のみ", "国籍で限る"),
+        ("男子のみ", "性別で限る"),
+        ("シニア限定の仕事です", "シニア"),
+        ("定年あり 35歳まで", "年齢・性別の条件: 35歳"),
+        ("再雇用あり 40歳まで", "年齢・性別の条件: 40歳"),
+        ("家族手当：35歳まで", "年齢・性別の条件: 35歳"),
+    ] {
+        for body in issues(&format!("架空の部品を運びます\n{text}")) {
+            assert!(body.contains(want), "{text}: {body}");
+        }
+    }
+    for body in issues("架空の部品を運びます\n主婦（夫）歓迎\n住宅手当（独身者のみ）")
+    {
+        assert!(
+            !body.contains("絞る") && !body.contains("使えない言葉"),
+            "{body}"
+        );
+    }
+}
