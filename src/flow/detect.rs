@@ -360,7 +360,7 @@ fn start_of(rule: &ResolvedRule, r: &FlowRecord, ctx: &DetectCtx) -> Option<Date
 }
 
 /// 日付の元を読む (始まりの日時・`date_offset` の元の日は全部ここを通る)。
-/// 日付の元を増やすとき (HR_HR 側の記録など) は [`DateSource`] に足してここだけを直す
+/// HR_HR 側の記録 (`record:first_mtg_date` など) は、周回が項目と同じ形で値に混ぜる ([`super::records::attach`])
 pub fn read_date(src: &DateSource, r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
     match src {
         DateSource::Property { property } => r.prop(property).and_then(parse_hubspot_time),

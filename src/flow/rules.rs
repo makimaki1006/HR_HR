@@ -464,6 +464,13 @@ impl Rule {
                 }
             }
         }
+        if props.iter().any(|x| super::records::is_record_property(x))
+            && (self.object != ObjectKind::Deal || self.stages.is_empty())
+        {
+            e.push(p(
+                "record: の記録を使う決まりは、取引で、ステージを書いてください".into(),
+            ));
+        }
         for x in props {
             if !valid_property(x) {
                 e.push(p(format!(
@@ -592,6 +599,10 @@ pub(crate) fn parse_weekday(s: &str) -> Option<chrono::Weekday> {
 }
 
 fn valid_property(s: &str) -> bool {
+    // HR_HR 側の記録 (`record:first_mtg_date` など) は、決まった種類だけ
+    if let Some(kind) = s.strip_prefix(super::records::PREFIX) {
+        return super::records::kind(kind).is_some();
+    }
     !s.is_empty()
         && s.len() <= 100
         && s.chars()
@@ -673,7 +684,25 @@ impl ResolvedRule {
             out.insert("hs_object_source".into());
             out.insert("hs_object_source_detail_1".into());
         }
+        out.retain(|p| !super::records::is_record_property(p));
         out.into_iter().collect()
+    }
+
+    /// HR_HR 側の記録 (`record:...`) を日付の元か条件に使うか
+    pub fn uses_records(&self) -> bool {
+        let r = |p: &str| super::records::is_record_property(p);
+        self.record_dated()
+            || self.rule.start_fallback_property.as_deref().is_some_and(r)
+            || self.rule.conditions.iter().any(|c| {
+                c.property().is_some_and(r)
+                    || matches!(c, Condition::SameAs { other, .. } if r(other))
+            })
+    }
+
+    /// 始まり・元の日が HR_HR 側の記録か (HubSpot の Search では日付で絞れない)
+    pub fn record_dated(&self) -> bool {
+        matches!(self.rule.date_source(), Some(DateSource::Property { property })
+            if super::records::is_record_property(&property))
     }
 }
 
