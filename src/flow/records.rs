@@ -74,6 +74,7 @@ const KINDS: &[RecordKind] = &[
         kind: ORDER_SENT,
         per_listing: false,
         check: is_date,
+        message: DATE_MESSAGE,
     },
 ];
 
