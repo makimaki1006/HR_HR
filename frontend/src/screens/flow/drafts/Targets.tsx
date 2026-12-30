@@ -7,10 +7,15 @@ function cell(value: string): string {
   return /^\d+$/.test(value) ? COUNT.format(Number(value)) : value;
 }
 
+/** 表の最後の列。画面では、狭い幅でも見えるように名前の下に出す（コピーする表では列のまま）。 */
+const CHECK = "確かめる所";
+
 export default function Targets(props: DraftViewProps) {
   return props.group.drafts.map((draft) => {
     const text = draft.body_text;
-    const [head = [], ...rows] = (text ?? "").split("\n").map((line) => line.split("\t"));
+    const [all = [], ...rows] = (text ?? "").split("\n").map((line) => line.split("\t"));
+    const check = all.indexOf(CHECK);
+    const head = all.filter((h) => h !== CHECK);
     return (
       <div key={draft.id}>
         <DraftCard {...props} draft={{ ...draft, body_text: null }} />
@@ -35,12 +40,23 @@ export default function Targets(props: DraftViewProps) {
                 <tbody>
                   {rows.map((row, i) => (
                     <tr key={`${String(i)}:${row[1] ?? ""}`}>
-                      {row.map((value, j) => (
+                      {row.slice(0, head.length).map((value, j) => (
                         <td
                           key={head[j]}
                           style={{ whiteSpace: "nowrap", ...(/^\d+$/.test(value) ? { textAlign: "right" } : {}) }}
                         >
                           {cell(value)}
+                          {j === 1 && check >= 0 && (row[check] ?? "") !== "" && (
+                            <div
+                              style={{
+                                width: "clamp(9em, 22vw, 26em)",
+                                whiteSpace: "normal",
+                                fontSize: "0.85em",
+                              }}
+                            >
+                              ▲ {row[check]}
+                            </div>
+                          )}
                         </td>
                       ))}
                     </tr>
