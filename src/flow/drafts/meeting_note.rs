@@ -144,7 +144,19 @@ pub struct NoteRead {
     pub memos: usize,
     /// HubSpot を読めなかった (「無い」とは別)
     pub failed: bool,
+    /// 使える日より前のメモしか無いときの、一番新しいメモの日 (中身は使っていない)
+    pub too_old: Option<NaiveDate>,
     pub warnings: Vec<String>,
+}
+
+/// どの商談メモを使うか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    Newest,
+    /// この日の商談のメモだけ
+    On(NaiveDate),
+    /// この日以降のメモだけ
+    Since(NaiveDate),
 }
 
 // ---------------------------------------------------------------------------
@@ -153,11 +165,20 @@ pub struct NoteRead {
 
 /// 取引の一番新しい商談メモを読む。**HubSpot が読めなくても失敗にしない** (「読めなかった」として返す)。
 pub async fn read(ctx: &DraftCtx, deal_id: &str) -> NoteRead {
-    read_of(ctx, deal_id, None).await
+    read_picked(ctx, deal_id, Pick::Newest).await
+}
+
+/// `since` 以降の一番新しい商談メモを読む。それより古いメモしか無ければ中身を使わず、`too_old` に日を入れる
+pub async fn read_since(ctx: &DraftCtx, deal_id: &str, since: NaiveDate) -> NoteRead {
+    read_picked(ctx, deal_id, Pick::Since(since)).await
 }
 
 /// `held` (商談日) があれば、その日の商談のメモだけを使う (前の商談のメモを今回の材料にしない)。
 pub async fn read_of(ctx: &DraftCtx, deal_id: &str, held: Option<NaiveDate>) -> NoteRead {
+    read_picked(ctx, deal_id, held.map_or(Pick::Newest, Pick::On)).await
+}
+
+async fn read_picked(ctx: &DraftCtx, deal_id: &str, pick: Pick) -> NoteRead {
     let mut out = NoteRead::default();
     let hs = match ctx.hubspot() {
         Ok(hs) => hs,
@@ -213,7 +234,23 @@ pub async fn read_of(ctx: &DraftCtx, deal_id: &str, held: Option<NaiveDate>) -> 
     }
     // 新しい順 (日時が読めないものは後ろ)
     memos.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.note_id.cmp(&a.note_id)));
-    if let Some(day) = held {
+    if let Pick::Since(since) = pick {
+        let newest = memos.iter().filter_map(|m| m.meeting_at).max();
+        memos.retain(|m| m.meeting_at.is_some_and(|d| d >= since));
+        if memos.is_empty() {
+            out.too_old = newest;
+            out.warnings.push(match newest {
+                Some(d) => format!(
+                    "{} 年 {} 月の商談メモしかありません（{since} より前のため、中身は使っていません）",
+                    d.year(),
+                    d.month()
+                ),
+                None => "商談日の分からないメモしかありません（中身は使っていません）".into(),
+            });
+            return out;
+        }
+    }
+    if let Pick::On(day) = pick {
         let newest = memos[0].meeting_at;
         memos.retain(|m| m.meeting_at == Some(day));
         if memos.is_empty() {
