@@ -1,13 +1,15 @@
 //! 2-4 BPO の取引を「商談実施処理」「商談未実施処理」へ移す案 (J09)。
 //!
-//! 商談の翌営業日に BPO のアポ日確定のまま残っている取引について、商談が実施されたかを証拠から読み、
-//! 移す先と根拠を示す。**証拠が 1 つも無いとき・証拠が食い違うときは「未実施」と決めつけない**。
-//! 「証拠が無い」「食い違う」として人に渡す (ステージは書かない)。
+//! 商談の翌営業日に BPO のアポ日確定のまま残っている取引について、商談が実施されたかを記録から読み、
+//! 移す先と根拠を示す。**証拠が無いときは「未実施」と決めつけない**。「証拠が無い」として人に渡す
+//! (ステージは書かない)。
 //!
-//! 実施の証拠 (どれか 1 つで「実施」。設定 `bpo_outcome_evidence` で変える):
-//! 1. 同じ取引に、商談の日の商談メモ (deal_note) がある
-//! 2. 同じ取引か同じ会社の取引が、商談の日以降に商談後のステージに入った
-//! 3. Zoom の録画が、商談メモの結び付けで取引に付いた
+//! 実施の証拠は、**この取引に付いた商談メモ (録画から作ったものを含む) だけ** (D63)。
+//! この取引が商談の日以降に商談後のステージへ入ったこと・同じ会社の別の取引の記録は「参考」として見せるだけで、
+//! 実施とは判定しない。別の取引は、商談予定日がこの取引と同じときだけ出す (予定日が空なら出さない)。
+//!
+//! 移すボタンを出すのは、「商談実施処理」の必須の項目がそろったときだけ (D62)。足りなければ、項目の名前と
+//! HubSpot の取引へのリンクを出す。押せるのは取引の担当か管理者だけ (CRM の書き込みの決まり)。
 //!
 //! 環境の変数: `FLOW_WRITE_STAGES` (`off` 既定 / `button`)。`auto` は開けない。
 //! 下書きは読むだけ。FS の取引のステージは動かさない。失注にしない。
@@ -15,17 +17,17 @@
 //! 2-0 の 2 段目（押すボタンの口）は、`would_write` を見て取引 1 件に 1 回だけ書く。
 //! 書く直前に今の値を読み直し、下書きの `from` と違っていたら書かない。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone};
-use serde_json::{json, Value};
 
-use super::settings::SettingSpec;
 use super::switch::Switch;
 use super::*;
+use crate::crm::stage_rules::property_label;
 use crate::flow::detect::{jst, parse_hubspot_time};
 use crate::flow::maekaku::{self, APPO_STAGE};
-use crate::hubspot::HubSpotClient;
+use crate::hubspot::deep_link::{hubspot_portal_id, record_url};
+use crate::hubspot::RecordType;
 
 pub static DRAFTER: BpoOutcome = BpoOutcome;
 
@@ -47,121 +49,6 @@ const AFTER_STAGES: [&str; 6] = [
 
 /// 同じ会社の取引を読む上限
 const MAX_COMPANY_DEALS: usize = 200;
-
-static EVIDENCE: SettingSpec = SettingSpec {
-    key: "bpo_outcome_evidence",
-    label: "実施の証拠（使う種類と必要な数）",
-    default: || json!({"note": true, "stage": true, "recording": true, "min": 1}),
-    check: check_evidence,
-};
-
-fn check_evidence(v: &Value) -> Result<(), String> {
-    let flag = |k: &str| v.get(k).and_then(Value::as_bool);
-    if flag("note").is_none() || flag("stage").is_none() || flag("recording").is_none() {
-        return Err("note・stage・recording は true か false にしてください".into());
-    }
-    match v.get("min").and_then(Value::as_u64) {
-        Some(n) if (1..=3).contains(&n) => Ok(()),
-        _ => Err("min は 1〜3 の整数にしてください".into()),
-    }
-}
-
-/// 実施の証拠の種類。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum EvidenceKind {
-    /// 商談の日の商談メモ
-    Note,
-    /// 商談の日以降に商談後のステージに入った
-    Stage,
-    /// 録画が商談メモの結び付けで取引に付いた
-    Recording,
-}
-
-impl EvidenceKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            EvidenceKind::Note => "商談メモ",
-            EvidenceKind::Stage => "商談後のステージ",
-            EvidenceKind::Recording => "録画の結び付け",
-        }
-    }
-}
-
-/// 証拠 1 つ。
-#[derive(Debug, Clone, PartialEq)]
-pub struct Evidence {
-    pub kind: EvidenceKind,
-    /// 人に見せる文
-    pub label: String,
-    /// 日 (YYYY-MM-DD)
-    pub at: Option<String>,
-    /// 引用 (メモの見出し)
-    pub quote: Option<String>,
-}
-
-/// どの証拠を使い、何種類そろえば「実施」とするか。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EvidenceRule {
-    pub note: bool,
-    pub stage: bool,
-    pub recording: bool,
-    /// 必要な種類数 (1〜3)
-    pub min: u32,
-}
-
-impl EvidenceRule {
-    pub fn from_value(v: &Value) -> Self {
-        let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
-        let min = v
-            .get("min")
-            .and_then(Value::as_u64)
-            .filter(|n| (1..=3).contains(n))
-            .unwrap_or(1) as u32;
-        Self {
-            note: flag("note"),
-            stage: flag("stage"),
-            recording: flag("recording"),
-            min,
-        }
-    }
-
-    fn uses(self, k: EvidenceKind) -> bool {
-        match k {
-            EvidenceKind::Note => self.note,
-            EvidenceKind::Stage => self.stage,
-            EvidenceKind::Recording => self.recording,
-        }
-    }
-}
-
-/// 証拠から決めたこと。
-#[derive(Debug, Clone, PartialEq)]
-pub enum Verdict {
-    /// 実施の証拠がそろった
-    Held { kinds: Vec<EvidenceKind> },
-    /// 証拠が無い (「未実施」とは決めつけない)
-    NoEvidence,
-    /// 証拠が食い違う
-    Conflict(Vec<String>),
-}
-
-/// 証拠と食い違いから決める (純粋)。食い違いが 1 つでもあれば、人に渡す
-pub fn verdict(evidences: &[Evidence], conflicts: &[String], rule: EvidenceRule) -> Verdict {
-    if !conflicts.is_empty() {
-        return Verdict::Conflict(conflicts.to_vec());
-    }
-    let kinds: BTreeSet<EvidenceKind> = evidences
-        .iter()
-        .map(|e| e.kind)
-        .filter(|k| rule.uses(*k))
-        .collect();
-    let kinds: Vec<EvidenceKind> = kinds.into_iter().collect();
-    if kinds.len() as u32 >= rule.min {
-        Verdict::Held { kinds }
-    } else {
-        Verdict::NoEvidence
-    }
-}
 
 /// 商談メモ (deal_note が取引に書くメモ)。
 #[derive(Debug, Clone, PartialEq)]
@@ -196,14 +83,19 @@ fn headline_at(headline: &str) -> Option<DateTime<FixedOffset>> {
     jst().from_local_datetime(&d.and_hms_opt(0, 0, 0)?).single()
 }
 
-/// メモ 1 件を商談メモとして読む。商談メモでなければ None
+/// メモ 1 件を商談メモとして読む。商談メモでなければ None。
+/// 人が商談の前に「商談日時 …」と書いたメモ (アポの引き継ぎなど) は、実施の証拠にならないので読まない
 pub fn parse_note(id: &str, body: &str, timestamp: Option<&str>) -> Option<DealNote> {
     let headline = headline_of(body)?;
+    let from_recording = body.contains("出所: Zoom録画");
+    if !from_recording && !headline.contains("Zoom主催") {
+        return None;
+    }
     let at = headline_at(&headline).or_else(|| timestamp.and_then(parse_hubspot_time));
     Some(DealNote {
         id: id.to_string(),
         at,
-        from_recording: body.contains("出所: Zoom録画"),
+        from_recording,
         headline: Some(headline),
     })
 }
@@ -225,6 +117,18 @@ fn entered_day(props: &BTreeMap<String, Option<String>>, stage: &str) -> Option<
         .map(|t| t.date_naive())
 }
 
+/// 商談の日以降に商談後のステージへ入った日 (一番早いもの)
+fn after_stage_day(
+    props: &BTreeMap<String, Option<String>>,
+    meeting: NaiveDate,
+) -> Option<NaiveDate> {
+    AFTER_STAGES
+        .iter()
+        .filter_map(|s| entered_day(props, s))
+        .filter(|d| *d >= meeting)
+        .min()
+}
+
 /// 名前からステージの ID と必須項目を引く (`stage_rules.json` が正本)
 fn stage_by_label(label: &str) -> Option<(String, Vec<String>)> {
     let rules = crate::crm::stage_rules::rules();
@@ -234,17 +138,12 @@ fn stage_by_label(label: &str) -> Option<(String, Vec<String>)> {
     Some((r.stage_id.clone(), rules.required(&r.stage_id)))
 }
 
-async fn association_ids(
-    hs: &HubSpotClient,
-    from: &str,
-    to: &str,
-    ids: &[String],
-) -> Result<BTreeMap<String, Vec<String>>, DraftError> {
-    Ok(hs
-        .batch_association_ids_complete(from, to, ids)
-        .await?
-        .into_iter()
-        .collect())
+/// 項目の内部名の並びを、画面に出す名前にする
+fn labels(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|n| format!("「{}」", property_label(n).unwrap_or(n)))
+        .collect()
 }
 
 fn field(
@@ -272,10 +171,6 @@ impl Drafter for BpoOutcome {
 
     fn junctions(&self) -> &'static [&'static str] {
         &["J09"]
-    }
-
-    fn settings(&self) -> Vec<&'static SettingSpec> {
-        vec![&EVIDENCE]
     }
 
     fn build<'a>(
@@ -309,20 +204,22 @@ impl Drafter for BpoOutcome {
             prop_names.dedup();
             let prop_refs: Vec<&str> = prop_names.iter().map(String::as_str).collect();
 
+            let ids = std::slice::from_ref(&task.object_id);
             let deal = hs.get_object("deals", &task.object_id, &prop_refs).await?;
             let props = &deal.properties;
             let mut warnings = Vec::new();
-            let mut conflicts: Vec<String> = Vec::new();
-            let mut evidences: Vec<Evidence> = Vec::new();
+            // 実施の証拠と、参考 (判定には使わない)
+            let mut evidences: Vec<FlowDraftSource> = Vec::new();
+            let mut hints: Vec<FlowDraftSource> = Vec::new();
 
             if text_of(props, "dealstage") != APPO_STAGE {
                 return Ok(vec![FlowDraft {
                     id: "stage".into(),
                     kind: FlowDraftKind::StageMove,
                     title: "対象外の取引".into(),
-                    warnings: vec![format!(
-                        "この取引は BPO のアポ日確定（{APPO_STAGE}）ではありません。ステージは書きません"
-                    )],
+                    warnings: vec![
+                        "この取引は BPO のアポ日確定にありません。ステージは書きません".to_string(),
+                    ],
                     ..Default::default()
                 }]);
             }
@@ -334,19 +231,19 @@ impl Drafter for BpoOutcome {
                     kind: FlowDraftKind::StageMove,
                     title: "証拠が無い（人が確かめる）".into(),
                     warnings: vec![
-                        "商談予定日が読めません（scheduled_business_meeting_date・bpo_23）。実施・未実施は決めません"
+                        "商談予定日が読めません。HubSpot の取引の商談予定日を確かめてください。実施・未実施は決めません"
                             .to_string(),
                     ],
                     ..Default::default()
                 }]);
             };
 
-            // ---- 証拠 1・3: 商談メモと録画の結び付け ----
-            let note_ids =
-                association_ids(hs, "deals", "notes", std::slice::from_ref(&task.object_id))
-                    .await?
-                    .remove(&task.object_id)
-                    .unwrap_or_default();
+            // ---- 証拠: この取引に付いた商談メモ (録画から作ったものを含む) ----
+            let note_ids = hs
+                .batch_association_ids_complete("deals", "notes", ids)
+                .await?
+                .remove(&task.object_id)
+                .unwrap_or_default();
             if !note_ids.is_empty() {
                 let notes = hs
                     .batch_read("notes", &note_ids, &["hs_note_body", "hs_timestamp"])
@@ -361,275 +258,198 @@ impl Drafter for BpoOutcome {
                         continue;
                     };
                     let Some(day) = note.at.map(|t| t.date_naive()) else {
-                        warnings.push(format!(
-                            "メモ {} は商談日時が読めないため、証拠にしていません",
-                            note.id
-                        ));
+                        warnings.push(
+                            "商談日時が読めない商談メモが 1 件あります。証拠にしていません"
+                                .to_string(),
+                        );
                         continue;
                     };
                     if day != meeting {
                         warnings.push(format!(
-                            "同じ取引に別の日（{day}）の商談メモがあります。この商談の証拠にはしていません"
+                            "この取引に別の日（{day}）の商談メモがあります。商談が別の日に動いたかを確かめてください。この商談の証拠にはしていません"
                         ));
                         continue;
                     }
-                    let at = Some(day.format("%Y-%m-%d").to_string());
-                    evidences.push(Evidence {
-                        kind: EvidenceKind::Note,
-                        label: format!("同じ取引に商談の日（{day}）の商談メモがあります"),
-                        at: at.clone(),
-                        quote: note.headline.clone(),
+                    evidences.push(FlowDraftSource {
+                        label: if note.from_recording {
+                            format!("この取引に付いた、商談の日（{day}）の録画と商談メモ")
+                        } else {
+                            format!("この取引に付いた、商談の日（{day}）の商談メモ")
+                        },
+                        quote: note.headline,
+                        at: Some(day.to_string()),
+                        ..Default::default()
                     });
-                    if note.from_recording {
-                        evidences.push(Evidence {
-                            kind: EvidenceKind::Recording,
-                            label: format!(
-                                "Zoom の録画が、商談メモの結び付けで取引に付いています（{day}）"
-                            ),
-                            at,
-                            quote: note.headline,
-                        });
-                    }
                 }
             }
 
-            // ---- 証拠 2: 商談後のステージ (この取引) ----
-            for s in AFTER_STAGES {
-                let Some(day) = entered_day(props, s) else {
-                    continue;
-                };
-                if day >= meeting {
-                    evidences.push(Evidence {
-                        kind: EvidenceKind::Stage,
-                        label: format!(
-                            "この取引が商談の日以降（{day}）に商談後のステージへ入りました"
-                        ),
-                        at: Some(day.format("%Y-%m-%d").to_string()),
-                        quote: None,
-                    });
-                } else {
-                    conflicts.push(format!(
-                        "この取引は、この商談日より前（{day}）に商談後のステージへ入ったことがあります。別の日の商談の記録かもしれないので確かめてください"
-                    ));
-                }
+            // ---- 参考 1: この取引の商談後のステージ ----
+            if let Some(day) = after_stage_day(props, meeting) {
+                hints.push(FlowDraftSource {
+                    label: format!(
+                        "参考：この取引は、商談の日以降（{day}）に商談後のステージへ入っています"
+                    ),
+                    at: Some(day.to_string()),
+                    ..Default::default()
+                });
             }
 
-            // ---- 証拠 2: 同じ会社の取引 ----
-            let company_ids = association_ids(
-                hs,
-                "deals",
-                "companies",
-                std::slice::from_ref(&task.object_id),
-            )
-            .await?
-            .remove(&task.object_id)
-            .unwrap_or_default();
+            // ---- 参考 2: 同じ会社の、商談予定日が同じ別の取引 ----
+            let company_ids = hs
+                .batch_association_ids_complete("deals", "companies", ids)
+                .await?
+                .remove(&task.object_id)
+                .unwrap_or_default();
             if !company_ids.is_empty() {
-                let mut other_ids: BTreeSet<String> =
-                    association_ids(hs, "companies", "deals", &company_ids)
-                        .await?
-                        .into_values()
-                        .flatten()
-                        .filter(|id| id != &task.object_id)
-                        .collect();
-                if other_ids.len() > MAX_COMPANY_DEALS {
+                let mut others: Vec<String> = hs
+                    .batch_association_ids_complete("companies", "deals", &company_ids)
+                    .await?
+                    .into_values()
+                    .flatten()
+                    .filter(|id| id != &task.object_id)
+                    .collect();
+                others.sort();
+                others.dedup();
+                if others.len() > MAX_COMPANY_DEALS {
                     warnings.push(format!(
-                        "同じ会社の取引が {} 件あるため、先頭 {MAX_COMPANY_DEALS} 件だけを見ました",
-                        other_ids.len()
+                        "同じ会社の取引が {} 件あるため、{MAX_COMPANY_DEALS} 件だけを見ました",
+                        others.len()
                     ));
-                    other_ids = other_ids.into_iter().take(MAX_COMPANY_DEALS).collect();
+                    others.truncate(MAX_COMPANY_DEALS);
                 }
-                if !other_ids.is_empty() {
-                    let other_id_vec: Vec<String> = other_ids.into_iter().collect();
-                    let others = hs.batch_read("deals", &other_id_vec, &prop_refs).await?;
-                    for r in &others {
-                        let other_meeting = maekaku::meeting_date(&r.properties);
-                        let same_day = other_meeting.is_none() || other_meeting == Some(meeting);
-                        for s in AFTER_STAGES {
-                            let Some(day) = entered_day(&r.properties, s) else {
-                                continue;
-                            };
-                            if day < meeting {
-                                warnings.push(format!(
-                                    "同じ会社の別の取引（{}）は、この商談日より前（{day}）に商談後のステージへ入っています",
-                                    r.id
-                                ));
-                                continue;
-                            }
-                            if same_day {
-                                evidences.push(Evidence {
-                                    kind: EvidenceKind::Stage,
-                                    label: format!(
-                                        "同じ会社の別の取引（{}）が商談の日以降（{day}）に商談後のステージへ入りました",
-                                        r.id
-                                    ),
-                                    at: Some(day.format("%Y-%m-%d").to_string()),
-                                    quote: None,
-                                });
-                            } else {
-                                conflicts.push(format!(
-                                    "同じ会社の別の取引（{}）は商談日が {} で、この取引（{meeting}）とは別の日に {day} に商談後のステージへ入っています。どちらの商談の記録か確かめてください",
-                                    r.id,
-                                    other_meeting
-                                        .map(|d| d.format("%Y-%m-%d").to_string())
-                                        .unwrap_or_else(|| "?".into())
-                                ));
-                            }
-                        }
+                for r in &hs.batch_read("deals", &others, &prop_refs).await? {
+                    if maekaku::meeting_date(&r.properties) != Some(meeting) {
+                        continue;
                     }
+                    let Some(day) = after_stage_day(&r.properties, meeting) else {
+                        continue;
+                    };
+                    hints.push(FlowDraftSource {
+                        label: format!(
+                            "参考：同じ会社の、商談予定日が同じ別の取引「{}」が、{day} に商談後のステージへ入っています",
+                            text_of(&r.properties, "dealname")
+                        ),
+                        url: Some(record_url(&hubspot_portal_id(), RecordType::Deal, &r.id)),
+                        at: Some(day.to_string()),
+..Default::default()
+});
                 }
             }
+            if !hints.is_empty() {
+                warnings.push(
+                    "根拠の「参考」は、実施の判定に使っていません。別の商談の記録かもしれないので確かめてください"
+                        .to_string(),
+                );
+            }
 
-            let rule = EvidenceRule::from_value(&ctx.setting(&EVIDENCE));
-            let decided = verdict(&evidences, &conflicts, rule);
-            let rule_text = format!(
-                "実施の証拠（メモ: {}／ステージ: {}／録画: {}、{} 種類以上）",
-                if rule.note { "使う" } else { "使わない" },
-                if rule.stage { "使う" } else { "使わない" },
-                if rule.recording {
-                    "使う"
-                } else {
-                    "使わない"
-                },
-                rule.min
-            );
-
+            let held = !evidences.is_empty();
             let mut fields = vec![
                 field(
                     "判定",
                     None,
-                    Some(match &decided {
-                        Verdict::Held { .. } => "実施の証拠がそろった".to_string(),
-                        Verdict::NoEvidence => "証拠が無い".to_string(),
-                        Verdict::Conflict(_) => "証拠が食い違う".to_string(),
-                    }),
-                    &rule_text,
+                    Some(
+                        if held {
+                            "実施の証拠がある"
+                        } else {
+                            "証拠が無い"
+                        }
+                        .to_string(),
+                    ),
+                    "この取引に付いた、商談の日の商談メモか録画",
                 ),
                 field(
                     "商談日",
                     None,
-                    Some(meeting.format("%Y-%m-%d").to_string()),
+                    Some(meeting.to_string()),
                     "取引の商談予定日",
                 ),
-                field(
-                    "そろった証拠",
-                    None,
-                    Some(match &decided {
-                        Verdict::Held { kinds } => kinds
-                            .iter()
-                            .map(|k| k.label())
-                            .collect::<Vec<_>>()
-                            .join("・"),
-                        _ => "なし".to_string(),
-                    }),
-                    "取引・同じ会社の取引の記録",
-                ),
             ];
-
             let mut sources = vec![FlowDraftSource {
                 label: "取引（HubSpot）".into(),
                 url: Some(task.hubspot_url.clone()),
-                quote: None,
-                at: None,
+                ..Default::default()
             }];
-            sources.extend(evidences.iter().map(|e| FlowDraftSource {
-                label: e.label.clone(),
-                url: None,
-                quote: e.quote.clone(),
-                at: e.at.clone(),
-            }));
+            sources.extend(evidences);
+            sources.extend(hints);
 
-            let (title, would_write, switch) = match &decided {
-                Verdict::Held { .. } => match done_stage.clone() {
-                    None => {
-                        warnings.push(format!(
-                            "「{DONE_LABEL}」がステージの定義（stage_rules.json）に見つかりません。ステージは書きません"
-                        ));
-                        (
-                            "実施の証拠がそろった（ステージは書きません）".to_string(),
-                            vec![],
+            let mut would_write = vec![];
+            let mut switch = None;
+            let title = if !held {
+                warnings.push(
+                    "この取引に、商談の日の録画もメモも見つかりません。商談が別の日に動いたかを確かめてください"
+                        .to_string(),
+                );
+                warnings.push(
+                    "証拠が無いため「未実施」とは決めつけていません。ステージは書きません"
+                        .to_string(),
+                );
+                if let Some((_, required)) = &not_done_stage {
+                    warnings.push(format!(
+                        "「{NOT_DONE_LABEL}」へ移す場合に要る項目: {}",
+                        labels(required)
+                    ));
+                }
+                "証拠が無い（人が確かめる）".to_string()
+            } else if let Some((stage_id, required)) = done_stage {
+                let missing: Vec<String> = required
+                    .into_iter()
+                    .filter(|p| text_of(props, p).is_empty())
+                    .collect();
+                if !missing.is_empty() {
+                    warnings.push(format!(
+                        "「{DONE_LABEL}」へ移すのに要る項目が空です: {}。HubSpot の取引で入れると、作り直したときに移すボタンが出ます",
+                        labels(&missing)
+                    ));
+                    for m in &missing {
+                        fields.push(field(
+                            property_label(m).unwrap_or(m),
                             None,
-                        )
-                    }
-                    Some((stage_id, required)) => {
-                        let missing: Vec<String> = required
-                            .iter()
-                            .filter(|p| text_of(props, p).is_empty())
-                            .cloned()
-                            .collect();
-                        if !missing.is_empty() {
-                            warnings.push(format!(
-                                "「{DONE_LABEL}」の必須項目が空です（{}）。ステージは書きません。人が入れてから移してください",
-                                missing.join("・")
-                            ));
-                            fields.push(field(
-                                "移す先の必須項目",
-                                Some("空".to_string()),
-                                Some(missing.join("・")),
-                                "stage_rules.json",
-                            ));
-                            (
-                                "実施の証拠がそろった（必須項目が足りない）".to_string(),
-                                vec![],
-                                None,
-                            )
-                        } else {
-                            fields.push(field(
-                                "移す先",
-                                Some(text_of(props, "dealstage")),
-                                Some(DONE_LABEL.to_string()),
-                                "stage_rules.json（名前で ID に直す）",
-                            ));
-                            (
-                                format!("「{DONE_LABEL}」へ移す案"),
-                                vec![WouldWrite {
-                                    label: "ステージ".into(),
-                                    object: "deals".into(),
-                                    id: task.object_id.clone(),
-                                    property: "dealstage".into(),
-                                    from: Some(text_of(props, "dealstage")),
-                                    to: stage_id,
-                                    from_text: Some("アポ日確定".into()),
-                                    to_text: Some(DONE_LABEL.into()),
-                                    pipeline_id: Some(BPO_PIPELINE.into()),
-                                }],
-                                Some(WRITE_STAGES.read()),
-                            )
-                        }
-                    }
-                },
-                Verdict::NoEvidence => {
-                    warnings.push(
-                        "録画もメモも見つかりません。商談が別の日に動いたかを確かめてください"
-                            .to_string(),
-                    );
-                    warnings.push(
-                        "証拠が無いため「未実施」とは決めつけていません。ステージは書きません"
-                            .to_string(),
-                    );
-                    if let Some((_, required)) = &not_done_stage {
-                        warnings.push(format!(
-                            "人が「{NOT_DONE_LABEL}」へ移す場合、次の項目が要ります: {}",
-                            required.join("・")
+                            Some("（空。HubSpot で入れてください）".to_string()),
+                            "「商談実施処理」へ移すのに要る項目",
                         ));
                     }
-                    ("証拠が無い（人が確かめる）".to_string(), vec![], None)
+                    sources.push(FlowDraftSource {
+                        label: "足りない項目を HubSpot の取引で入れる".into(),
+                        url: Some(task.hubspot_url.clone()),
+                        ..Default::default()
+                    });
+                    "実施の証拠がある（要る項目が足りない）".to_string()
+                } else {
+                    would_write.push(WouldWrite {
+                        label: "ステージ".into(),
+                        object: "deals".into(),
+                        id: task.object_id.clone(),
+                        property: "dealstage".into(),
+                        from: Some(text_of(props, "dealstage")),
+                        to: stage_id,
+                        from_text: Some("アポ日確定".into()),
+                        to_text: Some(DONE_LABEL.into()),
+                        pipeline_id: Some(BPO_PIPELINE.into()),
+                    });
+                    switch = Some(WRITE_STAGES.read());
+                    format!("「{DONE_LABEL}」へ移す案")
                 }
-                Verdict::Conflict(list) => {
-                    warnings.extend(list.iter().cloned());
-                    warnings.push(
-                        "証拠が食い違うため「実施」とも「未実施」とも決めません。ステージは書きません"
-                            .to_string(),
-                    );
-                    if let Some((_, required)) = &not_done_stage {
-                        warnings.push(format!(
-                            "人が「{NOT_DONE_LABEL}」へ移す場合、次の項目が要ります: {}",
-                            required.join("・")
-                        ));
-                    }
-                    ("証拠が食い違う（人が確かめる）".to_string(), vec![], None)
-                }
+            } else {
+                warnings.push(format!(
+                    "「{DONE_LABEL}」がステージの一覧に見つかりません。管理者に知らせてください。ステージは書きません"
+                ));
+                "実施の証拠がある（ステージは書きません）".to_string()
             };
+
+            // だれが押せるか。この「やること」の担当 (SV など) が取引の担当とは限らない
+            if held {
+                let owner =
+                    super::premeeting::read_owner_name(hs, &text_of(props, "hubspot_owner_id"))
+                        .await
+                        .map(|n| format!("取引の担当（{n}さん）か管理者"))
+                        .unwrap_or_else(|| "取引の担当か管理者".to_string());
+                fields.push(field(
+                    "ステージを移せる人",
+                    None,
+                    Some(owner),
+                    "HubSpot への書き込みの決まり（取引の担当か管理者だけ）",
+                ));
+            }
 
             Ok(vec![FlowDraft {
                 id: "stage".into(),
@@ -651,8 +471,9 @@ mod tests {
     use super::*;
     use crate::flow::drafts::switch::FlowSwitchMode;
     use crate::flow::{AssigneeSource, FlowObjectType};
-    use crate::hubspot::ClientOptions;
+    use crate::hubspot::{ClientOptions, HubSpotClient};
     use axum::{extract::Request, http::StatusCode, Router};
+    use serde_json::{json, Value};
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -799,6 +620,9 @@ mod tests {
             let w = w.clone();
             match (method, path) {
                 ("GET", p) if p == format!("/crm/v3/objects/deals/{DEAL_ID}") => w.deal.clone(),
+                ("GET", "/crm/v3/owners/1") => {
+                    json!({"id": "1", "firstName": "一号", "lastName": "担当"})
+                }
                 ("POST", "/crm/v4/associations/deals/notes/batch/read") => {
                     if w.notes.is_empty() {
                         no_assoc(DEAL_ID)
@@ -884,10 +708,7 @@ mod tests {
             .iter()
             .any(|w| w.contains("「未実施」とは決めつけていません")));
         // 人が移す場合に要る項目を出す
-        assert!(d
-            .warnings
-            .iter()
-            .any(|w| w.contains("shoudanmijisshiriyuu")));
+        assert!(d.warnings.iter().any(|w| w.contains("「商談未実施理由」")));
         no_writes(&seen);
     }
 
@@ -910,109 +731,93 @@ mod tests {
         let sw = d.switch.as_ref().unwrap();
         assert_eq!(sw.name, "FLOW_WRITE_STAGES");
         assert_eq!(sw.mode, FlowSwitchMode::Off);
+        assert_eq!(d.fields[0].proposed.as_deref(), Some("実施の証拠がある"));
+        assert!(d.sources.iter().any(|s| s.label.contains("録画と商談メモ")));
+        // だれが押せるか
+        let who = d.fields.iter().find(|f| f.label == "ステージを移せる人");
         assert_eq!(
-            d.fields[2].proposed.as_deref(),
-            Some("商談メモ・録画の結び付け")
+            who.unwrap().proposed.as_deref(),
+            Some("取引の担当（一号担当さん）か管理者")
         );
-        assert!(d.sources.iter().any(|s| s.label.contains("商談メモ")));
         no_writes(&seen);
     }
 
+    /// この取引の商談後のステージは参考だけ (実施とは判定しない)
     #[tokio::test]
-    async fn この取引が商談の日以降に商談後のステージへ入っていれば実施() {
-        let (drafts, seen) = build(world(deal(&[(
-            "hs_v2_date_entered_52035887",
-            "2026-12-16",
-        )])))
-        .await;
-        let d = &drafts[0];
-        assert_eq!(d.would_write.len(), 1);
-        assert_eq!(d.would_write[0].to, "1325086466");
-        assert_eq!(d.fields[2].proposed.as_deref(), Some("商談後のステージ"));
-        no_writes(&seen);
+    async fn 商談後のステージだけでは実施と判定しない() {
+        for day in ["2026-12-16", "2026-12-01"] {
+            let (drafts, seen) = build(world(deal(&[("hs_v2_date_entered_52035887", day)]))).await;
+            let d = &drafts[0];
+            assert_eq!(d.title, "証拠が無い（人が確かめる）");
+            assert!(d.would_write.is_empty() && d.switch.is_none());
+            assert_eq!(
+                d.sources.iter().any(|s| s.label.starts_with("参考：")),
+                day == "2026-12-16"
+            );
+            no_writes(&seen);
+        }
     }
 
     #[tokio::test]
-    async fn 必須項目が空ならステージを書かない() {
-        let mut d = deal(&[("hs_v2_date_entered_52035887", "2026-12-16")]);
-        d["properties"]["shoudanfb"] = json!("");
-        let (drafts, seen) = build(world(d)).await;
-        let draft = &drafts[0];
-        assert_eq!(draft.title, "実施の証拠がそろった（必須項目が足りない）");
-        assert!(draft.would_write.is_empty());
-        assert!(draft.switch.is_none());
-        assert!(draft
-            .warnings
-            .iter()
-            .any(|w| w.contains("必須項目が空です（shoudanfb）")));
-        no_writes(&seen);
-    }
-
-    #[tokio::test]
-    async fn 同じ会社の別の日の取引の記録は食い違いとして人に渡す() {
-        let mut w = world(deal(&[]));
-        w.companies = vec![COMPANY_ID.to_string()];
-        w.other_deals = vec![json!({
-            "id": "210",
-            "properties": {
-                "dealname": "同じ会社の別の取引",
-                "pipeline": "21724969",
-                "dealstage": "52035887",
-                "scheduled_business_meeting_date": "2026-12-10",
-                "hs_v2_date_entered_52035887": "2026-12-16"
-            }
-        })];
+    async fn 必須項目が空なら移すボタンを出さず_項目の名前とリンクを出す() {
+        let mut w = world(deal(&[("shoudanfb", "")]));
+        w.notes = vec![note("301", "2026-12-16 14:00", true)];
         let (drafts, seen) = build(w).await;
         let d = &drafts[0];
-        assert_eq!(d.title, "証拠が食い違う（人が確かめる）");
+        assert_eq!(d.title, "実施の証拠がある（要る項目が足りない）");
         assert!(d.would_write.is_empty());
         assert!(d.switch.is_none());
-        assert_eq!(d.fields[0].proposed.as_deref(), Some("証拠が食い違う"));
+        assert!(d.warnings.iter().any(|w| w.contains("「アポ質FB」")));
+        assert!(d.fields.iter().any(|f| f.label == "アポ質FB"));
         assert!(d
-            .warnings
+            .sources
             .iter()
-            .any(|w| w.contains("どちらの商談の記録か確かめてください")));
-        assert!(d
-            .warnings
-            .iter()
-            .any(|w| w.contains("「実施」とも「未実施」とも決めません")));
+            .any(|s| s.label.contains("足りない項目") && s.url.is_some()));
+        // 項目の内部名を画面に出さない
+        let shown = serde_json::to_string(d).unwrap();
+        assert!(!shown.contains("shoudanfb"), "{shown}");
         no_writes(&seen);
     }
 
+    /// 別の取引は、商談予定日が同じときだけ参考に出す。どれも実施とは判定しない
     #[tokio::test]
-    async fn 同じ会社の同じ日の取引なら証拠になる() {
+    async fn 同じ会社の別の取引は_予定日が同じときだけ参考に出す() {
+        for (planned, shown) in [("2026-12-16", true), ("2026-12-10", false), ("", false)] {
+            let mut w = world(deal(&[]));
+            w.companies = vec![COMPANY_ID.to_string()];
+            w.other_deals = vec![json!({
+                "id": "210",
+                "properties": {
+                    "dealname": "同じ会社の別の取引",
+                    "pipeline": "21724969",
+                    "dealstage": "52035887",
+                    "scheduled_business_meeting_date": planned,
+                    "hs_v2_date_entered_52035887": "2026-12-16"
+                }
+            })];
+            let (drafts, seen) = build(w).await;
+            let d = &drafts[0];
+            assert_eq!(d.title, "証拠が無い（人が確かめる）", "{planned}");
+            assert!(d.would_write.is_empty() && d.switch.is_none());
+            assert_eq!(
+                d.sources.iter().any(|s| s.label.contains("別の取引")),
+                shown,
+                "{planned}"
+            );
+            no_writes(&seen);
+        }
+    }
+
+    #[tokio::test]
+    async fn 別の日の商談メモは証拠にしない() {
         let mut w = world(deal(&[]));
-        w.companies = vec![COMPANY_ID.to_string()];
-        w.other_deals = vec![json!({
-            "id": "211",
-            "properties": {
-                "dealname": "同じ会社の別の取引",
-                "pipeline": "21724969",
-                "dealstage": "52035887",
-                "scheduled_business_meeting_date": "2026-12-16",
-                "hs_v2_date_entered_52035887": "2026-12-16"
-            }
-        })];
-        let (drafts, seen) = build(w).await;
-        assert_eq!(drafts[0].would_write.len(), 1);
-        no_writes(&seen);
-    }
-
-    #[tokio::test]
-    async fn この取引が商談日より前に商談後のステージへ入っていれば食い違い() {
-        let (drafts, seen) = build(world(deal(&[(
-            "hs_v2_date_entered_52035887",
-            "2026-12-01",
-        )])))
-        .await;
-        let d = &drafts[0];
-        assert_eq!(d.title, "証拠が食い違う（人が確かめる）");
-        assert!(d.would_write.is_empty());
-        assert!(d
+        w.notes = vec![note("301", "2026-12-10 14:00", true)];
+        let (drafts, _) = build(w).await;
+        assert_eq!(drafts[0].title, "証拠が無い（人が確かめる）");
+        assert!(drafts[0]
             .warnings
             .iter()
-            .any(|w| w.contains("別の日の商談の記録かもしれない")));
-        no_writes(&seen);
+            .any(|w| w.contains("別の日（2026-12-10）")));
     }
 
     #[tokio::test]
@@ -1039,80 +844,6 @@ mod tests {
     }
 
     #[test]
-    fn 証拠の種類と数で決める_食い違いは人に渡す() {
-        let ev = |kind| Evidence {
-            kind,
-            label: "証拠".into(),
-            at: None,
-            quote: None,
-        };
-        let all = EvidenceRule {
-            note: true,
-            stage: true,
-            recording: true,
-            min: 1,
-        };
-        assert_eq!(
-            verdict(&[ev(EvidenceKind::Note)], &[], all),
-            Verdict::Held {
-                kinds: vec![EvidenceKind::Note]
-            }
-        );
-        // 同じ種類は 1 種類と数える
-        assert_eq!(
-            verdict(
-                &[ev(EvidenceKind::Stage), ev(EvidenceKind::Stage)],
-                &[],
-                EvidenceRule { min: 2, ..all }
-            ),
-            Verdict::NoEvidence
-        );
-        assert!(matches!(
-            verdict(
-                &[ev(EvidenceKind::Note), ev(EvidenceKind::Stage)],
-                &[],
-                EvidenceRule { min: 2, ..all }
-            ),
-            Verdict::Held { .. }
-        ));
-        // 使わない種類は数えない
-        assert_eq!(
-            verdict(
-                &[ev(EvidenceKind::Note)],
-                &[],
-                EvidenceRule { note: false, ..all }
-            ),
-            Verdict::NoEvidence
-        );
-        // 食い違いが 1 つでもあれば、証拠がそろっていても人に渡す
-        assert!(matches!(
-            verdict(
-                &[ev(EvidenceKind::Note), ev(EvidenceKind::Stage)],
-                &["食い違い".to_string()],
-                all
-            ),
-            Verdict::Conflict(_)
-        ));
-    }
-
-    #[test]
-    fn 設定の形を検査する() {
-        assert!(check_evidence(
-            &json!({"note": true, "stage": true, "recording": false, "min": 2})
-        )
-        .is_ok());
-        assert!(
-            check_evidence(&json!({"note": true, "stage": true, "recording": true, "min": 0}))
-                .is_err()
-        );
-        assert!(
-            check_evidence(&json!({"note": true, "stage": true, "recording": true, "min": 4}))
-                .is_err()
-        );
-        assert!(check_evidence(&json!({"note": "yes"})).is_err());
-    }
-
-    #[test]
     fn 商談メモの見出しと出所を読む() {
         let body = "<p><b>商談日時 2026-12-16 14:00／60分／Zoom主催 担当一号／顧客 架空</b></p><p>出所: Zoom録画 2026-12-16 14:00（uuid abcdef123456…）</p>";
         let n = parse_note("301", body, None).unwrap();
@@ -1129,10 +860,14 @@ mod tests {
         // 商談メモでないメモは読まない
         assert!(parse_note("302", "<p>ただのメモ</p>", None).is_none());
 
+        // 人が商談の前に書いたメモは、実施の証拠にしない
+        let before = "<p>アポの引き継ぎ 商談日時 2026-12-16 14:00 よろしくお願いします</p>";
+        assert!(parse_note("304", before, None).is_none());
+
         // 見出しに日時が無ければメモの時刻を使う
         let n = parse_note(
             "303",
-            "<p>商談日時 未定</p>",
+            "<p>商談日時 未定／Zoom主催 担当一号</p>",
             Some("2026-12-16T05:00:00.000Z"),
         )
         .unwrap();

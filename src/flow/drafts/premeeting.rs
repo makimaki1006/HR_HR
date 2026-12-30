@@ -13,6 +13,9 @@
 //!
 //! 下書きは読むだけ。HubSpot にも Slack にも顧客にも何も書かない・送らない。
 //!
+//! 朝の知らせが区分の数を読めるように、周回で先に作る ([`Drafter::prebuild`])。判定は 25 秒で待つのをやめ、
+//! 裏で続いた結果を次に作るときに使う (`maekaku::JudgeMemory`)。待っている間もほかの下書きは出す。
+//!
 //! 2-0 の 2 段目（押すボタンの口）は、`would_send` 1 件につき [`Drafter::send`] を 1 回だけ呼ぶ。
 //! まとめの 1 通を作る朝の周回はまだ無いので、`send` は何も送らず理由を返す
 //! （1 取引のボタンから送ると、その日の対象 1 件ごとに投稿が重なるため）。
@@ -20,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use chrono::{Datelike, NaiveDate, Timelike, Weekday};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Weekday};
 use serde_json::{json, Value};
 
 use super::settings::{check_text, fill, SettingSpec};
@@ -28,15 +31,24 @@ use super::switch::Switch;
 use super::*;
 use crate::crm::talk_review::hs_store::{parse_kept, Kept, TRANSCRIPT_PROP};
 use crate::crm::talk_review::judge::MiniMaxJudge;
+use crate::deal_note::link::parse_jikan;
 use crate::flow::detect::parse_hubspot_time;
-use crate::flow::maekaku::{self, CallMeta, JudgedCall, Status};
+use crate::flow::maekaku::{self, CallMeta, ContentSource, JudgeMemory, JudgedCall, Status};
 use crate::hubspot::{HubSpotClient, HubSpotRecord};
 
-pub static DRAFTER: Premeeting = Premeeting { judge: None };
+pub static DRAFTER: Premeeting = Premeeting {
+    judge: None,
+    memory: JudgeMemory::new(),
+    judge_limit: maekaku::JUDGE_LIMIT,
+};
 
 pub struct Premeeting {
     /// 判定に使う口。None なら環境の変数から作る (試験では偽物を入れる)
     pub judge: Option<Arc<dyn maekaku::Judge>>,
+    /// 判定の答えの控え
+    pub memory: JudgeMemory,
+    /// 判定を待つ最長
+    pub judge_limit: std::time::Duration,
 }
 
 /// Slack のチャンネルへのまとめ (1 日 1 通)。既定は off
@@ -54,6 +66,13 @@ const DEFAULT_MAIL_SUBJECT: &str = "{日時} のお打ち合わせについて�
 
 /// 会議の URL が見つからないときに本文に入れる文 (2-2 と同じ)
 const URL_PLACEHOLDER: &str = "会議の URL はここに入ります";
+
+/// 通話を読むコンタクトの人数 (HSA と同じ)
+const MAX_CONTACTS: usize = 5;
+/// 商談の時刻 (「14:00」「16時」など自由に書く項目)
+const TIME_PROP: &str = "jikan";
+/// アポ獲得者
+const APO_OWNER_PROP: &str = "bpo_26";
 
 /// これを超えるメールが付いた取引は、会議の URL を読まない (取りこぼしにせず「読まなかった」と出す)
 const MAX_EMAILS: usize = 300;
@@ -184,8 +203,8 @@ fn ja_weekday(d: NaiveDate) -> &'static str {
     }
 }
 
-/// 商談の日時を人に見せる形にする (時刻が分かるなら時刻つき)
-fn meeting_text(props: &BTreeMap<String, Option<String>>, day: NaiveDate) -> String {
+/// 商談の日時を人に見せる形にする。商談予定日は日付だけの項目なので、時刻は別の項目 (`jikan`) から読む
+fn meeting_text(day: NaiveDate, minutes: Option<i64>) -> String {
     let date = format!(
         "{}年{}月{}日（{}）",
         day.year(),
@@ -193,24 +212,33 @@ fn meeting_text(props: &BTreeMap<String, Option<String>>, day: NaiveDate) -> Str
         day.day(),
         ja_weekday(day)
     );
-    let at = maekaku::DATE_PROPS.iter().find_map(|p| {
-        props
-            .get(*p)
-            .and_then(|v| v.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(parse_hubspot_time)
-    });
-    match at {
-        Some(t) if t.date_naive() == day && (t.hour() != 0 || t.minute() != 0) => {
-            format!("{date}{}:{:02}", t.hour(), t.minute())
-        }
-        _ => date,
+    match minutes {
+        Some(m) => format!("{date}{}:{:02}", m / 60, m % 60),
+        None => date,
     }
 }
 
-/// 資料 (メールの本文) から Zoom の参加 URL を探す。見つからなければ None (推測で埋めない)
-fn zoom_join_url(text: &str) -> Option<String> {
+/// 時刻が読めない・早すぎるときの注意
+fn time_warning(raw: &str, minutes: Option<i64>) -> Option<String> {
+    match minutes {
+        None if raw.is_empty() => {
+            Some("商談の時刻が入っていません。本文と件名の日時に時刻を足してください".into())
+        }
+        None => Some(format!(
+            "商談の時刻（{raw}）が読めません。本文と件名の日時に時刻を足してください"
+        )),
+        Some(m) if m < 7 * 60 => Some(format!(
+            "商談の時刻が {}:{:02} です（記録は「{raw}」）。午後の時刻でないか確かめてください",
+            m / 60,
+            m % 60
+        )),
+        Some(_) => None,
+    }
+}
+
+/// 資料 (メールの本文) にある Zoom の参加 URL の全部 (出てきた順)。推測で埋めない
+fn zoom_join_urls(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
     let mut rest = text;
     while let Some(i) = rest.find("https://") {
         let tail = &rest[i..];
@@ -226,98 +254,173 @@ fn zoom_join_url(text: &str) -> Option<String> {
         if (host == "zoom.us" || host.ends_with(".zoom.us"))
             && (path.starts_with("j/") || path.starts_with("my/"))
         {
-            return Some(
-                cand.trim_end_matches(['.', ',', '、', '。', ';'])
-                    .to_string(),
-            );
+            out.push(cand.trim_end_matches(['.', ',', ';']).to_string());
         }
         rest = &tail[end..];
     }
-    None
+    out
 }
 
-/// 取引に付いたメールから会議の URL を読む (新しい順)。
-/// 戻り値は (見つかった URL とその時刻, 読むときに付いた注意)。`Ok((None, ..))` は「読んだが見つからなかった」
-async fn read_meeting_url(
+/// 同じ会議の URL かを比べる形 (`j/番号`。パスワードなどの付き方の違いは同じ会議とみなす)
+fn meeting_key(url: &str) -> String {
+    let path = url.split_once("zoom.us/").map_or(url, |(_, p)| p);
+    path.split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// 案内メールで見つけた会議の URL 1 つ
+#[derive(Debug, Clone, PartialEq)]
+struct FoundUrl {
+    url: String,
+    /// メールの時刻
+    at: Option<String>,
+}
+
+/// 取引に付いた案内メールから会議の URL を読む (新しい順、会議ごとに 1 つ)。
+/// アポ日確定に入った後に送ったメールだけを見る (前の商談の URL を混ぜない)。
+/// `Err` は人に見せる「読まなかった理由」
+async fn read_meeting_urls(
     hs: &HubSpotClient,
-    deal_id: &str,
-) -> Result<(Option<(String, Option<String>)>, Option<String>), DraftError> {
-    let ids = vec![deal_id.to_string()];
-    let email_ids = hs
-        .batch_association_ids_complete("deals", "emails", &ids)
-        .await?
-        .remove(deal_id)
-        .unwrap_or_default();
+    email_ids: &[String],
+    entered: Option<DateTime<FixedOffset>>,
+) -> Result<Vec<FoundUrl>, String> {
+    const UNREAD: &str = "取引に付いたメールを読めなかったため、会議の URL を確認できませんでした";
     if email_ids.is_empty() {
-        return Ok((None, None));
+        return Ok(vec![]);
     }
+    let Some(entered) = entered else {
+        return Err("アポ日確定に入った時刻が読めないため、どの案内メールがこの商談のものか分からず、会議の URL は入れていません".into());
+    };
     if email_ids.len() > MAX_EMAILS {
-        return Ok((
-            None,
-            Some(format!(
-                "取引に付いたメールが {} 件あるため、会議の URL は読みませんでした",
-                email_ids.len()
-            )),
+        return Err(format!(
+            "取引に付いたメールが {} 件あるため、会議の URL は読みませんでした",
+            email_ids.len()
         ));
     }
-    let recs = hs
-        .batch_read(
-            "emails",
-            &email_ids,
-            &[
-                "hs_email_text",
-                "hs_email_html",
-                "hs_timestamp",
-                "hs_email_direction",
-            ],
-        )
-        .await?;
-    let mut mails: Vec<(
-        Option<chrono::DateTime<chrono::FixedOffset>>,
-        String,
-        Option<String>,
-    )> = recs
+    // 先に時刻と向きだけを読み、本文は要る分だけ読む
+    let heads = hs
+        .batch_read("emails", email_ids, &["hs_timestamp", "hs_email_direction"])
+        .await
+        .map_err(|_| UNREAD.to_string())?;
+    let mut sent: Vec<(DateTime<FixedOffset>, String)> = heads
+        .iter()
+        // 案内メールは ours (EMAIL)。先方からのメールに書いてあった URL は使わない
+        .filter(|r| text_of(&r.properties, "hs_email_direction") == "EMAIL")
+        .filter_map(|r| {
+            let at = parse_hubspot_time(&text_of(&r.properties, "hs_timestamp"))?;
+            (at >= entered).then(|| (at, r.id.clone()))
+        })
+        .collect();
+    sent.sort_by(|a, b| b.cmp(a));
+    sent.truncate(MAX_EMAILS_SCANNED);
+    if sent.is_empty() {
+        return Ok(vec![]);
+    }
+    let ids: Vec<String> = sent.iter().map(|(_, id)| id.clone()).collect();
+    let bodies: BTreeMap<String, String> = hs
+        .batch_read("emails", &ids, &["hs_email_text", "hs_email_html"])
+        .await
+        .map_err(|_| UNREAD.to_string())?
         .iter()
         .map(|r| {
             let p = &r.properties;
-            let at = p
-                .get("hs_timestamp")
-                .and_then(|v| v.as_deref())
-                .and_then(parse_hubspot_time);
-            let body = format!(
-                "{}\n{}",
-                text_of(p, "hs_email_text"),
-                text_of(p, "hs_email_html")
-            );
-            (at, body, non_empty(p.get("hs_email_direction")))
+            (
+                r.id.clone(),
+                format!(
+                    "{}\n{}",
+                    text_of(p, "hs_email_text"),
+                    text_of(p, "hs_email_html")
+                ),
+            )
         })
         .collect();
-    mails.sort_by(|b, a| a.0.cmp(&b.0));
-    for (at, body, direction) in mails.iter().take(MAX_EMAILS_SCANNED) {
-        // 案内メールは ours (EMAIL)。先方からのメールに書いてあった URL は使わない
-        if direction.as_deref() != Some("EMAIL") {
-            continue;
-        }
-        if let Some(url) = zoom_join_url(body) {
-            let when = at.map(|t| t.format("%Y-%m-%d %H:%M").to_string());
-            return Ok((Some((url, when)), None));
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for (at, id) in &sent {
+        for url in bodies
+            .get(id)
+            .map(|b| zoom_join_urls(b))
+            .unwrap_or_default()
+        {
+            if seen.insert(meeting_key(&url)) {
+                out.push(FoundUrl {
+                    url,
+                    at: Some(at.format("%Y-%m-%d %H:%M").to_string()),
+                });
+            }
         }
     }
-    Ok((None, None))
+    Ok(out)
 }
 
-/// 取引に付いたコンタクトのメール (宛先)
-async fn read_contact_emails(hs: &HubSpotClient, deal_id: &str) -> Result<Vec<String>, DraftError> {
-    let ids = vec![deal_id.to_string()];
-    let contact_ids = hs
-        .batch_association_ids_complete("deals", "contacts", &ids)
+/// 取引に付いた記録の ID。1 ページに収まらないときは続きも読む (途中までの一覧で「無い」と言わない)
+async fn linked_ids(
+    hs: &HubSpotClient,
+    deal_id: &str,
+    assoc: &mut BTreeMap<String, (Vec<crate::hubspot::AssociationRef>, bool)>,
+    to: &str,
+) -> Result<Vec<String>, DraftError> {
+    let (refs, more) = assoc.remove(to).unwrap_or_default();
+    if !more {
+        return Ok(refs.into_iter().map(|r| r.id).collect());
+    }
+    Ok(hs
+        .batch_association_ids_complete("deals", to, &[deal_id.to_string()])
         .await?
         .remove(deal_id)
-        .unwrap_or_default();
+        .unwrap_or_default())
+}
+
+/// 取引とコンタクト (5 人まで) に付いた通話。HubSpot では通話がコンタクトだけに付くことが多い。
+/// どこかを読めなければエラーにする (読めないのに「未実施」にしない)
+async fn read_calls(
+    hs: &HubSpotClient,
+    direct: Vec<String>,
+    contact_ids: &[String],
+) -> Result<Vec<CallMeta>, DraftError> {
+    let mut ids: BTreeSet<String> = direct.into_iter().collect();
+    let contacts = &contact_ids[..contact_ids.len().min(MAX_CONTACTS)];
+    if !contacts.is_empty() {
+        ids.extend(
+            hs.batch_association_ids_complete("contacts", "calls", contacts)
+                .await?
+                .into_values()
+                .flatten(),
+        );
+    }
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let ids: Vec<String> = ids.into_iter().collect();
+    Ok(hs
+        .batch_read(
+            "calls",
+            &ids,
+            &[
+                "hs_timestamp",
+                "hs_call_duration",
+                "hs_call_body",
+                TRANSCRIPT_PROP,
+            ],
+        )
+        .await?
+        .iter()
+        .map(call_meta)
+        .collect())
+}
+
+/// コンタクトのメール (宛先)
+async fn read_contact_emails(
+    hs: &HubSpotClient,
+    contact_ids: &[String],
+) -> Result<Vec<String>, DraftError> {
     if contact_ids.is_empty() {
         return Ok(vec![]);
     }
-    let recs = hs.batch_read("contacts", &contact_ids, &["email"]).await?;
+    let recs = hs.batch_read("contacts", contact_ids, &["email"]).await?;
     let set: BTreeSet<String> = recs
         .iter()
         .filter_map(|r| non_empty(r.properties.get("email")))
@@ -325,27 +428,24 @@ async fn read_contact_emails(hs: &HubSpotClient, deal_id: &str) -> Result<Vec<St
     Ok(set.into_iter().collect())
 }
 
-/// 取引の会社名 (取引に付いた会社の名前)
+/// 会社の名前
 async fn read_company_name(
     hs: &HubSpotClient,
-    deal_id: &str,
+    company_ids: &[String],
 ) -> Result<Option<String>, DraftError> {
-    let ids = vec![deal_id.to_string()];
-    let company_ids = hs
-        .batch_association_ids_complete("deals", "companies", &ids)
-        .await?
-        .remove(deal_id)
-        .unwrap_or_default();
     if company_ids.is_empty() {
         return Ok(None);
     }
-    let recs = hs.batch_read("companies", &company_ids, &["name"]).await?;
+    let recs = hs.batch_read("companies", company_ids, &["name"]).await?;
     Ok(recs
         .iter()
         .find_map(|r| non_empty(r.properties.get("name"))))
 }
 
-async fn read_owner_name(hs: &HubSpotClient, owner_id: &str) -> Option<String> {
+pub(super) async fn read_owner_name(hs: &HubSpotClient, owner_id: &str) -> Option<String> {
+    if owner_id.is_empty() {
+        return None;
+    }
     let v = hs.owner_by_id(owner_id, false).await.ok()?;
     let first = v
         .get("firstName")
@@ -411,6 +511,7 @@ fn call_source(j: &JudgedCall) -> FlowDraftSource {
         url: None,
         quote,
         at: when,
+        ..Default::default()
     }
 }
 
@@ -425,6 +526,11 @@ impl Drafter for Premeeting {
 
     fn junctions(&self) -> &'static [&'static str] {
         &["J07"]
+    }
+
+    /// 朝の知らせが、だれも開かなくても区分の数を読めるようにする
+    fn prebuild(&self) -> bool {
+        true
     }
 
     fn settings(&self) -> Vec<&'static SettingSpec> {
@@ -454,8 +560,17 @@ impl Drafter for Premeeting {
                 maekaku::DATE_PROPS[0],
                 maekaku::DATE_PROPS[1],
                 entered_prop.as_str(),
+                TIME_PROP,
+                APO_OWNER_PROP,
             ];
-            let deal = hs.get_object("deals", &task.object_id, &deal_props).await?;
+            let (deal, mut assoc) = hs
+                .get_object_with_associations(
+                    "deals",
+                    &task.object_id,
+                    &deal_props,
+                    &["calls", "contacts", "companies", "emails"],
+                )
+                .await?;
             let props = &deal.properties;
 
             // 決まりは BPO のアポ日確定の取引だけ (HSA と同じ)
@@ -464,10 +579,10 @@ impl Drafter for Premeeting {
                     id: "check".into(),
                     kind: FlowDraftKind::Checklist,
                     title: "前確の判定の対象外".into(),
-                    warnings: vec![format!(
-                        "この取引は BPO のアポ日確定（{}）ではありません。前確の決まりは BPO のアポ日確定の取引だけに見ます",
-                        maekaku::APPO_STAGE
-                    )],
+                    warnings: vec![
+                        "この取引は BPO のアポ日確定にありません。前確は BPO のアポ日確定の取引だけを見ます"
+                            .to_string(),
+                    ],
                     ..Default::default()
                 }]);
             }
@@ -478,7 +593,7 @@ impl Drafter for Premeeting {
                     kind: FlowDraftKind::Checklist,
                     title: "前確の判定ができません".into(),
                     warnings: vec![
-                        "商談予定日が読めません（scheduled_business_meeting_date・bpo_23）。記録を確かめてください"
+                        "商談予定日が読めません。HubSpot の取引の商談予定日を確かめてください"
                             .to_string(),
                     ],
                     ..Default::default()
@@ -486,58 +601,56 @@ impl Drafter for Premeeting {
             };
 
             // 通話 (読めなければ判定しない。「架電なし」にしない)
-            let call_ids = hs
-                .batch_association_ids_complete(
-                    "deals",
-                    "calls",
-                    std::slice::from_ref(&task.object_id),
-                )
-                .await?
-                .remove(&task.object_id)
-                .unwrap_or_default();
-            let calls: Vec<CallMeta> = if call_ids.is_empty() {
-                vec![]
-            } else {
-                hs.batch_read(
-                    "calls",
-                    &call_ids,
-                    &[
-                        "hs_timestamp",
-                        "hs_call_duration",
-                        "hs_call_body",
-                        "hs_call_title",
-                        "hs_call_disposition",
-                        "hubspot_owner_id",
-                        TRANSCRIPT_PROP,
-                    ],
-                )
-                .await?
-                .iter()
-                .map(call_meta)
-                .collect()
-            };
+            let id = task.object_id.as_str();
+            let contact_ids = linked_ids(hs, id, &mut assoc, "contacts").await?;
+            let direct_calls = linked_ids(hs, id, &mut assoc, "calls").await?;
+            let company_ids = linked_ids(hs, id, &mut assoc, "companies").await;
+            let email_ids = linked_ids(hs, id, &mut assoc, "emails").await;
+            let calls = read_calls(hs, direct_calls, &contact_ids).await?;
 
             let entered = maekaku::entered_at(props);
             let cutoff = setting_u64(ctx, &CUTOFF_MINUTES) as i64;
             let max_calls = setting_u64(ctx, &MAX_CALLS) as usize;
             let after = maekaku::calls_after_cutoff(entered, &calls, cutoff);
-            let judged = if after.is_empty() {
-                vec![]
-            } else {
-                let judge: Option<Arc<dyn maekaku::Judge>> = match &self.judge {
-                    Some(j) => Some(j.clone()),
-                    None => judge_from_env().map(|j| Arc::new(j) as Arc<dyn maekaku::Judge>),
-                };
-                maekaku::judge_calls(judge.as_deref(), meeting, &after, max_calls).await
+            let untimed = calls.iter().filter(|c| c.at.is_none()).count();
+            let judge: Option<Arc<dyn maekaku::Judge>> = match &self.judge {
+                Some(j) => Some(j.clone()),
+                None => judge_from_env().map(|j| Arc::new(j) as Arc<dyn maekaku::Judge>),
             };
-            let outcome = maekaku::decide(entered, &after, &judged);
-
+            let url_wanted = ctx.setting(&URL_FROM_MAIL).as_bool().unwrap_or(true);
             let owner_id = text_of(props, "hubspot_owner_id");
-            let owner_name = if owner_id.is_empty() {
-                None
-            } else {
-                read_owner_name(hs, &owner_id).await
-            };
+
+            // 判定を待つ間に、ほかの下書きに要るものを読む
+            let (judged, owner_name, emails, company, urls) = futures::join!(
+                maekaku::judge_calls(
+                    judge.as_ref(),
+                    &self.memory,
+                    meeting,
+                    &after,
+                    max_calls,
+                    self.judge_limit,
+                ),
+                read_owner_name(hs, &owner_id),
+                read_contact_emails(hs, &contact_ids),
+                async { read_company_name(hs, &company_ids?).await },
+                async {
+                    if !url_wanted {
+                        return Err(
+                            "案内メールから会議の URL を読む設定が止まっています".to_string()
+                        );
+                    }
+                    let ids = email_ids.map_err(|_| {
+                        "取引に付いたメールを読めなかったため、会議の URL を確認できませんでした"
+                            .to_string()
+                    })?;
+                    read_meeting_urls(hs, &ids, entered).await
+                },
+            );
+            let outcome = maekaku::decide(entered, &after, &judged, untimed);
+            let raw_time = text_of(props, TIME_PROP);
+            let minutes = parse_jikan(&raw_time);
+            let when = meeting_text(meeting, minutes);
+
             let deal_name = {
                 let n = text_of(props, "dealname");
                 if n.is_empty() {
@@ -553,9 +666,38 @@ impl Drafter for Premeeting {
             let mut check_warnings: Vec<String> = outcome.failures.clone();
             if outcome.status == Status::Done {
                 check_warnings.push(
-                    "前確は済んでいます。この「やること」は 1-1 の決まりからは消えません（この下書きで済みと分かります）"
-                        .to_string(),
+                    "前確は済んでいます。この「やること」は商談の日まで一覧に残ります".to_string(),
                 );
+            }
+            let memo_only = judged
+                .iter()
+                .filter(|j| j.source == ContentSource::Memo)
+                .count();
+            if memo_only > 0 {
+                check_warnings.push(format!(
+                    "文字起こしが無いため、通話のメモで判定した通話が {memo_only} 件あります"
+                ));
+            }
+            let empty = after
+                .iter()
+                .take(max_calls)
+                .filter(|c| c.content().is_none())
+                .count();
+            if empty > 0 {
+                check_warnings.push(format!(
+                    "文字起こしもメモも無いため、判定していない通話が {empty} 件あります"
+                ));
+            }
+            if untimed > 0 {
+                check_warnings.push(format!(
+                    "時刻が読めない通話が {untimed} 件あり、架電の件数に入れていません"
+                ));
+            }
+            if contact_ids.len() > MAX_CONTACTS {
+                check_warnings.push(format!(
+                    "担当者が {} 人付いているため、通話は先頭の {MAX_CONTACTS} 人の分だけを見ました",
+                    contact_ids.len()
+                ));
             }
             let latest = match (&outcome.latest_at, outcome.latest_duration_sec) {
                 (Some(at), Some(sec)) => Some(format!("{at}（{sec}秒）")),
@@ -564,8 +706,7 @@ impl Drafter for Premeeting {
             let mut check_sources = vec![FlowDraftSource {
                 label: "取引（HubSpot）".into(),
                 url: Some(task.hubspot_url.clone()),
-                quote: None,
-                at: None,
+                ..Default::default()
             }];
             check_sources.extend(judged.iter().map(call_source));
             drafts.push(FlowDraft {
@@ -577,21 +718,18 @@ impl Drafter for Premeeting {
                         "判定",
                         None,
                         Some(outcome.status.label().to_string()),
-                        "前確の決まり（HSA の maekaku_check と同じ）",
+                        "前確の決まり（アポ確定の後の架電と、その記録）",
                     ),
-                    field(
-                        "商談日",
-                        None,
-                        Some(meeting_text(props, meeting)),
-                        "取引の商談予定日",
-                    ),
+                    field("商談日", None, Some(when.clone()), "取引の商談予定日と時刻"),
                     field(
                         "アポ確定以降の架電",
                         None,
                         Some(format!("{} 件", outcome.calls_after)),
-                        "アポ日確定に入った時刻 + 30 分以降",
+                        &format!(
+                            "アポ日確定に入って {cutoff} 分より後の、取引と担当者に付いた通話"
+                        ),
                     ),
-                    field("最新の通話", None, latest, "取引に付いた通話の記録"),
+                    field("最新の通話", None, latest, "取引と担当者に付いた通話の記録"),
                     field(
                         "要点",
                         None,
@@ -602,7 +740,7 @@ impl Drafter for Premeeting {
                         "理由",
                         None,
                         Some(outcome.reason.clone()),
-                        "前確の決まり（HSA の maekaku_check と同じ）",
+                        "前確の決まり（アポ確定の後の架電と、その記録）",
                     ),
                 ],
                 warnings: check_warnings,
@@ -612,7 +750,7 @@ impl Drafter for Premeeting {
 
             // ---- 2. 顧客あての前日の知らせ (表示とコピーだけ) ----
             let mut mail_warnings = Vec::new();
-            let emails = match read_contact_emails(hs, &task.object_id).await {
+            let emails = match emails {
                 Ok(v) if v.is_empty() => {
                     mail_warnings.push(
                         "取引に付いたコンタクトのメールが見つかりません（宛先が空です）"
@@ -627,14 +765,33 @@ impl Drafter for Premeeting {
                     vec![]
                 }
             };
-            let company = match read_company_name(hs, &task.object_id).await {
-                Ok(v) => v,
+            let company = match company {
+                Ok(Some(c)) => Some(c),
+                Ok(None) => {
+                    mail_warnings.push(
+                        "取引に会社が付いていないか、会社名が空です。本文と件名の {会社名} は手で直してください"
+                            .to_string(),
+                    );
+                    None
+                }
                 Err(_) => {
-                    mail_warnings.push("会社名を読めませんでした".to_string());
+                    mail_warnings.push(
+                        "会社名を読めませんでした。本文と件名の {会社名} は手で直してください"
+                            .to_string(),
+                    );
                     None
                 }
             };
-            if owner_name.is_none() {
+            mail_warnings.extend(time_warning(&raw_time, minutes));
+            // 引き継ぎの前は、担当がアポを取った人のまま。商談に出る人とは限らない
+            let still_apo = !owner_id.is_empty() && owner_id == text_of(props, APO_OWNER_PROP);
+            let attendee = owner_name.as_deref().filter(|_| !still_apo);
+            if still_apo {
+                mail_warnings.push(
+                    "取引の担当が、アポを取った人のままです。商談に出る人が決まってから、本文の {出る人} を直してください"
+                        .to_string(),
+                );
+            } else if attendee.is_none() {
                 mail_warnings.push(
                     "取引の担当者の名前が読めません。本文の {出る人} は手で直してください"
                         .to_string(),
@@ -643,44 +800,45 @@ impl Drafter for Premeeting {
             let mut mail_sources = vec![FlowDraftSource {
                 label: "取引（HubSpot）".into(),
                 url: Some(task.hubspot_url.clone()),
-                quote: None,
-                at: None,
+                ..Default::default()
             }];
-            let url_text = if ctx.setting(&URL_FROM_MAIL).as_bool().unwrap_or(true) {
-                match read_meeting_url(hs, &task.object_id).await {
-                    Ok((Some((url, at)), _)) => {
-                        mail_sources.push(FlowDraftSource {
-                            label: "取引に付いた案内メール（Zoom の参加 URL）".into(),
-                            url: Some(url.clone()),
-                            quote: None,
-                            at,
-                        });
-                        url
-                    }
-                    Ok((None, note)) => {
-                        mail_warnings.push(note.unwrap_or_else(|| {
-                            "取引に付いた案内メールに Zoom の参加 URL が見つかりませんでした"
-                                .to_string()
-                        }));
-                        URL_PLACEHOLDER.to_string()
-                    }
-                    Err(_) => {
-                        mail_warnings.push(
-                            "取引に付いたメールを読めなかったため、会議の URL を確認できませんでした"
-                                .to_string(),
-                        );
-                        URL_PLACEHOLDER.to_string()
+            let url_text = match urls {
+                Ok(found) => {
+                    mail_sources.extend(found.iter().map(|f| FlowDraftSource {
+                        label: "取引に付いた案内メール（Zoom の参加 URL）".into(),
+                        url: Some(f.url.clone()),
+                        at: f.at.clone(),
+                        ..Default::default()
+                    }));
+                    match found.as_slice() {
+                        [] => {
+                            mail_warnings.push(
+                                "アポ日確定の後に送ったメールに、Zoom の参加 URL が見つかりませんでした"
+                                    .to_string(),
+                            );
+                            URL_PLACEHOLDER.to_string()
+                        }
+                        [one] => {
+                            mail_warnings.push(format!(
+                                "会議の URL は案内メールから写しました。{when} の会議か確かめてください"
+                            ));
+                            one.url.clone()
+                        }
+                        many => {
+                            mail_warnings.push(format!(
+                                "案内メールに別々の会議の URL が {} つあります。根拠に並べたので、この商談のものを選んで入れてください",
+                                many.len()
+                            ));
+                            URL_PLACEHOLDER.to_string()
+                        }
                     }
                 }
-            } else {
-                mail_warnings.push(
-                    "会議の URL は取引に付いた案内メールから読みます（設定で止めています）"
-                        .to_string(),
-                );
-                URL_PLACEHOLDER.to_string()
+                Err(why) => {
+                    mail_warnings.push(why);
+                    URL_PLACEHOLDER.to_string()
+                }
             };
 
-            let when = meeting_text(props, meeting);
             let body_tpl = setting_text(ctx, &MAIL_BODY);
             let subject_tpl = setting_text(ctx, &MAIL_SUBJECT);
             let mut values: Vec<(&str, &str)> =
@@ -688,7 +846,7 @@ impl Drafter for Premeeting {
             if let Some(c) = company.as_deref() {
                 values.push(("会社名", c));
             }
-            if let Some(p) = owner_name.as_deref() {
+            if let Some(p) = attendee {
                 values.push(("出る人", p));
             }
             drafts.push(FlowDraft {
@@ -721,7 +879,7 @@ impl Drafter for Premeeting {
             let mut slack_warnings = Vec::new();
             if channel.is_empty() {
                 slack_warnings.push(
-                    "投稿先のチャンネルが設定されていません（設定 maekaku.slack_channel か FLOW_MAEKAKU_SLACK_CHANNEL）"
+                    "投稿先のチャンネルが設定されていません。管理者が設定の「前確のまとめの投稿先チャンネル」に入れてください"
                         .to_string(),
                 );
             }
@@ -734,7 +892,7 @@ impl Drafter for Premeeting {
                 kind: FlowDraftKind::Notice,
                 title: "Slack のチャンネルへのまとめ（1 日 1 通）".into(),
                 body_text: Some(format!(
-                    "この取引の行:\n{}\n\n{} のまとめ 1 通は、朝の周回が 1 日 1 回まとめて送ります。",
+                    "この取引の行:\n{}\n\n{} のまとめ 1 通は、朝に 1 日 1 回まとめて送ります。",
                     outcome.line(&base),
                     meeting.format("%m/%d")
                 )),
@@ -771,8 +929,7 @@ impl Drafter for Premeeting {
         // 1 取引のボタンから送ると、その日の対象 1 件ごとに投稿が重なる。まとめの 1 通は朝の周回が作る
         Box::pin(async {
             SendOutcome::Failed(
-                "まとめの 1 通は、朝の周回（2-0 の 2 段目）が 1 日 1 回まとめて送ります。ここでは送りません"
-                    .into(),
+                "まとめの 1 通は、朝に 1 日 1 回まとめて送ります。ここでは送りません".into(),
             )
         })
     }
@@ -871,11 +1028,28 @@ mod tests {
         props.insert("hubspot_owner_id".into(), json!(OWNER_ID));
         props.insert(
             "scheduled_business_meeting_date".into(),
-            json!("2026-12-16T05:00:00.000Z"),
+            json!("2026-12-16"),
         );
+        props.insert(TIME_PROP.into(), json!("14：00"));
         props.insert("bpo_23".into(), json!(""));
         props.insert(maekaku::entered_prop(), json!("2026-12-14T01:00:00.000Z"));
-        json!({ "id": DEAL_ID, "properties": Value::Object(props) })
+        json!({
+            "id": DEAL_ID,
+            "properties": Value::Object(props),
+            "associations": {
+                "contacts": {"results": [{"id": "901", "type": "deal_to_contact"}]},
+                "companies": {"results": [{"id": "801", "type": "deal_to_company"}]},
+                "emails": {"results": [{"id": "701", "type": "deal_to_email"}]}
+            }
+        })
+    }
+
+    /// 取引に付いた通話を足す
+    fn with_calls(mut deal: Value, calls: &[Value]) -> Value {
+        deal["associations"]["calls"] = json!({
+            "results": calls.iter().map(|c| json!({"id": c["id"], "type": "deal_to_call"})).collect::<Vec<_>>()
+        });
+        deal
     }
 
     /// 関連が無いときの応答 (HubSpot は NO_ASSOCIATIONS_FOUND を返す)
@@ -902,57 +1076,118 @@ mod tests {
         json!({ "results": results })
     }
 
-    /// 読むもの一式。`calls` は取引に付いた通話 (空なら関連なし)
+    fn email(id: &str, at: &str, body: &str) -> Value {
+        json!({
+            "id": id,
+            "properties": {
+                "hs_email_text": body,
+                "hs_email_html": "",
+                "hs_timestamp": at,
+                "hs_email_direction": "EMAIL"
+            }
+        })
+    }
+
+    fn guide() -> Value {
+        email(
+            "701",
+            "2026-12-14T02:00:00.000Z",
+            "Zoom でお話しします。\n参加 URL: https://example.zoom.us/j/1234567890?pwd=abc&am=1\n",
+        )
+    }
+
+    /// 読むもの一式
+    struct World {
+        deal: Value,
+        /// 取引に付いた通話
+        calls: Vec<Value>,
+        /// コンタクトだけに付いた通話
+        contact_calls: Vec<Value>,
+        emails: Vec<Value>,
+    }
+
+    fn world(calls: &[Value]) -> World {
+        World {
+            deal: with_calls(deal_props(), calls),
+            calls: calls.to_vec(),
+            contact_calls: vec![],
+            emails: vec![guide()],
+        }
+    }
+
     fn responder(calls: &[Value]) -> Responder {
-        let calls = calls.to_vec();
+        serve(world(calls))
+    }
+
+    fn serve(w: World) -> Responder {
+        let pick = |all: &[Value], body: &Value| {
+            let ids: Vec<&str> = body["inputs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x["id"].as_str())
+                .collect();
+            batch(
+                all.iter()
+                    .filter(|r| ids.contains(&r["id"].as_str().unwrap()))
+                    .cloned()
+                    .collect(),
+            )
+        };
         Arc::new(
-            move |method: &str, path: &str, _body: &Value| match (method, path) {
-                ("GET", p) if p == format!("/crm/v3/objects/deals/{DEAL_ID}") => deal_props(),
+            move |method: &str, path: &str, body: &Value| match (method, path) {
+                ("GET", p) if p == format!("/crm/v3/objects/deals/{DEAL_ID}") => w.deal.clone(),
                 ("GET", p) if p == format!("/crm/v3/owners/{OWNER_ID}") => {
                     json!({"id": OWNER_ID, "firstName": "担当", "lastName": "一号"})
                 }
-                ("POST", "/crm/v4/associations/deals/calls/batch/read") => {
-                    if calls.is_empty() {
-                        no_assoc(DEAL_ID)
+                ("POST", "/crm/v4/associations/contacts/calls/batch/read") => {
+                    if w.contact_calls.is_empty() {
+                        no_assoc("901")
                     } else {
-                        let ids: Vec<String> = calls
+                        let ids: Vec<&str> = w
+                            .contact_calls
                             .iter()
-                            .map(|c| c["id"].as_str().unwrap().to_string())
+                            .map(|c| c["id"].as_str().unwrap())
                             .collect();
-                        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-                        assoc(DEAL_ID, &refs)
+                        assoc("901", &ids)
                     }
                 }
-                ("POST", "/crm/v3/objects/calls/batch/read") => batch(calls.clone()),
-                ("POST", "/crm/v4/associations/deals/contacts/batch/read") => {
-                    assoc(DEAL_ID, &["901"])
+                ("POST", "/crm/v3/objects/calls/batch/read") => {
+                    let all: Vec<Value> = w.calls.iter().chain(&w.contact_calls).cloned().collect();
+                    pick(&all, body)
                 }
                 ("POST", "/crm/v3/objects/contacts/batch/read") => batch(vec![json!({
                     "id": "901",
                     "properties": {"email": "customer@example.com"}
                 })]),
-                ("POST", "/crm/v4/associations/deals/companies/batch/read") => {
-                    assoc(DEAL_ID, &["801"])
-                }
                 ("POST", "/crm/v3/objects/companies/batch/read") => batch(vec![json!({
                     "id": "801",
                     "properties": {"name": "架空会社"}
                 })]),
-                ("POST", "/crm/v4/associations/deals/emails/batch/read") => {
-                    assoc(DEAL_ID, &["701"])
-                }
-                ("POST", "/crm/v3/objects/emails/batch/read") => batch(vec![json!({
-                    "id": "701",
-                    "properties": {
-                        "hs_email_text": "Zoom でお話しします。\n参加 URL: https://example.zoom.us/j/1234567890?pwd=abc&am=1\n",
-                        "hs_email_html": "",
-                        "hs_timestamp": "2026-12-14T02:00:00.000Z",
-                        "hs_email_direction": "EMAIL"
-                    }
-                })]),
+                ("POST", "/crm/v3/objects/emails/batch/read") => pick(&w.emails, body),
                 _ => json!({ "results": [] }),
             },
         )
+    }
+
+    async fn build_with(w: World) -> Vec<FlowDraft> {
+        let (base, seen) = spawn_fake(serve(w)).await;
+        let ctx = DraftCtx::for_test(Some(client(&base)), None);
+        let drafts = drafter(None).build(&task(), &ctx).await.unwrap();
+        no_writes(&seen);
+        drafts
+    }
+
+    fn drafter(judge: Option<Arc<dyn maekaku::Judge>>) -> Premeeting {
+        Premeeting {
+            judge,
+            memory: JudgeMemory::new(),
+            judge_limit: Duration::from_secs(5),
+        }
+    }
+
+    fn warned(d: &FlowDraft, text: &str) -> bool {
+        d.warnings.iter().any(|w| w.contains(text))
     }
 
     fn call(id: &str, at: &str, transcript: Option<&str>, memo: &str) -> Value {
@@ -1054,7 +1289,9 @@ mod tests {
             "{body}"
         );
         assert!(mail.switch.is_none(), "顧客へ送るボタンを作らない");
-        assert!(mail.warnings.is_empty(), "{:?}", mail.warnings);
+        // 1 つだけ見つかった URL は入れるが、確かめてもらう
+        assert_eq!(mail.warnings.len(), 1, "{:?}", mail.warnings);
+        assert!(warned(mail, "14:00 の会議か確かめてください"));
 
         let slack = &drafts[2];
         assert_eq!(slack.id, "slack");
@@ -1091,9 +1328,7 @@ mod tests {
             }))]),
             Mutex::new(0),
         ));
-        let drafter = Premeeting {
-            judge: Some(judge.clone()),
-        };
+        let drafter = drafter(Some(judge.clone()));
         let ctx = DraftCtx::for_test(Some(client(&base)), None);
         let drafts = drafter.build(&task(), &ctx).await.unwrap();
 
@@ -1142,7 +1377,7 @@ mod tests {
             }))]),
             Mutex::new(0),
         ));
-        let drafter = Premeeting { judge: Some(judge) };
+        let drafter = drafter(Some(judge));
         let ctx = DraftCtx::for_test(Some(client(&base)), None);
         let drafts = drafter.build(&task(), &ctx).await.unwrap();
         assert_eq!(drafts[0].title, "前確の判定：確かめられない");
@@ -1164,7 +1399,7 @@ mod tests {
         .await;
         let ctx = DraftCtx::for_test(Some(client(&base)), None);
         // 判定の口が無い (鍵が無い) とき
-        let drafter = Premeeting { judge: None };
+        let drafter = drafter(None);
         let drafts = drafter.build(&task(), &ctx).await.unwrap();
         assert_eq!(drafts[0].title, "前確の判定：確かめられない");
         assert!(drafts[0]
@@ -1204,7 +1439,7 @@ mod tests {
             if method == "GET" && path == format!("/crm/v3/objects/deals/{DEAL_ID}") {
                 return deal_props();
             }
-            // 関連を読めない
+            // 担当者の通話の関連を読めない
             json!({ "results": [] })
         }))
         .await;
@@ -1236,24 +1471,168 @@ mod tests {
         assert!(drafts[0].warnings[0].contains("商談予定日が読めません"));
     }
 
+    /// 直す前は「未実施」になっていた
+    #[tokio::test]
+    async fn 担当者だけに付いた通話も見る() {
+        let mut w = world(&[]);
+        w.contact_calls = vec![call("601", "2026-12-15T00:00:00.000Z", None, "")];
+        let d = &build_with(w).await[0];
+        assert_eq!(d.title, "前確の判定：確かめられない");
+        assert_eq!(d.fields[2].proposed.as_deref(), Some("1 件"));
+        assert!(warned(d, "文字起こしもメモも無い"), "{:?}", d.warnings);
+    }
+
+    #[tokio::test]
+    async fn 取引と担当者の両方に付いた通話は1件に数える() {
+        let c = call("602", "2026-12-15T00:00:00.000Z", None, "");
+        let mut w = world(std::slice::from_ref(&c));
+        w.calls.clear(); // 同じ通話の記録は 1 つ
+        w.contact_calls = vec![c];
+        let d = &build_with(w).await[0];
+        assert_eq!(d.fields[2].proposed.as_deref(), Some("1 件"));
+    }
+
+    /// 答えが返らない MiniMax
+    struct Stuck;
+    impl crate::crm::talk_review::judge::Completer for Stuck {
+        async fn complete(&self, _: &str) -> Result<Value, JudgeError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn 判定が返らなくても確かめられないにして_ほかの下書きは出す() {
+        let (base, _) = spawn_fake(responder(&[call(
+            "603",
+            "2026-12-15T00:00:00.000Z",
+            Some("営業: 確認です\n先方: 大丈夫です"),
+            "",
+        )]))
+        .await;
+        let ctx = DraftCtx::for_test(Some(client(&base)), None);
+        let mut d = drafter(Some(Arc::new(Stuck)));
+        d.judge_limit = Duration::from_millis(50);
+        let task = task();
+        let made = tokio::time::timeout(Duration::from_secs(10), d.build(&task, &ctx)).await;
+        let drafts = made.expect("時間内に作る").unwrap();
+        assert_eq!(drafts[0].title, "前確の判定：確かめられない");
+        assert!(warned(&drafts[0], "判定に時間がかかっています"));
+        assert!(drafts.iter().any(|d| d.id == "mail"));
+    }
+
+    #[test]
+    fn 周回で先に作る_判定の待ちは部品の上限より短い() {
+        assert!(DRAFTER.prebuild());
+        assert!(DRAFTER.judge_limit <= Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn 時刻は時刻の項目から読み_無ければ注意を出す() {
+        let drafts = build_with(world(&[])).await;
+        let m = drafts[1].mail.as_ref().unwrap();
+        assert!(
+            m.subject.contains("2026年12月16日（水）14:00"),
+            "{}",
+            m.subject
+        );
+
+        for (raw, text) in [
+            ("", "時刻が入っていません"),
+            ("午後のどこか", "が読めません"),
+        ] {
+            let mut w = world(&[]);
+            w.deal["properties"][TIME_PROP] = json!(raw);
+            let drafts = build_with(w).await;
+            assert!(warned(&drafts[1], text), "{:?}", drafts[1].warnings);
+            let body = drafts[1].body_text.as_ref().unwrap();
+            assert!(body.contains("日時: 2026年12月16日（水）\n"), "{body}");
+        }
+        assert!(time_warning("3時", parse_jikan("3時"))
+            .unwrap()
+            .contains("午後の時刻でないか"));
+    }
+
+    #[tokio::test]
+    async fn 前の商談のurlは使わず_2つあれば入れずに並べる() {
+        let old = email(
+            "702",
+            "2026-12-01T02:00:00.000Z",
+            "https://example.zoom.us/j/999?pwd=old",
+        );
+        let ids = |ids: &[&str]| json!({"results": ids.iter().map(|i| json!({"id": i, "type": "deal_to_email"})).collect::<Vec<_>>()});
+        // アポ日確定より前のメールだけ
+        let mut w = world(&[]);
+        w.deal["associations"]["emails"] = ids(&["702"]);
+        w.emails = vec![old.clone()];
+        let d = &build_with(w).await[1];
+        assert!(d.body_text.as_ref().unwrap().contains(URL_PLACEHOLDER));
+        assert!(warned(d, "見つかりませんでした"), "{:?}", d.warnings);
+
+        // 後のメールに、別々の会議が 2 つ (同じ会議の書き方違いは 1 つ)
+        let mut w = world(&[]);
+        w.deal["associations"]["emails"] = ids(&["701", "702", "703", "704"]);
+        w.emails = vec![
+            guide(),
+            old,
+            email(
+                "703",
+                "2026-12-14T03:00:00.000Z",
+                "https://example.zoom.us/j/555",
+            ),
+            email(
+                "704",
+                "2026-12-14T04:00:00.000Z",
+                "https://example.zoom.us/j/1234567890",
+            ),
+        ];
+        let d = &build_with(w).await[1];
+        assert!(d.body_text.as_ref().unwrap().contains(URL_PLACEHOLDER));
+        assert!(warned(d, "URL が 2 つあります"), "{:?}", d.warnings);
+        assert_eq!(
+            d.sources
+                .iter()
+                .filter(|s| s.label.contains("Zoom"))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn 会社が無い_担当がアポを取った人のままなら注意を出す() {
+        let mut w = world(&[]);
+        w.deal["associations"]["companies"] = json!({"results": []});
+        w.deal["properties"][APO_OWNER_PROP] = json!(OWNER_ID);
+        let d = &build_with(w).await[1];
+        assert!(warned(d, "{会社名} は手で直して"), "{:?}", d.warnings);
+        assert!(warned(d, "アポを取った人のまま"), "{:?}", d.warnings);
+        assert!(!d.body_text.as_ref().unwrap().contains("一号"));
+    }
+
     #[test]
     fn メールの本文からzoomの参加urlだけを取る() {
         assert_eq!(
-            zoom_join_url("ご案内 https://example.zoom.us/j/123?pwd=x です"),
-            Some("https://example.zoom.us/j/123?pwd=x".to_string())
+            zoom_join_urls("ご案内 https://example.zoom.us/j/123?pwd=x と <a href=\"https://us06web.zoom.us/j/999\">参加</a>"),
+            vec![
+                "https://example.zoom.us/j/123?pwd=x",
+                "https://us06web.zoom.us/j/999"
+            ]
         );
         assert_eq!(
-            zoom_join_url("<a href=\"https://us06web.zoom.us/j/999\">参加</a>"),
-            Some("https://us06web.zoom.us/j/999".to_string())
-        );
-        assert_eq!(
-            zoom_join_url("https://zoom.us/my/name"),
-            Some("https://zoom.us/my/name".to_string())
+            zoom_join_urls("https://zoom.us/my/name"),
+            vec!["https://zoom.us/my/name"]
         );
         // 別のホスト・ほかのページは取らない
-        assert_eq!(zoom_join_url("https://example.com/j/123"), None);
-        assert_eq!(zoom_join_url("https://zoom.us/pricing"), None);
-        assert_eq!(zoom_join_url("参加 URL はありません"), None);
+        for none in [
+            "https://example.com/j/123",
+            "https://zoom.us/pricing",
+            "参加 URL はありません",
+        ] {
+            assert!(zoom_join_urls(none).is_empty(), "{none}");
+        }
+        assert_eq!(
+            meeting_key("https://a.zoom.us/j/1?pwd=x"),
+            meeting_key("https://a.zoom.us/j/1/")
+        );
     }
 
     #[test]
