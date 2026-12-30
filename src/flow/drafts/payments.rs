@@ -264,8 +264,29 @@ pub(super) async fn checked(
     Ok((m, dropped))
 }
 
+/// 期日を過ぎた請求 (J16e の行にする)
+pub(crate) struct Overdue {
+    /// 入金が無いと言い切れるもの (D68・D93 の条件がそろい、催促の案を出せる)
+    pub(crate) ready: Vec<OverdueNotice>,
+    /// 言い切れないものの数
+    pub(crate) held: usize,
+}
+
+pub(crate) async fn overdue(
+    ctx: &DraftCtx,
+    sheet: &dyn SheetSource,
+) -> Result<Overdue, DraftError> {
+    let (m, _) = checked(ctx, sheet).await?;
+    let (ready, held): (Vec<_>, Vec<_>) = (m.notices.into_iter())
+        .partition(|n| n.action == OverdueAction::Reminder && n.reminder_text.is_some());
+    Ok(Overdue {
+        ready,
+        held: held.len(),
+    })
+}
+
 /// 経理の入金のシート (設定が無い・鍵が無いときは理由の文)
-pub(super) fn sheet() -> Result<SheetsClient, DraftError> {
+pub(crate) fn sheet() -> Result<SheetsClient, DraftError> {
     let id = std::env::var(source::PAYMENTS_SHEET_ENV)
         .ok()
         .map(|v| v.trim().to_string())

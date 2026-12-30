@@ -144,8 +144,7 @@ pub(crate) async fn works(service: &JobReadService) -> Result<Works, String> {
         .iter()
         .filter(|(_, d)| listings::is_delivery(d.record.value("pipeline")))
         .map(|(id, d)| {
-            let v = |k| d.record.value(k).unwrap_or("").trim().to_string();
-            let (name, stage) = (v("dealname"), v("dealstage"));
+            let deal = feed_deal(id, d);
             let over = d
                 .assignment
                 .contract_expiration_date
@@ -153,8 +152,8 @@ pub(crate) async fn works(service: &JobReadService) -> Result<Works, String> {
                 .and_then(cs::date10)
                 .is_some_and(|end| end < today);
             Work {
-                operating: !owner_todo::ENDED_STAGES.contains(&stage.as_str())
-                    && !cs::is_excluded_deal(&name, &stage)
+                operating: !owner_todo::ENDED_STAGES.contains(&deal.stage.as_str())
+                    && !cs::is_excluded_deal(&deal.name, &deal.stage)
                     && !over,
                 company: snapshot.companies.get(id).map(|c| c.0.clone()),
                 listings: by_deal.remove(id.as_str()).unwrap_or_default(),
@@ -166,18 +165,44 @@ pub(crate) async fn works(service: &JobReadService) -> Result<Works, String> {
                         undated: f.unknown_dates,
                     })
                 }),
-                deal: FeedDeal {
-                    id: id.clone(),
-                    name,
-                    pipeline: v("pipeline"),
-                    stage,
-                    consultant: d.assignment.consultant.clone().unwrap_or_default(),
-                    owner: d.assignment.hubspot_owner_id.clone().unwrap_or_default(),
-                },
+                deal,
             }
         })
         .collect();
     Ok(Works { list, as_of })
+}
+
+/// 次の MTG の予定日が分かる案件 (画面の「MTG の前の確かめ」と同じ予定) と、予定を読めなかった所 (J22d)
+pub(crate) async fn next_mtg(
+    service: &JobReadService,
+) -> Result<(Vec<(FeedDeal, NaiveDate)>, Vec<String>), String> {
+    let (dates, gaps) = mtg_reminder::next_dates(service)
+        .await
+        .map_err(|e| match e {
+            ToolError::Preparing => "取引の一覧がまだ読めていません".to_string(),
+            ToolError::Cannot(why) => why,
+            ToolError::Read(_) => "HubSpot を読めませんでした".to_string(),
+        })?;
+    let (_, snapshot) = owner_todo::held(service)
+        .await
+        .ok_or("取引の一覧がまだ読めていません")?;
+    let deals = dates
+        .into_iter()
+        .filter_map(|(id, day)| Some((feed_deal(&id, snapshot.deals.get(&id)?), day)))
+        .collect();
+    Ok((deals, gaps))
+}
+
+fn feed_deal(id: &str, d: &owner_todo::WorkDeal) -> FeedDeal {
+    let v = |k| d.record.value(k).unwrap_or("").trim().to_string();
+    FeedDeal {
+        id: id.into(),
+        name: v("dealname"),
+        pipeline: v("pipeline"),
+        stage: v("dealstage"),
+        consultant: d.assignment.consultant.clone().unwrap_or_default(),
+        owner: d.assignment.hubspot_owner_id.clone().unwrap_or_default(),
+    }
 }
 
 fn jst_text(at: DateTime<Utc>) -> String {

@@ -1043,6 +1043,14 @@ impl FlowState {
             let mut records = rec
                 .map(|r| r.records.clone())
                 .unwrap_or_else(|| empty.clone());
+            // ほかの決まりに記録がある取引には出さない決まり (予定日の分かる取引は J22d だけに出す)
+            let other = (rule.rule.unless_rule.as_ref())
+                .filter(|id| rules.iter().any(|r| r.rule.id == **id))
+                .and_then(|id| inner.records.get(id));
+            if let Some(other) = other {
+                let there: HashSet<&str> = other.records.iter().map(|r| r.id.as_str()).collect();
+                Arc::make_mut(&mut records).retain(|r| !there.contains(r.id.as_str()));
+            }
             // 記録が入った取引には出さない決まり (記録を読めないときは出す)
             if let (Some(kind), Some(own)) = (&rule.rule.hide_when_recorded, &inner.own_records) {
                 let hidden = recorded_deals(own, kind);
@@ -1509,6 +1517,7 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
                     .await;
                     flow.feed(source, got);
                 }
+                super::feeds::feed_all(&flow, &state).await;
                 flow.run_cycle(&client, state.audit.as_ref(), now, &portal)
                     .await
             };

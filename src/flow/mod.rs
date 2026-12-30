@@ -18,6 +18,7 @@ pub mod actions;
 pub mod detect;
 pub mod drafts;
 pub mod external;
+pub mod feeds;
 pub mod list_intake;
 pub mod maekaku;
 pub mod order;

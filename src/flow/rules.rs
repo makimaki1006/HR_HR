@@ -654,6 +654,16 @@ impl FlowConfig {
             e.push("決まりが 1 つもありません".into());
         }
         for r in &self.rules {
+            if let Some(other) = &r.unless_rule {
+                let ok = (self.rules.iter())
+                    .any(|x| x.id == *other && x.id != r.id && x.source.is_some());
+                if !ok || r.source.is_some() || r.aggregate.is_some() {
+                    e.push(format!(
+                        "{}: unless_rule「{other}」は、計算から受け取る (source のある) ほかの決まりにしてください",
+                        r.id
+                    ));
+                }
+            }
             if let Some(h) = &r.holding {
                 let ok = self
                     .rules

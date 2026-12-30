@@ -1,5 +1,5 @@
 {
- "note": "流れの見張り役の既定の決まり（つなぎ目 J01〜J25 のうち 35 行（枝の b・c を含む））。値はすべて仮。管理画面の保存（flow_settings）で上書きする。担当の役割は空（空なら fallback に出す）。休みは土日・年末年始（12/29〜1/3）と国民の祝日・振替休日（内閣府の表の 2026・2027 年。2028 年以降は足す）。動かし始める日（go_live_date）より前に始まっていた「やること」は、担当ごと・決まりごとに「前から残っているもの」に畳む（D82）",
+ "note": "流れの見張り役の既定の決まり（つなぎ目 J01〜J25 のうち 41 行（枝の b・c を含む））。値はすべて仮。管理画面の保存（flow_settings）で上書きする。担当の役割は空（空なら fallback に出す）。休みは土日・年末年始（12/29〜1/3）と国民の祝日・振替休日（内閣府の表の 2026・2027 年。2028 年以降は足す）。動かし始める日（go_live_date）より前に始まっていた「やること」は、担当ごと・決まりごとに「前から残っているもの」に畳む（D82）",
  "cadence_minutes": 15,
  "lookback_days": 90,
  "fallback_email": "",
@@ -162,6 +162,26 @@
      "role": "事業部長"
     }
    ],
+   "app_url": "/app/crm"
+  },
+  {
+   "id": "J03c",
+   "note": "A03。前の営業日から後に担当が付いた未済の取引と同じ会社の未済の取引が、もう一方のパイプラインにもある会社の数。営業日の朝 1 回数えて 1 行。0 社なら出さない。仮",
+   "label": "二重に配られた会社",
+   "step_from": "リストを FS・BPO に配った",
+   "action": "同じ会社が FS と BPO の両方に入っていないか確かめ、どちらかに寄せる",
+   "kind": "in_stage",
+   "source": "duplicate_companies",
+   "start_property": "counted_on",
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "role": "事業部長"
+    }
+   ],
+   "can_mark_done": true,
    "app_url": "/app/crm"
   },
   {
@@ -566,6 +586,31 @@
    "read_daily_at": "07:30"
   },
   {
+   "id": "J13",
+   "note": "CloudSign で締結した申込書を、会社名で A ヨミの取引に当てる。営業日の朝 1 回。読む鍵が無い間は出さない。仮",
+   "label": "申込書が返ってきた",
+   "step_from": "申込書が締結された",
+   "action": "返ってきた申込書の中身を確かめ、商談の担当に伝える",
+   "kind": "in_stage",
+   "source": "order_returned",
+   "start_property": "order_signed_at",
+   "stages": [
+    {
+     "pipeline": "21724969",
+     "stage": "Aヨミ：90％（契約手続き中）"
+    }
+   ],
+   "due": {
+    "business_days": 1
+   },
+   "assignee": [
+    {
+     "role": "業務管理部"
+    }
+   ],
+   "can_mark_done": true
+  },
+  {
    "id": "J11",
    "note": "R4（仮）。商談済リード・新　商談実施済リードの今のステージに入った日 + 90 日。最終架電日（bpo_20・risuto_kadennbi）のどちらかがその日以降なら消える。T_ターゲット外案件・再アプローチの必要なしは外す。60 分おき。D85: 担当ごとに 1 行にまとめる（仮）",
    "label": "失注から期間を空けて架電に戻す",
@@ -776,6 +821,30 @@
     }
    ],
    "can_mark_done": true
+  },
+  {
+   "id": "J16e",
+   "note": "D68・D93 の条件がそろった請求だけ。期日の翌営業日から、業務管理部と CS に 1 行ずつ。営業日の朝 1 回。経理のシートが無い・読めないときは出さない。仮",
+   "label": "入金の期日を過ぎた",
+   "step_from": "請求の期日を過ぎた",
+   "action": "入金を確かめる。お客様への連絡は業務管理部がする（CS は知っておく）",
+   "kind": "in_stage",
+   "source": "overdue_payments",
+   "start_property": "payment_due_on",
+   "show_after_business_days": 1,
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "owner_property": "cs_owner"
+    },
+    {
+     "role": "業務管理部"
+    }
+   ],
+   "can_mark_done": true,
+   "lookback_days": 730
   },
   {
    "id": "J17",
@@ -1077,11 +1146,12 @@
   },
   {
    "id": "J22",
-   "note": "R27（仮）。今のステージ（求人出稿完了・継続_定期実施前（早巻き）・定期 1〜11）に入った日 + 35 日",
+   "note": "R27（仮）。今のステージ（求人出稿完了・継続_定期実施前（早巻き）・定期 1〜11）に入った日 + 35 日。予定日が分かる取引は J22d に出し、ここには出さない",
    "label": "定期 MTG",
    "step_from": "定期 MTG のステージに入った",
    "action": "次の定期 MTG を行う",
    "kind": "date_offset",
+   "unless_rule": "J22d",
    "stages": [
     {
      "pipeline": "21596025",
@@ -1152,6 +1222,128 @@
     }
    ],
    "app_url": "/app/job-copy?deal={id}"
+  },
+  {
+   "id": "J22b",
+   "note": "求人を一度は載せたのに、掲載中が 0 件の案件。最後の掲載が終わった翌営業日から（終わって 2 日たってから）。同じ会社の別の契約に掲載中があれば出さない。仮",
+   "label": "掲載中の求人が 0 件",
+   "step_from": "最後の求人の掲載が終わった",
+   "action": "掲載を続けるかを顧客に確かめ、再掲載か新しい求人を出す",
+   "kind": "in_stage",
+   "source": "zero_live",
+   "start_property": "live_ended_on",
+   "pipelines": [
+    "21596025"
+   ],
+   "show_after_business_days": 1,
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "owner_property": "consultant"
+    }
+   ],
+   "lookback_days": 365,
+   "app_url": "/app/job-copy?deal={id}"
+  },
+  {
+   "id": "J22c",
+   "note": "D104。毎週金曜（休みならその後の営業日）。掲載中の求人があるのに、その日までの 7 日に応募が無い案件。確かめられない案件は件数だけ出す。仮",
+   "label": "7 日応募が無い",
+   "step_from": "7 日応募が無かった",
+   "action": "応募が無いことを顧客に知らせ、求人の見直しを相談する",
+   "kind": "in_stage",
+   "source": "quiet_week",
+   "start_property": "quiet_week_on",
+   "pipelines": [
+    "21596025"
+   ],
+   "due": {
+    "business_days": 1
+   },
+   "assignee": [
+    {
+     "owner_property": "consultant"
+    }
+   ],
+   "can_mark_done": true,
+   "app_url": "/app/job-copy?deal={id}"
+  },
+  {
+   "id": "J22d",
+   "note": "D24。予定日は「MTG の前の確かめ」と同じ（Zoom の予定・議事の次回予定・メールの推定）。予定日が分からない取引は J22 のまま。仮",
+   "label": "定期 MTG の準備",
+   "step_from": "定期 MTG の予定日が近い",
+   "action": "報告書を直し、前回までに決まったことを確かめる",
+   "kind": "in_stage",
+   "source": "next_mtg",
+   "start_property": "mtg_prepare_on",
+   "stages": [
+    {
+     "pipeline": "21596025",
+     "stage": "求人出稿完了"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "継続_定期実施前（早巻き）"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期1"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期2"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期3"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期4"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期5"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期6"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期7"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期8"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期9"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期10"
+    },
+    {
+     "pipeline": "21596025",
+     "stage": "定期11"
+    }
+   ],
+   "due": {
+    "property": "mtg_ready_by"
+   },
+   "assignee": [
+    {
+     "owner_property": "consultant"
+    }
+   ],
+   "can_mark_done": true,
+   "app_url": "/app/job-copy?deal={id}",
+   "keep_if_on_or_after_go_live": "mtg_on"
   },
   {
    "id": "J23",

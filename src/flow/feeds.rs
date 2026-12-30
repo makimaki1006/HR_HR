@@ -1,0 +1,773 @@
+//! 決まりの表のうち、HR_HR の中の計算から行を作る決まりに渡す記録 ([`RecordSource`])。
+//!
+//! | 決まり | 計算 | いつ |
+//! |---|---|---|
+//! | J22b 掲載中 0 件・J22c 7 日応募が無い | 案件管理の手元の控え (`tools::flow_feed`) | 周回ごと (HubSpot は読まない) |
+//! | J22d 定期 MTG の 2 営業日前 | MTG の前の知らせと同じ予定 (`tools::mtg_reminder`) | 営業日の朝 1 回 |
+//! | J13 申込書が返ってきた | CloudSign の締結済みの書類と、A ヨミの取引 | 営業日の朝 1 回 |
+//! | J16e 入金の期日を過ぎた | 経理の入金のシート (4-4 と同じ照らし) | 営業日の朝 1 回 |
+//! | J03c 二重に配られた会社 | HubSpot の担当が付いた取引と、その会社の取引 | 営業日の朝 1 回 |
+//!
+//! - 朝 1 回のものは周回と別のタスクで計算し、周回を待たせない。結果はプロセス内に持ち、周回ごとに渡し直す
+//!   (再起動したら、営業日の 7〜19 時なら計算し直す)
+//! - 読めないこと・決められないことを「無い」と言わない。読めなければ理由を、決められない件数は注意を渡す
+//! - 書き込み・送信はしない。行の題に額・連絡先・応募者の名前を入れない
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Timelike, Utc, Weekday};
+use serde_json::{json, Value};
+
+use super::detect::{jst, BusinessCalendar, FlowRecord};
+use super::drafts;
+use super::rules::RecordSource;
+use super::worker::{Fed, FlowState};
+use crate::handlers::job_copy_live::deal_access;
+use crate::handlers::job_copy_live::flow_feed::{self, FeedDeal, Found, Works};
+use crate::hubspot::HubSpotClient;
+use crate::AppState;
+
+/// 朝 1 回の計算をしてよい時 (日本時間。営業日だけ)
+const HOURS: std::ops::Range<u32> = 7..19;
+/// 1 日に試す回数
+const MAX_TRIES: u32 = 3;
+/// やり直すまでに空ける時間
+const RETRY_AFTER: chrono::Duration = chrono::Duration::minutes(15);
+/// 1 つの計算の上限
+const DEADLINE: Duration = Duration::from_secs(10 * 60);
+/// 記録がもう当てはまらなくなる日 (この日を過ぎたら渡さない)。計算は朝だけなので、日付で落とす
+const UNTIL: &str = "until";
+
+/// 新規営業・BPO・商談のパイプライン
+const FS: &str = "default";
+const BPO: &str = "753186575";
+const SHODAN: &str = "21724969";
+/// 申込書のやり取りをしている商談のステージ (J10 と同じ)
+const A_YOMI: &str = "Aヨミ：90％（契約手続き中）";
+
+/// 周回の前に、使う決まりの記録を渡す。朝 1 回の計算は別のタスクで始め、ここでは待たない
+pub(crate) async fn feed_all(flow: &Arc<FlowState>, state: &Arc<AppState>) {
+    let audit = state.audit.as_ref();
+    let cal = flow.calendar(audit).await;
+    let now = Utc::now().with_timezone(&jst());
+    let today = now.date_naive();
+    let (zero, quiet) = (RecordSource::ZeroLive, RecordSource::QuietWeek);
+    let (use_zero, use_quiet) = (
+        flow.uses(zero, audit).await,
+        flow.uses(quiet, audit).await,
+    );
+    if use_zero || use_quiet {
+        let works = works().await;
+        if use_zero {
+            flow.feed(zero, zero_live(&works, today));
+        }
+        if use_quiet {
+            flow.feed(quiet, quiet_week(&works, today, &cal));
+        }
+    }
+    for source in [
+        RecordSource::NextMtg,
+        RecordSource::OrderReturned,
+        RecordSource::OverduePayments,
+        RecordSource::DuplicateCompanies,
+    ] {
+        if !flow.uses(source, audit).await {
+            continue;
+        }
+        // 読む鍵・シートが無いものは、朝を待たずにそう出す
+        if let Some(why) = not_ready(source) {
+            flow.feed(source, Err(why));
+            continue;
+        }
+        let morning = Morning::global();
+        if morning.start(source, now, &cal) {
+            let (state, cal) = (state.clone(), cal.clone());
+            tokio::spawn(async move {
+                let run = tokio::spawn(async move {
+                    let _task = crate::mem_watch::task(task_name(source));
+                    tokio::time::timeout(DEADLINE, calculate(source, &state, &cal))
+                        .await
+                        .unwrap_or_else(|_| Err("計算が時間内に終わりませんでした".into()))
+                });
+                let got = (run.await)
+                    .unwrap_or_else(|_| Err("計算が途中で止まりました".into()));
+                if let Err(why) = &got {
+                    tracing::warn!(?source, why, "流れの見張り役: 朝の計算ができませんでした");
+                }
+                Morning::global().finish(source, Utc::now().with_timezone(&jst()), got);
+            });
+        }
+        if let Some(fed) = morning.held(source, now, &cal) {
+            flow.feed(source, fed);
+        }
+    }
+}
+
+fn task_name(source: RecordSource) -> &'static str {
+    match source {
+        RecordSource::NextMtg => "flow.feed_next_mtg",
+        RecordSource::OrderReturned => "flow.feed_order_returned",
+        RecordSource::OverduePayments => "flow.feed_overdue",
+        _ => "flow.feed_duplicates",
+    }
+}
+
+fn not_ready(source: RecordSource) -> Option<String> {
+    match source {
+        RecordSource::OrderReturned => drafts::first_check::cloudsign().is_none().then(|| {
+            "CloudSign を読む鍵がまだ入っていないため、返ってきた申込書をまだ読めません".into()
+        }),
+        RecordSource::OverduePayments => drafts::payments::sheet().err().map(|e| e.0),
+        _ => None,
+    }
+}
+
+async fn calculate(source: RecordSource, state: &Arc<AppState>, cal: &BusinessCalendar) -> Fed {
+    match source {
+        RecordSource::NextMtg => next_mtg(cal).await,
+        RecordSource::OverduePayments => overdue(state).await,
+        RecordSource::OrderReturned => order_returned(&hubspot(state)?).await,
+        RecordSource::DuplicateCompanies => {
+            let today = Utc::now().with_timezone(&jst()).date_naive();
+            duplicates(&hubspot(state)?, today, cal).await
+        }
+        _ => Err("朝の計算ではありません".into()),
+    }
+}
+
+fn hubspot(state: &AppState) -> Result<HubSpotClient, String> {
+    (state.crm_hubspot())
+        .map(|c| c.background())
+        .ok_or_else(|| "HubSpot の鍵がありません".into())
+}
+
+// ---------------------------------------------------------------------------
+// 朝 1 回の計算の、始める時と結果
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Slot {
+    /// 今日の (最後に始めた時刻, 回数, 読めたか)
+    tried: Option<(DateTime<FixedOffset>, u32, bool)>,
+    running: bool,
+    /// 最後に読めた結果
+    ok: Option<(DateTime<FixedOffset>, Vec<FlowRecord>, Vec<String>)>,
+    /// 最後の失敗の理由 (その後に読めたら消す)
+    failed: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Morning(Mutex<HashMap<RecordSource, Slot>>);
+
+impl Morning {
+    fn global() -> &'static Morning {
+        static M: OnceLock<Morning> = OnceLock::new();
+        M.get_or_init(Morning::default)
+    }
+
+    /// 今始めてよければ印を付けて true (営業日の 7〜19 時、読めるまで 1 日 3 回、15 分空ける)
+    fn start(&self, s: RecordSource, now: DateTime<FixedOffset>, cal: &BusinessCalendar) -> bool {
+        if !HOURS.contains(&now.hour()) || !cal.is_business_day(now.date_naive()) {
+            return false;
+        }
+        let Ok(mut m) = self.0.lock() else {
+            return false;
+        };
+        let slot = m.entry(s).or_default();
+        let tries = match slot.tried {
+            _ if slot.running => return false,
+            Some((at, tries, ok)) if at.date_naive() == now.date_naive() => {
+                if ok || tries >= MAX_TRIES || now - at < RETRY_AFTER {
+                    return false;
+                }
+                tries + 1
+            }
+            _ => 1,
+        };
+        slot.tried = Some((now, tries, false));
+        slot.running = true;
+        true
+    }
+
+    fn finish(&self, s: RecordSource, now: DateTime<FixedOffset>, got: Fed) {
+        let Ok(mut m) = self.0.lock() else {
+            return;
+        };
+        let slot = m.entry(s).or_default();
+        slot.running = false;
+        match got {
+            Ok((records, notes)) => {
+                if let Some(t) = &mut slot.tried {
+                    t.2 = true;
+                }
+                slot.failed = None;
+                slot.ok = Some((now, records, notes));
+            }
+            Err(why) => slot.failed = Some(why),
+        }
+    }
+
+    /// 周回に渡す結果。読めた次の営業日まで使い、当てはまらなくなった記録は落とす。
+    /// まだ一度も計算していなければ None (「まだ確かめていません」と出る)
+    fn held(&self, s: RecordSource, now: DateTime<FixedOffset>, cal: &BusinessCalendar) -> Option<Fed> {
+        let m = self.0.lock().ok()?;
+        let slot = m.get(&s)?;
+        let today = now.date_naive();
+        match &slot.ok {
+            Some((at, records, notes)) if cal.between(at.date_naive(), today) <= 1 => {
+                let day = today.to_string();
+                let records = (records.iter())
+                    .filter(|r| r.prop(UNTIL).is_none_or(|u| u >= day.as_str()))
+                    .cloned()
+                    .collect();
+                let mut notes = notes.clone();
+                if let Some(why) = &slot.failed {
+                    notes.push(format!(
+                        "{why}（{}に確かめた結果を出しています）",
+                        at.format("%m/%d %H:%M")
+                    ));
+                }
+                Some(Ok((records, notes)))
+            }
+            Some((at, ..)) => Some(Err(slot.failed.clone().unwrap_or_else(|| {
+                format!("{}より後に確かめていません", at.format("%m/%d %H:%M"))
+            }))),
+            None => slot.failed.clone().map(Err),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// J22b・J22c: 掲載と応募
+// ---------------------------------------------------------------------------
+
+async fn works() -> Result<Works, String> {
+    let service = deal_access::registered().ok_or("HubSpot の鍵がありません")?;
+    flow_feed::works(&service).await
+}
+
+fn deal_name(d: &FeedDeal) -> String {
+    match d.name.trim() {
+        "" => format!("取引 {}", d.id),
+        n => n.to_string(),
+    }
+}
+
+fn cs_record(source: RecordSource, d: &FeedDeal, title: String, start: NaiveDate) -> FlowRecord {
+    record(
+        &d.id,
+        title,
+        (&d.pipeline, &d.stage),
+        &[
+            (source.start_property(), start.to_string()),
+            ("consultant", d.consultant.clone()),
+            ("hubspot_owner_id", d.owner.clone()),
+        ],
+    )
+}
+
+fn record(id: &str, title: String, at: (&str, &str), props: &[(&str, String)]) -> FlowRecord {
+    FlowRecord {
+        id: id.into(),
+        title,
+        pipeline: at.0.into(),
+        stage: at.1.into(),
+        props: (props.iter())
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// 見つかった案件を記録にする。確かめられなかった件数は注意に出す
+fn found(w: &Works, f: Found, unknown: &str, make: impl Fn(&FeedDeal, NaiveDate) -> FlowRecord) -> Fed {
+    let mut notes: Vec<String> = w.old_note(Utc::now()).into_iter().collect();
+    if f.unknown > 0 {
+        notes.push(format!("{unknown}案件が {} 件あります（やることには出していません）", f.unknown));
+    }
+    Ok((f.deals.iter().map(|(d, day)| make(d, *day)).collect(), notes))
+}
+
+fn zero_live(works: &Result<Works, String>, today: NaiveDate) -> Fed {
+    let w = works.as_ref().map_err(String::clone)?;
+    let unknown = "掲載中の求人が 0 件か、いつ終わったかを確かめられない";
+    found(w, w.zero_live(today), unknown, |d, ended| {
+        let title = format!(
+            "{}（掲載中の求人 0 件、最後の掲載は {} まで）",
+            deal_name(d),
+            ended.format("%m/%d")
+        );
+        cs_record(RecordSource::ZeroLive, d, title, ended)
+    })
+}
+
+/// 今日までで一番新しい週の回の日 (金曜。休みならその後の営業日)
+fn weekly_day(today: NaiveDate, cal: &BusinessCalendar) -> NaiveDate {
+    let back = (today.weekday().num_days_from_monday() + 7
+        - Weekday::Fri.num_days_from_monday())
+        % 7;
+    let mut friday = today - chrono::Duration::days(back as i64);
+    // 年末年始のように、金曜の後の営業日がまだ来ていなければ、前の週の回
+    for _ in 0..8 {
+        let on = cal.on_or_after(friday);
+        if on <= today {
+            return on;
+        }
+        friday -= chrono::Duration::days(7);
+    }
+    friday
+}
+
+fn quiet_week(works: &Result<Works, String>, today: NaiveDate, cal: &BusinessCalendar) -> Fed {
+    let w = works.as_ref().map_err(String::clone)?;
+    let on = weekly_day(today, cal);
+    let unknown = "掲載中の求人の応募が 7 日無いかを確かめられない";
+    found(w, w.quiet_week(on, today), unknown, |d, on| {
+        let title = format!("{}（7 日応募なし、{} 時点）", deal_name(d), on.format("%m/%d"));
+        cs_record(RecordSource::QuietWeek, d, title, on)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// J22d: 定期 MTG の予定日
+// ---------------------------------------------------------------------------
+
+/// 予定日が分かる取引の全部 (先の予定も入れる。J22 は、ここに入った取引には出ない)
+async fn next_mtg(cal: &BusinessCalendar) -> Fed {
+    let service = deal_access::registered().ok_or("HubSpot の鍵がありません")?;
+    let (dates, gaps) = flow_feed::next_mtg(&service).await?;
+    let records = (dates.iter())
+        .map(|(d, day)| mtg_record(d, *day, cal))
+        .collect();
+    let notes = (!gaps.is_empty())
+        .then(|| {
+            format!(
+                "{}を読めなかったので、その分の予定日は分かりません（分からない取引は、今までの「定期 MTG」の行で出します）",
+                gaps.join("・")
+            )
+        })
+        .into_iter()
+        .collect();
+    Ok((records, notes))
+}
+
+fn mtg_record(d: &FeedDeal, day: NaiveDate, cal: &BusinessCalendar) -> FlowRecord {
+    let title = format!("{}（MTG の予定 {}）", deal_name(d), day.format("%m/%d"));
+    let mut r = cs_record(RecordSource::NextMtg, d, title, cal.sub(day, 2));
+    // 期限は MTG の前の営業日。MTG の日を過ぎたら出さない
+    r.props
+        .insert("mtg_ready_by".into(), cal.sub(day, 1).to_string());
+    r.props.insert("mtg_on".into(), day.to_string());
+    r.props.insert(UNTIL.into(), day.to_string());
+    r
+}
+
+// ---------------------------------------------------------------------------
+// J13: 申込書が返ってきた
+// ---------------------------------------------------------------------------
+
+/// 締結した申込書を、何日前まで見るか (仮。下書きが書類を探す範囲と同じ)
+const SIGNED_DAYS: i64 = 14;
+
+/// A ヨミの商談のうち、締結した申込書が見つかったもの。会社名で当て、1 つに決まらないものは出さない
+async fn order_returned(hs: &HubSpotClient) -> Fed {
+    let client = drafts::first_check::cloudsign().ok_or("CloudSign を読む鍵がありません")?;
+    let from = (Utc::now() - chrono::Duration::days(SIGNED_DAYS)).to_rfc3339();
+    let docs = drafts::first_check::signed_since(client, Some(from)).await?;
+    let docs: Vec<_> = (docs.into_iter())
+        .filter(|d| d.title.contains("申込書"))
+        .collect();
+    if docs.is_empty() {
+        return Ok((vec![], vec![]));
+    }
+    let deals = a_yomi_deals(hs).await?;
+    Ok(match_orders(&docs, &deals))
+}
+
+/// 商談の取引 (会社名つき)
+struct OrderDeal {
+    deal: FeedDeal,
+    company: String,
+}
+
+async fn a_yomi_deals(hs: &HubSpotClient) -> Result<Vec<OrderDeal>, String> {
+    let defs = hs.deal_pipelines().await.map_err(unread)?;
+    let stage = list(&defs, "results")
+        .filter(|p| p["id"] == SHODAN)
+        .flat_map(|p| list(p, "stages"))
+        .find(|s| s["label"].as_str().map(str::trim) == Some(A_YOMI))
+        .and_then(|s| s["id"].as_str())
+        .ok_or("商談のステージ「A ヨミ」が HubSpot に見つかりません")?
+        .to_string();
+    let filters = json!([
+        {"propertyName": "pipeline", "operator": "EQ", "value": SHODAN},
+        {"propertyName": "dealstage", "operator": "EQ", "value": stage},
+    ]);
+    let props = ["dealname", "company_name", "hubspot_owner_id"];
+    let rows = search_all(hs, filters, &props).await?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let v = |k: &str| r["properties"][k].as_str().unwrap_or("").trim().to_string();
+            OrderDeal {
+                deal: FeedDeal {
+                    id: r["id"].as_str().unwrap_or("").into(),
+                    name: v("dealname"),
+                    pipeline: SHODAN.into(),
+                    stage: stage.clone(),
+                    owner: v("hubspot_owner_id"),
+                    ..Default::default()
+                },
+                company: v("company_name"),
+            }
+        })
+        .collect())
+}
+
+fn match_orders(
+    docs: &[super::order::cloudsign::Document],
+    deals: &[OrderDeal],
+) -> (Vec<FlowRecord>, Vec<String>) {
+    // 書類 → 会社名が同じ取引
+    let mut by_doc: BTreeMap<&str, Vec<&OrderDeal>> = BTreeMap::new();
+    for d in deals {
+        for doc in drafts::first_check::same_company(docs, &d.company).0 {
+            by_doc.entry(&doc.id).or_default().push(d);
+        }
+    }
+    let mut unsure = 0;
+    let mut best: BTreeMap<&str, (DateTime<FixedOffset>, &str, &OrderDeal)> = BTreeMap::new();
+    for doc in docs {
+        let at = (doc.last_processed_at.as_deref()).and_then(super::detect::parse_hubspot_time);
+        match (by_doc.get(doc.id.as_str()).map(Vec::as_slice), at) {
+            // A ヨミに同じ会社の取引が無い (もう成約に移っている・別の書類)
+            (None, _) => {}
+            (Some([one]), Some(at)) => {
+                // 送り直して 2 通あれば、新しい方
+                let e = best.entry(&one.deal.id).or_insert((at, &doc.id, one));
+                if at > e.0 {
+                    *e = (at, &doc.id, one);
+                }
+            }
+            _ => unsure += 1,
+        }
+    }
+    let source = RecordSource::OrderReturned;
+    let records = (best.into_values())
+        .map(|(at, doc, d)| FlowRecord {
+            key_suffix: format!(":doc:{doc}"),
+            ..record(
+                &d.deal.id,
+                format!("{}（申込書の締結 {}）", deal_name(&d.deal), at.format("%m/%d")),
+                (&d.deal.pipeline, &d.deal.stage),
+                &[
+                    (source.start_property(), at.to_rfc3339()),
+                    ("hubspot_owner_id", d.deal.owner.clone()),
+                ],
+            )
+        })
+        .collect();
+    let mut notes = vec![];
+    if unsure > 0 {
+        notes.push(format!(
+            "会社名が同じ商談が 2 つ以上あるか、締結の日時が読めない申込書が {unsure} 件あります。CloudSign で確かめてください"
+        ));
+    }
+    let nameless = deals.iter().filter(|d| d.company.is_empty()).count();
+    if nameless > 0 {
+        notes.push(format!(
+            "会社名が空の商談が {nameless} 件あり、申込書と照らせていません"
+        ));
+    }
+    (records, notes)
+}
+
+// ---------------------------------------------------------------------------
+// J16e: 入金の期日を過ぎた
+// ---------------------------------------------------------------------------
+
+/// J16e の CS の担当を入れる項目 (業務管理部の行では空にし、役割に出す)
+const CS_OWNER: &str = "cs_owner";
+
+/// 期日を過ぎて、D68・D93 の条件がそろった請求 (催促の案を出せるもの) だけ。取引ごとに業務管理部と CS の 2 つ
+async fn overdue(state: &Arc<AppState>) -> Fed {
+    let hs = hubspot(state)?;
+    let stored = match &state.audit {
+        Some(a) => (drafts::settings::load(a).await)
+            .map_err(|_| "請求の設定を読めませんでした".to_string())?,
+        None => BTreeMap::new(),
+    };
+    let ctx = drafts::DraftCtx {
+        state: state.clone(),
+        hubspot: Some(Arc::new(hs.clone())),
+        audit: state.audit.clone(),
+        now: Utc::now().with_timezone(&jst()),
+        actions: vec![],
+        records: vec![],
+        unread: false,
+        stored_settings: Arc::new(stored),
+    };
+    let sheet = drafts::payments::sheet().map_err(|e| e.0)?;
+    let due = drafts::payments::overdue(&ctx, &sheet).await.map_err(|e| e.0)?;
+    let ids: Vec<String> = due.ready.iter().map(|n| n.deal_id.clone()).collect();
+    if ids.is_empty() {
+        return Ok(overdue_records(&due, &HashMap::new()));
+    }
+    let consultants = consultants(&hs, &ids).await?;
+    Ok(overdue_records(&due, &consultants))
+}
+
+/// 計上の取引 → コンサル担当。取引の項目が空なら、同じ会社の運用中の契約の担当 (1 人に決まるときだけ)
+async fn consultants(
+    hs: &HubSpotClient,
+    ids: &[String],
+) -> Result<HashMap<String, String>, String> {
+    let rows = hs
+        .batch_read("deals", ids, &["consultant"])
+        .await
+        .map_err(unread)?;
+    let mut out: HashMap<String, String> = (rows.into_iter())
+        .filter_map(|r| {
+            let who = r.properties.get("consultant").cloned().flatten()?;
+            (!who.trim().is_empty()).then(|| (r.id, who.trim().to_string()))
+        })
+        .collect();
+    let rest: Vec<String> = (ids.iter())
+        .filter(|id| !out.contains_key(*id))
+        .cloned()
+        .collect();
+    if !rest.is_empty() {
+        let by_company = works().await?.consultant_by_company();
+        let linked = hs
+            .batch_association_ids_complete("deals", "companies", &rest)
+            .await
+            .map_err(unread)?;
+        for (deal, companies) in linked {
+            let who: BTreeSet<&String> = companies
+                .iter()
+                .filter_map(|c| by_company.get(c))
+                .collect();
+            if let (1, Some(one)) = (who.len(), who.first()) {
+                out.insert(deal, (*one).clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn overdue_records(
+    due: &drafts::payments::Overdue,
+    consultants: &HashMap<String, String>,
+) -> (Vec<FlowRecord>, Vec<String>) {
+    let mut records = Vec::new();
+    let mut no_cs = 0;
+    for n in &due.ready {
+        let on = n.due_on;
+        let mut add = |suffix: &str, title: String, cs: String| {
+            let mut r = record(
+                &n.deal_id,
+                title,
+                ("", ""),
+                &[
+                    (RecordSource::OverduePayments.start_property(), on.to_string()),
+                    (CS_OWNER, cs),
+                ],
+            );
+            r.key_suffix = suffix.into();
+            records.push(r);
+        };
+        // 額は題に入れない (CS の行にも出るため)
+        let head = format!("{}（入金の期日 {}）", n.company, on.format("%m/%d"));
+        add(":to:ops", format!("{head} 入金の確かめと連絡"), String::new());
+        match consultants.get(&n.deal_id) {
+            Some(cs) => add(":to:cs", format!("{head} CS への知らせ"), cs.clone()),
+            None => no_cs += 1,
+        }
+    }
+    let mut notes = Vec::new();
+    if due.held > 0 {
+        notes.push(format!(
+            "期日を過ぎていても、入金が無いとは言い切れない請求が {} 件あります（「入金の確かめと未入金」の下書きに並べています）",
+            due.held
+        ));
+    }
+    if no_cs > 0 {
+        notes.push(format!(
+            "CS の担当が決まらない請求が {no_cs} 件あり、業務管理部の行だけを出しています"
+        ));
+    }
+    (records, notes)
+}
+
+// ---------------------------------------------------------------------------
+// J03c: 二重に配られた会社
+// ---------------------------------------------------------------------------
+
+/// 題に並べる会社の数
+const NAMES: usize = 3;
+/// 1 回で読む取引の上限 (HubSpot の検索は 1 つの条件で 10,000 件まで)
+const MAX_DEALS: usize = 9_800;
+
+/// 前の営業日から後に担当が付いた未済の取引のうち、同じ会社の未済の取引が、もう一方のパイプラインにもある会社の数。
+/// 0 社なら何も出さない
+async fn duplicates(hs: &HubSpotClient, today: NaiveDate, cal: &BusinessCalendar) -> Fed {
+    let stages = waiting_stages(&hs.deal_pipelines().await.map_err(unread)?);
+    if [FS, BPO].iter().any(|p| !stages.values().any(|x| x == p)) {
+        return Err("未済のステージが HubSpot に見つかりません".into());
+    }
+    let since = cal
+        .sub(today, 1)
+        .and_hms_opt(0, 0, 0)
+        .and_then(|t| t.and_local_timezone(jst()).single())
+        .ok_or("日付を読めません")?;
+    let filters = json!([
+        {"propertyName": "pipeline", "operator": "IN", "values": [FS, BPO]},
+        {"propertyName": "dealstage", "operator": "IN", "values": stages.keys().collect::<Vec<_>>()},
+        {"propertyName": "hubspot_owner_assigneddate", "operator": "GTE",
+         "value": since.timestamp_millis().to_string()},
+    ]);
+    let fresh: Vec<String> = search_all(hs, filters, &["pipeline"])
+        .await?
+        .iter()
+        .filter_map(|r| Some(r["id"].as_str()?.to_string()))
+        .collect();
+    if fresh.is_empty() {
+        return Ok((vec![], vec![]));
+    }
+    let companies = |m: std::collections::HashMap<String, Vec<String>>| -> Vec<String> {
+        let all: BTreeSet<String> = m.into_values().flatten().collect();
+        all.into_iter().collect()
+    };
+    let ids = companies(
+        hs.batch_association_ids_complete("deals", "companies", &fresh)
+            .await
+            .map_err(unread)?,
+    );
+    let linked = hs
+        .batch_association_ids_complete("companies", "deals", &ids)
+        .await
+        .map_err(unread)?;
+    // 取引が 1 つの会社は、二重にならない
+    let linked: BTreeMap<String, Vec<String>> =
+        (linked.into_iter()).filter(|(_, d)| d.len() > 1).collect();
+    let deals: BTreeSet<String> = linked.values().flatten().cloned().collect();
+    let deals: Vec<String> = deals.into_iter().collect();
+    let rows = hs
+        .batch_read("deals", &deals, &["pipeline", "dealstage", "hubspot_owner_id"])
+        .await
+        .map_err(unread)?;
+    let place: HashMap<String, &str> = (rows.iter())
+        .filter_map(|r| {
+            let v = |k: &str| r.properties.get(k).and_then(|v| v.as_deref()).unwrap_or("");
+            // 担当の付いた、まだ架電していない取引だけ
+            let pipeline = stages.get(v("dealstage"))?;
+            (*pipeline == v("pipeline") && !v("hubspot_owner_id").is_empty())
+                .then(|| (r.id.clone(), pipeline.as_str()))
+        })
+        .collect();
+    let both = in_both(&linked, &place);
+    let shown: Vec<String> = both.iter().take(NAMES).cloned().collect();
+    let mut names = Vec::new();
+    if !shown.is_empty() {
+        for r in (hs.batch_read("companies", &shown, &["name"]).await).map_err(unread)? {
+            names.extend(r.properties.get("name").cloned().flatten());
+        }
+    }
+    Ok((duplicate_record(both.len(), &names, today), vec![]))
+}
+
+/// まだ架電していないステージ (ステージの ID → パイプライン)。表示名に「未済」を含むもの (在庫の表と同じ)
+fn waiting_stages(defs: &Value) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for p in list(defs, "results") {
+        let Some(id) = p["id"].as_str().filter(|id| [FS, BPO].contains(id)) else {
+            continue;
+        };
+        for s in list(p, "stages") {
+            if let (Some(sid), Some(label)) = (s["id"].as_str(), s["label"].as_str()) {
+                if label.contains("未済") {
+                    out.insert(sid.to_string(), id.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 両方のパイプラインに取引がある会社 (会社の ID の順)
+fn in_both(linked: &BTreeMap<String, Vec<String>>, place: &HashMap<String, &str>) -> Vec<String> {
+    (linked.iter())
+        .filter(|(_, deals)| {
+            let has = |p: &str| deals.iter().any(|d| place.get(d) == Some(&p));
+            has(FS) && has(BPO)
+        })
+        .map(|(c, _)| c.clone())
+        .collect()
+}
+
+fn duplicate_record(n: usize, names: &[String], today: NaiveDate) -> Vec<FlowRecord> {
+    if n == 0 {
+        return vec![];
+    }
+    let sample = match (names.is_empty(), n > names.len()) {
+        (true, _) => String::new(),
+        (false, more) => format!("（{}{}）", names.join("・"), if more { " ほか" } else { "" }),
+    };
+    let start = RecordSource::DuplicateCompanies.start_property();
+    vec![record(
+        "",
+        format!("FS と BPO の両方に配られた会社 {n} 社{sample}"),
+        ("", ""),
+        &[(start, today.to_string())],
+    )]
+}
+
+// ---------------------------------------------------------------------------
+// HubSpot の読み方
+// ---------------------------------------------------------------------------
+
+fn unread(e: crate::hubspot::HubSpotError) -> String {
+    tracing::warn!(error_kind = e.error_kind(), "flow: 朝の計算で HubSpot を読めませんでした");
+    "HubSpot を読めませんでした".into()
+}
+
+fn list<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    v[key].as_array().into_iter().flatten()
+}
+
+/// 条件に合う取引の全部。多すぎて読み切れないときは失敗にする (一部だけで数えない)
+async fn search_all(
+    hs: &HubSpotClient,
+    filters: Value,
+    props: &[&str],
+) -> Result<Vec<Value>, String> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let mut body = json!({
+            "filterGroups": [{"filters": filters}],
+            "properties": props,
+            "sorts": [{"propertyName": "hs_object_id", "direction": "ASCENDING"}],
+            "limit": 200,
+        });
+        if let Some(a) = &after {
+            body["after"] = json!(a);
+        }
+        let v = hs.search("deals", body).await.map_err(unread)?;
+        let total = v["total"].as_u64().ok_or("HubSpot の応答を読めません")?;
+        if total as usize > MAX_DEALS {
+            return Err(format!("対象の取引が {total} 件あり、多すぎて数えられません"));
+        }
+        out.extend(list(&v, "results").cloned());
+        after = v["paging"]["next"]["after"].as_str().map(String::from);
+        if after.is_none() {
+            return Ok(out);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "feeds_tests.rs"]
+mod tests;

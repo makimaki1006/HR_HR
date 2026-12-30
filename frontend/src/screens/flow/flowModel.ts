@@ -48,6 +48,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J01b: "list", // 月の最後の営業日: 来月の目標の案
   J02: "list", // リストを集める → HubSpot に入れる
   J03: "list", // 取り込み → FS と BPO に配る
+  J03c: "list", // 配った → 同じ会社が FS と BPO の両方にある
   J04: "call", // 配った → 架電を始める
   J05: "call", // 架電 → アポ日確定
   J05b: "call", // 毎週: ユニット長の 1on1 の材料
@@ -71,6 +72,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J16b: "order", // 月末 → 会計ソフトのファイル
   J16c: "order", // 月初 → 請求書の下書き
   J16d: "order", // 毎週 → 入金の確かめと未入金
+  J16e: "order", // 請求の期日 → 入金が無い
   J17: "handover", // 成約 → CS の担当を決める
   J17b: "handover", // 担当が決まった → 初回の案内を送る
   J18: "handover", // 担当が決まった → FS から CS へ引き継ぐ
@@ -82,6 +84,8 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J21: "applicant", // 掲載 → 応募 → 一次対応
   J21b: "applicant", // 応募 → 顧客への報告
   J22: "operation", // 運用 → 定期 MTG
+  J22b: "operation", // 掲載中の求人が 0 件
+  J22c: "operation", // 毎週金曜 → 7 日応募が無い
   J22d: "operation", // 定期 MTG の予定日の 2 営業日前
   J23: "renewal", // 満了 90 日前 → 継続の情報
   J24: "renewal", // 満了 60 日前 → 継続 MTG

@@ -40,13 +40,13 @@ pub(super) enum Found {
     None(String),
 }
 
-pub(super) fn cloudsign() -> Option<&'static CloudSignClient> {
+pub(crate) fn cloudsign() -> Option<&'static CloudSignClient> {
     static C: OnceLock<Option<CloudSignClient>> = OnceLock::new();
     C.get_or_init(CloudSignClient::from_env).as_ref()
 }
 
 /// 会社名が同じ締結済みの書類 (使う書類, 外した書類)。申込書という名前の書類があれば、それだけを使う
-pub(super) fn same_company<'a>(docs: &'a [Document], company: &str) -> (Vec<&'a Document>, Vec<&'a Document>) {
+pub(crate) fn same_company<'a>(docs: &'a [Document], company: &str) -> (Vec<&'a Document>, Vec<&'a Document>) {
     let want = split_company(company).core;
     if want.is_empty() {
         return Default::default();
@@ -79,7 +79,7 @@ fn unread_text(e: impl std::fmt::Display) -> String {
 }
 
 /// `from` から後に締結した書類の全部。読めない・多すぎるときは理由 (一部だけで「無い」と言わない)
-pub(super) async fn signed_since(
+pub(crate) async fn signed_since(
     client: &CloudSignClient,
     from: Option<String>,
 ) -> Result<Vec<Document>, String> {
