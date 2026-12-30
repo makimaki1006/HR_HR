@@ -59,6 +59,7 @@ pub mod sample;
 // 2-8 担当決定の知らせ
 
 // 2-9 掲載の状態
+pub mod listing_status;
 
 // 2-10 応募者の報告
 
@@ -115,7 +116,7 @@ static ALL: &[&dyn Drafter] = &[
     // 2-8 担当決定の知らせ
 
     // 2-9 掲載の状態
-
+    &listing_status::DRAFTER,
     // 2-10 応募者の報告
 
     // 2-11 定期の報告書
