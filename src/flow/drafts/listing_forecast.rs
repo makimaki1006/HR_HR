@@ -233,11 +233,13 @@ fn count_text(n: usize, unit: &str) -> String {
 pub fn draft_of(answer: &similar::SimilarAnswer, task: &FlowTask, cfg: &ForecastCfg) -> FlowDraft {
     let listings = answer.stats.listings;
     let rates = company_rates(&answer.rows, cfg.min_weeks);
+    // 見せる範囲は既定（担当と管理者だけ）のまま
     let mut sources = vec![FlowDraftSource {
         label: "質問の画面（近い顧客の実績）".into(),
         url: Some("/app/ask".into()),
         quote: None,
         at: None,
+        ..Default::default()
     }];
     if !task.hubspot_url.is_empty() {
         sources.push(FlowDraftSource {
@@ -245,6 +247,7 @@ pub fn draft_of(answer: &similar::SimilarAnswer, task: &FlowTask, cfg: &Forecast
             url: Some(task.hubspot_url.clone()),
             quote: None,
             at: None,
+            ..Default::default()
         });
     }
     let base = FlowDraft {

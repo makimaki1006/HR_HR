@@ -216,11 +216,13 @@ impl Drafter for ApplicantFirst {
                 warnings.push("面接できる日の記録がありません。候補日は空です。".into());
             }
 
+            // 見せる範囲は既定（担当と管理者だけ）のまま
             let mut sources = vec![FlowDraftSource {
                 label: "応募の記録".into(),
                 url: Some(task.hubspot_url.clone()).filter(|u| !u.is_empty()),
                 quote: None,
                 at: None,
+                ..Default::default()
             }];
             if let Some(url) = listing
                 .and_then(|l| https(text(l, "url_hrhakkaa")))
@@ -231,6 +233,7 @@ impl Drafter for ApplicantFirst {
                     url: Some(url),
                     quote: None,
                     at: None,
+                    ..Default::default()
                 });
             }
 
