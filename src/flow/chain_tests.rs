@@ -1327,7 +1327,7 @@ async fn cancelled(c: &mut Chain) {
     .await;
 }
 
-/// 分かれ道: 入金が無い。いまは行が無い (請求・入金は取引に載っていない)
+/// 分かれ道: 入金が無い。取引ごとの行は無く、暦の行 (J16b 会計ソフト・J16c 請求書・J16d 入金の確かめ) で全部まとめて見る
 async fn unpaid(c: &mut Chain) {
     c.deal(
         KEI_DEAL,
