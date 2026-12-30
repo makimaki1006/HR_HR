@@ -1723,7 +1723,12 @@ async fn no_applicant(c: &mut Chain) {
             "0-420",
             LISTING,
             &utc("2027-06-01T10:00"),
-            &[("kyuujin_status", "公開中")],
+            &[
+                ("kyuujin_status", "公開中"),
+                ("hs_v2_date_entered_current_stage", &utc("2027-06-01T10:00")),
+                // 媒体の一覧で見えていないと、応募が 0 件と言えず便りの文を作らない
+                ("saishuu_csv_kenshutsu_bi", "2027-06-15"),
+            ],
         );
         w.link(("deals", NOU_DEAL), ("0-420", LISTING));
     });
@@ -1741,7 +1746,10 @@ async fn no_applicant(c: &mut Chain) {
             "0-420",
             LISTING,
             &utc("2027-06-16T10:00"),
-            &[("kyuujin_status", "公開終了")],
+            &[
+                ("kyuujin_status", "公開終了"),
+                ("hs_v2_date_entered_current_stage", &utc("2027-06-16T10:00")),
+            ],
         );
     });
     c.feed_cs(RecordSource::ZeroLive, "2027-06-16", &[]);
