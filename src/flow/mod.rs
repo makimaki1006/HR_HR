@@ -10,7 +10,10 @@
 //!
 //! HubSpot の読み取り・周回・API は別のファイル (後の PR) で足す。`FLOW_ENABLED=1` のときだけ動く。
 
+pub mod actions;
 pub mod detect;
+pub mod drafts;
+pub mod records;
 pub mod rules;
 
 use serde::{Deserialize, Serialize};
@@ -98,6 +101,7 @@ pub struct FlowTask {
 #[cfg(test)]
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     FlowTasksResponse::export_all(cfg).expect("FlowTasksResponse");
+    drafts::export_ts(cfg);
 }
 
 #[cfg(test)]

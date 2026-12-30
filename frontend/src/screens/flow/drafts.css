@@ -1,0 +1,19 @@
+/* 下書きの欄。印は記号と文字を必ず添える（色だけに頼らない）。色は Okabe-Ito 系。 */
+.flow-draft-panel { padding: 12px 16px; background: #fff; border: 1px solid var(--jc-border, #d5dee5); border-radius: 8px; font-size: 13px; }
+.flow-draft-panel h3 { margin: 8px 0; font-size: 15px; }
+.flow-draft { margin: 0 0 16px; padding: 12px; border: 1px solid var(--jc-border, #d5dee5); border-radius: 6px; }
+.flow-draft h4 { margin: 0 0 8px; font-size: 14px; }
+.flow-draft-panel table { width: 100%; border-collapse: collapse; margin-bottom: 8px; }
+.flow-draft-panel caption { text-align: left; font-weight: 600; }
+.flow-draft-panel th, .flow-draft-panel td { padding: 6px 8px; border-bottom: 1px solid #e6edf2; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.flow-warnings { margin: 0 0 8px; padding: 8px 12px; list-style: none; border-left: 4px solid #d55e00; background: #fdf3ec; }
+.flow-body-text { margin: 0 0 8px; padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; background: #f6f8fa; border-radius: 4px; }
+.flow-mail { display: grid; grid-template-columns: 4em 1fr; gap: 4px 8px; margin: 0 0 8px; }
+.flow-mail dd { margin: 0; overflow-wrap: anywhere; }
+.flow-would { margin: 8px 0; padding-top: 8px; border-top: 1px dashed var(--jc-border, #d5dee5); }
+.flow-would-send { margin: 0 0 8px; padding: 0; list-style: none; }
+.flow-off { color: var(--jc-muted, #5b6b78); }
+.flow-action-note { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 8px 0; padding: 6px 10px; border-left: 4px solid #0072b2; background: #f2f7fb; overflow-wrap: anywhere; }
+.flow-action-failed, .flow-action-unknown { border-left-color: #d55e00; background: #fdf3ec; }
+.flow-sources q { display: block; margin: 2px 0 6px; color: #33424d; }
+.flow-draft-foot { display: flex; align-items: center; gap: 12px; margin: 8px 0 0; color: var(--jc-muted, #5b6b78); }

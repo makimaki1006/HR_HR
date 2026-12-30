@@ -1,0 +1,268 @@
+// 下書き 1 つの共通の見せ方と、部品ごとの画面（drafts/*.tsx）に渡すもの。
+// 書く値・送る文は、スイッチが OFF でも必ず見せる。
+import { useState } from "react";
+import type { FlowActionStatus } from "../../generated/FlowActionStatus";
+import type { FlowDraft } from "../../generated/FlowDraft";
+import type { FlowDraftGroup } from "../../generated/FlowDraftGroup";
+import type { FlowDraftResponse } from "../../generated/FlowDraftResponse";
+import type { FlowTask } from "../../generated/FlowTask";
+import type { WouldWrite } from "../../generated/WouldWrite";
+import { formatDateTimeJst } from "../job-copy/format";
+
+export interface DraftViewProps {
+  task: FlowTask;
+  group: FlowDraftGroup;
+  /** 応答の全体（ほかの部品の下書き・この取引の記録を見るとき）。 */
+  response: FlowDraftResponse;
+  /** 書く・送る・記録の途中（ボタンを押せなくする）。 */
+  busy: boolean;
+  /** 「この案で書く」「作る」。choice は choose が one のときに選んだ番号。 */
+  act: (draft: FlowDraft, choice: number | null) => Promise<void>;
+  /** HR_HR 側の記録を入れる（HubSpot には書かない）。入ったら true。 */
+  saveRecord: (kind: string, value: string, subId?: string) => Promise<boolean>;
+}
+
+const EMPTY = "（空）";
+const CHANNEL_LABEL = { slack: "Slack", zoom: "Zoom" } as const;
+
+function fromText(w: WouldWrite): string {
+  return w.from_text ?? w.from ?? EMPTY;
+}
+
+/** 開いてよいリンクだけにする（https と社内の画面）。 */
+export function safeHref(url: string | null): string | null {
+  if (url === null) return null;
+  return url.startsWith("https://") || /^\/app\/[^/]/.test(url) ? url : null;
+}
+
+export function CopyButton({ text, label }: { text: string; label: string }) {
+  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text);
+      setState("copied");
+    } catch {
+      setState("failed");
+    }
+  }
+  return (
+    <button type="button" className="jc-button" onClick={() => void copy()}>
+      {state === "copied"
+        ? "コピーしました"
+        : state === "failed"
+          ? "コピーできません。選んでコピーしてください"
+          : label}
+    </button>
+  );
+}
+
+function ActionNote({ action }: { action: FlowActionStatus }) {
+  const when = formatDateTimeJst(action.at);
+  const head = {
+    reserved: "実行しています",
+    done: "済み",
+    failed: "できませんでした（何も変わっていません）",
+    unknown:
+      "できたかどうか分かりません。HubSpot などの画面で確かめてください（この画面からはやり直せません）",
+  }[action.state];
+  return (
+    <p className={`flow-action-note flow-action-${action.state}`} role="status">
+      <b>{head}</b>
+      <span>
+        {action.by} ・ {when}
+      </span>
+      {action.result !== "" && <span>{action.result}</span>}
+    </p>
+  );
+}
+
+/** 書く・送るの一覧と、押す所。 */
+function ActBlock({
+  draft,
+  action,
+  busy,
+  act,
+}: {
+  draft: FlowDraft;
+  action: FlowActionStatus | undefined;
+  busy: boolean;
+  act: DraftViewProps["act"];
+}) {
+  const [choice, setChoice] = useState<number | null>(null);
+  const pick = draft.choose === "one";
+  const total = draft.would_write.length + draft.would_send.length;
+  if (total === 0) return null;
+  const pressable =
+    draft.switch?.mode === "button" &&
+    (action === undefined || action.state === "failed");
+  const name = `flow-choice-${draft.id}`;
+  const chooser = (i: number, label: string) =>
+    pick && (
+      <input
+        type="radio"
+        name={name}
+        aria-label={label}
+        checked={choice === i}
+        disabled={!pressable || busy}
+        onChange={() => {
+          setChoice(i);
+        }}
+      />
+    );
+  return (
+    <div className="flow-would">
+      {draft.would_write.length > 0 && (
+        <table className="flow-table">
+          <caption>HubSpot に書く値{pick ? "（1 つ選ぶ）" : ""}</caption>
+          <thead>
+            <tr>
+              <th scope="col">項目</th>
+              <th scope="col">今の値</th>
+              <th scope="col">書く値</th>
+            </tr>
+          </thead>
+          <tbody>
+            {draft.would_write.map((w, i) => {
+              const to = w.to_text ?? w.to;
+              return (
+                <tr key={`${w.id}:${w.property}:${w.to}`}>
+                  <th scope="row">
+                    {chooser(i, `${w.label} ${to}`)} {w.label}
+                  </th>
+                  <td>{fromText(w)}</td>
+                  <td>
+                    <span aria-hidden="true">→ </span>
+                    {to === "" ? EMPTY : to}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+      {draft.would_send.length > 0 && (
+        <ul className="flow-would-send">
+          {draft.would_send.map((s, i) => (
+            <li key={`${s.channel}:${s.to}:${s.summary}`}>
+              {chooser(i, s.summary)}
+              <b>{CHANNEL_LABEL[s.channel]}</b> {s.to}: {s.summary}
+            </li>
+          ))}
+        </ul>
+      )}
+      {action !== undefined && <ActionNote action={action} />}
+      {pressable ? (
+        <button
+          type="button"
+          className="jc-button"
+          disabled={busy || (pick && choice === null)}
+          onClick={() => void act(draft, pick ? choice : null)}
+        >
+          {draft.would_write.length > 0 ? "この案で書く" : "この案で実行する"}
+        </button>
+      ) : (
+        action === undefined && (
+          <p className="flow-off">
+            {draft.switch?.mode === "auto"
+              ? "自動で実行する設定です。"
+              : "いまは見るだけの設定です。書き込みも送信もしません。"}
+          </p>
+        )
+      )}
+    </div>
+  );
+}
+
+/** 下書き 1 つ。 */
+export function DraftCard({
+  draft,
+  group,
+  busy,
+  act,
+}: Pick<DraftViewProps, "group" | "busy" | "act"> & { draft: FlowDraft }) {
+  const action = group.actions.find((a) => a.draft_id === draft.id);
+  return (
+    <section className="flow-draft" aria-label={draft.title}>
+      <h4>{draft.title}</h4>
+      {draft.warnings.length > 0 && (
+        <ul className="flow-warnings" aria-label="確かめてください">
+          {draft.warnings.map((w) => (
+            <li key={w}>
+              <span aria-hidden="true">▲ </span>
+              {w}
+            </li>
+          ))}
+        </ul>
+      )}
+      {draft.fields.length > 0 && (
+        <table className="flow-table">
+          <thead>
+            <tr>
+              <th scope="col">項目</th>
+              <th scope="col">今の値</th>
+              <th scope="col">案</th>
+              <th scope="col">元</th>
+            </tr>
+          </thead>
+          <tbody>
+            {draft.fields.map((f) => (
+              <tr key={f.label}>
+                <th scope="row">{f.label}</th>
+                <td>{f.current ?? "—"}</td>
+                <td>{f.proposed ?? "—"}</td>
+                <td>{f.source}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {draft.mail !== null && (
+        <dl className="flow-mail">
+          <dt>宛先</dt>
+          <dd>{draft.mail.to.join("、") || "（宛先が分かりません）"}</dd>
+          {draft.mail.cc.length > 0 && (
+            <>
+              <dt>CC</dt>
+              <dd>{draft.mail.cc.join("、")}</dd>
+            </>
+          )}
+          <dt>件名</dt>
+          <dd>
+            {draft.mail.subject}{" "}
+            <CopyButton text={draft.mail.subject} label="件名をコピー" />
+          </dd>
+        </dl>
+      )}
+      {draft.body_text !== null && (
+        <>
+          <pre className="flow-body-text">{draft.body_text}</pre>
+          <CopyButton text={draft.body_text} label="本文をコピー" />
+        </>
+      )}
+      <ActBlock draft={draft} action={action} busy={busy} act={act} />
+      {draft.sources.length > 0 && (
+        <details className="flow-sources">
+          <summary>根拠（{draft.sources.length}）</summary>
+          <ul>
+            {draft.sources.map((s, i) => {
+              const href = safeHref(s.url);
+              return (
+                <li key={`${String(i)}:${s.label}`}>
+                  {href === null ? (
+                    s.label
+                  ) : (
+                    <a href={href} target="_blank" rel="noreferrer">
+                      {s.label}
+                    </a>
+                  )}
+                  {s.at !== null && <small> {s.at}</small>}
+                  {s.quote !== null && <q>{s.quote}</q>}
+                </li>
+              );
+            })}
+          </ul>
+        </details>
+      )}
+    </section>
+  );
+}

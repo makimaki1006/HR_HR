@@ -490,7 +490,7 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         assignee_name: name,
         assignee_missing: missing,
         assignee_source: source,
-        has_draft: false,
+        has_draft: super::drafts::has_draft(&rule.rule.id),
         object_type: object_type(rule.rule.object),
         hubspot_url: hubspot_url(rule.rule.object, &b.object_id, ctx.portal_id),
         app_url: app_url(rule, &b.object_id),
