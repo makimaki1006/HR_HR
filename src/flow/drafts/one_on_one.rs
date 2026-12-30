@@ -167,8 +167,8 @@ fn marks_of(body: &str) -> Vec<(String, bool)> {
             let text = TAG.replace_all(&format!("<p{p}"), "").trim().to_string();
             let (label, rest) = text.split_once('：')?;
             let ok = match rest.trim_start().chars().next()? {
-                '〇' => true,
-                '×' => false,
+                '〇' | '○' => true,
+                '×' | '✕' | '✖' => false,
                 _ => return None,
             };
             Some((label.trim().to_string(), ok))
@@ -243,7 +243,8 @@ fn results_of(v: &Value) -> Result<&Vec<Value>, DraftError> {
         .ok_or_else(|| DraftError("取引の検索の応答を読めませんでした".into()))
 }
 
-/// `to` より前の 90 日に成約へ入った取引 (全員分) の商談メモを、項目ごとに数える
+/// `to` より前の 90 日に成約へ入った取引 (全員分) の商談メモを、項目ごとに数える。
+/// 見るのは成約に入った日までのメモだけ (成約の後の打ち合わせのメモで〇が増えないように)
 async fn read_won(hs: &HubSpotClient, to: NaiveDate) -> Result<Won, DraftError> {
     let entered = format!("hs_v2_date_entered_{WON_STAGE}");
     let v = hs
@@ -254,25 +255,41 @@ async fn read_won(hs: &HubSpotClient, to: NaiveDate) -> Result<Won, DraftError> 
                     {"propertyName": entered, "operator": "GTE", "value": day_ms(to - Duration::days(WON_DAYS))},
                     {"propertyName": entered, "operator": "LT", "value": day_ms(to)}
                 ]}],
-                "properties": ["dealname"],
+                "properties": [entered],
                 "sorts": [{"propertyName": entered, "direction": "DESCENDING"}],
                 "limit": MAX_WON
             }),
         )
         .await?;
-    let ids: Vec<String> = results_of(&v)?
+    let won_on: HashMap<String, Option<NaiveDate>> = results_of(&v)?
         .iter()
-        .filter_map(|r| r["id"].as_str().map(String::from))
+        .filter_map(|r| {
+            let day = r["properties"][&entered]
+                .as_str()
+                .and_then(parse_hubspot_time)
+                .map(|t| t.with_timezone(&jst()).date_naive());
+            Some((r["id"].as_str()?.to_string(), day))
+        })
         .collect();
+    let ids: Vec<String> = won_on.keys().cloned().collect();
     let notes = read_notes(hs, &ids).await?;
     let mut won = Won {
         deals: ids.len(),
         cut: v["total"].as_u64().unwrap_or(0) > ids.len() as u64,
         ..Default::default()
     };
-    for list in notes.values().filter(|l| !l.is_empty()) {
+    for (id, list) in &notes {
+        let until = won_on.get(id).copied().flatten();
+        let before: Vec<&String> = list
+            .iter()
+            .filter(|(_, day)| day.zip(until).is_some_and(|(d, u)| d <= u))
+            .map(|(b, _)| b)
+            .collect();
+        if before.is_empty() {
+            continue;
+        }
         won.with_note += 1;
-        for (k, ok) in merge_marks(list.iter().map(|(b, _)| b)) {
+        for (k, ok) in merge_marks(before.into_iter()) {
             let n = won.items.entry(k).or_default();
             n.0 += usize::from(ok);
             n.1 += 1;
@@ -339,6 +356,9 @@ fn compare_text(won: Option<&Won>, meetings: Option<&[Meeting]>) -> String {
             ""
         }
     ));
+    b.push_str(
+        "・数え方：決まった商談は、成約に入った日までの全部のメモのどれかで〇なら〇。この週は、この週のメモだけで数えています\n",
+    );
     b
 }
 
@@ -936,7 +956,13 @@ mod tests {
                     {"id": "13", "email": "c@example.com", "lastName": "別班", "firstName": "三郎"}
                 ]}),
                 "/crm/v3/objects/deals/search" if body.contains(WON_STAGE) => {
-                    json!({"total": 2, "results": [{"id": "8001"}, {"id": "8002"}]})
+                    assert!(body.contains(&format!("\"properties\":[\"hs_v2_date_entered_{WON_STAGE}\"]")), "{body}");
+                    let won = |id: &str, at: &str| {
+                        json!({"id": id, "properties": {(format!("hs_v2_date_entered_{WON_STAGE}")): at}})
+                    };
+                    json!({"total": 2, "results": [
+                        won("8001", "2026-11-20T01:00:00Z"), won("8002", "2026-11-20T01:00:00Z")
+                    ]})
                 }
                 "/crm/v3/objects/deals/search" => json!({"total": 1, "results": [{
                     "id": "7001",
@@ -949,14 +975,17 @@ mod tests {
                 "/crm/v4/associations/deals/notes/batch/read" if body.contains("8001") => {
                     json!({"results": [
                         {"from": {"id": "8001"}, "to": [{"toObjectId": "601"}]},
-                        {"from": {"id": "8002"}, "to": [{"toObjectId": "602"}]}
+                        {"from": {"id": "8002"}, "to": [{"toObjectId": "602"}, {"toObjectId": "603"}]}
                     ]})
                 }
                 "/crm/v3/objects/notes/batch/read" if body.contains("601") => json!({"results": [
                     {"id": "601", "properties": {"hs_timestamp": "2026-11-16T06:00:00Z",
                         "hs_note_body": "<p>商談日時 2026-11-16</p><p>決裁者が明確：<b>〇</b></p><p>出所: Zoom録画</p>"}},
                     {"id": "602", "properties": {"hs_timestamp": "2026-11-17T06:00:00Z",
-                        "hs_note_body": "<p>商談日時 2026-11-17</p><p>決裁者が明確：<b>不明</b></p><p>出所: Zoom録画</p>"}}
+                        "hs_note_body": "<p>商談日時 2026-11-17</p><p>決裁者が明確：<b>不明</b></p><p>出所: Zoom録画</p>"}},
+                    // 成約の後のメモ (数えない)
+                    {"id": "603", "properties": {"hs_timestamp": "2026-11-25T06:00:00Z",
+                        "hs_note_body": "<p>商談日時 2026-11-25</p><p>決裁者が明確：<b>〇</b></p><p>出所: Zoom録画</p>"}}
                 ]}),
                 "/crm/v4/associations/deals/notes/batch/read" => json!({"results": [{
                     "from": {"id": "7001"}, "to": [{"toObjectId": "501"}, {"toObjectId": "502"}]
@@ -1042,6 +1071,7 @@ mod tests {
             one.contains("商談メモのある 2 件です。件数が少ないので目安です"),
             "{one}"
         );
+        assert!(one.contains("成約に入った日までの全部のメモ"), "{one}");
         assert!(one.contains("話す割合：まだありません"), "{one}");
         let two = d[2].body_text.as_deref().unwrap();
         assert!(
