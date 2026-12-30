@@ -72,6 +72,11 @@ const SUSPECT_STAGES: &[(Option<&str>, &str)] = &[
 /// 読む求人・ほかの取引の件数の上限
 const MAX_LISTINGS: usize = 50;
 pub(crate) const MAX_OTHER_DEALS: usize = 100;
+/// 取引がこの件数以上 (その取引も含む) 付いた会社では、「契約中・新しい取引がある」だけを理由に外さず、注意を添えて出す
+/// (D147。見張り役の D134 と同じ数と文)。架電禁止・ブロックで外すのは残す
+pub(crate) const MANY_COMPANY_DEALS: usize = crate::flow::detect::COMPANY_DEALS_LIMIT;
+/// [`MANY_COMPANY_DEALS`] の会社に添える注意
+pub(crate) const MANY_COMPANY_DEALS_NOTE: &str = crate::flow::detect::MANY_COMPANY_DEALS_NOTE;
 
 pub struct Winback;
 
@@ -159,15 +164,25 @@ fn name_of(r: &HubSpotRecord) -> String {
     }
 }
 
-/// 同じ会社のほかの取引。戻り値の bool は、多すぎて一部しか見ていないか
+/// 同じ会社のほかの取引
+struct Others {
+    rows: Vec<HubSpotRecord>,
+    /// 多すぎて一部しか見ていない
+    cut: bool,
+    /// 取引の多い会社 ([`MANY_COMPANY_DEALS`])
+    many: bool,
+}
+
 async fn read_others(
     hs: &HubSpotClient,
     company_ids: &[String],
     deal_id: &str,
-) -> Result<(Vec<HubSpotRecord>, bool), DraftError> {
-    let mut ids: Vec<String> = hs
+) -> Result<Others, DraftError> {
+    let of_company = hs
         .batch_association_ids_complete("companies", "deals", company_ids)
-        .await?
+        .await?;
+    let many = of_company.values().any(|d| d.len() >= MANY_COMPANY_DEALS);
+    let mut ids: Vec<String> = of_company
         .into_values()
         .flatten()
         .filter(|id| id != deal_id)
@@ -177,14 +192,18 @@ async fn read_others(
     let cut = ids.len() > MAX_OTHER_DEALS;
     ids.truncate(MAX_OTHER_DEALS);
     if ids.is_empty() {
-        return Ok((vec![], false));
+        return Ok(Others {
+            rows: vec![],
+            cut: false,
+            many,
+        });
     }
     let rows = hs.batch_read("deals", &ids, OTHER_PROPS).await?;
     // 返らなかった取引に架電禁止のものがあるかもしれないので、一部でも欠けたら「読めない」にする
     if rows.len() < ids.len() {
         return Err(DraftError("同じ会社の取引の一部を読めませんでした".into()));
     }
-    Ok((rows, cut))
+    Ok(Others { rows, cut, many })
 }
 
 /// 応募の数の読めた結果
@@ -272,12 +291,16 @@ impl Drafter for Winback {
                 Some(c) => vec![c.id.clone()],
                 None => companies.iter().map(|c| c.id.clone()).collect(),
             };
-            let others: Result<(Vec<HubSpotRecord>, bool), DraftError> = if company_ids.is_empty() {
-                Ok((vec![], false))
+            let others: Result<Others, DraftError> = if company_ids.is_empty() {
+                Ok(Others {
+                    rows: vec![],
+                    cut: false,
+                    many: false,
+                })
             } else {
                 read_others(hs, &company_ids, &task.object_id).await
             };
-            if let Ok((rows, _)) = &others {
+            if let Ok(Others { rows, .. }) = &others {
                 let hit = rows
                     .iter()
                     .find_map(|r| Some((r, blocked_reason(&r.properties, &no_call)?)));
@@ -292,7 +315,14 @@ impl Drafter for Winback {
                 }
             }
 
-            if let Ok((rows, _)) = &others {
+            // 取引の多い会社では、契約中の取引があることだけを理由に外さず、注意を添える (D147)
+            if let Ok(Others { many: true, .. }) = &others {
+                warnings.push(MANY_COMPANY_DEALS_NOTE.to_string());
+            }
+            if let Ok(Others {
+                rows, many: false, ..
+            }) = &others
+            {
                 if let Some(r) = rows.iter().find(|r| is_contracted(r)) {
                     return Ok(no_proposal(
                         format!(
@@ -304,7 +334,7 @@ impl Drafter for Winback {
                 }
             }
 
-            let suspect = others.as_ref().ok().and_then(|(rows, _)| {
+            let suspect = others.as_ref().ok().and_then(|Others { rows, .. }| {
                 let names: Vec<String> = rows
                     .iter()
                     .filter(|r| is_suspect(r))
@@ -400,7 +430,7 @@ impl Drafter for Winback {
                     );
                     "読めませんでした".to_string()
                 }
-                Ok((rows, cut)) => {
+                Ok(Others { rows, cut, .. }) => {
                     if *cut {
                         warnings.push(format!(
                             "同じ会社の取引が多すぎて {MAX_OTHER_DEALS} 件までしか見ていません。残りに架電禁止の取引が無いか確かめてください"
@@ -982,6 +1012,42 @@ mod tests {
                 assert!(drafts[0].warnings[0].contains("契約が続いている"));
             }
         }
+    }
+
+    /// D147: 取引が 100 件以上付いた会社では、契約が続いているだけでは外さず、注意を添えて案を出す。
+    /// 架電禁止で外すのは残す
+    #[tokio::test]
+    async fn 取引の多い会社は契約が続いていても注意を添えて案を出す() {
+        let many = |blocked: bool| {
+            let mut fake = base_fake();
+            fake.other_deals[0]["properties"]["pipeline"] = json!("21596025");
+            fake.other_deals[0]["properties"]["dealstage"] = json!("52016156"); // 定期1 (続いている)
+            for i in 3..=100 {
+                let id = format!("{}", 2000 + i);
+                fake.company_deals.push(id.clone());
+                let mut props = json!({"pipeline": "21596025", "dealstage": "52016158"});
+                if blocked && i == 50 {
+                    props["bpo_3"] = json!("架空の理由");
+                }
+                fake.other_deals
+                    .push(json!({"id": id, "properties": props}));
+            }
+            assert_eq!(fake.company_deals.len(), MANY_COMPANY_DEALS);
+            fake
+        };
+        let (hs, _st) = start(many(false)).await;
+        let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+        assert!(drafts.len() > 1, "{drafts:?}");
+        assert!(
+            drafts
+                .iter()
+                .any(|d| d.warnings.iter().any(|w| w == MANY_COMPANY_DEALS_NOTE)),
+            "{drafts:?}"
+        );
+        let (hs, _st) = start(many(true)).await;
+        let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert!(drafts[0].warnings[0].contains("架電禁止理由"), "{drafts:?}");
     }
 
     /// 担当者ブロックの疑いなら案は出し、確かめるよう書く。closedwon はパイプラインも見る

@@ -4149,6 +4149,70 @@ async fn 点順はテスターと管理者だけ_点が無ければ503_点があ
 // 再契約の先の一覧 (`winback_queue.rs`、D98)
 // ---------------------------------------------------------------------------
 
+/// D147: 取引が 100 件以上付いた会社では、契約中・新しい取引があるだけでは外さず、注意を添えて出す。
+/// 架電禁止で外すのは残す
+#[tokio::test(flavor = "multi_thread")]
+async fn 再契約の先は取引の多い会社では契約中と新しい取引で外さず注意を添える() {
+    const CS: &str = "21596025";
+    const ENDED: &str = "52016159";
+    let entered = format!("hs_v2_date_entered_{ENDED}");
+    let ended = |id: &str| {
+        Deal::new(id, ENDED)
+            .p("pipeline", CS)
+            .p("kaiyaku", "架空の理由")
+            .p(&entered, "2026-06-01T01:00:00Z")
+    };
+    let mut f = FakeHs::new().page(Page::new(vec![ended("1"), ended("2")]));
+    let stage = |id: &str, label: &str| json!({"id": id, "label": label, "displayOrder": 0});
+    f.extra_pipelines = vec![
+        json!({"id": CS, "label": "納品管理", "displayOrder": 1, "stages": [
+            stage("90598807", "解約済（充足）"),
+            stage(ENDED, "解約済(成果不足)"),
+            stage("52016158", "解約済(会社方針・その他)"),
+        ]}),
+    ];
+    let old = ("createdate", "2025-01-01T00:00:00Z");
+    // 会社 601 (取引 1) と 602 (取引 2) に、それぞれ 100 件の取引が付いている
+    for (n, base) in [(1u64, 1000u64), (2, 2000)] {
+        let (deal, company) = (n.to_string(), format!("60{n}"));
+        f.link(&deal, "contacts", &[(700 + n, None)]);
+        f.contact(&format!("70{n}"), &[("lastname", "架空")]);
+        f.link(&deal, "companies", &[(600 + n, None)]);
+        f.company(&company, &[("name", "架空会社")]);
+        let mut deals = vec![(n, None)];
+        for i in 1..100u64 {
+            deals.push((base + i, None));
+            f.put("deals", &(base + i).to_string(), &[old]);
+        }
+        f.assocs
+            .insert(("companies".into(), "deals".into(), company), deals);
+    }
+    // 1 の会社: 契約が続いている取引と、解約より後に作られた取引がある
+    f.put(
+        "deals",
+        "1001",
+        &[old, ("pipeline", CS), ("dealstage", "52016156")],
+    );
+    f.put("deals", "1002", &[("createdate", "2026-07-01T00:00:00Z")]);
+    // 2 の会社: 架電禁止の取引がある
+    f.put("deals", "2001", &[old, ("bpo_3", "架空の理由")]);
+    let e = env(f).await;
+    let (s, v) = e.admin_get("/winback").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ids: Vec<&str> = (v["items"].as_array().unwrap().iter())
+        .map(|i| i["deal_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["1"]);
+    assert_eq!(
+        v["partial"]["winback"],
+        json!({"days": 90, "blocked": 1, "contracted": 0, "newer_deal": 0, "unread": 0, "no_phone": 0})
+    );
+    assert_eq!(
+        v["items"][0]["winback"]["notices"],
+        json!([crate::flow::drafts::winback::MANY_COMPANY_DEALS_NOTE])
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn 再契約の先は架電禁止と新しい取引のある会社を外し_何も書かない() {
     const CS: &str = "21596025";
