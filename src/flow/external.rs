@@ -465,6 +465,37 @@ mod tests {
         assert!(tasks[0].can_mark_done);
     }
 
+    /// D193: コンサル担当が退職・空なら、確かめたマネージャーに出し、文の頭にそう書く
+    #[test]
+    fn 担当が退職空なら確かめたマネージャーに出す() {
+        let cal = BusinessCalendar::default();
+        let mut c = ctx(&cal);
+        c.fallback_email = "synthetic-fallback@example.test";
+        c.instead_email = "synthetic-manager@example.test";
+        let tasks = tasks_from(&[row(Over::default())], &c);
+        assert_eq!(
+            tasks[0].assignee_email.as_deref(),
+            Some("synthetic-manager@example.test")
+        );
+        assert!(!tasks[0].assignee_missing);
+        assert!(
+            tasks[0]
+                .action
+                .starts_with("担当が退職・空のため、マネージャーに出しています。"),
+            "{}",
+            tasks[0].action
+        );
+        // 担当がいれば、その人に出し、文はそのまま
+        let mut p = row(Over::default());
+        p.assignee = Some(("synthetic@example.test".into(), "合成担当".into()));
+        let tasks = tasks_from(&[p], &c);
+        assert_eq!(
+            tasks[0].assignee_email.as_deref(),
+            Some("synthetic@example.test")
+        );
+        assert!(!tasks[0].action.contains("担当が退職・空"));
+    }
+
     #[test]
     fn 担当が引けなければ決まっていないとして出す() {
         let cal = BusinessCalendar::default();
