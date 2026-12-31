@@ -871,6 +871,7 @@ impl FlowState {
         }
 
         // 決まりごとに読み直す
+        let mut mtg_dates: Option<Option<HashMap<String, chrono::NaiveDate>>> = None;
         if let Some(p) = &pipelines {
             let every_of = |rule: &ResolvedRule| {
                 rule.rule
@@ -954,6 +955,17 @@ impl FlowState {
                         // 求人の公開の状態を読めなかった取引は、前に読めた状態を使う (D133)
                         if rule.rule.live_listing.is_some() {
                             carry_listing_states(&mut r.records, prev);
+                        }
+                        // MTG が済んだかを、MTG の記録で見る (D154。読めなければ今の形のまま)
+                        if rule.rule.mtg_held.is_some() {
+                            if mtg_dates.is_none() {
+                                mtg_dates = Some(
+                                    crate::handlers::job_copy_live::recorded_mtg_dates().await,
+                                );
+                            }
+                            if let Some(Some(last)) = &mtg_dates {
+                                super::detect::mark_mtg_held(rule, &mut r.records, last);
+                            }
                         }
                         // 「再契約の先」の一覧と同じ決まりで外す (D150)。前の答えを 24 時間使い、1 周の上限まで確かめる
                         let wb = if rule.rule.conditions.contains(&Condition::WinbackClear) {
@@ -2183,6 +2195,8 @@ pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
                 | Condition::Renewal { renewal: false, .. }
                 // 範囲より前に始まった行は、契約開始から何か月もたっているので必ず成り立つ (D139)
                 | Condition::DaysPassedSince { .. }
+                // 範囲より前 (満了から 1 年より前) に始まった行は、待つ日を過ぎているので必ず成り立つ
+                | Condition::WaitUnlessStage { .. }
         )
     })
 }

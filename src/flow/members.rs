@@ -31,6 +31,8 @@ pub struct FlowMembersResponse {
     pub truncated: bool,
     /// 始まりの古いものから 50 件まで
     pub items: Vec<FlowMember>,
+    /// 架電禁止の会社でないかを確かめられなかった取引の数 (並べず、`total` にも入れない。D152)
+    pub unverified: u32,
 }
 
 /// 件数の行に入っている取引 1 件
@@ -112,6 +114,7 @@ pub async fn read(
             .map_err(failed);
     }
     let mut stats = ReadStats::default();
+    let mut unverified = 0;
     let mut read = read_rule(
         client,
         &one,
@@ -140,13 +143,8 @@ pub async fn read(
             &mut stats,
         )
         .await;
-        // 確かめられなかった取引があれば、「当てはまる取引は無い」と取り違えないよう、並べずに知らせる
-        if wb.unread + wb.pending > 0 {
-            return Err(format!(
-                "架電禁止の会社でないかを確かめられなかった取引が {} 件あります。少し待ってから、もう一度開いてください",
-                wb.unread + wb.pending
-            ));
-        }
+        // 確かめられた取引だけを並べ、確かめられなかった取引は件数だけを返す (確かめていない会社は並べない)
+        unverified = (wb.unread + wb.pending) as u32;
     }
     let notes: HashMap<String, String> = (read.records.iter())
         .filter_map(|r| {
@@ -172,6 +170,7 @@ pub async fn read(
     Ok(FlowMembersResponse {
         total: rows.len() as u32,
         truncated: read.truncated,
+        unverified,
         items: rows
             .into_iter()
             .take(SHOWN)

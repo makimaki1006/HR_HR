@@ -991,3 +991,21 @@ fn earlier_lists_only_the_ended_contract_once() {
     // 終わった契約 E だけ。稼働中の B と A 自身は入らず、2 つの求人に付いていても 1 回だけ。
     assert_eq!(a.earlier, vec!["E".to_owned()]);
 }
+
+/// D155: 紹介料の取引と、名前だけでオプションと分かる取引は、案件管理と同じく入れない。
+/// ステージがオプションの契約は、満了日の扱いが違うので今までどおり入れる (ADR-049)
+#[test]
+fn referral_and_name_only_option_deals_are_not_candidates() {
+    let mut referral = deal("2", "c1");
+    referral.name = Some("9月分紹介料＿架空の会社".into());
+    let mut named_option = deal("3", "c1");
+    named_option.name = Some("求人追加①＿架空の会社".into());
+    let mut staged_option = deal("4", "c1");
+    staged_option.stage = Some("1049738304".into());
+    let b = base(
+        vec![],
+        vec![deal("1", "c1"), referral, named_option, staged_option],
+    );
+    let ids: Vec<&str> = candidates(&b).iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, vec!["1", "4"]);
+}

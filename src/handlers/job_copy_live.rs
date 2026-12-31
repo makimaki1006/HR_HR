@@ -49,6 +49,12 @@ mod consultant_risk;
 pub(crate) mod contact_links;
 mod deal_application_reasons;
 mod deal_board;
+
+/// 取引ごとの最後の MTG の日 (録画・開催の記録)。見張り役が「MTG が済んだか」を記録で見るのに使う (D154)
+pub(crate) async fn recorded_mtg_dates(
+) -> Option<std::collections::HashMap<String, chrono::NaiveDate>> {
+    deal_board::MeetingData::recorded_dates().await
+}
 mod deal_summary;
 mod drafts;
 mod hrh_copy;

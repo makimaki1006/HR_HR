@@ -270,6 +270,14 @@ pub enum Condition {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unless_after: Option<String>,
     },
+    /// `stage_ids` にいない取引は、日付の項目の `business_days` 営業日後まで出さない (始まり・期限もその日から)。
+    /// `stage_ids` にいる取引はいつも成り立つ。日付が空・読めなければ成り立つ。
+    /// 例: 継続のヨミの契約は満了 14 日前から、ほかの契約は満了日の翌営業日から「続け方を決める」を出す (D153・D174)
+    WaitUnlessStage {
+        property: String,
+        business_days: u32,
+        stage_ids: Vec<String>,
+    },
     /// 始まりの日 (日本時間) に作られたメモが取引にある。読み取り側が、始まりの日が今日の取引だけ調べて渡す
     /// (調べられなかったら読み取りごと失敗にし、次の周回でやり直す)。例: 商談の日に商談メモが付いた
     NoteOnStartDay,
@@ -305,6 +313,7 @@ impl Condition {
             | Condition::NotAfterStart { property }
             | Condition::SpanLongerThan { property, .. }
             | Condition::DaysPassedSince { property, .. }
+            | Condition::WaitUnlessStage { property, .. }
             | Condition::OwnerInTeam { property, .. } => Some(property),
             Condition::NoNewerCompanyDeal
             | Condition::ContractNotCancelled { .. }
@@ -655,6 +664,10 @@ pub struct Rule {
     /// 短い契約の取引での行の形 (D139)。始まりと終わりの日付が分からない取引は今の形のまま出す
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_contract: Option<ShortContractSpec>,
+    /// MTG の記録 (録画・開催) で、MTG が済んだかを見る (D154)。記録があってステージが前のままなら、行の文を変える。
+    /// 記録を読めないときは今の形のまま出す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtg_held: Option<MtgHeldSpec>,
     /// 案件管理・CRM のページ (`/app/` で始める。`{id}` を取引・応募の ID に置き換える)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_url: Option<String>,
@@ -737,6 +750,16 @@ pub struct ShortContractSpec {
     /// この日数以下なら短い契約
     pub days: u32,
     /// 短い契約なら、やることをこの文にする
+    pub action: String,
+}
+
+/// MTG が済んだかを記録で見る決まり ([`Rule::mtg_held`])
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MtgHeldSpec {
+    /// この日以降の MTG の記録があれば済んだとみなす (契約開始日・今のステージに入った日など)
+    pub since: DateSource,
+    /// 済んでいたときの行の文
     pub action: String,
 }
 
@@ -1460,6 +1483,15 @@ impl ResolvedRule {
         if let Some(sc) = &self.rule.short_contract {
             out.insert(sc.property.clone());
             out.insert(sc.other.clone());
+        }
+        match self.rule.mtg_held.as_ref().map(|m| &m.since) {
+            Some(DateSource::Property { property }) => {
+                out.insert(property.clone());
+            }
+            Some(DateSource::CurrentStageEntered) => {
+                out.insert(CURRENT_STAGE_ENTERED.into());
+            }
+            _ => {}
         }
         match &self.rule.date {
             Some(DateSource::Property { property }) => {

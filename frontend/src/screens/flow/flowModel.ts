@@ -96,7 +96,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J22d: "operation", // 定期 MTG の予定日の 2 営業日前
   J23: "renewal", // 満了 90 日前 → 継続の情報
   J24: "renewal", // 満了 60 日前 → 継続 MTG
-  J24b: "renewal", // 継続のヨミのまま満了 → 続けるか終わるかを決める
+  J24b: "renewal", // 満了日を過ぎた（継続のヨミなら満了 14 日前）→ 続けるか終わるかを決める
   J24c: "renewal", // 継続済 → 次の契約の取引を作る
   J25: "recontract", // 解約 → 3 か月 → FS の架電リストへ戻す
 };
