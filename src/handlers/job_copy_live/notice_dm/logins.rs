@@ -7,7 +7,7 @@
 //! - 全社が止まった日は 1 行だけ知らせ、覚えた状態は変えない（戻った日に全社が「直った」と出ないように）。
 //! - 覚えるのは会社名の要約値と日付だけ。ログイン ID・パスワードは覚えず、文面・ログにも出さない。
 use super::store::Seen;
-use crate::crm::talk_review::progress::prev_business_day;
+use crate::flow::detect::BusinessCalendar;
 use crate::handlers::job_copy_live::{
     bruru_patrol, listing_fix_list as fix,
     listings::{company_key, tools},
@@ -142,7 +142,11 @@ pub(super) fn diff(c: &Companies, last: &BTreeMap<String, String>, day: NaiveDat
 // ───────── 読む ─────────
 
 /// 両方の媒体を読む。後ろの値は、少し後にやり直せば読めるかもしれないか（設定が無いときは待たない）。
-pub(super) async fn read(service: &JobReadService, day: NaiveDate) -> (Vec<Media>, bool) {
+pub(super) async fn read(
+    service: &JobReadService,
+    day: NaiveDate,
+    cal: &BusinessCalendar,
+) -> (Vec<Media>, bool) {
     let sa = GoogleSa::from_env_var("GOOGLE_SA_KEY_B64");
     let no_key = || Err("GOOGLE_SA_KEY_B64 を読めない".to_string());
     read_with(
@@ -153,13 +157,13 @@ pub(super) async fn read(service: &JobReadService, day: NaiveDate) -> (Vec<Media
         },
         async {
             match &sa {
-                Some(sa) => read_bruru(sa, day).await,
+                Some(sa) => read_bruru(sa, day, cal).await,
                 None => no_key(),
             }
         },
         async {
             match &sa {
-                Some(sa) => read_airwork(sa, day).await,
+                Some(sa) => read_airwork(sa, day, cal).await,
                 None => no_key(),
             }
         },
@@ -222,17 +226,25 @@ fn env(k: &str) -> Result<String, String> {
         .ok_or(format!("{k} {UNSET}"))
 }
 
-async fn read_bruru(sa: &GoogleSa, day: NaiveDate) -> Result<State, String> {
+async fn read_bruru(
+    sa: &GoogleSa,
+    day: NaiveDate,
+    cal: &BusinessCalendar,
+) -> Result<State, String> {
     let sheet = env("LISTING_PATROL_SHEET_ID")?;
     let rows = fix::read_range(sa, &sheet, fix::BRURU_TAB, "A2:K").await?;
     let accounts = bruru_patrol::account_names(sa)
         .await
         .inspect_err(|e| tracing::warn!(error = %e, "知らせの DM: ブルルのアカウントの一覧を読めませんでした"))
         .ok();
-    Ok(bruru(&rows, accounts.as_ref(), day))
+    Ok(bruru(&rows, accounts.as_ref(), day, cal))
 }
 
-async fn read_airwork(sa: &GoogleSa, day: NaiveDate) -> Result<State, String> {
+async fn read_airwork(
+    sa: &GoogleSa,
+    day: NaiveDate,
+    cal: &BusinessCalendar,
+) -> Result<State, String> {
     let sheet = env(AIRWORK_SHEET)?;
     // 記録は 30 日分あるので、日時とイベントの列で要る範囲を決めてから、中身を読む。
     let at = fix::read_range(sa, &sheet, AIRWORK_TAB, "A1:A").await?;
@@ -256,7 +268,7 @@ async fn read_airwork(sa: &GoogleSa, day: NaiveDate) -> Result<State, String> {
         .await
         .inspect_err(|e| tracing::warn!(error = %e, "知らせの DM: AirWork のアカウントの一覧を読めませんでした"))
         .ok();
-    Ok(airwork(&rows, accounts.as_ref(), day))
+    Ok(airwork(&rows, accounts.as_ref(), day, cal))
 }
 
 /// アカウントの一覧。(いまある会社の名前, クローズになった会社の名前)
@@ -324,9 +336,14 @@ fn date(s: &str) -> Option<NaiveDate> {
     s.get(..10)?.replace('/', "-").parse().ok()
 }
 /// 前の営業日より古い記録しか無ければ、いまの状態とは言えない。
-fn too_old(name: &str, last: Option<NaiveDate>, day: NaiveDate) -> Option<State> {
+fn too_old(
+    name: &str,
+    last: Option<NaiveDate>,
+    day: NaiveDate,
+    cal: &BusinessCalendar,
+) -> Option<State> {
     let why = match last {
-        Some(d) if d >= prev_business_day(day) => return None,
+        Some(d) if d >= cal.sub(day, 1) => return None,
         Some(d) => format!("{} の分までしか届いていません", super::message::md(d)),
         None => "新しい分が届いていません".into(),
     };
@@ -347,9 +364,14 @@ fn with_accounts(c: &mut Companies, accounts: Option<&Accounts>) {
 }
 
 /// 「ブルル 取得」の行（取得日時・事業所名・求人ID・状態・…・指摘の内容）から。
-pub(super) fn bruru(rows: &[Vec<String>], accounts: Option<&Accounts>, day: NaiveDate) -> State {
+pub(super) fn bruru(
+    rows: &[Vec<String>],
+    accounts: Option<&Accounts>,
+    day: NaiveDate,
+    cal: &BusinessCalendar,
+) -> State {
     let last = rows.iter().filter_map(|r| date(cell(r, 0))).max();
-    if let Some(old) = too_old("ブルル", last, day) {
+    if let Some(old) = too_old("ブルル", last, day, cal) {
         return old;
     }
     let on = last.unwrap_or(day);
@@ -449,7 +471,12 @@ fn field(raw: &str, key: &str) -> String {
 }
 
 /// 「実行ログ」の行（日時・…・イベント（5 列目）・中身（6 列目））から。
-pub(super) fn airwork(rows: &[Vec<String>], accounts: Option<&Accounts>, day: NaiveDate) -> State {
+pub(super) fn airwork(
+    rows: &[Vec<String>],
+    accounts: Option<&Accounts>,
+    day: NaiveDate,
+    cal: &BusinessCalendar,
+) -> State {
     // 日 → アカウント → (会社名, 結果)。同じ日に何度もあれば最後のもの。分からない結果では上書きしない。
     let mut days: BTreeMap<NaiveDate, HashMap<String, (String, Outcome)>> = BTreeMap::new();
     // 会社 → 最後に取りに行った日と、その日のアカウント (結果が分からないものも)。
@@ -483,7 +510,7 @@ pub(super) fn airwork(rows: &[Vec<String>], accounts: Option<&Accounts>, day: Na
         }
     }
     let last = days.keys().next_back().copied();
-    if let Some(old) = too_old("AirWork", last, day) {
+    if let Some(old) = too_old("AirWork", last, day, cal) {
         return old;
     }
     // 記録の日にログインできた会社 (前の日の ok は数えない)。
