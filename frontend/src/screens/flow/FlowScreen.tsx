@@ -33,6 +33,7 @@ import { withBack } from "../../shared/backToFlow";
 import { dealRecordsUrl, parseDealId } from "./dealRecordsUrl";
 import { buildFixtureResponse } from "./fixture";
 import { rememberView, startView, type Focus, type Scope } from "./flowView";
+import { DoneList } from "./DoneList";
 import { Members } from "./Members";
 import { Watch } from "./Watch";
 import {
@@ -687,6 +688,7 @@ function Body({
   onScope,
   onPerson,
   onDone,
+  doneList,
 }: {
   data: FlowTasksResponse;
   groups: TaskGroup[];
@@ -705,6 +707,8 @@ function Body({
   onScope: (scope: Scope) => void;
   onPerson: (email: string | null) => void;
   onDone: (task: FlowTask) => Promise<void>;
+  /** 自分が済みにした分（戻すための一覧） */
+  doneList: ReactNode;
 }) {
   const showAssignee = scope !== "me";
   const openAll = groups.reduce((sum, group) => sum + group.tasks.length, 0) <= SMALL_LIST_ROWS;
@@ -796,6 +800,7 @@ function Body({
           pendingKeys={pendingKeys}
           onDone={onDone}
         />
+        {doneList}
         <Notes data={data} startOpen={groups.length === 0} />
       </div>
     </>
@@ -959,6 +964,12 @@ export function FlowScreen() {
     [fixtureMode],
   );
 
+  /** 「済み」を戻したら、その行を隠すのをやめて読み直す。 */
+  const onUndone = useCallback((key: string) => {
+    setDoneKeys((previous) => new Set([...previous].filter((k) => k !== key)));
+    setReloadCount((count) => count + 1);
+  }, []);
+
   const retry = useCallback(() => {
     setReloadCount((count) => count + 1);
   }, []);
@@ -1055,6 +1066,9 @@ export function FlowScreen() {
               onScope={setScope}
               onPerson={setPerson}
               onDone={markDone}
+              doneList={
+                fixtureMode ? null : <DoneList version={doneKeys.size} onUndone={onUndone} />
+              }
             />
           </FocusContext.Provider>
         </NavAdminContext.Provider>

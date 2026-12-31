@@ -1690,9 +1690,18 @@ fn app(flow: Arc<FlowState>) -> Router {
 }
 
 fn app_with(flow: Arc<FlowState>, hubspot: Option<Arc<HubSpotClient>>) -> Router {
+    app_with_audit(flow, hubspot, None)
+}
+
+fn app_with_audit(
+    flow: Arc<FlowState>,
+    hubspot: Option<Arc<HubSpotClient>>,
+    audit: Option<crate::audit::AuditDb>,
+) -> Router {
     let mut state = crate::handlers::admin::contract_tests::test_state(None);
     let st = Arc::get_mut(&mut state).unwrap();
     st.hubspot = hubspot;
+    st.audit = audit;
     st.config.consulting_testers =
         crate::auth::consulting_testers::ConsultingTesters::from_list(TESTER);
     st.config.allowed_domains = vec!["example.com".into()];
@@ -2141,6 +2150,109 @@ fn v_key(flow: &FlowState, junction: &str) -> String {
         .unwrap_or_else(|| panic!("{junction}"))
         .key
         .clone()
+}
+
+/// 済みにした行を戻す: 次の周回を待たずに行が戻り、だれが・いつ戻したかが印と同じ表に残る
+#[tokio::test(flavor = "multi_thread")]
+async fn 済みは自分の分だけ戻せて行がすぐ戻る() {
+    let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let flow = flow_with_config().await;
+    let (client, _) = start_fake(Fake::default()).await;
+    flow.run_cycle(&client, Some(&audit), at(NOW), "1234").await;
+    let app = app_with_audit(flow.clone(), None, Some(audit.clone()));
+    let tester = login(&app, TESTER).await;
+    let admin = login(&app, ADMIN).await;
+    let key = v_key(&flow, "J01");
+    let (done, undo) = (
+        format!("/api/flow/tasks/{key}/done"),
+        format!("/api/flow/tasks/{key}/undo"),
+    );
+    let shown = || {
+        let r = flow.response(at(NOW), |_| true);
+        r.tasks.iter().chain(&r.carried).any(|t| t.key == key)
+    };
+    assert_eq!(
+        call(&app, "POST", &done, Some(&tester), true, "").await.0,
+        StatusCode::OK
+    );
+    assert!(!shown());
+    // 済みにした後の周回をはさんでも、一覧から戻せる
+    let later = at("2026-12-16T10:15:00+09:00");
+    flow.run_cycle(&client, Some(&audit), later, "1234").await;
+    assert!(!shown());
+    let (s, v) = call(&app, "GET", "/api/flow/done", Some(&tester), false, "").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["items"][0]["key"], key.as_str());
+    assert_eq!(v["items"][0]["listed"], true);
+    // ほかの人の分は、管理者にも見せず、戻させない。CSRF の印が無い要求も断る
+    let (_, v) = call(&app, "GET", "/api/flow/done", Some(&admin), false, "").await;
+    assert_eq!(v["items"], json!([]));
+    let (s, v) = call(&app, "POST", &undo, Some(&admin), true, "").await;
+    assert_eq!(
+        (s, &v["error"]),
+        (StatusCode::FORBIDDEN, &json!("not_yours"))
+    );
+    let (s, _) = call(&app, "POST", &undo, Some(&tester), false, "").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(!shown());
+
+    // 戻すと、行がすぐ戻る。2 回押しても同じ
+    for _ in 0..2 {
+        let (s, v) = call(&app, "POST", &undo, Some(&tester), true, "").await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(shown() && !flow.is_done(&key));
+    }
+    let (_, v) = call(&app, "GET", "/api/flow/done", Some(&tester), false, "").await;
+    assert_eq!(v["items"], json!([]));
+    let rows: Vec<(String, String)> = {
+        let c = conn.lock().unwrap();
+        let mut q = c
+            .prepare("SELECT key, marked_by FROM flow_task_marks")
+            .unwrap();
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].0.starts_with("undone|20"), "{rows:?}");
+    assert!(rows[0].0.ends_with(&format!("|{TESTER}|{key}")), "{rows:?}");
+    assert_eq!(rows[0].1, TESTER);
+    // 再起動して印を読み直しても、戻したまま
+    let again = flow_with_config().await;
+    assert!(again.load_marks(&audit).await && !again.is_done(&key));
+    // もう一度済みにできる
+    assert_eq!(
+        call(&app, "POST", &done, Some(&tester), true, "").await.0,
+        StatusCode::OK
+    );
+    assert!(!shown());
+}
+
+/// 今の一覧の対象に無い済みは、番号から分かることだけを出す。印を読み終える前は戻さない
+#[tokio::test(flavor = "multi_thread")]
+async fn 対象から外れた済みも一覧に出し_印を読む前は戻さない() {
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let flow = flow_with_config().await;
+    for key in ["J23:41:1796000000", "J20c:42:2026-12-01:abc"] {
+        let audit = audit.clone();
+        tokio::task::spawn_blocking(move || super::worker::save_mark(&audit, key, TESTER))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let app = app_with_audit(flow, None, Some(audit));
+    let tester = login(&app, TESTER).await;
+    let (_, v) = call(&app, "GET", "/api/flow/done", Some(&tester), false, "").await;
+    let items = v["items"].as_array().unwrap();
+    let mut titles: Vec<&str> = items.iter().map(|i| i["title"].as_str().unwrap()).collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["取引 41", "取引 42"]);
+    assert!(items
+        .iter()
+        .all(|i| i["listed"] == false && i["junction_label"] != ""));
+    let uri = "/api/flow/tasks/J23:41:1796000000/undo";
+    let (s, _) = call(&app, "POST", uri, Some(&tester), true, "").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]
