@@ -16,7 +16,7 @@ use chrono::{DateTime, FixedOffset};
 use tokio::sync::Mutex;
 
 use super::detect::{detect, jst, sort_tasks, BusinessCalendar, DetectCtx, FlowRecord, OwnerInfo};
-use super::drafts::premeeting::InviteSent;
+use super::drafts::premeeting::{unsure_text, InviteSent};
 use super::external::{self, ExternalPromise, PhoneRead, PromiseRead};
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
@@ -2268,7 +2268,7 @@ impl FlowState {
         // まとめた行の題: 案内を送ってあれば「まだです」と書かない (メールは周回ごとに見る)
         let domains = (self.domains.read()).map_or_else(|_| vec![], |d| d.clone());
         let deals = (folded.values())
-            .map(|f| (f.deal_id.clone(), f.entered))
+            .map(|f| (f.deal_id.clone(), (f.entered, f.meeting)))
             .collect();
         let invites = super::drafts::premeeting::invites_sent(client, &deals, &domains).await;
         note_invites(&folded, &invites, &mut tasks);
@@ -2881,6 +2881,8 @@ pub(crate) fn apply_fold_into(
                     note: spec.note.clone(),
                     deal_id: t.object_id.clone(),
                     entered: super::detect::parse_hubspot_time(&t.started_at),
+                    meeting: (p.meeting_on.as_ref().or(t.meeting_on.as_ref()))
+                        .and_then(|d| d.parse().ok()),
                 };
                 noted.insert(p.key.clone(), from);
             }
@@ -2906,6 +2908,8 @@ pub(crate) struct Folded {
     pub deal_id: String,
     /// 消えた行の始まり (アポ日確定に入った日時)
     pub entered: Option<DateTime<FixedOffset>>,
+    /// いまの商談の日
+    pub meeting: Option<chrono::NaiveDate>,
 }
 
 /// まとめた行の題に添えた文を、案内を送ったかに合わせて直す。まだなら「まだです」のまま
@@ -2920,6 +2924,7 @@ pub(crate) fn note_invites(
         };
         let note = match invites.get(&f.deal_id) {
             Some(InviteSent::On(day)) => format!("案内らしいメールを {day} に送っています"),
+            Some(InviteSent::Unsure(day)) => unsure_text(day),
             Some(InviteSent::NotYet) => continue,
             _ => "案内をもう送ったかは確かめられていません".to_string(),
         };

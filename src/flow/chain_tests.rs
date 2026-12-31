@@ -152,7 +152,7 @@ const PROPERTIES: &[(&str, &str)] = &[
         "calls",
         "hs_object_id hs_timestamp hs_call_duration hs_call_direction hs_call_source hs_call_body hrhr_transcript",
     ),
-    ("emails", "hs_object_id hs_timestamp hs_email_direction hs_email_text hs_email_html hs_email_to_email hs_email_cc_email hs_email_bcc_email"),
+    ("emails", "hs_object_id hs_timestamp hs_email_direction hs_email_subject hs_email_text hs_email_html hs_email_to_email hs_email_cc_email hs_email_bcc_email"),
 ];
 
 /// 必須の項目を下書きが読むステージ (ヨミ A〜D・商談実施処理・商談未実施処理)

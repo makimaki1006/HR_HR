@@ -57,6 +57,7 @@ pub mod sample;
 pub mod apo_handover;
 
 // 2-3 前日の確認
+mod invite_mail;
 pub mod premeeting;
 
 // 2-4 BPO の取引の実施・未実施
@@ -346,7 +347,7 @@ pub struct DraftCtx {
     pub folded_from: Option<String>,
     /// まとまった行で、案内を送ったかを部品どうしで同じに見るための控え
     /// ([`premeeting::folded_meeting_urls`]。片方だけ読めずに、顧客に送る文が 2 通・0 通になるのを防ぐ)
-    pub(super) sent_urls: Arc<tokio::sync::OnceCell<Result<Vec<premeeting::FoundUrl>, String>>>,
+    pub(super) sent_urls: Arc<tokio::sync::OnceCell<Result<premeeting::SentInvites, String>>>,
 }
 
 impl DraftCtx {

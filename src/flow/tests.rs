@@ -3246,12 +3246,17 @@ fn 受け取りは同じ担当の前日の確認にまとめる() {
     let from = &into[&tasks[0].key];
     assert_eq!((into.len(), from.rule.as_str()), (1, "J06b"));
     assert!(from.entered.is_some());
+    assert_eq!(from.meeting, NaiveDate::from_ymd_opt(2026, 12, 17));
     // 案内を送ってあれば「まだです」と書かず、送った日を書く。読めなければ言い切らない
     use super::drafts::premeeting::InviteSent;
     for (sent, want) in [
         (
             Some(InviteSent::On("12/15".into())),
             "（案内らしいメールを 12/15 に送っています）",
+        ),
+        (
+            Some(InviteSent::Unsure("12/15".into())),
+            "（案内らしいメールを 12/15 に送っています。日時と URL を確かめてください）",
         ),
         (Some(InviteSent::NotYet), "（受け取りの確認もまだです）"),
         (
