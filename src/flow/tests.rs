@@ -1501,15 +1501,17 @@ fn 役割が空ならfallbackに出して印を付ける() {
         Some("sv-candidate@example.com")
     );
     run.cfg.role_candidates.clear();
-    // 担当の項目が知らない owner なら、次の候補 (無ければ fallback)
-    let t = run.one(
-        "J07",
-        &[{
-            let mut r = meeting("20", SHO, "52035886", "2026-12-17T05:00:00Z");
-            r.props.insert("hubspot_owner_id".into(), "999999".into());
-            r
-        }],
-    );
+    // 担当の項目が知らない owner なら、次の候補 (J07 は担当が退職・空のときの事業部長。D193)。無ければ fallback
+    let unknown = {
+        let mut r = meeting("20", SHO, "52035886", "2026-12-17T05:00:00Z");
+        r.props.insert("hubspot_owner_id".into(), "999999".into());
+        r
+    };
+    let t = run.one("J07", std::slice::from_ref(&unknown));
+    assert_eq!(t.assignee_source, AssigneeSource::Instead);
+    assert_eq!(t.assignee_email.as_deref(), Some("head@example.com"));
+    run.cfg.roles.insert("事業部長".into(), String::new());
+    let t = run.one("J07", &[unknown]);
     assert!(t.assignee_missing);
 }
 
