@@ -413,6 +413,41 @@ fn link(from: &str, to: &str, id: &str, tos: &[i64]) -> ((String, String, String
     ((from.into(), to.into(), id.into()), tos.to_vec())
 }
 
+/// 同じ検索をする決まり (J17b・J18) は 1 周に 1 回だけ読む。項目は両方の分を読み、判定は別々にする
+#[tokio::test]
+async fn 同じ検索をする決まりは1周に1回だけ読む() {
+    let deal = json!({"id": "60", "properties": {
+        "dealname": "架空取引60", "pipeline": "21596025", "dealstage": "52016153",
+        "hs_v2_date_entered_current_stage": "2026-12-15T03:00:00Z",
+        "hubspot_owner_id": "101", "consultant": "201", "contract_start_date": "2026-12-20"
+    }});
+    let (client, st) = start_fake(Fake {
+        results: vec![("52016153".into(), deal)],
+        ..Default::default()
+    })
+    .await;
+    let flow = Arc::new(FlowState::new(true));
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = r.id == "J17b" || r.id == "J18";
+    }
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    // J17b は初回 MTG の予定日の記録も見るので、監査 DB を渡す
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let s = flow.run_cycle(&client, Some(&audit), at(NOW), "1234").await;
+    assert_eq!(s.searches as usize, searches(&st));
+    assert_eq!(s.searches - s.range_searches, 1);
+    let mut rows: Vec<String> = (flow.snapshot().tasks.iter())
+        .map(|t| t.junction.clone())
+        .collect();
+    rows.sort();
+    assert_eq!(rows, ["J17b", "J18"]);
+}
+
 async fn only(rule: &str) -> Arc<FlowState> {
     let flow = Arc::new(FlowState::new(true));
     let mut cfg = config();
@@ -2297,7 +2332,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 48);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 49);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(

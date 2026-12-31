@@ -59,6 +59,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J06: "apo", // BPO のアポ → FS に渡す
   J06b: "apo", // FS に渡った BPO のアポ → 会議と案内を用意する
   J06c: "apo", // 新規営業が自分で取ったアポ → 会議と案内を送る
+  J07b: "apo", // 商談予定日が空のアポ → 商談日を入れる
   J07: "apo", // アポ日確定 → 商談の前日の確認
   J08: "meeting", // 商談の翌営業日、まだアポ日確定のまま
   J08b: "meeting", // 商談の日にメモが付いた → フォローを送る

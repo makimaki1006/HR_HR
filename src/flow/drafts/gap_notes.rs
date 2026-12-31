@@ -35,8 +35,8 @@ const CONTRACT_FIELDS: [(&str, &str); 4] = [
 const NOTES: &[(&str, &str, &str)] = &[
     (
         "J08c",
-        "再架電日・次回架電日と、最後の活動の日を見ます。今のステージに入る前の古い再架電日は、予定とみなしていません。",
-        "再架電日か次回架電日に今日以降の日を入れる、または商談のステージを進める・失注にすると、一覧から外れます。予定が空のものは、架電やメモを残すと 14 日のあいだ外れます。",
+        "FS次回アクション日・再架電日・次回架電日の一番新しい日と、最後の活動の日を見ます。今のステージに入る前の古い日は、予定とみなしていません。",
+        "FS次回アクション日に今日以降の日を入れる、または商談のステージを進める・失注にすると、一覧から外れます。予定が空のものは、架電やメモを残すと 14 日のあいだ外れます。",
     ),
     (
         "J09b",
@@ -202,6 +202,7 @@ async fn rows_of(
         fallback_email: "",
         portal_id: &crate::hubspot::deep_link::hubspot_portal_id(),
         done: &HashSet::new(),
+        marked: &HashSet::new(),
         default_lookback_days: cfg.lookback_days,
         go_live: cfg.go_live_date,
     };

@@ -240,8 +240,11 @@ pub struct DetectCtx<'a> {
     pub owners: &'a HashMap<String, OwnerInfo>,
     pub fallback_email: &'a str,
     pub portal_id: &'a str,
-    /// 「済み」を押した key
+    /// 「済み」を押した key。この行は作らない
     pub done: &'a HashSet<String>,
+    /// 「済み」を押した key。日を決め直した行の期限 (D171) と、元の行が済みの取引だけに出す決まり (D170) に使う。
+    /// 行は隠さない。周回は「済み」の行も作るので、`done` は空で、こちらだけを渡す
+    pub marked: &'a HashSet<String>,
     /// 決まりに `lookback_days` が無いときの範囲
     pub default_lookback_days: u32,
     /// 動かし始める日。これより前に始まっていた「やること」は `carried_over` にする
@@ -742,17 +745,12 @@ fn row_key(rule_id: &str, r: &FlowRecord, start: DateTime<FixedOffset>) -> Strin
     format!("{rule_id}:{}:{}{}", r.id, start.timestamp(), r.key_suffix)
 }
 
-/// `after_done` の決まりの元の行が「済み」になっている記録だけにする。判定 ([`detect`]) には「済み」の印を渡さないので、
-/// 周回が判定の前に呼ぶ
-pub(super) fn keep_after_done(
-    rule: &ResolvedRule,
-    records: &mut Vec<FlowRecord>,
-    cal: &BusinessCalendar,
-    done: &HashSet<String>,
-) {
+/// `after_done` の決まりの元の行が「済み」になっている記録だけにする。残った取引の今のステージを
+/// 読み直してから判定するので、周回が [`detect`] の前に呼ぶ。印は判定と同じ [`DetectCtx::marked`] を見る
+pub(super) fn keep_after_done(rule: &ResolvedRule, records: &mut Vec<FlowRecord>, ctx: &DetectCtx) {
     if let Some(other) = &rule.rule.after_done {
         records.retain(|r| {
-            start_with(rule, r, cal).is_some_and(|s| done.contains(&row_key(other, r, s)))
+            start_with(rule, r, ctx.cal).is_some_and(|s| ctx.marked.contains(&row_key(other, r, s)))
         });
     }
 }
@@ -903,6 +901,9 @@ fn object_type(o: ObjectKind) -> FlowObjectType {
         ObjectKind::Applicant => FlowObjectType::Applicant,
     }
 }
+
+/// 「済み」を日付ごとに覚える決まり (`done_per_date`) の、key の末尾の日付の前に付ける印
+const DONE_ON: &str = ":on:";
 
 /// 動かし始める前から残っていた集計の行の key の末尾
 pub const CARRIED_SUFFIX: &str = ":before";
@@ -1140,6 +1141,14 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         (String, bool),
         (u32, DateTime<FixedOffset>, NaiveDate, &FlowRecord, u32),
     > = BTreeMap::new();
+    // 日付ごとに「済み」を覚える決まり (D171) の、済みにした key (日付を除いた key → 済みにした日付)
+    let mut done_dates: HashMap<&str, Vec<&str>> = HashMap::new();
+    if rule.rule.done_per_date.is_some() {
+        for k in ctx.marked {
+            let (base, on) = k.split_once(DONE_ON).unwrap_or((k, ""));
+            done_dates.entry(base).or_default().push(on);
+        }
+    }
     let mut seen = HashSet::new();
     for r in records {
         if !seen.insert((r.id.as_str(), r.key_suffix.as_str())) || !in_scope(rule, r, ctx.owners) {
@@ -1217,6 +1226,20 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             continue;
         }
         let key = row_key(&rule.rule.id, r, key_start);
+        let done_day = rule
+            .rule
+            .done_per_date
+            .as_deref()
+            .and_then(|p| day_of(r, p));
+        // 別の日の分を済みにしたことがあるか (今の日の分だけを済みにした行の期限は変えない)
+        let again = done_day.is_some_and(|d| {
+            let d = d.to_string();
+            (done_dates.get(key.as_str())).is_some_and(|days| days.iter().any(|x| *x != d))
+        });
+        let key = match done_day {
+            Some(d) => format!("{key}{DONE_ON}{d}"),
+            None => key,
+        };
         if ctx.done.contains(&key) {
             continue;
         }
@@ -1228,7 +1251,15 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             visible,
             count: None,
         };
-        out.tasks.push(make_task(rule, base, Some(r), ctx));
+        let mut t = make_task(rule, base, Some(r), ctx);
+        // 済みにした後で日を決め直した行: 元の期限 (アポの日から数える) のままだと、出たとたんに期限切れになる
+        if let Some(due) = done_day.filter(|_| again).map(|d| ctx.cal.sub(d, 1)) {
+            if t.due_on < due.to_string() {
+                t.due_on = due.to_string();
+                t.overdue_days = ctx.cal.between(due, today);
+            }
+        }
+        out.tasks.push(t);
     }
     // 同じ担当 (取り込み) の前から残っている分の件数 (どちらの行にも添える)
     let mut carried_of: HashMap<String, u32> = HashMap::new();
