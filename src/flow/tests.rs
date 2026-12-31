@@ -2635,8 +2635,8 @@ fn j24b_継続のヨミのままなら満了14日前から出る() {
     // 今日 (12/16) が満了 14 日前
     let t = run.one("J24b", &[expiring("1216616083", "2026-12-30", "")]);
     assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
-    // 期限は満了日 (満了の前に期限切れにならない。D180)
-    assert_eq!((t.due_on.as_str(), t.overdue_days), ("2026-12-30", 0));
+    // 期限は満了日 (満了の前に期限切れにならない。D180)。満了日 12/30 は年末の休みなので次の営業日 (D183)
+    assert_eq!((t.due_on.as_str(), t.overdue_days), ("2027-01-04", 0));
     assert_eq!(t.assignee_email.as_deref(), Some("cs1@example.com"));
     run.none("J24b", &[expiring("1216616083", "2026-12-31", "")]);
     run.one("J24b", &[expiring("1216616083", "2026-12-16", "")]);
@@ -2685,8 +2685,21 @@ fn j24bのヨミの契約は動かし始めの週に満了しても畳まれな�
         );
         assert_eq!(out.tasks.len(), 1, "{exp}: {:?}", out.tasks);
         let t = &out.tasks[0];
-        assert_eq!(t.due_on, exp);
+        // 1/11 は祝日なので、期限は次の営業日 (D183)
+        let due = if exp == "2027-01-11" { "2027-01-12" } else { exp };
+        assert_eq!(t.due_on, due);
         assert_eq!(t.overdue_days, 0, "{exp}");
+        assert!(!super::worker::is_carried(t, run.cfg.go_live_date), "{exp}");
+    }
+    // D183: 年末年始の休み (12/29〜1/3) に満了したヨミの契約は、期限が 1/4 になり畳まれない
+    for exp in ["2026-12-29", "2026-12-31", "2027-01-03"] {
+        let out = run.at(
+            "J24b",
+            "2027-01-05T09:00:00+09:00",
+            &[expiring("1216616083", exp, "")],
+        );
+        let t = &out.tasks[0];
+        assert_eq!(t.due_on, "2027-01-04", "{exp}");
         assert!(!super::worker::is_carried(t, run.cfg.go_live_date), "{exp}");
     }
     // 満了 1/25 の契約は、満了前の 1/20 に期限切れにならない

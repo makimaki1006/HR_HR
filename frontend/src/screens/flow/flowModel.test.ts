@@ -334,6 +334,21 @@ describe("foldTasks", () => {
     expect([first.fold.overdue, first.fold.today]).toEqual([0, 6]);
   });
 
+  it("MTG が済んでいる行とまだの行は、同じ人・同じ番号でも別にたたむ（D181）", () => {
+    const held = (index: number): FlowTask => ({
+      ...apo(index, undefined),
+      junction_label: `${apo(index, undefined).junction_label}（済み・ステージを進める）`,
+    });
+    const notYet = Array.from({ length: 7 }, (_, i) => apo(i, undefined));
+    const lines = foldTasks([held(50), ...notYet], TODAY_);
+    expect(lines.map((line) => line.kind)).toEqual(["task", "fold"]);
+    const [first, second] = lines;
+    if (first?.kind !== "task" || second?.kind !== "fold") throw new Error("形が違う");
+    expect(first.task.key).toBe("J06b:50");
+    expect(second.fold.tasks).toHaveLength(7);
+    expect(second.fold.tasks.every((t) => !t.junction_label.includes("済み"))).toBe(true);
+  });
+
   it("過ぎた商談は「一番近い商談」にしない", () => {
     const past = Array.from({ length: 6 }, (_, i) => apo(i, i === 5 ? "2027-01-08" : "2026-12-28"));
     const [line] = foldTasks(past, TODAY_);

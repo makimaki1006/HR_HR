@@ -818,8 +818,9 @@ fn due_of(
         .and_then(|p| r?.prop(p))
         .and_then(parse_hubspot_time)
     {
+        // 期限の日が休みなら次の営業日 (年末年始に満了した契約など。D183)。
         // 期限の日が出す日より前なら、出す日を期限にする (満了日を過ぎてから出る契約など。D180)
-        return d.date_naive().max(visible);
+        return ctx.cal.on_or_after(d.date_naive()).max(visible);
     }
     if rule.rule.due.month_end {
         ctx.cal.month_end_from(visible)

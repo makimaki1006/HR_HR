@@ -350,7 +350,9 @@ export type TaskLine = { kind: "task"; task: FlowTask } | { kind: "fold"; fold: 
  * たたんだ行は、その中で一番上だった行の所に出す。行は落とさない。
  */
 export function foldTasks(sorted: readonly FlowTask[], today: string): TaskLine[] {
-  const foldKey = (task: FlowTask) => `${task.junction}\u0000${task.assignee_email ?? ""}`;
+  // 種類の名前も鍵に入れる（MTG が済んでいる行「…（済み・ステージを進める）」とまだの行を 1 行に混ぜない。D181）
+  const foldKey = (task: FlowTask) =>
+    `${task.junction}\u0000${task.junction_label}\u0000${task.assignee_email ?? ""}`;
   const byKey = new Map<string, FlowTask[]>();
   for (const task of sorted) {
     const list = byKey.get(foldKey(task));
