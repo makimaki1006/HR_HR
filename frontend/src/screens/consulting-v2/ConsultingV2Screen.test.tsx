@@ -313,7 +313,7 @@ describe('コンサルKPI v2 第3段', () => {
     open('?view=today');
     render(<ConsultingV2Screen />);
     fireEvent.click(await screen.findByText('滞留した案件'));
-    for (const name of ['同じステージに長く止まっている案件', '満了後も稼働中の案件']) {
+    for (const name of ['同じステージに長く止まっている案件', '満了日を過ぎた契約']) {
       const table = await screen.findByRole('table', { name });
       const row = within(table).getAllByRole('row')[1];
       if (!row) throw new Error('滞留案件の行がありません');
@@ -361,9 +361,9 @@ describe('コンサルKPI v2 第3段', () => {
   it('満了日超過は今月分も含め、APIの印で選んで過ぎた日数の順に出す', async () => {
     open('?view=renewal');
     render(<ConsultingV2Screen />);
-    await screen.findByText('満了日超過の稼働中（今月の満了も含む）');
-    fireEvent.click(screen.getByText('満了日超過の稼働中（今月の満了も含む）'));
-    const table = await screen.findByRole('table', { name: '満了日超過の稼働中' });
+    await screen.findByText('満了日を過ぎた契約（今月の満了も含む）');
+    fireEvent.click(screen.getByText('満了日を過ぎた契約（今月の満了も含む）'));
+    const table = await screen.findByRole('table', { name: '満了日を過ぎた契約' });
     expect(table.textContent).toContain('架空株式会社C 支店');
     expect(table.textContent).toContain('12');
     expect(table.textContent).not.toContain('架空株式会社A 本社');
@@ -388,7 +388,7 @@ describe('コンサルKPI v2 第3段', () => {
     render(<ConsultingV2Screen />);
     if (part === 'stage-stay') fireEvent.click(await screen.findByText('滞留した案件'));
     if (part === 'focus') fireEvent.click(await screen.findByText('注目顧客（満足度・採用単価・MTG の記録）'));
-    if (part === 'deals') fireEvent.click(await screen.findByText('満了日超過の稼働中（今月の満了も含む）'));
+    if (part === 'deals') fireEvent.click(await screen.findByText('満了日を過ぎた契約（今月の満了も含む）'));
     expect(await screen.findByText('読み込めませんでした。')).toBeTruthy();
   });
 });

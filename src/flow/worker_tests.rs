@@ -1853,7 +1853,7 @@ async fn 件数の行の取引は担当と管理者だけに並べる() {
 async fn 注意書きは本人の仕事の種類の分だけ返す() {
     let (client, _) = start_fake(Fake::default()).await;
     let flow = flow_with_config().await;
-    // 計算から受け取る決まり (二重に配られた会社・7 日応募が無い など) が「まだ確かめていません」になる
+    // 計算から受け取る決まり (二重に配られた会社・7 日応募なし など) が「まだ確かめていません」になる
     flow.run_cycle(&client, None, at(NOW), "1234").await;
     let problems = |email: &'static str| {
         let app = app(flow.clone());
@@ -1864,7 +1864,7 @@ async fn 注意書きは本人の仕事の種類の分だけ返す() {
         }
     };
     let (cs, sales, head) = (
-        "「7 日応募が無い」",
+        "「7 日応募なし」",
         "「配ったリストに架電する」",
         "「二重に配られた会社」",
     );
@@ -1913,7 +1913,7 @@ async fn 役割を持つ人は自分の行が無くても読めていない決�
     let concerns = |mine: Vec<crate::flow::FlowTask>, consultant: Option<bool>| {
         let mine: Vec<&crate::flow::FlowTask> = mine.iter().collect();
         super::routes::concerns(
-            "「7 日応募が無い」: まだ確かめていません",
+            "「7 日応募なし」: まだ確かめていません",
             &cfg,
             &mine,
             TESTER,

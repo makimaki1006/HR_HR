@@ -1,4 +1,4 @@
-//! 応募が急に減った案件の画面 `/app/proactive` の API。案件管理の認可を通ったテスターだけ。読むだけで、送らない・書かない。
+//! 応募が急に減った案件の画面 `/app/proactive` の API。案件管理の認可を通ったテスターと管理者だけ。読むだけで、送らない・書かない。
 //! 中身は `listings::tools::proactive`。`?owner=<担当者ID>`（`,` で複数）で、その担当の案件だけにする。
 use super::listings::tools::proactive::{self, ProactiveResponse, ProactiveStatus};
 use super::owner_todo::{self, OwnerQuery};
@@ -19,7 +19,7 @@ async fn read(
     Query(query): Query<OwnerQuery>,
 ) -> Result<impl IntoResponse, ReadError> {
     let email = authorized_user(&state, &access, &session).await?;
-    crate::auth::consulting_testers::require(&session, &state).await?;
+    require_tester_or_admin(&state, &session).await?;
     let service = listings::service(&access)?;
     query.validate()?;
     let result = proactive::current(service).await;

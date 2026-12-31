@@ -578,7 +578,7 @@ pub(super) async fn read(
     Query(query): Query<OwnerQuery>,
 ) -> Result<impl IntoResponse, ReadError> {
     let email = authorized_user(&state, &access, &session).await?;
-    crate::auth::consulting_testers::require(&session, &state).await?;
+    require_tester_or_admin(&state, &session).await?;
     query.validate()?;
     let service = listings::service(&access)?;
     let view = owner_todo::work_view(service).await;

@@ -12,7 +12,7 @@
 //!   `FLOW_ENABLED` が無いときは欄そのものを出さない (今の文面を 1 字も変えない)。
 //! - 数えるのは応答の `tasks` だけ。動かし始める日より前から残っているもの (`carried`) は入れず、
 //!   オーナーにだけ件数を 1 行で書く (分けるのは見張り役の側。日は決まりの表の `go_live_date`)。
-//! - 月曜だけ、週 1 の見直しで理由のある案件の件数を添える (画面と同じ計算)。
+//! - 月曜だけ、今週の見直しで理由のある案件の件数を添える (画面と同じ計算)。
 //! - 取引名は今の知らせと同じ範囲 (60 字まで・Slack の飾りを効かない形)。応募者の名前は出さない
 //!   (1-1 の `title` が「応募」と番号だけ)。
 use super::message::{escape, link, md};
@@ -55,7 +55,7 @@ const SECTION_ENV: &str = "NOTICE_DM_FLOW_SECTION";
 const MAX_ROWS_ENV: &str = "NOTICE_DM_FLOW_MAX_ROWS";
 /// 画面へのリンク。
 const SCREEN: &str = "/app/flow";
-/// 週 1 の見直しの画面。
+/// 今週の見直しの画面。
 const WEEKLY_SCREEN: &str = "/app/job-copy?view=weekly";
 
 /// 設定を読む (**ここ 1 か所だけ**)。欄を止める設定のときは `None`。
@@ -104,7 +104,7 @@ pub(super) async fn read_units(audit: AuditDb, now: DateTime<Utc>) -> Option<Uni
         .ok()
 }
 
-/// 週 1 の見直しの件数を読む日か (月曜で、欄を出すとき)。ほかの日は計算もしない。
+/// 今週の見直しの件数を読む日か (月曜で、欄を出すとき)。ほかの日は計算もしない。
 pub(super) fn wants_weekly(day: NaiveDate) -> bool {
     day.weekday() == Weekday::Mon && on()
 }
@@ -115,7 +115,7 @@ fn weekly_line(weekly: Option<&Flagged>, who: &Audience) -> Option<String> {
     let open = link(&format!("{WEEKLY_SCREEN}&owner={owner}"), "開く");
     let Some(weekly) = weekly else {
         return Some(format!(
-            "⚠ 今日は、週 1 の見直しの件数は読めませんでした。　{open}"
+            "⚠ 今日は、今週の見直しの件数は読めませんでした。　{open}"
         ));
     };
     let n = weekly
@@ -132,7 +132,7 @@ fn weekly_line(weekly: Option<&Flagged>, who: &Audience) -> Option<String> {
         return None;
     }
     Some(format!(
-        "*週 1 の見直し*: 理由のある案件 {n} 件{missing}　{open}"
+        "*今週の見直し*: 理由のある案件 {n} 件{missing}　{open}"
     ))
 }
 
@@ -602,7 +602,7 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
 }
 
 /// 欄を作って返す。欄を出さないときは `None`。
-/// `weekly` は週 1 の見直しの件数 (月曜だけ `Some`。中が `None` なら読めなかった)。
+/// `weekly` は今週の見直しの件数 (月曜だけ `Some`。中が `None` なら読めなかった)。
 pub(super) fn read(
     day: NaiveDate,
     now: DateTime<Utc>,

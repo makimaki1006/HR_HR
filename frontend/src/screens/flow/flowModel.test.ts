@@ -14,7 +14,7 @@ import {
   junctionRank,
   stageOf,
   summarize,
-  taskAppUrl,
+  taskLinks,
   unassignedOnly,
   unconfirmedKinds,
 } from "./flowModel";
@@ -370,12 +370,39 @@ describe("行の開き先", () => {
     expect(hasMembers(task({ junction: "J04", key: "J04:owner:101", count: null }))).toBe(false);
   });
 
-  it("CRM の入口だけの行は、取引が 1 件に決まればその取引を開く", () => {
-    const url = (over: Partial<FlowTask>) => taskAppUrl(task({ junction: "J07", ...over }));
-    expect(url({ app_url: "/app/crm", object_id: "12" })).toBe("/app/crm?deal=12");
-    expect(url({ app_url: "/app/crm", object_id: "" })).toBe("/app/crm");
-    expect(url({ app_url: "/app/job-copy?deal=12", object_id: "12" })).toBe("/app/job-copy?deal=12");
-    expect(url({ app_url: null, object_id: "12" })).toBeNull();
+  const links = (over: Partial<FlowTask>, isAdmin = false) =>
+    taskLinks(task({ junction: "J07", ...over }), isAdmin).map((l) => [l.label, l.href]);
+
+  it("同じ画面へは同じ言葉で、戻るための印を付けて開く", () => {
+    expect(links({ app_url: "/app/crm?deal=12" })).toEqual([["CRM で開く", "/app/crm?deal=12&back=flow"]]);
+    expect(links({ app_url: "/app/crm?pipelines=1&owner=101" })).toEqual([
+      ["CRM の架電一覧で開く", "/app/crm?pipelines=1&owner=101&back=flow"],
+    ]);
+    expect(links({ junction: "J25", app_url: "/app/crm?list=winback" })).toEqual([
+      ["再契約の先の一覧を開く", "/app/crm?list=winback&back=flow"],
+    ]);
+    expect(links({ app_url: "/app/crm?crmMode=applicants&applicant=9" })[0]?.[0]).toBe("CRM の応募で開く");
+    expect(links({ app_url: "/app/job-copy?deal=12" })).toEqual([
+      ["案件管理で開く", "/app/job-copy?deal=12&back=flow"],
+    ]);
+  });
+
+  it("「やること」でこの行を開く URL は、この画面の中では出さない", () => {
+    expect(links({ junction: "J01", app_url: "/app/flow?task=J01%3Acal%3A2027-01-04" })).toEqual([]);
+    expect(links({ app_url: null })).toEqual([]);
+  });
+
+  it("配る前のリストは、管理者だけリストの受け取りへ行ける", () => {
+    const row = { junction: "J03", app_url: "/app/crm?owner=101" };
+    expect(links(row, true)[0]).toEqual(["リストの受け取りを開く", "/app/list-intake?back=flow"]);
+    expect(links(row).map(([label]) => label)).toEqual(["CRM の架電一覧で開く"]);
+  });
+
+  it("応募の報告の行からは、案件と報告の一覧の両方へ行ける", () => {
+    expect(links({ junction: "J21b", app_url: "/app/job-copy?deal=1" }).map(([label]) => label)).toEqual([
+      "案件管理で開く",
+      "応募の報告の一覧を開く",
+    ]);
   });
 });
 

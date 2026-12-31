@@ -34,7 +34,7 @@ use crate::hubspot::HubSpotRecord;
 pub static DRAFTER: Winback = Winback;
 
 /// 架電一覧の中の「再契約の先」の一覧
-const LIST_URL: &str = "/app/crm?list=winback";
+const LIST_URL: &str = crate::flow::links::WINBACK_LIST;
 
 /// 取引から読む項目
 const DEAL_PROPS: &[&str] = &[
