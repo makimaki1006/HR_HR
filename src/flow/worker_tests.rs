@@ -1761,7 +1761,10 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
         Some("2026-12-01T01:00:00Z")
     );
     for b in &bodies {
-        let empty = !b.to_string().contains("\"IN\"");
+        // ステージの条件も IN なので、担当の項目の IN で見分ける
+        let empty = !b
+            .to_string()
+            .contains("\"propertyName\":\"hubspot_owner_id\",\"operator\":\"IN\"");
         let time = if empty {
             "createdate"
         } else {
@@ -1844,8 +1847,11 @@ async fn 退職と空の行を開くと退職した人の分も並ぶ() {
         .map(|(_, _, b)| b.clone())
         .collect();
     assert_eq!(bodies.len(), 2, "{bodies:?}");
-    assert!(bodies[0].contains("\"IN\"") && bodies[0].contains("hubspot_owner_assigneddate"));
-    assert!(bodies[1].contains("NOT_HAS_PROPERTY") && !bodies[1].contains("\"IN\""));
+    // ステージの条件も IN なので、担当の項目の IN で見分ける
+    let owner_in = "\"propertyName\":\"hubspot_owner_id\",\"operator\":\"IN\"";
+    assert!(bodies[0].contains(owner_in) && bodies[0].contains("hubspot_owner_assigneddate"));
+    assert!(bodies[1].contains("NOT_HAS_PROPERTY") && !bodies[1].contains(owner_in));
+    assert!(bodies[1].contains("\"propertyName\":\"createdate\""));
 }
 
 #[tokio::test]
