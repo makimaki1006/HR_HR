@@ -293,6 +293,36 @@ describe("groupCarried", () => {
     ]);
     expect(groupCarried([])).toEqual([]);
   });
+
+  it("済みの MTG とまだの MTG は、同じ決まり・同じ担当でも別の行にし、見出しはそれぞれの名前にする (D181)", () => {
+    const [base] = buildFixtureResponse("2027-01-06").tasks;
+    if (!base) throw new Error("見本の行が無い");
+    const row = (over: Partial<FlowTask>): FlowTask => ({
+      ...base,
+      assignee_email: "x@example.test",
+      assignee_name: "合成X",
+      junction: "J22",
+      count: null,
+      ...over,
+    });
+    const held = "定期 MTG（済み・ステージを進める）";
+    const rows = [
+      row({ key: "a", junction_label: held }),
+      row({ key: "b", junction_label: "定期 MTG" }),
+      row({ key: "c", junction_label: "定期 MTG" }),
+    ];
+    for (const byPerson of [true, false]) {
+      const groups = groupCarried(rows, byPerson);
+      expect(groups.map((g) => [g.label, g.count])).toEqual(
+        expect.arrayContaining([
+          [held, 1],
+          ["定期 MTG", 2],
+        ]),
+      );
+      expect(groups).toHaveLength(2);
+      expect(new Set(groups.map((g) => g.key)).size).toBe(2);
+    }
+  });
 });
 
 describe("foldTasks", () => {

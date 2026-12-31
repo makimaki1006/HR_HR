@@ -412,7 +412,7 @@ export function unassignedOnly(tasks: readonly FlowTask[]): FlowTask[] {
   return tasks.filter((task) => assigneeState(task) === "fallback");
 }
 
-/** 動かし始める前から残っている「やること」の 1 まとまり（決まりごと・担当ごと）。 */
+/** 動かし始める前から残っている「やること」の 1 まとまり（決まりごと・種類の名前ごと・担当ごと）。 */
 export interface CarriedGroup {
   key: string;
   junction: string;
@@ -433,9 +433,10 @@ export function groupCarried(carried: readonly FlowTask[], byPerson = true): Car
   const byKey = new Map<string, CarriedGroup>();
   for (const task of carried) {
     const assignee = task.assignee_name ?? task.assignee_email ?? "担当が決まっていない";
+    // 種類の名前も鍵に入れる (済みの MTG とまだの MTG を 1 つにまとめず、見出しを最初の 1 件の名前にしない。D181)
     const key = byPerson
-      ? `${task.junction}\u0000${task.assignee_email ?? ""}`
-      : task.junction;
+      ? `${task.junction}\u0000${task.junction_label}\u0000${task.assignee_email ?? ""}`
+      : `${task.junction}\u0000${task.junction_label}`;
     const group = byKey.get(key) ?? {
       key,
       junction: task.junction,
