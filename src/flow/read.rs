@@ -1214,22 +1214,35 @@ pub async fn count_orphans(
     let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
         return Ok(Vec::new());
     };
-    let replace = |sp: &SearchPlan, g: &GroupSpec, filter: Value| {
+    let replace = |sp: &SearchPlan, g: &GroupSpec, filter: Value, time_prop: Option<&str>| {
         let mut base = sp.base.clone();
         base.retain(|x| x["propertyName"] != owner_property || x["operator"] != "HAS_PROPERTY");
         base.push(filter);
+        let mut g = g.clone();
+        if let Some(t) = time_prop {
+            g.time_prop = t.to_string();
+        }
         SearchPlan {
             base,
-            groups: vec![g.clone()],
+            groups: vec![g],
         }
     };
     let mut out = Vec::new();
+    // 担当が空の取引は、担当が付いたことが無いことがあるので、始まりを作成日にする (条件の数は変わらない)。
+    // 判定は始まりの項目を読むので、作成日の値を始まりの項目に写す
+    let created = rule.rule.object.created_property();
+    let start = rule.rule.start_property.clone();
     let mark = |records: Vec<FlowRecord>, kind: &str| -> Vec<FlowRecord> {
         records
             .into_iter()
             .map(|mut r| {
                 r.props.remove(owner_property);
                 r.props.insert(ORPHAN_KIND.into(), kind.to_string());
+                if kind == ORPHAN_EMPTY {
+                    if let (Some(start), Some(c)) = (&start, r.props.get(created).cloned()) {
+                        r.props.insert(start.clone(), c);
+                    }
+                }
                 r
             })
             .collect()
@@ -1238,7 +1251,7 @@ pub async fn count_orphans(
     let mut sum = (Count::default(), Count::default(), None);
     for chunk in retired.chunks(IN_VALUES) {
         let (all, fresh, sp) = count_by(client, rule, &p, split, stats, |s, g| {
-            replace(s, g, f_values(owner_property, "IN", chunk.to_vec()))
+            replace(s, g, f_values(owner_property, "IN", chunk.to_vec()), None)
         })
         .await?;
         sum.0.add(all);
@@ -1247,7 +1260,7 @@ pub async fn count_orphans(
     }
     out.extend(mark(weighed(sum.0, sum.1, sum.2), ORPHAN_RETIRED));
     let (all, fresh, sp) = count_by(client, rule, &p, split, stats, |s, g| {
-        replace(s, g, f_has(owner_property, false))
+        replace(s, g, f_has(owner_property, false), Some(created))
     })
     .await?;
     out.extend(mark(weighed(all, fresh, sp), ORPHAN_EMPTY));
@@ -1266,7 +1279,7 @@ async fn count_by(
     one: impl Fn(&SearchPlan, &GroupSpec) -> SearchPlan,
 ) -> Result<(Count, Count, Option<i64>), HubSpotError> {
     let object = rule.rule.object.api_name();
-    let props = rule.properties();
+    let mut props = rule.properties();
     let split_ms = split
         .map(day_start_ms)
         .filter(|g| *g > p.lo_ms && *g <= p.hi_ms);
@@ -1275,6 +1288,11 @@ async fn count_by(
     for sp in &p.searches {
         for g in &sp.groups {
             let shaped = one(sp, g);
+            // 組み直しで時刻の項目を変えたら (担当が空の取引の作成日)、その項目で並べて読む
+            let g = shaped.groups.first().unwrap_or(g);
+            if !props.contains(&g.time_prop) {
+                props.push(g.time_prop.clone());
+            }
             for (lo, into) in [(Some(p.lo_ms), &mut all), (split_ms, &mut fresh)] {
                 let Some(lo) = lo else { continue };
                 let mut b = body(&shaped, lo, p.hi_ms, &props, 1, None);

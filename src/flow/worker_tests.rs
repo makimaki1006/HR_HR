@@ -1688,10 +1688,11 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
 async fn 退職した人と担当が空の取引をj04と同じ条件で数える() {
     let deal = json!({"id": "71", "properties": {
         "dealname": "架空取引71", "pipeline": "753186575", "dealstage": "1095387442",
-        "hubspot_owner_id": "401", "hubspot_owner_assigneddate": "2026-12-01T01:00:00Z"
+        "hubspot_owner_id": "401", "hubspot_owner_assigneddate": "2026-12-01T01:00:00Z",
+        "createdate": "2026-11-20T01:00:00Z"
     }});
     let (client, st) = start_fake(Fake {
-        results: vec![("hubspot_owner_assigneddate".into(), deal)],
+        results: vec![("\"filterGroups\"".into(), deal)],
         // 先に当たったものを使う: 401 を含む回は 3 件、ほかの退職した人の回は 0 件、担当が空の回は 2 件
         totals: vec![
             ("\"401\"".into(), 3),
@@ -1748,10 +1749,38 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
         .collect();
     assert_eq!(bodies.len() as u32, stats.searches);
     assert_eq!(bodies.len(), 3, "100 人ずつ 2 回 + 担当が空 1 回");
+    // 担当が空の分は、担当が付いたことの無い取引も数えるので、始まりを作成日にする (判定には始まりの項目で渡す)
+    assert_eq!(
+        recs[1].prop("hubspot_owner_assigneddate"),
+        Some("2026-11-20T01:00:00Z")
+    );
+    assert_eq!(
+        recs[0].prop("hubspot_owner_assigneddate"),
+        Some("2026-12-01T01:00:00Z")
+    );
     for b in &bodies {
+        let empty = b
+            .to_string()
+            .contains("\"IN\"")
+            .then_some(false)
+            .unwrap_or(true);
+        let time = if empty {
+            "createdate"
+        } else {
+            "hubspot_owner_assigneddate"
+        };
+        assert_eq!(b["sorts"][0]["propertyName"], time);
         for g in b["filterGroups"].as_array().unwrap() {
             let filters = g["filters"].as_array().unwrap();
             assert!(filters.len() <= 6, "{filters:?}");
+            let ranges: Vec<&Value> = filters
+                .iter()
+                .filter(|f| f["operator"] == "GTE" || f["operator"] == "LTE")
+                .collect();
+            assert!(
+                ranges.len() == 2 && ranges.iter().all(|f| f["propertyName"] == time),
+                "{filters:?}"
+            );
             let owner: Vec<&Value> = filters
                 .iter()
                 .filter(|f| f["propertyName"] == "hubspot_owner_id")
