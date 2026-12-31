@@ -151,6 +151,43 @@ fn csの行は額も催促の文も出さず_知らせと気をつけること�
         .contains("期日 2026-11-30 を過ぎても入金が確かめられていません"));
 }
 
+/// 経理の印を添える。印だけでは催促の案を作らず、シートと違えば両方を書く (D185)
+#[test]
+fn 経理の印とシートの照らしが違えば両方を書く() {
+    let mark = |value: &str| FlowRecordValue {
+        deal_id: "900".into(),
+        kind: records::PAYMENT_CHECK.into(),
+        sub_id: String::new(),
+        value: value.into(),
+        by: "acct@example.com".into(),
+        at: "2026-12-14T01:00:00Z".into(),
+    };
+    let run = |to: To, name: &str, found, value: &str| {
+        let d = assemble(&task(name), to, &found);
+        with_mark(d, to, &found, Some(&mark(value)))
+    };
+    let late = || Ok(Some(notice(OverdueAction::CheckDeposits, None)));
+    let clash = |d: &[FlowDraft]| d[0].warnings[0].contains("食い違っています");
+    // シートが無い: 印だけでは催促の案を出さない
+    let d = run(
+        To::Ops,
+        "ops",
+        Err("シートがありません".into()),
+        records::NOT_PAID,
+    );
+    assert_eq!((d.len(), d[0].kind), (1, FlowDraftKind::Checklist));
+    let body = d[0].body_text.as_deref().unwrap();
+    assert!(body.contains("まだ入っていない") && body.contains("催促の案は出していません"));
+    assert!(d[0].warnings.iter().any(|w| w.contains("期日は仮です")) && !clash(&d));
+    // 食い違い: シートは未入金・印は確かめた / シートに無い・印はまだ
+    assert!(clash(&run(To::Ops, "ops", late(), records::PAID)));
+    assert!(clash(&run(To::Cs, "cs", Ok(None), records::NOT_PAID)));
+    assert!(!clash(&run(To::Ops, "ops", late(), records::NOT_PAID)));
+    // CS には印を入れた人・額を出さない
+    let cs = text(&run(To::Cs, "cs", late(), records::PAID));
+    assert!(!cs.contains("acct@") && !cs.contains("円"), "{cs}");
+}
+
 #[tokio::test]
 async fn シートが無ければ読めないと出す() {
     let ctx = DraftCtx::for_test(None, None);

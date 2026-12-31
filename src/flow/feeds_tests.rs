@@ -1,6 +1,7 @@
 //! 計算から作る行の試験。値はすべて架空。
 
 use super::*;
+use crate::flow::hand::{CHASE_ON, CS_OWNER};
 use crate::flow::order::billing::{OverdueAction, OverdueNotice};
 use crate::flow::order::cloudsign::{Document, STATUS_SIGNED, STATUS_WAITING};
 use crate::flow::tests::at;

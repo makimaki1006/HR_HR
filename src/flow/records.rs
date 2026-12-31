@@ -24,6 +24,15 @@ pub const PREPUBLISH_OK: &str = "prepublish_ok";
 /// 申込書を送った日 (取引に 1 つ、`YYYY-MM-DD`)。送り直したら上書きする。J10c (返事の確かめ) の日の元
 pub const ORDER_SENT: &str = "order_sent";
 
+/// 申込書が返った日 (取引に 1 つ、`YYYY-MM-DD`、今日まで)。CloudSign を読めなくても J13 を出す日の元 (D184、[`super::hand`])
+pub const ORDER_RETURNED: &str = "order_returned";
+/// 入金の印 (計上の取引に 1 つ、[`PAID`] か [`NOT_PAID`]。D185)。入れるのは経理 (J16d の担当) と管理者
+pub const PAYMENT_CHECK: &str = "payment_check";
+/// 入金を確かめた
+pub const PAID: &str = "paid";
+/// まだ入っていない
+pub const NOT_PAID: &str = "not_paid";
+
 /// 初回 MTG の開始日時 (取引に 1 つ、日本時間の `YYYY-MM-DDTHH:MM`)。会議と案内の文を作るもと。
 /// [`FIRST_MTG_DATE`] を入れると案内の「やること」が消えるので、日時だけを先に持てるように分けてある (D100)
 pub const FIRST_MTG_AT: &str = "first_mtg_at";
@@ -48,7 +57,7 @@ pub struct RecordKind {
 }
 
 /// リクロジ受注管理_商談の A ヨミ
-const A_YOMI: &str = "52035891";
+pub(super) const A_YOMI: &str = "52035891";
 /// リクロジ_納品管理の運用MTG実施前
 const BEFORE_FIRST_MTG: &str = "52016153";
 /// ステージに入る少し前に入れた記録と、ヨミを短く行き来した取引の記録は、今の契約のものとみなす (仮)
@@ -83,9 +92,7 @@ const KINDS: &[RecordKind] = &[
         per_listing: false,
         from_stage: None,
         check: |s| {
-            let today = chrono::Utc::now().with_timezone(&super::detect::jst());
-            CancelApproval::parse(s)
-                .is_some_and(|a| a.approved_on <= today.format("%Y-%m-%d").to_string())
+            CancelApproval::parse(s).is_some_and(|a| a.approved_on <= today())
         },
         message: "承認した人（50 字まで）・承認した日（今日まで）・理由（500 字まで）を全部入れてください",
     },
@@ -102,6 +109,20 @@ const KINDS: &[RecordKind] = &[
         from_stage: Some(A_YOMI),
         check: is_date,
         message: DATE_MESSAGE,
+    },
+    RecordKind {
+        kind: ORDER_RETURNED,
+        per_listing: false,
+        from_stage: Some(A_YOMI),
+        check: |s| is_date(s) && s <= today().as_str(),
+        message: "返った日は今日までの日付（YYYY-MM-DD）で入れてください",
+    },
+    RecordKind {
+        kind: PAYMENT_CHECK,
+        per_listing: false,
+        from_stage: None,
+        check: |s| [PAID, NOT_PAID].contains(&s),
+        message: "入金は「確かめた」か「まだ入っていない」で入れてください",
     },
 ];
 
@@ -128,6 +149,12 @@ impl CancelApproval {
         let len = |s: &str, max: usize| (1..=max).contains(&s.trim().chars().count());
         (len(&v.approver, 50) && is_date(&v.approved_on) && len(&v.reason, 500)).then_some(v)
     }
+}
+
+/// 日本時間の今日 (`YYYY-MM-DD`)
+fn today() -> String {
+    let now = chrono::Utc::now().with_timezone(&super::detect::jst());
+    now.format("%Y-%m-%d").to_string()
 }
 
 fn is_date(s: &str) -> bool {
@@ -206,6 +233,18 @@ pub async fn of_deal(audit: &AuditDb, deal_id: &str) -> Result<Vec<FlowRecordVal
         t.query(
             "SELECT deal_id, kind, sub_id, value, by_email, at FROM flow_records WHERE deal_id = ?1 AND value <> '' ORDER BY kind, sub_id",
             &[&deal_id],
+        )
+        .map(|rows| rows.into_iter().map(row).collect())
+    })
+    .await
+}
+
+/// 1 つの種類の、全部の取引の記録
+pub async fn of_kind(audit: &AuditDb, kind: &'static str) -> Result<Vec<FlowRecordValue>, String> {
+    blocking(audit, move |t| {
+        t.query(
+            "SELECT deal_id, kind, sub_id, value, by_email, at FROM flow_records WHERE kind = ?1 AND value <> ''",
+            &[&kind],
         )
         .map(|rows| rows.into_iter().map(row).collect())
     })

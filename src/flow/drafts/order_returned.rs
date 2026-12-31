@@ -10,6 +10,7 @@
 //! - 売上額 (`sales_amount`) が空の取引は、金額 (`amount`) と比べる (本物ではほとんど入っている。念のため)
 //! - 全部合っても、同じ会社に中身が同じ取引がほかにある・読んでいない締結済みの書類があるときは、
 //!   一致にせず人が確かめる (商談と納品管理のパイプラインの中を探す)
+//! - 鍵が無い間も、人が「申込書が返った日」を入れれば行が出る (`flow::hand`)。そのときは照らしていないと書く
 //! - 成約の後 (取引が商談のパイプラインに無い) に開いたら、計上の取引も直すよう書く
 //!
 //! ## やらないこと
@@ -177,7 +178,7 @@ impl Drafter for OrderReturned {
             let labels: FormLabels = order_settings::read(ctx, &order_settings::FORM);
             let found = match (cloudsign(), doc_id(&task.key), deal.company.as_deref()) {
                 (None, _, _) => Found::None(
-                    "CloudSign を読む鍵がまだ入っていないため、返った申込書を読めません".into(),
+                    "CloudSign を読む鍵が無いので照らしていません。人が確かめてください".into(),
                 ),
                 (Some(c), Some(id), company) => {
                     find_by_id(c, id, company, &task.started_at, LOOK_BACK_DAYS, &labels).await
@@ -225,6 +226,7 @@ fn todo_unread() -> FlowDraft {
                 "申込書を読めていないため、合っているかは分かりません。",
                 "1. CloudSign で締結した申込書を開き、上の取引の値と見比べます",
                 "2. 違う所があれば、商談の担当に確かめてから直します（HR_HR からは直しません）",
+                "3. 確かめたら、この行を「済み」にします。商談の担当に「成約へ移す」の行が出ます",
             ]
             .join("\n"),
         ),

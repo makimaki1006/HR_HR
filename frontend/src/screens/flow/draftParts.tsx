@@ -23,6 +23,8 @@ export interface DraftViewProps {
   settle: (draftId: string, done: boolean, result: string) => Promise<void>;
   /** HR_HR 側の記録を入れる（HubSpot には書かない。担当と管理者だけ）。入ったら true。 */
   saveRecord: (kind: string, value: string, subId?: string) => Promise<boolean>;
+  /** ほかの取引の記録を入れる（入金の印）。base は見ていた値。入ったら true。 */
+  saveDealRecord?: (dealId: string, kind: string, value: string, base: string) => Promise<boolean>;
   /** 下書きを作り直す（部品の中で HR_HR の記録を変えたあと）。 */
   reload?: () => Promise<void>;
 }

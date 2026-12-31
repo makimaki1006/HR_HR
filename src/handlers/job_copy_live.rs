@@ -90,6 +90,7 @@ mod manual_edit;
 /// 決まった時刻に、知らせを Slack の DM で届ける (既定 OFF)。
 mod notice_dm;
 mod owner_todo;
+pub(crate) use owner_todo::ENDED_STAGES;
 pub mod phone_hearing;
 mod report_mails;
 mod report_match;

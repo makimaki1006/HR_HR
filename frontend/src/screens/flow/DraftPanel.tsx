@@ -108,15 +108,25 @@ function Panel({ task }: { task: FlowTask }) {
     setBusy(false);
   }
 
-  async function saveRecord(kind: string, value: string, subId = ""): Promise<boolean> {
+  function saveRecord(kind: string, value: string, subId = ""): Promise<boolean> {
+    const base = data?.records.find((r) => r.kind === kind && r.sub_id === subId)?.value ?? "";
+    return putRecord(task.object_id, kind, value, base, subId);
+  }
+
+  /** base は見ていた値。ほかの人が先に変えていたら、書かずに知らせる。 */
+  async function putRecord(
+    dealId: string,
+    kind: string,
+    value: string,
+    base: string,
+    subId = "",
+  ): Promise<boolean> {
     setBusy(true);
     setNotice(null);
-    const res = await apiPut<unknown>(`/api/flow/records/${encodeURIComponent(task.object_id)}/${encodeURIComponent(kind)}`, {
-      value,
-      sub_id: subId,
-      // 見ていた値。ほかの人が先に変えていたら、書かずに知らせる
-      base: data?.records.find((r) => r.kind === kind && r.sub_id === subId)?.value ?? "",
-    });
+    const res = await apiPut<unknown>(
+      `/api/flow/records/${encodeURIComponent(dealId)}/${encodeURIComponent(kind)}`,
+      { value, sub_id: subId, base },
+    );
     if (!res.ok) setNotice(errorText(res.error, "記録を残せませんでした。"));
     apply(await fetchDraft(true));
     setBusy(false);
@@ -131,6 +141,7 @@ function Panel({ task }: { task: FlowTask }) {
     busy,
     act: (draft, choice) => act(group.drafter, draft, choice),
     saveRecord,
+    saveDealRecord: putRecord,
     reload,
     settle: (draftId, done, result) => settle(group.drafter, draftId, done, result),
   });

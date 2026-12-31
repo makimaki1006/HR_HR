@@ -107,6 +107,7 @@ struct Hs {
     memo: Option<String>,
     /// 商談の日時 (会議の下書きの名前に入る)
     meeting: Option<String>,
+    pipeline: Option<String>,
     reads: usize,
 }
 
@@ -138,7 +139,7 @@ async fn hs_get(State(hs): State<Arc<Mutex<Hs>>>, req: Request<Body>) -> Respons
     }
     let mut h = hs.lock().unwrap();
     h.reads += 1;
-    Json(json!({"id": DEAL, "properties": {"bpo_16": h.memo, "scheduled_business_meeting_date": h.meeting}})).into_response()
+    Json(json!({"id": DEAL, "properties": {"bpo_16": h.memo, "scheduled_business_meeting_date": h.meeting, "pipeline": h.pipeline}})).into_response()
 }
 
 async fn hubspot(hs: Arc<Mutex<Hs>>) -> Arc<HubSpotClient> {
@@ -1741,6 +1742,51 @@ async fn 記録は担当だけが実在する取引と求人に入れられ_同�
         .await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(e.draft(&t, true).await["records"][0]["value"], "2026-12-16");
+}
+
+/// 入金の印を入れられるのは、入金の確かめの行 (J16d) の確かめた担当と管理者だけ。計上の取引にだけ入れられる (D179・D185)
+#[tokio::test(flavor = "multi_thread")]
+async fn 入金の印は入金の確かめの行の担当と管理者だけが入れて取り消せる() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    // 経理は TESTER。TESTER2 は取引の担当 (営業)
+    let mut acct = task("");
+    acct.junction = "J16d".into();
+    acct.key = "J16d:cal:2026-12-14".into();
+    let mut row = task(DEAL);
+    row.junction = "J16".into();
+    row.assignee_email = Some(TESTER2.into());
+    e.flow.set_tasks_for_test(vec![acct, row]);
+    e.flow.set_deal_owner_for_test(KEY, TESTER2);
+    let uri = format!("/api/flow/records/{DEAL}/payment_check");
+    let put = |c: String, v: &str, base: &str| {
+        let body = json!({"value": v, "base": base});
+        let (e, uri) = (&e, &uri);
+        async move { e.send("PUT", uri, Some(&c), true, body).await }
+    };
+    let (owner, me, admin) = (
+        e.login(TESTER2).await,
+        e.login(TESTER).await,
+        e.login(ADMIN).await,
+    );
+    // 計上の取引でなければ断る
+    let (s, _) = put(me.clone(), "paid", "").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    e.hs.lock().unwrap().pipeline = Some("22417753".into());
+    let (s, r) = put(owner, "paid", "").await;
+    assert_eq!(
+        (s, &r["code"]),
+        (StatusCode::FORBIDDEN, &json!("owner_only"))
+    );
+    let (s, _) = put(me.clone(), "maybe", "").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, r) = put(me.clone(), "not_paid", "").await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    // ほかの人が先に変えていたら書かない
+    let (s, _) = put(admin.clone(), "paid", "").await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = put(admin, "", "not_paid").await;
+    assert_eq!(s, StatusCode::OK);
 }
 
 // ---------------------------------------------------------------------------

@@ -23,6 +23,7 @@ function errorText(error: ApiError, fallback: string): string {
 /** 記録の値を人が読む形にする。 */
 function valueText(kind: FlowRecordKind | undefined, value: string): string {
   if (value === "") return "（なし）";
+  if (kind?.input === "payment") return value === "paid" ? "確かめた" : "まだ入っていない";
   if (kind?.input === "date_time") return value.replace("T", " ");
   if (kind?.input === "approval") {
     try {
@@ -106,6 +107,8 @@ function KindSection({
 }) {
   const records = data.records.filter((r) => r.kind === kind.kind);
   const history = data.history.filter((c) => c.kind === kind.kind);
+  // 入金の印は計上の取引だけ。無い案件には欄を出さない
+  if (kind.input === "payment" && records.length + history.length === 0) return null;
   const listing = (id: string) => data.listing_names[id] ?? `求人 ${id}`;
   // 取り消した求人も、入れ直せるように残す
   const subs = kind.per_listing
@@ -124,7 +127,9 @@ function KindSection({
               いまの記録: {valueText(kind, now?.value ?? "")}
               {now !== undefined && `（${now.by}・${formatDateTimeJst(now.at)}）`}
             </p>
-            {kind.input === "approval" ? (
+            {kind.input === "payment" ? (
+              <p>印を入れる・取り消すのは、経理の「入金の確かめと未入金」の行からです。</p>
+            ) : kind.input === "approval" ? (
               <CancelApproval
                 task={{ key: "", object_id: data.deal_id } as FlowTask}
                 group={{ drafter: "", label: "", error: null, drafts: [], hidden_drafts: 0, actions: [] }}

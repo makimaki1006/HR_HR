@@ -48,6 +48,7 @@ export const draftViews: Record<string, View> = {
   prepublish_check: view(() => import("./PrepublishCheck")),
 
   // 4-1 返った申込書
+  order_returned: view(() => import("./OrderSent").then((m) => ({ default: m.OrderReturned }))),
 
   // 4-2 1 次チェックの照合
 
@@ -57,6 +58,7 @@ export const draftViews: Record<string, View> = {
   // 4-3 会計ソフトのファイル
 
   // 4-4 請求書・入金・未入金
+  payments: view(() => import("./PaymentMarks")),
 
   // 5-2 架電の順
 

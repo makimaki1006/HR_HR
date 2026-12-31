@@ -177,6 +177,8 @@ struct Inner {
     range: HashMap<String, (u64, DateTime<FixedOffset>)>,
     /// 最後に読めた HR_HR 側の記録
     own_records: Option<Vec<FlowRecordValue>>,
+    /// 「まだ入っていない」と入れた請求のうち期日を過ぎたもの (最後に読めた行と注意。J16e、[`super::hand::unpaid`])
+    unpaid: Option<(Vec<FlowRecord>, Vec<String>)>,
     /// 求人ごとの記録が、対象の求人の全部にそろっている取引 (最後に読めたもの)
     complete_listings: HashSet<String>,
     /// 同じ会社のほかの取引 (取引ID → 一覧。確かめられなければ None)。キャンセル・次の契約を見る決まりが使う
@@ -1153,6 +1155,10 @@ impl FlowState {
                         Some(r) => {
                             format!("{}に確かめた結果を出しています", r.at.format("%m/%d %H:%M"))
                         }
+                        // 鍵・シートが無くても、人の印の分は出す (D184・D185)
+                        None if super::hand::takes_marks(rule.rule.source) => {
+                            "人が印を入れた分だけを出しています".to_string()
+                        }
                         None => "この決まりのやることは出していません".to_string(),
                     };
                     // 元の決まりと同じ理由を 2 回は出さない
@@ -1167,8 +1173,9 @@ impl FlowState {
         let mut old_records = false;
         // 記録を判定に使う決まりがあれば、読めないことを「失敗」にする。
         // 記録が入った取引を外すだけの決まり (`hide_when_recorded`) は、読めなければ外さずに出すので失敗にしない
+        let marks = |r: &ResolvedRule| super::hand::takes_marks(r.rule.source);
         let need_records = rules.iter().any(|r| r.uses_records());
-        if need_records || rules.iter().any(|r| r.rule.hide_when_recorded.is_some()) {
+        if need_records || (rules.iter()).any(|r| r.rule.hide_when_recorded.is_some() || marks(r)) {
             match audit {
                 Some(a) => match records::all(a).await {
                     Ok(v) => inner.own_records = Some(v),
@@ -1218,12 +1225,89 @@ impl FlowState {
             if inner.own_records.is_none()
                 && rules
                     .iter()
-                    .any(|r| r.uses_records() && !r.judges_without_records())
+                    .any(|r| marks(r) || r.uses_records() && !r.judges_without_records())
             {
                 problems.push(
                     "HR_HR 側の記録（初回 MTG の予定日など）を読めないため、それを使う決まりを判定できません"
                         .to_string(),
                 );
+            }
+        }
+
+        // 人の印から作る行 (J13・J13c・J16e)。鍵・シートで読めた行と、1 つの取引に 1 つにする
+        let mut merged: HashMap<String, Arc<Vec<FlowRecord>>> = HashMap::new();
+        if let Some(own) = &inner.own_records.clone() {
+            let done = self.done_set();
+            for rule in &rules {
+                let id = &rule.rule.id;
+                let fed = inner.records.get(id).map(|r| r.records.clone());
+                match rule.rule.source {
+                    Some(RecordSource::OrderReturned) => {
+                        // A ヨミの取引は、申込書の行 (J10・J10c) がこの周回で読んだもの。新しく読んだ決まりを先に見る
+                        let mut read: Vec<&RuleRecords> = (rules.iter())
+                            .filter(|r| reads_records(r))
+                            .filter_map(|r| inner.records.get(&r.rule.id))
+                            .collect();
+                        read.sort_by_key(|r| std::cmp::Reverse(r.at));
+                        let hand = super::hand::returned(
+                            own,
+                            read.into_iter().flat_map(|r| r.records.iter()),
+                        );
+                        let of = rule.rule.after_done.as_ref().unwrap_or(id);
+                        let fed = fed.as_deref().map_or(&[][..], Vec::as_slice);
+                        let list = super::hand::merge_returned(of, fed, hand, &done);
+                        merged.insert(id.clone(), Arc::new(list));
+                    }
+                    Some(RecordSource::OverduePayments) => {
+                        let ids = super::hand::not_paid(own);
+                        let stages = pipelines.as_ref().and_then(super::hand::booked_stages);
+                        let got = match (&stages, ids.is_empty()) {
+                            (_, true) => Ok(Default::default()),
+                            (None, _) => Err("計上のステージが見つかりません"),
+                            (Some((done, mf)), _) => {
+                                let settings = super::order::settings::billing_now(audit).await;
+                                let mut s = ReadStats::default();
+                                let r = super::hand::unpaid(
+                                    client,
+                                    &ids,
+                                    (done, mf),
+                                    &settings,
+                                    &cal,
+                                    today,
+                                    &owners,
+                                    &mut s,
+                                )
+                                .await;
+                                stats.add(s);
+                                r.map_err(|e| {
+                                    tracing::warn!(
+                                        error_kind = e.error_kind(),
+                                        "flow: 印のある請求の取引を読めませんでした"
+                                    );
+                                    "HubSpot で計上の取引を読めませんでした"
+                                })
+                            }
+                        };
+                        match got {
+                            Ok(v) => inner.unpaid = Some(v),
+                            Err(why) => {
+                                failed = true;
+                                problems.push(format!(
+                                    "「{}」: {why}。「まだ入っていない」の請求は、前に読めた内容で出しています",
+                                    rule.rule.label
+                                ));
+                            }
+                        }
+                        let (hand, notes) = inner.unpaid.clone().unwrap_or_default();
+                        problems.extend(
+                            (notes.iter()).map(|n| format!("「{}」: {n}", rule.rule.label)),
+                        );
+                        let fed = fed.as_deref().map(Vec::as_slice);
+                        let list = super::hand::merge_unpaid(fed, own, &hand);
+                        merged.insert(id.clone(), Arc::new(list));
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -1412,9 +1496,11 @@ impl FlowState {
         let mut entered: HashMap<String, (String, DateTime<FixedOffset>)> = HashMap::new();
         for rule in &rules {
             let rec = inner.records.get(&rule.rule.id);
-            let mut records = rec
-                .map(|r| r.records.clone())
-                .unwrap_or_else(|| empty.clone());
+            let by_hand = merged.get(&rule.rule.id);
+            let mut records = by_hand
+                .or(rec.map(|r| &r.records))
+                .unwrap_or(&empty)
+                .clone();
             // 元の行が「済み」の取引だけに出す決まり (D170)。計算は朝 1 回なので、今のステージと担当は読み直す
             if rule.rule.after_done.is_some() {
                 let list = Arc::make_mut(&mut records);
@@ -1434,9 +1520,9 @@ impl FlowState {
             // その取引のことだと言い切れない記録では外さない
             let other = (rule.rule.unless_rule.as_ref())
                 .filter(|id| rules.iter().any(|r| r.rule.id == **id))
-                .and_then(|id| inner.records.get(id));
+                .and_then(|id| merged.get(id).or(inner.records.get(id).map(|r| &r.records)));
             if let Some(other) = other {
-                let there: HashSet<&str> = (other.records.iter())
+                let there: HashSet<&str> = (other.iter())
                     .filter(|r| r.prop(super::detect::UNSURE).is_none())
                     .map(|r| r.id.as_str())
                     .collect();
@@ -1541,7 +1627,7 @@ impl FlowState {
                     ));
                 }
             }
-            if rule.rule.kind != RuleKind::Calendar && rec.is_none() {
+            if rule.rule.kind != RuleKind::Calendar && rec.is_none() && by_hand.is_none() {
                 continue;
             }
             let mut out = detect(rule, &records, &ctx);
@@ -1563,7 +1649,7 @@ impl FlowState {
                     }
                 }
             }
-            if rec.is_some_and(|r| age(now, r.at) < OWNER_MAX_AGE) {
+            if rec.map_or(by_hand.is_some(), |r| age(now, r.at) < OWNER_MAX_AGE) {
                 let by_id: HashMap<&str, &str> = records
                     .iter()
                     .filter_map(|r| {
