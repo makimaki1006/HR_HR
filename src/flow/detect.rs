@@ -391,6 +391,38 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
     }
 }
 
+/// 「再契約の先」の決まりで確かめる前に、ほかの条件ですでに外れると分かっている (始まりより後に架電したなど)。
+/// 確かめる取引を減らすために使う (D152)。今の値だけで決まる条件だけを見る
+pub(crate) fn fails_before_winback(
+    rule: &ResolvedRule,
+    r: &FlowRecord,
+    start: DateTime<FixedOffset>,
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+) -> bool {
+    rule.rule.conditions.iter().any(|c| match c {
+        Condition::NotAfterStart { property } => {
+            r.prop(property)
+                .is_some_and(|v| match (is_date_only(v), parse_hubspot_time(v)) {
+                    (_, None) => false,
+                    (true, Some(d)) => d.date_naive() >= start.date_naive(),
+                    (false, Some(d)) => d > start,
+                })
+        }
+        Condition::DateNotPassed {
+            property,
+            business_days,
+        } => r
+            .prop(property)
+            .and_then(parse_hubspot_time)
+            .is_some_and(|d| match business_days {
+                Some(n) => today >= cal.add(d.date_naive(), *n),
+                None => d.date_naive() < today,
+            }),
+        _ => false,
+    })
+}
+
 /// 始まりが決まってから見る条件
 fn time_conditions_hold(
     rule: &ResolvedRule,
@@ -981,7 +1013,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
     #[allow(clippy::type_complexity)]
     let mut groups: BTreeMap<
         (String, bool),
-        (u32, DateTime<FixedOffset>, NaiveDate, &FlowRecord),
+        (u32, DateTime<FixedOffset>, NaiveDate, &FlowRecord, u32),
     > = BTreeMap::new();
     let mut seen = HashSet::new();
     for r in records {
@@ -1045,8 +1077,12 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             let carried = is_carried(start, due_of(rule, None, visible, ctx), ctx);
             let e = groups
                 .entry((group, carried))
-                .or_insert((0, start, visible, r));
+                .or_insert((0, start, visible, r, 0));
             e.0 += r.weight.unwrap_or(1);
+            // かける前に確かめることのある取引 (「再契約の先」の一覧と同じ注意。D150・D152)
+            if r.prop(WINBACK_NOTES).is_some_and(|n| !n.trim().is_empty()) {
+                e.4 += r.weight.unwrap_or(1);
+            }
             if start < e.1 {
                 e.1 = start;
             }
@@ -1082,7 +1118,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             *carried_of.entry(group.clone()).or_default() += n;
         }
     }
-    for ((group, carried), (n, start, visible, sample)) in groups {
+    for ((group, carried), (n, start, visible, sample, noted)) in groups {
         let carried_n = carried_of.get(&group).copied().unwrap_or(0);
         let (key, title) = match rule.rule.aggregate {
             Some(Aggregate::Owner | Aggregate::OwnerRows | Aggregate::Holding) => {
@@ -1131,6 +1167,12 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         };
         let mut t = make_task(rule, base, Some(sample), ctx);
         t.carried_count = Some(carried_n);
+        if noted > 0 {
+            t.action = format!(
+                "{}（うち {noted} 件は、かける前に確かめることがあります。行を開くと理由が出ます）",
+                t.action
+            );
+        }
         out.tasks.push(t);
     }
     out
