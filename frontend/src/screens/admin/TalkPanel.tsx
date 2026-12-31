@@ -504,15 +504,15 @@ export function TalkSummaryTable({ data, onOpen, view, tab = 'numbers', onTab, a
               {sortHead('架電数', { kind: 'dials' })}
               {sortHead('アポ数', { kind: 'appointments' })}
               {sortHead('アポ率', { kind: 'rate' })}
-              {sortHead('接触数', { kind: 'contacts' })}
-              {sortHead('接触率', { kind: 'contactRate' })}
+              {sortHead('担当者と話せた電話', { kind: 'contacts' })}
+              {sortHead('担当者と話せた割合', { kind: 'contactRate' })}
               {sortHead('日程切り本数', { kind: 'proposalCalls' })}
               {sortHead('日程切り率', { kind: 'proposalRate' })}
-              {sortHead('1接触あたりの日程切り回数', { kind: 'perContact' })}
+              {sortHead('話せた電話1本あたりの日程切り回数', { kind: 'perContact' })}
               </>}
               {tab !== 'numbers' && <>
               {sortHead('アポ数', { kind: 'appointments' })}
-              {tab === 'talk' ? sortHead('判定した電話数（接触した電話）', { kind: 'reviewed' }) : <th className="w8-right">日程が決まった電話</th>}
+              {tab === 'talk' ? sortHead('判定した電話数（担当者と話せた電話）', { kind: 'reviewed' }) : <th className="w8-right">日程が決まった電話</th>}
               {tab === 'after' && <th title={APO_RANK_RULE}>アポのランク<span className="talk-base">この表の全体 {fmtRanks(data.total.apo_ranks)}</span></th>}
               {shown.map(c => {
                 const key = { kind: 'item', id: c.id } as const;
@@ -570,8 +570,8 @@ export function TalkSummaryTable({ data, onOpen, view, tab = 'numbers', onTab, a
           {tab === 'after' && <span style={{ display: 'block' }} data-testid="talk-rank-rule">{APO_RANK_RULE}</span>}
           <span style={{ display: 'block' }} data-testid="talk-dials-rule">発信数は Zoom の発信すべて（相手が出る前に切ったもの・つながらなかったものを含む）、架電数はそのうちつながった通話の数で、営業KPI と同じです。アポ率 ＝ アポ数 ÷ 架電数です。</span>
           <span style={{ display: 'block' }} data-testid="talk-apo-rule">アポ数は、取引がアポ日確定に入った日ごとに1件と数えます。再商談・再アポ・日程の取り直しで入り直した取引も、入るたびに数えます（同じ日の入り直しは1件）。9月1日以降は入った時点で控えているので、後から入り直しても前の日の数は減りません。</span>
-          <span style={{ display: 'block' }} data-testid="talk-contact-rule">接触は、受付を越えて担当者・決裁者と話せた発信で、日程を出していなくても数えます。接触率 ＝ 接触数 ÷ 発信数。日程切り本数は、具体的な日時（週・曜日・日付）を 1 回以上出した発信の本数で、日程切り率 ＝ 日程切り本数 ÷ 発信数です。1 接触あたりの日程切り回数は、接触した電話で日時を出した回数の合計 ÷ 接触数です。つながらなかった発信は接触 0・日程切り 0 として数えます。新規営業の電話は、かけた時点の取引のステージがアポ取りの段階のものだけを数え、それ以外（商談前の確認・商談後の催促など）は接触率・日程切り率の分母からも外します。発信数は営業KPIの値のままです。</span>
-          <span style={{ display: 'block' }} data-testid="talk-sampling">割合はすべて、判定した電話の中での割合です。判定は 1 人 1 日あたり新しい電話から {data.per_person_day} 本までで、「対象」は判定の対象になる、担当者と話せた電話（接触した電話）の本数です。電話の長さでは絞っていません。資料の全体の割合は 70 秒以上の電話で取った値で、短い電話も入るこの表とは、そのまま比べられません。</span>
+          <span style={{ display: 'block' }} data-testid="talk-contact-rule">接触は、受付を越えて担当者・決裁者と話せた発信で、日程を出していなくても数えます。担当者と話せた割合 ＝ 担当者と話せた電話 ÷ 発信数。日程切り本数は、具体的な日時（週・曜日・日付）を 1 回以上出した発信の本数で、日程切り率 ＝ 日程切り本数 ÷ 発信数です。1 接触あたりの日程切り回数は、担当者と話せた電話で日時を出した回数の合計 ÷ 担当者と話せた電話です。つながらなかった発信は接触 0・日程切り 0 として数えます。新規営業の電話は、かけた時点の取引のステージがアポ取りの段階のものだけを数え、それ以外（商談前の確認・商談後の催促など）は担当者と話せた割合・日程切り率の分母からも外します。発信数は営業KPIの値のままです。</span>
+          <span style={{ display: 'block' }} data-testid="talk-sampling">割合はすべて、判定した電話の中での割合です。判定は 1 人 1 日あたり新しい電話から {data.per_person_day} 本までで、「対象」は判定の対象になる、担当者と話せた電話（担当者と話せた電話）の本数です。電話の長さでは絞っていません。資料の全体の割合は 70 秒以上の電話で取った値で、短い電話も入るこの表とは、そのまま比べられません。</span>
         </p>
       </details>
       </>}

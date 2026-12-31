@@ -47,14 +47,14 @@ const shownList = () => within(screen.getByRole('list', { name: '出す項目' }
 describe('帯の項目の設定パネル', () => {
   it('出す項目を並べ替え・隠し、保存のときだけ 1 回送る', async () => {
     const onSave = settingsPanel();
-    expect(shownList()).toEqual(['架電数', '接触件数', '日程設定件数', 'アポ']);
+    expect(shownList()).toEqual(['架電数', '接触（入力）', '日程設定件数', 'アポ']);
     fireEvent.click(screen.getByRole('button', { name: '日程設定件数を上へ' }));
-    expect(shownList()).toEqual(['架電数', '日程設定件数', '接触件数', 'アポ']);
+    expect(shownList()).toEqual(['架電数', '日程設定件数', '接触（入力）', 'アポ']);
     fireEvent.click(screen.getByRole('checkbox', { name: 'アポを帯に出す' }));
-    expect(shownList()).toEqual(['架電数', '日程設定件数', '接触件数']);
+    expect(shownList()).toEqual(['架電数', '日程設定件数', '接触（入力）']);
     // 出さない項目から 60 秒以上を出す (最後に足す)
     fireEvent.click(screen.getByRole('checkbox', { name: '60秒以上を帯に出す' }));
-    expect(shownList()).toEqual(['架電数', '日程設定件数', '接触件数', '60秒以上']);
+    expect(shownList()).toEqual(['架電数', '日程設定件数', '接触（入力）', '60秒以上']);
     expect(onSave).not.toHaveBeenCalled();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); await Promise.resolve(); });
     expect(onSave).toHaveBeenCalledTimes(1);
@@ -85,7 +85,7 @@ describe('帯の項目の設定パネル', () => {
     expect(screen.getByText('最終架電日 今月')).toBeTruthy();
     expect(screen.getByText('条件はあと 4 個です')).toBeTruthy();
     fireEvent.click(decide);
-    expect(shownList()).toEqual(['架電数', '接触件数', '日程設定件数', 'アポ', '今月の金額']);
+    expect(shownList()).toEqual(['架電数', '接触（入力）', '日程設定件数', 'アポ', '今月の金額']);
     expect(screen.getByText('自分の項目・合計')).toBeTruthy();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); await Promise.resolve(); });
     const saved = onSave.mock.calls[0]?.[0];

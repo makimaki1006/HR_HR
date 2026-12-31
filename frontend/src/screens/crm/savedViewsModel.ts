@@ -11,7 +11,7 @@ export interface ViewsClient {
 export function queueQuery(search:string):string {
   return search.replace(/^\?/u,'').split('&').filter(part=>{
     let key=part.split('=')[0] ?? '';try{key=decodeURIComponent(key);}catch{/* preserve invalid input for server validation */}
-    return key!=='view' && key!=='deal' && key!=='cursor' && key!=='mode';
+    return key!=='view' && key!=='deal' && key!=='cursor' && key!=='mode' && key!=='back';
   }).join('&');
 }
 export function selectedViewId(search:string):string|null {

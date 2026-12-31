@@ -5,7 +5,7 @@ import type { ApplicantReportRow } from '../../generated/ApplicantReportRow';
 import { backoff, runWhenDue } from '../../shared/preparingRetry';
 import { formatDateJst, formatDateTimeJst } from './format';
 import { ownerParams } from './OwnerTodo';
-import { useConsultingTester } from '../../shell/consultingTester';
+import { useConsultingTester, useNavAdmin } from '../../shell/consultingTester';
 import { updateJobCopyQuery, useJobCopySearch } from './navigation';
 import { GoLink, OutLink } from './Pressable';
 import { demoApplicantReports } from './demoApplicantReports';
@@ -30,9 +30,11 @@ function breakdown(rows: ApplicantReportRow[]): string {
 const rereading = (status: ApplicantReportList['mail_status']) => status === 'loading' || status === 'stale' || status === 'updating';
 const ago = (days: number) => (days === 0 ? '今日' : `${String(days)}日前`);
 
-/** サマリーの 1 行。いまはテスターだけに出す（ほかの人の画面からは API も呼ばない）。 */
+/** サマリーの 1 行。いまはテスターと管理者だけに出す（ほかの人の画面からは API も呼ばない）。 */
 export function ApplicantReportLine() {
-  return useConsultingTester() ? <TesterLine /> : null;
+  const tester = useConsultingTester();
+  const admin = useNavAdmin();
+  return tester || admin ? <TesterLine /> : null;
 }
 /** 直近に応募があった案件があるときに出し、押すと一覧（view=applicants）へ移る。 */
 function TesterLine() {

@@ -86,7 +86,7 @@ describe('名簿に居ない担当者・名簿とずれた行 (下段の一覧�
     // 旧画面の具体値: 第1チームの ⑦ は fixture で 1 件。名簿外の人の行 (off-1) は行のチームで入って 2 件、
     // 名簿が第2チームの人の行 (off-2) は行が「第1チーム」と言っていても入らない。
     expect(loadFixture().stale.filter((r) => r.team === '第1チーム')).toHaveLength(1);
-    expect(o['チーム=第1チーム']?.cards2?.slice(0, 2)).toEqual(['⑦ ステージが止まっている', '2件']);
+    expect(o['チーム=第1チーム']?.cards2?.slice(0, 2)).toEqual(['⑦ 商談日を過ぎてアポ日確定のまま', '2件']);
   });
 });
 

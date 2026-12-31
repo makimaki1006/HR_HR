@@ -7807,7 +7807,7 @@ fn 滞留の件数_fixture() {
 }
 
 /// 2026-10-21 メニュー整理: 「滞留した案件」「いま見るべき顧客」の表を案件一覧のよく使う絞り込みにした。
-/// 件数と案件の集合が、元の画面（stage_stay・focus）と一致すること。滞留は満了後も稼働中の案件を数えない（元の画面の表の分け方）。
+/// 件数と案件の集合が、元の画面（stage_stay・focus）と一致すること。滞留は満了日を過ぎた契約を数えない（元の画面の表の分け方）。
 #[test]
 fn act_views_stay_and_nps_match_the_original_screens() {
     let sh = sheets();
@@ -7849,7 +7849,7 @@ fn act_views_stay_and_nps_match_the_original_screens() {
     };
     assert_eq!(ids_of("stay_esc"), set(&|r| r["escalation"] == true));
     assert_eq!(ids_of("stay_long"), set(&|r| r["escalation"] != true));
-    // 満了後も稼働中の案件は滞留に数えない（元の画面でも上の表に入れている）
+    // 満了日を過ぎた契約は滞留に数えない（元の画面でも上の表に入れている）
     assert!(ids_of("stay_esc").is_disjoint(&ids_of("stay_long")));
 
     let nps: std::collections::BTreeSet<String> = build_focus(&sh, day)["nps_low"]["rows"]

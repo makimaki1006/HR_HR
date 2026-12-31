@@ -46,12 +46,15 @@
 .flow-table tbody th { font-weight: 700; overflow-wrap: anywhere; }
 .flow-row-overdue > *:first-child { box-shadow: inset 4px 0 #d55e00; }
 .flow-row-today > *:first-child { box-shadow: inset 4px 0 #e69f00; }
+/* 朝の知らせ・戻ってきたときの行（枠で示す） */
+.flow-row-focused { outline: 2px solid #0072b2; outline-offset: -2px; }
 .flow-action { display: block; font-weight: 600; }
 .flow-rule { display: block; color: var(--jc-muted); font-size: 12px; font-weight: 400; }
 .flow-nowrap { white-space: nowrap; }
 .flow-num { text-align: right; white-space: nowrap; }
 .flow-links { display: flex; flex-direction: column; gap: 4px; }
 .flow-links a { color: #0a5fb4; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.flow-list-note { max-width: 260px; color: var(--jc-muted); font-size: 12px; line-height: 1.5; }
 .flow-none { color: var(--jc-muted); }
 
 /* 印。文字と記号が本体で、色は左の太い線だけ（見え方が違っても区別できる）。 */

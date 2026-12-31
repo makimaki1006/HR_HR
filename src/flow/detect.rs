@@ -796,15 +796,6 @@ fn hubspot_url(object: ObjectKind, id: &str, portal: &str) -> String {
     }
 }
 
-fn app_url(rule: &ResolvedRule, id: &str) -> Option<String> {
-    let t = rule.rule.app_url.as_deref()?;
-    if t.contains("{id}") {
-        (!id.is_empty()).then(|| t.replace("{id}", id))
-    } else {
-        Some(t.to_string())
-    }
-}
-
 fn object_type(o: ObjectKind) -> FlowObjectType {
     match o {
         ObjectKind::Deal => FlowObjectType::Deal,
@@ -932,6 +923,7 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
     };
     let carried = kept.is_none() && is_carried(b.start, due, ctx);
     FlowTask {
+        app_url: Some(super::links::app_url(rule, &b.key, &b.object_id)),
         key: b.key,
         junction: rule.rule.id.clone(),
         junction_label: rule.rule.label.clone(),
@@ -944,7 +936,6 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         has_draft: super::drafts::has_draft(&rule.rule.id),
         object_type: object_type(rule.rule.object),
         hubspot_url: hubspot_url(rule.rule.object, &b.object_id, ctx.portal_id),
-        app_url: app_url(rule, &b.object_id),
         object_id: b.object_id,
         title: b.title,
         started_at: iso(b.start),
@@ -1360,6 +1351,8 @@ pub fn apply_holding(rule: &ResolvedRule, tasks: &mut Vec<FlowTask>, ctx: &Detec
                 };
                 let mut h = make_task(rule, base, None, ctx);
                 h.carried_count = t.carried_count;
+                // 預かっている人の、配る前の取引の一覧 (件数をもらう行と同じ)
+                h.app_url = t.app_url.clone();
                 moved.push(h);
             }
             false

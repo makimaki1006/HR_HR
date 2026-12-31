@@ -3837,7 +3837,7 @@ check("S-7: 左の項目名の後ろの番号と、区切りの丸数字を出�
   const nBtn = (side.match(/<button /g) || []).length;
   ok(nBtn === 8, "左の項目が 8 でない: " + nBtn);
   const labels = [...side.matchAll(/<button [^>]*>([^<]*)<\/button>/g)].map((m) => m[1]);
-  ok(JSON.stringify(labels) === JSON.stringify(["チームと担当", "今日", "初回契約", "案件一覧", "顧客", "満了日超過の稼働中", "満了と継続", "成果と継続"]), "左の項目名が違う: " + labels.join(" / "));
+  ok(JSON.stringify(labels) === JSON.stringify(["チームと担当", "今日", "初回契約", "案件一覧", "顧客", "満了日を過ぎた契約", "満了と継続", "成果と継続"]), "左の項目名が違う: " + labels.join(" / "));
   /* 外した画面は左に出さない。URL では今までどおり開ける（hidden） */
   for (const k of ["stagestay", "focus", "phone", "trust", "byowner", "detail"])
     ok(JSON.parse(run('JSON.stringify(MENUS.flatMap((m) => m.views).find((v) => v.key === "' + k + '"))')).hidden === true, k + " が hidden でない");
@@ -5898,14 +5898,14 @@ ctx.__SS = {
     { deal_id: "3", name: "案件う", consultant: "担当A", stage_label: "定期2", entered: "2026-09-01", days: 49, expiry: "2027-01-01", days_past_expiry: null, escalation: false, stay: true },
   ],
 };
-check("滞留した案件: 満了後も稼働中を先に、滞留を後に出し、入った日が分からない件数を書く。担当で絞れる", () => {
+check("滞留した案件: 満了日を過ぎた契約を先に、滞留を後に出し、入った日が分からない件数を書く。担当で絞れる", () => {
   const M = JSON.parse(run("JSON.stringify(MENUS.map((x) => x.views.map((v) => [v.key, v.label, v.path])).flat())"));
   const v = M.find((x) => x[0] === "stagestay");
   ok(v && v[1] === "滞留した案件" && v[2] === "/api/consulting/stage-stay", "メニューが違う: " + JSON.stringify(v));
   const h = run("stayConsultant = ''; renderStageStay(__SS)");
   const tx = textOf(h);
   ok(h.indexOf('id="stay-esc"') < h.indexOf('id="stay-long"'), "満了後の表が先でない");
-  ok(tx.includes("満了後も稼働中の案件（満了を過ぎた日数の多い順、1 件）") && tx.includes("滞留日数の長い順、2 件"), "見出しの件数が違う: " + tx);
+  ok(tx.includes("満了日を過ぎた契約（満了を過ぎた日数の多い順、1 件）") && tx.includes("滞留日数の長い順、2 件"), "見出しの件数が違う: " + tx);
   ok(tx.includes("満了後 19 日") && tx.includes("80 日") && tx.includes("入った日が分からない案件が 2 件"), "満了後・滞留日数・履歴なしの件数が無い: " + tx);
   ok(/id="stay-consultant"/.test(h), "担当の選択欄が無い");
   const a = textOf(run("stayConsultant = '担当A'; try { renderStageStay(__SS) } finally { stayConsultant = ''; }"));
@@ -5992,11 +5992,11 @@ check("2026-10-26 段階: 案件一覧は段階で絞れて並べ替えられ、
   run('boardFilter.phase = "";');
   const bar = run("boardFilterBar(__PH)");
   ok(bar.includes("3 更新の判断（2）") && !bar.includes("満了後（段階なし）") && !bar.includes("0 契約前"), "段階の選択肢と件数が違う");
-  /* 案件一覧は満了日超過の稼働中を外し、外した件数を1行で言う。件数の行も外した後の数 */
+  /* 案件一覧は満了日を過ぎた契約を外し、外した件数を1行で言う。件数の行も外した後の数 */
   ctx.__PH2 = run("boardOnly(__PH)");
   ok(run("__PH2.rows.map((r) => r.deal_id).join()") === "p1,p3,p3b,pu" && run("__PH2.overdue_n") === 1, "満了日超過の行が外れていない");
   const bb = textOf(run("boardBody(__PH2, boardApply(__PH2.rows), false)"));
-  ok(bb.includes("4 件中 4 件") && bb.includes("満了日を過ぎても稼働中の 1 件は「満了日超過の稼働中」に分けています") && !bb.includes("案件po"), "案件一覧に超過が残る/注記が無い: " + bb.slice(0, 200));
+  ok(bb.includes("4 件中 4 件") && bb.includes("満了日を過ぎても稼働中の 1 件は「満了日を過ぎた契約」に分けています") && !bb.includes("案件po"), "案件一覧に超過が残る/注記が無い: " + bb.slice(0, 200));
   ok(!textOf(run("boardBody(boardOnly({ rows: [mk0()] , meta: {} }), [], false)".replace("mk0()", "{ deal_id: 'z', name: 'z', flags: [], phase_key: '1' }"))).includes("分けています"), "0 件なのに注記が出る");
   const sorted = run('boardTable(__PH.rows, { key: "phase", asc: true }, "ph-tbl")');
   ok(sorted.indexOf("案件p1") < sorted.indexOf("案件p3") && sorted.indexOf("案件p3b") < sorted.indexOf("案件po") &&

@@ -9,6 +9,7 @@ import type { MoreActions } from './MoreMenu';
 import type { WorkReady } from './OwnerTodo';
 import { updateJobCopyQuery, useJobCopySearch } from './navigation';
 import { useConsultingTester, useNavAdmin } from '../../shell/consultingTester';
+import { BackToFlow } from '../../shared/backToFlow';
 import { originMenuView, originOf } from './origin';
 import { publishOwnerNames } from './ownerNames';
 import './consultant-risk.css';
@@ -84,7 +85,7 @@ export function ConsultantMenu({ children, inlineHeader = false, onNavigate }: {
   const viewParams = () => Object.fromEntries([...query.keys()].filter(key => key === 'card' || key === 'risk_all' || key.startsWith('houjin') || key.startsWith('deals_') || key.startsWith('ds_')).map(key => [key, null]));
   const goHome = (fixed: boolean) => { updateJobCopyQuery({ ...viewParams(), view: null, company: null, deal: null, listing: null, job: null, risk_deal: null, report: null, from: null, source: fixed ? 'fixed' : null, data: null, demo: null }); onNavigate?.(); };
   const owner = nativeOwner ? <div ref={setOwnerTarget} className="cm-owner" /> : dealOnly ? <DisabledOwnerFilter reason="案件で絞っている間は担当で絞りません" /> : <ConsultantScopeFilter />;
-  const menu = <OwnerFilterPlacement value={undefined}><div className="cm-menu">{owner}<nav aria-label="案件管理のメニュー">
+  const menu = <OwnerFilterPlacement value={undefined}><div className="cm-menu"><BackToFlow className="cm-back-flow" />{owner}<nav aria-label="案件管理のメニュー">
     {menuItems.map(([view, label]) => <button type="button" key={label} aria-current={!query.has('report') && highlighted === view ? 'page' : undefined} onClick={() => { updateJobCopyQuery({ ...viewParams(), view, company: null, deal: null, listing: null, job: null, risk_deal: null, report: null, from: null, ...(view === null ? { source: null, data: null, demo: null } : {}) }); onNavigate?.(); }}>{label}</button>)}
   </nav><div className="cm-right"><MoreMenu actions={moreActions} onGoHome={goHome} /></div></div></OwnerFilterPlacement>;
   return <div className="jc-app cm-shell" ref={shell}><MoreActionsProvider value={setMoreActions}><ConsultantHeaderContent value={inlineHeader ? menu : null}>{!inlineHeader && menu}<OwnerFilterPlacement value={nativeOwner ? ownerTarget : null}>{children}</OwnerFilterPlacement></ConsultantHeaderContent></MoreActionsProvider></div>;

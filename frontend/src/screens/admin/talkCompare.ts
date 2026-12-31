@@ -75,7 +75,7 @@ export function sumRows(rows: TalkPersonRow[], checks: TalkCheckDef[], name: str
   const appointments = rows.reduce((a, p) => a + p.appointments, 0);
   const contacts = sumNullable(rows, p => p.contacts);
   const proposalCalls = sumNullable(rows, p => p.date_proposal_calls);
-  // 1 接触あたりの日程切り回数: 人ごとの値を接触数で戻して足し、合計の接触数で割る
+  // 1 接触あたりの日程切り回数: 人ごとの値を担当者と話せた電話で戻して足し、合計の担当者と話せた電話で割る
   const proposals = rows.reduce((a, p) => a + (p.proposals_per_contact ?? 0) * (p.contacts ?? 0), 0);
   let breakdown: DialBreakdown | null = null;
   for (const p of rows) {
@@ -122,7 +122,7 @@ export interface Diff {
   dir: 'up' | 'down' | 'flat';
   /** 割合の分母が小さく、差を大きく見せない (色を付けない) */
   faint: boolean;
-  /** 色を付けてよい (できた率・アポ率・接触率・日程切り率だけ。どれも高いほど良い) */
+  /** 色を付けてよい (できた率・アポ率・担当者と話せた割合・日程切り率だけ。どれも高いほど良い) */
   colored: boolean;
 }
 

@@ -885,3 +885,28 @@ it('上の要約にまとまりの全条件と「または」を並べ、外す�
     fireEvent.change(screen.getByLabelText('キーワード(会社名・案件名)'), { target: { value: '架空' } });
     expect(screen.getByRole('button', { name: '条件をクリア' })).toBeTruthy();
   });
+
+describe('「やること」の、担当ごとの件数の行から開く', () => {
+  // サーバー (src/flow/links.rs) が作る J04 の URL と同じ形
+  const conditions = [{ property: 'bpo_20', operator: 'NOT_HAS_PROPERTY', values: [] }];
+  const url = `?pipelines=753186575%2Cdefault&stage=1095387442&stage=appointmentscheduled&owner=301&conditions=${encodeURIComponent(JSON.stringify(conditions))}&sort=contact_score_desc`;
+  const unready = () => ({ ok: false as const, error: new ApiHttpError(503, { error_kind: 'score_not_ready' }) });
+
+  it('担当・未済・架電日が空で絞り、つながりやすさ順で読む。その順が使えなければ今の順で読み直す', async () => {
+    const { calls, fetcher } = deferredFetcher();
+    render(<CallQueueScreen catalogFetcher={okCatalogFetch} userFetcher={okUserFetch} fetcher={fetcher} initialSearch={`${url}&back=flow`} />);
+    const first = at(calls, 0).filters;
+    expect(first).toMatchObject({ owner: '301', stages: ['1095387442', 'appointmentscheduled'], sort: 'contact_score_desc', conditions });
+    await act(async () => { at(calls, 0).resolve(unready()); await Promise.resolve(); });
+    await waitFor(() => { expect(calls).toHaveLength(2); });
+    expect(at(calls, 1).filters).toEqual({ ...first, sort: 'default' });
+  });
+
+  it('ほかから開いたときは、黙って並びを変えない', async () => {
+    const { calls, fetcher } = deferredFetcher();
+    render(<CallQueueScreen catalogFetcher={okCatalogFetch} userFetcher={okUserFetch} fetcher={fetcher} initialSearch={url} />);
+    await act(async () => { at(calls, 0).resolve(unready()); await Promise.resolve(); });
+    expect(await screen.findByText(/つながりやすさの点をまだ用意できていません/)).toBeTruthy();
+    expect(calls).toHaveLength(1);
+  });
+});
