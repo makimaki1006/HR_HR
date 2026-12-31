@@ -627,7 +627,7 @@ fn is_date_only(v: &str) -> bool {
 }
 
 /// 今のステージに入った日時
-fn current_stage_entered(r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
+pub(super) fn current_stage_entered(r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
     r.prop(super::rules::CURRENT_STAGE_ENTERED)
         .and_then(parse_hubspot_time)
 }
@@ -666,6 +666,25 @@ pub fn start_with(
             Some(midnight(d))
         }
         RuleKind::Calendar => None,
+    }
+}
+
+/// 記録 1 件の行の key
+fn row_key(rule_id: &str, r: &FlowRecord, start: DateTime<FixedOffset>) -> String {
+    format!("{rule_id}:{}:{}{}", r.id, start.timestamp(), r.key_suffix)
+}
+
+/// `after_done` の決まりの元の行が「済み」になっている記録だけにする
+pub(super) fn keep_after_done(
+    rule: &ResolvedRule,
+    records: &mut Vec<FlowRecord>,
+    cal: &BusinessCalendar,
+    done: &HashSet<String>,
+) {
+    if let Some(other) = &rule.rule.after_done {
+        records.retain(|r| {
+            start_with(rule, r, cal).is_some_and(|s| done.contains(&row_key(other, r, s)))
+        });
     }
 }
 
@@ -1111,13 +1130,12 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             }
             continue;
         }
-        let key = format!(
-            "{}:{}:{}{}",
-            rule.rule.id,
-            r.id,
-            key_start.timestamp(),
-            r.key_suffix
-        );
+        if (rule.rule.after_done.as_ref())
+            .is_some_and(|other| !ctx.done.contains(&row_key(other, r, key_start)))
+        {
+            continue;
+        }
+        let key = row_key(&rule.rule.id, r, key_start);
         if ctx.done.contains(&key) {
             continue;
         }

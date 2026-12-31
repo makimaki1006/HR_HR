@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use ts_rs::TS;
@@ -38,10 +39,20 @@ pub struct RecordKind {
     pub kind: &'static str,
     /// 求人ごとに 1 つ (`sub_id` に求人の ID)。false なら取引に 1 つ
     pub per_listing: bool,
+    /// 契約ごとに入れ直す記録なら、今の契約が始まったとみなすステージ (商談の A ヨミ・納品管理の運用MTG実施前)。
+    /// そこに入る前の記録は前の契約のものなので、無いとみなす (D171、[`is_previous_contract`])
+    from_stage: Option<&'static str>,
     check: fn(&str) -> bool,
     /// 形が違うときに人に見せる文
     message: &'static str,
 }
+
+/// リクロジ受注管理_商談の A ヨミ
+const A_YOMI: &str = "52035891";
+/// リクロジ_納品管理の運用MTG実施前
+const BEFORE_FIRST_MTG: &str = "52016153";
+/// ステージに入る少し前に入れた記録と、ヨミを短く行き来した取引の記録は、今の契約のものとみなす (仮)
+const SAME_CONTRACT_DAYS: i64 = 14;
 
 const DATE_MESSAGE: &str = "日付は YYYY-MM-DD で入れてください";
 
@@ -49,24 +60,28 @@ const KINDS: &[RecordKind] = &[
     RecordKind {
         kind: FIRST_MTG_DATE,
         per_listing: false,
+        from_stage: Some(BEFORE_FIRST_MTG),
         check: is_date,
         message: DATE_MESSAGE,
     },
     RecordKind {
         kind: PREPUBLISH_OK,
         per_listing: true,
+        from_stage: None,
         check: is_date,
         message: DATE_MESSAGE,
     },
     RecordKind {
         kind: FIRST_MTG_AT,
         per_listing: false,
+        from_stage: Some(BEFORE_FIRST_MTG),
         check: |s| date_time(s).is_some(),
         message: "日時は YYYY-MM-DDTHH:MM で入れてください",
     },
     RecordKind {
         kind: CANCEL_APPROVAL,
         per_listing: false,
+        from_stage: None,
         check: |s| {
             let today = chrono::Utc::now().with_timezone(&super::detect::jst());
             CancelApproval::parse(s)
@@ -77,12 +92,14 @@ const KINDS: &[RecordKind] = &[
     RecordKind {
         kind: MEETING_CONFIRMED,
         per_listing: false,
+        from_stage: None,
         check: is_date,
         message: DATE_MESSAGE,
     },
     RecordKind {
         kind: ORDER_SENT,
         per_listing: false,
+        from_stage: Some(A_YOMI),
         check: is_date,
         message: DATE_MESSAGE,
     },
@@ -123,6 +140,29 @@ pub fn is_id(s: &str) -> bool {
 
 pub fn kind(name: &str) -> Option<&'static RecordKind> {
     KINDS.iter().find(|k| k.kind == name)
+}
+
+/// 今の契約より前に入れた記録か (D171)。`stage` は取引の今のステージ、`entered` はそこに入った時刻。
+///
+/// 入れた時刻と記録の日付の遅い方が、入った時刻より [`SAME_CONTRACT_DAYS`] 日を超えて前なら、前の契約のものとする。
+/// 契約の始まりのステージにいない・時刻を読めないときは、これまでどおり記録があるとみなす
+pub fn is_previous_contract(
+    v: &FlowRecordValue,
+    stage: &str,
+    entered: Option<DateTime<FixedOffset>>,
+) -> bool {
+    let from = kind(&v.kind).and_then(|k| k.from_stage);
+    let (Some(entered), Some(at)) = (entered, super::detect::parse_hubspot_time(&v.at)) else {
+        return false;
+    };
+    let day = (v.value.get(..10)).and_then(super::detect::parse_hubspot_time);
+    let last = day.map_or(at, |d| d.max(at));
+    from == Some(stage) && last + chrono::Duration::days(SAME_CONTRACT_DAYS) < entered
+}
+
+/// 契約ごとに入れ直す記録を指す項目名か
+pub fn is_per_contract_property(property: &str) -> bool {
+    (property.strip_prefix(PREFIX).and_then(kind)).is_some_and(|k| k.from_stage.is_some())
 }
 
 /// 記録の種類の全部
@@ -356,6 +396,7 @@ pub fn listings_with_records<'a>(
 
 /// 記録を取引の値に混ぜる (`record:<種類>`)。前に混ぜた値は消してから入れる。
 ///
+/// 前の契約で入れた記録は混ぜない ([`is_previous_contract`])。
 /// 求人ごとの記録は、**対象の求人の全部に記録がある取引 (`complete`) だけ**に、一番新しい日を入れる
 /// (求人 10 件のうち 1 件を確かめただけで、取引が次へ進まないように)
 pub fn attach(records: &mut [FlowRecord], values: &[FlowRecordValue], complete: &HashSet<String>) {
@@ -365,8 +406,12 @@ pub fn attach(records: &mut [FlowRecord], values: &[FlowRecordValue], complete: 
     }
     for r in records {
         r.props.retain(|k, _| !is_record_property(k));
+        let entered = super::detect::current_stage_entered(r);
         for v in by_deal.get(r.id.as_str()).into_iter().flatten() {
             if kind(&v.kind).is_some_and(|k| k.per_listing) && !complete.contains(&r.id) {
+                continue;
+            }
+            if is_previous_contract(v, &r.stage, entered) {
                 continue;
             }
             let slot = r.props.entry(format!("{PREFIX}{}", v.kind)).or_default();
@@ -396,5 +441,32 @@ mod order_sent_tests {
             validate("900", ORDER_SENT, "77", "2026-12-11"),
             Err(SaveError::Invalid(_))
         ));
+    }
+
+    /// D171: 今の契約が始まる前に入れた記録だけを、前の契約のものとする
+    #[test]
+    fn 前の契約で入れた記録を見分ける() {
+        let rec = |kind: &str, value: &str, at: &str| FlowRecordValue {
+            deal_id: "900".into(),
+            kind: kind.into(),
+            sub_id: String::new(),
+            value: value.into(),
+            by: String::new(),
+            at: at.into(),
+        };
+        let entered = super::super::detect::parse_hubspot_time("2026-12-10T01:00:00Z");
+        let old = rec(ORDER_SENT, "2026-05-01", "2026-05-01T01:00:00Z");
+        assert!(is_previous_contract(&old, A_YOMI, entered));
+        // 始まりのステージでない・入った時刻が分からないときは使う
+        assert!(!is_previous_contract(&old, "52035890", entered));
+        assert!(!is_previous_contract(&old, A_YOMI, None));
+        // ヨミを上げる少し前に送った・入れた日は古いが予定日は今の契約
+        let sent = rec(ORDER_SENT, "2026-12-01", "2026-12-01T01:00:00Z");
+        assert!(!is_previous_contract(&sent, A_YOMI, entered));
+        let day = rec(FIRST_MTG_AT, "2026-12-15T10:00", "2026-05-01T01:00:00Z");
+        assert!(!is_previous_contract(&day, BEFORE_FIRST_MTG, entered));
+        // 契約ごとに入れ直さない記録は見分けない
+        let ok = rec(MEETING_CONFIRMED, "2026-05-01", "2026-05-01T01:00:00Z");
+        assert!(!is_previous_contract(&ok, A_YOMI, entered));
     }
 }

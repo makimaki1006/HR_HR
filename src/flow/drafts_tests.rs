@@ -1000,10 +1000,31 @@ async fn 先に直した人の予定日の合わせは_後の人の日時を戻�
             .value
             .clone()
     };
-    let sync = super::drafts::routes::sync_first_mtg_date;
-    sync(&audit, DEAL, "2099-12-22T10:00", &who).await.unwrap();
+    use super::drafts::routes::sync_first_mtg_date as sync;
+    sync(&audit, DEAL, "2099-12-22T10:00", &who, |_| false)
+        .await
+        .unwrap();
     assert_eq!(day().await, "2099-12-20");
-    sync(&audit, DEAL, "2099-12-23T10:00", &who).await.unwrap();
+    sync(&audit, DEAL, "2099-12-23T10:00", &who, |_| false)
+        .await
+        .unwrap();
+    assert_eq!(day().await, "2099-12-23");
+    // 前の契約で入れた予定日は、今の契約の日時に合わせない (D171)
+    records::save(
+        &audit,
+        DEAL,
+        "first_mtg_at",
+        "",
+        "2099-12-24T10:00",
+        None,
+        &who,
+    )
+    .await
+    .unwrap();
+    let old = |r: &records::FlowRecordValue| r.kind == "first_mtg_date";
+    sync(&audit, DEAL, "2099-12-24T10:00", &who, old)
+        .await
+        .unwrap();
     assert_eq!(day().await, "2099-12-23");
 }
 

@@ -687,6 +687,37 @@ async fn search_page(
         .await
 }
 
+/// 取引の今のステージと担当を読み直す (返らなかった取引は今の値のまま)。取引が無ければ読まない
+pub async fn refresh_stage(
+    client: &HubSpotClient,
+    records: &mut [FlowRecord],
+    stats: &mut ReadStats,
+) -> Result<(), HubSpotError> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    stats.other_calls += ids.len().div_ceil(100) as u32;
+    let props = ["pipeline", "dealstage", "hubspot_owner_id"];
+    let now: HashMap<String, crate::hubspot::HubSpotRecord> = client
+        .batch_read("deals", &ids, &props)
+        .await?
+        .into_iter()
+        .map(|d| (d.id.clone(), d))
+        .collect();
+    for r in records {
+        let Some(d) = now.get(&r.id) else { continue };
+        let v = |k: &str| d.properties.get(k).cloned().flatten().unwrap_or_default();
+        r.pipeline = v("pipeline");
+        r.stage = v("dealstage");
+        r.props
+            .insert("hubspot_owner_id".into(), v("hubspot_owner_id"));
+    }
+    Ok(())
+}
+
 /// 1 周の中で、同じ条件の検索 (例: J17b・J18・J19c) と変更の履歴を 1 回だけ読むための入れ物
 #[derive(Debug, Default)]
 pub struct SharedReads {
