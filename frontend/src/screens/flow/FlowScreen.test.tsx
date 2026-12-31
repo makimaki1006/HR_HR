@@ -478,8 +478,14 @@ describe("API を読む", () => {
         total: 120,
         truncated: false,
         items: [
-          { id: "71", title: "合成案件 71", since: "2026-12-01", hubspot_url: "https://app.hubspot.com/contacts/0/record/0-3/71/" },
-          { id: "72", title: "合成案件 72", since: "", hubspot_url: "https://app.hubspot.com/contacts/0/record/0-3/72/" },
+          { id: "71", title: "合成案件 71", since: "2026-12-01", hubspot_url: "https://app.hubspot.com/contacts/0/record/0-3/71/", note: "" },
+          {
+            id: "72",
+            title: "合成案件 72",
+            since: "",
+            hubspot_url: "https://app.hubspot.com/contacts/0/record/0-3/72/",
+            note: "取引に会社が付いていません",
+          },
         ],
       });
     });
@@ -492,6 +498,9 @@ describe("API を読む", () => {
     expect(reads).toEqual(["/api/flow/tasks/J04%3Aowner%3A101/members"]);
     expect(screen.getByText(/残り 118 件/)).toBeTruthy();
     expect(screen.getByText(/番号 71・/)).toBeTruthy();
+    // かける前に確かめることのある取引だけに注意を出す (D152)
+    expect(screen.getByText("かける前に確かめること: 取引に会社が付いていません")).toBeTruthy();
+    expect(screen.getAllByText(/かける前に確かめること/)).toHaveLength(1);
     expect(
       screen.getByRole("link", { name: /^合成案件 71 を HubSpot で開く/ }).getAttribute("href"),
     ).toContain("/0-3/71/");

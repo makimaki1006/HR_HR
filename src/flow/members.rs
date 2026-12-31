@@ -41,6 +41,8 @@ pub struct FlowMember {
     /// 始まりの日 (YYYY-MM-DD、JST)
     pub since: String,
     pub hubspot_url: String,
+    /// かける前に確かめること (「再契約の先」の一覧と同じ注意。無ければ空。D150・D152)
+    pub note: String,
 }
 
 /// 件数の行の key: (決まりID, 担当者ID か "none", 動かし始める前からの分か)
@@ -125,7 +127,7 @@ pub async fn read(
     // 周回の答えを使い、答えの無い取引だけを確かめる (この人の分だけなので、全部を確かめる)
     if one.rule.conditions.contains(&Condition::WinbackClear) {
         let n = read.records.len();
-        super::worker::apply_winback(
+        let wb = super::worker::apply_winback(
             client,
             &one,
             &mut read.records,
@@ -138,7 +140,20 @@ pub async fn read(
             &mut stats,
         )
         .await;
+        // 確かめられなかった取引があれば、「当てはまる取引は無い」と取り違えないよう、並べずに知らせる
+        if wb.unread + wb.pending > 0 {
+            return Err(format!(
+                "架電禁止の会社でないかを確かめられなかった取引が {} 件あります。少し待ってから、もう一度開いてください",
+                wb.unread + wb.pending
+            ));
+        }
     }
+    let notes: HashMap<String, String> = (read.records.iter())
+        .filter_map(|r| {
+            let n = r.prop(super::detect::WINBACK_NOTES)?;
+            Some((r.id.clone(), n.to_string()))
+        })
+        .collect();
     let ctx = DetectCtx {
         now,
         cal: &cal,
@@ -162,6 +177,7 @@ pub async fn read(
             .take(SHOWN)
             .map(|t| FlowMember {
                 since: t.started_at.chars().take(10).collect(),
+                note: notes.get(&t.object_id).cloned().unwrap_or_default(),
                 id: t.object_id,
                 title: t.title,
                 hubspot_url: t.hubspot_url,
@@ -249,6 +265,7 @@ async fn search(
                         .map(|t| t.with_timezone(&jst()).format("%Y-%m-%d").to_string())
                         .unwrap_or_default(),
                     hubspot_url: deep_link::record_url(portal_id, RecordType::Deal, id),
+                    note: String::new(),
                 });
             }
         }

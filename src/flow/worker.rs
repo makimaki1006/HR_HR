@@ -1813,6 +1813,8 @@ pub(crate) struct WinbackCounts {
     pub blocked: usize,
     /// 契約が続いている会社
     pub contracted: usize,
+    /// 始まり (失注・解約) より後に、同じ会社の取引ができた会社
+    pub newer: usize,
     /// 同じ会社の取引を確かめられなかった
     pub unread: usize,
     /// 1 周の上限で、まだ確かめていない
@@ -1823,9 +1825,14 @@ impl WinbackCounts {
     /// やることの一覧に出す注意
     pub(crate) fn lines(&self, label: &str) -> Vec<String> {
         let mut out = Vec::new();
-        if self.blocked + self.contracted > 0 {
+        if self.blocked + self.contracted + self.newer > 0 {
+            let newer = if self.newer > 0 {
+                format!("、あとから同じ会社の取引ができた会社 {} 件", self.newer)
+            } else {
+                String::new()
+            };
             out.push(format!(
-                "「{label}」: 「再契約の先」の一覧と同じ決まりで、架電禁止・担当者ブロック・着信拒否の会社 {} 件と、契約が続いている会社 {} 件を出していません",
+                "「{label}」: 「再契約の先」の一覧と同じ決まりで、架電禁止・担当者ブロック・着信拒否の会社 {} 件と、契約が続いている会社 {} 件{newer}を出していません",
                 self.blocked, self.contracted
             ));
         }
@@ -1902,6 +1909,10 @@ pub(crate) async fn apply_winback(
         if start.date_naive() > today || newer {
             continue;
         }
+        // ほかの条件ですでに外れる取引 (始まりより後に架電したなど) は確かめない (D152)
+        if super::detect::fails_before_winback(rule, r, start, today, cal) {
+            continue;
+        }
         // その取引そのものに架電禁止が付いていれば、前の答えによらずすぐ外す
         if crate::flow::drafts::winback::blocked_reason(&as_hubspot(r).properties, no_call)
             .is_some()
@@ -1974,11 +1985,17 @@ pub(crate) async fn apply_winback(
             r.props.remove(WINBACK_NOTES);
             let v = match answer {
                 Some(WinbackVerdict::Show(notes)) => {
-                    // 取引の多い会社の注意は、行に別に添えている
+                    // 取引の多い会社の注意は、同じ会社の取引を読む決まり (J25 など) では行に別に添えている
+                    let separate = r.prop(super::detect::MANY_COMPANY_DEALS) == Some("yes")
+                        && rule
+                            .rule
+                            .conditions
+                            .iter()
+                            .any(Condition::uses_other_contracts);
                     let notes: Vec<&str> = notes
                         .iter()
                         .map(String::as_str)
-                        .filter(|n| *n != super::detect::MANY_COMPANY_DEALS_NOTE)
+                        .filter(|n| !separate || *n != super::detect::MANY_COMPANY_DEALS_NOTE)
                         .collect();
                     if !notes.is_empty() {
                         r.props.insert(WINBACK_NOTES.into(), notes.join("／"));
@@ -2006,6 +2023,7 @@ pub(crate) async fn apply_winback(
         match r.prop(WINBACK) {
             Some("blocked") => c.blocked += 1,
             Some("contracted") => c.contracted += 1,
+            Some("newer") => c.newer += 1,
             Some("unread") => c.unread += 1,
             Some("pending") => c.pending += 1,
             _ => {}

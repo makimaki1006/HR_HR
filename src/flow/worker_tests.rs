@@ -724,7 +724,10 @@ fn lost_deal(id: &str, owner: &str, extra: Value) -> Value {
 /// その取引の架電禁止・同じ会社のほかの取引の架電禁止・契約が続いている会社は数えない
 #[tokio::test]
 async fn j11は架電禁止と契約が続いている会社を担当ごとに数える前に外す() {
-    let (client, _st) = start_fake(Fake {
+    let mut many_deals: Vec<i64> = vec![68];
+    many_deals.extend(2000..2099);
+    assert_eq!(many_deals.len(), super::detect::COMPANY_DEALS_LIMIT);
+    let (client, st) = start_fake(Fake {
         results: vec![
             ("62583420".into(), lost_deal("61", "101", json!({}))),
             ("62583420".into(), lost_deal("62", "101", json!({}))),
@@ -737,12 +740,27 @@ async fn j11は架電禁止と契約が続いている会社を担当ごとに�
             ("62583420".into(), lost_deal("64", "101", json!({}))),
             // 同じ会社に契約中の取引
             ("62583420".into(), lost_deal("65", "101", json!({}))),
+            // 失注より後に同じ会社の取引ができた
+            ("62583420".into(), lost_deal("66", "101", json!({}))),
+            // 失注のあとに架電した (会社を確かめる前に外す)
+            (
+                "62583420".into(),
+                lost_deal("67", "101", json!({"bpo_20": "2026-12-10"})),
+            ),
+            // 取引の多い会社 (契約中・新しい取引では外さず、注意を添える。D147)
+            ("62583420".into(), lost_deal("68", "101", json!({}))),
         ],
         links: vec![
             link("deals", "companies", "64", &[904]),
             link("companies", "deals", "904", &[64, 74]),
             link("deals", "companies", "65", &[905]),
             link("companies", "deals", "905", &[65, 75]),
+            link("deals", "companies", "66", &[906]),
+            link("companies", "deals", "906", &[66, 76]),
+            link("deals", "companies", "67", &[907]),
+            link("companies", "deals", "907", &[67]),
+            link("deals", "companies", "68", &[908]),
+            link("companies", "deals", "908", &many_deals),
         ],
         objects: vec![
             (
@@ -753,7 +771,19 @@ async fn j11は架電禁止と契約が続いている会社を担当ごとに�
                 ("deals".into(), "75".into()),
                 json!({"createdate": "2025-01-01T00:00:00Z", "pipeline": "21596025", "dealstage": "52016155"}),
             ),
-        ],
+            (
+                ("deals".into(), "76".into()),
+                json!({"createdate": "2026-11-01T00:00:00Z"}),
+            ),
+        ]
+        .into_iter()
+        .chain((2000..2099).map(|i| {
+            (
+                ("deals".into(), i.to_string()),
+                json!({"createdate": "2026-11-01T00:00:00Z", "pipeline": "21596025", "dealstage": "52016155"}),
+            )
+        }))
+        .collect(),
         ..Default::default()
     })
     .await;
@@ -763,15 +793,31 @@ async fn j11は架電禁止と契約が続いている会社を担当ごとに�
     let r = flow.response(t0, |_| true);
     let rows: Vec<_> = r.tasks.iter().filter(|t| t.junction == "J11").collect();
     assert_eq!(rows.len(), 1, "{:?} {:?}", rows, r.problems);
-    assert_eq!(rows[0].count, Some(2), "{:?}", r.problems);
+    // 出るのは 61・62 (会社が付いていない) と 68 (取引の多い会社)。どれも注意つき
+    assert_eq!(rows[0].count, Some(3), "{:?}", r.problems);
+    assert!(
+        rows[0]
+            .action
+            .contains("うち 3 件は、かける前に確かめることがあります"),
+        "{}",
+        rows[0].action
+    );
     assert!(
         r.problems.iter().any(
             |p| p.contains("架電禁止・担当者ブロック・着信拒否の会社 2 件")
                 && p.contains("契約が続いている会社 1 件")
+                && p.contains("あとから同じ会社の取引ができた会社 1 件")
         ),
         "{:?}",
         r.problems
     );
+    // 失注のあとに架電した取引は、会社を確かめない
+    let asked: Vec<String> = (st.lock().unwrap().requests.iter())
+        .filter(|(_, p, _)| p.contains("/associations/") && p.contains("companies"))
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert!(asked.iter().any(|b| b.contains("\"61\"")), "{asked:?}");
+    assert!(!asked.iter().any(|b| b.contains("\"67\"")), "{asked:?}");
     // 行を開いた一覧も、周回と同じ答えで外す
     let cfg = FlowState::effective(&flow.settings(None).await);
     let pipelines = flow.pipelines().await.unwrap();
@@ -788,7 +834,25 @@ async fn j11は架電禁止と契約が続いている会社を担当ごとに�
     .await
     .unwrap();
     let ids: Vec<&str> = m.items.iter().map(|i| i.id.as_str()).collect();
-    assert_eq!((m.total, ids), (2, vec!["61", "62"]));
+    assert_eq!((m.total, ids), (3, vec!["61", "62", "68"]));
+    assert!(
+        m.items[0].note.contains("取引に会社が付いていない"),
+        "{:?}",
+        m.items[0]
+    );
+    assert!(
+        m.items[2]
+            .note
+            .contains(super::detect::MANY_COMPANY_DEALS_NOTE),
+        "{:?}",
+        m.items[2]
+    );
+    // 周回の答えが無く、その場の確かめも失敗したら、「当てはまる取引は無い」とせず確かめられなかったと知らせる
+    st.lock().unwrap().fail_links = Some("companies".into());
+    let e = super::members::read(&client, &cfg, &pipelines, key, "1234", t0, None)
+        .await
+        .unwrap_err();
+    assert!(e.contains("確かめられなかった"), "{e}");
 }
 
 /// D152: 1 周の上限を超えた確かめの続きは、検索を読み直さず、覚えている記録で確かめる (Search は増えない)
