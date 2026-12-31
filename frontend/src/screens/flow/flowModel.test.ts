@@ -12,6 +12,7 @@ import {
   hasMembers,
   isOverdue,
   junctionRank,
+  listNote,
   stageOf,
   summarize,
   taskLinks,
@@ -49,6 +50,17 @@ function task(over: Partial<FlowTask> & { junction: string }): FlowTask {
   };
   return { ...base, ...over };
 }
+
+describe("件数だけの行から開く並びの説明", () => {
+  const recall = (key: string, app_url: string) => listNote(task({ junction: "J04c", key, app_url }));
+  it("再架電日の並びを開く行には、開く範囲を添える", () => {
+    expect(recall("J04c:owner:301", "/app/crm?list=recall&owner=301")).toContain("30 日以内の分です");
+    expect(recall("J04c:owner:301:before", "/app/crm?list=recall&owner=301&old=1")).toContain("30 日より前の分です");
+  });
+  it("担当の付け直しの行は並びを開かないので、添えない", () => {
+    expect(recall("J04c:owner:none", "/app/flow?task=J04c%3Aowner%3Anone")).toBeNull();
+  });
+});
 
 describe("件数の書き方", () => {
   it("4 桁から桁の区切りを入れる", () => {

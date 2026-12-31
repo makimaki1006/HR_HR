@@ -3212,6 +3212,139 @@ fn 会議と案内は商談の日ごとに済みを覚え_日が空ならj07bに
     assert!(cfg.validate().is_err());
 }
 
+/// 前日の確認 (J07) が同じ担当に出る日は、BPO のアポの受け取り (J06b) を別の行にせず、J07 の題に添える
+#[test]
+fn 受け取りは同じ担当の前日の確認にまとめる() {
+    let mut run = Run::new();
+    let apo = |day: &str| {
+        let mut r = bpo_apo("23", "101", "301");
+        r.props
+            .insert("scheduled_business_meeting_date".into(), day.into());
+        r
+    };
+    let both = |run: &Run, day: &str| -> Vec<FlowTask> {
+        ["J06b", "J07"]
+            .iter()
+            .flat_map(|j| run.run(j, &[apo(day)]).tasks)
+            .collect()
+    };
+    let rows = |tasks: &[FlowTask]| -> Vec<(String, bool)> {
+        let noted = |t: &FlowTask| t.title.ends_with("（受け取りの確認もまだです）");
+        (tasks.iter())
+            .map(|t| (t.junction.clone(), noted(t)))
+            .collect()
+    };
+    let row = |j: &str, noted: bool| (j.to_string(), noted);
+    let fold = |run: &Run, tasks: &mut Vec<FlowTask>| {
+        super::worker::apply_fold_into(&run.rules, run.go_live, tasks);
+    };
+    // 商談は翌営業日 (12/17): 1 行にまとめて添える
+    let mut tasks = both(&run, "2026-12-17");
+    assert_eq!(rows(&tasks), [row("J06b", false), row("J07", false)]);
+    let into = super::worker::apply_fold_into(&run.rules, run.go_live, &mut tasks);
+    assert_eq!(rows(&tasks), [row("J07", true)]);
+    let from = &into[&tasks[0].key];
+    assert_eq!((into.len(), from.rule.as_str()), (1, "J06b"));
+    assert!(from.entered.is_some());
+    assert_eq!(from.meeting, NaiveDate::from_ymd_opt(2026, 12, 17));
+    // 案内を送ってあれば「まだです」と書かず、送った日を書く。読めなければ言い切らない
+    use super::drafts::premeeting::InviteSent;
+    for (sent, want) in [
+        (
+            Some(InviteSent::On("12/15".into())),
+            "（案内らしいメールを 12/15 に送っています）",
+        ),
+        (
+            Some(InviteSent::Unsure("12/15".into())),
+            "（案内らしいメールを 12/15 に送っています。日時と URL を確かめてください）",
+        ),
+        (Some(InviteSent::NotYet), "（受け取りの確認もまだです）"),
+        (
+            Some(InviteSent::Unknown),
+            "（案内をもう送ったかは確かめられていません）",
+        ),
+        (None, "（案内をもう送ったかは確かめられていません）"),
+    ] {
+        let mut tasks = tasks.clone();
+        let invites = (sent.into_iter())
+            .map(|s| (from.deal_id.clone(), s))
+            .collect();
+        super::worker::note_invites(&into, &invites, &mut tasks);
+        let title = &tasks[0].title;
+        assert!(title.ends_with(want), "{title}");
+        assert_eq!(title.matches('（').count(), 1, "{title}");
+    }
+    // 前日の確認がまだ出ない日は、受け取りの行のまま
+    let mut tasks = both(&run, "2026-12-25");
+    fold(&run, &mut tasks);
+    assert_eq!(rows(&tasks), [row("J06b", false)]);
+    // 担当が違えば両方出す
+    let mut tasks = both(&run, "2026-12-17");
+    tasks[0].assignee_email = Some("other@example.com".into());
+    fold(&run, &mut tasks);
+    assert_eq!(rows(&tasks), [row("J06b", false), row("J07", false)]);
+    // 前日の確認だけが「前から残っているもの」にたたまれる行なら、受け取りの行を消さない
+    let mut tasks = both(&run, "2026-12-17");
+    run.go_live = NaiveDate::from_ymd_opt(2026, 12, 16);
+    for t in &mut tasks {
+        let day = if t.junction == "J07" { "14" } else { "16" };
+        t.started_at = format!("2026-12-{day}T09:00:00+09:00");
+        t.due_on = format!("2026-12-{day}");
+    }
+    fold(&run, &mut tasks);
+    assert_eq!(rows(&tasks), [row("J06b", false), row("J07", false)]);
+    run.go_live = None;
+    // 受け取りを「済み」にしていれば添えない
+    let key = run.one("J06b", &[apo("2026-12-17")]).key;
+    run.done.insert(key);
+    let mut tasks = both(&run, "2026-12-17");
+    fold(&run, &mut tasks);
+    assert_eq!(rows(&tasks), [row("J07", false)]);
+    // 新規営業のアポの会議と案内 (J06c) も同じ形。添える文は、受け取りでなく会議と案内
+    let sales = |id: &str| OwnerInfo {
+        email: format!("{id}@example.com"),
+        name: format!("担当{id}"),
+        teams: vec!["新規営業".into()],
+        active: true,
+    };
+    run.owners.insert("401".into(), sales("sales1"));
+    let own = |day: &str| {
+        rec(
+            "40",
+            SHO,
+            "52035886",
+            &[
+                ("hubspot_owner_id", "401"),
+                (&entered("52035886"), "2026-12-16T00:30:00Z"),
+                ("scheduled_business_meeting_date", day),
+            ],
+        )
+    };
+    let both = |run: &Run, day: &str| -> Vec<(String, bool)> {
+        let mut tasks: Vec<FlowTask> = ["J06c", "J07"]
+            .iter()
+            .flat_map(|j| run.run(j, &[own(day)]).tasks)
+            .collect();
+        fold(run, &mut tasks);
+        let noted = |t: &FlowTask| t.title.ends_with("（会議と案内の用意もまだです）");
+        (tasks.iter())
+            .map(|t| (t.junction.clone(), noted(t)))
+            .collect()
+    };
+    assert_eq!(both(&run, "2026-12-17"), [row("J07", true)]);
+    assert_eq!(both(&run, "2026-12-25"), [row("J06c", false)]);
+    let key = run.one("J06c", &[own("2026-12-17")]).key;
+    run.done.insert(key);
+    assert_eq!(both(&run, "2026-12-17"), [row("J07", false)]);
+    // 表に無い決まり・自分の ID には書けない
+    for bad in ["J99", "J06b"] {
+        let mut cfg = FlowConfig::default_rules();
+        let r = cfg.rules.iter_mut().find(|r| r.id == "J06b").unwrap();
+        r.fold_into.as_mut().unwrap().rule = bad.into();
+        assert!(cfg.validate().is_err(), "{bad}");
+    }
+}
+
 /// 継続 MTG (J24) が「前から残っているもの」にたたまれている契約では、定期 MTG (J22) を消さない (#834 の確認)
 #[test]
 fn 前から残っている継続mtgには定期mtgを譲らない() {

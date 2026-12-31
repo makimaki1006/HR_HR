@@ -152,7 +152,7 @@ const PROPERTIES: &[(&str, &str)] = &[
         "calls",
         "hs_object_id hs_timestamp hs_call_duration hs_call_direction hs_call_source hs_call_body hrhr_transcript",
     ),
-    ("emails", "hs_object_id hs_timestamp hs_email_direction hs_email_text hs_email_html hs_email_to_email hs_email_cc_email hs_email_bcc_email"),
+    ("emails", "hs_object_id hs_timestamp hs_email_direction hs_email_subject hs_email_text hs_email_html hs_email_to_email hs_email_cc_email hs_email_bcc_email"),
 ];
 
 /// 必須の項目を下書きが読むステージ (ヨミ A〜D・商談実施処理・商談未実施処理)
@@ -3377,8 +3377,7 @@ async fn go_live(c: &mut Chain) {
     ];
     let mut want = both.to_vec();
     want.extend([("J07", "fs1", "2027-01-04"), ("J07", "fs1", "2027-01-04")]);
-    // 前の BPO のアポ獲得者が残っている 2 件も、会議と案内を出す (D163)。商談の日を過ぎたら消える
-    want.extend([("前:J06c", "fs1", "2026-12-21"); 2]);
+    // 前の BPO のアポ獲得者が残っている 2 件の会議と案内 (J06c。D163) は、同じ担当に出た J07 の行にまとまる
     // 前に期日を過ぎた入金: 業務管理部の行は畳まず、期限を動かし始める日にする。CS の行は畳む (D126)
     // 12/31 が期日の着金待ちは、休みを直した 1/4 から 3 営業日後の 1/7 に出る
     receivable(
@@ -3402,15 +3401,36 @@ async fn go_live(c: &mut Chain) {
         ("前:J16e", "cs1", "2026-12-16"),
     ]);
     c.step("動かし始める日", "2027-01-04T10:00", &want).await;
+    // まとまった行の題は、案内を送るまで「まだです」、送ったらその日を書く
+    let notes = |c: &Chain| -> Vec<String> {
+        (c.flow.response(c.now, |_| true).tasks.iter())
+            .filter(|t| t.junction == "J07")
+            .map(|t| t.title.rsplit('（').next().unwrap_or("").to_string())
+            .collect()
+    };
+    assert_eq!(notes(c), ["会議と案内の用意もまだです）"; 2]);
+    c.with(|w| {
+        let mail = [
+            ("hs_timestamp", "2027-01-05T02:00:00Z"),
+            ("hs_email_direction", "EMAIL"),
+            ("hs_email_to_email", "customer@example.net"),
+            ("hs_email_text", "https://example.zoom.us/j/1234567890"),
+        ];
+        w.set("emails", "9901", "2027-01-05T11:00", &mail);
+        w.link(("deals", BPO_DEAL), ("emails", "9901"));
+    });
     c.stage(PAY_DEAL, "2027-01-05T09:00", SAI, "52019785");
+    // BPO のアポの受け取り (J06b) は、同じ担当に出た前日の確認 (J07) の行にまとまる
     let mut want = both.to_vec();
+    want.retain(|w| w.0 != "J06b");
     want.extend([
         ("J07", "fs1", "2027-01-05"),
         ("J08", "fs1", "2027-01-05"),
         ("J08", "fs1", "2027-01-06"),
     ]);
     c.step("2 日後", "2027-01-06T10:00", &want).await;
-    want.retain(|w| !["J06b", "J07"].contains(&w.0));
+    assert_eq!(notes(c), ["案内らしいメールを 1/5 に送っています）"]);
+    want.retain(|w| w.0 != "J07");
     want.extend([("J09", "fs1", "2027-01-07"), ("J16f", "ops", "2027-01-07")]);
     c.step("着金の確かめが出る日", "2027-01-07T10:00", &want)
         .await;

@@ -9,6 +9,10 @@
 //!   付け替えの案は出さず、会議と案内だけ。担当が分からないときだけ付け替えの案に戻る
 //! - J07 (商談の前日): 送った案内メールに会議の URL が見つからないときだけ、会議の案を出す
 //!   (作った URL は、同じ行の前日の知らせの文に入る)
+//! - J07 に J06b・J06c の行がまとまっているとき (`fold_into`): 消えた行と同じ会議の案と最初の案内を出す。
+//!   案内は、前日の日時の確認を兼ねる文にする ([`DAY_BEFORE_TEMPLATE`]。前日の知らせの文は出ない。D209)。
+//!   会議の URL の入ったメールを社外へ送ってあればどちらも出さず (前日の知らせだけになる)、
+//!   会議だけ作ってあれば、その URL を入れた案内だけを出す
 //!
 //! アポ日確定に入った後に送ったメールに会議の URL があれば、案内の文に写し、会議の案に「もう 1 つできます」と出す。
 //!
@@ -34,6 +38,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveTime, TimeZone};
 use serde_json::{json, Value};
 
+use super::premeeting::{folded_meeting_urls, newest_outside, short_day, unsure_text};
 use super::settings::{check_count, check_text, fill, SettingSpec, FS_ASSIGN};
 use super::switch::{FlowSwitch, FlowSwitchMode, Switch};
 use super::*;
@@ -86,6 +91,28 @@ pub static MAIL_TEMPLATE: SettingSpec = SettingSpec {
     },
     check: check_text,
 };
+
+/// 商談の前日になっても案内を送っていないときの文面 (日時の確認を兼ねる)
+pub static DAY_BEFORE_TEMPLATE: SettingSpec = SettingSpec {
+    key: "mail_templates.apo_invite_day_before",
+    label: "アポの案内メールの文面（前日の確認を兼ねるとき）",
+    default: || {
+        json!(
+            "{会社名} 御中\n\n\
+             お世話になっております。{担当} と申します。\n\n\
+             お打ち合わせのご案内と、日時のご確認のため、ご連絡いたします。\n\n\
+             日時：{日時}\n\
+             担当：{担当}\n\
+             会議の URL：{会議のURL}\n\
+             当日のご連絡先：{連絡先}\n\n\
+             ご都合が合わなくなった場合は、このメールへのご返信でご希望の日時をお知らせください。\n\n\
+             どうぞよろしくお願いいたします。"
+        )
+    },
+    check: check_text,
+};
+/// 連絡先が分からないときに本文に入れる文
+const CONTACT_PLACEHOLDER: &str = "当日のご連絡先はここに入ります";
 
 /// 取引から読む項目
 const DEAL_PROPS: &[&str] = &[
@@ -575,6 +602,17 @@ async fn read_deal(hs: &HubSpotClient, deal_id: &str) -> Result<DealRead, DraftE
     let (emails, more_emails) = assoc.remove("emails").unwrap_or_default();
     // 2 社以上で主が決まっていなければ、会社は読まない (別の会社の名前を宛名に入れない)
     let company = super::cs_assigned::main_company(&companies).map(|c| c.id.clone());
+    // 1 ページに収まらないときは続きも読む (前日の知らせの部品と同じメールを見る)
+    let emails: Result<Vec<String>, String> = if more_emails {
+        (hs.batch_association_ids_complete("deals", "emails", &[deal_id.to_string()]))
+            .await
+            .map(|mut m| m.remove(deal_id).unwrap_or_default())
+            .map_err(|_| {
+                "取引に付いたメールを読めなかったため、会議の URL があるかは見ていません".into()
+            })
+    } else {
+        Ok(emails.into_iter().map(|e| e.id).collect())
+    };
     Ok(DealRead {
         deal,
         contacts_more: more || contacts.len() > MAX_CONTACTS,
@@ -585,11 +623,7 @@ async fn read_deal(hs: &HubSpotClient, deal_id: &str) -> Result<DealRead, DraftE
             .collect(),
         company_unsure: company.is_none() && !companies.is_empty(),
         company,
-        emails: if more_emails {
-            Err("取引に付いたメールが多いため、会議の URL があるかは見ていません".into())
-        } else {
-            Ok(emails.into_iter().map(|e| e.id).collect())
-        },
+        emails,
     })
 }
 
@@ -603,6 +637,7 @@ async fn company_invite_at(
     company_id: &str,
     deal_emails: &[String],
     entered: DateTime<FixedOffset>,
+    meeting: Option<NaiveDate>,
     domains: &[String],
 ) -> Result<Option<String>, ()> {
     let mut ids: Vec<String> = hs
@@ -617,15 +652,10 @@ async fn company_invite_at(
     ids.sort_by_key(|id| std::cmp::Reverse(id.parse::<u64>().unwrap_or(0)));
     ids.dedup();
     ids.truncate(MAX_COMPANY_EMAILS);
-    let found = super::premeeting::read_meeting_urls(hs, &ids, Some(entered), domains)
+    let found = super::premeeting::read_meeting_urls(hs, &ids, Some(entered), meeting, domains)
         .await
         .map_err(|_| ())?;
-    Ok(newest_outside(&found).map(|(at, _)| at.clone()))
-}
-
-/// 社外へ送ったメールのうち、一番新しいもの (時刻, 番号)
-fn newest_outside(found: &[super::premeeting::FoundUrl]) -> Option<&(String, String)> {
-    found.iter().filter_map(|f| f.outside.as_ref()).max()
+    Ok(newest_outside(&found.urls).map(|(at, _)| at.clone()))
 }
 
 /// メールがこの取引だけに付いているか。読めなければ、だけとは言わない
@@ -651,8 +681,7 @@ enum InviteOn {
 /// 案内をもう送っているかもしれないときに、先頭に出す文。`at` は `2026-12-14 11:00` の形。
 /// この商談の案内と言い切れないときは「案内らしい」と書かない (読まずに済みにすると、案内が届かないままになる)
 fn invite_sent_text(at: &str, on: InviteOn) -> String {
-    let day = NaiveDate::parse_from_str(at.get(..10).unwrap_or(""), "%Y-%m-%d")
-        .map_or_else(|_| at.to_string(), |d| d.format("%-m/%-d").to_string());
+    let day = short_day(at);
     let place = match on {
         InviteOn::Deal => {
             return format!(
@@ -712,7 +741,13 @@ impl Drafter for ApoHandover {
     }
 
     fn settings(&self) -> Vec<&'static SettingSpec> {
-        vec![&FS_ASSIGN, &FS_TEAM, &ZOOM_MINUTES, &MAIL_TEMPLATE]
+        vec![
+            &FS_ASSIGN,
+            &FS_TEAM,
+            &ZOOM_MINUTES,
+            &MAIL_TEMPLATE,
+            &DAY_BEFORE_TEMPLATE,
+        ]
     }
 
     fn build<'a>(
@@ -722,6 +757,9 @@ impl Drafter for ApoHandover {
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
             let hs = ctx.hubspot()?;
+            // J07 にまとまった J06b・J06c は、消えた行と同じ下書きにする
+            let folded = ctx.folded_from.as_deref();
+            let junction = folded.unwrap_or(&task.junction);
             let DealRead {
                 deal,
                 contacts: contact_ids,
@@ -763,7 +801,7 @@ impl Drafter for ApoHandover {
                 .to_string();
             let is_bpo = prop("pipeline").as_deref() == Some(BPO_PIPELINE);
 
-            // 案内メールにもう会議の URL があるか (アポ日確定に入った後に送ったメールだけ)
+            // 案内メールにもう会議の URL があるか (見分け方は `invite_mail`)
             let entered = prop(match prop("pipeline").as_deref() {
                 Some(BPO_PIPELINE) => "hs_v2_date_entered_1095457875",
                 // ステージごとの日時の項目が HubSpot に無い。行 (J07) が出るのはアポ確定にいる間だけ
@@ -772,12 +810,23 @@ impl Drafter for ApoHandover {
             })
             .and_then(|s| parse_hubspot_time(&s));
             let domains = &ctx.state.config.allowed_domains;
-            let sent_urls = match &emails {
-                Ok(ids) => super::premeeting::read_meeting_urls(hs, ids, entered, domains).await,
-                Err(why) => Err(why.clone()),
-            };
+            let invites = folded_meeting_urls(ctx, hs, emails.clone(), entered, day).await;
+            // 案内らしいメールはあるが、この商談の案内とは言い切れない
+            let unsure = (invites.as_ref().ok())
+                .and_then(|i| i.unsure_day())
+                .map(|d| unsure_text(&d));
+            let sent_urls = invites.map(|i| i.urls);
+            // まとまった行: 案内をもう送っていれば、顧客に送る文は前日の知らせだけ (読めないときは注意を付けて出す)
+            if folded.is_some()
+                && sent_urls
+                    .as_deref()
+                    .is_ok_and(|u| newest_outside(u).is_some())
+            {
+                return Ok(vec![]);
+            }
             // 案内を送る行 (J06b・J06c) では、もう送ってあるかもしれないことを先頭で知らせる。自動では消さない
-            let invite_notice = if !["J06b", "J06c"].contains(&task.junction.as_str()) {
+            let inviting = ["J06b", "J06c"].contains(&junction);
+            let invite_notice = if !inviting || unsure.is_some() {
                 None
             } else if let Some((at, id)) = sent_urls.as_deref().ok().and_then(newest_outside) {
                 let on = if only_this_deal(hs, id, &task.object_id).await {
@@ -788,8 +837,18 @@ impl Drafter for ApoHandover {
                 Some(invite_sent_text(at, on))
             } else if let (Some(company), Some(entered)) = (&company, entered) {
                 let seen = emails.as_deref().unwrap_or_default();
-                match company_invite_at(hs, company, seen, entered, domains).await {
-                    Ok(at) => at.map(|at| invite_sent_text(&at, InviteOn::Company)),
+                match company_invite_at(hs, company, seen, entered, day, domains).await {
+                    Ok(at) => at.map(|at| {
+                        let text = invite_sent_text(&at, InviteOn::Company);
+                        // まとまった行は「済み」を押せない
+                        match folded {
+                            Some(_) => text.replace(
+                                "この商談の案内だと分かったときだけ済みにしてください",
+                                "この商談の案内でないか確かめてから、下の案内を送ってください",
+                            ),
+                            None => text,
+                        }
+                    }),
                     Err(()) => Some(
                         "会社に付いたメールを読めませんでした。案内をもう送っていないか、HubSpot で確かめてください"
                             .into(),
@@ -803,7 +862,7 @@ impl Drafter for ApoHandover {
             } else {
                 None
             };
-            let day_before = task.junction == "J07";
+            let day_before = junction == "J07";
             if day_before && !matches!(&sent_urls, Ok(v) if v.is_empty()) {
                 return Ok(vec![]);
             }
@@ -819,7 +878,7 @@ impl Drafter for ApoHandover {
 
             let received = received_by(
                 hs,
-                &task.junction,
+                junction,
                 owner_id.as_deref(),
                 apo_id.as_deref(),
                 is_bpo,
@@ -1007,7 +1066,7 @@ impl Drafter for ApoHandover {
                         "送った案内メールに、会議の URL がもうあります（根拠）。作ると会議が 2 つになります"
                             .into(),
                     ),
-                    Ok(_) => {}
+                    Ok(_) => zoom_warnings.extend(unsure.clone()),
                     Err(why) => zoom_warnings.push(format!(
                         "{why}。会議がもう無いかを Zoom で確かめてください"
                     )),
@@ -1119,8 +1178,26 @@ impl Drafter for ApoHandover {
                     "商談に出る人が 1 人に決まっていません。決まってから送ってください".into(),
                 );
             }
+            let contact = (chosen.as_ref())
+                .and_then(|c| Some(format!("{}（{}）", c.name, c.email.as_deref()?)))
+                .unwrap_or_else(|| CONTACT_PLACEHOLDER.to_string());
+            if folded.is_some() {
+                mail_warnings.push(if contact == CONTACT_PLACEHOLDER {
+                    "当日の連絡先が分かりません。本文に入れてから送ってください".into()
+                } else {
+                    "当日の連絡先は、商談に出る人のメールです。電話番号は入っていないので、要るときは足してください".into()
+                });
+                if let Err(why) = &sent_urls {
+                    mail_warnings.push(format!(
+                        "{why}。案内をもう送っていないか、HubSpot で確かめてください"
+                    ));
+                }
+            }
             let template = ctx
-                .setting(&MAIL_TEMPLATE)
+                .setting(match folded {
+                    Some(_) => &DAY_BEFORE_TEMPLATE,
+                    None => &MAIL_TEMPLATE,
+                })
                 .as_str()
                 .unwrap_or("")
                 .to_string();
@@ -1143,6 +1220,10 @@ impl Drafter for ApoHandover {
                 }
                 _ => super::premeeting::URL_PLACEHOLDER.to_string(),
             };
+            if folded.is_some() && url_text == super::premeeting::URL_PLACEHOLDER {
+                mail_warnings
+                    .push("会議の URL がまだ入っていません。URL を入れてから送ってください".into());
+            }
             let body = fill(
                 &template,
                 &[
@@ -1150,6 +1231,7 @@ impl Drafter for ApoHandover {
                     ("日時", when.as_str()),
                     ("担当", fs_name.as_str()),
                     ("会議のURL", url_text.as_str()),
+                    ("連絡先", contact.as_str()),
                 ],
             );
             let mail_draft = FlowDraft {
@@ -1161,6 +1243,9 @@ impl Drafter for ApoHandover {
                     to,
                     cc: Vec::new(),
                     subject: match start {
+                        Some(_) if folded.is_some() => {
+                            format!("お打ち合わせのご案内と日時のご確認（{when}）")
+                        }
                         Some(_) => format!("商談のご案内（{when}）"),
                         None => "商談のご案内".to_string(),
                     },
@@ -1170,11 +1255,26 @@ impl Drafter for ApoHandover {
                 ..Default::default()
             };
 
-            let mut drafts: Vec<FlowDraft> = owner_draft
-                .into_iter()
-                .chain([zoom_draft, mail_draft])
+            // まとまった行: 会議をもう作っていれば、会議の案は要らない (URL は案内の文に入る)
+            let zoom_draft = Some(zoom_draft).filter(|_| folded.is_none() || made_url.is_none());
+            let mut drafts: Vec<FlowDraft> = (owner_draft.into_iter())
+                .chain(zoom_draft)
+                .chain([mail_draft])
                 .collect();
             drafts[0].warnings.splice(0..0, invite_notice);
+            // 言い切れないときは、確かめることを先に出す (2 通目の案内を先に見せない)
+            if let Some(text) = unsure {
+                let check = FlowDraft {
+                    id: "invite_check".into(),
+                    kind: FlowDraftKind::Checklist,
+                    title: "案内を送ったかの確かめ".into(),
+                    body_text: Some(format!(
+                        "{text}。\n下の会議の案と案内は、この商談の案内をまだ送っていないと分かったときだけ使ってください。"
+                    )),
+                    ..Default::default()
+                };
+                drafts.insert(0, check);
+            }
             Ok(drafts)
         })
     }
@@ -1755,6 +1855,47 @@ mod tests {
         assert_eq!(*fake.calls.lock().unwrap(), 0, "Zoom を呼ばない");
     }
 
+    /// 「13時30分」を 13:00 と読んで作った前の会議は、消さずに「残っています」と知らせ、案内は 13:30 にする
+    #[tokio::test]
+    async fn 分のある時刻は会議と案内の両方に効き_前の会議が残っていると出す() {
+        let mut made = made_before();
+        made.draft_id = "zoom@2026-12-20T13:00".into();
+        for time in [
+            "13時30分",
+            "13時半",
+            "13時30分〜",
+            "午後1時30分",
+            "１３時３０分",
+        ] {
+            let mut fake = base_fake();
+            fake.deal["jikan"] = json!(time);
+            let (hs, _st) = start(fake).await;
+            let mut ctx = ctx_with(hs, &[("fs_assign", json!({"owner_id": "102"}))]);
+            ctx.actions = vec![made.clone()];
+            let drafts = DRAFTER.build(&task(), &ctx).await.unwrap();
+            let zoom = find(&drafts, "zoom");
+            assert_eq!(zoom.id, "zoom@2026-12-20T13:30", "{time}");
+            assert!(zoom.body_text.is_none(), "13:00 の会議の URL は使わない");
+            let mail = drafts.iter().find_map(|d| d.mail.as_ref()).unwrap();
+            assert!(mail.subject.contains("13:30"), "{time}: {}", mail.subject);
+        }
+        // 分が読めなければ、会議の案を作らず、案内にも時刻を入れない
+        let mut fake = base_fake();
+        fake.deal["jikan"] = json!("13時三十分");
+        let (hs, _st) = start(fake).await;
+        let ctx = ctx_with(hs, &[("fs_assign", json!({"owner_id": "102"}))]);
+        let drafts = DRAFTER.build(&task(), &ctx).await.unwrap();
+        let zoom = find(&drafts, "zoom");
+        assert!(zoom.would_send.is_empty());
+        assert!(
+            zoom.warnings
+                .iter()
+                .any(|w| w.contains("時刻が無いか読めない")),
+            "{:?}",
+            zoom.warnings
+        );
+    }
+
     #[tokio::test]
     async fn 時刻が無ければ会議の案を作らない() {
         let mut fake = base_fake();
@@ -1774,6 +1915,12 @@ mod tests {
         for (time, id, reused) in [
             ("10:00", "zoom@2026-12-20T10:00", true),
             ("15:00", "zoom@2026-12-20T15:00", false),
+            ("１５：００", "zoom@2026-12-20T15:00", false),
+            ("13時30分", "zoom@2026-12-20T13:30", false),
+            ("13時半", "zoom@2026-12-20T13:30", false),
+            ("13時30分〜", "zoom@2026-12-20T13:30", false),
+            ("午後1時30分", "zoom@2026-12-20T13:30", false),
+            ("１３時３０分", "zoom@2026-12-20T13:30", false),
         ] {
             let mut fake = base_fake();
             fake.deal["jikan"] = json!(time);
@@ -2044,7 +2191,7 @@ mod tests {
             let shown = serde_json::to_string(&drafts).unwrap();
             assert!(!shown.contains("1234567890") && !shown.contains("架空の本文"));
 
-            // アポ日確定の前のメール・URL の無いメール・メールが無いときは出さない
+            // 日の書いていない前のメール・URL の無いメール・メールが無いときは出さない
             for fake in [
                 company_only(sales, "2026-12-13T02:00:00Z", &text),
                 company_only(sales, "2026-12-14T02:00:00Z", "URL はありません"),
@@ -2149,6 +2296,121 @@ mod tests {
         let url = "https://example.zoom.us/j/1234567890";
         let (drafts, _) = build_as("J07", received_fake(true, &[url])).await;
         assert!(drafts.is_empty());
+    }
+
+    /// J06b・J06c の行が J07 にまとまっているときは、消えた行と同じ会議の案と最初の案内を出す
+    #[tokio::test]
+    async fn まとまった前日の行には_会議の案と最初の案内を出す() {
+        let build = |from: &'static str, urls: &'static [&'static str], made: bool| async move {
+            let (hs, _st) = start(received_fake(from == "J06c", urls)).await;
+            let mut t = task();
+            t.junction = "J07".into();
+            let mut ctx = ctx_with(hs, &[]);
+            ctx.folded_from = Some(from.into());
+            if made {
+                ctx.actions = vec![made_before()];
+            }
+            let drafts = DRAFTER.build(&t, &ctx).await.unwrap();
+            assert_eq!(super::super::build::check(&t, &drafts), Ok(()));
+            drafts
+        };
+        let ids = |d: &[FlowDraft]| -> Vec<String> { d.iter().map(|d| d.id.clone()).collect() };
+        for (from, sales) in [("J06b", false), ("J06c", true)] {
+            let got = build(from, &[], false).await;
+            assert_eq!(ids(&got), ["zoom@2026-12-20T10:00", "mail"], "{from}");
+            // 会議の案は消えた行と同じ。案内は、前日の日時の確認を兼ねる文にする (D209)
+            let (own, _) = build_as(from, received_fake(sales, &[])).await;
+            assert_eq!(
+                serde_json::to_value(&got[0]).unwrap(),
+                serde_json::to_value(&own[0]).unwrap(),
+                "{from}"
+            );
+            let body = got[1].body_text.as_deref().unwrap();
+            for want in [
+                "日時のご確認",
+                "日時：2026/12/20 10:00",
+                "会議の URL：",
+                "当日のご連絡先：",
+                "@",
+            ] {
+                assert!(body.contains(want), "{want}: {body}");
+            }
+            assert!(!body.contains('{'), "{body}");
+            assert!(got[1]
+                .warnings
+                .iter()
+                .any(|w| w.contains("URL がまだ入っていません")));
+            assert!(!own[1]
+                .body_text
+                .as_deref()
+                .unwrap()
+                .contains("当日のご連絡先"));
+            // 会議だけ作ってある: その URL を入れた案内だけ
+            let got = build(from, &[], true).await;
+            assert_eq!(ids(&got), ["mail"], "{from}");
+            let body = got[0].body_text.as_deref().unwrap();
+            assert!(body.contains("https://example.zoom.us/j/9"), "{body}");
+            // 案内をもう送ってある: 出さない
+            let got = build(from, &["https://example.zoom.us/j/1234567890"], false).await;
+            assert!(got.is_empty(), "{from}");
+        }
+        // 前日の知らせの部品より先に並ぶ
+        let order: Vec<&str> = super::super::for_junction("J07").map(|d| d.id()).collect();
+        let at = |id: &str| order.iter().position(|x| *x == id).unwrap();
+        assert!(at("apo_handover") < at("premeeting"), "{order:?}");
+    }
+
+    /// 案内らしいが URL の無いメールがあるときは、確かめることを先に出す
+    #[tokio::test]
+    async fn 案内を送ったと言い切れないときは_確かめることを先に出す() {
+        const TEXT: &str = "案内らしいメールを 12/14 に送っています。日時と URL を確かめてください";
+        for (from, sales) in [("J06b", false), ("J06c", true)] {
+            for folded in [false, true] {
+                let mut fake = received_fake(sales, &[""]);
+                fake.emails[0]["properties"]["hs_email_subject"] = json!("お打ち合わせのご案内");
+                let (hs, st) = start(fake).await;
+                let mut t = task();
+                t.junction = if folded { "J07" } else { from }.into();
+                let mut ctx = ctx_with(hs, &[]);
+                ctx.folded_from = folded.then(|| from.into());
+                let got = DRAFTER.build(&t, &ctx).await.unwrap();
+                assert_eq!(super::super::build::check(&t, &got), Ok(()));
+                let ids: Vec<&str> = got.iter().map(|d| d.id.as_str()).collect();
+                assert_eq!(ids, ["invite_check", "zoom@2026-12-20T10:00", "mail"]);
+                assert!(got[0].body_text.as_deref().unwrap().starts_with(TEXT));
+                assert!(got[1].warnings.iter().any(|w| w == TEXT));
+                let calls = st.lock().unwrap().calls.clone();
+                assert!(!calls.contains(&"POST companies/emails".to_string()));
+            }
+        }
+    }
+
+    /// ステージを移す直前の案内は送ったとみなし、別の日時の案内は外す (取引のメールも会社のメールも)
+    #[tokio::test]
+    async fn 直前に送った案内を数え_別の日時の案内は外す() {
+        let url = "https://us06web.zoom.us/s/1234567890";
+        for (at, text, want) in [
+            ("2026-12-14T00:55:00Z", String::new(), true),
+            ("2026-12-10T01:00:00Z", "12月20日（日）10:00".into(), true),
+            ("2026-12-14T00:55:00Z", "12月18日（金）10:00".into(), false),
+            ("2026-12-14T02:00:00Z", "12月18日（金）10:00".into(), false),
+        ] {
+            for company in [false, true] {
+                let mut fake = received_fake(true, &[url]);
+                let mail = &mut fake.emails[0]["properties"];
+                mail["hs_timestamp"] = json!(at);
+                mail["hs_email_text"] = json!(format!("{text}\n{url}"));
+                if company {
+                    fake.associations["emails"] = json!({"results": []});
+                    fake.company_emails = Some(vec!["700".into()]);
+                }
+                let (drafts, _) = build_as("J06c", fake).await;
+                let first = drafts[0].warnings.first().cloned().unwrap_or_default();
+                let got = first.contains("案内らしい") || first.contains("会社に付いています");
+                assert_eq!(got, want, "{at} {text} {company}: {first}");
+                assert_ne!(drafts[0].id, "invite_check");
+            }
+        }
     }
 
     /// 会議の記録は行をまたいで見える (`actions::load`)。前の行で作った商談に、もう 1 つの案を出さない

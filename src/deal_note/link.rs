@@ -257,41 +257,108 @@ pub fn day_of(s: &str) -> Option<String> {
     chrono::NaiveDate::from_ymd_opt(y, m, d).map(|x| x.format("%Y-%m-%d").to_string())
 }
 
-/// 自由記述の時刻 (「11：00」「13時」「9:30」「1630」「900」「16:00~17:00」) を 0 時からの分に。
+/// 自由記述の時刻 (「11：00」「13時」「13時30分」「13時半」「午後1時30分」「11.00」「1630」「900」「16:00~17:00」) を 0 時からの分に。
+/// 全角も半角と同じに読む。分を書いてあるのに読めないとき (「13時三十分」「13:3」など) は、00 分とせず None にする。
 /// 区切りの無い 3 桁は「900」のような朝の時刻だけを読む (「130」は 1:30 か 13:0 か分からないので捨てる)
 pub fn parse_jikan(s: &str) -> Option<i64> {
     let t: String = s
-        .replace('：', ":")
-        .replace('時', ":00")
-        .chars()
+        .nfkc()
         .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            ';' => ':',
+            '〜' => '~',
+            _ => c.to_ascii_lowercase(),
+        })
         .collect();
-    let digits = t.chars().take_while(char::is_ascii_digit).count();
-    let short = digits == 3;
-    if digits == 0 || (short && !t.starts_with(['6', '7', '8', '9'])) {
-        return None;
-    }
-    let h_str: String = t
-        .chars()
-        .take(if short { 1 } else { digits.min(2) })
-        .collect();
-    let rest: String = t.chars().skip(h_str.chars().count()).collect();
-    let rest = rest.strip_prefix(':').unwrap_or(&rest);
-    let m_str: String = rest
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .take(2)
-        .collect();
-    let h: i64 = h_str.parse().ok()?;
-    let mm: i64 = if m_str.is_empty() {
-        0
-    } else {
-        m_str.parse().ok()?
+    let half_day = |t: &str| {
+        [("午前", false), ("午後", true), ("am", false), ("pm", true)]
+            .into_iter()
+            .find(|(w, _)| t.starts_with(w))
     };
-    if h > 23 || mm > 59 {
-        return None;
+    let (mut pm, t) = match half_day(&t) {
+        Some((w, p)) => (Some(p), &t[w.len()..]),
+        None => (None, t.as_str()),
+    };
+    let split = |t: &str| t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let (digits, rest) = t.split_at(split(t));
+    let (h, m, tail) = match digits.len() {
+        1 | 2 => {
+            let (m, tail) = if let Some(r) = rest.strip_prefix(':') {
+                let r = r.trim_start_matches(':');
+                let (m, tail) = r.split_at(split(r));
+                // 「14:000」は 0 の打ち過ぎ
+                if m.len() != 2 && m != "000" {
+                    return None;
+                }
+                (m.parse().ok()?, tail)
+            } else if let Some(r) = rest.strip_prefix('.') {
+                minutes_after_dot(digits, r, pm.is_some())?
+            } else if let Some(r) = rest.strip_prefix('時') {
+                minutes_after_ji(r)?
+            } else if ends_or_range(rest) || half_day(rest).is_some() {
+                (0, rest)
+            } else {
+                return None;
+            };
+            (digits.parse::<i64>().ok()?, m, tail)
+        }
+        n @ (3 | 4) if n == 4 || pm.is_some() || digits.starts_with(['6', '7', '8', '9']) => {
+            let (h, m) = digits.split_at(n - 2);
+            (h.parse().ok()?, m.parse().ok()?, rest)
+        }
+        _ => return None,
+    };
+    if pm.is_none() {
+        pm = half_day(tail).map(|(_, p)| p);
     }
-    Some(h * 60 + mm)
+    let h = match pm {
+        // 「午前12時」は 0 時か正午か分からない
+        Some(false) if h >= 12 => return None,
+        Some(true) if h < 12 => h + 12,
+        _ => h,
+    };
+    (h <= 23 && m <= 59).then_some(h * 60 + m)
+}
+
+/// 時刻の後ろが空か、終わりの時刻・補足の始まりか (分を書いていないと言えるもの)
+fn ends_or_range(rest: &str) -> bool {
+    if let Some(r) = rest.strip_prefix(['-', 'ー', '–', '—', '−']) {
+        // 「10-11」は時刻の幅か日付か分からない
+        return r.is_empty();
+    }
+    rest.is_empty()
+        || rest.starts_with(['~', '(', '、', ','])
+        || ["から", "頃", "ごろ", "開始"]
+            .iter()
+            .any(|w| rest.starts_with(w))
+}
+
+/// 「11.00」の点の後ろから (分, 残り)。「12.25」のように月日とも読めるものは、午前・午後が無ければ None
+fn minutes_after_dot<'a>(hour: &str, r: &'a str, half_day: bool) -> Option<(i64, &'a str)> {
+    let (m, tail) = r.split_at(r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len()));
+    let date = (hour.parse().ok())
+        .zip(m.parse().ok())
+        // うるう年で見る (2.29 も月日とみなす)
+        .and_then(|(h, m)| chrono::NaiveDate::from_ymd_opt(2028, h, m));
+    let ok = m.len() == 2 && ends_or_range(tail) && (half_day || date.is_none());
+    ok.then(|| Some((m.parse().ok()?, tail)))?
+}
+
+/// 「13時」の後ろから (分, 残り)。分を書いていなければ 0、書いてあるのに読めなければ None
+fn minutes_after_ji(r: &str) -> Option<(i64, &str)> {
+    if let Some(tail) = r.strip_prefix('半') {
+        return Some((30, tail));
+    }
+    let n = r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len());
+    if n == 0 {
+        let dash = r.starts_with(['-', 'ー', '–', '—', '−']);
+        return (r == ":" || dash || ends_or_range(r)).then_some((0, r));
+    }
+    let (m, tail) = r.split_at(n);
+    let end = tail.strip_prefix('分');
+    // 「分」が無い 1 桁 (「13時3」) と、「13時15か30分」は読めないとみなす
+    let ok = n <= 2 && (end.is_some() || (n == 2 && ends_or_range(tail)));
+    ok.then(|| Some((m.parse().ok()?, end.unwrap_or(tail))))?
 }
 
 /// 予定時刻と録画の開始時刻 ("…THH:MM") の差 (分)
