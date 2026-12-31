@@ -9,6 +9,8 @@
 //!   付け替えの案は出さず、会議と案内だけ。担当が分からないときだけ付け替えの案に戻る
 //! - J07 (商談の前日): 送った案内メールに会議の URL が見つからないときだけ、会議の案を出す
 //!   (作った URL は、同じ行の前日の知らせの文に入る)
+//! - J07 に J06b・J06c の行がまとまっているとき (`fold_into`): 消えた行と同じ会議の案と最初の案内を出す。
+//!   送った案内メールに会議の URL があればどちらも出さず、会議だけ作ってあれば、その URL を入れた案内だけを出す
 //!
 //! アポ日確定に入った後に送ったメールに会議の URL があれば、案内の文に写し、会議の案に「もう 1 つできます」と出す。
 //!
@@ -722,6 +724,9 @@ impl Drafter for ApoHandover {
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
             let hs = ctx.hubspot()?;
+            // J07 にまとまった J06b・J06c は、消えた行と同じ下書きにする
+            let folded = ctx.folded_from.as_deref();
+            let junction = folded.unwrap_or(&task.junction);
             let DealRead {
                 deal,
                 contacts: contact_ids,
@@ -777,7 +782,7 @@ impl Drafter for ApoHandover {
                 Err(why) => Err(why.clone()),
             };
             // 案内を送る行 (J06b・J06c) では、もう送ってあるかもしれないことを先頭で知らせる。自動では消さない
-            let invite_notice = if !["J06b", "J06c"].contains(&task.junction.as_str()) {
+            let invite_notice = if !["J06b", "J06c"].contains(&junction) {
                 None
             } else if let Some((at, id)) = sent_urls.as_deref().ok().and_then(newest_outside) {
                 let on = if only_this_deal(hs, id, &task.object_id).await {
@@ -803,8 +808,12 @@ impl Drafter for ApoHandover {
             } else {
                 None
             };
-            let day_before = task.junction == "J07";
+            let day_before = junction == "J07";
             if day_before && !matches!(&sent_urls, Ok(v) if v.is_empty()) {
+                return Ok(vec![]);
+            }
+            // まとまった行: 案内をもう送っていれば、前日の知らせだけでよい (読めないときは注意を付けて出す)
+            if folded.is_some() && matches!(&sent_urls, Ok(v) if !v.is_empty()) {
                 return Ok(vec![]);
             }
 
@@ -819,7 +828,7 @@ impl Drafter for ApoHandover {
 
             let received = received_by(
                 hs,
-                &task.junction,
+                junction,
                 owner_id.as_deref(),
                 apo_id.as_deref(),
                 is_bpo,
@@ -1170,9 +1179,11 @@ impl Drafter for ApoHandover {
                 ..Default::default()
             };
 
-            let mut drafts: Vec<FlowDraft> = owner_draft
-                .into_iter()
-                .chain([zoom_draft, mail_draft])
+            // まとまった行: 会議をもう作っていれば、会議の案は要らない (URL は案内の文に入る)
+            let zoom_draft = Some(zoom_draft).filter(|_| folded.is_none() || made_url.is_none());
+            let mut drafts: Vec<FlowDraft> = (owner_draft.into_iter())
+                .chain(zoom_draft)
+                .chain([mail_draft])
                 .collect();
             drafts[0].warnings.splice(0..0, invite_notice);
             Ok(drafts)
@@ -2196,6 +2207,48 @@ mod tests {
         let url = "https://example.zoom.us/j/1234567890";
         let (drafts, _) = build_as("J07", received_fake(true, &[url])).await;
         assert!(drafts.is_empty());
+    }
+
+    /// J06b・J06c の行が J07 にまとまっているときは、消えた行と同じ会議の案と最初の案内を出す
+    #[tokio::test]
+    async fn まとまった前日の行には_会議の案と最初の案内を出す() {
+        let build = |from: &'static str, urls: &'static [&'static str], made: bool| async move {
+            let (hs, _st) = start(received_fake(from == "J06c", urls)).await;
+            let mut t = task();
+            t.junction = "J07".into();
+            let mut ctx = ctx_with(hs, &[]);
+            ctx.folded_from = Some(from.into());
+            if made {
+                ctx.actions = vec![made_before()];
+            }
+            let drafts = DRAFTER.build(&t, &ctx).await.unwrap();
+            assert_eq!(super::super::build::check(&t, &drafts), Ok(()));
+            drafts
+        };
+        let ids = |d: &[FlowDraft]| -> Vec<String> { d.iter().map(|d| d.id.clone()).collect() };
+        for (from, sales) in [("J06b", false), ("J06c", true)] {
+            let got = build(from, &[], false).await;
+            assert_eq!(ids(&got), ["zoom@2026-12-20T10:00", "mail"], "{from}");
+            // 消えた行と同じ中身
+            let (own, _) = build_as(from, received_fake(sales, &[])).await;
+            assert_eq!(
+                serde_json::to_value(&got).unwrap(),
+                serde_json::to_value(&own).unwrap(),
+                "{from}"
+            );
+            // 会議だけ作ってある: その URL を入れた案内だけ
+            let got = build(from, &[], true).await;
+            assert_eq!(ids(&got), ["mail"], "{from}");
+            let body = got[0].body_text.as_deref().unwrap();
+            assert!(body.contains("https://example.zoom.us/j/9"), "{body}");
+            // 案内をもう送ってある: 出さない
+            let got = build(from, &["https://example.zoom.us/j/1234567890"], false).await;
+            assert!(got.is_empty(), "{from}");
+        }
+        // 前日の知らせの部品より先に並ぶ
+        let order: Vec<&str> = super::super::for_junction("J07").map(|d| d.id()).collect();
+        let at = |id: &str| order.iter().position(|x| *x == id).unwrap();
+        assert!(at("apo_handover") < at("premeeting"), "{order:?}");
     }
 
     /// 会議の記録は行をまたいで見える (`actions::load`)。前の行で作った商談に、もう 1 つの案を出さない

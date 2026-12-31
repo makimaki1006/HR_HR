@@ -305,6 +305,8 @@ pub struct Snapshot {
     pub unread_rules: u32,
     /// 担当者の一覧と、それを読んだ時刻 (まだ読めていなければ None)
     pub owners: Option<(DateTime<FixedOffset>, Owners)>,
+    /// 別の決まりの行をまとめた行 (まとめた先の key → まとめた決まりの ID。`fold_into`)
+    pub folded: HashMap<String, String>,
 }
 
 /// 見張り役の状態 (プロセスに 1 つ)
@@ -429,6 +431,11 @@ impl FlowState {
 
     pub fn is_done(&self, key: &str) -> bool {
         self.done.read().is_ok_and(|d| d.contains_key(key))
+    }
+
+    /// この行に、同じ担当の別の決まりの行がまとまっていれば、その決まりの ID
+    pub fn folded_from(&self, key: &str) -> Option<String> {
+        (self.snapshot.read().ok()).and_then(|s| s.folded.get(key).cloned())
     }
 
     /// 済みにしたので出さない行か。「済み」を押せない行 (J10c など) は、前の版で付いた印があっても出す (D189)
@@ -2246,7 +2253,7 @@ impl FlowState {
                 t.can_mark_done && done.contains_key(&t.key) && !redo.contains_key(&t.key)
             });
         apply_yield_to(&rules, cfg.go_live_date, &mut tasks);
-        apply_fold_into(&rules, cfg.go_live_date, &mut tasks);
+        let folded = apply_fold_into(&rules, cfg.go_live_date, &mut tasks);
         tasks.extend(hidden);
         sort_tasks(&mut tasks);
         // 定義・担当者を読めて、記録を読む決まり全部を一度は読もうとしたか (担当ごとの件数は数え終わりを待たない)。
@@ -2298,6 +2305,7 @@ impl FlowState {
             go_live: cfg.go_live_date,
             unread_rules,
             owners,
+            folded,
         };
         if let Ok(mut r) = self.redo.write() {
             *r = redo;
@@ -2824,12 +2832,14 @@ pub(crate) fn apply_yield_to(
 }
 
 /// 同じ取引・同じ担当に `fold_into` の相手の行が出ていれば、この決まりの行を外し、相手の題に文を添える。
-/// 担当が違えば両方出す。「済み」を押せない行 (担当の付け直し) と、相手だけが「前から残っているもの」の行はまとめない
+/// 担当が違えば両方出す。「済み」を押せない行 (担当の付け直し) と、相手だけが「前から残っているもの」の行はまとめない。
+/// 戻り値は、まとめた先の行の key → まとめた決まりの ID (まとめた先の下書きに、消えた行の分も並べるため)
 pub(crate) fn apply_fold_into(
     rules: &[ResolvedRule],
     go_live: Option<chrono::NaiveDate>,
     tasks: &mut Vec<FlowTask>,
-) {
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
     for rule in rules {
         let Some(spec) = &rule.rule.fold_into else {
             continue;
@@ -2853,8 +2863,10 @@ pub(crate) fn apply_fold_into(
         tasks.retain(|t| !folded.contains(&t.key));
         for t in tasks.iter_mut().filter(|t| noted.contains(&t.key)) {
             t.title = format!("{}（{}）", t.title, spec.note);
+            out.insert(t.key.clone(), rule.rule.id.clone());
         }
     }
+    out
 }
 
 /// `read_daily_at` の決まりを読み直すか: 今日のその時刻を過ぎていて、最後に読んだのがその時刻より前

@@ -342,6 +342,8 @@ pub struct DraftCtx {
     pub unread: bool,
     /// 管理者が保存した設定 (キー → 値)
     pub stored_settings: Arc<BTreeMap<String, Value>>,
+    /// この行にまとまっている別の決まりの ID (J07 にまとまった J06b・J06c。その分の下書きも並べる)
+    pub folded_from: Option<String>,
 }
 
 impl DraftCtx {
@@ -398,6 +400,7 @@ impl DraftCtx {
             records: vec![],
             unread: false,
             stored_settings: Arc::default(),
+            folded_from: None,
         }
     }
 }

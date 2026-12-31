@@ -3241,8 +3241,9 @@ fn 受け取りは同じ担当の前日の確認にまとめる() {
     // 商談は翌営業日 (12/17): 1 行にまとめて添える
     let mut tasks = both(&run, "2026-12-17");
     assert_eq!(rows(&tasks), [row("J06b", false), row("J07", false)]);
-    fold(&run, &mut tasks);
+    let into = super::worker::apply_fold_into(&run.rules, run.go_live, &mut tasks);
     assert_eq!(rows(&tasks), [row("J07", true)]);
+    assert_eq!(into, HashMap::from([(tasks[0].key.clone(), "J06b".into())]));
     // 前日の確認がまだ出ない日は、受け取りの行のまま
     let mut tasks = both(&run, "2026-12-25");
     fold(&run, &mut tasks);

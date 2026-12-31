@@ -131,6 +131,7 @@ async fn tick(
         records: vec![],
         unread: false,
         stored_settings: Arc::new(stored),
+        folded_from: None,
     };
     let cfg = FlowState::effective(&FlowState::global().settings(Some(audit)).await);
     let (days, yearly) = cfg.holiday_set();
