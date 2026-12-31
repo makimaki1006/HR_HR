@@ -7,7 +7,15 @@ export type FlowDoneItem = { key: string,
 /**
  * 済みにした日時 (ISO)
  */
-marked_at: string, junction_label: string, 
+marked_at: string, 
+/**
+ * ほかの人が済みにしたとき、その人の名前 (名前が分からなければメール)。自分なら空
+ */
+marked_by: string, 
+/**
+ * 自分の担当でない行のとき、担当の名前。自分の担当か、今の一覧の対象に無ければ空
+ */
+assignee: string, junction_label: string, 
 /**
  * やること。今の一覧の対象に無ければ空
  */

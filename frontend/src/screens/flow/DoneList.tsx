@@ -1,4 +1,4 @@
-// 自分が最近「済み」にしたもの。間違えて押したときに戻す。開いたときだけ読む。
+// 自分が最近「済み」にしたものと、自分の担当の行をほかの人が「済み」にしたもの。間違えて押したときに戻す。開いたときだけ読む。
 import { useEffect, useState } from "react";
 import { apiGet, apiPost, ApiHttpError } from "../../api/client";
 import type { FlowDoneItem } from "../../generated/FlowDoneItem";
@@ -74,7 +74,7 @@ export function DoneList({
       }}
     >
       <summary className="flow-group-head">
-        <strong>自分が済みにしたもの</strong>
+        <strong>済みにしたもの</strong>
         <span className="flow-count">間違えて押したものを戻せます</span>
       </summary>
       {undone && (
@@ -85,6 +85,11 @@ export function DoneList({
       {error && (
         <p className="jc-error" role="alert">
           {error}
+        </p>
+      )}
+      {data?.others_unread && (
+        <p className="flow-rule">
+          ほかの人が済みにした分は、まだ読めていません。少し待ってから開き直してください。
         </p>
       )}
       {open && data === null && !error && <p role="status">読み込んでいます…</p>}
@@ -106,7 +111,12 @@ export function DoneList({
             <tbody>
               {data.items.map((item) => (
                 <tr key={item.key} className="flow-row">
-                  <td className="flow-nowrap">{formatDateTimeJst(item.marked_at, "—")}</td>
+                  <td className="flow-nowrap">
+                    {formatDateTimeJst(item.marked_at, "—")}
+                    {item.marked_by !== "" && (
+                      <small className="flow-rule">{item.marked_by} さんが済みにしました</small>
+                    )}
+                  </td>
                   <th scope="row">
                     <span className="flow-action">{item.action || item.junction_label}</span>
                     {item.action !== "" && (
@@ -124,6 +134,9 @@ export function DoneList({
                         label="HubSpot で開く"
                         name={`${item.title} を HubSpot で開く`}
                       />
+                    )}
+                    {item.assignee !== "" && (
+                      <small className="flow-rule">担当: {item.assignee}</small>
                     )}
                   </td>
                   <td className="flow-nowrap">{formatDateJst(item.due_on, "—")}</td>
