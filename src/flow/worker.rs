@@ -1598,7 +1598,7 @@ impl FlowState {
         {
             super::detect::apply_holding(rule, &mut tasks, &ctx);
         }
-        apply_yield_to(&rules, &mut tasks);
+        apply_yield_to(&rules, cfg.go_live_date, &mut tasks);
         sort_tasks(&mut tasks);
         // 定義・担当者を読めて、記録を読む決まり全部を一度は読もうとしたか (担当ごとの件数は数え終わりを待たない)。
         // 読めなかった決まりは problems に出し、ほかの決まりの結果と as_of は出す
@@ -2074,12 +2074,18 @@ pub(crate) fn carry_listing_states(records: &mut [FlowRecord], prev: Option<&[Fl
     }
 }
 
-/// 同じ取引に `yield_to` の決まりの「やること」が出ていれば、その決まりの行を外す (例: J08b が出たら J07 を消す)
-pub(crate) fn apply_yield_to(rules: &[ResolvedRule], tasks: &mut Vec<FlowTask>) {
+/// 同じ取引に `yield_to` の決まりの「やること」が出ていれば、その決まりの行を外す (例: J08b が出たら J07 を消す)。
+/// 「前から残っているもの」にたたまれる行には譲らない (たたまれた行だけが残り、新しい仕事が見えなくなるため)
+pub(crate) fn apply_yield_to(
+    rules: &[ResolvedRule],
+    go_live: Option<chrono::NaiveDate>,
+    tasks: &mut Vec<FlowTask>,
+) {
     for rule in rules.iter().filter(|r| !r.rule.yield_to.is_empty()) {
         let shown: HashSet<(FlowObjectType, String)> = tasks
             .iter()
             .filter(|t| rule.rule.yield_to.contains(&t.junction) && !t.object_id.is_empty())
+            .filter(|t| !is_carried(t, go_live))
             .map(|t| (t.object_type, t.object_id.clone()))
             .collect();
         if shown.is_empty() {

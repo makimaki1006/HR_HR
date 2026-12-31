@@ -624,7 +624,8 @@ pub struct Rule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_when_recorded: Option<String>,
     /// 同じ取引にこの決まり (ID) の「やること」が出ていれば、この決まりの行は出さない。
-    /// 例: 商談の日に商談メモが付いたら (J08b)、同じ取引の前日の確認 (J07) は消す
+    /// 例: 商談の日に商談メモが付いたら (J08b)、同じ取引の前日の確認 (J07) は消す。
+    /// 挙げた決まりの行が「前から残っているもの」のときは譲らない
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub yield_to: Vec<String>,
     /// 取引に結び付いた求人の公開の状態で、行の形を変える (D133。取引の決まりだけ)。

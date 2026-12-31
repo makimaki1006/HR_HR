@@ -2549,7 +2549,7 @@ fn 会議と案内は商談の日ごとに済みを覚え_日が空ならj07bに
     let empty = [apo("")];
     let mut tasks = run.run("J06b", &empty).tasks;
     tasks.extend(run.run("J07b", &empty).tasks);
-    super::worker::apply_yield_to(&run.rules, &mut tasks);
+    super::worker::apply_yield_to(&run.rules, run.go_live, &mut tasks);
     let left: Vec<&str> = tasks.iter().map(|t| t.junction.as_str()).collect();
     assert_eq!(left, ["J07b"]);
     assert_eq!(tasks[0].assignee_email.as_deref(), Some("fs1@example.com"));
@@ -2561,6 +2561,42 @@ fn 会議と案内は商談の日ごとに済みを覚え_日が空ならj07bに
     let r = cfg.rules.iter_mut().find(|r| r.id == "J07b").unwrap();
     r.done_per_date = Some("scheduled_business_meeting_date".into());
     assert!(cfg.validate().is_err());
+}
+
+/// 継続 MTG (J24) が「前から残っているもの」にたたまれている契約では、定期 MTG (J22) を消さない (#834 の確認)
+#[test]
+fn 前から残っている継続mtgには定期mtgを譲らない() {
+    let mut run = Run::new();
+    // 満了 60 日前は 12/12、定期 MTG の期限は 12/2 + 35 日 = 1/6
+    let deal = staged(
+        "24",
+        NOU,
+        "52016156",
+        "2026-12-02T01:00:00Z",
+        &[
+            ("consultant", "201"),
+            ("contract_start_date", "2026-02-10"),
+            ("contract_expiration_date", "2027-02-10"),
+        ],
+    );
+    let left = |run: &Run| -> Vec<String> {
+        let mut tasks: Vec<FlowTask> = ["J22", "J24"]
+            .iter()
+            .flat_map(|j| {
+                run.at(j, "2027-01-08T10:00:00+09:00", std::slice::from_ref(&deal))
+                    .tasks
+            })
+            .collect();
+        assert_eq!(tasks.len(), 2, "{tasks:?}");
+        super::worker::apply_yield_to(&run.rules, run.go_live, &mut tasks);
+        tasks.into_iter().map(|t| t.junction).collect()
+    };
+    // 動かし始める日が 1/4: J24 はたたまれるので、J22 を残す
+    run.go_live = NaiveDate::from_ymd_opt(2027, 1, 4);
+    assert_eq!(left(&run), ["J22", "J24"]);
+    // J24 がふつうの行で出ているときだけ譲る
+    run.go_live = NaiveDate::from_ymd_opt(2026, 12, 1);
+    assert_eq!(left(&run), ["J24"]);
 }
 
 #[test]
@@ -2595,7 +2631,7 @@ fn j08b_商談の日に作られたメモがあれば当日だけ出て_同じ�
     assert!(tasks
         .iter()
         .any(|t| t.junction == "J07" && t.object_id == "41"));
-    super::worker::apply_yield_to(&run.rules, &mut tasks);
+    super::worker::apply_yield_to(&run.rules, run.go_live, &mut tasks);
     let left: Vec<(&str, &str)> = tasks
         .iter()
         .map(|t| (t.junction.as_str(), t.object_id.as_str()))
