@@ -2287,7 +2287,14 @@ impl FlowState {
         let snap = self.snapshot();
         let stale = snap.failed || snap.is_old(now);
         // as_of が空 (全部の決まりをまだ一度も読めていない) のときの案内は画面が出す
-        let problems = snap.problems.clone();
+        // 件数の文には桁の区切りを入れる (朝の知らせも同じ文を使う)
+        let commas = |mut t: FlowTask| {
+            t.action = crate::handlers::helpers::group_counts(&t.action);
+            t
+        };
+        let problems = (snap.problems.iter())
+            .map(|p| crate::handlers::helpers::group_counts(p))
+            .collect();
         FlowTasksResponse {
             as_of: snap
                 .as_of
@@ -2304,6 +2311,7 @@ impl FlowState {
                 .filter(|t| !self.is_hidden(t))
                 .filter(|t| filter(t))
                 .cloned()
+                .map(commas)
                 .collect(),
             tasks: snap
                 .tasks
@@ -2311,6 +2319,7 @@ impl FlowState {
                 .filter(|t| !is_carried(t, snap.go_live))
                 .filter(|t| !self.is_hidden(t))
                 .filter(|t| filter(t))
+                .map(commas)
                 .collect(),
         }
     }

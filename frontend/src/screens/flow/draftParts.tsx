@@ -10,6 +10,7 @@ import type { FlowDraftResponse } from "../../generated/FlowDraftResponse";
 import type { FlowTask } from "../../generated/FlowTask";
 import type { WouldWrite } from "../../generated/WouldWrite";
 import { formatDateTimeJst } from "../job-copy/format";
+import { formatCount } from "./flowModel";
 
 /** まとめて入れる入金の印 1 つ。base は見ていた値、value が空なら取り消し。 */
 export interface PaymentMark {
@@ -389,7 +390,7 @@ export function DraftCard({
       />
       {draft.hidden_sources > 0 && (
         <p className="flow-off">
-          根拠 {draft.hidden_sources} 件は、{OWNER_ONLY}
+          根拠 {formatCount(draft.hidden_sources)} 件は、{OWNER_ONLY}
         </p>
       )}
       {draft.sources.length > 0 && (

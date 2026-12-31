@@ -17,6 +17,7 @@ import {
   taskLinks,
   unassignedOnly,
   unconfirmedKinds,
+  formatCount,
 } from "./flowModel";
 import type { FlowTask } from "../../generated/FlowTask";
 
@@ -48,6 +49,12 @@ function task(over: Partial<FlowTask> & { junction: string }): FlowTask {
   };
   return { ...base, ...over };
 }
+
+describe("件数の書き方", () => {
+  it("4 桁から桁の区切りを入れる", () => {
+    expect([0, 999, 1234, 1234567].map(formatCount)).toEqual(["0", "999", "1,234", "1,234,567"]);
+  });
+});
 
 describe("工程の順", () => {
   it("工程は仕様の並び（リスト → 架電 → … → 再契約）で、そのほかが最後", () => {

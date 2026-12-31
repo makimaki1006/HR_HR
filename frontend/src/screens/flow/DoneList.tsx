@@ -5,6 +5,7 @@ import type { FlowDoneItem } from "../../generated/FlowDoneItem";
 import type { FlowDoneList } from "../../generated/FlowDoneList";
 import { formatDateJst, formatDateTimeJst } from "../job-copy/format";
 import { OutLink } from "../job-copy/Pressable";
+import { formatCount } from "./flowModel";
 
 const UNREADABLE = "済みにした分を読めませんでした。閉じて、もう一度開いてください。";
 const UNDO_FAILED = "戻せたか確かめられませんでした。もう一度押してください。";
@@ -158,7 +159,7 @@ export function DoneList({
             </tbody>
           </table>
           {data.more && (
-            <p className="flow-rule">新しい {data.items.length} 件だけを出しています。</p>
+            <p className="flow-rule">新しい {formatCount(data.items.length)} 件だけを出しています。</p>
           )}
         </div>
       )}

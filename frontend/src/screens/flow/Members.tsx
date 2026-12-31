@@ -7,7 +7,7 @@ import type { FlowTask } from "../../generated/FlowTask";
 import { formatDateJst } from "../job-copy/format";
 import { OutLink } from "../job-copy/Pressable";
 import { withBack } from "../../shared/backToFlow";
-import { dealAppUrl } from "./flowModel";
+import { dealAppUrl, formatCount } from "./flowModel";
 import { rememberView } from "./flowView";
 
 const TIMEOUT_MS = 60_000;
@@ -46,7 +46,7 @@ export function Members({ task }: { task: FlowTask }) {
   if (data.items.length === 0 && data.unverified > 0) {
     return (
       <p role="status">
-        架電禁止の会社でないかを確かめられなかった取引が {data.unverified} 件あります（並べていません）。少し待ってから、もう一度開いてください。
+        架電禁止の会社でないかを確かめられなかった取引が {formatCount(data.unverified)} 件あります（並べていません）。少し待ってから、もう一度開いてください。
       </p>
     );
   }
@@ -61,12 +61,12 @@ export function Members({ task }: { task: FlowTask }) {
   return (
     <>
       <p className="flow-members-count">
-        いま {data.total} 件{data.truncated && "以上（途中まで読みました）"}
-        {rest > 0 && `。古いものから ${String(data.items.length)} 件を並べています（残り ${String(rest)} 件）`}
+        いま {formatCount(data.total)} 件{data.truncated && "以上（途中まで読みました）"}
+        {rest > 0 && `。古いものから ${formatCount(data.items.length)} 件を並べています（残り ${formatCount(rest)} 件）`}
       </p>
       {data.unverified > 0 && (
         <p className="flow-members-count" role="status">
-          架電禁止の会社でないかを確かめられなかった取引が {data.unverified} 件あります（並べていません）。少し待ってから、もう一度開いてください。
+          架電禁止の会社でないかを確かめられなかった取引が {formatCount(data.unverified)} 件あります（並べていません）。少し待ってから、もう一度開いてください。
         </p>
       )}
       <ul className="flow-members">

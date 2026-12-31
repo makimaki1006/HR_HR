@@ -18,6 +18,7 @@ import type { FlowIndeedImportResponse } from "../../../generated/FlowIndeedImpo
 import type { FlowIndeedSet } from "../../../generated/FlowIndeedSet";
 import { formatDateTimeJst } from "../../job-copy/format";
 import { DraftCard, OWNER_ONLY, type DraftViewProps } from "../draftParts";
+import { formatCount } from "../flowModel";
 
 const KIND_LABEL: Record<FlowIndeedSet["kind"], string> = {
   company: "会社で調べた",
@@ -55,7 +56,7 @@ export function setSummary(s: FlowIndeedSet): string {
   if (!s.has_jobs) {
     return s.searched === null
       ? "求人の一覧はまだ入っていません"
-      : `検索で ${String(s.searched)} 件（求人の一覧はまだ入っていません）`;
+      : `検索で ${formatCount(s.searched)} 件（求人の一覧はまだ入っていません）`;
   }
   const sides: [FlowIndeedSet["jobs"][number]["side"], string][] = [
     ["own", "相手の会社"],
@@ -65,7 +66,7 @@ export function setSummary(s: FlowIndeedSet): string {
   const parts = sides
     .map(([side, label]) => [label, s.jobs.filter((j) => j.side === side).length] as const)
     .filter(([, n]) => n > 0)
-    .map(([label, n]) => `${label} ${String(n)} 件`);
+    .map(([label, n]) => `${label} ${formatCount(n)} 件`);
   if (s.search_done === false) parts.push("検索は途中");
   if (s.searched === 0 && s.searched_at > s.items_at) parts.push(`${s.searched_at} に調べ直して 0 件`);
   return parts.join("・");
@@ -95,7 +96,7 @@ function provenance(s: FlowIndeedSet): string {
 }
 
 function importText(r: FlowIndeedImportResponse): string {
-  const n = (v: number) => String(v);
+  const n = formatCount;
   const parts = [`${r.file_kind}を ${n(r.rows)} 行読み、調べもの ${n(r.sets)} 件を入れました`];
   if (r.attached > 0) parts.push(`この取引に付いたもの ${n(r.attached)} 件`);
   if (r.other_company > 0) parts.push(`ほかの会社の取引に出るもの ${n(r.other_company)} 件`);
@@ -265,7 +266,7 @@ export function IndeedPanel({ dealId, onChanged }: { dealId: string; onChanged?:
 
       {data.hidden.length > 0 && (
         <details>
-          <summary>この取引に出さないことにした調べもの {String(data.hidden.length)} 件</summary>
+          <summary>この取引に出さないことにした調べもの {formatCount(data.hidden.length)} 件</summary>
           <p>会社の番号で出ていたものです。入れ直しても戻りません。</p>
           <ul>
             {data.hidden.map((s) => (
@@ -299,10 +300,10 @@ export function IndeedPanel({ dealId, onChanged }: { dealId: string; onChanged?:
                 {setName(s)} {setSummary(s)}（{provenance(s)}）
                 {s.same_base_deals.length > 0 &&
                   (s.kind === "market" ? (
-                    <span className="flow-off">ほかの取引（{String(s.same_base_deals.length)} 件）でも使っています。</span>
+                    <span className="flow-off">ほかの取引（{formatCount(s.same_base_deals.length)} 件）でも使っています。</span>
                   ) : (
                     <span className="flow-off">
-                      同じ名前・同じ条件の調べものが、ほかの取引（{String(s.same_base_deals.length)} 件）に付いています。別の会社のことがあります。下の求人を確かめてから付けてください。
+                      同じ名前・同じ条件の調べものが、ほかの取引（{formatCount(s.same_base_deals.length)} 件）に付いています。別の会社のことがあります。下の求人を確かめてから付けてください。
                     </span>
                   ))}
                 {s.jobs.length > 0 && (
@@ -310,7 +311,7 @@ export function IndeedPanel({ dealId, onChanged }: { dealId: string; onChanged?:
                     {preview(s).map((line, i) => (
                       <li key={`${s.key}-${String(i)}`}>{line}</li>
                     ))}
-                    {s.jobs.length > 3 && <li>ほか {String(s.jobs.length - 3)} 件</li>}
+                    {s.jobs.length > 3 && <li>ほか {formatCount(s.jobs.length - 3)} 件</li>}
                   </ul>
                 )}
                 <button
@@ -327,7 +328,7 @@ export function IndeedPanel({ dealId, onChanged }: { dealId: string; onChanged?:
             ))}
           </ul>
           {data.pending_more > 0 && (
-            <p>ほかに {String(data.pending_more)} 件あります（新しい 100 件だけを出しています）。</p>
+            <p>ほかに {formatCount(data.pending_more)} 件あります（新しい 100 件だけを出しています）。</p>
           )}
         </>
       )}

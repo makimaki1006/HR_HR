@@ -2161,7 +2161,10 @@ fn respond(
         plan,
         csv,
         no_phone_csv,
-        problems,
+        problems: problems
+            .iter()
+            .map(|p| crate::handlers::helpers::group_counts(p))
+            .collect(),
     }
 }
 
