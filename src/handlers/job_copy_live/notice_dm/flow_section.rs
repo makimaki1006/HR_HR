@@ -4,7 +4,7 @@
 //! - `manager` には、自分の分と、自分がユニット長のユニットの人ごとの期限切れの件数だけ
 //!   (取引の名前は出さない。D96)。所属の確かめ直しが要る人は入れず、人数だけを出す (D106)。
 //! - オーナーには件数だけ (D142。[`owner_lines`]): 期限切れ・今日が期限・担当が決まっていない、の 3 行、
-//!   多い種類の上から 5 つ、期限切れの多い人の上から 5 人。会社名は並べず、画面で見る。
+//!   多い種類の上から 5 つ (担当が決まっているものだけ。足すと先頭の 2 行と合う)、担当が決まっていないものの種類、期限切れの多い人の上から 5 人。会社名は並べず、画面で見る。
 //! - ほかの宛先には、その人の分だけ (`assignee_source` が confirmed か取引の項目で決まったもの)。
 //!   期限を過ぎたもの → 今日が期限のもの、の順。種類 (つなぎ目) ごとに並べ、同じ種類が 5 件を超えたら
 //!   「○○ が N 件」の 1 行にまとめる (画面のたたみ方と同じ数。D117)。
@@ -57,6 +57,8 @@ const QUIET: [&str; 2] = ["J22b", "J22c"];
 const RENEWAL: [&str; 3] = ["J23", "J24", "J24b"];
 /// 1 通に出す行数の上限 (仮)。
 const MAX_ROWS: usize = 30;
+/// 入金の期日を過ぎた (1 つの請求が業務管理部と CS の 2 行になる)。
+const OVERDUE_PAYMENT: &str = "J16e";
 /// 多い種類・期限切れの多い人を、上から何行出すか (D142)。
 const TOP: usize = 5;
 /// 欄を止める設定 (`NOTICE_DM_FLOW_SECTION=0`)。
@@ -379,24 +381,14 @@ fn owner_lines(input: &Input) -> Vec<String> {
             }
         ),
     ];
-    let mut kinds: Vec<(String, usize, usize)> = kinds(&scope)
-        .into_iter()
-        .map(|(label, rows)| (label, rows.len(), late(&rows)))
-        .collect();
-    kinds.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)).then_with(|| a.0.cmp(&b.0)));
-    if !kinds.is_empty() {
-        out.push("*多い種類*".into());
-        out.extend(kinds.iter().take(TOP).map(|(label, n, late)| {
-            let late = match late {
-                0 => String::new(),
-                late => format!("（うち期限切れ {late} 件）"),
-            };
-            format!("・{} {n} 件{late}", escape(label))
-        }));
-        let rest = kinds.get(TOP..).unwrap_or_default();
-        if !rest.is_empty() {
-            let n: usize = rest.iter().map(|k| k.1).sum();
-            out.push(format!("ほか {} 種類（{n} 件）", rest.len()));
+    // 種類の件数は、足すと「期限切れ + 今日が期限」・「担当が決まっていない」のそれぞれと同じになる
+    for (head, rows) in [
+        ("*多い種類*", &known),
+        ("*担当が決まっていないものの種類*", &unknown),
+    ] {
+        if !rows.is_empty() {
+            out.push(head.into());
+            out.extend(top_kinds(rows, &today));
         }
     }
     let mut people: BTreeMap<String, Vec<&FlowTask>> = BTreeMap::new();
@@ -420,6 +412,48 @@ fn owner_lines(input: &Input) -> Vec<String> {
         ));
     }
     out
+}
+
+/// 多い種類を上から [`TOP`] 個と、残りの種類の数。
+fn top_kinds(tasks: &[&FlowTask], today: &str) -> Vec<String> {
+    let mut kinds: Vec<(String, usize, usize, String)> = kinds(tasks)
+        .into_iter()
+        .map(|(label, rows)| {
+            let late = rows.iter().filter(|t| is_late(t, today)).count();
+            (label, rows.len(), late, invoices(&rows))
+        })
+        .collect();
+    kinds.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)).then_with(|| a.0.cmp(&b.0)));
+    let mut out: Vec<String> = (kinds.iter().take(TOP))
+        .map(|(label, n, late, invoices)| {
+            let late = match late {
+                0 => String::new(),
+                late => format!("（うち期限切れ {late} 件）"),
+            };
+            format!("・{} {n} 件{late}{invoices}", escape(label))
+        })
+        .collect();
+    let rest = kinds.get(TOP..).unwrap_or_default();
+    if !rest.is_empty() {
+        let n: usize = rest.iter().map(|k| k.1).sum();
+        out.push(format!("ほか {} 種類（{n} 件）", rest.len()));
+    }
+    out
+}
+
+/// 入金の期日を過ぎた請求は、1 件が業務管理部と CS の 2 行になる。行の数を請求の数と読まれないよう、請求の数を添える。
+fn invoices(rows: &[&FlowTask]) -> String {
+    if rows.iter().any(|t| t.junction != OVERDUE_PAYMENT) {
+        return String::new();
+    }
+    let deals: HashSet<&str> = rows.iter().map(|t| t.object_id.as_str()).collect();
+    if deals.len() == rows.len() {
+        return String::new();
+    }
+    format!(
+        "（請求は {} 件。業務管理部と CS に分けて出しています）",
+        deals.len()
+    )
 }
 
 /// つなぎ目ごとに束ねる (並んだ順を保つ)。
@@ -471,7 +505,8 @@ fn row(t: &FlowTask, today: &str) -> String {
     } else {
         String::new()
     };
-    let count = t.count.map(|n| format!(" {n} 件")).unwrap_or_default();
+    // 件数でまとめた行。見出しの件数 (やることの数) と取り違えないよう、中の件数だと書く
+    let count = (t.count.map(|n| format!("（中の件数 {n} 件）"))).unwrap_or_default();
     let url = t
         .app_url
         .as_deref()
@@ -1206,7 +1241,7 @@ mod tests {
                 "期限切れ 0 件",
                 "今日が期限 0 件",
                 "担当が決まっていない 1 件（うち期限切れ 1 件。上の 2 つには入れていません）",
-                "*多い種類*",
+                "*担当が決まっていないものの種類*",
                 "・BPO がアポを取った 1 件（うち期限切れ 1 件）",
             ]
         );
@@ -1466,7 +1501,7 @@ mod tests {
         );
         let tasks = vec![off, late];
         let out = lines(&input(&tasks, Role::Cs, ME)).join("\n");
-        assert!(out.contains("休みの間の案件 3 件（期限は 12/27）"), "{out}");
+        assert!(out.contains("休みの間の案件（中の件数 3 件）（期限は 12/27）"), "{out}");
         let capped = Input {
             max_rows: 1,
             ..input(&tasks, Role::Cs, ME)
@@ -1686,6 +1721,49 @@ mod tests {
         // 出すことが無い日は、前から残っているものだけで知らせない
         let quiet = Input { tasks: &[], ..i };
         assert!(lines(&quiet).is_empty());
+    }
+
+    /// 種類の件数を足すと、先頭の 3 行と合う。入金の行は請求の数も添え、件数でまとめた行は中の件数だと書く
+    #[test]
+    fn kinds_add_up_to_the_counts_on_top() {
+        let mut tasks = many("J1", "種類1", 4, false, ME);
+        tasks.extend(many("J16e", "入金の期日を過ぎた", 2, true, ME));
+        for t in tasks.iter_mut().filter(|t| t.junction == "J16e") {
+            t.object_id = "900".into();
+        }
+        let mut waiting = many("J16f", "着金したかの確かめ", 1, false, ME);
+        waiting[0].title = "全員の分".into();
+        waiting[0].count = Some(1234);
+        tasks.extend(waiting);
+        let mut nobody = many("J1", "種類1", 3, false, OTHER);
+        nobody[0].due_on = "2026-12-22".into();
+        (nobody.iter_mut()).for_each(|t| t.assignee_source = AssigneeSource::Fallback);
+        tasks.extend(nobody);
+        let out = lines(&input(&tasks, Role::Owner, "owner@example.test"));
+        assert_eq!(
+            out[..9],
+            [
+                "期限切れ 2 件",
+                "今日が期限 5 件",
+                "担当が決まっていない 3 件（うち期限切れ 1 件。上の 2 つには入れていません）",
+                "*多い種類*",
+                "・種類1 4 件",
+                "・入金の期日を過ぎた 2 件（うち期限切れ 2 件）（請求は 1 件。業務管理部と CS に分けて出しています）",
+                "・着金したかの確かめ 1 件",
+                "*担当が決まっていないものの種類*",
+                "・種類1 3 件（うち期限切れ 1 件）",
+            ]
+        );
+        let mine = lines(&input(&tasks, Role::Cs, ME)).join("\n");
+        assert!(
+            mine.contains("着金したかの確かめ（1 件）\n・全員の分（中の件数 1234 件）　"),
+            "{mine}"
+        );
+        // 桁の区切りは、1 通を組み立てるときに入れる
+        let sent = crate::handlers::helpers::group_counts(&mine);
+        assert!(sent.contains("（中の件数 1,234 件）"), "{sent}");
+        let same = "2026 年・J1234・A-1234 件・/app/x?n=1234 件・999 件・1,234 件";
+        assert_eq!(crate::handlers::helpers::group_counts(same), same);
     }
 
     #[test]

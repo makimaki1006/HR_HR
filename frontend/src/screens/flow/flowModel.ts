@@ -494,3 +494,8 @@ export function unconfirmedKinds({
   );
   return Math.max(kinds.size, unread_rules);
 }
+
+/** 件数に桁の区切りを入れる（1234 → 1,234） */
+export function formatCount(n: number): string {
+  return n.toLocaleString("ja-JP");
+}

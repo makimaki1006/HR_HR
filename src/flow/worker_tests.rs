@@ -3327,7 +3327,7 @@ async fn 古い応募は検索の合計だけを画面に出す() {
     assert!(
         r.problems
             .iter()
-            .any(|p| p.contains("HubSpot の段階が一次対応のまま 7 日を過ぎた応募が 3037 件")),
+            .any(|p| p.contains("HubSpot の段階が一次対応のまま 7 日を過ぎた応募が 3,037 件")),
         "{:?}",
         r.problems
     );

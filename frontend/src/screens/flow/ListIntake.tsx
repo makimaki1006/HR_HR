@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiGet, apiUpload } from "../../api/client";
 import { BackToFlow } from "../../shared/backToFlow";
+import { formatCount } from "./flowModel";
 import type { ClassifiedRow } from "../../generated/ClassifiedRow";
 import type { ListIntakeCheckResponse } from "../../generated/ListIntakeCheckResponse";
 import type { ListIntakeResponse } from "../../generated/ListIntakeResponse";
@@ -270,32 +271,32 @@ export function ListIntakeScreen({ pollMs = POLL_MS }: { pollMs?: number }) {
             </p>
           ) : (
             <p className="li-warning">
-              照らしたのは確かめ用に渡された記録（{response.existing_count} 件）です。本物の
+              照らしたのは確かめ用に渡された記録（{formatCount(response.existing_count)} 件）です。本物の
               HubSpot ではありません。
             </p>
           )}
 
           <ul className="li-counts">
             <li>
-              読めた行: <b>{response.counts.total}</b>
+              読めた行: <b>{formatCount(response.counts.total)}</b>
             </li>
             <li>
-              新しい: <b>{response.counts.new}</b>
+              新しい: <b>{formatCount(response.counts.new)}</b>
             </li>
             <li>
-              HubSpot にある: <b>{response.counts.existing}</b>
+              HubSpot にある: <b>{formatCount(response.counts.existing)}</b>
             </li>
             <li>
-              判断が要る: <b>{response.counts.needs_review}</b>
+              判断が要る: <b>{formatCount(response.counts.needs_review)}</b>
             </li>
             <li>
-              番号なし: <b>{response.counts.no_phone}</b>
+              番号なし: <b>{formatCount(response.counts.no_phone)}</b>
             </li>
             <li>
-              同じリストの中の重なり: <b>{response.counts.within_list_duplicates}</b>
+              同じリストの中の重なり: <b>{formatCount(response.counts.within_list_duplicates)}</b>
             </li>
             <li>
-              読まなかった行（社名が空）: <b>{response.counts.skipped}</b>
+              読まなかった行（社名が空）: <b>{formatCount(response.counts.skipped)}</b>
             </li>
           </ul>
 
@@ -309,21 +310,21 @@ export function ListIntakeScreen({ pollMs = POLL_MS }: { pollMs?: number }) {
 
           <h2>配る案（案だけ。HubSpot には書きません）</h2>
           <p>
-            新しい会社 {response.plan.total} 件のうち、FS {response.plan.fs_count} 件・BPO{" "}
-            {response.plan.bpo_count} 件です。
+            新しい会社 {formatCount(response.plan.total)} 件のうち、FS {formatCount(response.plan.fs_count)} 件・BPO{" "}
+            {formatCount(response.plan.bpo_count)} 件です。
           </p>
           {response.plan.per_assignee.length > 0 && (
             <ul className="li-assignees">
               {response.plan.per_assignee.map((a) => (
                 <li key={`${a.team}-${a.assignee}`}>
-                  {TEAM_LABEL[a.team]} / {a.assignee}: {a.count} 件
+                  {TEAM_LABEL[a.team]} / {a.assignee}: {formatCount(a.count)} 件
                 </li>
               ))}
             </ul>
           )}
           {response.plan.unassigned > 0 && (
             <p className="li-note">
-              担当が設定されていない行が {response.plan.unassigned} 件あります（設定で担当を足せます）。
+              担当が設定されていない行が {formatCount(response.plan.unassigned)} 件あります（設定で担当を足せます）。
             </p>
           )}
 
@@ -336,7 +337,7 @@ export function ListIntakeScreen({ pollMs = POLL_MS }: { pollMs?: number }) {
 
           {response.no_phone_csv !== "" && (
             <>
-              <h2>番号なしの会社（{response.counts.no_phone} 件）</h2>
+              <h2>番号なしの会社（{formatCount(response.counts.no_phone)} 件）</h2>
               <button
                 type="button"
                 onClick={() => {
@@ -363,7 +364,7 @@ export function ListIntakeScreen({ pollMs = POLL_MS }: { pollMs?: number }) {
           </button>
           {hasImportRows(response) ? (
             <p className="li-note">
-              新しい行 {response.counts.new} 件だけが入っています（判断が要る行は入りません）。
+              新しい行 {formatCount(response.counts.new)} 件だけが入っています（判断が要る行は入りません）。
             </p>
           ) : response.hubspot_source === "hubspot" ? (
             <p className="li-note">新しい会社が無いので、取り込み用の CSV はありません。</p>
@@ -414,7 +415,7 @@ export function ListIntakeScreen({ pollMs = POLL_MS }: { pollMs?: number }) {
           </div>
           {shown.hidden > 0 && (
             <p className="li-note">
-              絞り込んだ行のうち、ほか {shown.hidden} 件は表示していません。
+              絞り込んだ行のうち、ほか {formatCount(shown.hidden)} 件は表示していません。
             </p>
           )}
           {shown.rows.length === 0 && <p className="li-note">該当する行がありません。</p>}
