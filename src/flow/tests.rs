@@ -1913,7 +1913,8 @@ fn 退職した人は担当にせず次の決め方へ_最後はfallback() {
 /// 事業部長が確かめられていなければ (候補のまま・空)、今までどおり代わりの宛先 (fallback)
 #[test]
 fn 担当が退職空の営業の行は確かめた事業部長に出す() {
-    use super::detect::INSTEAD_NOTE;
+    use super::detect::INSTEAD_ACTION;
+    use super::AssigneeSource;
     let mut run = Run::new();
     run.owners.get_mut("102").unwrap().active = false;
     let apo = |owner: &str| {
@@ -1924,8 +1925,10 @@ fn 担当が退職空の営業の行は確かめた事業部長に出す() {
     // 今いる担当: その人に出し、文はそのまま
     let t = run.one("J07", &[apo("101")]);
     assert_eq!(t.assignee_email.as_deref(), Some("fs1@example.com"));
-    assert!(!t.action.contains(INSTEAD_NOTE), "{}", t.action);
-    // 退職した担当・空の担当: 事業部長に出し、文の頭に理由を書く
+    assert_eq!(t.assignee_source, AssigneeSource::DealField);
+    assert_ne!(t.action, INSTEAD_ACTION);
+    // 退職した担当・空の担当: 事業部長に出す。担当を付け直してもらうだけで、
+    // 下書き・「済み」は出さず、取引を HubSpot で開く (D194)
     for owner in ["102", ""] {
         let t = run.one("J07", &[apo(owner)]);
         assert_eq!(
@@ -1934,13 +1937,20 @@ fn 担当が退職空の営業の行は確かめた事業部長に出す() {
             "{owner}"
         );
         assert!(!t.assignee_missing);
-        assert!(
-            t.action
-                .starts_with("担当が退職・空のため、事業部長に出しています。"),
-            "{}",
-            t.action
+        assert_eq!(t.assignee_source, AssigneeSource::Instead);
+        assert_eq!(
+            t.action,
+            "担当が退職・空です。HubSpot で担当を付け直してください"
         );
+        assert!(!t.has_draft && !t.can_mark_done);
+        assert_eq!(t.app_url.as_deref(), Some(t.hubspot_url.as_str()));
     }
+    // 担当者の一覧をまだ一度も読めていない (空) 間は、今いる担当も退職に見えるので、代わりの役割を使わない
+    let owners = std::mem::take(&mut run.owners);
+    let t = run.one("J07", &[apo("101")]);
+    assert_eq!(t.assignee_email.as_deref(), Some("fallback@example.com"));
+    assert!(t.assignee_missing);
+    run.owners = owners;
     // 事業部長が候補のままなら、候補の人には出さず fallback (今の代わりの宛先)
     run.cfg.roles.insert("事業部長".into(), String::new());
     run.cfg
@@ -1949,7 +1959,7 @@ fn 担当が退職空の営業の行は確かめた事業部長に出す() {
     let t = run.one("J07", &[apo("102")]);
     assert_eq!(t.assignee_email.as_deref(), Some("fallback@example.com"));
     assert!(t.assignee_missing);
-    assert!(!t.action.contains(INSTEAD_NOTE), "{}", t.action);
+    assert_ne!(t.action, INSTEAD_ACTION);
 }
 
 /// D193: コンサル担当だけで決まる行は、担当が退職・空なら確かめたマネージャーに出す
@@ -1960,12 +1970,8 @@ fn コンサル担当が退職空の行は確かめたマネージャーに出�
     // 満了日を過ぎた契約 (J24b) と、定期 MTG (J22)
     let t = run.one("J24b", &[expiring("52016156", "2026-12-15", "")]);
     assert_eq!(t.assignee_email.as_deref(), Some("manager@example.com"));
-    assert!(
-        t.action
-            .starts_with("担当が退職・空のため、マネージャーに出しています。"),
-        "{}",
-        t.action
-    );
+    assert_eq!(t.action, super::detect::INSTEAD_ACTION);
+    assert_eq!(t.assignee_source, super::AssigneeSource::Instead);
     let mut r = staged("26", NOU, "52016156", "2026-11-01T01:00:00Z", &[]);
     r.props.insert("consultant".into(), String::new());
     let t = run.one("J22", &[r]);
@@ -2029,9 +2035,14 @@ fn 退職した人と担当が空の未架電は事業部長に件数の1行() {
     assert_eq!(t.title, "退職した人の名前のまま・担当が空の取引");
     assert_eq!(t.assignee_email.as_deref(), Some("head@example.com"));
     assert!(
-        t.action.starts_with("担当が退職・空のため、事業部長に出しています。担当を付け直す（退職した人の名前のまま 3 件・担当が空 2 件。"),
+        t.action.starts_with("担当が退職・空です。HubSpot で担当を付け直してください（退職した人の名前のまま 3 件・担当が空 2 件。"),
         "{}",
         t.action
+    );
+    // 行を開くと「取引を並べる」(退職した人の分も並ぶ)
+    assert_eq!(
+        t.app_url.as_deref(),
+        Some("/app/flow?task=J04%3Aowner%3Anone")
     );
     // 今いる人の行はそのまま
     assert!(tasks.iter().any(|t| t.key == "J04:owner:301"));

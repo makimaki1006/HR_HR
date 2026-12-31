@@ -922,8 +922,9 @@ fn assignee_of(
 ) {
     for a in &rule.rule.assignee {
         match a {
-            // 担当の項目の人が退職した・空のときの代わり (D193)。確かめた役割だけ (候補の人には出さない)
-            Assignee::Instead(role) => {
+            // 担当の項目の人が退職した・空のときの代わり (D193)。確かめた役割だけ (候補の人には出さない)。
+            // 担当者の一覧をまだ一度も読めていない (空) 間は、今いる担当も退職に見えるので使わない
+            Assignee::Instead(role) if !ctx.owners.is_empty() => {
                 if let Some(e) = ctx
                     .roles
                     .get(role)
@@ -934,11 +935,12 @@ fn assignee_of(
                         Some(e),
                         Some(role.clone()),
                         false,
-                        AssigneeSource::Confirmed,
+                        AssigneeSource::Instead,
                         Some(role.clone()),
                     );
                 }
             }
+            Assignee::Instead(_) => {}
             Assignee::OwnerProperty(p) => {
                 // 退職した人は担当にしない (次の決め方へ。最後は fallback)
                 if let Some(o) = r.and_then(|r| r.prop(p)).and_then(|id| ctx.owners.get(id)) {
@@ -990,9 +992,8 @@ fn assignee_of(
     )
 }
 
-/// 担当が退職・空のため、役割の人に代わりに出した行の文の頭 (D193)
-pub const INSTEAD_NOTE: &str = "担当が退職・空のため、";
-const INSTEAD_TAIL: &str = "に出しています。";
+/// 担当が退職・空のため、役割の人に代わりに出した行のやること (D193・D194)
+pub const INSTEAD_ACTION: &str = "担当が退職・空です。HubSpot で担当を付け直してください";
 
 fn hubspot_url(object: ObjectKind, id: &str, portal: &str) -> String {
     if id.is_empty() {
@@ -1150,8 +1151,12 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         _ => due,
     };
     let carried = kept.is_none() && is_carried(b.start, due, ctx);
+    let hubspot = hubspot_url(rule.rule.object, &b.object_id, ctx.portal_id);
     FlowTask {
-        app_url: Some(super::links::app_url(rule, &b.key, &b.object_id)),
+        app_url: Some(match &instead {
+            Some(_) if !b.object_id.is_empty() => hubspot.clone(),
+            _ => super::links::app_url(rule, &b.key, &b.object_id),
+        }),
         key: b.key,
         junction: rule.rule.id.clone(),
         // MTG の記録があってステージが前のままの行は、種類の名前でも分ける (朝の知らせは名前で束ねる。D181)
@@ -1160,20 +1165,19 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
             _ => rule.rule.label.clone(),
         },
         step_from: rule.rule.step_from.clone(),
+        // 担当が退職・空のため代わりに受けた行は、担当を付け直してもらうだけ (D194)。
+        // 下書き・「済み」は出さず、取引を HubSpot で開く
         action: match &instead {
-            Some(role) => format!(
-                "{INSTEAD_NOTE}{role}{INSTEAD_TAIL}{}",
-                row_action(rule, one)
-            ),
+            Some(_) => INSTEAD_ACTION.to_string(),
             None => row_action(rule, one),
         },
         assignee_email: email,
         assignee_name: name,
         assignee_missing: missing,
         assignee_source: source,
-        has_draft: super::drafts::has_draft(&rule.rule.id),
+        has_draft: instead.is_none() && super::drafts::has_draft(&rule.rule.id),
         object_type: object_type(rule.rule.object),
-        hubspot_url: hubspot_url(rule.rule.object, &b.object_id, ctx.portal_id),
+        hubspot_url: hubspot,
         object_id: b.object_id,
         title: b.title,
         started_at: iso(b.start),
@@ -1189,7 +1193,7 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         meeting_on: one
             .and_then(|r| day_of(r, MEETING_DATE))
             .map(|d| d.to_string()),
-        can_mark_done: rule.rule.can_mark_done,
+        can_mark_done: instead.is_none() && rule.rule.can_mark_done,
     }
 }
 
@@ -1476,15 +1480,14 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         }
         // 人の名前は出さず、件数だけ (D193)。架電一覧の「担当なし」には担当が空の分だけが出る
         if let Some(retired) = orphans {
-            // 代わりに出した印 (「担当が退職・空のため、事業部長に出しています。」) は残し、やることを置き換える
-            let head = (t.action.strip_prefix(INSTEAD_NOTE))
-                .and_then(|rest| rest.split_once(INSTEAD_TAIL))
-                .map(|(role, _)| format!("{INSTEAD_NOTE}{role}{INSTEAD_TAIL}"))
-                .unwrap_or_default();
+            // 行を開くと (「取引を並べる」)、退職した人の分も担当が空の分も並ぶ
             t.action = format!(
-                "{head}担当を付け直す（退職した人の名前のまま {retired} 件・担当が空 {} 件。架電禁止・ブロックの理由のある取引も数えています。架電一覧の「担当なし」には、担当が空の分だけが出ます）",
+                "{INSTEAD_ACTION}（退職した人の名前のまま {retired} 件・担当が空 {} 件。架電禁止・ブロックの理由のある取引も数えています）",
                 n.saturating_sub(retired),
             );
+            t.app_url = Some(super::links::row_url(&t.key));
+            t.has_draft = false;
+            t.can_mark_done = false;
         }
         out.tasks.push(t);
     }

@@ -322,7 +322,12 @@ async fn members(
     let portal = crate::hubspot::deep_link::hubspot_portal_id();
     let now = chrono::Utc::now().with_timezone(&jst());
     let prev = (key.split(':').next()).and_then(|id| ctx.flow.rule_records(id));
-    match super::members::read(&client, &cfg, &pipelines, &key, &portal, now, prev).await {
+    let retired = ctx.flow.retired_owner_ids().await;
+    match super::members::read(
+        &client, &cfg, &pipelines, &key, &portal, now, prev, &retired,
+    )
+    .await
+    {
         Ok(body) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
         Err(why) => err(StatusCode::SERVICE_UNAVAILABLE, "unreadable", &why),
     }

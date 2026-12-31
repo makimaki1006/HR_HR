@@ -3,4 +3,4 @@
 /**
  * 担当をどこから決めたか。送る仕事 (朝の知らせなど) は `confirmed` の人にだけ送る
  */
-export type AssigneeSource = "confirmed" | "candidate" | "deal_field" | "fallback";
+export type AssigneeSource = "confirmed" | "candidate" | "deal_field" | "fallback" | "instead";

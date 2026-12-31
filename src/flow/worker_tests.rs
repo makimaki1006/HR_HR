@@ -905,6 +905,7 @@ async fn j11は架電禁止と契約が続いている会社を担当ごとに�
         "1234",
         t0,
         flow.rule_records("J11"),
+        &[],
     )
     .await
     .unwrap();
@@ -939,6 +940,7 @@ async fn j11は架電禁止と契約が続いている会社を担当ごとに�
         "1234",
         t0,
         Some(Arc::new(prev)),
+        &[],
     )
     .await
     .unwrap();
@@ -1759,11 +1761,7 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
         Some("2026-12-01T01:00:00Z")
     );
     for b in &bodies {
-        let empty = b
-            .to_string()
-            .contains("\"IN\"")
-            .then_some(false)
-            .unwrap_or(true);
+        let empty = !b.to_string().contains("\"IN\"");
         let time = if empty {
             "createdate"
         } else {
@@ -1794,6 +1792,53 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
             }
         }
     }
+}
+
+/// D193: 退職・空の件数の行を開くと (「取引を並べる」)、退職した人の分 (担当が付いた日から) と
+/// 担当が空の分 (作成日から) を、数えたときと同じ条件で並べる
+#[tokio::test]
+async fn 退職と空の行を開くと退職した人の分も並ぶ() {
+    let deal = |id: &str, owner: &str| {
+        json!({"id": id, "properties": {
+            "dealname": format!("架空取引{id}"), "pipeline": "753186575", "dealstage": "1095387442",
+            "hubspot_owner_id": owner, "hubspot_owner_assigneddate": "2026-12-01T01:00:00Z",
+            "createdate": "2026-11-20T01:00:00Z"
+        }})
+    };
+    let (client, st) = start_fake(Fake {
+        results: vec![
+            ("\"401\"".into(), deal("81", "401")),
+            ("\"createdate\",\"operator\":\"GTE\"".into(), deal("82", "")),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = true;
+    }
+    let m = super::members::read(
+        &client,
+        &cfg,
+        &real_like(),
+        "J04:owner:none",
+        "1234",
+        at(NOW),
+        None,
+        &["401".to_string()],
+    )
+    .await
+    .unwrap();
+    let ids: Vec<&str> = m.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, ["82", "81"], "作成日の早い順");
+    assert_eq!(m.items[0].since, "2026-11-20");
+    let bodies: Vec<String> = (st.lock().unwrap().requests.iter())
+        .filter(|(_, p, _)| p.ends_with("/search"))
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert!(bodies[0].contains("\"IN\"") && bodies[0].contains("hubspot_owner_assigneddate"));
+    assert!(bodies[1].contains("NOT_HAS_PROPERTY") && !bodies[1].contains("\"IN\""));
 }
 
 #[tokio::test]

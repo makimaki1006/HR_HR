@@ -668,6 +668,18 @@ impl FlowState {
         })
     }
 
+    /// 退職した担当者の ID (担当者の一覧で有効でない人。まだ一度も読めていなければ空)
+    pub async fn retired_owner_ids(&self) -> Vec<String> {
+        let inner = self.inner.lock().await;
+        let mut ids: Vec<String> = (inner.owners.iter())
+            .flat_map(|(_, o)| o.iter())
+            .filter(|(_, o)| !o.active)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     /// 今のパイプライン定義 (保存の前の検査に使う)
     pub async fn pipelines(&self) -> Option<Pipelines> {
         self.inner
@@ -1537,12 +1549,14 @@ impl FlowState {
                     .map(|(id, _)| id.clone())
                     .collect();
                 retired.sort();
-                // 担当が退職・空のときの宛先がある決まりは、その取引もまとめて数える (D193)
-                let orphans = rule
+                // 担当が退職・空のときの宛先がある決まりは、その取引もまとめて数える (D193)。
+                // 担当者の一覧をまだ一度も読めていない間は、だれが退職したか分からないので数えない (読めたらすぐ数える)
+                let has_orphans = rule
                     .rule
                     .assignee
                     .iter()
                     .any(|a| matches!(a, super::rules::Assignee::Instead(_)));
+                let orphans = has_orphans && !owners.is_empty();
                 let mut counts = inner.owner_counts.remove(&rule.rule.id).unwrap_or_default();
                 counts.retain(|id, _| active.contains(id) || (orphans && id == ORPHANS));
                 let orphan_key = ORPHANS.to_string();
@@ -1581,6 +1595,17 @@ impl FlowState {
                     rp.push(format!(
                         "「{}」: HubSpot を読めなかったので、数えられた分だけを出しています（前に数えた件数を含みます）",
                         rule.rule.label
+                    ));
+                }
+                if has_orphans && !counts.contains_key(ORPHANS) {
+                    rp.push(format!(
+                        "「{}」: 退職した人の名前のまま・担当が空の取引は{NOT_COUNTED}（{}）",
+                        rule.rule.label,
+                        if orphans {
+                            "これから数え、次の周回で出します"
+                        } else {
+                            "担当者の一覧を読めたら数えます"
+                        }
                     ));
                 }
                 let missing = active.iter().filter(|id| !counts.contains_key(*id)).count();

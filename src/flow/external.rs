@@ -231,7 +231,7 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
             Some(instead.to_string()),
             Some(INSTEAD_ROLE.to_string()),
             false,
-            AssigneeSource::Confirmed,
+            AssigneeSource::Instead,
         ),
         _ => {
             let fb = ctx.fallback_email.trim();
@@ -259,22 +259,17 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
         junction: JUNCTION.to_string(),
         junction_label: ctx.junction_label.to_string(),
         step_from: p.origin(),
-        action: format!(
-            "{}約束したことを期限までにする（中身は下書きの欄{recorded}{as_of}）",
-            if substitute {
-                format!(
-                    "{}{INSTEAD_ROLE}に出しています。",
-                    super::detect::INSTEAD_NOTE
-                )
-            } else {
-                String::new()
-            }
-        ),
+        // 担当が退職・空のため代わりに受けた行は、担当を付け直してもらうだけ (D194。約束の中身は見せない)
+        action: if substitute {
+            super::detect::INSTEAD_ACTION.to_string()
+        } else {
+            format!("約束したことを期限までにする（中身は下書きの欄{recorded}{as_of}）")
+        },
         assignee_email: email,
         assignee_name: name,
         assignee_missing: missing,
         assignee_source: source,
-        has_draft: super::drafts::has_draft(JUNCTION),
+        has_draft: !substitute && super::drafts::has_draft(JUNCTION),
         object_type: FlowObjectType::Deal,
         object_id: p.deal_id.clone(),
         title: p.deal_name.clone(),
@@ -284,14 +279,22 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
         count: None,
         carried_count: None,
         meeting_on: None,
-        // 「済み」は人が押す
-        can_mark_done: true,
+        // 「済み」は人が押す (代わりに受けた人は、担当を付け直すまで押さない。D194)
+        can_mark_done: !substitute,
         hubspot_url: crate::hubspot::deep_link::record_url(
             ctx.portal_id,
             crate::hubspot::RecordType::Deal,
             &p.deal_id,
         ),
-        app_url: Some(format!("/app/job-copy?deal={}", p.deal_id)),
+        app_url: Some(if substitute {
+            crate::hubspot::deep_link::record_url(
+                ctx.portal_id,
+                crate::hubspot::RecordType::Deal,
+                &p.deal_id,
+            )
+        } else {
+            format!("/app/job-copy?deal={}", p.deal_id)
+        }),
     })
 }
 
@@ -478,12 +481,16 @@ mod tests {
             Some("synthetic-manager@example.test")
         );
         assert!(!tasks[0].assignee_missing);
+        assert_eq!(
+            tasks[0].action,
+            "担当が退職・空です。HubSpot で担当を付け直してください"
+        );
+        assert_eq!(tasks[0].assignee_source, AssigneeSource::Instead);
+        assert!(!tasks[0].has_draft && !tasks[0].can_mark_done);
         assert!(
-            tasks[0]
-                .action
-                .starts_with("担当が退職・空のため、マネージャーに出しています。"),
-            "{}",
-            tasks[0].action
+            (tasks[0].app_url.as_deref()).is_some_and(|u| u.contains("hubspot.com")),
+            "{:?}",
+            tasks[0].app_url
         );
         // 担当がいれば、その人に出し、文はそのまま
         let mut p = row(Over::default());
@@ -494,6 +501,7 @@ mod tests {
             Some("synthetic@example.test")
         );
         assert!(!tasks[0].action.contains("担当が退職・空"));
+        assert!(tasks[0].can_mark_done);
     }
 
     #[test]

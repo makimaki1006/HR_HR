@@ -97,6 +97,7 @@ pub async fn read(
     portal_id: &str,
     now: DateTime<FixedOffset>,
     prev: Option<std::sync::Arc<Vec<super::detect::FlowRecord>>>,
+    retired: &[String],
 ) -> Result<FlowMembersResponse, String> {
     const NO_LIST: &str = "この行は、取引を 1 件ずつ並べられません";
     let (id, owner, carried) = parse_key(key).ok_or(NO_LIST)?;
@@ -117,6 +118,16 @@ pub async fn read(
         tracing::warn!(rule = %id, error_kind = e.error_kind(), "flow: 件数の行の取引を読めませんでした");
         "HubSpot を読めませんでした。少し待ってから、もう一度開いてください".to_string()
     };
+    // 退職した人の名前のまま・担当が空の取引の行 (D193) は、数えたときと同じ条件で両方を並べる
+    let orphans = owner == NO_OWNER
+        && (rule.rule.assignee.iter()).any(|a| matches!(a, super::rules::Assignee::Instead(_)));
+    if counted && orphans {
+        return search_orphans(
+            client, rule, pipelines, cfg, &cal, carried, portal_id, now, retired,
+        )
+        .await
+        .map_err(failed);
+    }
     if counted {
         return search(client, &one, pipelines, cfg, &cal, carried, portal_id, now)
             .await
@@ -193,6 +204,52 @@ pub async fn read(
             })
             .collect(),
     })
+}
+
+/// 退職した人の名前のまま (100 人ずつ) と、担当が空 (作成日から) の取引を、件数を数えたときと同じ条件で並べる (D193)
+#[allow(clippy::too_many_arguments)]
+async fn search_orphans(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    pipelines: &Pipelines,
+    cfg: &FlowConfig,
+    cal: &BusinessCalendar,
+    carried: bool,
+    portal_id: &str,
+    now: DateTime<FixedOffset>,
+    retired: &[String],
+) -> Result<FlowMembersResponse, crate::hubspot::HubSpotError> {
+    let Some(property) = rule.rule.aggregate_owner_property().map(str::to_string) else {
+        return Ok(FlowMembersResponse::default());
+    };
+    let mut parts: Vec<ResolvedRule> = Vec::new();
+    for chunk in retired.chunks(100) {
+        let mut one = rule.clone();
+        one.rule.aggregate = None;
+        one.rule
+            .conditions
+            .retain(|c| !matches!(c, Condition::NotEmpty { property: p } if *p == property));
+        one.rule.conditions.push(Condition::In {
+            property: property.clone(),
+            values: chunk.to_vec(),
+        });
+        parts.push(one);
+    }
+    // 担当が空の取引は、担当が付いたことが無いことがあるので、作成日から (件数と同じ)
+    if let Some(mut one) = per_deal(rule, NO_OWNER) {
+        one.rule.start_property = Some(rule.rule.object.created_property().to_string());
+        parts.push(one);
+    }
+    let mut out = FlowMembersResponse::default();
+    for one in &parts {
+        let r = search(client, one, pipelines, cfg, cal, carried, portal_id, now).await?;
+        out.total += r.total;
+        out.truncated |= r.truncated;
+        out.items.extend(r.items);
+    }
+    out.items.sort_by(|a, b| a.since.cmp(&b.since));
+    out.items.truncate(SHOWN);
+    Ok(out)
 }
 
 /// 担当ごとの件数の決まり (1 人で数千件ある) は、全部は読まずに先の [`SHOWN`] 件と total だけを読む
