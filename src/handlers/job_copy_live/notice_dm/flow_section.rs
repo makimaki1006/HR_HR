@@ -1524,7 +1524,7 @@ mod tests {
             ),
             "{line}"
         );
-        assert!(line.contains("view=weekly&owner=me|"), "{line}");
+        assert!(line.contains("view=weekly&amp;owner=me|"), "{line}");
         // 行が 1 つも無い (決まりを止めている・まだ読めていない) ときは全部出す
         let line = weekly_line(Some(&weekly), &me, |_, _| false).unwrap();
         assert!(
