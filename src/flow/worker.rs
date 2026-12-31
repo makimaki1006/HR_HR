@@ -126,6 +126,8 @@ struct RuleRecords {
     records: Arc<Vec<FlowRecord>>,
     truncated: bool,
     problems: Vec<String>,
+    /// 「再契約の先」の決まりで外した・確かめられなかった件数 (D150・D152)。確かめの続きで入れ替えるので、注意の文とは分けて持つ
+    winback: WinbackCounts,
 }
 
 /// HR_HR の中の計算から受け取った記録 (読めなければ、人に見せる理由)
@@ -340,6 +342,12 @@ impl FlowState {
 
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.read().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// 周回が覚えている、決まりの記録 (「再契約の先」の答えを含む)。周回の途中 (鍵を持っている間) は待たずに `None`
+    pub fn rule_records(&self, rule_id: &str) -> Option<Arc<Vec<FlowRecord>>> {
+        let inner = self.inner.try_lock().ok()?;
+        inner.records.get(rule_id).map(|r| r.records.clone())
     }
 
     /// 試験用: 今の一覧を差し込む
@@ -874,7 +882,41 @@ impl FlowState {
             // 同じ条件の検索は、この周回で 1 回だけ読む
             let mut shared =
                 read::SharedReads::new(due_now.iter().copied(), p, today, &cal, cfg.lookback_days);
-            for rule in due_now {
+            let due_ids: HashSet<&str> = due_now.iter().map(|r| r.rule.id.as_str()).collect();
+            for rule in rules.iter().filter(|r| reads_records(r)) {
+                if !due_ids.contains(rule.rule.id.as_str()) {
+                    // 架電禁止の会社でないかの確かめが残っている決まりは、検索を読み直さず、
+                    // 覚えている記録で続きを確かめる (D152。HubSpot の Search は増えない)
+                    let left = (inner.records.get(&rule.rule.id))
+                        .filter(|o| o.winback.pending + o.winback.unread > 0)
+                        .map(|o| o.records.clone());
+                    if let (true, Some(old)) = (
+                        rule.rule.conditions.contains(&Condition::WinbackClear),
+                        left,
+                    ) {
+                        let mut recs = (*old).clone();
+                        let mut s = ReadStats::default();
+                        let wb = apply_winback(
+                            client,
+                            rule,
+                            &mut recs,
+                            Some(old.as_slice()),
+                            now,
+                            today,
+                            &cal,
+                            &cfg.no_call_stages,
+                            WINBACK_CHECKS_PER_CYCLE,
+                            &mut s,
+                        )
+                        .await;
+                        if let Some(e) = inner.records.get_mut(&rule.rule.id) {
+                            e.records = Arc::new(recs);
+                            e.winback = wb;
+                        }
+                        stats.add(s);
+                    }
+                    continue;
+                }
                 let every = every_of(rule);
                 let mut s = ReadStats::default();
                 match read::read_rule_shared(
@@ -917,7 +959,6 @@ impl FlowState {
                         } else {
                             WinbackCounts::default()
                         };
-                        r.problems.extend(wb.lines(&rule.rule.label));
                         if unverified > 0 {
                             r.problems.push(format!(
                                 "「{}」: 同じ会社の取引を{NOT_VERIFIED}が {unverified} 件あります（やることには出していません。次の周回で確かめます）",
@@ -940,8 +981,9 @@ impl FlowState {
                             }
                             _ => now,
                         };
-                        // 確かめられなかった取引があれば、間隔の長い決まりでも次の周回で読み直す
-                        let at = if unverified > 0 || wb.pending > 0 || wb.unread > 0 {
+                        // 同じ会社の取引を確かめられなかった取引があれば、間隔の長い決まりでも次の周回で読み直す。
+                        // 架電禁止の確かめの残り (pending・unread) は、読み直さずに覚えている記録で続ける (D152)
+                        let at = if unverified > 0 {
                             now - chrono::Duration::from_std(every).unwrap_or_default()
                         } else {
                             at
@@ -953,6 +995,7 @@ impl FlowState {
                                 records: Arc::new(r.records),
                                 truncated: r.truncated,
                                 problems: r.problems,
+                                winback: wb,
                             },
                         );
                     }
@@ -1054,6 +1097,7 @@ impl FlowState {
                                 .into_iter()
                                 .map(|n| format!("「{}」: {n}", rule.rule.label))
                                 .collect(),
+                            winback: WinbackCounts::default(),
                         },
                     );
                 }
@@ -1298,6 +1342,7 @@ impl FlowState {
                         records: Arc::new(records),
                         truncated: false,
                         problems: rp,
+                        winback: WinbackCounts::default(),
                     },
                 );
             }
@@ -1472,6 +1517,7 @@ impl FlowState {
             tasks.extend(out.tasks);
             if let Some(r) = rec {
                 problems.extend(r.problems.iter().cloned());
+                problems.extend(r.winback.lines(&rule.rule.label));
                 if r.truncated {
                     problems.push(format!("「{}」: 件数が多く、{CUT_SHORT}", rule.rule.label));
                 }
@@ -1795,6 +1841,8 @@ pub(crate) struct WinbackCounts {
     pub blocked: usize,
     /// 契約が続いている会社
     pub contracted: usize,
+    /// 始まり (失注・解約) より後に、同じ会社の取引ができた会社
+    pub newer: usize,
     /// 同じ会社の取引を確かめられなかった
     pub unread: usize,
     /// 1 周の上限で、まだ確かめていない
@@ -1805,9 +1853,14 @@ impl WinbackCounts {
     /// やることの一覧に出す注意
     pub(crate) fn lines(&self, label: &str) -> Vec<String> {
         let mut out = Vec::new();
-        if self.blocked + self.contracted > 0 {
+        if self.blocked + self.contracted + self.newer > 0 {
+            let newer = if self.newer > 0 {
+                format!("、あとから同じ会社の取引ができた会社 {} 件", self.newer)
+            } else {
+                String::new()
+            };
             out.push(format!(
-                "「{label}」: 「再契約の先」の一覧と同じ決まりで、架電禁止・担当者ブロック・着信拒否の会社 {} 件と、契約が続いている会社 {} 件を出していません",
+                "「{label}」: 「再契約の先」の一覧と同じ決まりで、架電禁止・担当者ブロック・着信拒否の会社 {} 件と、契約が続いている会社 {} 件{newer}を出していません",
                 self.blocked, self.contracted
             ));
         }
@@ -1884,6 +1937,10 @@ pub(crate) async fn apply_winback(
         if start.date_naive() > today || newer {
             continue;
         }
+        // ほかの条件ですでに外れる取引 (始まりより後に架電したなど) は確かめない (D152)
+        if super::detect::fails_before_winback(rule, r, start, today, cal) {
+            continue;
+        }
         // その取引そのものに架電禁止が付いていれば、前の答えによらずすぐ外す
         if crate::flow::drafts::winback::blocked_reason(&as_hubspot(r).properties, no_call)
             .is_some()
@@ -1956,11 +2013,17 @@ pub(crate) async fn apply_winback(
             r.props.remove(WINBACK_NOTES);
             let v = match answer {
                 Some(WinbackVerdict::Show(notes)) => {
-                    // 取引の多い会社の注意は、行に別に添えている
+                    // 取引の多い会社の注意は、同じ会社の取引を読む決まり (J25 など) では行に別に添えている
+                    let separate = r.prop(super::detect::MANY_COMPANY_DEALS) == Some("yes")
+                        && rule
+                            .rule
+                            .conditions
+                            .iter()
+                            .any(Condition::uses_other_contracts);
                     let notes: Vec<&str> = notes
                         .iter()
                         .map(String::as_str)
-                        .filter(|n| *n != super::detect::MANY_COMPANY_DEALS_NOTE)
+                        .filter(|n| !separate || *n != super::detect::MANY_COMPANY_DEALS_NOTE)
                         .collect();
                     if !notes.is_empty() {
                         r.props.insert(WINBACK_NOTES.into(), notes.join("／"));
@@ -1988,6 +2051,7 @@ pub(crate) async fn apply_winback(
         match r.prop(WINBACK) {
             Some("blocked") => c.blocked += 1,
             Some("contracted") => c.contracted += 1,
+            Some("newer") => c.newer += 1,
             Some("unread") => c.unread += 1,
             Some("pending") => c.pending += 1,
             _ => {}

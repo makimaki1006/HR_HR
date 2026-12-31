@@ -65,6 +65,7 @@ export function Members({ task }: { task: FlowTask }) {
               番号 {item.id}
               {item.since !== "" && `・${formatDateJst(item.since, "—")} から`}
             </small>
+            {item.note !== "" && <small className="flow-members-note">かける前に確かめること: {item.note}</small>}
             <span className="flow-links">
               <OutLink
                 href={item.hubspot_url}
