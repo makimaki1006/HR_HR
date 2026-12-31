@@ -164,7 +164,7 @@ function Body({ data }: { data: ReminderAnswer }) {
         <ul>
           <li>MTG の予定は、担当の Zoom の予定、議事の「次回の予定」、メールからの推定の 3 つから取り、どれから取ったかを書いています。Zoom の予定は件名の会社名・案内メールの会議番号・過去の同じ会議番号で取引に当てています（夜の更新の結び付けと同じ決まり）。</li>
           <li>決まったことは、前の MTG の議事の「次回までの約束」と、その後の電話の要約の「次にやること」から出しています。メールは件名しか無いので、決まったことには入れず、件名だけを並べています。</li>
-          <li>「◆ 記録あり」は、決まった日から期限まで（期限が無ければ 2 週間）に、求人の変更・送ったメール・電話の記録が見つかったものです。止める約束、職種が違う求人の変更、相手が応募者・候補者の約束（記録は顧客とのもの）は手がかりにしません。中身が約束と合っているかは分からないので「済み」にはしていません。「○ 確かめてください」は記録から分からないものです。</li>
+          <li>「◆ 記録あり」は、決まった日から期限まで（期限が無ければ 2 週間）に、求人の変更・送ったメール・電話の記録が見つかったものです。止める約束、職種が違う求人の変更、相手が応募者・候補者の約束（記録は顧客とのもの）は手がかりにしません。中身が約束と合っているかは分からないので「済み」にはしていません。「○ 確かめてください」は記録から分からないものです。「やること」で済みにした弊社の約束は、下に畳んでいます。</li>
           <li>求人の変更は直近 7 日の分だけを見ています。応募の報告のメールは件名を出さず、数だけを書いています。</li>
           <li>議事・電話の要約・メールの件名・Zoom の予定の件名にある「〇〇さん・〇〇さま・〇〇様・〇〇氏・〇〇殿」の名前と、「応募者（〇〇）」のかっこの中、「候補者：〇〇」の名前は「（名前）」に伏せています（応募者の名前が入ることがあるため）。決まったことの中身（約束の文・発言の引用・電話の要約）、議事の「次回の予定」の原文、メールの件名は、その案件の担当と管理者だけに出し、ほかの人には件数などだけを出します。応募・面接・選考などの話をしている文では、敬称の無い姓名も伏せます。社員の姓名と、姓だけで呼んだ人はそのままです。</li>
           <li>「だれ」は、議事の記録か、電話の要約の文の中の言い方（「自社は」「顧客は」・社員の名前）で決めています。両方がする文は「両方」、決められないものは「分からない」です。</li>
@@ -179,6 +179,9 @@ function Body({ data }: { data: ReminderAnswer }) {
 }
 
 export function Card({ card }: { card: ReminderDealCard }) {
+  const done = card.items.filter((it) => it.state === "done");
+  const now = card.items.filter((it) => it.state !== "done" && !it.old);
+  const old = card.items.filter((it) => it.state !== "done" && it.old);
   return (
     <section className="rem-card" aria-label={card.company}>
       <div className="rem-when">
@@ -219,11 +222,17 @@ export function Card({ card }: { card: ReminderDealCard }) {
         前の MTG: {card.last_mtg ? day(card.last_mtg) : "記録なし"}。
         {card.minutes_date ? `決まったことは ${day(card.minutes_date)} の MTG の議事から。${card.minutes_note}` : card.minutes_note}
       </p>
-      <Items items={card.items.filter((it) => !it.old)} />
-      {card.items.some((it) => it.old) && (
-        <details className="rem-fold rem-old" open={!card.items.some((it) => !it.old)}>
-          <summary>古い宿題 {num(card.items.filter((it) => it.old).length)} 件（2 週間より前に決まったもの・期限から 1 週間以上過ぎたもの）</summary>
-          <Items items={card.items.filter((it) => it.old)} />
+      <Items items={now} />
+      {old.length > 0 && (
+        <details className="rem-fold rem-old" open={now.length === 0}>
+          <summary>古い宿題 {num(old.length)} 件（2 週間より前に決まったもの・期限から 1 週間以上過ぎたもの）</summary>
+          <Items items={old} />
+        </details>
+      )}
+      {done.length > 0 && (
+        <details className="rem-fold">
+          <summary>「やること」で済みにしたもの {num(done.length)} 件</summary>
+          <Items items={done} />
         </details>
       )}
       {card.unsummarized_count > 0 && (
@@ -321,7 +330,9 @@ function Row({ item, repeat }: { item: ReminderItem; repeat: boolean }) {
         {item.overdue && <span className="rem-tag rem-tag-over">▲ 期限を過ぎています</span>}
       </td>
       <td>
-        {item.state === "recorded" ? (
+        {item.state === "done" ? (
+          <span>✓ 済み<small>「やること」で済みにしました</small></span>
+        ) : item.state === "recorded" ? (
           <span className="rem-state-rec">◆ 記録あり<small>{item.evidence}。中身は確かめてください</small></span>
         ) : (
           <span className="rem-state-check">
