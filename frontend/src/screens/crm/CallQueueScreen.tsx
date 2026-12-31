@@ -1,6 +1,7 @@
 import { CrmModeSwitch } from './CrmModeSwitch';
 import { FailedWritesBadge } from './FailedWritesBadge';
 import { WINBACK_RESULT_NOTE, WINBACK_UNREAD_EMPTY, winbackExcludedNotes, winbackFetch, winbackNote } from './winbackList';
+import { RECALL_EMPTY, RECALL_RECENT_DAYS, RECALL_SECTION_LABELS, recallFetch, recallHeadAt, recallNote, recallNotes, recallOld, recallSummaryOf, recallUrl } from './recallList';
 import './applicants.css';
 import { QueueToolbar } from './QueueToolbar';
 import { QueuePipelinePicker } from './QueuePipelinePicker';
@@ -18,7 +19,7 @@ import { leavesQueue } from './queueDrop';
 import { conditionLabel, parsePropertySort, PROPERTY_SORT_NOTE } from './queuePropertyFilter';
 import { EMAIL_SAVED } from './emailApi';
 import type { SavedEmailNotice } from './emailApi';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 import type { CallQueueItem } from '../../generated/CallQueueItem';
 import type { CallQueuePartial } from '../../generated/CallQueuePartial';
 import type { WorkspaceResponse } from '../../generated/WorkspaceResponse';
@@ -294,6 +295,10 @@ const QueueRow = memo(function QueueRow({ item, ownerName, selected, focusable, 
         解約 <span className="cq-row-extra-v">{ymd(item.winback.churned_on) ?? '日付なし'}</span>
         {item.winback.called_on && <> <span className="cq-sep" aria-hidden="true">·</span> 解約後の電話 <span className="cq-row-extra-v">{ymd(item.winback.called_on)}</span></>}</span>}
       {item.winback?.notices.map(n => <span key={n} className="cq-row-notice">⚠ {n}</span>)}
+      {item.recall && <span className="cq-row-extra" data-testid="queue-row-recall">
+        再架電 <span className="cq-row-extra-v">{ymd(item.recall.recall_on) ?? '日付なし'}{item.recall.recall_time && ` ${item.recall.recall_time}時`}</span>
+        {item.recall.called_on && <> <span className="cq-sep" aria-hidden="true">·</span> 再架電日のあとの電話 <span className="cq-row-extra-v">{ymd(item.recall.called_on)}</span></>}</span>}
+      {item.recall?.notices.map(n => <span key={n} className="cq-row-notice">⚠ {n}</span>)}
       {extra.length > 0 && <span className="cq-row-extra" title={extraLine(extra)} data-testid="queue-row-extra">
         {extra.map((x, i) => <span key={x.label}>{i > 0 && <span className="cq-sep" aria-hidden="true"> · </span>}{x.label} <span className="cq-row-extra-v">{x.text}</span></span>)}
       </span>}
@@ -304,9 +309,11 @@ const QueueRow = memo(function QueueRow({ item, ownerName, selected, focusable, 
 const EMPTY_IDS: ReadonlySet<string> = new Set();
 const REOPEN_PANEL_KEY = 'hrhr.crm.reopenAdvancedPanel';
 
-export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadataFetcher, userFetcher, pipelinesFetcher, catalogFetcher, writeApi, writePollMs, zoomOptions, initialSearch, now, winback = false }: {
+export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadataFetcher, userFetcher, pipelinesFetcher, catalogFetcher, writeApi, writePollMs, zoomOptions, initialSearch, now, winback = false, recall = false }: {
   /** 「再契約の先」の一覧 (絞り込みなし。ステージ・担当は変えない) */
   winback?: boolean;
+  /** 「再架電日が来た」の並び (担当だけ選べる。架電結果は入れられる) */
+  recall?: boolean;
   fetcher?: QueueFetch; ownersFetcher?: OwnersFetch; detailFetcher?: DetailFetch; metadataFetcher?: MetadataFetch; userFetcher?: UserFetch;
   pipelinesFetcher?: PipelinesFetch; catalogFetcher?: CatalogFetch;
   /** 項目の書き換え (省略すると、実データは /api/crm、架空サンプルはメモリの中だけ) */
@@ -315,8 +322,10 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
 }) {
   const search = initialSearch ?? window.location.search;
   const fromFlow = cameFromFlow(search);
-  const [mode, setMode] = useState<QueueMode>(() => winback ? 'live' : parseMode(search));
-  const [filters, setFilters] = useState<QueueFilters>(() => winback ? DEFAULT_FILTERS : parseFilters(search));
+  const [mode, setMode] = useState<QueueMode>(() => winback || recall ? 'live' : parseMode(search));
+  const [filters, setFilters] = useState<QueueFilters>(() => winback ? DEFAULT_FILTERS : recall ? { ...DEFAULT_FILTERS, owner: parseFilters(search).owner } : parseFilters(search));
+  const [recallOlder] = useState(() => recallOld(search));
+  const recallFetcher = useMemo(() => recall ? recallFetch(recallOlder) : undefined, [recall, recallOlder]);
   const [breakdownOpen, setBreakdownOpen] = useState(false);
   const [initialQueue] = useState(() => queueQuery(search));
   const [initialQueueKey] = useState(() => filtersKey(filters));
@@ -364,7 +373,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   const [nowFn] = useState(() => now ?? Date.now);
   const [today, setToday] = useState(() => todayJst(nowFn()));
   // 「次回日が来たものだけ」は今日で決まるので、日付が変わったら一覧も取り直す
-  const { state: rawState, loadMore, reload } = useCallQueue(filters, mode, fetcher ?? (winback ? winbackFetch : undefined), filters.due === 'today' || groupsOf(filters).some(g => g.some(c => ['TODAY', 'BEFORE_TODAY', 'THIS_MONTH', 'LAST_N_DAYS', 'NEXT_N_DAYS'].includes(c.operator))) ? today : '');
+  const { state: rawState, loadMore, reload } = useCallQueue(filters, mode, fetcher ?? (winback ? winbackFetch : recallFetcher), filters.due === 'today' || groupsOf(filters).some(g => g.some(c => ['TODAY', 'BEFORE_TODAY', 'THIS_MONTH', 'LAST_N_DAYS', 'NEXT_N_DAYS'].includes(c.operator))) ? today : '');
   // 「やること」はつながりやすさ順で開く。その順がまだ使えない (点を作っていない・使える人でない) ときは、エラーで止めず今の順で出す
   if (fromFlow && filters.sort === RANK_SORT.value && (rawState.errorKind === 'score_not_ready' || rawState.errorKind === 'score_sort_not_allowed')) setFilters({ ...filters, sort: 'default' });
   // 選んだ案件。モードを切り替えたら選び直す (実データの ID と架空の ID を取り違えない)
@@ -621,9 +630,9 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   // 「やることへ戻る」の印も残す (読み込み直しても戻れる)
   const linkedOpen = linked !== null && selectedId === linked.id ? `deal=${linked.id}` : '';
   useEffect(() => {
-    if (initialSearch !== undefined || winback) return;
+    if (initialSearch !== undefined || winback || recall) return;
     try { window.history.replaceState(null, '', viewSearch([currentQuery, linkedOpen, fromFlow ? 'back=flow' : ''].filter(Boolean).join('&'), selectedViewId(search), mode === 'fixture') || window.location.pathname); } catch { /* URL を書けない環境では何もしない */ }
-  }, [currentQuery, linkedOpen, fromFlow, search, mode, initialSearch, winback]);
+  }, [currentQuery, linkedOpen, fromFlow, search, mode, initialSearch, winback, recall]);
 
   // 「条件をクリア」はパイプラインを残す (選んだパイプラインの中で条件だけ戻す)
   const hasConditions = useMemo(() => filtersKey(filters) !== filtersKey({ ...DEFAULT_FILTERS, pipeline: filters.pipeline }), [filters]);
@@ -645,7 +654,8 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   const meTeams = owners.state.phase === 'ready' ? owners.state.owners.find(o => o.id === meOwnerId)?.teams ?? null : null;
   const ownerChoices = useMemo<OwnerChoices>(() => ({ state: owners.state, meId: meOwnerId, reload: owners.reload }), [owners.state, owners.reload, meOwnerId]);
   const needsOwnerPick = state.phase === 'error' && state.errorKind === 'owner_not_resolved';
-  const notes = [...partialNotes(state.partial), ...winbackExcludedNotes(state.partial)];
+  const recallSummary = recallSummaryOf(state.partial);
+  const notes = [...partialNotes(state.partial), ...winbackExcludedNotes(state.partial), ...recallNotes(recallSummary)];
   const total = state.total;
   // 一覧を下端近くまでスクロールしたら続きを自動で読む (読み込み中・失敗中・続きなしは読まない)
   const listScrollRef = useRef<HTMLDivElement | null>(null);
@@ -805,7 +815,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   useEffect(() => { itemsRef.current = rawState.items; });
   function onWrittenDeal(req: SaveRequest) {
     const item = itemsRef.current.find(i => i.deal_id === req.dealId);
-    if (!item || winback) return;
+    if (!item || winback || recall) return;
     const props: Record<string, string | null> = {};
     for (const ch of req.changes) if (ch.object === 'deal') props[ch.name] = ch.value;
     const left = leavesQueue({ props, stage: req.stage ? { pipeline_id: req.stage.pipeline_id, stage_id: req.stage.stage_id } : undefined }, {
@@ -905,7 +915,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
             {state.phase === 'ready' && <p className="cq-count" role="status" data-testid="queue-count"
               title={total !== null ? [(filters.target==='all'?'条件に合うすべての取引の件数です。':QUEUE_TOTAL_NOTE), `(${filters.target==='all'?'条件に合う取引の総数':QUEUE_TOTAL_NOTE_SHORT})`].join(' ') : undefined}>{queueCountText(total, state.items.length, droppedCount)}
               {total !== null && <span className="cq-info" data-glyph="ⓘ" aria-hidden="true" />}</p>}
-            {state.phase === 'ready' && mode === 'live' && !winback && <button type="button" className="cq-btn cq-breakdown-btn" data-testid="open-stage-breakdown"
+            {state.phase === 'ready' && mode === 'live' && !winback && !recall && <button type="button" className="cq-btn cq-breakdown-btn" data-testid="open-stage-breakdown"
               title="いまの条件に合う取引が、どのステージに何件いるか（未済の残りと日ごとの推移）" onClick={() => { setBreakdownOpen(true); }}>ステージの内訳</button>}
             {breakdownOpen && <StageBreakdownDialog filters={filters} onClose={() => { setBreakdownOpen(false); }} />}
             {state.phase === 'ready' && notes.length > 0 && <details className="cq-notes-mini" role="status" data-testid="queue-notes"><summary title="一部の情報が欠けています" aria-label={`一部の情報が欠けています(${String(notes.length)} 項目)`}><span aria-hidden="true">⚠{notes.length}</span></summary>
@@ -932,12 +942,13 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
                   : hasConditions ? <><strong>条件に一致する架電先がありません</strong><p>条件を変えるか、クリアしてください。</p>
                     <button type="button" onClick={clearAll}>条件をクリア</button></>
                     : (state.partial?.winback?.unread ?? 0) > 0 ? <><strong>{WINBACK_UNREAD_EMPTY}</strong> <button type="button" className="cq-btn" onClick={reload}>読み直す</button></>
-                    : <><strong>{winback ? '再契約の先はありません' : 'いま架電キューに出ている架電先はありません'}</strong></>}</div>}
+                    : <><strong>{winback ? '再契約の先はありません' : recall ? RECALL_EMPTY : 'いま架電キューに出ている架電先はありません'}</strong></>}</div>}
               {state.items.length > 0 && <ul className="cq-list" aria-label="架電キュー" ref={listRef} onKeyDown={onListKey}>
-                {state.items.map((item, i) => <QueueRow key={item.deal_id} item={item}
+                {state.items.map((item, i) => { const head = recall ? recallHeadAt(state.items, i) : null; return <Fragment key={item.deal_id}>{head !== null
+                  && <li className="cq-section-head" data-testid="recall-section">{RECALL_SECTION_LABELS[head]}</li>}<QueueRow item={item}
                   selected={item.deal_id === selectedId} focusable={anyFocusable ? item.deal_id === selectedId : i === 0}
                   recorded={isRecorded(item.deal_id)} leaving={item.deal_id === leavingId} unsaved={persistFailed} stopLabel={stopLabel}
-                  onSelect={selectByClick} onHoverStart={hoverStart} onHoverEnd={hoverEnd} catalogIndex={catalog.state.phase === 'ready' ? catalog.state.index : null} ownerName={item.owner_id ? ownerNames.get(item.owner_id) : undefined} />)}</ul>}
+                  onSelect={selectByClick} onHoverStart={hoverStart} onHoverEnd={hoverEnd} catalogIndex={catalog.state.phase === 'ready' ? catalog.state.index : null} ownerName={item.owner_id ? ownerNames.get(item.owner_id) : undefined} /></Fragment>; })}</ul>}
               {/* 続きの自動読み込みの目印 (下端の手前に入ったら読む) */}
               {state.nextCursor && <div ref={sentinelRef} className="cq-load-sentinel" aria-hidden="true" data-testid="queue-load-sentinel" />}
               {state.loadingMore && <p role="status" className="cq-more-status">読み込み中…</p>}
@@ -993,7 +1004,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
     </div>,
   };
 
-  return <OwnerChoicesProvider value={ownerChoices}><div className="crm-app cq-app"><CrmModeSwitch winback={winback} showWinback={canRank} /><FailedWritesBadge fixture={mode === 'fixture'} />
+  return <OwnerChoicesProvider value={ownerChoices}><div className="crm-app cq-app"><CrmModeSwitch winback={winback} recall={recall} showWinback={canRank} /><FailedWritesBadge fixture={mode === 'fixture'} />
     {writeBindings.conflict !== null && <ConflictDialog view={writeBindings.conflict} />}
     {/* 画面全体の読み上げ欄 (記録した・記録できない理由)。常に置いておき、中身だけ変える */}
     <p className="cq-sr-only" role="status" data-testid="screen-announcement">{announcement.text}{announcement.n % 2 === 1 ? '\u00a0' : ''}</p>
@@ -1003,7 +1014,16 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
         title={inCall ? undefined : '実際の HubSpot のデータに戻します'}>実データに戻す</button>
     </div>}
 
-    {winback ? <p className="cq-layout-note" data-testid="winback-note">{winbackNote(state.partial?.winback?.days ?? null)}</p> : <QueueToolbar summary={toolbarSummary} keepOpen={panelOpen || sortOpen} onClose={closeToolbar}>
+    {winback ? <p className="cq-layout-note" data-testid="winback-note">{winbackNote(state.partial?.winback?.days ?? null)}</p>
+      : recall ? <div className="cq-layout-note cq-recall-bar" data-testid="recall-note">
+        <span className="cq-field"><span className="cq-field-label">担当</span>
+          <OwnerFilter owner={filters.owner} effective={effectiveOwner} needsPick={needsOwnerPick}
+            onChange={owner => { update({ owner }); }} owners={owners.state} onReload={owners.reload} /></span>
+        <p>{recallNote(recallOlder)}{' '}
+          {recallOlder ? <a href={recallUrl(false, filters.owner)}>{RECALL_RECENT_DAYS} 日以内に戻す</a>
+            : recallSummary?.older != null && recallSummary.older > 0 && <a href={recallUrl(true, filters.owner)} data-testid="recall-older">{RECALL_RECENT_DAYS} 日より前の再架電日（{recallSummary.older.toLocaleString('ja-JP')} 件。かけた分を含む）を見る</a>}</p>
+      </div>
+      : <QueueToolbar summary={toolbarSummary} keepOpen={panelOpen || sortOpen} onClose={closeToolbar}>
     <form ref={filterBarRef} className="cq-filters" aria-label="絞り込みと並び替え" onSubmit={e => { e.preventDefault(); update({ q: qDraft }); }}>
       <div className="cq-bar cq-fields cq-fields-scope">
         <div className="cq-field"><span className="cq-field-label">パイプライン</span>

@@ -351,7 +351,23 @@ async fn hs_assoc(
             Some(json!({"from": {"id": id}, "to": to_list}))
         })
         .collect();
-    Json(json!({"status": "COMPLETE", "results": results})).into_response()
+    // 関連の無い ID は、本物と同じく「関連なし」の印を返す
+    let none: Vec<Value> = body["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .filter(|id| {
+            s.assocs
+                .get(&(from.clone(), to.clone(), id.to_string()))
+                .is_none_or(Vec::is_empty)
+        })
+        .map(|id| json!({"subCategory": "crm.associations.NO_ASSOCIATIONS_FOUND", "context": {"fromObjectId": [id]}}))
+        .collect();
+    if none.is_empty() {
+        return Json(json!({"status": "COMPLETE", "results": results})).into_response();
+    }
+    Json(json!({"status": "COMPLETE", "results": results, "errors": none})).into_response()
 }
 
 async fn hs_owners(State(st): State<Shared<FakeHs>>, RawQuery(q): RawQuery) -> Response {
@@ -4449,4 +4465,195 @@ async fn 再契約の先は架電禁止と新しい取引のある会社を外�
         assert_eq!(g["filters"][1]["value"], until.to_string(), "{g}");
         assert_eq!(g["filters"].as_array().unwrap().len(), 5);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 「再架電日が来た」の並び (`recall_queue.rs`、D195・D200・D201)
+// ---------------------------------------------------------------------------
+
+/// 再架電日 (今日は 2026-10-05) が来たアポ前の取引を、まだかけていない分・かけた分に分けて出す。
+/// かけたかは、取引の架電日と、コンタクトの発信の通話 (通話が無ければコンタクトの最終コンタクト) で見る
+#[tokio::test(flavor = "multi_thread")]
+async fn 再架電日が来た取引をまだかけていない分とかけた分に分ける() {
+    let recall = |id: &str| {
+        Deal::new(id, "presentationscheduled")
+            .p("pipeline", "default")
+            .p("risuto_saikadennbi", "2026-10-03")
+            // アポ前に残る BPO の次回架電日は見ない
+            .p("bpo_13", "2026-12-01")
+    };
+    let page = Page::new(vec![
+        recall("1"),
+        recall("2").p("risuto_kadennbi", "2026-10-04"),
+        recall("3"),
+        recall("4"),
+        recall("5"),
+        recall("6").p("forbidden_destination_of_call", "x"),
+        recall("7"),
+    ]);
+    let mut f = FakeHs::new().pages(vec![page.clone(), page]);
+    f.count_total = Some(4);
+    for n in 1..=7u64 {
+        f.link(&n.to_string(), "contacts", &[(700 + n, None)]);
+        f.contact(&format!("70{n}"), &[("lastname", "架空")]);
+    }
+    let after = "2026-10-04T01:00:00Z";
+    // 3: 再架電日のあとに発信した通話がある
+    f.contact(
+        "703",
+        &[("lastname", "架空"), ("notes_last_contacted", after)],
+    );
+    f.assocs.insert(
+        ("contacts".into(), "calls".into(), "703".into()),
+        vec![(903, None)],
+    );
+    f.put(
+        "calls",
+        "903",
+        &[("hs_timestamp", after), ("hs_call_direction", "OUTBOUND")],
+    );
+    // 4: 再架電日のあとは着信だけ (かけていない)
+    f.contact(
+        "704",
+        &[("lastname", "架空"), ("notes_last_contacted", after)],
+    );
+    f.assocs.insert(
+        ("contacts".into(), "calls".into(), "704".into()),
+        vec![(904, None)],
+    );
+    f.put(
+        "calls",
+        "904",
+        &[("hs_timestamp", after), ("hs_call_direction", "INBOUND")],
+    );
+    // 5: 通話の記録は無いが、コンタクトの最終コンタクトが再架電日のあと
+    f.contact(
+        "705",
+        &[("lastname", "架空"), ("notes_last_contacted", after)],
+    );
+    // 7: 最終コンタクトが再架電日より前 (通話を読まない)
+    f.contact(
+        "707",
+        &[
+            ("lastname", "架空"),
+            ("notes_last_contacted", "2026-09-20T01:00:00Z"),
+        ],
+    );
+    let e = env(f).await;
+    let (s, v) = e.admin_get("/recall").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ids = |v: &Value| -> Vec<(String, String)> {
+        (v["items"].as_array().unwrap().iter())
+            .map(|i| {
+                (
+                    i["deal_id"].as_str().unwrap().to_string(),
+                    i["recall"]["status"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let no = |id: &str| (id.to_string(), "not_called".to_string());
+    assert_eq!(ids(&v), [no("1"), no("4"), no("7")]);
+    assert_eq!(
+        v["partial"]["recall"],
+        json!({"called": 3, "unverified": 0, "no_phone": 0, "stopped": 1, "older": 4})
+    );
+    assert_eq!(v["items"][0]["recall"]["recall_on"], "2026-10-03");
+    // 架電禁止先の印は検索でも外す (担当の条件が無いときは 6 つに収まる)
+    let body = &e.searches()[0];
+    let g = &groups(body)[0];
+    for p in ["bpo_3", "bpo_4", "forbidden_destination_of_call"] {
+        assert_eq!(flt(g, p).unwrap()["operator"], "NOT_HAS_PROPERTY", "{p}");
+    }
+    assert_eq!(flt(g, "risuto_saikadennbi").is_some(), true);
+    assert!(flt(g, "bpo_13").is_none());
+    // 最終コンタクトが再架電日より前のコンタクトの通話は読まない
+    let assoc: Vec<String> = (e.hs.lock().unwrap().log.iter())
+        .filter(|(c, _)| c.contains("/contacts/calls/"))
+        .map(|(_, b)| b.clone())
+        .collect();
+    assert_eq!(assoc.len(), 1);
+    assert!(
+        !assoc[0].contains("707") && assoc[0].contains("703"),
+        "{assoc:?}"
+    );
+    // まだかけていない分を出し終えたので、次は先頭から、かけた分を読む
+    assert_eq!(v["next_mark"], "called");
+    assert_eq!(v["next_after"], 0);
+    // 2 回目は、かけた分だけ
+    let (s, v) = e.admin_get("/recall?after=0&mark=called").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let called = |id: &str| (id.to_string(), "called".to_string());
+    assert_eq!(ids(&v), [called("2"), called("3"), called("5")]);
+    assert_eq!(v["items"][1]["recall"]["called_on"], "2026-10-04");
+    assert!(v["next_mark"].is_null());
+    // 本人の分 (BPO の人は自分の担当だけ)
+    let (s, v) = e.bpo_get("/recall").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["owner"], BPO_OWNER_ID);
+    let last = e.searches().last().cloned().unwrap();
+    assert_eq!(
+        flt(&groups(&last)[0], "hubspot_owner_id").unwrap()["value"],
+        BPO_OWNER_ID
+    );
+    let (s, _) = e.admin_get("/recall?mark=x").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+/// 通話を読めなかったときは、確かめる必要のあった取引だけ「かけたかを確かめられていません」と添えて出す
+#[tokio::test(flavor = "multi_thread")]
+async fn 再架電日の並びは通話を読めなければ確かめられていないと出す() {
+    let recall = |id: &str| {
+        Deal::new(id, "presentationscheduled")
+            .p("pipeline", "default")
+            .p("risuto_saikadennbi", "2026-10-03")
+    };
+    let mut f = FakeHs::new().page(Page::new(vec![recall("1"), recall("2")]));
+    f.link("1", "contacts", &[(701, None)]);
+    f.link("2", "contacts", &[(702, None)]);
+    f.contact("701", &[("lastname", "架空")]);
+    f.contact(
+        "702",
+        &[
+            ("lastname", "架空"),
+            ("notes_last_contacted", "2026-10-04T01:00:00Z"),
+        ],
+    );
+    f.assocs.insert(
+        ("contacts".into(), "calls".into(), "702".into()),
+        vec![(902, None)],
+    );
+    f.batch_fail.insert("calls".into(), 500);
+    let e = env(f).await;
+    let (s, v) = e.admin_get("/recall").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let rows: Vec<(&str, &str)> = (v["items"].as_array().unwrap().iter())
+        .map(|i| {
+            (
+                i["deal_id"].as_str().unwrap(),
+                i["recall"]["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(rows, [("1", "not_called"), ("2", "unverified")]);
+    assert_eq!(
+        v["items"][1]["recall"]["notices"],
+        json!(["かけたかを確かめられていません"])
+    );
+    assert_eq!(v["partial"]["failed"], json!(["calls"]));
+}
+
+/// D201: 架電禁止先の印が付いた取引は、架電一覧にも出さない (検索で外せないときも読んだ後に外す)
+#[tokio::test(flavor = "multi_thread")]
+async fn 架電禁止先の印が付いた取引は架電一覧に出さない() {
+    let d1 = Deal::new("1", UNPROCESSED);
+    let d2 = Deal::new("2", UNPROCESSED).p("forbidden_destination_of_call", "x");
+    let e = env(FakeHs::new().page(Page::new(vec![d1, d2]))).await;
+    let (s, v) = e.admin_get("").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ids: Vec<&str> = (v["items"].as_array().unwrap().iter())
+        .map(|i| i["deal_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["1"]);
+    assert_eq!(v["partial"]["excluded"]["stop_reason"], 1);
 }
