@@ -1046,6 +1046,7 @@ fn deal_card(
         applicant_mails: 0,
         unsummarized_calls: vec![],
         unsummarized_count: 0,
+        indeed: None,
     }
 }
 fn drop_item(id: &str, company: &str) -> ProactiveItem {

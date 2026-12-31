@@ -61,6 +61,7 @@ export const draftViews: Record<string, View> = {
   // 5-2 架電の順
 
   // 5-3 商談の下調べ
+  meeting_prep: view(() => import("./IndeedImport")),
 
   // 5-4 1on1 の材料
 
