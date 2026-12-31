@@ -3,9 +3,9 @@
 //! - `GET /api/flow/tasks?owner=me|all|<担当者ID>&junction=<J..>`: 今の「やること」(テスターと管理者だけ)
 //!   全員分・ほかの人の分は管理者だけ。管理者でなければ、だれを指しても自分の分だけを返す
 //! - `GET /api/flow/tasks/{key}/members`: 件数だけの行に入っている取引 (その行の担当と管理者だけ)
-//! - `POST /api/flow/tasks/{key}/done`: 「済み」(CSRF・`X-Requested-With`。暦の決まりと、決まりで許した行だけ)
-//! - `GET /api/flow/done`: 自分が最近「済み」にしたもの
-//! - `POST /api/flow/tasks/{key}/undo`: 自分の「済み」を戻す (CSRF・`X-Requested-With`)。だれが・いつ戻したかは印と同じ表に残す
+//! - `POST /api/flow/tasks/{key}/done`: 「済み」(その行の担当と管理者だけ。CSRF・`X-Requested-With`。暦の決まりと、決まりで許した行だけ)
+//! - `GET /api/flow/done`: 自分が最近「済み」にしたものと、自分が担当の行をほかの人が「済み」にしたもの
+//! - `POST /api/flow/tasks/{key}/undo`: 「済み」を戻す (済みにした本人と、その行の担当だけ。CSRF・`X-Requested-With`)。だれが・いつ戻したかは印と同じ表に残す
 //! - `GET /api/flow/rules`・`PUT /api/flow/rules`: 決まりの表と役割の対応 (管理者だけ。保存の前に形とステージ名を確かめる)
 //! - `GET /api/flow/watch`: 土台の止まりの見張りの表 (管理者だけ。2-14)
 //! - `POST /api/flow/heartbeat`: GAS の心拍 (鍵つき。ログインの外。2-14)
@@ -27,7 +27,8 @@ use super::detect::{jst, BusinessCalendar};
 use super::read::search_limit_problems;
 use super::rules::{resolve, split_role_key, Assignee, FlowConfig, Pipelines, ResolvedRule};
 use super::worker::{
-    recent_marks, save_mark, save_settings, unconfirmed_units, undo_mark, FlowState, Undo,
+    recent_marks, save_mark, save_settings, unconfirmed_units, undo_mark, FlowState, Mark,
+    Snapshot, Undo,
 };
 use super::{FlowDoneItem, FlowDoneList, FlowTask};
 use crate::crm::rbac::{self, CrmAccess};
@@ -201,6 +202,7 @@ async fn tasks(
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
+/// その行の担当か (担当が決まらず代わりの宛先に出した行は、その宛先の人)
 fn is_mine(t: &FlowTask, email: &str) -> bool {
     t.assignee_email
         .as_deref()
@@ -353,7 +355,10 @@ async fn done(
         );
     }
     let snap = ctx.flow.snapshot();
-    let Some(task) = snap.tasks.iter().find(|t| t.key == key) else {
+    // ほかの人の行は、あることも知らせない
+    let Some(task) =
+        (snap.tasks.iter()).find(|t| t.key == key && (w.admin || is_mine(t, &w.email)))
+    else {
         return err(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -395,7 +400,8 @@ async fn done(
 const DONE_DAYS: u32 = 30;
 const DONE_MAX: usize = 50;
 
-/// `GET /api/flow/done`: 自分が最近「済み」にしたもの。ほかの人の分は、管理者にも出さない
+/// `GET /api/flow/done`: 自分が最近「済み」にしたものと、自分が担当の行をほかの人が「済み」にしたもの。
+/// どちらでもない分は、管理者にも出さない
 async fn done_list(
     State(state): State<Arc<AppState>>,
     Extension(ctx): Extension<Arc<Ctx>>,
@@ -416,8 +422,14 @@ async fn done_list(
         return failed();
     };
     let since = chrono::Utc::now() - chrono::Duration::days(DONE_DAYS.into());
+    let snap = ctx.flow.snapshot();
+    let mine: Vec<String> = (snap.tasks.iter())
+        .filter(|t| is_mine(t, &w.email) && ctx.flow.is_done(&t.key))
+        .map(|t| t.key.clone())
+        .collect();
+    let by = w.email.clone();
     let read =
-        tokio::task::spawn_blocking(move || recent_marks(&audit, &w.email, since, DONE_MAX + 1))
+        tokio::task::spawn_blocking(move || recent_marks(&audit, &by, &mine, since, DONE_MAX + 1))
             .await;
     let Ok(Ok(mut marks)) = read else {
         return failed();
@@ -425,25 +437,41 @@ async fn done_list(
     let more = marks.len() > DONE_MAX;
     marks.truncate(DONE_MAX);
     let cfg = FlowState::effective(&ctx.flow.settings(state.audit.as_ref()).await);
-    let snap = ctx.flow.snapshot();
     let items = marks
         .into_iter()
-        .map(|(key, at)| done_item(&cfg, &snap.tasks, key, at))
+        .map(|m| done_item(&cfg, &snap, m, &w.email))
         .collect();
     let body = FlowDoneList {
         days: DONE_DAYS,
         items,
         more,
+        others_unread: ctx.flow.enabled && snap.as_of.is_none(),
     };
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
 /// 済みの 1 件。今の一覧の対象に無いものは、番号から分かることだけを書く
-fn done_item(cfg: &FlowConfig, tasks: &[FlowTask], key: String, marked_at: String) -> FlowDoneItem {
-    if let Some(t) = tasks.iter().find(|t| t.key == key) {
+fn done_item(cfg: &FlowConfig, snap: &Snapshot, mark: Mark, viewer: &str) -> FlowDoneItem {
+    let Mark { key, by, at } = mark;
+    let marked_by = if by.eq_ignore_ascii_case(viewer) {
+        String::new()
+    } else {
+        let owner = (snap.owners.iter())
+            .flat_map(|(_, o)| o.values())
+            .find(|o| o.email.eq_ignore_ascii_case(&by) && !o.name.is_empty());
+        owner.map(|o| o.name.clone()).unwrap_or(by)
+    };
+    if let Some(t) = snap.tasks.iter().find(|t| t.key == key) {
+        let assignee = if is_mine(t, viewer) {
+            None
+        } else {
+            t.assignee_name.clone().or_else(|| t.assignee_email.clone())
+        };
         return FlowDoneItem {
             key,
-            marked_at,
+            marked_at: at,
+            marked_by,
+            assignee: assignee.unwrap_or_default(),
             junction_label: t.junction_label.clone(),
             action: t.action.clone(),
             title: t.title.clone(),
@@ -478,7 +506,8 @@ fn done_item(cfg: &FlowConfig, tasks: &[FlowTask], key: String, marked_at: Strin
     };
     FlowDoneItem {
         key,
-        marked_at,
+        marked_at: at,
+        marked_by,
         junction_label: label,
         title,
         hubspot_url,
@@ -486,7 +515,7 @@ fn done_item(cfg: &FlowConfig, tasks: &[FlowTask], key: String, marked_at: Strin
     }
 }
 
-/// `POST /api/flow/tasks/{key}/undo`: 自分の「済み」を戻す。HubSpot には書かない
+/// `POST /api/flow/tasks/{key}/undo`: 「済み」を戻す (済みにした本人と、その行の担当だけ)。HubSpot には書かない
 async fn undo(
     State(state): State<Arc<AppState>>,
     Extension(ctx): Extension<Arc<Ctx>>,
@@ -520,8 +549,9 @@ async fn undo(
             "いまは「済み」を戻せません。少し待ってからもう一度押してください",
         );
     };
+    let mine = (ctx.flow.snapshot().tasks.iter()).any(|t| t.key == key && is_mine(t, &w.email));
     let (k, by) = (key.clone(), w.email.clone());
-    match tokio::task::spawn_blocking(move || undo_mark(&audit, &k, &by)).await {
+    match tokio::task::spawn_blocking(move || undo_mark(&audit, &k, &by, mine)).await {
         Ok(Ok(Undo::Undone)) => {}
         Ok(Ok(Undo::NotYours)) => {
             return err(

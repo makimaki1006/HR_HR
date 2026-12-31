@@ -2,7 +2,8 @@
 import type { FlowDoneItem } from "./FlowDoneItem";
 
 /**
- * `GET /api/flow/done`: 自分が最近「済み」にしたもの (間違えたときに戻すため)
+ * `GET /api/flow/done`: 自分が最近「済み」にしたものと、自分が担当の行をほかの人が「済み」にしたもの
+ * (間違えたときに戻すため)
  */
 export type FlowDoneList = { 
 /**
@@ -16,4 +17,8 @@ items: Array<FlowDoneItem>,
 /**
  * ほかにもある (上限で切った)
  */
-more: boolean, };
+more: boolean, 
+/**
+ * 起動の直後で今の一覧がまだ無く、ほかの人が済みにした分は分からない
+ */
+others_unread: boolean, };
