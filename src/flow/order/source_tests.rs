@@ -87,7 +87,8 @@ async fn 計上した月は計上済みに入った日で決める() {
         ]
     );
     // 「計上済み」「MF計上済み」のどちらにいても、「計上済み」に入った日で絞る
-    let first = &seen.lock().unwrap()[0]["filterGroups"][0]["filters"];
+    // 鍵は 1 文ごとに放す (参照で受けると終わりまで鍵を持ち続け、次に取る所で止まる)
+    let first = seen.lock().unwrap()[0]["filterGroups"][0]["filters"].clone();
     assert_eq!(first[0]["values"], json!(["10", "20"]));
     assert_eq!(first[1]["propertyName"], "hs_v2_date_entered_10");
     // 入金の一覧は、上限で切れても新しい計上が残る順に読む
