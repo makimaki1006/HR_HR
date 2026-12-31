@@ -269,7 +269,7 @@ pub const NOT_COUNTED: &str = "まだ数えていません";
 pub const NOT_VERIFIED: &str = "まだ確かめられていない取引";
 /// 急がない読み取りを次の周回に回した、まだ一度も読んでいない決まりの注意 (D198 の 6)
 pub const DEFERRED_NOTE: &str =
-    "まだ読んでいません（起動した直後と、検索の多い周回では、急がない読み取りを次の周回に回します）";
+    "まだ読んでいません（検索の多い周回では、急がない読み取りを次の周回に回します）";
 /// 同じ会社の取引の一部が返らず、前に全部を確かめた結果 (24 時間まで) で出している取引の件数の文
 pub const CARRIED_NOTE: &str =
     "同じ会社の取引の一部を読めず、前に確かめた結果（24 時間まで）で判定している取引が";
@@ -1014,17 +1014,15 @@ impl FlowState {
             let due_ids: HashSet<&str> = due_now.iter().map(|r| r.rule.id.as_str()).collect();
             // 1 周の Search を目安の上限 (CYCLE_SEARCH_BUDGET) に収める (D198 の 6)。
             // 周回ごとに読む決まりを先に読み、間隔の長い決まり (急がない読み取り) は後に回す。
-            // 間隔の長い決まりは、まだ一度も読んでいない決まりが周回ごとの決まりにあるとき (起動した直後) と、
-            // 前に読んだときの回数を足すと上限を超えるときは、次の周回に回す
+            // 最初の周回 (起動した直後で、まだ何も読んでいない) は全部読む (as_of を早く出す)。
+            // 2 周目からは、間隔の長い決まりの前に読んだときの回数を足すと上限を超えるとき、次の周回に回す
             let slow = |r: &ResolvedRule| {
                 r.rule.daily_read_time().is_some()
                     || r.rule
                         .refresh_minutes
                         .is_some_and(|m| m > cfg.cadence_minutes)
             };
-            let warming = due_now
-                .iter()
-                .any(|r| !slow(r) && !inner.records.contains_key(&r.rule.id));
+            let first = inner.records.is_empty();
             let mut order: Vec<&ResolvedRule> = rules.iter().filter(|r| reads_records(r)).collect();
             order.sort_by_key(|r| due_ids.contains(r.rule.id.as_str()) && slow(r));
             let mut used = 0u32;
@@ -1037,8 +1035,8 @@ impl FlowState {
                         },
                         |r| r.searches.max(1),
                     );
-                    if warming || (used > 0 && used + est > CYCLE_SEARCH_BUDGET) {
-                        tracing::info!(rule = %rule.rule.id, used, est, warming, "flow: 急がない読み取りを次の周回に回します");
+                    if !first && used > 0 && used + est > CYCLE_SEARCH_BUDGET {
+                        tracing::info!(rule = %rule.rule.id, used, est, "flow: 急がない読み取りを次の周回に回します");
                         if !inner.records.contains_key(&rule.rule.id) {
                             // 「0 件」と読ませないよう、まだ読んでいないと書く (as_of は出す)
                             inner.attempted.insert(rule.rule.id.clone());
@@ -1662,6 +1660,7 @@ impl FlowState {
                             .map(|n| format!("「{label}」: {n}"))
                             .collect(),
                         winback: WinbackCounts::default(),
+                        searches: 0,
                     },
                 );
             }
@@ -2101,7 +2100,11 @@ impl FlowState {
                 ));
             }
             // 今のステージの取引を全部読む決まりは、範囲より前の件数も判定で分かる (Search で数えない)
-            if (rule.reads_whole_stage() || rule.rule.count_old) && out.out_of_range > 0 {
+            // 範囲より前の分を別の決まりが数えていれば、そちらに任せる (D198)
+            let covered =
+                (rules.iter()).any(|o| o.rule.older_of.as_deref() == Some(rule.rule.id.as_str()));
+            if (rule.reads_whole_stage() || rule.rule.count_old) && out.out_of_range > 0 && !covered
+            {
                 problems.push(format!(
                     "「{}」: {} 日より前から止まっている取引が全社で {} 件あります（やることには出していません）",
                     rule.rule.label,

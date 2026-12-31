@@ -87,6 +87,13 @@ const NO_DRAFT: &[(&str, &str)] = &[
         "J11",
         "架電の並びは架電一覧で見る。やることに付ける下書きは無い",
     ),
+    ("J11b", "件数の行を開くと取引が並ぶ。足す材料は無い"),
+    (
+        "J04c",
+        "再架電日の並びは架電の画面で見る。やることに付ける下書きは無い",
+    ),
+    ("J04d", "日を入れるのは架電の画面。足す材料は無い"),
+    ("J24d", "件数の行を開くと取引が並ぶ。足す材料は無い"),
     (
         "J16",
         "会計ソフトのファイルは、取引ごとでなく月の J16b で出す",
@@ -2040,6 +2047,87 @@ async fn lost(c: &mut Chain) {
         &[("risuto_kadennbi", "2027-07-27")],
     );
     c.step("架電した", "2027-07-27T10:00", &[]).await;
+    // 失注から 181 日を過ぎても架電していなければ、J11 の範囲の外なので事業部長に件数で出す (D198)
+    c.step(
+        "失注から 181 日、また架電していない",
+        "2027-10-25T11:00",
+        &[("J11b", "head", "2027-11-01")],
+    )
+    .await;
+    c.set(
+        FS_DEAL,
+        "2027-10-26T09:00",
+        &[("risuto_kadennbi", "2027-10-26")],
+    );
+    c.step("また架電した", "2027-10-26T10:00", &[]).await;
+}
+
+/// 分かれ道: 再架電日が来た (J04c。D195) と、日程確保のまま次回架電日が空 (J04d。D195・D205)
+async fn recall_due(c: &mut Chain) {
+    c.deal(
+        FS_DEAL,
+        "2027-04-05T10:00",
+        "default",
+        "qualifiedtobuy",
+        &[
+            ("hubspot_owner_id", "101"),
+            ("risuto_kadennbi", "2027-04-05"),
+            ("risuto_saikadennbi", "2027-04-12"),
+        ],
+    );
+    c.step("再架電日を入れた", "2027-04-06T10:00", &[]).await;
+    c.step(
+        "再架電日が来た",
+        "2027-04-12T10:00",
+        &[("J04c", "fs1", "2027-04-13")],
+    )
+    .await;
+    c.set(
+        FS_DEAL,
+        "2027-04-12T11:00",
+        &[("risuto_saikadennbi", "2027-05-10")],
+    );
+    // 担当ごとの件数は 1 日 1 回、朝 7 時を過ぎてから数え直す
+    c.step("次の再架電日を入れ直した次の日", "2027-04-13T10:00", &[])
+        .await;
+    c.deal(
+        BPO_DEAL,
+        "2027-04-13T11:00",
+        BPO,
+        "1319310149",
+        &[("hubspot_owner_id", "301")],
+    );
+    c.step(
+        "日程確保にした次の日、次回架電日が空",
+        "2027-04-14T10:00",
+        &[("J04d", "bpo1", "2027-04-14")],
+    )
+    .await;
+    c.set(BPO_DEAL, "2027-04-14T11:00", &[("bpo_13", "2027-04-20")]);
+    c.step("次回架電日を入れた次の日", "2027-04-15T10:00", &[])
+        .await;
+}
+
+/// 分かれ道: 継続済で次の契約が無いまま 91 日 (J24d。D198)。J24c の範囲を過ぎた分は業務管理部に件数で出す
+async fn old_renewal(c: &mut Chain) {
+    let start = ("contract_start_date", "2027-05-17");
+    c.deal(NOU_DEAL, "2027-11-16T10:00", NOU, "66848546", &[start]);
+    c.step(
+        "継続済から 3 営業日",
+        "2027-11-19T10:00",
+        &[("J24c", "ops", "2027-11-22")],
+    )
+    .await;
+    c.step(
+        "継続済から 91 日、次の契約が無い",
+        "2028-02-15T11:00",
+        &[("J24d", "ops", "2028-02-16")],
+    )
+    .await;
+    let next = ("contract_start_date", "2028-03-01");
+    c.deal(NEXT_DEAL, "2028-02-15T12:00", SHO, "52035888", &[next]);
+    c.step("次の契約の取引ができた", "2028-02-15T13:00", &[])
+        .await;
 }
 
 /// 分かれ道: 成約の後のキャンセル
@@ -3342,7 +3430,7 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
             }
         };
     }
-    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w) = futures::join!(
+    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y) = futures::join!(
         main(true),
         main(false),
         branch!("未実施", not_held),
@@ -3366,9 +3454,11 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
         branch!("CloudSign の鍵がある", cloudsign_key),
         branch!("返った日を入れて成約から戻す", wrong_close_by_hand),
         branch!("リクロジエージェント", agent),
+        branch!("再架電日と次回架電日", recall_due),
+        branch!("古い継続済", old_renewal),
     );
     for c in [
-        a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w,
+        a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y,
     ] {
         c.end(&mut seen, &mut made, &mut errors);
     }

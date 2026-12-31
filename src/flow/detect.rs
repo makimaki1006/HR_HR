@@ -531,10 +531,15 @@ fn time_conditions_hold(
             pipeline,
             stage_ids,
         } => !cancelled(r, pipeline, stage_ids),
+        // 確かめられない取引は、全部で 1 行の件数の決まり (J24d) だけ件数に入れる (D205)。
+        // 1 件ずつ出す決まり (J24c) は、この前で数えて外している
         Condition::NoNextContract {
             pipelines,
             not_stage_ids,
-        } => has_next_contract(r, pipelines, not_stage_ids) == Some(false),
+        } => match has_next_contract(r, pipelines, not_stage_ids) {
+            Some(next) => !next,
+            None => rule.rule.aggregate == Some(super::rules::Aggregate::Total),
+        },
         Condition::Renewal {
             renewal,
             pipeline,
@@ -632,6 +637,10 @@ pub const MANY_COMPANY_DEALS: &str = "flow_many_company_deals";
 /// 同じ会社のほかの取引の一部が読み取りで返らず、同じ会社の新しい取引があるかを確かめられなかった取引 (`"yes"`)。
 /// 読み取り側が入れ、周回が前に確かめた結果に置き換えるか、やることから外して数える
 pub const COMPANY_UNVERIFIED: &str = "flow_company_unverified";
+
+/// 次の契約を確かめられなかった取引の言い方 (D205。全部で 1 行の件数の決まりで、件数に入れて添える。仮)
+pub const UNKNOWN_NEXT_NOTE: &str =
+    "契約開始日か会社が分からず、次の契約があるかを確かめられない取引";
 
 /// 同じ会社の新しい取引を最後に確かめた時刻 (RFC 3339)。周回が入れ、前の結果を使ってよいかを見るのに使う
 pub const COMPANY_CHECKED_AT: &str = "flow_company_checked_at";
@@ -1314,6 +1323,8 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             Option<u32>,
         ),
     > = BTreeMap::new();
+    // 全部で 1 行の件数の決まりで、次の契約を確かめられなかった件数 (動かし始める前からか → 件数。D205)
+    let mut unknown_of: HashMap<bool, u32> = HashMap::new();
     // 日付ごとに「済み」を覚える決まり (D171) の、済みにした key (日付を除いた key → 済みにした日付)
     let mut done_dates: HashMap<&str, Vec<&str>> = HashMap::new();
     if rule.rule.done_per_date.is_some() {
@@ -1362,7 +1373,9 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             matches!(c, Condition::NoNextContract { pipelines, not_stage_ids }
                 if has_next_contract(r, pipelines, not_stage_ids).is_none())
         });
-        if unknown_next {
+        // 全部で 1 行の件数の決まり (J24d) は、確かめられない分も件数に入れて理由を添える (D205)
+        let total = rule.rule.aggregate == Some(Aggregate::Total);
+        if unknown_next && !total {
             out.unverified += 1;
             continue;
         }
@@ -1395,6 +1408,9 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
                 .entry((group, carried))
                 .or_insert((0, start, visible, r, 0, None));
             e.0 += r.weight.unwrap_or(1);
+            if unknown_next {
+                *unknown_of.entry(carried).or_default() += r.weight.unwrap_or(1);
+            }
             // 退職した人の名前のまま・担当が空の取引 (D193): 退職した人の分の件数
             if let Some(kind) = r.prop(super::read::ORPHAN_KIND) {
                 let retired = e.5.get_or_insert(0);
@@ -1534,6 +1550,12 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         };
         let mut t = make_task(rule, base, Some(sample), ctx);
         t.carried_count = Some(carried_n);
+        if let Some(u) = unknown_of.get(&carried).filter(|u| **u > 0) {
+            t.action = format!(
+                "{}（{UNKNOWN_NEXT_NOTE}が {u} 件あり、この件数に入れています）",
+                t.action
+            );
+        }
         if noted > 0 {
             t.action = format!(
                 "{}（うち {noted} 件は、かける前に確かめることがあります。行を開くと理由が出ます）",

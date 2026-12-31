@@ -58,6 +58,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J05: "call", // 架電 → アポ日確定
   J05b: "call", // 毎週: ユニット長の 1on1 の材料
   J11: "call", // 失注 → 期間を空けて架電に戻る
+  J11b: "call", // 失注から半年を過ぎた → 件数を事業部長が見る
   J06: "apo", // BPO のアポ → FS に渡す
   J06b: "apo", // FS に渡った BPO のアポ → 会議と案内を用意する
   J06c: "apo", // 新規営業が自分で取ったアポ → 会議と案内を送る
@@ -109,6 +110,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J24: "renewal", // 満了 60 日前 → 継続 MTG
   J24b: "renewal", // 満了日を過ぎた（継続のヨミなら満了 14 日前）→ 続けるか終わるかを決める
   J24c: "renewal", // 継続済 → 次の契約の取引を作る
+  J24d: "renewal", // 継続済で次の契約が無いまま 91 日 → 件数を業務管理部が見る
   J25: "recontract", // 解約 → 3 か月 → 再契約の先の一覧を見て、かける人を決める
 };
 

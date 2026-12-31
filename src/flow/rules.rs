@@ -728,6 +728,10 @@ pub struct Rule {
     /// 「前から残っているもの」に畳まずに出し、期限は動かし始める日に直して見せる (D131)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_as_count: Option<String>,
+    /// この決まりが、ほかの決まり (番号) の見る範囲より前の分を数える (D198。J11b → J11、J24d → J24c)。
+    /// 書くと、その決まりの「範囲より前から止まっている」の注意は出さない (同じ取引を 2 か所で知らせない)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_of: Option<String>,
     /// 1 件ずつ出すのは、始まりがこの日以降のものだけ (それより前は件数だけ。`old_as_count` と一緒に書く。D166)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows_since: Option<NaiveDate>,
@@ -1423,11 +1427,13 @@ impl Rule {
                             .into(),
                     ));
                 }
-                if self.aggregate.is_some_and(|a| a != Aggregate::OwnerRows)
+                if self
+                    .aggregate
+                    .is_some_and(|a| !matches!(a, Aggregate::OwnerRows | Aggregate::Total))
                     || self.calendar.is_some()
                 {
                     e.push(p(
-                        "date_offset に書ける集計は owner_rows だけです。calendar は書けません"
+                        "date_offset に書ける集計は owner_rows と total だけです。calendar は書けません"
                             .into(),
                     ));
                 }

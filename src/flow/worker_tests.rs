@@ -1807,7 +1807,8 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
         r.problems
     );
     // 全員を 1 回で数え、次の周回で出る (担当者 2 人と、退職した人の名前のまま・担当が空の取引の分。
-    // 偽物に退職した人はいないので、担当が空の分の 1 回だけ。D193)
+    // 偽物に退職した人はいないので、担当が空の分の 1 回だけ。D193)。
+    // 前の回で読めなかったのは J04 だけ (J04c・J04d は数え終えている) なので、J04 の 3 回
     assert_eq!(flow.count_owners(&client, t).await.searches, 3);
     t += chrono::Duration::minutes(15);
     flow.run_cycle(&client, None, t, "1234").await;
@@ -1824,7 +1825,8 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
     assert_eq!(flow.count_owners(&client, t).await.searches, 0);
     for (next, searches) in [
         ("2026-12-17T06:50:00+09:00", 0),
-        ("2026-12-17T07:05:00+09:00", 3),
+        // 次の日は、担当ごとに数える決まり (J04・J04c・J04d) を 3 回ずつ
+        ("2026-12-17T07:05:00+09:00", 9),
     ] {
         flow.run_cycle(&client, None, at(next), "1234").await;
         assert_eq!(
@@ -1938,7 +1940,12 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
         .map(|(_, _, b)| serde_json::from_str(b).unwrap())
         .collect();
     assert_eq!(bodies.len() as u32, stats.searches);
-    assert_eq!(bodies.len(), 3, "100 人ずつ 2 回 + 担当が空 1 回");
+    // 退職した人の分は、見る範囲より前と後に分けて数える (範囲より前の件数から外すため)
+    assert_eq!(
+        bodies.len(),
+        5,
+        "退職した人を 100 人ずつ 2 回 × 範囲の前後 + 担当が空 1 回"
+    );
     // 担当が空の分は、担当が付いたことの無い取引も数えるので、始まりを作成日にする (判定には始まりの項目で渡す)
     assert_eq!(
         recs[1].prop("hubspot_owner_assigneddate"),
@@ -1948,6 +1955,8 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
         recs[0].prop("hubspot_owner_assigneddate"),
         Some("2026-12-01T01:00:00Z")
     );
+    // 範囲より前の分の検索 (退職した人の 2 回と、担当が空の 1 回) は、下限が 2000 年
+    let mut old_bodies = 0;
     for b in &bodies {
         let empty = owner_op(b) == "NOT_HAS_PROPERTY";
         let time = if empty {
@@ -1962,7 +1971,9 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
             .and_then(|f| f["value"].as_str()?.parse().ok())
             .unwrap();
         let year_ago = at("2025-12-16T00:00:00+09:00").timestamp_millis();
-        assert!(lo < year_ago, "{b}");
+        if lo < year_ago {
+            old_bodies += 1;
+        }
         for g in b["filterGroups"].as_array().unwrap() {
             let filters = g["filters"].as_array().unwrap();
             assert!(filters.len() <= 6, "{filters:?}");
@@ -1987,6 +1998,7 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
             }
         }
     }
+    assert_eq!(old_bodies, 3);
 }
 
 /// D193: 退職・空の件数の行を開くと (「取引を並べる」)、退職した人の分 (担当が付いた日から) と
@@ -2762,7 +2774,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 56);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 60);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(
