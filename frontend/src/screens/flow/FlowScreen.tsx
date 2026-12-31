@@ -45,6 +45,7 @@ import {
   isOverdue,
   peopleOf,
   summarize,
+  listNote,
   taskLinks,
   todayJst,
   unassignedOnly,
@@ -179,6 +180,7 @@ function Row({
   const hasDraft = task.has_draft;
   const members = hasMembers(task);
   const links = taskLinks(task, isAdmin);
+  const note = listNote(task);
   const bucket = carried ? "later" : bucketOf(task, today);
   const assignee = assigneeState(task);
   const bucketClass =
@@ -280,6 +282,7 @@ function Row({
               {link.label}
             </a>
           ))}
+          {note !== null && <small className="flow-list-note">{note}</small>}
           {task.object_type === "deal" && parseDealId(task.object_id) !== null && (
             <a
               href={dealRecordsUrl(task.object_id)}

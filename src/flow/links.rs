@@ -23,6 +23,16 @@ pub fn row_url(key: &str) -> String {
     format!("/app/flow?task={}", urlencoding::encode(key))
 }
 
+/// 朝の知らせから開く URL に「やることから開いた」印を付ける (画面の行は `backToFlow.tsx` が付ける)。
+/// 行った先に「やることへ戻る」が出て、架電一覧はつながりやすさ順が使えないとき今の順で出る
+pub fn with_back(url: &str) -> String {
+    if !url.starts_with("/app/") || url.starts_with("/app/flow") {
+        return url.to_string();
+    }
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}back=flow")
+}
+
 /// 行の行き先。`id` は取引・応募の番号 (集計・暦の行は空)
 pub fn app_url(rule: &ResolvedRule, key: &str, id: &str) -> String {
     if rule.rule.id == WINBACK_RULE {

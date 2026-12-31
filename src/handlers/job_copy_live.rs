@@ -143,7 +143,7 @@ pub(super) async fn require_tester_or_admin(
         .ok()
         .flatten()
         .unwrap_or_default();
-    if crate::handlers::nav::is_admin(&state.config, &email) {
+    if crate::handlers::nav::is_admin_user(state, &email).await {
         return Ok(());
     }
     Err(ReadError(
