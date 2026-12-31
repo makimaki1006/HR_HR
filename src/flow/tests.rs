@@ -290,6 +290,40 @@ fn entered(_stage: &str) -> String {
 // 決まりの表
 // ---------------------------------------------------------------------------
 
+/// D190〜D192: 「済み」を押せない行・出し直す行・見る範囲
+#[test]
+fn 既定の表の済みと範囲() {
+    let cfg = FlowConfig::default_rules();
+    let rule = |id: &str| cfg.rules.iter().find(|r| r.id == id).unwrap();
+    for id in ["J13c", "J14b"] {
+        assert!(!rule(id).can_mark_done, "{id}");
+    }
+    let redo: Vec<(&str, u32)> = (cfg.rules.iter())
+        .filter_map(|r| Some((r.id.as_str(), r.redo_after_done.as_ref()?.business_days)))
+        .collect();
+    let want = [("J16e", 5), ("J17b", 5), ("J19c", 5), ("J24c", 5)];
+    assert_eq!(redo, want);
+    for (id, days) in [("J14b", 90), ("J24c", 90), ("J22", 365)] {
+        assert_eq!(rule(id).lookback_days, Some(days), "{id}");
+    }
+    let counted: Vec<&str> = (cfg.rules.iter())
+        .filter(|r| r.count_old)
+        .map(|r| r.id.as_str())
+        .collect();
+    assert_eq!(counted, ["J13c", "J15b", "J19c"]);
+    // 保存した表が古いままなら、管理者に知らせる
+    assert!(cfg.rules_without_redo().is_empty());
+    let mut old = cfg.clone();
+    for r in &mut old.rules {
+        if r.id == "J13c" || r.id == "J24c" {
+            r.can_mark_done = true;
+            r.redo_after_done = None;
+        }
+    }
+    let labels = [&rule("J13c").label, &rule("J24c").label];
+    assert_eq!(old.rules_without_redo(), labels);
+}
+
 #[test]
 fn 既定の決まりの表は形の検査を通り52行ある() {
     let cfg = FlowConfig::default_rules();

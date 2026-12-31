@@ -379,8 +379,10 @@ async fn done(
             "いまは「済み」を残せません",
         );
     };
+    // 出し直した行 (D191) は、前の印の人と時刻を置き換える
+    let again = ctx.flow.is_done(&key) && !ctx.flow.is_hidden(task);
     let (k, by) = (key.clone(), w.email.clone());
-    let saved = tokio::task::spawn_blocking(move || save_mark(&audit, &k, &by)).await;
+    let saved = tokio::task::spawn_blocking(move || save_mark(&audit, &k, &by, again)).await;
     if !matches!(saved, Ok(Ok(()))) {
         return err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -434,6 +436,10 @@ async fn done_list(
     let Ok(Ok(mut marks)) = read else {
         return failed();
     };
+    // 印があっても今出ている行 (出し直した行・「済み」を押せなくなった行) は、戻すものが無い
+    marks.retain(|m| {
+        (snap.tasks.iter().find(|t| t.key == m.key)).is_none_or(|t| ctx.flow.is_hidden(t))
+    });
     let more = marks.len() > DONE_MAX;
     marks.truncate(DONE_MAX);
     let cfg = FlowState::effective(&ctx.flow.settings(state.audit.as_ref()).await);

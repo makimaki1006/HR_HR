@@ -2613,6 +2613,34 @@ async fn 済みは自分の分だけ戻せて行がすぐ戻る() {
     assert!(!shown());
 }
 
+/// 出し直した行 (D191) をもう一度済みにすると、前の印の人と時刻を置き換える。ふつうの 2 回押しでは変えない
+#[tokio::test(flavor = "multi_thread")]
+async fn 出し直した行の済みは前の印を置き換える() {
+    let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let save = |by: &'static str, again: bool| {
+        let audit = audit.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                super::worker::save_mark(&audit, "J24c:1:1", by, again)
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        }
+    };
+    let by = || -> Vec<String> {
+        let c = conn.lock().unwrap();
+        let mut q = c.prepare("SELECT marked_by FROM flow_task_marks").unwrap();
+        let rows = q.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    save(TESTER, false).await;
+    save(ADMIN, false).await;
+    assert_eq!(by(), [TESTER]);
+    save(ADMIN, true).await;
+    assert_eq!(by(), [ADMIN]);
+}
+
 /// 今の一覧の対象に無い済みは、番号から分かることだけを出す。印を読み終える前は戻さない
 #[tokio::test(flavor = "multi_thread")]
 async fn 対象から外れた済みも一覧に出し_印を読む前は戻さない() {
@@ -2620,7 +2648,7 @@ async fn 対象から外れた済みも一覧に出し_印を読む前は戻さ�
     let flow = flow_with_config().await;
     for key in ["J23:41:1796000000", "J20c:42:2026-12-01:abc"] {
         let audit = audit.clone();
-        tokio::task::spawn_blocking(move || super::worker::save_mark(&audit, key, TESTER))
+        tokio::task::spawn_blocking(move || super::worker::save_mark(&audit, key, TESTER, false))
             .await
             .unwrap()
             .unwrap();

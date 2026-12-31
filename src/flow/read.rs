@@ -1162,6 +1162,28 @@ pub async fn count_out_of_range(
     Ok(Some(n))
 }
 
+/// 範囲より前の記録 (`count_old` の決まり。条件を見るのは判定)
+pub async fn read_out_of_range(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    pipelines: &Pipelines,
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+    default_lookback: u32,
+    stats: &mut ReadStats,
+) -> Result<Vec<FlowRecord>, HubSpotError> {
+    let Some(p) = plan(rule, pipelines, today, cal, default_lookback, true) else {
+        return Ok(vec![]);
+    };
+    let (raw, _) = read_plan(client, rule, &p, &rule.properties(), stats).await?;
+    let mut seen = BTreeSet::new();
+    Ok(raw
+        .iter()
+        .filter_map(|r| record_of(rule, r))
+        .filter(|r| seen.insert(r.id.clone()))
+        .collect())
+}
+
 /// 担当者 1 人の件数を Search の total で数える (記録は 1 件だけ読む)。
 /// 返すのは、一番早い始まりの記録に件数を `weight` として載せたもの。0 件なら None
 #[allow(clippy::too_many_arguments)]

@@ -267,6 +267,8 @@ pub struct RuleOutput {
     pub missing_start: usize,
     /// 次の契約があるかを確かめられず、出さなかった件数 (`no_next_contract`)
     pub unverified: usize,
+    /// 「済み」にしたのに動いていないので、もう一度出す行 (key, その「済み」を押した時刻)
+    pub redo: Vec<(String, DateTime<FixedOffset>)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1203,6 +1205,27 @@ fn record_title(rule: &ResolvedRule, r: &FlowRecord) -> String {
     }
 }
 
+/// もう一度出した行の題に添える文 (D191)
+pub const REDO_NOTE: &str = "前に済みにしたが、まだ動いていない";
+
+/// `done_at` に「済み」にした行を、もう一度出す日 (D191)。出し直さない行なら None
+fn redo_day(
+    rule: &ResolvedRule,
+    key: &str,
+    r: &FlowRecord,
+    done_at: DateTime<FixedOffset>,
+    cal: &BusinessCalendar,
+) -> Option<NaiveDate> {
+    let s = rule.rule.redo_after_done.as_ref()?;
+    if !key.ends_with(&s.key_end) {
+        return None;
+    }
+    let after = cal.add(done_at.with_timezone(&jst()).date_naive(), s.business_days);
+    let not_before = (s.not_before.as_ref())
+        .and_then(|b| Some(cal.add(day_of(r, &b.property)?, b.business_days)));
+    Some(not_before.map_or(after, |d| d.max(after)))
+}
+
 /// 決まり 1 つを判定する。
 pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> RuleOutput {
     let mut out = RuleOutput::default();
@@ -1345,6 +1368,20 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             if t.due_on < due.to_string() {
                 t.due_on = due.to_string();
                 t.overdue_days = ctx.cal.between(due, today);
+            }
+        }
+        // 済みにしたのに条件に合ったままの行: 日がたったら、期限をその日にしてもう一度出す (番号は同じ)
+        let done_at = ctx.marked.get(&t.key).copied();
+        if let Some((at, day)) =
+            done_at.and_then(|at| Some((at, redo_day(rule, &t.key, r, at, ctx.cal)?)))
+        {
+            if today >= day {
+                t.title = format!("{}（{REDO_NOTE}）", t.title);
+                if t.due_on < day.to_string() {
+                    t.due_on = day.to_string();
+                    t.overdue_days = ctx.cal.between(day, today);
+                }
+                out.redo.push((t.key.clone(), at));
             }
         }
         out.tasks.push(t);

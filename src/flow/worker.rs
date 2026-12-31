@@ -175,6 +175,8 @@ struct Inner {
     records: HashMap<String, RuleRecords>,
     /// 範囲より前の件数 (決まりID → (件数, 数えた時刻))
     range: HashMap<String, (u64, DateTime<FixedOffset>)>,
+    /// 範囲より前の記録 (`count_old` の決まり。決まりID → (記録, 読んだ時刻))。判定が件数だけを数える
+    old: HashMap<String, (Vec<FlowRecord>, DateTime<FixedOffset>)>,
     /// 最後に読めた HR_HR 側の記録
     own_records: Option<Vec<FlowRecordValue>>,
     /// 「まだ入っていない」と入れた請求のうち期日を過ぎたもの (最後に読めた行と注意。J16e、[`super::hand::unpaid`])
@@ -290,6 +292,8 @@ pub struct FlowState {
     snapshot: std::sync::RwLock<Snapshot>,
     /// 「済み」の印 (key → 済みにした時刻)
     done: std::sync::RwLock<HashMap<String, DateTime<FixedOffset>>>,
+    /// 最後の周回で、済みにしたのに動いていないので出し直した行 (key → その「済み」の時刻。D191)
+    redo: std::sync::RwLock<HashMap<String, DateTime<FixedOffset>>>,
     settings: std::sync::Mutex<Option<(Instant, StoredSettings)>>,
     /// 周回が 2 つ同時に走らない
     cycle: Mutex<()>,
@@ -308,6 +312,7 @@ impl FlowState {
             marks_loaded: std::sync::atomic::AtomicBool::new(false),
             snapshot: std::sync::RwLock::new(Snapshot::default()),
             done: std::sync::RwLock::new(HashMap::new()),
+            redo: std::sync::RwLock::new(HashMap::new()),
             settings: std::sync::Mutex::new(None),
             cycle: Mutex::new(()),
             promises: std::sync::Mutex::new(Promises::default()),
@@ -405,8 +410,13 @@ impl FlowState {
     }
 
     /// 済みにしたので出さない行か。「済み」を押せない行 (J10c など) は、前の版で付いた印があっても出す (D189)
+    /// 済みにしたのに動いていないので出し直した行 (D191) も、もう一度済みにするまで出す
     pub fn is_hidden(&self, t: &FlowTask) -> bool {
-        t.can_mark_done && self.is_done(&t.key)
+        let at = |m: &std::sync::RwLock<HashMap<String, DateTime<FixedOffset>>>| {
+            m.read().ok().and_then(|m| m.get(&t.key).copied())
+        };
+        let done = at(&self.done);
+        t.can_mark_done && done.is_some() && at(&self.redo) != done
     }
 
     /// 「済み」の印を監査 DB から読み終えたか (読み終えるまでは、済みにした行が残って見えることがある)
@@ -779,6 +789,16 @@ impl FlowState {
             .config
             .iter()
             .filter(|c| !c.is_outdated())
+            .flat_map(FlowConfig::rules_without_redo)
+        {
+            problems.push(format!(
+                "「{label}」: 保存した決まりの表が古く、「済み」を押すと、動いていなくても出直しません（決まりの表の「済み」の欄を直して保存し直すと直ります）"
+            ));
+        }
+        for label in settings
+            .config
+            .iter()
+            .filter(|c| !c.is_outdated())
             .flat_map(FlowConfig::rules_without_winback_clear)
         {
             problems.push(format!(
@@ -1100,15 +1120,18 @@ impl FlowState {
             // 範囲より前の件数 (決まりごとに 6 時間おき。1 周に数えるのは RANGE_PER_CYCLE まで)
             if dirty {
                 inner.range.clear();
+                inner.old.clear();
             }
             let mut stale_range: Vec<&ResolvedRule> = rules
                 .iter()
-                .filter(|r| counts_out_of_range(r))
+                .filter(|r| r.rule.count_old || counts_out_of_range(r))
                 .filter(|r| {
-                    inner
-                        .range
-                        .get(&r.rule.id)
-                        .is_none_or(|(_, at)| age(now, *at) >= RANGE_TTL)
+                    let at = if r.rule.count_old {
+                        inner.old.get(&r.rule.id).map(|(_, at)| *at)
+                    } else {
+                        inner.range.get(&r.rule.id).map(|(_, at)| *at)
+                    };
+                    at.is_none_or(|at| age(now, at) >= RANGE_TTL)
                 })
                 .collect();
             // 古い分を件数だけで出す決まり (J21) を先に数える
@@ -1124,17 +1147,19 @@ impl FlowState {
                 }
                 range_used += need;
                 let mut s = ReadStats::default();
-                match read::count_out_of_range(
-                    client,
-                    rule,
-                    p,
-                    today,
-                    &cal,
-                    cfg.lookback_days,
-                    &mut s,
-                )
-                .await
-                {
+                let days = cfg.lookback_days;
+                // 条件も見て数える決まりは、記録を読んでおき、件数は判定で数える
+                let counted = if rule.rule.count_old {
+                    read::read_out_of_range(client, rule, p, today, &cal, days, &mut s)
+                        .await
+                        .map(|r| {
+                            inner.old.insert(rule.rule.id.clone(), (r, now));
+                            None
+                        })
+                } else {
+                    read::count_out_of_range(client, rule, p, today, &cal, days, &mut s).await
+                };
+                match counted {
                     Ok(Some(n)) => {
                         inner.range.insert(rule.rule.id.clone(), (n, now));
                     }
@@ -1301,7 +1326,11 @@ impl FlowState {
                 {
                     with.extend(super::detect::done_marks(&done, other, |_| None).into_keys());
                 }
-                for r in (inner.records.get(&rule.rule.id).iter()).flat_map(|r| r.records.iter()) {
+                let old = inner.old.get(&rule.rule.id);
+                for r in (inner.records.get(&rule.rule.id).iter())
+                    .flat_map(|r| r.records.iter())
+                    .chain(old.into_iter().flat_map(|(r, _)| r))
+                {
                     now_in.insert(r.id.clone(), super::detect::current_stage_entered(r));
                 }
             }
@@ -1444,8 +1473,13 @@ impl FlowState {
             let mut ids: Vec<String> = rules
                 .iter()
                 .filter(|r| r.uses_company_deals())
-                .filter_map(|r| inner.records.get(&r.rule.id))
-                .flat_map(|r| r.records.iter().map(|x| x.id.clone()))
+                .flat_map(|r| {
+                    let old = inner.old.get(&r.rule.id);
+                    (inner.records.get(&r.rule.id).into_iter())
+                        .flat_map(|r| r.records.iter())
+                        .chain(old.into_iter().flat_map(|(r, _)| r))
+                })
+                .map(|x| x.id.clone())
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect();
@@ -1620,6 +1654,7 @@ impl FlowState {
             go_live: cfg.go_live_date,
         };
         let mut tasks = Vec::new();
+        let mut redo: HashMap<String, DateTime<FixedOffset>> = HashMap::new();
         let mut deal_owners: HashMap<String, String> = HashMap::new();
         let mut entered: HashMap<String, records::ContractFrom> = HashMap::new();
         let closed_at = |deal: &str| closed.get(deal).copied();
@@ -1630,6 +1665,9 @@ impl FlowState {
                 .or(rec.map(|r| &r.records))
                 .unwrap_or(&empty)
                 .clone();
+            if let Some((old, _)) = inner.old.get(&rule.rule.id).filter(|(r, _)| !r.is_empty()) {
+                Arc::make_mut(&mut records).extend(old.iter().cloned());
+            }
             for r in Arc::make_mut(&mut records).iter_mut() {
                 if let Some(at) = closed_at(&r.id) {
                     r.props
@@ -1801,6 +1839,7 @@ impl FlowState {
                 }
             }
             tasks.extend(out.tasks);
+            redo.extend(out.redo);
             if let Some(r) = rec {
                 problems.extend(r.problems.iter().cloned());
                 problems.extend(r.winback.lines(&rule.rule.label));
@@ -1821,7 +1860,7 @@ impl FlowState {
                 ));
             }
             // 今のステージの取引を全部読む決まりは、範囲より前の件数も判定で分かる (Search で数えない)
-            if rule.reads_whole_stage() && out.out_of_range > 0 {
+            if (rule.reads_whole_stage() || rule.rule.count_old) && out.out_of_range > 0 {
                 problems.push(format!(
                     "「{}」: {} 日より前から止まっている取引が全社で {} 件あります（やることには出していません）",
                     rule.rule.label,
@@ -1890,7 +1929,9 @@ impl FlowState {
         }
         // 済みにした行には、ほかの決まりは譲らない
         let (hidden, mut tasks): (Vec<FlowTask>, Vec<FlowTask>) =
-            tasks.into_iter().partition(|t| done.contains_key(&t.key));
+            (tasks.into_iter()).partition(|t| {
+                t.can_mark_done && done.contains_key(&t.key) && !redo.contains_key(&t.key)
+            });
         apply_yield_to(&rules, cfg.go_live_date, &mut tasks);
         tasks.extend(hidden);
         sort_tasks(&mut tasks);
@@ -1944,6 +1985,9 @@ impl FlowState {
             unread_rules,
             owners,
         };
+        if let Ok(mut r) = self.redo.write() {
+            *r = redo;
+        }
         if let Ok(mut s) = self.snapshot.write() {
             *s = snap;
         }
@@ -2594,11 +2638,13 @@ pub fn save_settings(
 }
 
 /// 「済み」の印を 1 行足す
-pub fn save_mark(audit: &AuditDb, key: &str, by: &str) -> Result<(), String> {
+pub fn save_mark(audit: &AuditDb, key: &str, by: &str, again: bool) -> Result<(), String> {
     let at = chrono::Utc::now().to_rfc3339();
     audit.turso().execute(
-        "INSERT OR IGNORE INTO flow_task_marks (key, marked_by, marked_at) VALUES (?1, ?2, ?3)",
-        &[&key, &by, &at],
+        "INSERT INTO flow_task_marks (key, marked_by, marked_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET marked_by = excluded.marked_by, marked_at = excluded.marked_at
+         WHERE ?4 = '1'",
+        &[&key, &by, &at, &if again { "1" } else { "0" }],
     )
 }
 
