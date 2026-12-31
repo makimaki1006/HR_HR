@@ -390,6 +390,8 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
     match c {
         Condition::Empty { property } => r.prop(property).is_none(),
         Condition::NotEmpty { property } => r.prop(property).is_some(),
+        Condition::EmptyOrBeforeStage { property } => day_of(r, property)
+            .is_none_or(|d| current_stage_entered(r).is_some_and(|e| d < e.date_naive())),
         Condition::Eq { property, value } => r.prop(property) == Some(value.trim()),
         Condition::In { property, values } => r
             .prop(property)

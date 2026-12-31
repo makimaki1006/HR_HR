@@ -199,6 +199,8 @@ pub enum Condition {
     Empty { property: String },
     /// 項目が空でない
     NotEmpty { property: String },
+    /// 日付の項目が空か、今のステージに入った日より前 (前の商談の日が残っているだけ)
+    EmptyOrBeforeStage { property: String },
     /// 項目がこの値
     Eq { property: String, value: String },
     /// 項目がこのどれか
@@ -304,6 +306,7 @@ impl Condition {
         match self {
             Condition::Empty { property }
             | Condition::NotEmpty { property }
+            | Condition::EmptyOrBeforeStage { property }
             | Condition::Eq { property, .. }
             | Condition::In { property, .. }
             | Condition::SameAs { property, .. }

@@ -380,7 +380,7 @@ mod tests {
         let (d, y) = cfg.holiday_set();
         let cal = BusinessCalendar::new(d, y);
         let today = NaiveDate::from_ymd_opt(2027, 1, 6).unwrap();
-        for id in ["J04", "J11", "J08c", "J08d", "J09b"] {
+        for id in ["J04", "J11", "J08c", "J08e", "J08d", "J09b", "J14c"] {
             let rule = rules.iter().find(|r| r.rule.id == id).unwrap();
             let one = per_deal(rule, "101").unwrap();
             assert!(one.rule.aggregate.is_none());

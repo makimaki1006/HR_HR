@@ -82,6 +82,7 @@ const NO_DRAFT: &[(&str, &str)] = &[
     ("J06d", "件数の行を開くと取引が並ぶ。足す材料は無い"),
     ("J15c", "照らし合わせは 1 次チェック (J15) で済んでいる"),
     ("J07b", "日を入れるのは HubSpot。足す材料は無い"),
+    ("J07c", "日を入れるのは HubSpot。足す材料は無い"),
     (
         "J11",
         "架電の並びは架電一覧で見る。やることに付ける下書きは無い",
@@ -648,6 +649,8 @@ const BPO: &str = "753186575";
 const SHO: &str = "21724969";
 const KEI: &str = "22417753";
 const NOU: &str = "21596025";
+const AGENT: &str = "681393283";
+const BAITO: &str = "741140824";
 const APP: &str = "t_3c8f8179ebedb62c890f1cf2c73ff9c8";
 
 /// BPO の取引・FS の取引・計上の取引・納品管理の取引・再契約の取引 (同じ会社)
@@ -1749,6 +1752,102 @@ async fn called_off(c: &mut Chain) {
     );
     c.stage(FS_DEAL, t, SHO, "52035886");
     c.step("アポを取り直した", t, &[("J06c", "fs1", "2027-05-10")])
+        .await;
+}
+
+/// 分かれ道: リクロジエージェントの取引 (D197)。アポ確定 → 商談済｜検討中 → 開拓合意 → 契約締結 → 計上。
+/// 前の商談の日が残っていても、済んでいない商談の結果は聞かない。どの工程も架電一覧の表には無いステージ
+async fn agent(c: &mut Chain) {
+    let t = "2027-04-15T10:00";
+    let old = ("scheduled_business_meeting_date", "2027-03-10");
+    let owner = ("hubspot_owner_id", "101");
+    c.deal(FS_DEAL, t, AGENT, "4766327532", &[owner, old]);
+    c.step("開拓ヨミになった", t, &[]).await;
+    c.step(
+        "開拓ヨミのまま 14 日、次の月曜 (5/3〜5/5 は休み)",
+        "2027-05-06T10:00",
+        &[("J08e", "fs1", "2027-05-11")],
+    )
+    .await;
+    let t = "2027-05-06T14:00";
+    c.stage(FS_DEAL, t, AGENT, "4766327533");
+    // 前の商談の日 (3/10) の結果 (J08) は出ない
+    c.step(
+        "アポ確定、商談日は前のまま",
+        t,
+        &[("J07c", "fs1", "2027-05-07")],
+    )
+    .await;
+    c.set(FS_DEAL, "2027-05-07T10:00", &[(old.0, "")]);
+    c.step(
+        "前の日を消した",
+        "2027-05-07T11:00",
+        &[("J07c", "fs1", "2027-05-07")],
+    )
+    .await;
+    c.set(
+        FS_DEAL,
+        "2027-05-07T12:00",
+        &[(old.0, "2027-05-13"), ("jikan", "14:00")],
+    );
+    c.step("今回の商談日を入れた", "2027-05-07T13:00", &[])
+        .await;
+    c.step(
+        "商談の前日",
+        "2027-05-12T10:00",
+        &[("J07", "fs1", "2027-05-12")],
+    )
+    .await;
+    c.step(
+        "商談の翌営業日、アポ確定のまま",
+        "2027-05-14T10:00",
+        &[("J08", "fs1", "2027-05-14")],
+    )
+    .await;
+    let t = "2027-05-14T14:00";
+    c.stage(FS_DEAL, t, AGENT, "4766373573");
+    c.step("商談済｜検討中へ移した", t, &[]).await;
+    c.set(FS_DEAL, t, &[("risuto_saikadennbi", "2027-05-20")]);
+    c.step(
+        "再架電日を過ぎた次の月曜",
+        "2027-05-24T10:00",
+        &[("J08e", "fs1", "2027-05-27")],
+    )
+    .await;
+    let t = "2027-05-25T10:00";
+    c.stage(FS_DEAL, t, AGENT, "4766327534");
+    c.step("開拓合意になった", t, &[]).await;
+    c.step(
+        "契約書を作るまま 14 日、次の月曜",
+        "2027-06-14T10:00",
+        &[("J08e", "fs1", "2027-06-17")],
+    )
+    .await;
+    let t = "2027-06-15T10:00";
+    c.stage(FS_DEAL, t, AGENT, "4766236380");
+    // 成果報酬なので、契約した時点では計上の取引を求めない (J14b は出ない)
+    c.step("契約締結", t, &[]).await;
+    c.step("契約から 14 日を過ぎた月曜", "2027-07-05T10:00", &[])
+        .await;
+    // 7/19 は休み
+    c.step(
+        "契約の後、30 日動きが無い",
+        "2027-07-20T10:00",
+        &[("J14c", "fs1", "2027-07-23")],
+    )
+    .await;
+    let t = "2027-07-20T14:00";
+    c.set(FS_DEAL, t, &[("risuto_saikadennbi", "2027-08-20")]);
+    c.deal(KEI_DEAL, t, BAITO, "1078254418", &[owner]);
+    c.step(
+        "次の予定を入れ、計上の取引ができた",
+        t,
+        &[("J15", "ops", "2027-07-22")],
+    )
+    .await;
+    let t = "2027-07-21T10:00";
+    c.stage(KEI_DEAL, t, BAITO, "1078254419");
+    c.step("1 次チェックが済んだ", t, &[("J15c", "acct", "2027-07-23")])
         .await;
 }
 
@@ -2878,7 +2977,7 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
             }
         };
     }
-    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v) = futures::join!(
+    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w) = futures::join!(
         main(true),
         main(false),
         branch!("未実施", not_held),
@@ -2901,9 +3000,10 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
         branch!("申込書が 2 通", second_order),
         branch!("CloudSign の鍵がある", cloudsign_key),
         branch!("返った日を入れて成約から戻す", wrong_close_by_hand),
+        branch!("リクロジエージェント", agent),
     );
     for c in [
-        a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v,
+        a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w,
     ] {
         c.end(&mut seen, &mut made, &mut errors);
     }

@@ -59,7 +59,17 @@ pub(super) fn pipelines() -> Pipelines {
                     ("1016664325", "旧ステージ　TEL_未済"),
                     ("1025335864", "旧ステージ　TEL_未済(30名未満)"),
                     ("900003", "未済"),
+                    ("4766327532", "開拓ヨミ"),
+                    ("4766327533", "アポ確定"),
+                    ("4766327534", "開拓合意"),
+                    ("4766373573", "商談済｜検討中"),
+                    ("4766236380", "契約締結"),
                 ],
+            ),
+            pipe(
+                "741140824",
+                "リクロジバイト＿計上",
+                &[("1078254418", "1次チェック中"), ("1078254419", "計上待ち")],
             ),
             pipe(
                 SHO,
@@ -367,7 +377,7 @@ fn 前に保存された表に架電禁止のステージが無ければ既定�
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 52);
+    assert_eq!(rules.len(), 55);
     assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
@@ -385,7 +395,7 @@ fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに�
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 51);
+    assert_eq!(rules.len(), 54);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
     // 番号 (J16) は出さず、やることの名前で書く
