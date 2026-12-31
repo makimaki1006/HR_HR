@@ -1568,7 +1568,8 @@ fn titles(c: &Chain, junction: &str) -> Vec<String> {
 }
 
 /// 入金: HubSpot の債権管理を正にする (D196・D199)。
-/// 着金待ちのまま期日 (6/30) を過ぎたら 3 営業日後に業務管理部へ件数で 1 行、「未入金」に入ったらすぐ業務管理部と CS へ
+/// 着金待ちのまま期日 (6/22) を過ぎたら 3 営業日後に業務管理部へ件数で 1 行、「未入金」に入ったら業務管理部にはすぐ、
+/// CS には 3 営業日後から (D206)
 async fn payment(c: &mut Chain) {
     receivable(
         c,
@@ -1576,27 +1577,30 @@ async fn payment(c: &mut Chain) {
         KEI_DEAL,
         "2027-06-15T10:00",
         "52019783",
-        "2027-06-30",
+        "2027-06-22",
     );
-    c.step("着金待ち (期日の 2 営業日後)", "2027-07-02T10:00", &[])
+    c.step("着金待ち (期日の 2 営業日後)", "2027-06-24T10:00", &[])
         .await;
-    let ask = [("J16f", "ops", "2027-07-05")];
-    c.step("着金待ちのまま 3 営業日", "2027-07-05T10:00", &ask)
+    let ask = [("J16f", "ops", "2027-06-25")];
+    c.step("着金待ちのまま 3 営業日", "2027-06-25T10:00", &ask)
         .await;
-    c.stage(PAY_DEAL, "2027-07-05T11:00", SAI, "52019784");
-    let rows = [("J16e", "cs1", "2027-07-05"), ("J16e", "ops", "2027-07-05")];
-    c.step("未入金に入れた", "2027-07-05T12:00", &rows).await;
+    c.stage(PAY_DEAL, "2027-06-25T11:00", SAI, "52019784");
+    let rows = [("J16e", "cs1", "2027-06-30"), ("J16e", "ops", "2027-06-25")];
+    c.step("未入金に入れた", "2027-06-25T12:00", &rows[1..])
+        .await;
+    c.step("2 営業日後", "2027-06-29T10:00", &rows[1..]).await;
+    c.step("CS にも出る日", "2027-06-30T10:00", &rows).await;
     c.set(
         PAY_DEAL,
-        "2027-07-05T13:00",
+        "2027-06-30T13:00",
         &[("planned_deposit_date", "2027-07-08")],
     );
     c.record(KEI_DEAL, "payment_check", "", "paid").await;
-    c.step("約束日と、食い違う印を入れた", "2027-07-05T14:00", &rows)
+    c.step("約束日と、食い違う印を入れた", "2027-06-30T14:00", &rows)
         .await;
     for t in titles(c, "J16e") {
         for want in [
-            "架空商事（入金の期日 2027/06/30・約束日 07/08 まで待つ）",
+            "架空商事（入金の期日 2027/06/22・約束日 07/08 まで待つ）",
             "HubSpot は「未入金」、経理の印は「確かめた」",
         ] {
             if !t.contains(want) {
@@ -1607,8 +1611,8 @@ async fn payment(c: &mut Chain) {
             c.errors.push(format!("題に「仮」か額がある: {t}"));
         }
     }
-    c.stage(PAY_DEAL, "2027-07-05T15:00", SAI, "52019785");
-    c.step("着金した", "2027-07-05T16:00", &[]).await;
+    c.stage(PAY_DEAL, "2027-06-30T15:00", SAI, "52019785");
+    c.step("着金した", "2027-06-30T16:00", &[]).await;
 }
 
 /// 定期 MTG → 90 日前 → 60 日前 → 解約 → 再契約の先
@@ -2098,6 +2102,7 @@ async fn 入金の一覧は債権管理に無い請求と食い違う請求だ�
     // 3004 は債権が無い。ほかに、請求の前のまま期日を過ぎたもの・期日が空のもの
     receivable(&c, "4005", "3001", now, "52019780", "2027-06-30");
     receivable(&c, "4006", "3001", now, "52019783", "");
+    receivable(&c, "4007", "3001", now, "52019781", "");
     c.record("3002", "payment_check", "", "not_paid").await;
     c.record("3003", "payment_check", "", "paid").await;
     c.watch_calendar = true;
@@ -2131,11 +2136,15 @@ async fn 入金の一覧は債権管理に無い請求と食い違う請求だ�
         "{body}"
     );
     assert!(body.contains("期日 （入っていません）"), "{body}");
+    assert!(
+        body.contains("入金日が入っていない請求が 1 件あります"),
+        "{body}"
+    );
 
     // 請求日が前の月までなのに、請求の前のままの分は、請求書の行に並ぶ
     let list = draft(&c, &of("J16c"), "2027-07-05T10:00").await;
     let send = list.iter().find(|d| d.id == "to-send").unwrap();
-    assert!(send.title.contains("1 件"), "{}", send.title);
+    assert!(send.title.contains("2 件"), "{}", send.title);
 
     // 未入金の下書き: 業務管理部には HubSpot の額と期日、CS には額を出さない。シートが無いので催促の案は出さない
     let rows: Vec<FlowTask> = (c.flow.snapshot().tasks.into_iter())
@@ -2146,7 +2155,7 @@ async fn 入金の一覧は債権管理に無い請求と食い違う請求だ�
         let d = draft(&c, t, "2027-07-05T10:00").await;
         let text = serde_json::to_string(&d).unwrap();
         assert!(
-            text.contains("HubSpot の債権管理は「未入金」です"),
+            text.contains("「未入金」のステージ") || text.contains("は「未入金」です"),
             "{text}"
         );
         assert_eq!(
@@ -2182,6 +2191,81 @@ async fn 入金の一覧は債権管理に無い請求と食い違う請求だ�
     );
 }
 
+/// 経理が「まだ入っていない」と入れた着金待ちは、1 件ずつの行 (J16e) だけに出し、件数の行 (J16f) に重ねない。
+/// 回収不能などの債権しか無い請求の印は、印の一覧の先頭に食い違いとして出す
+#[tokio::test]
+async fn 印のある請求は二重に出さず_消えもしない() {
+    let mut c = Chain::new("印と債権").await;
+    for id in ["3001", "3002", "3003"] {
+        c.deal(id, "2027-05-10T10:00", KEI, "900001", &[]);
+        c.record(id, "payment_check", "", "not_paid").await;
+    }
+    let now = "2027-06-01T10:00";
+    receivable(&c, "4001", "3001", now, "52019783", "2027-06-30");
+    receivable(&c, "4002", "3002", now, "52035896", "2027-06-30");
+    receivable(&c, "4003", "3003", now, "52019780", "2027-08-31");
+    c.watch_calendar = true;
+    c.step("", "2027-07-05T10:00", &[]).await;
+    let all = c.flow.snapshot().tasks;
+    let mine: BTreeSet<&str> = (all.iter())
+        .filter(|t| t.junction == "J16e")
+        .map(|t| t.object_id.as_str())
+        .collect();
+    assert_eq!(mine, BTreeSet::from(["4001"]));
+    assert_eq!(titles(&c, "J16f"), Vec::<String>::new());
+    let t = all.iter().find(|t| t.junction == "J16d").unwrap();
+    let list = draft(&c, t, "2027-07-05T10:00").await;
+    let mut rows: Vec<_> = (list[0].payments.as_ref().unwrap().iter())
+        .map(|r| (r.deal_id.as_str(), r.conflict, r.sheet.clone().unwrap()))
+        .collect();
+    rows.sort();
+    let said = |s: &str| format!("HubSpot の債権管理は「{s}」");
+    assert_eq!(
+        rows,
+        [
+            ("3002", true, said("回収不能")),
+            ("3003", true, said("請求書日付入力"))
+        ]
+    );
+}
+
+/// CS の文は、経理が「まだ入っていない」と入れたときだけ言い切る。計上の取引が 2 つなら「確かめた」を先に見る (D206)
+#[tokio::test]
+async fn csの文は経理の印があるときだけ言い切る() {
+    const UNSETTLED: &str = "まだ未入金とは決まっていません";
+    let mut c = Chain::new("CS の文").await;
+    for id in ["3001", "3002"] {
+        c.deal(id, "2027-05-10T10:00", KEI, "900001", &[]);
+    }
+    let now = "2027-07-01T10:00";
+    receivable(&c, "4001", "3001", now, "52019784", "2027-06-30");
+    c.with(|w| w.link(("deals", "4001"), ("deals", "3002")));
+    c.step("", "2027-07-06T10:00", &[]).await;
+    let row = (c.flow.snapshot().tasks.into_iter())
+        .find(|t| t.key.ends_with(":to:cs"))
+        .unwrap();
+    for (first, second, settled, clash) in [
+        ("", "", false, false),
+        ("not_paid", "", true, false),
+        ("not_paid", "paid", false, true),
+        ("paid", "not_paid", false, true),
+    ] {
+        c.record("3001", "payment_check", "", first).await;
+        c.record("3002", "payment_check", "", second).await;
+        let text = serde_json::to_string(&draft(&c, &row, "2027-07-06T10:00").await).unwrap();
+        assert_eq!(
+            !text.contains(UNSETTLED),
+            settled,
+            "{first}/{second} {text}"
+        );
+        assert_eq!(
+            text.contains("食い違っています"),
+            clash,
+            "{first}/{second} {text}"
+        );
+    }
+}
+
 /// 読めない間は、前に読めた分を時点つきで出す。一度も読めていなければ、未入金と決めつけず何も出さない
 #[tokio::test]
 async fn 債権管理を読めないとき未入金と決めつけない() {
@@ -2192,9 +2276,9 @@ async fn 債権管理を読めないとき未入金と決めつけない() {
             &c,
             PAY_DEAL,
             KEI_DEAL,
-            "2027-07-01T10:00",
+            "2027-06-25T10:00",
             "52019784",
-            "2027-06-30",
+            "2027-06-24",
         );
         if read_before {
             c.step("", "2027-07-01T10:00", &[]).await;
@@ -2234,7 +2318,7 @@ async fn シートの未入金は債権管理のステージに合わせる() {
         &c,
         "1007",
         KEI_DEAL,
-        "2027-07-05T09:00",
+        "2027-06-30T09:00",
         "52019784",
         "2027-06-30",
     );
@@ -3059,7 +3143,7 @@ async fn go_live(c: &mut Chain) {
     );
     want.extend([
         ("J16e", "ops", "2027-01-04"),
-        ("前:J16e", "cs1", "2026-12-11"),
+        ("前:J16e", "cs1", "2026-12-16"),
     ]);
     c.step("動かし始める日", "2027-01-04T10:00", &want).await;
     c.stage(PAY_DEAL, "2027-01-05T09:00", SAI, "52019785");

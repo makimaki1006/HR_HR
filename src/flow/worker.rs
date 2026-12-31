@@ -1556,7 +1556,7 @@ impl FlowState {
                 own: &own,
                 marked: &marked,
             };
-            let mut in_sheet: HashSet<String> = HashSet::new();
+            let (mut in_sheet, mut shown) = (HashSet::<String>::new(), HashSet::<String>::new());
             for rule in &rules {
                 if rule.rule.source != Some(RecordSource::OverduePayments) {
                     continue;
@@ -1568,6 +1568,7 @@ impl FlowState {
                         .map(|r| r.id.clone()),
                 );
                 let (mut list, notes) = super::receivables::unpaid_rows(&read, &around);
+                shown.extend(list.iter().map(|r| r.id.clone()));
                 problems.extend(
                     notes
                         .iter()
@@ -1583,7 +1584,8 @@ impl FlowState {
             }
             if let Some(id) = &waiting_id {
                 let in_sheet: HashSet<&str> = in_sheet.iter().map(String::as_str).collect();
-                let (list, notes) = super::receivables::waiting_rows(&read, &in_sheet, &around);
+                let (list, notes) =
+                    super::receivables::waiting_rows(&read, &in_sheet, &shown, &around);
                 let label = waiting_label.clone().unwrap_or_default();
                 inner.records.insert(
                     id.clone(),
