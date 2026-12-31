@@ -2225,7 +2225,7 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
             }
         };
     }
-    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o) = futures::join!(
+    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q) = futures::join!(
         main(true),
         main(false),
         branch!("未実施", not_held),
@@ -2244,7 +2244,7 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
         branch!("同じ取引が動く", one_deal),
         branch!("続きの契約", next_contract),
     );
-    for c in [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o] {
+    for c in [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q] {
         c.end(&mut seen, &mut made, &mut errors);
     }
 
