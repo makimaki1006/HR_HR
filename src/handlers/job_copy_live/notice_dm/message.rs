@@ -2,6 +2,7 @@
 use super::store::{Before, Seen};
 use super::{logins, Kind, Read, Role};
 use crate::crm::talk_review::slack_bot;
+use crate::handlers::helpers::group_counts;
 use crate::handlers::job_copy_live::listings::{
     company_key,
     tools::{
@@ -386,10 +387,11 @@ fn capped(items: &[String]) -> Vec<String> {
     }
     out
 }
-/// 1 つの枠に入る長さで分ける (項目の途中では切らない)。
+/// 件数に桁の区切りを入れ、1 つの枠に入る長さで分ける (項目の途中では切らない)。
 fn chunks(lines: &[String]) -> Vec<String> {
+    let lines: Vec<String> = (lines.iter()).map(|l| group_counts(l)).collect();
     let mut out: Vec<String> = Vec::new();
-    for l in lines {
+    for l in &lines {
         match out.last_mut() {
             Some(b) if b.chars().count() + l.chars().count() < BLOCK_CHARS => {
                 b.push('\n');

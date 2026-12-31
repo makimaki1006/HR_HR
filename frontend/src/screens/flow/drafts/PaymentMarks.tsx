@@ -5,6 +5,7 @@ import { useState } from "react";
 import type { FlowPaymentRow } from "../../../generated/FlowPaymentRow";
 import { formatDateTimeJst } from "../../job-copy/format";
 import { OutLink } from "../../job-copy/Pressable";
+import { formatCount } from "../flowModel";
 import { DraftCard, safeHref, type DraftViewProps, type PaymentMark } from "../draftParts";
 
 /** Rust の `records::PAYMENT_CHECK` と同じ種類名。 */
@@ -67,8 +68,8 @@ function Rows({
           }}
         >
           {to === ""
-            ? `選んだ ${String(chosen.length)} 件の印を取り消す`
-            : `選んだ ${String(chosen.length)} 件を「確かめた」にする`}
+            ? `選んだ ${formatCount(chosen.length)} 件の印を取り消す`
+            : `選んだ ${formatCount(chosen.length)} 件を「確かめた」にする`}
         </button>
         {chosen.length > MAX_MARKS && ` 1 回に ${String(MAX_MARKS)} 件までです。`}
       </p>
@@ -190,7 +191,7 @@ export default function PaymentMarks(props: DraftViewProps) {
             rows.map((r) => ({ deal_id: r.deal_id, value, base: r.mark })),
           ).then((res) => {
             if (res === null || res.saved.length === 0) return;
-            const n = String(res.saved.length);
+            const n = formatCount(res.saved.length);
             setLast({
               text: value === "" ? `${n} 件の印を取り消しました。` : `${n} 件を「確かめた」にしました。`,
               undo: rows
@@ -217,7 +218,7 @@ export default function PaymentMarks(props: DraftViewProps) {
               });
             }}
           >
-            この {last.undo.length} 件を元に戻す
+            この {formatCount(last.undo.length)} 件を元に戻す
           </button>
         </p>
       )}
@@ -233,11 +234,11 @@ export default function PaymentMarks(props: DraftViewProps) {
               <p>印を付ける請求はありません。</p>
             )}
             {open.length > 0 && (
-              <Rows rows={open} caption={`入金を見る請求 ${String(open.length)} 件`} busy={busy} mark={mark} bulk={bulk} to="paid" />
+              <Rows rows={open} caption={`入金を見る請求 ${formatCount(open.length)} 件`} busy={busy} mark={mark} bulk={bulk} to="paid" />
             )}
             {done.length > 0 && (
               <details>
-                <summary>確かめた請求 {done.length} 件</summary>
+                <summary>確かめた請求 {formatCount(done.length)} 件</summary>
                 <Rows rows={done} caption="確かめた請求" busy={busy} mark={mark} bulk={bulk} to="" />
               </details>
             )}

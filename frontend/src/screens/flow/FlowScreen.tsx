@@ -55,6 +55,7 @@ import {
   type Person,
   type TaskFold,
   type TaskGroup,
+  formatCount,
 } from "./flowModel";
 import type { FlowTask } from "../../generated/FlowTask";
 import type { FlowTasksResponse } from "../../generated/FlowTasksResponse";
@@ -198,7 +199,7 @@ function Row({
       <th scope="row">
         <span className="flow-action">{task.action}</span>
         <small className="flow-rule">{task.junction_label}</small>
-        {task.count !== null && <small className="flow-rule">対象 {task.count} 件</small>}
+        {task.count !== null && <small className="flow-rule">対象 {formatCount(task.count)} 件</small>}
         {hasDraft && (
           <button
             type="button"
@@ -373,7 +374,7 @@ function FoldRow({
       : fold.today > 0
         ? "flow-row flow-fold flow-row-today"
         : "flow-row flow-fold";
-  const count = `${String(fold.tasks.length)} 件`;
+  const count = `${formatCount(fold.tasks.length)} 件`;
   const states = fold.tasks.map(assigneeState);
   const missing = states.filter((state) => state === "fallback").length;
   const candidates = states.filter((state) => state === "candidate").length;
@@ -395,10 +396,10 @@ function FoldRow({
       <td>
         <strong>{count}</strong>
         {missing > 0 && (
-          <span className="flow-mark flow-mark-missing">担当が決まっていない {missing} 件</span>
+          <span className="flow-mark flow-mark-missing">担当が決まっていない {formatCount(missing)} 件</span>
         )}
         {candidates > 0 && (
-          <span className="flow-mark flow-mark-candidate">担当は候補 {candidates} 件</span>
+          <span className="flow-mark flow-mark-candidate">担当は候補 {formatCount(candidates)} 件</span>
         )}
         {fold.nextMeeting !== null && (
           <small className="flow-rule">
@@ -412,10 +413,10 @@ function FoldRow({
       <td data-label="一番早い期限">
         <time dateTime={dueOn}>{formatDateJst(dueOn, "—")}</time>
         {fold.overdue > 0 && (
-          <span className="flow-mark flow-mark-overdue">▲ 期限を過ぎた {fold.overdue} 件</span>
+          <span className="flow-mark flow-mark-overdue">▲ 期限を過ぎた {formatCount(fold.overdue)} 件</span>
         )}
         {fold.today > 0 && (
-          <span className="flow-mark flow-mark-today">◆ 今日 {fold.today} 件</span>
+          <span className="flow-mark flow-mark-today">◆ 今日 {formatCount(fold.today)} 件</span>
         )}
       </td>
       <td className={longest > 0 ? "flow-num" : "flow-num flow-cell-none"} data-label="過ぎた日数">
@@ -506,12 +507,12 @@ function Group({
     >
       <summary className="flow-group-head">
         <span className="flow-stage">{group.label}</span>
-        <span className="flow-count">{group.tasks.length} 件</span>
+        <span className="flow-count">{formatCount(group.tasks.length)} 件</span>
         {group.overdue > 0 && (
-          <span className="flow-mark flow-mark-overdue">▲ 期限を過ぎた {group.overdue} 件</span>
+          <span className="flow-mark flow-mark-overdue">▲ 期限を過ぎた {formatCount(group.overdue)} 件</span>
         )}
         {group.today > 0 && (
-          <span className="flow-mark flow-mark-today">◆ 今日 {group.today} 件</span>
+          <span className="flow-mark flow-mark-today">◆ 今日 {formatCount(group.today)} 件</span>
         )}
       </summary>
       <div className="flow-scroll">
@@ -569,7 +570,7 @@ function CarriedDetails({
       <summary className="flow-group-head">
         <span className="flow-stage">{group.label}</span>
         {showAssignee && <span>{group.assignee}</span>}
-        <span className="flow-count">前から残っているもの {group.count} 件</span>
+        <span className="flow-count">前から残っているもの {formatCount(group.count)} 件</span>
       </summary>
       {open && (
         <div className="flow-scroll">
@@ -638,7 +639,7 @@ function Notes({ data, startOpen }: { data: FlowTasksResponse; startOpen: boolea
   return (
     <details id={NOTES_ID} className="flow-notes" open={startOpen}>
       <summary>
-        {data.problems.length > 0 && `読めなかったもの・注意 ${String(data.problems.length)} 件`}
+        {data.problems.length > 0 && `読めなかったもの・注意 ${formatCount(data.problems.length)} 件`}
         <span className="flow-count">
           最後に確かめたのは {formatDateTimeJst(data.as_of, "時刻不明")}
         </span>
@@ -726,17 +727,17 @@ function Body({
     <>
       <p className="jc-snapshot-summary">
         <span>
-          期限を過ぎた <strong>{counts.overdue}</strong> 件
+          期限を過ぎた <strong>{formatCount(counts.overdue)}</strong> 件
         </span>
         <span>
-          今日 <strong>{counts.today}</strong> 件
+          今日 <strong>{formatCount(counts.today)}</strong> 件
         </span>
         <span>
-          あと <strong>{counts.later}</strong> 件
+          あと <strong>{formatCount(counts.later)}</strong> 件
         </span>
         {data.stale && <span>少し古い内容です</span>}
         {data.problems.length > 0 && (
-          <a href={`#${NOTES_ID}`}>読めなかったもの・注意 {data.problems.length} 件（下）</a>
+          <a href={`#${NOTES_ID}`}>読めなかったもの・注意 {formatCount(data.problems.length)} 件（下）</a>
         )}
       </p>
       <div className="flow-body">
@@ -773,7 +774,7 @@ function Body({
                   <option value={ALL_PEOPLE}>全員</option>
                   {people.map((p) => (
                     <option key={p.email} value={p.email}>
-                      {p.name}（{p.rows} 行）
+                      {p.name}（{formatCount(p.rows)} 行）
                     </option>
                   ))}
                 </select>

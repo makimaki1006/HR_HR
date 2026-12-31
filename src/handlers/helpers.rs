@@ -386,6 +386,20 @@ mod strip_county_tests {
     }
 }
 
+/// 文の中の 4 桁以上の件数・人数 (「1234 件」「1234人」) に桁の区切りを入れる。ほかの数字 (年・番号・URL) は変えない
+pub fn group_counts(text: &str) -> String {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(^|[^0-9A-Za-z,./_=-])([0-9]{4,15})( ?[件人])").expect("固定の正規表現")
+    });
+    RE.replace_all(text, |c: &regex::Captures| {
+        let n = c[2]
+            .parse()
+            .map_or_else(|_| c[2].to_string(), format_number);
+        format!("{}{n}{}", &c[1], &c[3])
+    })
+    .into_owned()
+}
+
 /// 数値を3桁区切りフォーマット
 pub fn format_number(n: i64) -> String {
     let s = n.to_string();
