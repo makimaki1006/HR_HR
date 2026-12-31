@@ -66,6 +66,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J08c: "meeting", // ヨミの商談が止まっている（毎週月曜から）
   J09: "meeting", // 商談日が来た → BPO の取引を実施処理・未実施処理へ
   J09b: "meeting", // 商談が実施できなかった → 取り直すか、次回架電日を入れる
+  J09c: "meeting", // 済んだ商談が商談実施処理のまま → 結果を入れる
   J10: "order", // 商談 → A ヨミ（申込書を送る）
   J10c: "order", // 申込書を送って 2 営業日 → 返事を確かめる
   J12: "order", // A ヨミ → 申込書を作って送る
@@ -84,6 +85,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J18: "handover", // 担当が決まった → FS から CS へ引き継ぐ
   J19: "first", // 契約開始日 → 初回 MTG
   J19b: "first", // 初回 MTG の予定日の翌営業日 → 初回 MTG
+  J19c: "first", // 続きの契約 → 条件と次の MTG を確かめる
   J20b: "listing", // 初回 MTG → 掲載前の確認
   J20: "listing", // 初回 MTG → 議事・宿題 → 求人の初稿 → 掲載
   J20c: "operation", // MTG で約束したこと（初回・定期のどちらの MTG も）

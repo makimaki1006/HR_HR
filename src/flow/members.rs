@@ -119,7 +119,6 @@ pub async fn read(
         now.date_naive(),
         &cal,
         cfg.lookback_days,
-        &mut crate::flow::read::SharedReads::default(),
         &mut stats,
     )
     .await

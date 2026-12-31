@@ -205,6 +205,7 @@ pub struct CompanyDeal {
     pub stage: String,
     pub created_ms: i64,
     pub contract_start: Option<NaiveDate>,
+    pub contract_end: Option<NaiveDate>,
 }
 
 impl FlowRecord {
@@ -391,6 +392,7 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         | Condition::UnrecordedSinceGoLive { .. }
         | Condition::ContractNotCancelled { .. }
         | Condition::NoNextContract { .. }
+        | Condition::Renewal { .. }
         | Condition::NoNewerCompanyDeal
         | Condition::NoBookingDeal
         | Condition::WinbackClear
@@ -497,6 +499,15 @@ fn time_conditions_hold(
             pipelines,
             not_stage_ids,
         } => has_next_contract(r, pipelines, not_stage_ids) == Some(false),
+        Condition::Renewal {
+            renewal,
+            pipeline,
+            ended_stage_ids,
+            not_stage_ids,
+        } => {
+            let is = is_renewal(r, pipeline, ended_stage_ids, not_stage_ids);
+            is.unwrap_or(false) == *renewal
+        }
         Condition::NoBookingDeal => r.prop(BOOKING_DEAL) == Some("no"),
         Condition::WinbackClear => r.prop(WINBACK) == Some("show"),
         Condition::NoteOnStartDay => r.prop(NOTE_ON_START_DAY) == Some("yes"),
@@ -547,6 +558,26 @@ fn has_next_contract(
         pipelines.contains(&d.pipeline)
             && !not_stage_ids.contains(&d.stage)
             && d.contract_start.is_some_and(|s| s > start)
+    }))
+}
+
+/// 同じ会社で続いている契約の、次の契約か ([`Condition::Renewal`])。
+/// 取引の多い会社・同じ会社の取引か契約開始日が分からない取引は None
+fn is_renewal(
+    r: &FlowRecord,
+    pipeline: &str,
+    ended: &[String],
+    not_stage_ids: &[String],
+) -> Option<bool> {
+    if many_company_deals(r) {
+        return None;
+    }
+    let (deals, start) = (r.company_deals.as_ref()?, contract_start(r)?);
+    Some(deals.iter().any(|d| {
+        d.pipeline == pipeline
+            && !ended.contains(&d.stage)
+            && !not_stage_ids.contains(&d.stage)
+            && d.contract_end.and_then(|e| e.succ_opt()) == Some(start)
     }))
 }
 
@@ -608,6 +639,9 @@ pub(crate) fn many_company_deals(r: &FlowRecord) -> bool {
 /// [`Condition::NoteOnStartDay`] の答えを読み取り側が記録に入れる所 (HubSpot の項目ではない)。
 /// `"yes"` = 始まりの日に作られたメモがある、`"no"` = 無い。始まりの日が今日でない取引には入れない
 pub const NOTE_ON_START_DAY: &str = "flow_note_on_start_day";
+
+/// `start_when_set` の項目に今の値が入った日時を、読み取り側が記録に入れる所 (HubSpot の項目ではない)
+pub const VALUE_SET_AT: &str = "flow_value_set_at";
 
 /// 計算から受け取る記録のうち、その取引のことだとまだ言い切れないもの (`"yes"`)。
 /// `unless_rule` で外すときは数えない (例: この商談のものか分からない申込書では、返事を待つ行を消さない。D127)
@@ -854,7 +888,8 @@ pub fn carry_split_day(
 }
 
 /// `days_passed_since` の条件の日 (その日付の n 日後) の一番遅い日。この日より前には出さない (D139)。
-/// `unless_after` の日付より後の日付 (契約開始が満了より後などの入力の誤り) は、待たない
+/// `unless_after` の日付より後の日付 (契約開始が満了より後などの入力の誤り) は、待たない。
+/// `start_when_set` の項目に値が入った日もここに入る (D169)
 fn held_until(rule: &ResolvedRule, r: &FlowRecord) -> Option<NaiveDate> {
     rule.rule
         .conditions
@@ -877,6 +912,7 @@ fn held_until(rule: &ResolvedRule, r: &FlowRecord) -> Option<NaiveDate> {
             }
             _ => None,
         })
+        .chain(day_of(r, VALUE_SET_AT))
         .max()
 }
 
@@ -1013,8 +1049,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         out.tasks.extend(calendar_tasks(rule, ctx));
         return out;
     }
-    let lookback = rule.rule.lookback_days.unwrap_or(ctx.default_lookback_days);
-    let cutoff = today - Duration::days(lookback as i64);
+    let cutoff = rule.cutoff(today, ctx.default_lookback_days);
     // 預かりは担当ごとの件数の決まりから作る (読み取り側の apply_holding)。ここでは何も出さない
     if rule.rule.aggregate == Some(Aggregate::Holding) {
         return out;

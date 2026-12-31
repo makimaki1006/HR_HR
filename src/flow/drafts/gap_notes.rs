@@ -1,4 +1,4 @@
-//! 6-6 通しの試験で見つかった切れ目の行 (J08c・J09b・J24b・J24c) に添える短い説明。
+//! 6-6 通しの試験で見つかった切れ目の行 (J08c・J09b・J09c・J19c・J24b・J24c) に添える短い説明。
 //!
 //! 何を見て、何をすれば行が消えるかを出す。担当ごとに 1 行にまとめた決まり (J08c・J09b) では、
 //! 数えた取引の一覧も出す。読むだけで、HubSpot に書かない・送らない。AI は呼ばない。
@@ -23,6 +23,14 @@ const ROWS: usize = 50;
 
 pub struct GapNotes;
 
+/// 契約の行に添える取引の項目 (最初の 2 つは日付。続きの契約の行だけ、条件の 2 つも出す)
+const CONTRACT_FIELDS: [(&str, &str); 4] = [
+    ("契約開始日", "contract_start_date"),
+    ("契約満了日", "contract_expiration_date"),
+    ("プラン", "contract_plan"),
+    ("金額", "amount"),
+];
+
 /// (決まりID, 見る所, 消える条件)
 const NOTES: &[(&str, &str, &str)] = &[
     (
@@ -34,6 +42,16 @@ const NOTES: &[(&str, &str, &str)] = &[
         "J09b",
         "次回架電日と、「商談未実施処理」に入った日を見ます。次回架電日が空のものも入っています。",
         "次回架電日に今日以降の日を入れる、または日を取り直してアポ日確定などへ移すと、一覧から外れます。",
+    ),
+    (
+        "J09c",
+        "「商談実施処理」に入ってから 2 営業日たった取引です。",
+        "商談の結果に合うステージ（ヨミか失注）へ移すと、1 時間ほどで消えます。",
+    ),
+    (
+        "J19c",
+        "同じ会社に、この契約の前まで続いていた納品管理の契約があるので、担当決定の案内・引き継ぎ・初回 MTG の行は出していません。前の契約から変わる条件と、次の MTG の日を確かめます。",
+        "確かめたら「済み」を押すか、運用中のステージへ移すと消えます。新しいお客様や別の拠点の契約だったら、引き継ぎと初回 MTG を別に進めてください。",
     ),
     (
         "J24b",
@@ -55,7 +73,7 @@ impl Drafter for GapNotes {
         "見る所と、消える条件"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        &["J08c", "J09b", "J24b", "J24c"]
+        &["J08c", "J09b", "J09c", "J19c", "J24b", "J24c"]
     }
     fn build<'a>(
         &'a self,
@@ -85,20 +103,26 @@ impl Drafter for GapNotes {
                     list_rows(&mut d, &rows, truncated);
                 }
                 None if task.object_type == FlowObjectType::Deal && !task.object_id.is_empty() => {
+                    let fields: &[(&str, &str)] = match task.junction.as_str() {
+                        "J09c" => &[],
+                        // 金額が並ぶので、担当と管理者だけに見せる
+                        "J19c" => {
+                            d.audience = FlowAudience::Owner;
+                            &CONTRACT_FIELDS
+                        }
+                        _ => &CONTRACT_FIELDS[..2],
+                    };
+                    if fields.is_empty() {
+                        return Ok(vec![d]);
+                    }
+                    let names: Vec<&str> = fields.iter().map(|(_, n)| *n).collect();
                     let deal = ctx
                         .hubspot()?
-                        .get_object(
-                            "deals",
-                            &task.object_id,
-                            &["contract_start_date", "contract_expiration_date"],
-                        )
+                        .get_object("deals", &task.object_id, &names)
                         .await?;
-                    for (label, name) in [
-                        ("契約開始日", "contract_start_date"),
-                        ("契約満了日", "contract_expiration_date"),
-                    ] {
+                    for (label, name) in fields {
                         d.fields.push(FlowDraftField {
-                            label: label.into(),
+                            label: label.to_string(),
                             current: prop(&deal, name).map(String::from),
                             proposed: None,
                             source: "HubSpot の取引".into(),
