@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { jobs } from './data';
 import type { JobCopyRecord } from './data';
 import { DetailBand, MarketNowBar } from './DetailBand';
@@ -71,6 +71,9 @@ describe('基準日と窓の課金', () => {
 });
 
 describe('求人のページの上の帯の表示', () => {
+  // 今年と違う年の日付は年つきで出すので、試験の今日を見本の年 (2026 年) に固定する
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-10-13T12:00:00+09:00')); });
+  afterEach(() => { vi.useRealTimers(); });
   it('数字を単位付きで表示する', () => {
     const { container } = render(<DetailBand job={job} billing={[bill('2026-09-08', '2026-10-05', 30000)]} />);
     expect(screen.getByTestId('band-recent').textContent).toBe('20件9/8〜10/5・前の4週は13件');
