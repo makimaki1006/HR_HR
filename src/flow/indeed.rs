@@ -130,6 +130,8 @@ pub struct IndeedJob {
 pub struct ParsedSet {
     /// 調べものの鍵。表は空 (入れるときに決める)
     pub key: String,
+    /// もとの鍵 (公式の検索を 1 つのファイルの中で分けたときも、分ける前の鍵)
+    pub base: String,
     pub kind: IndeedKind,
     /// 何で調べたか (検索の言葉・場所など)
     pub label: String,
@@ -430,6 +432,7 @@ fn acc_for<'a>(acc: &'a mut Vec<Acc>, key: &str, make: impl FnOnce() -> ParsedSe
 fn empty_set(key: &str, kind: IndeedKind) -> ParsedSet {
     ParsedSet {
         key: key.into(),
+        base: key.into(),
         kind,
         label: String::new(),
         company_name: String::new(),
@@ -555,7 +558,11 @@ fn parse_official(h: &Header, records: &[csv::StringRecord]) -> Parsed {
         c("求人のURL"),
         c("取得日時UTC"),
     );
+    let rank_i = c("順位");
     let mut acc: Vec<Acc> = Vec::new();
+    // 日・目的・言葉・場所 → (何回目の検索か, 前の行の順位)。順位が前の行より大きくならなければ、
+    // 次の検索 (同じ条件で調べた別の会社など) が始まったとみなして別の調べものにする
+    let mut runs: HashMap<String, (u32, Option<u32>)> = HashMap::new();
     let (mut rows, mut skipped) = (0, 0);
     for r in records {
         let title = cell(r, title_i);
@@ -570,9 +577,25 @@ fn parse_official(h: &Header, records: &[csv::StringRecord]) -> Parsed {
             cell(r, q_i),
             cell(r, l_i),
         );
-        let key = format!("official:{day}|{purpose}|{q}|{l}");
+        let base = format!("official:{day}|{purpose}|{q}|{l}");
+        let rank = cell(r, rank_i).parse::<u32>().ok();
+        let run = runs.entry(base.clone()).or_insert((1, None));
+        if let (Some(now), Some(before)) = (rank, run.1) {
+            if now <= before {
+                run.0 += 1;
+            }
+        }
+        if rank.is_some() {
+            run.1 = rank;
+        }
+        let key = if run.0 == 1 {
+            base.clone()
+        } else {
+            format!("{base}#run{}", run.0)
+        };
         let a = acc_for(&mut acc, &key, || {
             let mut s = empty_set(&key, IndeedKind::Official);
+            s.base = base.clone();
             let search = label_of(IndeedKind::Official, "", &q, &l);
             s.label = [day.as_str(), purpose.as_str(), search.as_str()]
                 .iter()
@@ -951,9 +974,17 @@ fn log_key(key: &str) -> String {
     format!("{prefix}:(伏せた):{hash}")
 }
 
-/// 入れられなかった理由。何も入っていない (まとめて 1 回で書くので、途中までにはならない)。
+/// 入れられなかった理由。まとめて 1 回で書くので、途中までにはならない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError(pub String);
+
+impl StoreError {
+    /// 監査 DB が文を断った (書いていないと分かる)。それ以外 (送れなかった・返事が無い・読めない) は、
+    /// 書けたかどうか分からない
+    pub fn surely_not_written(&self) -> bool {
+        self.0.starts_with("Turso SQL error:")
+    }
+}
 
 /// 読んだ調べものを置く。`deal_company_ids` は取引の会社の番号 (HubSpot)。
 ///
@@ -1011,7 +1042,7 @@ pub async fn store(
         let base = if s.kind == IndeedKind::Table {
             key.clone()
         } else {
-            s.key.clone()
+            s.base.clone()
         };
         prepared.push((
             serde_json::json!({
@@ -1104,15 +1135,19 @@ pub async fn store(
 }
 
 /// 取引に出す調べものの条件 (この取引に付いたもの・取引の会社の番号が付いたもの)。
+/// 職種×地域の調べものは、取引に付けても人が選ぶ一覧に残し、ほかの取引にも付けられる。付いた取引は
+/// `flow_indeed_links` に持つ (1 つの取引に 1 行)。
 fn deal_filter(deal_mark: &str, companies: &[String], first: usize) -> String {
+    let linked =
+        format!("set_key IN (SELECT set_key FROM flow_indeed_links WHERE deal_id = {deal_mark})");
     if companies.is_empty() {
-        return format!("deal_id = {deal_mark}");
+        return format!("(deal_id = {deal_mark} OR {linked})");
     }
     let marks: Vec<String> = (first..first + companies.len())
         .map(|i| format!("?{i}"))
         .collect();
     format!(
-        "(deal_id = {deal_mark} OR company_key IN ({}))",
+        "(deal_id = {deal_mark} OR {linked} OR company_key IN ({}))",
         marks.join(", ")
     )
 }
@@ -1174,7 +1209,7 @@ pub async fn for_deals(
         .collect();
     keys.sort();
     keys.dedup();
-    let (rows, hidden) = blocking(audit, move |t| {
+    let (rows, hidden, links) = blocking(audit, move |t| {
         let marks = |from: usize, n: usize| {
             (from..from + n)
                 .map(|i| format!("?{i}"))
@@ -1182,7 +1217,8 @@ pub async fn for_deals(
                 .join(", ")
         };
         let mut sql = format!(
-            "SELECT {COLUMNS} FROM flow_indeed_sets WHERE deal_id IN ({})",
+            "SELECT {COLUMNS} FROM flow_indeed_sets WHERE deal_id IN ({0}) \
+             OR set_key IN (SELECT set_key FROM flow_indeed_links WHERE deal_id IN ({0}))",
             marks(1, ids.len())
         );
         if !keys.is_empty() {
@@ -1213,7 +1249,21 @@ pub async fn for_deals(
                 (s("deal_id"), s("set_key"))
             })
             .collect();
-        Ok((rows, hidden))
+        let links: std::collections::HashSet<(String, String)> = t
+            .query(
+                &format!(
+                    "SELECT deal_id, set_key FROM flow_indeed_links WHERE deal_id IN ({})",
+                    marks(1, ids.len())
+                ),
+                &id_params,
+            )?
+            .iter()
+            .map(|r| {
+                let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                (s("deal_id"), s("set_key"))
+            })
+            .collect();
+        Ok((rows, hidden, links))
     })
     .await?;
     let mut out: HashMap<String, Vec<IndeedSet>> = HashMap::new();
@@ -1222,6 +1272,7 @@ pub async fn for_deals(
             .iter()
             .filter(|s| {
                 s.deal_id.as_deref() == Some(deal.as_str())
+                    || links.contains(&(deal.clone(), s.key.clone()))
                     || s.company_key
                         .as_deref()
                         .is_some_and(|k| companies.iter().any(|c| format!("hs:{c}") == k))
@@ -1279,9 +1330,10 @@ pub async fn read_with_companies(
     )
 }
 
-/// 人が選ぶ一覧 (会社が決められず、まだどの取引にも付いていない調べもの。直近 [`PENDING_DAYS`] 日)。
-/// 同じもとの鍵 (同じ名前など) の調べものが付いている取引も添える (別の会社のことがあるため)。
-pub async fn pending(audit: &AuditDb) -> Result<Vec<IndeedSet>, String> {
+/// 人が選ぶ一覧 (会社が決められず、まだどの取引にも付いていない調べもの。職種×地域は付けた後も残る。
+/// 直近 [`PENDING_DAYS`] 日の新しい [`PENDING_LIMIT`] 件)。同じもとの鍵 (同じ名前など) の調べものが付いている
+/// 取引も添える (別の会社のことがあるため)。2 つ目は、出さなかった分の件数。
+pub async fn pending(audit: &AuditDb) -> Result<(Vec<IndeedSet>, u32), String> {
     let since = (chrono::Utc::now() - chrono::Duration::days(PENDING_DAYS))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
@@ -1298,18 +1350,30 @@ pub async fn pending(audit: &AuditDb) -> Result<Vec<IndeedSet>, String> {
             .iter()
             .map(row)
             .collect();
+        let total = t
+            .query(
+                "SELECT COUNT(*) AS n FROM flow_indeed_sets WHERE deal_id IS NULL AND company_key IS NULL \
+                 AND imported_at >= ?1",
+                &[&since],
+            )?
+            .first()
+            .and_then(|r| r.get("n").and_then(Value::as_i64))
+            .unwrap_or(0);
+        let more = (total.max(0) as usize).saturating_sub(sets.len()) as u32;
         let mut bases: Vec<String> = sets.iter().map(|s| s.base_key.clone()).collect();
         bases.sort();
         bases.dedup();
         if bases.is_empty() {
-            return Ok(sets);
+            return Ok((sets, more));
         }
         let marks: Vec<String> = (1..=bases.len()).map(|i| format!("?{i}")).collect();
         let params: Vec<&dyn ToSqlTurso> = bases.iter().map(|k| k as &dyn ToSqlTurso).collect();
         let mut attached: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for r in t.query(
             &format!(
-                "SELECT base_key, deal_id FROM flow_indeed_sets WHERE deal_id IS NOT NULL AND base_key IN ({})",
+                "SELECT base_key, deal_id FROM flow_indeed_sets WHERE deal_id IS NOT NULL AND base_key IN ({0}) \
+                 UNION SELECT s.base_key, l.deal_id FROM flow_indeed_links l JOIN flow_indeed_sets s ON s.set_key = l.set_key \
+                 WHERE s.base_key IN ({0})",
                 marks.join(", ")
             ),
             &params,
@@ -1323,7 +1387,7 @@ pub async fn pending(audit: &AuditDb) -> Result<Vec<IndeedSet>, String> {
             deals.dedup();
             s.same_base_deals = deals;
         }
-        Ok(sets)
+        Ok((sets, more))
     })
     .await
 }
@@ -1365,10 +1429,22 @@ pub async fn assign(
         audit.clone(),
     );
     blocking(audit, move |t| {
+        let now = crate::audit::now_iso8601();
+        // 職種×地域は、ほかの取引でも使えるように付けた取引を別に持つ (一覧に残る)
+        let linked = t.query(
+            "INSERT INTO flow_indeed_links (deal_id, set_key, linked_by, linked_at) \
+             SELECT ?1, set_key, ?2, ?3 FROM flow_indeed_sets WHERE set_key = ?4 AND kind = 'market' AND company_key IS NULL \
+             ON CONFLICT(deal_id, set_key) DO NOTHING RETURNING set_key",
+            &[&deal, &who.email, &now, &key],
+        )?;
+        if !linked.is_empty() {
+            trail(&a, &who, &deal, &key, "link");
+            return Ok(AssignOutcome::Done);
+        }
         let rows = t.query(
             "UPDATE flow_indeed_sets SET deal_id = ?1, assigned_by = ?2, assigned_at = ?3 \
-             WHERE set_key = ?4 AND deal_id IS NULL AND company_key IS NULL AND kind <> 'table' RETURNING set_key",
-            &[&deal, &who.email, &crate::audit::now_iso8601(), &key],
+             WHERE set_key = ?4 AND deal_id IS NULL AND company_key IS NULL AND kind NOT IN ('table', 'market') RETURNING set_key",
+            &[&deal, &who.email, &now, &key],
         )?;
         if rows.is_empty() {
             return Ok(AssignOutcome::Gone);
@@ -1381,6 +1457,7 @@ pub async fn assign(
 
 /// この取引から外す。
 ///
+/// - 職種×地域 → この取引の分だけ外す (一覧とほかの取引には残る)
 /// - 人が付けた調べもの → 人が選ぶ一覧に戻す
 /// - 貼り付けた表 → 消す
 /// - 会社の番号で出ているもの → この取引に出さない印を残す (入れ直しても戻らない。[`restore`] で戻す)
@@ -1402,6 +1479,14 @@ pub async fn remove_from_deal(
     let companies: Vec<String> = company_ids.iter().map(|c| format!("hs:{c}")).collect();
     blocking(audit, move |t| {
         let now = crate::audit::now_iso8601();
+        let unlinked = t.query(
+            "DELETE FROM flow_indeed_links WHERE deal_id = ?1 AND set_key = ?2 RETURNING set_key",
+            &[&deal, &key],
+        )?;
+        if !unlinked.is_empty() {
+            trail(&a, &who, &deal, &key, "unlink");
+            return Ok(AssignOutcome::Done);
+        }
         let back = t.query(
             "UPDATE flow_indeed_sets SET deal_id = NULL, assigned_by = ?1, assigned_at = ?2 \
              WHERE set_key = ?3 AND deal_id = ?4 AND company_key IS NULL AND kind <> 'table' RETURNING set_key",
@@ -1730,6 +1815,8 @@ pub struct IndeedDealResponse {
     /// この取引から外したもの (会社の番号で出るもの。戻せる)
     pub hidden: Vec<IndeedSet>,
     pub pending: Vec<IndeedSet>,
+    /// 人が選ぶ一覧に出さなかった分 (新しい [`PENDING_LIMIT`] 件だけを出す)
+    pub pending_more: u32,
 }
 
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {

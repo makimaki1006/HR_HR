@@ -4,7 +4,15 @@
 // 会社を決められない調べもの（会社名だけ・職種と地域・公式の検索）は、人が選ぶ一覧から、この取引に付ける。
 // 機能が止まっている間（スイッチが off）は、この欄を出さない。
 import { useCallback, useEffect, useState } from "react";
-import { apiGet, apiPost, ApiHttpError, type ApiError, type ApiResult } from "../../../api/client";
+import {
+  apiGet,
+  apiPost,
+  ApiHttpError,
+  ApiNetworkError,
+  ApiTimeoutError,
+  type ApiError,
+  type ApiResult,
+} from "../../../api/client";
 import type { FlowIndeedDealResponse } from "../../../generated/FlowIndeedDealResponse";
 import type { FlowIndeedImportResponse } from "../../../generated/FlowIndeedImportResponse";
 import type { FlowIndeedSet } from "../../../generated/FlowIndeedSet";
@@ -17,6 +25,16 @@ const KIND_LABEL: Record<FlowIndeedSet["kind"], string> = {
   official: "公式の検索",
   table: "貼り付けた表",
 };
+
+/** 書けたかどうか分からないときの文（Rust の routes_indeed::UNKNOWN と同じ）。 */
+export const UNKNOWN =
+  "入ったか確かめられません。開き直して確かめてください。CSV の分は、もう一度入れても二重になりません（貼り付けた表だけは二重になることがあります）";
+
+/** 送った後に返事が無い（待ちが切れた・通信が切れた）ときは、書けたかどうか分からない。 */
+function sendErrorText(error: ApiError, fallback: string): string {
+  if (error instanceof ApiTimeoutError || error instanceof ApiNetworkError) return UNKNOWN;
+  return errorText(error, fallback);
+}
 
 function errorText(error: ApiError, fallback: string): string {
   if (error instanceof ApiHttpError) {
@@ -91,14 +109,21 @@ function importText(r: FlowIndeedImportResponse): string {
 /** 外すボタンの名前（調べものの付き方で、外したあとが違う）。 */
 function removeLabel(s: FlowIndeedSet): string {
   if (s.kind === "table") return "消す";
-  return s.company_key === null ? "この取引から外す（一覧に戻す）" : "この取引に出さない";
+  if (s.company_key !== null) return "この取引に出さない";
+  return s.kind === "market" ? "この取引から外す" : "この取引から外す（一覧に戻す）";
 }
 
 function removedText(s: FlowIndeedSet): string {
   if (s.kind === "table") return "貼り付けた表を消しました。";
-  return s.company_key === null
-    ? "この取引から外し、会社を決められなかった調べものの一覧に戻しました。"
-    : "この取引には出さないようにしました。入れ直しても戻りません。";
+  if (s.company_key !== null) return "この取引には出さないようにしました。入れ直しても戻りません。";
+  return s.kind === "market"
+    ? "この取引から外しました。ほかの取引に付いた分は、そのままです。"
+    : "この取引から外し、会社を決められなかった調べものの一覧に戻しました。";
+}
+
+/** 人が選ぶ前に中身を見られるように、求人を 3 件まで（求人名・会社名・勤務地）。 */
+function preview(s: FlowIndeedSet): string[] {
+  return s.jobs.slice(0, 3).map((j) => [j.title, j.company, j.location].filter((v) => v !== "").join(" / "));
 }
 
 export function IndeedPanel({ dealId, onChanged }: { dealId: string; onChanged?: () => Promise<void> }) {
@@ -145,8 +170,8 @@ export function IndeedPanel({ dealId, onChanged }: { dealId: string; onChanged?:
       setPaste("");
       await after();
     } else {
-      // 1 回でまとめて書くので、失敗したときは何も入っていない
-      setMessage(errorText(res.error, "入れられませんでした。何も変わっていません。"));
+      // 1 回でまとめて書くので、断られたときは何も入っていない。返事が無いときだけは分からない
+      setMessage(sendErrorText(res.error, "入れられませんでした。何も変わっていません。"));
     }
     setBusy(false);
   }
@@ -155,7 +180,13 @@ export function IndeedPanel({ dealId, onChanged }: { dealId: string; onChanged?:
     setBusy(true);
     setMessage("");
     const res = await apiPost<unknown>(`${base}/${path}`, { set_key: setKey });
-    setMessage(res.ok ? done : errorText(res.error, "変えられませんでした。何も変わっていません。"));
+    setMessage(
+      res.ok
+        ? done
+        : res.error instanceof ApiTimeoutError || res.error instanceof ApiNetworkError
+          ? "変わったか確かめられません。開き直して確かめてください。"
+          : errorText(res.error, "変えられませんでした。何も変わっていません。"),
+    );
     await after();
     setBusy(false);
   }
@@ -259,15 +290,28 @@ export function IndeedPanel({ dealId, onChanged }: { dealId: string; onChanged?:
       {data.pending.length > 0 && (
         <>
           <h4>会社を決められなかった調べもの（人が選ぶ）</h4>
-          <p>会社の番号が無いため、自動では付けていません。この取引の分だけを付けてください。</p>
+          <p>
+            会社の番号が無いため、自動では付けていません。この取引の分だけを付けてください。職種と地域で調べたものは、ほかの取引にも付けられます。
+          </p>
           <ul>
             {data.pending.map((s) => (
               <li key={s.key}>
                 {setName(s)} {setSummary(s)}（{provenance(s)}）
-                {s.same_base_deals.length > 0 && (
-                  <span className="flow-off">
-                    同じ名前・同じ条件の調べものが、ほかの取引（{String(s.same_base_deals.length)} 件）に付いています。別の会社のことがあります。中身を確かめてから付けてください。
-                  </span>
+                {s.same_base_deals.length > 0 &&
+                  (s.kind === "market" ? (
+                    <span className="flow-off">ほかの取引（{String(s.same_base_deals.length)} 件）でも使っています。</span>
+                  ) : (
+                    <span className="flow-off">
+                      同じ名前・同じ条件の調べものが、ほかの取引（{String(s.same_base_deals.length)} 件）に付いています。別の会社のことがあります。下の求人を確かめてから付けてください。
+                    </span>
+                  ))}
+                {s.jobs.length > 0 && (
+                  <ul>
+                    {preview(s).map((line, i) => (
+                      <li key={`${s.key}-${String(i)}`}>{line}</li>
+                    ))}
+                    {s.jobs.length > 3 && <li>ほか {String(s.jobs.length - 3)} 件</li>}
+                  </ul>
                 )}
                 <button
                   type="button"
@@ -282,6 +326,9 @@ export function IndeedPanel({ dealId, onChanged }: { dealId: string; onChanged?:
               </li>
             ))}
           </ul>
+          {data.pending_more > 0 && (
+            <p>ほかに {String(data.pending_more)} 件あります（新しい 100 件だけを出しています）。</p>
+          )}
         </>
       )}
     </section>

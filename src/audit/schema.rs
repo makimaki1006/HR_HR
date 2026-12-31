@@ -220,6 +220,11 @@ const TABLE_DDL: &[&str] = &[
         imported_by TEXT NOT NULL, imported_at TEXT NOT NULL, file_name TEXT NOT NULL,
         assigned_by TEXT NOT NULL, assigned_at TEXT NOT NULL
     )"#,
+    // D151: 職種×地域の Indeed の調べものを付けた取引 (ほかの取引にも付けられる。1 つの取引に 1 行)
+    r#"CREATE TABLE IF NOT EXISTS flow_indeed_links (
+        deal_id TEXT NOT NULL, set_key TEXT NOT NULL, linked_by TEXT NOT NULL, linked_at TEXT NOT NULL,
+        PRIMARY KEY (deal_id, set_key)
+    )"#,
     // D151: 会社の番号で出る Indeed の調べものを、この取引には出さない印 (入れ直しても戻らない)
     r#"CREATE TABLE IF NOT EXISTS flow_indeed_hidden (
         deal_id TEXT NOT NULL, set_key TEXT NOT NULL, hidden_by TEXT NOT NULL, hidden_at TEXT NOT NULL,
@@ -297,6 +302,7 @@ const INDEX_DDL: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_flow_indeed_sets_deal ON flow_indeed_sets(deal_id)",
     "CREATE INDEX IF NOT EXISTS idx_flow_indeed_sets_company ON flow_indeed_sets(company_key)",
     "CREATE INDEX IF NOT EXISTS idx_flow_indeed_sets_base ON flow_indeed_sets(base_key)",
+    "CREATE INDEX IF NOT EXISTS idx_flow_indeed_links_set ON flow_indeed_links(set_key)",
     // 案件の記録の「直した人と前の値」。流れの記録の行だけの索引なので、ほかの操作の記録の書き込みは増えない
     "CREATE INDEX IF NOT EXISTS idx_activity_flow_record ON activity_logs(target_id, at) WHERE event_type = 'flow_record'",
     "CREATE INDEX IF NOT EXISTS idx_flow_actions_task ON flow_actions(task_key)",
