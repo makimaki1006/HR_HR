@@ -40,7 +40,7 @@ pub fn app_url(rule: &ResolvedRule, key: &str, id: &str) -> String {
     }
     // 架電禁止・契約が続いている会社を外したのは、行を開いた一覧 (「取引を並べる」) だけ (D152)。
     // 架電一覧には外した会社の取引も並ぶので、件数の行はその行を開いた形にする
-    if rule.rule.aggregate.is_some() && rule.rule.conditions.contains(&Condition::WinbackClear) {
+    if rule.rule.aggregate.is_some() && rule.rule.checks_no_call() {
         return row_url(key);
     }
     if let Some(url) = owner_list(rule, key) {
