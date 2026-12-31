@@ -8,6 +8,7 @@ import type { FlowTask } from "../../generated/FlowTask";
 import { formatDateTimeJst } from "../job-copy/format";
 import { OutLink } from "../job-copy/Pressable";
 import { safeHref } from "./draftParts";
+import { formatCount } from "./flowModel";
 import { dealRecordsUrl, parseDealId } from "./dealRecordsUrl";
 import CancelApproval from "./drafts/CancelApproval";
 import "./drafts.css";
@@ -167,7 +168,7 @@ function KindSection({
       )}
       {history.length > 0 && (
         <details>
-          <summary>直した跡 {history.length} 件</summary>
+          <summary>直した跡 {formatCount(history.length)} 件</summary>
           <table>
             <thead>
               <tr>

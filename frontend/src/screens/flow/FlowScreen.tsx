@@ -774,7 +774,7 @@ function Body({
                   <option value={ALL_PEOPLE}>全員</option>
                   {people.map((p) => (
                     <option key={p.email} value={p.email}>
-                      {p.name}（{p.rows} 行）
+                      {p.name}（{formatCount(p.rows)} 行）
                     </option>
                   ))}
                 </select>

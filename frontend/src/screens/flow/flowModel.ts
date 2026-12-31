@@ -455,7 +455,7 @@ export function groupCarried(carried: readonly FlowTask[], byPerson = true): Car
   }
   if (!byPerson) {
     for (const group of byKey.values()) {
-      group.assignee = `${String(peopleOf(group.tasks).length)} 人`;
+      group.assignee = `${formatCount(peopleOf(group.tasks).length)} 人`;
       group.tasks.sort((a, b) =>
         (a.assignee_name ?? "").localeCompare(b.assignee_name ?? "", "ja"),
       );

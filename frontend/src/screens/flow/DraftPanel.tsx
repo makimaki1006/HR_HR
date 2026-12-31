@@ -12,6 +12,7 @@ import type { FlowSettleRequest } from "../../generated/FlowSettleRequest";
 import type { FlowTask } from "../../generated/FlowTask";
 import { formatDateTimeJst } from "../job-copy/format";
 import { DraftCard, hasContent, OWNER_ONLY, type DraftViewProps, type PaymentMark } from "./draftParts";
+import { formatCount } from "./flowModel";
 import "./drafts.css";
 import { draftTops, draftViews } from "./drafts";
 
@@ -143,7 +144,7 @@ function Panel({ task }: { task: FlowTask }) {
       setNotice(errorText(res.error, "印を残せたか確かめられませんでした。一覧の今の印を確かめてください。"));
     } else if (res.data.changed.length > 0) {
       setNotice(
-        `${String(res.data.changed.length)} 件は、見ていた後でほかの人が印を変えたので、変えていません。`,
+        `${formatCount(res.data.changed.length)} 件は、見ていた後でほかの人が印を変えたので、変えていません。`,
       );
     }
     apply(await fetchDraft(true));

@@ -1530,7 +1530,10 @@ mod tests {
         );
         let tasks = vec![off, late];
         let out = lines(&input(&tasks, Role::Cs, ME)).join("\n");
-        assert!(out.contains("休みの間の案件（中の件数 3 件）（期限は 12/27）"), "{out}");
+        assert!(
+            out.contains("休みの間の案件（中の件数 3 件）（期限は 12/27）"),
+            "{out}"
+        );
         let capped = Input {
             max_rows: 1,
             ..input(&tasks, Role::Cs, ME)
