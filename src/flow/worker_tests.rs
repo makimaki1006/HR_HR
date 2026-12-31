@@ -438,9 +438,7 @@ async fn 同じ検索をする決まりは1周に1回だけ読む() {
     .await;
     // J17b は初回 MTG の予定日の記録も見るので、監査 DB を渡す
     let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
-    let s = flow
-        .run_cycle(&client, Some(&audit), at(NOW), "1234")
-        .await;
+    let s = flow.run_cycle(&client, Some(&audit), at(NOW), "1234").await;
     assert_eq!(s.searches as usize, searches(&st));
     assert_eq!(s.searches - s.range_searches, 1);
     let mut rows: Vec<String> = (flow.snapshot().tasks.iter())
