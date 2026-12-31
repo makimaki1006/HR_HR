@@ -146,9 +146,9 @@ pub async fn read(
     )
     .await
     .map_err(failed)?;
-    // 「再契約の先」の決まりで外す決まり (J11・J25。D152) は、周回と同じ答えで外す。
+    // 「再契約の先」の決まりで外す決まり (J11・J25。D152) と、架電禁止の会社を外す決まり (D202) は、周回と同じ答えで外す。
     // 周回の答えを使い、答えの無い取引だけを確かめる (この人の分だけなので、全部を確かめる)
-    if one.rule.conditions.contains(&Condition::WinbackClear) {
+    if one.rule.checks_no_call() {
         let n = read.records.len();
         let wb = super::worker::apply_winback(
             client,
@@ -159,6 +159,7 @@ pub async fn read(
             now.date_naive(),
             &cal,
             &cfg.no_call_stages,
+            cfg.lookback_days,
             n,
             &mut stats,
         )

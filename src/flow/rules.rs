@@ -290,6 +290,13 @@ pub enum Condition {
     /// 同じ会社の契約が続いておらず、解約のあとに同じ会社の取引ができていない (D150)。周回が同じ関数で調べて渡す。
     /// まだ確かめていない・確かめられなかった取引は出さない (件数を `problems` に出す)
     WinbackClear,
+    /// 架電禁止・ブロックの理由、架電禁止先の印、架電禁止のステージが、この取引にも、同じ会社のほかの取引にも無い (D202)。
+    /// `company_note` が真なら、同じ会社のほかの取引だけに付いているときは外さず、かける前に確かめるよう添える。
+    /// 確かめ方は [`Condition::WinbackClear`] と同じ関数。まだ確かめていない・確かめられなかった取引は出さない
+    NoCallClear {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        company_note: bool,
+    },
     /// 担当者を選ぶ項目の人が、HubSpot のこのチームのどれかにいる
     OwnerInTeam {
         property: String,
@@ -325,6 +332,7 @@ impl Condition {
             | Condition::NoBookingDeal
             | Condition::NoteOnStartDay
             | Condition::WinbackClear
+            | Condition::NoCallClear { .. }
             | Condition::AnyOf { .. }
             | Condition::NoneOf { .. } => None,
         }
@@ -342,7 +350,7 @@ impl Condition {
                 ..
             } => out.push(other),
             // 一覧と同じ判定に、この取引の架電禁止の項目と解約に入った時刻を使う
-            Condition::WinbackClear => out.extend([
+            Condition::WinbackClear | Condition::NoCallClear { .. } => out.extend([
                 "bpo_3",
                 "bpo_4",
                 "forbidden_destination_of_call",
@@ -742,6 +750,12 @@ impl Rule {
         }
     }
 
+    /// 同じ会社の取引に架電禁止が無いかを確かめてから出す決まりか
+    pub fn checks_no_call(&self) -> bool {
+        (self.conditions.iter())
+            .any(|c| matches!(c, Condition::WinbackClear | Condition::NoCallClear { .. }))
+    }
+
     /// 集計の担当ごとに分ける項目
     pub fn aggregate_owner_property(&self) -> Option<&str> {
         self.assignee.iter().find_map(|a| match a {
@@ -876,6 +890,20 @@ impl FlowConfig {
                         .rules
                         .iter()
                         .any(|d| d.id == r.id && d.conditions.contains(&Condition::WinbackClear))
+            })
+            .map(|r| r.label.as_str())
+            .collect()
+    }
+
+    /// 保存された表に、後から既定に足した架電禁止の条件 (`no_call_clear`。D202) が無い決まりの見出し
+    pub fn rules_without_no_call_clear(&self) -> Vec<&str> {
+        let default = Self::default_rules();
+        let has =
+            |r: &Rule| (r.conditions.iter()).any(|c| matches!(c, Condition::NoCallClear { .. }));
+        self.rules
+            .iter()
+            .filter(|r| {
+                r.enabled && !has(r) && default.rules.iter().any(|d| d.id == r.id && has(d))
             })
             .map(|r| r.label.as_str())
             .collect()

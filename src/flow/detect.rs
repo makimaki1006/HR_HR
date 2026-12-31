@@ -420,6 +420,7 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         | Condition::NoNewerCompanyDeal
         | Condition::NoBookingDeal
         | Condition::WinbackClear
+        | Condition::NoCallClear { .. }
         | Condition::NoteOnStartDay => true,
     }
 }
@@ -535,7 +536,7 @@ fn time_conditions_hold(
             is.unwrap_or(false) == *renewal
         }
         Condition::NoBookingDeal => r.prop(BOOKING_DEAL) == Some("no"),
-        Condition::WinbackClear => r.prop(WINBACK) == Some("show"),
+        Condition::WinbackClear | Condition::NoCallClear { .. } => r.prop(WINBACK) == Some("show"),
         Condition::NoteOnStartDay => r.prop(NOTE_ON_START_DAY) == Some("yes"),
         _ => true,
     })
