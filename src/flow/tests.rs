@@ -2688,8 +2688,8 @@ fn j24b_継続のヨミのままなら満了14日前から出る() {
     // 今日 (12/16) が満了 14 日前
     let t = run.one("J24b", &[expiring("1216616083", "2026-12-30", "")]);
     assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
-    // 期限は満了日 (満了の前に期限切れにならない。D180)
-    assert_eq!((t.due_on.as_str(), t.overdue_days), ("2026-12-30", 0));
+    // 期限は満了日 (満了の前に期限切れにならない。D180)。満了日 12/30 は年末の休みなので次の営業日 (D183)
+    assert_eq!((t.due_on.as_str(), t.overdue_days), ("2027-01-04", 0));
     assert_eq!(t.assignee_email.as_deref(), Some("cs1@example.com"));
     run.none("J24b", &[expiring("1216616083", "2026-12-31", "")]);
     run.one("J24b", &[expiring("1216616083", "2026-12-16", "")]);
@@ -2738,8 +2738,25 @@ fn j24bのヨミの契約は動かし始めの週に満了しても畳まれな�
         );
         assert_eq!(out.tasks.len(), 1, "{exp}: {:?}", out.tasks);
         let t = &out.tasks[0];
-        assert_eq!(t.due_on, exp);
+        // 1/11 は祝日なので、期限は次の営業日 (D183)
+        let due = if exp == "2027-01-11" {
+            "2027-01-12"
+        } else {
+            exp
+        };
+        assert_eq!(t.due_on, due);
         assert_eq!(t.overdue_days, 0, "{exp}");
+        assert!(!super::worker::is_carried(t, run.cfg.go_live_date), "{exp}");
+    }
+    // D183: 年末年始の休み (12/29〜1/3) に満了したヨミの契約は、期限が 1/4 になり畳まれない
+    for exp in ["2026-12-29", "2026-12-31", "2027-01-03"] {
+        let out = run.at(
+            "J24b",
+            "2027-01-05T09:00:00+09:00",
+            &[expiring("1216616083", exp, "")],
+        );
+        let t = &out.tasks[0];
+        assert_eq!(t.due_on, "2027-01-04", "{exp}");
         assert!(!super::worker::is_carried(t, run.cfg.go_live_date), "{exp}");
     }
     // 満了 1/25 の契約は、満了前の 1/20 に期限切れにならない
@@ -2900,8 +2917,8 @@ fn 会議と案内は商談の日ごとに済みを覚え_日が空ならj07bに
     assert_eq!(left, ["J07b"]);
     assert_eq!(tasks[0].assignee_email.as_deref(), Some("fs1@example.com"));
     run.none("J07b", &[apo("2026-12-21")]);
-    // 継続 MTG の行がある取引には、定期 MTG の行を出さない (D172)
-    assert_eq!(run.rule("J22").rule.yield_to, ["J24"]);
+    // 継続 MTG・満了した契約の続け方の行がある取引には、定期 MTG の行を出さない (D172・D186)
+    assert_eq!(run.rule("J22").rule.yield_to, ["J24", "J24b"]);
     // 「済み」を押せない決まりには書けない
     let mut cfg = FlowConfig::default_rules();
     let r = cfg.rules.iter_mut().find(|r| r.id == "J07b").unwrap();
@@ -2946,6 +2963,40 @@ fn 前から残っている継続mtgには定期mtgを譲らない() {
     // どちらも前からのものなら譲る (同じ契約を 2 件と数えない)
     run.go_live = NaiveDate::from_ymd_opt(2027, 1, 8);
     assert_eq!(left(&run), ["J24"]);
+}
+
+/// D186: 満了した契約の続け方 (J24b) が出ている契約でも、定期 MTG (J22) は譲る
+#[test]
+fn 満了した契約の続け方には定期mtgを譲る() {
+    let mut run = Run::new();
+    // 定期1 に 11/01 に入った契約 (定期 MTG の期限 12/06)。満了日 12/15 を過ぎたので J24 は終わり、J24b が出る
+    let deal = staged(
+        "25",
+        NOU,
+        "52016156",
+        "2026-11-01T01:00:00Z",
+        &[
+            ("consultant", "201"),
+            ("contract_start_date", "2025-12-16"),
+            ("contract_expiration_date", "2026-12-15"),
+        ],
+    );
+    let left = |run: &Run| -> Vec<String> {
+        let mut tasks: Vec<FlowTask> = ["J22", "J24", "J24b"]
+            .iter()
+            .flat_map(|j| run.run(j, std::slice::from_ref(&deal)).tasks)
+            .collect();
+        let found: Vec<&str> = tasks.iter().map(|t| t.junction.as_str()).collect();
+        assert_eq!(found, ["J22", "J24b"], "{tasks:?}");
+        super::worker::apply_yield_to(&run.rules, run.go_live, &mut tasks);
+        tasks.into_iter().map(|t| t.junction).collect()
+    };
+    // J24b がふつうの行で出ていれば譲る
+    run.go_live = NaiveDate::from_ymd_opt(2026, 11, 1);
+    assert_eq!(left(&run), ["J24b"]);
+    // どちらも前からのものなら、J24b の 1 行だけ (同じ契約を 2 件と数えない)
+    run.go_live = NaiveDate::from_ymd_opt(2026, 12, 17);
+    assert_eq!(left(&run), ["J24b"]);
 }
 
 #[test]

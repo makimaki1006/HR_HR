@@ -293,6 +293,36 @@ describe("groupCarried", () => {
     ]);
     expect(groupCarried([])).toEqual([]);
   });
+
+  it("済みの MTG とまだの MTG は、同じ決まり・同じ担当でも別の行にし、見出しはそれぞれの名前にする (D181)", () => {
+    const [base] = buildFixtureResponse("2027-01-06").tasks;
+    if (!base) throw new Error("見本の行が無い");
+    const row = (over: Partial<FlowTask>): FlowTask => ({
+      ...base,
+      assignee_email: "x@example.test",
+      assignee_name: "合成X",
+      junction: "J22",
+      count: null,
+      ...over,
+    });
+    const held = "定期 MTG（済み・ステージを進める）";
+    const rows = [
+      row({ key: "a", junction_label: held }),
+      row({ key: "b", junction_label: "定期 MTG" }),
+      row({ key: "c", junction_label: "定期 MTG" }),
+    ];
+    for (const byPerson of [true, false]) {
+      const groups = groupCarried(rows, byPerson);
+      expect(groups.map((g) => [g.label, g.count])).toEqual(
+        expect.arrayContaining([
+          [held, 1],
+          ["定期 MTG", 2],
+        ]),
+      );
+      expect(groups).toHaveLength(2);
+      expect(new Set(groups.map((g) => g.key)).size).toBe(2);
+    }
+  });
 });
 
 describe("foldTasks", () => {
@@ -332,6 +362,21 @@ describe("foldTasks", () => {
     ]);
     expect(first.fold.nextMeeting).toBe("2027-01-05");
     expect([first.fold.overdue, first.fold.today]).toEqual([0, 6]);
+  });
+
+  it("MTG が済んでいる行とまだの行は、同じ人・同じ番号でも別にたたむ（D181）", () => {
+    const held = (index: number): FlowTask => ({
+      ...apo(index, undefined),
+      junction_label: `${apo(index, undefined).junction_label}（済み・ステージを進める）`,
+    });
+    const notYet = Array.from({ length: 7 }, (_, i) => apo(i, undefined));
+    const lines = foldTasks([held(50), ...notYet], TODAY_);
+    expect(lines.map((line) => line.kind)).toEqual(["task", "fold"]);
+    const [first, second] = lines;
+    if (first?.kind !== "task" || second?.kind !== "fold") throw new Error("形が違う");
+    expect(first.task.key).toBe("J06b:50");
+    expect(second.fold.tasks).toHaveLength(7);
+    expect(second.fold.tasks.every((t) => !t.junction_label.includes("済み"))).toBe(true);
   });
 
   it("過ぎた商談は「一番近い商談」にしない", () => {
