@@ -291,7 +291,7 @@ fn list_from(
         .unwrap_or(source::month_range(today, 0).0)
 }
 
-/// 計上の取引と印を並べる。印の無いもの・「まだ」を先に、期日の古い順
+/// 計上の取引と印を並べる。印の無いもの・「まだ」を先に、期日の古い順 (同じ会社の中は計上した日の古い順)
 fn rows(
     deals: &[source::Booked],
     marks: &BTreeMap<String, FlowRecordValue>,
@@ -348,6 +348,8 @@ fn rows(
                 r.mark == records::PAID,
                 r.due_on.clone(),
                 r.company.clone(),
+                r.booked_on.clone(),
+                r.deal_id.clone(),
             )
         };
         key(a).cmp(&key(b))
