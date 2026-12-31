@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, expect, it, vi } from 'vitest';
 import type { FlowIndeedDealResponse } from '../../../generated/FlowIndeedDealResponse';
 import type { FlowIndeedSet } from '../../../generated/FlowIndeedSet';
-import { IndeedPanel, readCsvFile, setSummary } from './IndeedImport';
+import { IndeedPanel, readCsvFile, setSummary, UNKNOWN } from './IndeedImport';
 
 const set = (over: Partial<FlowIndeedSet>): FlowIndeedSet => ({
   key: 'company:hs:9', kind: 'company', label: '架空運輸株式会社', company_name: '架空運輸株式会社',
@@ -28,7 +28,7 @@ it('区分ごとの件数・0 件・一覧がまだを分ける', () => {
 });
 
 it('止まっている間は欄を出さない', async () => {
-  const fetch = vi.fn(() => Promise.resolve(json({ enabled: false, sets: [], hidden: [], pending: [] })));
+  const fetch = vi.fn(() => Promise.resolve(json({ enabled: false, sets: [], hidden: [], pending: [], pending_more: 0 })));
   vi.stubGlobal('fetch', fetch);
   const { container } = render(<IndeedPanel dealId="9001" />);
   await waitFor(() => { expect(fetch).toHaveBeenCalled(); });
@@ -37,7 +37,7 @@ it('止まっている間は欄を出さない', async () => {
 
 it('貼り付けた表を入れ、人が選ぶ一覧から取引に付ける', async () => {
   const pending = set({ key: 'market:x', kind: 'market', label: 'ドライバー・群馬県', company_key: null, deal_id: null, jobs: [job('rival')] });
-  let state: FlowIndeedDealResponse = { enabled: true, sets: [], hidden: [], pending: [{ ...pending, same_base_deals: ['77'] }] };
+  let state: FlowIndeedDealResponse = { enabled: true, sets: [], hidden: [], pending: [{ ...pending, kind: 'company', same_base_deals: ['77'] }], pending_more: 2 };
   const posts: [string, unknown][] = [];
   const changed = vi.fn(() => Promise.resolve());
   vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
@@ -60,6 +60,9 @@ it('貼り付けた表を入れ、人が選ぶ一覧から取引に付ける', a
   expect((await screen.findByRole('status')).textContent).toBe('表を 1 行読み、調べもの 1 件を入れました。この取引に付いたもの 1 件。');
   expect(await screen.findByText(/貼り付けた表: 貼り付けた表 相手の会社 1 件（2026-12-30 11:05 に集めた・yamada が/)).toBeTruthy();
   expect(screen.getByText(/同じ名前・同じ条件の調べものが、ほかの取引（1 件）に付いています/)).toBeTruthy();
+  // 選ぶ前に求人の中身が見える
+  expect(screen.getByText('架空の求人 / 架空')).toBeTruthy();
+  expect(screen.getByText('ほかに 2 件あります（新しい 100 件だけを出しています）。')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'この取引に付ける' }));
   await waitFor(() => { expect(posts[1]).toEqual(['/api/flow/indeed/9001/assign', { set_key: 'market:x' }]); });
   await waitFor(() => { expect(screen.queryByRole('button', { name: 'この取引に付ける' })).toBeNull(); });
@@ -67,7 +70,7 @@ it('貼り付けた表を入れ、人が選ぶ一覧から取引に付ける', a
 });
 
 it('会社の番号で出た調べものはこの取引に出さないようにでき、また出せる', async () => {
-  let state: FlowIndeedDealResponse = { enabled: true, sets: [set({ jobs: [job('own')] })], hidden: [], pending: [] };
+  let state: FlowIndeedDealResponse = { enabled: true, sets: [set({ jobs: [job('own')] })], hidden: [], pending: [], pending_more: 0 };
   const posts: [string, unknown][] = [];
   vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
     if (init?.method === 'POST') {
@@ -93,4 +96,16 @@ it('UTF-8 で読めないファイルは Shift_JIS として読む', async () =>
   const sjis = new Uint8Array([0x89, 0xef, 0x8e, 0xd0, 0x96, 0xbc]);
   expect(await readCsvFile(new Blob([sjis]))).toBe('会社名');
   expect(await readCsvFile(new Blob(['会社名']))).toBe('会社名');
+});
+
+it('返事が無いときは、入ったか確かめられないと出す', async () => {
+  vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) =>
+    init?.method === 'POST'
+      ? Promise.reject(new TypeError('Failed to fetch'))
+      : Promise.resolve(json({ enabled: true, sets: [], hidden: [], pending: [], pending_more: 0 })),
+  ));
+  render(<IndeedPanel dealId="9001" />);
+  fireEvent.change(await screen.findByLabelText('表の貼り付け'), { target: { value: '会社名\n架空' } });
+  fireEvent.click(screen.getByRole('button', { name: '貼り付けた表を入れる' }));
+  expect((await screen.findByRole('status')).textContent).toBe(UNKNOWN);
 });

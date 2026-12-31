@@ -43,6 +43,9 @@ fn bad_id() -> Response {
     )
 }
 
+/// 書けたかどうか分からないときの文 (画面の待ちが切れたときも同じ文を出す)
+pub(crate) const UNKNOWN: &str = "入ったか確かめられません。開き直して確かめてください。CSV の分は、もう一度入れても二重になりません（貼り付けた表だけは二重になることがあります）";
+
 fn unavailable() -> Response {
     err(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -144,12 +147,20 @@ async fn get_indeed(
         indeed::pending(&audit)
     );
     match (sets, pending) {
-        (Ok((sets, hidden)), Ok(pending)) => ok(IndeedDealResponse {
-            enabled: true,
-            sets,
-            hidden,
-            pending,
-        }),
+        (Ok((sets, hidden)), Ok((pending, pending_more))) => {
+            // 職種×地域は付けた後も一覧に残るので、この取引に出ているものは一覧から除く
+            let pending = pending
+                .into_iter()
+                .filter(|p| !sets.iter().chain(hidden.iter()).any(|s| s.key == p.key))
+                .collect();
+            ok(IndeedDealResponse {
+                enabled: true,
+                sets,
+                hidden,
+                pending,
+                pending_more,
+            })
+        }
         _ => unavailable(),
     }
 }
@@ -227,9 +238,14 @@ async fn import(
             ok(res)
         }
         Err(e) => {
-            // 1 つの文で書くので、失敗したときは何も入っていない
             tracing::warn!("flow: Indeed の一覧を置けませんでした: {}", e.0);
-            unavailable()
+            if e.surely_not_written() {
+                // 1 つの文で書き、その文が断られたので、何も入っていない
+                unavailable()
+            } else {
+                // 送れなかった・返事が無いときは、書けたかどうか分からない
+                err(StatusCode::SERVICE_UNAVAILABLE, "indeed_unknown", UNKNOWN)
+            }
         }
     }
 }

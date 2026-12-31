@@ -12,4 +12,8 @@ enabled: boolean, sets: Array<FlowIndeedSet>,
 /**
  * この取引から外したもの (会社の番号で出るもの。戻せる)
  */
-hidden: Array<FlowIndeedSet>, pending: Array<FlowIndeedSet>, };
+hidden: Array<FlowIndeedSet>, pending: Array<FlowIndeedSet>, 
+/**
+ * 人が選ぶ一覧に出さなかった分 (新しい [`PENDING_LIMIT`] 件だけを出す)
+ */
+pending_more: number, };
