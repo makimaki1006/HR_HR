@@ -1955,13 +1955,13 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
             "hubspot_owner_assigneddate"
         };
         assert_eq!(b["sorts"][0]["propertyName"], time);
-        // 担当が空の分は、作成日が古い取引も数える (下限は 2000 年。退職した人の分は 90 日のまま)
+        // 退職した人の分も担当が空の分も、古い取引を数える (下限は 2000 年)
         let lo: i64 = (b["filterGroups"][0]["filters"].as_array().unwrap().iter())
             .find(|f| f["operator"] == "GTE")
             .and_then(|f| f["value"].as_str()?.parse().ok())
             .unwrap();
         let year_ago = at("2025-12-16T00:00:00+09:00").timestamp_millis();
-        assert_eq!(lo < year_ago, empty, "{b}");
+        assert!(lo < year_ago, "{b}");
         for g in b["filterGroups"].as_array().unwrap() {
             let filters = g["filters"].as_array().unwrap();
             assert!(filters.len() <= 6, "{filters:?}");
@@ -2033,6 +2033,15 @@ async fn 退職と空の行を開くと退職した人の分も並ぶ() {
     let ops: Vec<String> = bodies.iter().map(owner_op).collect();
     assert_eq!(ops, ["IN", "NOT_HAS_PROPERTY"], "{bodies:?}");
     assert!(bodies[0].to_string().contains("hubspot_owner_assigneddate"));
+    // どちらも、数えたときと同じく古い取引まで並べる (下限は 2000 年)
+    let year_ago = at("2025-12-16T00:00:00+09:00").timestamp_millis();
+    for b in &bodies {
+        let lo: i64 = (b["filterGroups"][0]["filters"].as_array().unwrap().iter())
+            .find(|f| f["operator"] == "GTE")
+            .and_then(|f| f["value"].as_str()?.parse().ok())
+            .unwrap();
+        assert!(lo < year_ago, "{b}");
+    }
 }
 
 #[tokio::test]

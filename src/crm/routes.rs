@@ -403,6 +403,10 @@ fn router_full(
             get(super::call_queue::get_winback_list),
         )
         .route(
+            "/api/crm/call-queue/recall",
+            get(super::call_queue::get_recall_list),
+        )
+        .route(
             "/api/crm/call-queue/pipelines",
             get(super::call_queue::get_call_queue_pipelines),
         )

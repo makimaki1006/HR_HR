@@ -8,7 +8,8 @@
 //!   決まりが `all` のステージ (未済など) は全部、`due` のステージは次回架電日 `bpo_13` が今日 (JST) 以前のときだけ、
 //!   `exclude` (アポ日確定・架電禁止など) と表に無いステージは出さない。表に無いステージの数は `partial.unknown_stages`
 //! - `stage` は選んだパイプラインの `all` / `due` のステージだけ受け付ける (それ以外は 400)。指定なし = その全部
-//! - 架電禁止理由 `bpo_3`・ブロック理由 `bpo_4` が入っている Deal は外す。不通時チェック `bpo_10` は残して印を付ける
+//! - 架電禁止理由 `bpo_3`・ブロック理由 `bpo_4`・架電禁止先の印 `forbidden_destination_of_call` (D201) が入っている Deal は外す。
+//!   不通時チェック `bpo_10` は残して印を付ける
 //! - 電話番号がどこにも無い Deal は外す (`bpo_29` → 担当者 phone → 担当者 mobilephone → 会社 phone)
 //! - BPO は自分が担当の Deal だけ。管理者の既定は全員分 (`owner=all`)。担当なしは管理者だけ
 //!
@@ -99,6 +100,10 @@ pub use list_segments::ListSegmentsResponse;
 #[path = "winback_queue.rs"]
 mod winback_queue;
 pub(super) use winback_queue::get_winback_list;
+#[path = "recall_queue.rs"]
+mod recall_queue;
+pub(super) use recall_queue::get_recall_list;
+pub use recall_queue::{CallQueueRecall, RecallListResponse, RecallStatus, RecallSummary};
 pub use winback_queue::{
     check_winback, CallQueueWinback, WinbackListResponse, WinbackSummary, WinbackVerdict,
 };
@@ -126,7 +131,22 @@ pub(super) const DEAL_PROPERTIES: &[&str] = &[
     "bpo_4",
     "bpo_10",
     "bpo_29",
+    FORBIDDEN_PROP,
 ];
+/// 架電禁止先の印 (D201。選択肢は 1 つで、値があれば架電禁止)
+pub(super) const FORBIDDEN_PROP: &str = "forbidden_destination_of_call";
+/// 架電禁止先の印が付いた取引の、架電禁止理由の代わりに出す文
+pub(super) const FORBIDDEN_NOTE: &str = "架電禁止先の印が付いています";
+
+/// 架電禁止理由 (`bpo_3`)。空で架電禁止先の印があれば、その文 (D201。画面の発信止めがそのまま効く)
+pub(super) fn prohibited_of(deal: &HubSpotRecord) -> Option<String> {
+    nz(deal, "bpo_3").or_else(|| nz(deal, FORBIDDEN_PROP).map(|_| FORBIDDEN_NOTE.to_string()))
+}
+
+/// 架電禁止理由・ブロック理由・架電禁止先の印のどれかがある (架電一覧に出さない)
+pub(super) fn stopped(deal: &HubSpotRecord) -> bool {
+    prohibited_of(deal).is_some() || nz(deal, "bpo_4").is_some()
+}
 const CONTACT_PROPS: &[&str] = &["firstname", "lastname", "phone", "mobilephone", "jobtitle"];
 const COMPANY_PROPS: &[&str] = &["name", "phone", LAST_CALL_PROP];
 /// 会社に最後に電話を記録した日時 (HubSpot が自動で入れる)。再契約の先の一覧で使う
@@ -159,6 +179,9 @@ pub struct CallQueueState {
     segments: list_segments::SegmentStore,
     /// 「再契約の先」の一覧の 1 ページ (60 秒)。キーは (今日, after)
     winback: TtlCache<(i64, u32, winback_queue::WinbackMark), Arc<WinbackListResponse>>,
+    /// 「再架電日が来た」の並びの 1 ページ (60 秒)。キーは (今日, 担当, 30 日より前か, after, mark)
+    #[allow(clippy::type_complexity)]
+    recall: TtlCache<(i64, String, bool, u32, winback_queue::WinbackMark), Arc<RecallListResponse>>,
 }
 
 impl CallQueueState {
@@ -186,6 +209,7 @@ impl CallQueueState {
             breakdowns: stage_breakdown::BreakdownStore::new(),
             segments: list_segments::SegmentStore::new(),
             winback: TtlCache::new(winback_queue::WINBACK_TTL, winback_queue::WINBACK_MAX),
+            recall: TtlCache::new(recall_queue::RECALL_TTL, recall_queue::RECALL_MAX),
         }
     }
 
@@ -262,6 +286,7 @@ impl CallQueueState {
         self.pages.clear();
         self.counts.clear();
         self.winback.clear();
+        self.recall.clear();
     }
 
     /// パイプライン定義が有効期間の終わり近く (残り 20% 未満) なら true (先読みの対象)
@@ -453,6 +478,10 @@ pub struct CallQueueItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub winback: Option<CallQueueWinback>,
+    /// 「再架電日が来た」の並びのときだけ付く (`recall_queue.rs`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub recall: Option<CallQueueRecall>,
 }
 
 /// 行に添える項目 1 つ分の値
@@ -517,6 +546,10 @@ pub struct CallQueuePartial {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub winback: Option<WinbackSummary>,
+    /// 「再架電日が来た」の並びのときだけ付く (`recall_queue.rs`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub recall: Option<RecallSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -1275,9 +1308,14 @@ fn filter_groups_rules(
                 LastCall::Present => fs.push(f_has("bpo_20", true)),
             }
         }
-        if fs.len() + 2 + usize::from(owner.is_some()) + extra_count <= 6 {
+        // 収まるだけ検索で外す。収まらない分は、返ってきた行を後段で外す (架電禁止先の印も。D201)
+        let room = 6usize.saturating_sub(fs.len() + usize::from(owner.is_some()) + extra_count);
+        if room >= 2 {
             fs.push(f_has("bpo_3", false));
             fs.push(f_has("bpo_4", false));
+        }
+        if room >= 3 {
+            fs.push(f_has(FORBIDDEN_PROP, false));
         }
         if let Some(o) = owner {
             fs.push(o.clone());
@@ -1780,7 +1818,7 @@ fn build_item_for_scope(
         next_call_time: nz(deal, "bpo_14"),
         last_call_date: nz(deal, "bpo_20"),
         stop: CallQueueStop {
-            prohibited_reason: nz(deal, "bpo_3"),
+            prohibited_reason: prohibited_of(deal),
             block_reason: nz(deal, "bpo_4"),
             unreachable_check: nz(deal, "bpo_10"),
         },
@@ -1813,6 +1851,7 @@ fn build_item_for_scope(
         // 点順の並び (`sort=contact_score_desc`) のときだけ、点を付けてから入れる
         contact_score: None,
         winback: None,
+        recall: None,
     })
 }
 
@@ -1855,7 +1894,7 @@ pub(super) fn deal_in_queue(deal: &HubSpotRecord, owner_id: &str, today_ms: i64)
     if nz(deal, "hubspot_owner_id").as_deref() != Some(owner_id.trim()) {
         return false;
     }
-    if nz(deal, "bpo_3").is_some() || nz(deal, "bpo_4").is_some() {
+    if stopped(deal) {
         return false;
     }
     let Some(stage) = nz(deal, "dealstage") else {
@@ -2557,7 +2596,7 @@ async fn execute(
             && nz(&d, "dealstage").is_some_and(|s| selected.contains(&s));
         if !in_scope {
             partial.excluded.out_of_scope += 1;
-        } else if !params.all_deals && (nz(&d, "bpo_3").is_some() || nz(&d, "bpo_4").is_some()) {
+        } else if !params.all_deals && stopped(&d) {
             partial.excluded.stop_reason += 1;
         } else {
             deals.push(d);
