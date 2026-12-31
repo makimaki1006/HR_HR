@@ -2246,6 +2246,7 @@ impl FlowState {
                 t.can_mark_done && done.contains_key(&t.key) && !redo.contains_key(&t.key)
             });
         apply_yield_to(&rules, cfg.go_live_date, &mut tasks);
+        apply_fold_into(&rules, cfg.go_live_date, &mut tasks);
         tasks.extend(hidden);
         sort_tasks(&mut tasks);
         // 定義・担当者を読めて、記録を読む決まり全部を一度は読もうとしたか (担当ごとの件数は数え終わりを待たない)。
@@ -2819,6 +2820,40 @@ pub(crate) fn apply_yield_to(
                     Some(partner_old) => *partner_old && !is_carried(t, go_live),
                 }
         });
+    }
+}
+
+/// 同じ取引・同じ担当に `fold_into` の相手の行が出ていれば、この決まりの行を外し、相手の題に文を添える。
+/// 担当が違えば両方出す。「済み」を押せない行 (担当の付け直し) と、相手だけが「前から残っているもの」の行はまとめない
+pub(crate) fn apply_fold_into(
+    rules: &[ResolvedRule],
+    go_live: Option<chrono::NaiveDate>,
+    tasks: &mut Vec<FlowTask>,
+) {
+    for rule in rules {
+        let Some(spec) = &rule.rule.fold_into else {
+            continue;
+        };
+        let mut folded: HashSet<String> = HashSet::new();
+        let mut noted: HashSet<String> = HashSet::new();
+        for t in (tasks.iter()).filter(|t| t.junction == rule.rule.id && t.can_mark_done) {
+            let partner = tasks.iter().find(|p| {
+                p.junction == spec.rule
+                    && !p.object_id.is_empty()
+                    && (p.object_type, &p.object_id) == (t.object_type, &t.object_id)
+                    && p.assignee_email.is_some()
+                    && p.assignee_email == t.assignee_email
+                    && (!is_carried(p, go_live) || is_carried(t, go_live))
+            });
+            if let Some(p) = partner {
+                folded.insert(t.key.clone());
+                noted.insert(p.key.clone());
+            }
+        }
+        tasks.retain(|t| !folded.contains(&t.key));
+        for t in tasks.iter_mut().filter(|t| noted.contains(&t.key)) {
+            t.title = format!("{}（{}）", t.title, spec.note);
+        }
     }
 }
 

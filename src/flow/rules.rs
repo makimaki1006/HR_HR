@@ -702,6 +702,10 @@ pub struct Rule {
     /// 挙げた決まりの行だけが「前から残っているもの」のときは譲らない (どちらも前からのものなら譲る)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub yield_to: Vec<String>,
+    /// 同じ取引・同じ担当に別の決まりの行が出ていれば、この決まりの行は出さず、相手の題に一言添える。
+    /// 例: 商談の前日の確認 (J07) が出る日は、BPO のアポの受け取り (J06b) を別の行にしない
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold_into: Option<FoldSpec>,
     /// 取引に結び付いた求人の公開の状態で、行の形を変える (D133。取引の決まりだけ)。
     /// 求人を読めないときは今の形のまま出す
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -790,6 +794,16 @@ impl Rule {
     pub fn starts_at_owner_assigned(&self) -> bool {
         self.start_property.as_deref() == Some("hubspot_owner_assigneddate")
     }
+}
+
+/// 同じ担当の別の行にまとめる相手 ([`Rule::fold_into`])
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FoldSpec {
+    /// まとめる先の決まりの ID
+    pub rule: String,
+    /// まとめる先の行の題に添える文
+    pub note: String,
 }
 
 /// 「済み」の後でもう一度出す日の決め方 ([`Rule::redo_after_done`])
@@ -1112,6 +1126,16 @@ impl FlowConfig {
                     e.push(format!(
                         "{}: holding.from「{}」は担当ごとの件数 (aggregate: owner) の決まりにしてください",
                         r.id, h.from
+                    ));
+                }
+            }
+            if let Some(x) = &r.fold_into {
+                let ok = (self.rules.iter())
+                    .any(|o| o.id == x.rule && o.id != r.id && o.aggregate.is_none());
+                if !ok || r.aggregate.is_some() || x.note.trim().is_empty() {
+                    e.push(format!(
+                        "{}: fold_into「{}」は、件数でまとめないほかの決まりの ID にし、添える文も書いてください",
+                        r.id, x.rule
                     ));
                 }
             }

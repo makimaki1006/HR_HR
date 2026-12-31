@@ -3403,14 +3403,16 @@ async fn go_live(c: &mut Chain) {
     ]);
     c.step("動かし始める日", "2027-01-04T10:00", &want).await;
     c.stage(PAY_DEAL, "2027-01-05T09:00", SAI, "52019785");
+    // BPO のアポの受け取り (J06b) は、同じ担当に出た前日の確認 (J07) の行にまとまる
     let mut want = both.to_vec();
+    want.retain(|w| w.0 != "J06b");
     want.extend([
         ("J07", "fs1", "2027-01-05"),
         ("J08", "fs1", "2027-01-05"),
         ("J08", "fs1", "2027-01-06"),
     ]);
     c.step("2 日後", "2027-01-06T10:00", &want).await;
-    want.retain(|w| !["J06b", "J07"].contains(&w.0));
+    want.retain(|w| w.0 != "J07");
     want.extend([("J09", "fs1", "2027-01-07"), ("J16f", "ops", "2027-01-07")]);
     c.step("着金の確かめが出る日", "2027-01-07T10:00", &want)
         .await;

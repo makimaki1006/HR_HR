@@ -1774,6 +1774,7 @@ mod tests {
         for (time, id, reused) in [
             ("10:00", "zoom@2026-12-20T10:00", true),
             ("15:00", "zoom@2026-12-20T15:00", false),
+            ("１５：００", "zoom@2026-12-20T15:00", false),
         ] {
             let mut fake = base_fake();
             fake.deal["jikan"] = json!(time);
