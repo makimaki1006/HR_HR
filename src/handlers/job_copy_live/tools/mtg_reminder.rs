@@ -2132,10 +2132,10 @@ fn near_name(
     // まず同じ担当の取引から探し、無ければ担当を問わずに探す。
     let same_owner = |d: &LDeal| d.owner == z.host_owner_id;
     pick_near(resolver, &topic, scope, &in_period, Some(&same_owner))
-        .map(|i| (i, "件名の会社名と取引名の頭が一致し、担当も同じで、その日に契約期間の中（MTG の前の知らせだけの当て方）".to_string()))
+        .map(|i| (i, "件名の会社名と取引名の頭が一致し、担当も同じで、その日に契約期間の中（「MTG の前に」の画面だけの当て方）".to_string()))
         .or_else(|| {
             pick_near(resolver, &topic, scope, &in_period, None).map(|i| {
-                (i, "件名の会社名と取引名の頭が一致し、その日に契約期間の中。予定のホストは取引の担当と違います（MTG の前の知らせだけの当て方）".to_string())
+                (i, "件名の会社名と取引名の頭が一致し、その日に契約期間の中。予定のホストは取引の担当と違います（「MTG の前に」の画面だけの当て方）".to_string())
             })
         })
 }

@@ -58,7 +58,7 @@ impl Drafter for MtgPromise {
 /// `phone_read` は、電話の要約が手元にあるか
 fn draft_of(promises: &[ExternalPromise], phone_read: bool, task: &FlowTask) -> FlowDraft {
     let page = FlowDraftSource {
-        label: "MTG の前の確かめ".into(),
+        label: "MTG の前に".into(),
         url: Some("/app/mtg-reminder".into()),
         ..Default::default()
     };

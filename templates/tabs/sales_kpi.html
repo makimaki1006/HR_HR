@@ -1024,12 +1024,12 @@ function render(){
   const toggle=k=>()=>{openKey=openKey===k?null:k;openCard=null;dayKey=null;weekOpen=false;render();
     if(openKey)setTimeout(()=>$('panel').scrollIntoView({behavior:'smooth',block:'nearest'}),50);};
   [
-    {key:'stale',lab:'⑦ ステージが止まっている',val:stale.length,unit:'件',
+    {key:'stale',lab:'⑦ 商談日を過ぎてアポ日確定のまま',val:stale.length,unit:'件',
      tone:stale.length?'alert':'ok',hint:stale.length?'商談日が過ぎたのに動いていない':'ありません',
      onClick:toggle('stale')},
     {key:'anq',lab:'⑤ アンケート未回収',val:anq.length,unit:'件',
      tone:anq.length?'warn':'ok',hint:'今週・来週これからの商談のうち',onClick:toggle('anq')},
-    {key:'cyomi',lab:'⑨ Cヨミで止まっている',val:cys.length,unit:'件',
+    {key:'cyomi',lab:'⑨ Cヨミのまま30日',val:cys.length,unit:'件',
      tone:cys.length?'warn':'ok',hint:'30日以上ステージが動いていない',onClick:toggle('cyomi')},
     {key:'week',lab:'③ 今週の商談',val:wk.length,unit:'件',
      hint:'うち '+wk.filter(r=>r.past).length+'件 は日が過ぎました',onClick:toggle('week')},
@@ -1040,7 +1040,7 @@ function render(){
   const P=$('panel'); P.innerHTML=''; P.classList.toggle('hide',!openKey);
   if(openKey){
     const conf={
-      stale:{t:'ステージが止まっている取引',rows:stale,opt:{stale:true},
+      stale:{t:'商談日を過ぎてアポ日確定のままの取引',rows:stale,opt:{stale:true},
         d:'商談の日が過ぎたのに、ステージが「アポ日確定」のままです。商談したなら次のステージへ、しなかったならキャンセルに動かしてください。'},
       anq:{t:'アンケートが未回収の商談',rows:anq,opt:{},
         d:'今週・来週これから商談するもののうち、事前アンケートがまだ返ってきていないものです。商談前に催促してください。'},
@@ -1446,7 +1446,7 @@ function render(){
     '<th class="n grp" colspan="3">'+SNAP[snapMode].head+'</th>'+
     '<th class="n" rowspan="2">架電数<span class="sm">その週の合計</span></th>'+
     '<th class="n" rowspan="2">取ったアポ<span class="sm">当月の累計</span></th>'+
-    '<th class="n" rowspan="2">止まっている<span class="sm">記録した時点</span></th>'+
+    '<th class="n" rowspan="2">アポ日確定のまま<span class="sm">記録した時点</span></th>'+
     '<th class="n" rowspan="2">架電リスト母数<span class="sm">記録した時点</span></th></tr>'+
     '<tr><th class="n">商談</th><th class="n">やった</th><th class="n">商談化率</th></tr></thead>';
   const tb=document.createElement('tbody');
@@ -1929,8 +1929,8 @@ $('foot').innerHTML=
   'その人が所属するチームの平均を出しています。'+
   '率のカード（商談化率・アンケート回収率・つながった率）には付けていません。<br>'+
   '⑧ 決定者以上の割合は、判定できる材料が足りないためまだ出せません（事前アンケートの回収が必要です）。<br>'+
-  '「ステージが止まっている」は商談予定日を過ぎてもステージが「アポ日確定」のままのもの（直近'+D.stale_days+'日ぶん）。'+
-  'ステージが止まっているだけで、商談をしたかどうかは分かりません。<br>'+
+  '「商談日を過ぎてアポ日確定のまま」は商談予定日を過ぎてもステージが「アポ日確定」のままのもの（直近'+D.stale_days+'日ぶん）。'+
+  'ステージが動いていないだけで、商談をしたかどうかは分かりません。<br>'+
   '架電数は Zoom のログで「つながった通話」を数えたものです。'+
   '相手が出る前に切った発信・失敗した発信は「発信した回数」にだけ入ります。<br>'+
   '誰がかけたかは、Zoomのメールアドレスと HubSpot 担当者のメールアドレスで突き合わせています'+

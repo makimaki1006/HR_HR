@@ -537,7 +537,7 @@
   a.golink:focus-visible{ outline:2px solid var(--ai); outline-offset:1px; }
   /* 1 本で 1 行を占める長いリンク（成果と継続の「手を打つ先」の見方へのリンクなど）は折り返す。
      🔴 2026-09-29 段B 統合後の撮影: 見方の名前が長く、nowrap のままだと 400px で右へ 54px はみ出し横スクロールが出た
-     （「見方「最優先（満了が近く、接触も空いている）」で絞った案件一覧」の幅 398px）。文の中の短いリンクは nowrap のまま */
+     （「見方「最優先（満了まで60日以内で、接触も空いている）」で絞った案件一覧」の幅 398px）。文の中の短いリンクは nowrap のまま */
   a.golink.wrap{ white-space:normal; overflow-wrap:anywhere; }
   /* 画面の中の目次（チームと担当・成果と継続。09 の 6・7「冒頭にページ内リンク」）と、本文の中の「同じ画面の節へ」。
      押すと同じ画面の見出しへ移る（kpiJump。URL のハッシュは画面の場所に使っているので、a href="#…" にしない）。
@@ -6653,7 +6653,7 @@ function boardStartedOnlyWords(D) {
     " 件・開始済み " + num(D.rows.length - pre) + " 件）" +
     (f === "接触の記録が無い" ? "。契約を始めて30日たっていない契約にも立てていません" : "");
 }
-/** 満了日を過ぎても稼働中の契約は案件一覧に出さず、「満了日超過の稼働中」の画面だけで見る（2026-10-27 ユーザー決定）。
+/** 満了日を過ぎても稼働中の契約は案件一覧に出さず、「満了日を過ぎた契約」の画面だけで見る（2026-10-27 ユーザー決定）。
     表・件数・絞り込みはこの形（overdue_n に外した件数）で数える。何度通しても同じ */
 const boardOnlyMemo = new WeakMap();   /* 同じ応答からは同じ形を返す（表の覚え書きが rows の同一性で効くため） */
 function boardOnly(D) {
@@ -6686,7 +6686,7 @@ function boardBody(D, shown, on) {
      絞ったことを忘れて「全件がこう見える」と読み違えるのを防ぐ。 */
   if (D.overdue_n) {
     h += '<p class="muted small" id="board-overdue-note">満了日を過ぎても稼働中の ' + num(D.overdue_n) +
-      " 件は「満了日超過の稼働中」に分けています。</p>";
+      " 件は「満了日を過ぎた契約」に分けています。</p>";
   }
   h += '<div class="count-line' + (on ? " on" : "") + '" id="board-count">' +
     "<b>" + num(D.rows.length) + " 件中 " + num(shown.length) + " 件</b>を表示" +
@@ -6778,7 +6778,7 @@ function actViewOf(D, k) {
 }
 /** 見方のボタンの列。押している見方は aria-pressed と太字・枠（色だけにしない） */
 function boardViewBar(D) {
-  /* 満了後も稼働中（stay_esc）は「満了日超過の稼働中」の画面で見る。ここに残すと押しても表が空になる */
+  /* 満了日を過ぎた契約（stay_esc）は「満了日を過ぎた契約」の画面で見る。ここに残すと押しても表が空になる */
   const V = ((D.meta || {}).act_views || []).filter((v) => v.key !== "stay_esc");
   if (!V.length) return "";
   const on = boardFilter.view || "";
@@ -7338,7 +7338,7 @@ function renderBoard(D) {
     "4 2回目以降（継続回数が1以上）、2 最初の判断材料（面接が1件以上）、1 立ち上げ（上のどれでもない）。" +
     "開始日か満了日が空の案件は不明です。面接数は HubSpot の取引の項目なので、入力が遅れると段階1が実際より長く見えます。" +
     "段階3に入る日は、3か月の契約なら開始から約1か月（満了の60日前）、6か月なら約4か月（満了の60日前）、12か月なら約8.5か月（契約の7割）です。" +
-    "満了日を過ぎた契約には段階を付けず、「満了日超過の稼働中」の画面に出します。</p>";
+    "満了日を過ぎた契約には段階を付けず、「満了日を過ぎた契約」の画面に出します。</p>";
 
   h += boardFilterBar(D);
   /* 🔴 2026-09-28 診断（08 の S-8、fixture 1440px）: 表が図「名札の分布」の下（y=1,391）で、行を特定する画面なのに
@@ -7911,14 +7911,14 @@ function detailItem(e) {
         (e.link_reason ? "（" + esc(e.link_reason) + "）" : "") + "</span>";
     }
     if (e.extracted) {
-      const main = ddRows([["やること", e.todo], ["顧客の懸念", e.concern]], true);
-      body += main || '<span class="via"><span class="tag d">記載なし</span>抽出済みですが、やること・顧客の懸念は空です</span>';
+      const main = ddRows([["約束", e.todo], ["顧客の懸念", e.concern]], true);
+      body += main || '<span class="via"><span class="tag d">記載なし</span>抽出済みですが、約束・顧客の懸念は空です</span>';
       body += ddMore([["前向きシグナル", e.positive],
         ["リスク判定", e.risk ? e.risk + (e.risk_reason ? "（" + e.risk_reason + "）" : "") : null],
         ["次回予定", e.next]]);
     } else {
       /* 🔴 空なのは「まだ抽出していない」。記録が無いのとは違う */
-      body += '<span class="via"><span class="tag d">未抽出</span>やること・懸念などはまだ抽出していません</span>';
+      body += '<span class="via"><span class="tag d">未抽出</span>約束・懸念などはまだ抽出していません</span>';
     }
   } else if (e.kind === "zoom_mtg") {
     /* 旧版と同じ表記「（Zoom の開催記録・事実）　10:00〜11:00」（全角スペース区切り）。既存の E2E がこの文字列で確かめる */
@@ -8639,7 +8639,7 @@ function renderRenewalPipe(D) {
 }
 
 /* ================================================================ 滞留した案件
-   同じステージに長く止まっている案件と、満了後も稼働中の案件（サーバ: stage_stay.rs build_stage_stay）。
+   同じステージに長く止まっている案件と、満了日を過ぎた契約（サーバ: stage_stay.rs build_stage_stay）。
    直すのは HubSpot のステージ。この画面は見せるだけで、HubSpot には書かない。 */
 let stayConsultant = "";
 function stayBar(D) {
@@ -8672,20 +8672,20 @@ function renderStageStay(D) {
     "満了日を過ぎたのにまだ稼働中の案件です。ステージは HubSpot で直します。</div>" +
     stayBar(D);
   h += '<div class="kpis">' +
-    kpi("満了後も稼働中", num(esc2.length) + '<span class="u">件</span>', "満了日を過ぎて、まだ稼働中のステージにいる", esc2.length ? "warn" : "",
+    kpi("満了日を過ぎた契約", num(esc2.length) + '<span class="u">件</span>', "満了日を過ぎて、まだ稼働中のステージにいる", esc2.length ? "warn" : "",
       esc2.length ? { jump: "stay-esc", text: "一覧へ" } : null) +
-    kpi("同じステージに " + num(days) + " 日超", num(stay.length) + '<span class="u">件</span>', "満了後も稼働中の案件は、上の件数に入れています", "",
+    kpi("同じステージに " + num(days) + " 日超", num(stay.length) + '<span class="u">件</span>', "満了日を過ぎた契約は、上の件数に入れています", "",
       stay.length ? { jump: "stay-long", text: "一覧へ" } : null) +
     "</div>";
   h += note("info", "何を数えているか（対象）",
-    "稼働中 " + num(M.n_active) + " 件（紹介料の取引とオプション契約を除く）のうち、満了後も稼働中 " + num(M.n_escalation) +
+    "稼働中 " + num(M.n_active) + " 件（紹介料の取引とオプション契約を除く）のうち、満了日を過ぎた契約 " + num(M.n_escalation) +
     " 件、同じステージに " + num(days) + " 日を超えている " + num(M.n_stay) + " 件です（両方に当たる案件は両方の件数に入ります）。" +
     "入った日は、いまのステージに変わった最後の日（日本時間）です。継続済・解約済などの決着したステージは数えません。" +
     (M.n_unknown_entered
       ? "<br>ステージの変更の履歴が無く、入った日が分からない案件が " + num(M.n_unknown_entered) +
-        " 件あります。滞留には数えていません（満了後も稼働中の案件は一覧に出します）。"
+        " 件あります。滞留には数えていません（満了日を過ぎた契約は一覧に出します）。"
       : ""));
-  h += sec("表", "満了後も稼働中の案件（満了を過ぎた日数の多い順、" + num(esc2.length) + " 件）", "stay-esc");
+  h += sec("表", "満了日を過ぎた契約（満了を過ぎた日数の多い順、" + num(esc2.length) + " 件）", "stay-esc");
   h += esc2.length ? scroll(stayTable(esc2, "stay-esc-tbl"), 640, esc2.length)
     : '<p class="muted">満了日を過ぎて稼働中の案件はありません。</p>';
   h += sec("表", "同じステージに長く止まっている案件（滞留日数の長い順、" + num(stay.length) + " 件）", "stay-long");
@@ -8712,7 +8712,7 @@ function renderOverdue(D) {
   const rows = (D.rows || []).filter((r) => r.overdue_active)
     .sort((a, b) => (a.days_left || 0) - (b.days_left || 0));
   let h = '<div class="lede">満了日を過ぎてもステージが稼働中のままの契約です。HubSpot でステージを直してください。</div>';
-  h += sec("表", "満了日超過の稼働中の契約（過ぎた日数の多い順、" + num(rows.length) + " 件）", "overdue-h");
+  h += sec("表", "満了日を過ぎた契約（過ぎた日数の多い順、" + num(rows.length) + " 件）", "overdue-h");
   h += rows.length
     ? scroll(table(OVERDUE_COLS, rows.map((r) => OVERDUE_COLS.map((c) => c.fmt(r))), "", "overdue-tbl"), 640, rows.length)
     : '<p class="muted">満了日を過ぎて稼働中の契約はありません。</p>';
@@ -8762,7 +8762,7 @@ const MENUS = [
       { key: "first", label: "初回契約", path: "/api/consulting/first-contract", render: (D) => renderFirstContract(D) },
       { key: "board",    label: "案件一覧",         path: "/api/consulting/deals",
         render: (D) => renderBoard(D) },
-      /* 2026-10-21 メニューから外した（URL は残す）。同じステージに 45 日を超えている案件と満了後も稼働中の案件は、
+      /* 2026-10-21 メニューから外した（URL は残す）。同じステージに 45 日を超えている案件と満了日を過ぎた契約は、
          案件一覧のよく使う絞り込み（stay_long・stay_esc）と、一覧の上の札 2 枚になった */
       { key: "stagestay", label: "滞留した案件",    hidden: true, path: "/api/consulting/stage-stay",
         render: (D) => renderStageStay(D) },
@@ -8780,7 +8780,7 @@ const MENUS = [
       { key: "customer", label: "顧客",             path: "/api/consulting/customer",
         render: (D) => renderCustomer(D) },
       /* 2026-10-26: 満了日を過ぎてもステージが稼働中のままの契約。段階は付けず、ここで一覧にする */
-      { key: "overdue",  label: "満了日超過の稼働中", path: "/api/consulting/deals",
+      { key: "overdue",  label: "満了日を過ぎた契約", path: "/api/consulting/deals",
         render: (D) => renderOverdue(D) },
       /* 2026-10-21 メニューから外した（URL は残す）。定期NPS 4以下は案件一覧のよく使う絞り込み（nps_low）、
          4 つの図はこの画面だけに残る（成果と継続からは外した） */

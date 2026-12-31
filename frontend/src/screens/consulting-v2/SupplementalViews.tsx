@@ -15,19 +15,19 @@ export function StageStay({ consultant, go }: { consultant: string; go: Go }) {
     const rows = d.rows.filter((r) => consultant === '' || r.consultant === consultant);
     const table = (title: string, escalation: boolean) => <><h3>{title}</h3><DataTable title={title} heads={['案件', '担当', 'ステージ', '入った日', '滞留日数', '満了日', '満了後（日）', 'リンク']} rows={rows.filter((r) => escalation ? r.escalation : !r.escalation && r.stay).map((r) => [<button type="button" className="cv2-link" onClick={() => { go({ view: 'detail', id: r.deal_id }); }}>{r.name ?? '取引名なし'}</button>, r.consultant ?? DASH, r.stage_label ?? DASH, r.entered ?? '履歴なし', nz(r.days), r.expiry ?? DASH, nz(r.days_past_expiry), <><CaseLink dealId={r.deal_id} /> <HubspotLink portal={d.meta.hubspot_portal_id} dealId={r.deal_id} /></>])} /></>;
     return <>
-      <Fresh meta={d.meta} /><p>同じステージに {num(d.meta.stay_days)} 日を超えて止まっている案件と、満了後も稼働中の案件です。ステージは HubSpot で直します。</p>
-      <p className="cv2-dim">全社の稼働中 {num(d.meta.n_active)} 件。滞留 {num(d.meta.n_stay)} 件・満了後も稼働中 {num(d.meta.n_escalation)} 件（重なります）。入った日が分からない案件 {num(d.meta.n_unknown_entered)} 件は滞留に数えていません。{consultant !== '' ? `表は ${consultant} で絞っています。` : ''}</p>
-      {table('満了後も稼働中の案件', true)}{table('同じステージに長く止まっている案件', false)}
+      <Fresh meta={d.meta} /><p>同じステージに {num(d.meta.stay_days)} 日を超えて止まっている案件と、満了日を過ぎた契約です。ステージは HubSpot で直します。</p>
+      <p className="cv2-dim">全社の稼働中 {num(d.meta.n_active)} 件。滞留 {num(d.meta.n_stay)} 件・満了日を過ぎた契約 {num(d.meta.n_escalation)} 件（重なります）。入った日が分からない案件 {num(d.meta.n_unknown_entered)} 件は滞留に数えていません。{consultant !== '' ? `表は ${consultant} で絞っています。` : ''}</p>
+      {table('満了日を過ぎた契約', true)}{table('同じステージに長く止まっている案件', false)}
     </>;
   }}</Async></details>;
 }
 export function Overdue({ go }: { go: Go }) {
   const [reload, setReload] = useState(0);
   const result = useApi<BoardResponse>('/api/consulting/deals', reload);
-  return <details className="cv2-more"><summary>満了日超過の稼働中（今月の満了も含む）</summary><Async result={result} onRetry={() => { setReload((n) => n + 1); }}>{(d) => {
+  return <details className="cv2-more"><summary>満了日を過ぎた契約（今月の満了も含む）</summary><Async result={result} onRetry={() => { setReload((n) => n + 1); }}>{(d) => {
     const rows = d.rows.filter((r) => r.overdue_active === true).sort((a, b) => (a.days_left ?? 0) - (b.days_left ?? 0));
     return <><Fresh meta={d.meta} /><p>満了日を過ぎてもステージが稼働中の契約 {num(rows.length)} 件です。過ぎた日数の多い順。HubSpot でステージを確認してください。</p>
-      <DealTable caption="満了日超過の稼働中" rows={rows} columns={TODAY_COLUMNS} portal={d.meta.hubspot_portal_id} onOpen={(id) => { go({ view: 'detail', id }); }} />
+      <DealTable caption="満了日を過ぎた契約" rows={rows} columns={TODAY_COLUMNS} portal={d.meta.hubspot_portal_id} onOpen={(id) => { go({ view: 'detail', id }); }} />
     </>;
   }}</Async></details>;
 }

@@ -851,7 +851,7 @@ fn a_missing_section_says_why_in_plain_words() {
     // 待てる間は待つ。設定が無いときは、待っても変わらないので待たない。
     assert_eq!(text(&ToolError::Preparing, false, false), None);
     assert_eq!(text(&other, false, false), None);
-    let what = "⚠ 「今日の MTG の前に確かめること」は、";
+    let what = "⚠ 「今日の MTG」は、";
     for (got, why) in [
         (
             text(&ToolError::Preparing, false, true),

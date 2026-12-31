@@ -1,7 +1,7 @@
 //! MTG の前の知らせの画面 `/app/mtg-reminder` の API（読むだけ。送らない）。
 //!
 //! `GET /api/mtg-reminder?owner=me|all|<担当者ID（,で複数）>&days=7`。数え方は `listings::tools::mtg_reminder`。
-//! 見られるのは案件管理の認可を通ったテスターだけ（`auth::consulting_testers`）。
+//! 見られるのは案件管理の認可を通ったテスターと管理者だけ（`require_tester_or_admin`）。
 use super::listings::tools::{
     mtg_reminder::{self, DealCard, ReminderAnswer, ReminderQuery, ReminderStatus},
     ToolError,
@@ -49,7 +49,7 @@ async fn read(
     Query(query): Query<ReminderQuery>,
 ) -> Result<impl IntoResponse, ReadError> {
     let email = authorized_user(&state, &access, &session).await?;
-    crate::auth::consulting_testers::require(&session, &state).await?;
+    require_tester_or_admin(&state, &session).await?;
     if let Some(id) = query
         .owner
         .as_deref()

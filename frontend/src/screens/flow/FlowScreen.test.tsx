@@ -191,8 +191,8 @@ describe("見本（?mode=fixture）", () => {
     const hubspotLinks = screen.getAllByRole("link", { name: /HubSpot で開く/ });
     expect(hubspotLinks).toHaveLength(10);
     expect(hubspotLinks[0]?.getAttribute("target")).toBe("_blank");
-    expect(screen.getAllByRole("link", { name: "案件管理で開く" })).toHaveLength(9);
-    expect(screen.getAllByRole("link", { name: "該当ページで開く" })).toHaveLength(1);
+    expect(screen.getAllByRole("link", { name: /を案件管理で開く$/ })).toHaveLength(9);
+    expect(screen.getAllByRole("link", { name: /をCRM の応募で開く$/ })).toHaveLength(1);
 
     // 応募の行に名前は出さない
     expect(screen.getByText("応募 900006")).toBeTruthy();
@@ -496,8 +496,8 @@ describe("API を読む", () => {
       screen.getByRole("link", { name: /^合成案件 71 を HubSpot で開く/ }).getAttribute("href"),
     ).toContain("/0-3/71/");
     expect(
-      screen.getByRole("link", { name: "合成案件 72 を画面で開く" }).getAttribute("href"),
-    ).toBe("/app/crm?deal=72");
+      screen.getByRole("link", { name: "合成案件 72 を CRM で開く" }).getAttribute("href"),
+    ).toBe("/app/crm?deal=72&back=flow");
   });
 
   it.each([
@@ -530,17 +530,82 @@ describe("API を読む", () => {
     expect((await screen.findByRole("alert")).textContent).toBe("HubSpot を読めませんでした。");
   });
 
-  it("1 件の行の「該当ページで開く」は、CRM の入口でなくその取引を開く", async () => {
+  it("朝の知らせから開いた行（?task=）は、まとまり・たたんだ行・取引の並びを開いて出す", async () => {
+    const tasks: FlowTask[] = [
+      ...Array.from({ length: 30 }, (_, i) => row(i + 1, "J07", "2099-01-01")),
+      { ...row(99, "J11", "2099-02-01"), key: "J11:owner:101", object_id: "", title: "合成 花子 さんの担当分", count: 3 },
+    ];
+    installFetch((url) =>
+      url.endsWith("/members")
+        ? jsonResponse({ total: 1, truncated: false, items: [{ id: "71", title: "合成案件 71", since: "", hubspot_url: "" }] })
+        : jsonResponse({ ...buildEmptyResponse(), tasks }),
+    );
+    setUrl("?task=J11%3Aowner%3A101");
+    const first = render(<FlowScreen />);
+    expect(await screen.findByText("合成案件 71")).toBeTruthy();
+    expect(screen.getByText("合成 花子 さんの担当分").closest("tr")?.className).toContain("flow-row-focused");
+    first.unmount();
+    // たたんだ行（同じ人・同じ種類が 6 件以上）の中の 1 件
+    setUrl(`?task=${encodeURIComponent(row(20, "J07", "2099-01-01").key)}`);
+    const second = render(<FlowScreen />);
+    expect((await screen.findByText("合成案件 20")).closest("tr")?.className).toContain("flow-row-focused");
+    second.unmount();
+    // もう無い行は、そう言う
+    setUrl("?task=J99%3A1");
+    render(<FlowScreen />);
+    expect(await screen.findByText(/開こうとした行は、いまの一覧にありません/)).toBeTruthy();
+  });
+
+  it("行から進んで「やることへ戻る」で戻ると、絞り込みと行の場所が戻る。ナビから開けば最初の見え方", async () => {
+    sessionStorage.clear();
+    const reads: string[] = [];
+    installFetch((url) => {
+      if (url.startsWith("/api/flow/tasks")) reads.push(url);
+      return jsonResponse({ ...buildEmptyResponse(), tasks: [row(7, "J07", "2099-01-01")] });
+    }, { ...NAV_DEFAULT, is_admin: true });
     setUrl("");
+    const first = render(<FlowScreen />);
+    fireEvent.click(await screen.findByRole("button", { name: "全員" }));
+    const link = await screen.findByRole("link", { name: "合成案件 7 を案件管理で開く" });
+    expect(link.getAttribute("href")).toMatch(/&back=flow$/);
+    fireEvent.click(link);
+    first.unmount();
+    setUrl("?keep=1");
+    const second = render(<FlowScreen />);
+    const back = await screen.findByText("合成案件 7");
+    expect(back.closest("tr")?.className).toContain("flow-row-focused");
+    expect(reads.at(-1)).toContain("owner=all");
+    second.unmount();
+    setUrl("");
+    render(<FlowScreen />);
+    await screen.findByText("合成案件 7");
+    expect(reads.at(-1)).toContain("owner=me");
+  });
+
+  it("件数の行には、開く一覧が件数と合わない理由を書く。J04 は一覧に出ない分も書く", async () => {
+    setUrl("");
+    const list = (junction: string): FlowTask => ({
+      ...row(1, junction, "2099-01-01"),
+      key: `${junction}:owner:101`,
+      object_id: "",
+      count: 3,
+      app_url: "/app/crm?owner=101",
+    });
     installFetch(() =>
-      jsonResponse({
-        ...buildEmptyResponse(),
-        tasks: [{ ...row(7, "J07", "2099-01-01"), app_url: "/app/crm" }],
-      }),
+      jsonResponse({ ...buildEmptyResponse(), tasks: [list("J04"), list("J11"), row(7, "J07", "2099-01-01")] }),
     );
     render(<FlowScreen />);
-    const link = await screen.findByRole("link", { name: "該当ページで開く" });
-    expect(link.getAttribute("href")).toBe("/app/crm?deal=7");
+    const notes = await screen.findAllByText(/対象でない取引も入ります。.*「取引を並べる」/);
+    expect(notes).toHaveLength(2);
+    expect(screen.getAllByText(/新しい「未済」は、対象に入っていても架電一覧には出ません/)).toHaveLength(1);
+  });
+
+  it("今週の見直しへ行ける", async () => {
+    setUrl("");
+    installFetch(() => jsonResponse(buildEmptyResponse()));
+    render(<FlowScreen />);
+    const link = await screen.findByRole("link", { name: "今週の見直しを開く" });
+    expect(link.getAttribute("href")).toBe("/app/job-copy?view=weekly&back=flow");
   });
 
   it("1 周目がまだ終わっていない（as_of が空）ときは「まだ 1 回も確かめていません」だけ", async () => {

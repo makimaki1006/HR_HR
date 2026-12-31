@@ -1,5 +1,6 @@
 // 下書き 1 つの共通の見せ方と、部品ごとの画面（drafts/*.tsx）に渡すもの。
 // 書く値・送る文は、スイッチが OFF でも必ず見せる。
+import { withBack } from "../../shared/backToFlow";
 import { useState } from "react";
 import type { FlowActionStatus } from "../../generated/FlowActionStatus";
 import type { FlowDraft } from "../../generated/FlowDraft";
@@ -390,7 +391,7 @@ export function DraftCard({
                   {href === null ? (
                     s.label
                   ) : (
-                    <a href={href} target="_blank" rel="noreferrer">
+                    <a href={withBack(href)} target="_blank" rel="noreferrer">
                       {s.label}
                     </a>
                   )}

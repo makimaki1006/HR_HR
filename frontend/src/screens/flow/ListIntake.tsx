@@ -3,6 +3,7 @@
 // 読むだけ。HubSpot には何も書かない。取り込みは、オーナーが CSV を使って行う。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiGet, apiUpload } from "../../api/client";
+import { BackToFlow } from "../../shared/backToFlow";
 import type { ClassifiedRow } from "../../generated/ClassifiedRow";
 import type { ListIntakeCheckResponse } from "../../generated/ListIntakeCheckResponse";
 import type { ListIntakeResponse } from "../../generated/ListIntakeResponse";
@@ -187,6 +188,7 @@ export function ListIntakeScreen({ pollMs = POLL_MS }: { pollMs?: number }) {
 
   return (
     <main className="li-screen">
+      <BackToFlow />
       <h1>リストの受け取りと配る案</h1>
       <p className="li-note">
         管理者だけの画面です。受け取ったリストを読み、重なりを分けて、配る案を出します。
