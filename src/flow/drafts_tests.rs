@@ -1096,6 +1096,7 @@ fn 記録を日付の元にした決まりが始まり_記録とステージで�
         fallback_email: "fallback@example.com",
         portal_id: "1234",
         done: &done,
+        marked: &done,
         default_lookback_days: cfg.lookback_days,
         go_live: cfg.go_live_date,
     };
