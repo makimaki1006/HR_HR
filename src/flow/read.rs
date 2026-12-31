@@ -237,6 +237,21 @@ fn f_has(prop: &str, has: bool) -> Value {
     json!({ "propertyName": prop, "operator": if has { "HAS_PROPERTY" } else { "NOT_HAS_PROPERTY" } })
 }
 
+/// 時刻の窓の条件。ふつうは「以上」と「以下」の 2 つにし、1 まとまりの条件が上限 (6 個) を超えるときだけ
+/// `BETWEEN` 1 つにまとめる (J04c の担当 1 人の件数。架電禁止先の印の条件を入れるため。本物の HubSpot で確かめ済み)
+pub(crate) fn time_window(prop: &str, lo: i64, hi: i64, others: usize) -> Vec<Value> {
+    if others + 2 > MAX_FILTERS_PER_GROUP {
+        return vec![json!({
+            "propertyName": prop, "operator": "BETWEEN",
+            "value": lo.to_string(), "highValue": hi.to_string(),
+        })];
+    }
+    vec![
+        f(prop, "GTE", lo.to_string()),
+        f(prop, "LTE", hi.to_string()),
+    ]
+}
+
 fn day_start_ms(d: NaiveDate) -> i64 {
     jst()
         .from_local_datetime(&d.and_hms_opt(0, 0, 0).expect("0 時"))
@@ -473,8 +488,8 @@ fn body(
         .map(|g| {
             let mut filters = sp.base.clone();
             filters.extend(g.extra.iter().cloned());
-            filters.push(f(&g.time_prop, "GTE", lo.to_string()));
-            filters.push(f(&g.time_prop, "LTE", hi.to_string()));
+            let n = filters.len();
+            filters.extend(time_window(&g.time_prop, lo, hi, n));
             json!({ "filters": filters })
         })
         .collect();
@@ -1265,8 +1280,10 @@ pub async fn count_orphans(
     let mut out = Vec::new();
     // 担当が空の取引は、担当が付いたことが無いことがあるので、始まりを作成日にする (条件の数は変わらない)。
     // 判定は始まりの項目を読むので、作成日の値を始まりの項目に写す
+    // 差し替えるのは、始まりが担当の付いた日の決まり (J04) だけ。J04c は再架電日のまま数える
+    let by_created = rule.rule.starts_at_owner_assigned();
     let created = rule.rule.object.created_property();
-    let start = rule.rule.start_property.clone();
+    let start = rule.rule.start_property.clone().filter(|_| by_created);
     let mark = |records: Vec<FlowRecord>, kind: &str| -> Vec<FlowRecord> {
         records
             .into_iter()
@@ -1287,10 +1304,12 @@ pub async fn count_orphans(
     // 退職した人の分も、担当が空の分も、始まりの下限を外す (古いリストを配ったまま辞めた人の分も数える)
     let mut whole = p.clone();
     whole.lo_ms = NaiveDate::from_ymd_opt(2000, 1, 1).map_or(0, day_start_ms);
-    // 退職した人の分 (100 人ずつまとめて数え、足す)
+    // 退職した人の分 (100 人ずつまとめて数え、足す)。見る範囲より前に始まった分を別の重みにしておき、
+    // 「範囲より前から止まっている取引」の件数から引く (同じ取引を二重に数えない)。行は 1 つにまとまる
+    let old_split = Some(rule.cutoff(today, default_lookback));
     let mut sum = (Count::default(), Count::default(), None);
     for chunk in retired.chunks(IN_VALUES) {
-        let (all, fresh, sp) = count_by(client, rule, &whole, split, stats, |s, g| {
+        let (all, fresh, sp) = count_by(client, rule, &whole, old_split, stats, |s, g| {
             replace(s, g, f_values(owner_property, "IN", chunk.to_vec()), None)
         })
         .await?;
@@ -1301,7 +1320,12 @@ pub async fn count_orphans(
     out.extend(mark(weighed(sum.0, sum.1, sum.2), ORPHAN_RETIRED));
     // 担当が空の取引は、担当が付いたことが無いことがあるので作成日から
     let (all, fresh, sp) = count_by(client, rule, &whole, split, stats, |s, g| {
-        replace(s, g, f_has(owner_property, false), Some(created))
+        replace(
+            s,
+            g,
+            f_has(owner_property, false),
+            by_created.then_some(created),
+        )
     })
     .await?;
     out.extend(mark(weighed(all, fresh, sp), ORPHAN_EMPTY));

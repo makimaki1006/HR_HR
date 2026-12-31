@@ -53,9 +53,12 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J03: "list", // 取り込み → FS と BPO に配る
   J03c: "list", // 配った → 同じ会社が FS と BPO の両方にある
   J04: "call", // 配った → 架電を始める
+  J04c: "call", // 再架電日を入れた → 再架電日が来たら架電する
+  J04d: "call", // 日程確保・SV依頼・番号検索 → 次回架電日を入れる
   J05: "call", // 架電 → アポ日確定
   J05b: "call", // 毎週: ユニット長の 1on1 の材料
   J11: "call", // 失注 → 期間を空けて架電に戻る
+  J11b: "call", // 失注から半年を過ぎた → 件数を事業部長が見る
   J06: "apo", // BPO のアポ → FS に渡す
   J06b: "apo", // FS に渡った BPO のアポ → 会議と案内を用意する
   J06c: "apo", // 新規営業が自分で取ったアポ → 会議と案内を送る
@@ -107,6 +110,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J24: "renewal", // 満了 60 日前 → 継続 MTG
   J24b: "renewal", // 満了日を過ぎた（継続のヨミなら満了 14 日前）→ 続けるか終わるかを決める
   J24c: "renewal", // 継続済 → 次の契約の取引を作る
+  J24d: "renewal", // 継続済で次の契約が無いまま 91 日 → 件数を業務管理部が見る
   J25: "recontract", // 解約 → 3 か月 → 再契約の先の一覧を見て、かける人を決める
 };
 
@@ -302,6 +306,12 @@ export function taskLinks(task: FlowTask, isAdmin: boolean): TaskLink[] {
  * 一覧には日数・次の予定の条件が付かない。架電一覧の表に無いステージの取引は、開いても出ない（D176。J04 は行の文に書いてあるので、ここでは重ねない）。
  */
 export function listNote(task: FlowTask): string | null {
+  // 再架電日が来た取引 (J04c) の並びは、件数と同じ取引を再架電日で分けて出す
+  if (task.junction === "J04c") {
+    return task.key.endsWith(":before")
+      ? "開いた並びは、再架電日が 30 日より前の分です。30 日以内の分は、並びの上のリンクから開きます。"
+      : "開いた並びは、再架電日が 30 日以内の分です。それより前の分は、並びの上のリンクから開きます。";
+  }
   if (!hasMembers(task) || !task.app_url?.startsWith(`${CRM_TOP}?`)) return null;
   const more =
     "この一覧には、まだ日数がたっていない、先の予定が入っているなど、対象でない取引も入ります。対象の取引だけを見るときは「取引を並べる」を押してください。";

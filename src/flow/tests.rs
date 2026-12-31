@@ -45,12 +45,31 @@ pub(super) fn pipelines() -> Pipelines {
                     ("1325086466", "商談実施処理"),
                     ("1330563334", "商談未実施処理"),
                     ("1095457877", "案件差戻"),
+                    ("1274330477", "番号検索依頼中"),
+                    ("1448079987", "SV依頼案件"),
+                    ("1319310149", "日程確保"),
                 ],
             ),
             pipe(
                 "default",
                 "リクロジ受注管理_アポ前",
-                &[("appointmentscheduled", "未済")],
+                &[
+                    ("appointmentscheduled", "未済"),
+                    ("presentationscheduled", "受付ブロック"),
+                    ("decisionmakerboughtin", "担当者不在"),
+                    ("closedwon", "担当者接触/担当者ブロック"),
+                    ("122445644", "担当者_有料サービス利用経験ナシ"),
+                    ("122445645", "担当者_有料サービス利用経験アリ"),
+                    ("1435377571", "決定者_有料サービス利用経験ナシ"),
+                    ("1435377572", "決定者_有料サービス利用経験アリ"),
+                    ("1435440973", "決裁者_有料サービス利用経験ナシ"),
+                    ("1435376679", "決裁者_有料サービス利用経験アリ"),
+                    ("1332175104", "日程確保済み"),
+                    ("1366400580", "アポヨミ"),
+                    ("qualifiedtobuy", "TEL_不通"),
+                    ("1387263026", "成果報酬のみ"),
+                    ("1430705153", "パート募集のみ"),
+                ],
             ),
             pipe(
                 "681393283",
@@ -336,19 +355,19 @@ fn 既定の表の済みと範囲() {
 }
 
 #[test]
-fn 既定の決まりの表は形の検査を通り56行ある() {
+fn 既定の決まりの表は形の検査を通り60行ある() {
     let cfg = FlowConfig::default_rules();
     cfg.validate().unwrap();
     let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
         ids,
         [
-            "J01", "J01b", "J03", "J03c", "J04", "J05b", "J06", "J06b", "J06c", "J06d", "J07",
-            "J07b", "J07c", "J08", "J08b", "J08c", "J08e", "J08d", "J09", "J09b", "J09c", "J10",
-            "J10c", "J13", "J13c", "J11", "J14b", "J14c", "J15", "J15b", "J15c", "J16", "J16b",
-            "J16c", "J16d", "J16e", "J16f", "J17", "J17b", "J18", "J19", "J19b", "J19c", "J20b",
-            "J20", "J21", "J21b", "J22", "J22b", "J22c", "J22d", "J23", "J24", "J24b", "J24c",
-            "J25"
+            "J01", "J01b", "J03", "J03c", "J04", "J04c", "J04d", "J05b", "J06", "J06b", "J06c",
+            "J06d", "J07", "J07b", "J07c", "J08", "J08b", "J08c", "J08e", "J08d", "J09", "J09b",
+            "J09c", "J10", "J10c", "J13", "J13c", "J11", "J11b", "J14b", "J14c", "J15", "J15b",
+            "J15c", "J16", "J16b", "J16c", "J16d", "J16e", "J16f", "J17", "J17b", "J18", "J19",
+            "J19b", "J19c", "J20b", "J20", "J21", "J21b", "J22", "J22b", "J22c", "J22d", "J23",
+            "J24", "J24b", "J24c", "J24d", "J25"
         ]
     );
     // 役割は空 (誰が SV かを推測で埋めない)、fallback も空 (社員のアドレスを公開リポジトリに書かない)
@@ -379,7 +398,7 @@ fn 前に保存された表に架電禁止のステージが無ければ既定�
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 56);
+    assert_eq!(rules.len(), 60);
     assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
@@ -397,7 +416,7 @@ fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに�
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 55);
+    assert_eq!(rules.len(), 59);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
     // 番号 (J16) は出さず、やることの名前で書く
@@ -2051,6 +2070,12 @@ fn コンサル担当が退職空の行は確かめたマネージャーに出�
             }
             _ => None,
         };
+        // BPO の取引 (J04d) は、担当が退職・空なら SV に出す
+        let want = if r.id == "J04d" {
+            want.map(|_| "SV")
+        } else {
+            want
+        };
         if let Some(role) = want {
             assert_eq!(roles, [&Assignee::Instead(role.into())], "{}", r.id);
         }
@@ -3045,6 +3070,51 @@ fn j24c_継続済のあと次の契約の取引が無ければ出る() {
     run.none("J24c", &[deal(entered, vec![])]);
 }
 
+/// D198・D205: 継続済から 91 日を過ぎても次の契約の取引が無ければ、業務管理部に全部で 1 行の件数で出す。
+/// 確かめられないもの (会社が無い・契約開始日が空) も件数に入れて理由を添える
+#[test]
+fn j24d_継続済から91日を過ぎて次の契約が無ければ件数で出す() {
+    let mut run = Run::new();
+    let deal = |id: &str, entered: &str| {
+        let mut r = staged(
+            id,
+            NOU,
+            "66848546",
+            entered,
+            &[("contract_start_date", "2026-03-01")],
+        );
+        r.company_deals = Some(std::sync::Arc::new(vec![]));
+        r
+    };
+    let old = "2026-08-01T01:00:00Z";
+    let next = other_deal(SHO, "52035891", 4, "2026-12-20");
+    let mut has_next = deal("82", old);
+    has_next.company_deals = Some(std::sync::Arc::new(vec![next]));
+    let mut undated = deal("81", old);
+    undated.props.remove("contract_start_date");
+    let recs = [
+        deal("80", old),
+        undated,
+        has_next,
+        deal("83", "2026-12-01T01:00:00Z"),
+    ];
+    let out = run.run("J24d", &recs);
+    assert_eq!(out.unverified, 0);
+    assert_eq!(out.tasks.len(), 1, "{:?}", out.tasks);
+    let t = &out.tasks[0];
+    assert_eq!(t.count, Some(2));
+    assert_eq!(t.assignee_email.as_deref(), Some("ops@example.com"));
+    assert!(
+        t.action
+            .contains(&format!("{}が 1 件", super::detect::UNKNOWN_NEXT_NOTE)),
+        "{}",
+        t.action
+    );
+    // J24c は 90 日の範囲の外を「止まっている」と書かない (J24d が数える)
+    assert_eq!(run.rule("J24d").rule.older_of.as_deref(), Some("J24c"));
+    assert_eq!(run.rule("J11b").rule.older_of.as_deref(), Some("J11"));
+}
+
 /// 2028 年の祝日 (見込み) も営業日に数えない
 #[test]
 fn 暦の表に2028年の祝日がある() {
@@ -3431,8 +3501,8 @@ fn 条件が多すぎる決まりは名前を挙げて知らせる() {
         }
         search_limits(&cfg)
     };
-    // J04 は担当を名指しする条件を入れてちょうど 6 個。1 つ足すと 7 個
-    let j04 = with("J04", 1);
+    // J04 は担当を名指しする条件を入れてちょうど 6 個。日付の窓を BETWEEN 1 つにまとめても、2 つ足すと 7 個
+    let j04 = with("J04", 2);
     assert_eq!(j04.len(), 1, "{j04:?}");
     assert!(j04[0].contains("「配ったリストに架電する」"), "{j04:?}");
     assert!(j04[0].contains("条件が 7 個（上限 6 個"), "{j04:?}");
@@ -3452,7 +3522,10 @@ fn 担当の条件が無い表では_名指しする分を足して数える() {
             };
         }
     }
-    // 表に書いた条件だけなら 6 個。担当 1 人ずつの検索は 7 個
+    // 表に書いた条件だけなら 6 個 (日付の窓を BETWEEN 1 つにまとめる)。担当 1 人ずつの検索は 7 個
+    r.conditions.push(Condition::NotEmpty {
+        property: "kakuu_2".into(),
+    });
     let got = search_limits(&cfg);
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].contains("7 個"), "{got:?}");

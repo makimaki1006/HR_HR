@@ -12,6 +12,7 @@ export function modeUrl(search: string, applicants: boolean): string {
   if (p.get('mode') === 'applicants') p.delete('mode');
   p.delete('list');
   p.delete('old');
+  p.delete('part');
   if (applicants) p.set('crmMode', 'applicants'); else { p.delete('crmMode'); p.delete('applicant'); }
   return `?${p.toString()}`;
 }

@@ -17,6 +17,8 @@ const CRM: &str = "/app/crm";
 pub const WINBACK_LIST: &str = "/app/crm?list=winback";
 /// 再契約の先の決まり。行は取引 1 件でも、仕事 (かける人を決める) は一覧でする (D173)
 const WINBACK_RULE: &str = "J25";
+/// 架電一覧の中の「再架電日が来た」の並び (D195・D200)。担当ごとの件数の行は、その担当の並びを開く
+pub const RECALL_LIST: &str = "/app/crm?list=recall";
 
 /// 「やること」の画面で、その行を開いた形
 pub fn row_url(key: &str) -> String {
@@ -42,6 +44,19 @@ pub fn app_url(rule: &ResolvedRule, key: &str, id: &str) -> String {
     // 架電一覧には外した会社の取引も並ぶので、件数の行はその行を開いた形にする
     if rule.rule.aggregate.is_some() && rule.rule.checks_no_call() {
         return row_url(key);
+    }
+    if rule.rule.app_url.as_deref() == Some(RECALL_LIST) {
+        // 「前から残っているもの」の行は古い分が多いので、30 日より前の並びを開く (開いた先から 30 日以内にも戻れる)
+        return match parse_key(key) {
+            Some((_, owner, carried)) => {
+                let old = if carried { "&old=1" } else { "" };
+                match owner {
+                    "none" => format!("{RECALL_LIST}{old}"),
+                    o => format!("{RECALL_LIST}&owner={o}{old}"),
+                }
+            }
+            None => RECALL_LIST.to_string(),
+        };
     }
     if let Some(url) = owner_list(rule, key) {
         return url;

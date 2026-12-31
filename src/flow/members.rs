@@ -254,7 +254,10 @@ async fn search_orphans(
     }
     // 担当が空の取引は、担当が付いたことが無いことがあるので作成日から
     if let Some(mut one) = per_deal(rule, NO_OWNER) {
-        one.rule.start_property = Some(rule.rule.object.created_property().to_string());
+        // 差し替えるのは、始まりが担当の付いた日の決まり (J04) だけ (件数と同じ)
+        if rule.rule.starts_at_owner_assigned() {
+            one.rule.start_property = Some(rule.rule.object.created_property().to_string());
+        }
         one.rule.lookback_days = Some(whole_days);
         one.rule.rows_since = None;
         parts.push(one);
@@ -312,11 +315,8 @@ async fn search(
         for g in &sp.groups {
             let mut filters = sp.base.clone();
             filters.extend(g.extra.iter().cloned());
-            for (op, v) in [("GTE", lo), ("LTE", hi)] {
-                filters.push(
-                    json!({ "propertyName": g.time_prop, "operator": op, "value": v.to_string() }),
-                );
-            }
+            let n = filters.len();
+            filters.extend(super::read::time_window(&g.time_prop, lo, hi, n));
             let v = client
                 .search(
                     one.rule.object.api_name(),

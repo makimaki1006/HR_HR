@@ -18,7 +18,7 @@ recall_time: string | null,
  */
 status: RecallStatus, 
 /**
- * 再架電日の当日以降に最後に電話した日 (JST、`YYYY-MM-DD`)
+ * 再架電日の当日以降に、最後に連絡の記録がある日 (JST、`YYYY-MM-DD`。メール・MTG・着信のこともある)
  */
 called_on: string | null, 
 /**

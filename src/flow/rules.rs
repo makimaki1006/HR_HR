@@ -220,8 +220,15 @@ pub enum Condition {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         business_days: Option<u32>,
     },
-    /// 日時の項目が始まりより後でない (空は成り立つ)。例: 始まりより後に架電したら消える
-    NotAfterStart { property: String },
+    /// 日付の項目が今日より前 (空は成り立つ)。例: 先の予定 (再架電日など) が今日以降に入っていれば出さない (D198)
+    DatePassed { property: String },
+    /// 日時の項目が始まりより後でない (空は成り立つ)。例: 始まりより後に架電したら消える。
+    /// `before_start_days` を書くと、始まりの n 日前と比べる (例: J11b は J11 の始まりと同じ日で、架電を済んだとみなす)
+    NotAfterStart {
+        property: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_start_days: Option<u32>,
+    },
     /// 同じ会社に、始まりの元の日 (解約) より後に作られた取引が無い。読み取り側が調べて渡す
     NoNewerCompanyDeal,
     /// 2 つの日付の項目が同じ日でない (どちらかが空なら成り立つ)。例: 確かめた商談の日 = 今の商談日 なら消える。
@@ -323,7 +330,8 @@ impl Condition {
             | Condition::NotSameDay { property, .. }
             | Condition::UnrecordedSinceGoLive { property, .. }
             | Condition::DateNotPassed { property, .. }
-            | Condition::NotAfterStart { property }
+            | Condition::DatePassed { property }
+            | Condition::NotAfterStart { property, .. }
             | Condition::SpanLongerThan { property, .. }
             | Condition::DaysPassedSince { property, .. }
             | Condition::WaitUnlessStage { property, .. }
@@ -725,6 +733,10 @@ pub struct Rule {
     /// 「前から残っているもの」に畳まずに出し、期限は動かし始める日に直して見せる (D131)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_as_count: Option<String>,
+    /// この決まりが、ほかの決まり (番号) の見る範囲より前の分を数える (D198。J11b → J11、J24d → J24c)。
+    /// 書くと、その決まりの「範囲より前から止まっている」の注意は出さない (同じ取引を 2 か所で知らせない)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_of: Option<String>,
     /// 1 件ずつ出すのは、始まりがこの日以降のものだけ (それより前は件数だけ。`old_as_count` と一緒に書く。D166)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows_since: Option<NaiveDate>,
@@ -771,6 +783,12 @@ impl Rule {
             Assignee::OwnerProperty(p) => Some(p.as_str()),
             Assignee::Role(_) | Assignee::Instead(_) => None,
         })
+    }
+
+    /// 始まりが「担当が付いた日」の決まり (J04 の形)。担当が空の取引は担当が付いたことが無いことがあるので、
+    /// 始まりを作成日に差し替えて数える。ほかの決まり (J04c の再架電日など) は差し替えない
+    pub fn starts_at_owner_assigned(&self) -> bool {
+        self.start_property.as_deref() == Some("hubspot_owner_assigneddate")
     }
 }
 
@@ -1420,11 +1438,13 @@ impl Rule {
                             .into(),
                     ));
                 }
-                if self.aggregate.is_some_and(|a| a != Aggregate::OwnerRows)
+                if self
+                    .aggregate
+                    .is_some_and(|a| !matches!(a, Aggregate::OwnerRows | Aggregate::Total))
                     || self.calendar.is_some()
                 {
                     e.push(p(
-                        "date_offset に書ける集計は owner_rows だけです。calendar は書けません"
+                        "date_offset に書ける集計は owner_rows と total だけです。calendar は書けません"
                             .into(),
                     ));
                 }

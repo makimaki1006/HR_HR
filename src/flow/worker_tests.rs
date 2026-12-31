@@ -41,6 +41,8 @@ struct Fake {
     objects: Vec<((String, String), Value)>,
     /// Search の本文にこの文字があれば 429
     rate_limited: Option<String>,
+    /// Search の本文にこの文字があれば、このページ数に分けて返す (件数の多い決まり)
+    pages: Vec<(String, u32)>,
 }
 
 /// 偽の HubSpot の項目の一覧: 決まりの表が使う項目全部 (`missing` を除く)
@@ -148,7 +150,17 @@ async fn fake(State(st): State<Shared>, req: Request<Body>) -> Response {
                 .find(|(n, _)| body.contains(n.as_str()))
                 .map(|(_, t)| *t)
                 .unwrap_or(rs.len() as u64);
-            json!({"total": total, "results": rs})
+            let mut v = json!({"total": total, "results": rs});
+            if let Some((_, n)) = f.pages.iter().find(|(m, _)| body.contains(m.as_str())) {
+                let page: u32 = b["after"]
+                    .as_str()
+                    .and_then(|a| a.parse().ok())
+                    .unwrap_or(0);
+                if page + 1 < *n {
+                    v["paging"] = json!({"next": {"after": (page + 1).to_string()}});
+                }
+            }
+            v
         }
         p if p.starts_with("/crm/v4/associations/") => {
             if f.fail_links
@@ -329,6 +341,74 @@ async fn flow_enabledが無ければhubspotを1回も読まない() {
         assert!(!super::worker::enabled_from(v));
     }
     assert!(super::worker::enabled_from(Some(" 1 ")));
+}
+
+/// D198 の 6: 1 つで 15 回の検索が要る決まり (J11b) も、上限を超えて後に回し続けず、数時間のうちに必ず読む
+#[tokio::test]
+async fn 検索の多い決まりも後に回し続けず数時間のうちに読む() {
+    let cfg = config();
+    let (rules, _) = resolve(&cfg, &real_like());
+    let today = at(NOW).date_naive();
+    let (d, y) = cfg.holiday_set();
+    let cal = super::detect::BusinessCalendar::new(d, y);
+    let j11b = rules.iter().find(|r| r.rule.id == "J11b").expect("J11b");
+    let lo = plan(j11b, &real_like(), today, &cal, 90, false)
+        .expect("J11b の読み方")
+        .lo_ms
+        .to_string();
+    let marker = format!("\"{lo}\"");
+    let (client, st) = start_fake(Fake {
+        pages: vec![(marker.clone(), 15)],
+        ..Default::default()
+    })
+    .await;
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let flow = Arc::new(FlowState::new(true));
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    // 15 分おきに 8 時間ぶん回す (日をまたがない)
+    let start = at(NOW);
+    let mut reads = Vec::new();
+    let mut per_cycle = Vec::new();
+    for i in 0..32 {
+        let before = st.lock().unwrap().requests.len();
+        let t = start + chrono::Duration::minutes(15 * i);
+        let s = flow.run_cycle(&client, Some(&audit), t, "1234").await;
+        per_cycle.push(s.searches - s.range_searches);
+        let first_pages = (st.lock().unwrap().requests[before..].iter())
+            .filter(|(_, p, b)| {
+                p.ends_with("/search") && b.contains(&marker) && !b.contains("\"after\"")
+            })
+            .count();
+        if first_pages > 0 {
+            reads.push(i);
+        }
+        let r = flow.response(t, |_| true);
+        assert!(
+            !r.problems
+                .iter()
+                .any(|p| p.contains(super::worker::STALE_NOTE)),
+            "{i}: {:?}",
+            r.problems
+        );
+    }
+    // 1 周目のほかにも読み、読む間が 3 時間 (12 周) を超えない
+    assert!(reads.len() >= 3, "{reads:?} / {per_cycle:?}");
+    let gaps: Vec<i64> = reads.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.iter().all(|g| *g <= 12), "{reads:?}");
+    assert!(32 - reads.last().copied().unwrap_or(0) <= 12, "{reads:?}");
+    // 上限を超えるのは、上限を超えて読む 1 つの分まで
+    use super::worker::CYCLE_SEARCH_BUDGET;
+    assert!(
+        per_cycle
+            .iter()
+            .skip(1)
+            .all(|n| *n <= CYCLE_SEARCH_BUDGET + 15),
+        "{per_cycle:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1807,7 +1887,8 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
         r.problems
     );
     // 全員を 1 回で数え、次の周回で出る (担当者 2 人と、退職した人の名前のまま・担当が空の取引の分。
-    // 偽物に退職した人はいないので、担当が空の分の 1 回だけ。D193)
+    // 偽物に退職した人はいないので、担当が空の分の 1 回だけ。D193)。
+    // 前の回で読めなかったのは J04 だけ (J04c・J04d は数え終えている) なので、J04 の 3 回
     assert_eq!(flow.count_owners(&client, t).await.searches, 3);
     t += chrono::Duration::minutes(15);
     flow.run_cycle(&client, None, t, "1234").await;
@@ -1824,7 +1905,8 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
     assert_eq!(flow.count_owners(&client, t).await.searches, 0);
     for (next, searches) in [
         ("2026-12-17T06:50:00+09:00", 0),
-        ("2026-12-17T07:05:00+09:00", 3),
+        // 次の日は、担当ごとに数える決まり (J04・J04c・J04d) を 3 回ずつ
+        ("2026-12-17T07:05:00+09:00", 9),
     ] {
         flow.run_cycle(&client, None, at(next), "1234").await;
         assert_eq!(
@@ -1938,7 +2020,12 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
         .map(|(_, _, b)| serde_json::from_str(b).unwrap())
         .collect();
     assert_eq!(bodies.len() as u32, stats.searches);
-    assert_eq!(bodies.len(), 3, "100 人ずつ 2 回 + 担当が空 1 回");
+    // 退職した人の分は、見る範囲より前と後に分けて数える (範囲より前の件数から外すため)
+    assert_eq!(
+        bodies.len(),
+        5,
+        "退職した人を 100 人ずつ 2 回 × 範囲の前後 + 担当が空 1 回"
+    );
     // 担当が空の分は、担当が付いたことの無い取引も数えるので、始まりを作成日にする (判定には始まりの項目で渡す)
     assert_eq!(
         recs[1].prop("hubspot_owner_assigneddate"),
@@ -1948,6 +2035,8 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
         recs[0].prop("hubspot_owner_assigneddate"),
         Some("2026-12-01T01:00:00Z")
     );
+    // 範囲より前の分の検索 (退職した人の 2 回と、担当が空の 1 回) は、下限が 2000 年
+    let mut old_bodies = 0;
     for b in &bodies {
         let empty = owner_op(b) == "NOT_HAS_PROPERTY";
         let time = if empty {
@@ -1962,7 +2051,9 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
             .and_then(|f| f["value"].as_str()?.parse().ok())
             .unwrap();
         let year_ago = at("2025-12-16T00:00:00+09:00").timestamp_millis();
-        assert!(lo < year_ago, "{b}");
+        if lo < year_ago {
+            old_bodies += 1;
+        }
         for g in b["filterGroups"].as_array().unwrap() {
             let filters = g["filters"].as_array().unwrap();
             assert!(filters.len() <= 6, "{filters:?}");
@@ -1987,6 +2078,7 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
             }
         }
     }
+    assert_eq!(old_bodies, 3);
 }
 
 /// D193: 退職・空の件数の行を開くと (「取引を並べる」)、退職した人の分 (担当が付いた日から) と
@@ -2762,7 +2854,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 56);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 60);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(
@@ -2802,12 +2894,14 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     )
     .await;
     assert_eq!(v["error"], "audit_unavailable", "{v}");
-    // 検索の条件が多すぎる → 400 (担当を名指しする分も数える)
+    // 検索の条件が多すぎる → 400 (担当を名指しする分も数える。日付の窓は BETWEEN 1 つにまとめても 7 個になるよう 2 つ足す)
     let mut cfg = FlowConfig::default_rules();
     let j04 = cfg.rules.iter_mut().find(|r| r.id == "J04").unwrap();
-    j04.conditions.push(super::rules::Condition::NotEmpty {
-        property: "dealname".into(),
-    });
+    for property in ["dealname", "amount"] {
+        j04.conditions.push(super::rules::Condition::NotEmpty {
+            property: property.into(),
+        });
+    }
     let (s, v) = call(
         &app,
         "PUT",
