@@ -850,25 +850,44 @@ impl FlowState {
 
         // 決まりごとに読み直す
         if let Some(p) = &pipelines {
-            for rule in rules.iter().filter(|r| reads_records(r)) {
-                let every = rule
-                    .rule
+            let every_of = |rule: &ResolvedRule| {
+                rule.rule
                     .refresh_minutes
                     .map(|m| Duration::from_secs(m as u64 * 60))
-                    .unwrap_or(cadence);
-                // 周回の間隔ちょうどで読み直せるよう、少し手前で期限にする。
-                // `read_daily_at` の決まりは 1 日 1 回、その時刻を過ぎた最初の周回で読む
-                let due = inner.records.get(&rule.rule.id).is_none_or(|r| {
-                    match rule.rule.daily_read_time() {
-                        Some(t) => daily_read_due(r.at, now, t),
-                        None => age(now, r.at) + Duration::from_secs(30) >= every,
-                    }
-                });
-                if !due && !dirty {
-                    continue;
-                }
+                    .unwrap_or(cadence)
+            };
+            // 周回の間隔ちょうどで読み直せるよう、少し手前で期限にする。
+            // `read_daily_at` の決まりは 1 日 1 回、その時刻を過ぎた最初の周回で読む
+            let due_now: Vec<&ResolvedRule> = rules
+                .iter()
+                .filter(|r| reads_records(r))
+                .filter(|rule| {
+                    dirty
+                        || inner.records.get(&rule.rule.id).is_none_or(|r| {
+                            match rule.rule.daily_read_time() {
+                                Some(t) => daily_read_due(r.at, now, t),
+                                None => age(now, r.at) + Duration::from_secs(30) >= every_of(rule),
+                            }
+                        })
+                })
+                .collect();
+            // 同じ条件の検索は、この周回で 1 回だけ読む
+            let mut shared =
+                read::SharedReads::new(due_now.iter().copied(), p, today, &cal, cfg.lookback_days);
+            for rule in due_now {
+                let every = every_of(rule);
                 let mut s = ReadStats::default();
-                match read::read_rule(client, rule, p, today, &cal, cfg.lookback_days, &mut s).await
+                match read::read_rule_shared(
+                    client,
+                    rule,
+                    p,
+                    today,
+                    &cal,
+                    cfg.lookback_days,
+                    &mut shared,
+                    &mut s,
+                )
+                .await
                 {
                     Ok(mut r) => {
                         // 同じ会社の取引を確かめられなかった取引は、前に確かめた結果を使う。無ければ外して数え、
@@ -1481,11 +1500,16 @@ impl FlowState {
         }
         for rule in &rules {
             if let Some(head) = &rule.rule.old_as_count {
-                let days = rule.rule.lookback_days.unwrap_or(cfg.lookback_days);
+                let cutoff = rule.cutoff(today, cfg.lookback_days);
+                let old = if rule.rule.rows_since.is_some() {
+                    format!("{} より前に入った", cutoff.format("%Y/%-m/%-d"))
+                } else {
+                    format!("{} 日を過ぎた", (today - cutoff).num_days())
+                };
                 problems.extend(old_count_line(
                     rule,
                     head,
-                    days,
+                    &old,
                     inner.range.get(&rule.rule.id),
                 ));
                 continue;
@@ -2023,7 +2047,7 @@ pub(crate) fn daily_read_due(
 fn old_count_line(
     rule: &ResolvedRule,
     head: &str,
-    days: u32,
+    old: &str,
     counted: Option<&(u64, DateTime<FixedOffset>)>,
 ) -> Option<String> {
     let noun = match rule.rule.object {
@@ -2034,11 +2058,11 @@ fn old_count_line(
     match counted {
         Some((0, _)) => None,
         Some((n, at)) => Some(format!(
-            "「{label}」: {head} {days} 日を過ぎた{noun}が {n} 件あります（やることには出していません。{}時点）",
+            "「{label}」: {head} {old}{noun}が {n} 件あります（やることには出していません。{}時点）",
             at.format("%m/%d %H:%M")
         )),
         None => Some(format!(
-            "「{label}」: {days} 日を過ぎた{noun}の件数はまだ確かめられていません（やることには出していません）"
+            "「{label}」: {old}{noun}の件数はまだ確かめられていません（やることには出していません）"
         )),
     }
 }
@@ -2070,6 +2094,8 @@ pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
                 | Condition::In { .. }
                 // キャンセルになった契約は年に数件なので、混じっても目安の数を変えない
                 | Condition::ContractNotCancelled { .. }
+                // 数は目安なので、続きの契約が混じっても今までどおり数える (D167)
+                | Condition::Renewal { renewal: false, .. }
                 // 範囲より前に始まった行は、契約開始から何か月もたっているので必ず成り立つ (D139)
                 | Condition::DaysPassedSince { .. }
         )

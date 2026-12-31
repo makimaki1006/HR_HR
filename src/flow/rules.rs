@@ -242,6 +242,21 @@ pub enum Condition {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_stage_ids: Vec<String>,
     },
+    /// 同じ会社で続いている契約の、次の契約か (`renewal: true` なら続きの契約だけ、`false` なら続きでない契約だけ。D167)。
+    /// 続きとみなすのは、同じ会社の `pipeline` の取引のうち、この契約より前に始まった一番新しいものが
+    /// `ended_stage_ids` (解約済) におらず、満了がこの契約の始まりの `gap_days` 日前から `overlap_days` 日後まで
+    /// (満了が空なら続きとみなす) のとき。
+    /// 満了がずっと先の契約は、並んで動く別の契約 (拠点の追加など) なので続きとみなさない。`not_stage_ids` (オプション) は数えない。
+    /// 読み取り側が調べて渡す。調べられなければ続きでないとみなす (新しいお客様の行を落とさない)
+    Renewal {
+        renewal: bool,
+        pipeline: String,
+        ended_stage_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        not_stage_ids: Vec<String>,
+        overlap_days: u32,
+        gap_days: u32,
+    },
     /// 2 つの日付の項目 (始まり `property` と終わり `other`) の間が `days` 日より長い
     /// (どちらかが空・読めなければ成り立つ)。例: 120 日以下の短い契約には満了 90 日前の材料集めを出さない (D139)
     SpanLongerThan {
@@ -297,6 +312,7 @@ impl Condition {
             Condition::NoNewerCompanyDeal
             | Condition::ContractNotCancelled { .. }
             | Condition::NoNextContract { .. }
+            | Condition::Renewal { .. }
             | Condition::NoBookingDeal
             | Condition::NoteOnStartDay
             | Condition::WinbackClear
@@ -323,9 +339,9 @@ impl Condition {
                 "forbidden_destination_of_call",
                 CURRENT_STAGE_ENTERED,
             ]),
-            Condition::ContractNotCancelled { .. } | Condition::NoNextContract { .. } => {
-                out.push(CONTRACT_START)
-            }
+            Condition::ContractNotCancelled { .. }
+            | Condition::NoNextContract { .. }
+            | Condition::Renewal { .. } => out.push(CONTRACT_START),
             Condition::AnyOf { conditions } | Condition::NoneOf { conditions } => {
                 for c in conditions {
                     out.extend(c.properties());
@@ -340,7 +356,9 @@ impl Condition {
     pub fn needs_company_deals(&self) -> bool {
         matches!(
             self,
-            Condition::ContractNotCancelled { .. } | Condition::NoNextContract { .. }
+            Condition::ContractNotCancelled { .. }
+                | Condition::NoNextContract { .. }
+                | Condition::Renewal { .. }
         )
     }
 
@@ -385,6 +403,8 @@ pub enum DateSource {
 
 /// 契約開始日 (同じ会社の取引と、契約どうしを照らす)
 pub const CONTRACT_START: &str = "contract_start_date";
+/// 契約満了日
+pub const CONTRACT_END: &str = "contract_expiration_date";
 
 /// 今のステージに入った日時の項目。ステージごとの `hs_v2_date_entered_<ステージ>` は、
 /// HubSpot でステージの日付の計算をしていないステージには無い (無い項目を検索の条件に入れると検索ごと断られる)。
@@ -583,6 +603,10 @@ pub struct Rule {
     /// 始まりの項目が空のときに使う項目 (例: 応募のステージに入った時刻が無いときの作成日)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_fallback_property: Option<String>,
+    /// この項目に今の値が入った日を、始まりと期限の下限にする (取引の `in_stage` だけ)。
+    /// 例: ステージに入った後で CS の担当が決まった取引は、決まった日から期限を数える (D169)。変更の履歴を読んで決める
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_when_set: Option<String>,
     /// `date_offset` の元の日
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<DateSource>,
@@ -650,6 +674,9 @@ pub struct Rule {
     /// 「前から残っているもの」に畳まずに出し、期限は動かし始める日に直して見せる (D131)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_as_count: Option<String>,
+    /// 1 件ずつ出すのは、始まりがこの日以降のものだけ (それより前は件数だけ。`old_as_count` と一緒に書く。D166)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_since: Option<NaiveDate>,
 }
 
 impl Rule {
@@ -1020,6 +1047,14 @@ impl Rule {
                             "unrecorded_since_go_live の条件には record: の記録とステージの ID を書いてください".into(),
                         ))
                     }
+                    Condition::Renewal {
+                        pipeline,
+                        ended_stage_ids,
+                        ..
+                    } if pipeline.is_empty() || ended_stage_ids.is_empty() => e.push(p(
+                        "renewal の条件にパイプラインと、終わった契約のステージの ID がありません"
+                            .into(),
+                    )),
                     Condition::NoNextContract { pipelines, .. } if pipelines.is_empty() => {
                         e.push(p("no_next_contract の条件にパイプラインがありません".into()))
                     }
@@ -1034,6 +1069,19 @@ impl Rule {
         }
         props.extend(self.start_property.as_deref());
         props.extend(self.start_fallback_property.as_deref());
+        if let Some(x) = &self.start_when_set {
+            if self.kind != RuleKind::InStage
+                || self.object != ObjectKind::Deal
+                || self.source.is_some()
+                || super::records::is_record_property(x)
+            {
+                e.push(p(
+                    "start_when_set は、HubSpot を検索する取引の in_stage の決まりに、HubSpot の項目で書いてください"
+                        .into(),
+                ));
+            }
+            props.push(x);
+        }
         props.extend(self.due.property.as_deref());
         match &self.date {
             Some(DateSource::Property { property }) => props.push(property),
@@ -1096,6 +1144,9 @@ impl Rule {
                     "old_as_count は、HubSpot を検索して 1 件ずつ出す決まりにだけ書けます".into(),
                 ));
             }
+        }
+        if self.rows_since.is_some() && self.old_as_count.is_none() {
+            e.push(p("rows_since は old_as_count と一緒に書いてください".into()));
         }
         if let Some(n) = self.refresh_minutes {
             if !(5..=1440).contains(&n) {
@@ -1375,6 +1426,13 @@ pub struct ResolvedRule {
 }
 
 impl ResolvedRule {
+    /// 1 件ずつ出す一番古い始まりの日 (これより前は件数だけ)
+    pub fn cutoff(&self, today: NaiveDate, default_lookback: u32) -> NaiveDate {
+        let days = i64::from(self.rule.lookback_days.unwrap_or(default_lookback));
+        let day = today - chrono::Duration::days(days);
+        self.rule.rows_since.map_or(day, |s| s.max(day))
+    }
+
     /// 読む項目 (決まりの表に書いたものと、判定に要る最小限だけ)
     pub fn properties(&self) -> Vec<String> {
         let o = self.rule.object;
@@ -1401,6 +1459,7 @@ impl ResolvedRule {
         }
         out.extend(self.rule.start_property.clone());
         out.extend(self.rule.start_fallback_property.clone());
+        out.extend(self.rule.start_when_set.clone());
         if let Some(sc) = &self.rule.short_contract {
             out.insert(sc.property.clone());
             out.insert(sc.other.clone());

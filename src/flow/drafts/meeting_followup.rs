@@ -37,6 +37,8 @@ static WRITE_YOMI: Switch = Switch::button("FLOW_WRITE_YOMI");
 
 /// ヨミのステージがあるパイプライン (リクロジ受注管理_商談)
 const YOMI_PIPELINE: &str = "21724969";
+/// BPO のアポの取引があるパイプライン (bpo_リクロジ)
+const BPO_PIPELINE: &str = "753186575";
 /// ヨミの区分 → ステージ ID (`crm::queue_pipelines` の表と同じ。試験で表と突き合わせる)
 const YOMI_STAGES: [(&str, &str); 4] = [
     ("A", "52035891"),
@@ -128,10 +130,11 @@ impl Drafter for MeetingFollowup {
     fn label(&self) -> &'static str {
         "ヨミ・次の期限・フォローの文"
     }
+    /// J09c: BPO の取引が「商談実施処理」のまま動かない (商談の結果を入れる)
     /// J08: 商談の翌営業日に新規営業のアポ日確定のまま (商談の結果を入れる)
     /// J08b: 商談の当日 (商談メモが付いたら、その日のうちにフォローを送る)
     fn junctions(&self) -> &'static [&'static str] {
-        &["J08", "J08b"]
+        &["J08", "J08b", "J09c"]
     }
     fn settings(&self) -> Vec<&'static SettingSpec> {
         vec![&YOMI_RULES, &MAIL_SUBJECT, &MAIL_BODY]
@@ -258,6 +261,12 @@ impl Drafter for MeetingFollowup {
                     if current_stage == y.stage_id {
                         warnings
                             .push("すでに同じヨミのステージです（書くことはありません）".into());
+                    } else if prop(&deal, "pipeline") == Some(BPO_PIPELINE) {
+                        // パイプラインをまたぐ移動は書かない (案だけ見せ、人が HubSpot で移す)
+                        warnings.push(
+                            "BPO の取引なので、ヨミのステージは書きません。「商談実施処理」へ移した後、HubSpot で「リクロジ受注管理_商談」のこの区分へ移してください"
+                                .into(),
+                        );
                     } else if prop(&deal, "pipeline") != Some(YOMI_PIPELINE) {
                         warnings.push(format!(
                             "取引が別のパイプラインにいるため、ヨミのステージは書きません（{origin}）"
@@ -307,6 +316,14 @@ impl Drafter for MeetingFollowup {
                     });
                     warnings.push(format!("ヨミの区分の案を作りませんでした（{why}）"));
                 }
+            }
+            if prop(&deal, "pipeline") == Some(BPO_PIPELINE) && !writes.is_empty() {
+                // BPO のパイプラインにいる間は案だけ (書き込む所を増やさない。D166)
+                writes.clear();
+                warnings.push(
+                    "BPO のパイプラインにいる取引には書きません。次回アクション日は HubSpot で入れてください"
+                        .into(),
+                );
             }
             if held_on.is_none() && !writes.is_empty() {
                 writes.clear();
@@ -873,6 +890,35 @@ mod tests {
                 "/crm/v3/objects/contacts/batch/read".to_string(),
             ]
         );
+    }
+
+    /// D166: BPO のパイプラインにいる取引にも案を出すが、書く値は出さない
+    #[tokio::test]
+    async fn bpoの取引にはヨミと次の期限の案だけを出し_書かない() {
+        let (drafts, _) = build_with(one_note_routes(
+            &note_html(&[]),
+            deal_props(&[
+                ("pipeline", json!("753186575")),
+                ("dealstage", json!("1325086466")),
+            ]),
+            &["customer@example.com"],
+        ))
+        .await;
+        assert!(DRAFTER.junctions().contains(&"J09c"));
+        let yomi = by_id(&drafts, "yomi");
+        assert!(yomi.would_write.is_empty());
+        assert_eq!(yomi.kind, FlowDraftKind::Fields);
+        let f = &yomi.fields;
+        assert!(f[0]
+            .proposed
+            .as_deref()
+            .is_some_and(|p| p.starts_with("C の候補")));
+        assert_eq!(f[1].proposed.as_deref(), Some("2026-12-17"));
+        assert!(yomi
+            .warnings
+            .iter()
+            .any(|w| w.contains("「商談実施処理」へ移した後")));
+        assert!(by_id(&drafts, "mail").body_text.is_some());
     }
 
     /// 当日の行 (J08b) でも同じ下書きを出し、文は「本日の」にする
