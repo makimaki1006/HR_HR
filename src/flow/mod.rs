@@ -140,7 +140,8 @@ pub struct FlowTask {
     pub app_url: Option<String>,
 }
 
-/// `GET /api/flow/done`: 自分が最近「済み」にしたもの (間違えたときに戻すため)
+/// `GET /api/flow/done`: 自分が最近「済み」にしたものと、自分が担当の行をほかの人が「済み」にしたもの
+/// (間違えたときに戻すため)
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 pub struct FlowDoneList {
     /// 何日前までの分か
@@ -149,6 +150,8 @@ pub struct FlowDoneList {
     pub items: Vec<FlowDoneItem>,
     /// ほかにもある (上限で切った)
     pub more: bool,
+    /// 起動の直後で今の一覧がまだ無く、ほかの人が済みにした分は分からない
+    pub others_unread: bool,
 }
 
 /// 「済み」にしたもの 1 件
@@ -157,6 +160,10 @@ pub struct FlowDoneItem {
     pub key: String,
     /// 済みにした日時 (ISO)
     pub marked_at: String,
+    /// ほかの人が済みにしたとき、その人の名前 (名前が分からなければメール)。自分なら空
+    pub marked_by: String,
+    /// 自分の担当でない行のとき、担当の名前。自分の担当か、今の一覧の対象に無ければ空
+    pub assignee: String,
     pub junction_label: String,
     /// やること。今の一覧の対象に無ければ空
     pub action: String,

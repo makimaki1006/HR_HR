@@ -25,6 +25,7 @@ use super::rules::{
 };
 use super::{FlowObjectType, FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
+use crate::db::turso_http::ToSqlTurso;
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
 /// パイプライン定義を読み直す間隔
@@ -2235,13 +2236,14 @@ pub enum Undo {
     NotYours,
 }
 
-/// 自分の「済み」の印を戻す (1 文で書き換える)。印がもう無ければ、戻し終えたものとして扱う
-pub fn undo_mark(audit: &AuditDb, key: &str, by: &str) -> Result<Undo, String> {
+/// 「済み」の印を戻す (1 文で書き換える)。印がもう無ければ、戻し終えたものとして扱う。
+/// `any` はその行の担当のとき: ほかの人が付けた印も戻す
+pub fn undo_mark(audit: &AuditDb, key: &str, by: &str, any: bool) -> Result<Undo, String> {
     let at = chrono::Utc::now().to_rfc3339();
     let undone = format!("{UNDONE}{at}|{by}|{key}");
     audit.turso().execute(
-        "UPDATE flow_task_marks SET key = ?1 WHERE key = ?2 AND lower(marked_by) = lower(?3)",
-        &[&undone, &key, &by],
+        "UPDATE flow_task_marks SET key = ?1 WHERE key = ?2 AND (?4 = '1' OR lower(marked_by) = lower(?3))",
+        &[&undone, &key, &by, &if any { "1" } else { "0" }],
     )?;
     let left = audit
         .turso()
@@ -2253,29 +2255,60 @@ pub fn undo_mark(audit: &AuditDb, key: &str, by: &str) -> Result<Undo, String> {
     })
 }
 
-/// その人が済みにした最近の印 (key, 済みにした時刻)。新しい順に `limit` 件まで
+/// 「済み」の印 1 つ
+#[derive(Debug, Clone)]
+pub struct Mark {
+    pub key: String,
+    pub by: String,
+    pub at: String,
+}
+
+/// その人が済みにした最近の印と、`mine` (その人が担当の行の key) に付いた最近の印。
+/// 新しい順に `limit` 件まで
 pub fn recent_marks(
     audit: &AuditDb,
     by: &str,
+    mine: &[String],
     since: DateTime<chrono::Utc>,
     limit: usize,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<Vec<Mark>, String> {
     let since = since.to_rfc3339();
-    let rows = audit.turso().query(
+    let mut rows = audit.turso().query(
         &format!(
-            "SELECT key, marked_at FROM flow_task_marks
+            "SELECT key, marked_by, marked_at FROM flow_task_marks
              WHERE marked_at >= ?1 AND lower(marked_by) = lower(?2) AND substr(key, 1, 7) <> '{UNDONE}'
              ORDER BY marked_at DESC, key LIMIT {limit}"
         ),
         &[&since, &by],
     )?;
+    for keys in mine.chunks(200) {
+        let marks: Vec<String> = (2..keys.len() + 2).map(|i| format!("?{i}")).collect();
+        let mut params: Vec<&dyn ToSqlTurso> = vec![&since];
+        params.extend(keys.iter().map(|k| k as &dyn ToSqlTurso));
+        rows.extend(audit.turso().query(
+            &format!(
+                "SELECT key, marked_by, marked_at FROM flow_task_marks
+                 WHERE marked_at >= ?1 AND key IN ({})",
+                marks.join(", ")
+            ),
+            &params,
+        )?);
+    }
     let text = |r: &HashMap<String, serde_json::Value>, k: &str| {
         r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
     };
-    Ok(rows
+    let mut marks: Vec<Mark> = rows
         .iter()
-        .map(|r| (text(r, "key"), text(r, "marked_at")))
-        .collect())
+        .map(|r| Mark {
+            key: text(r, "key"),
+            by: text(r, "marked_by"),
+            at: text(r, "marked_at"),
+        })
+        .collect();
+    marks.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.key.cmp(&b.key)));
+    marks.dedup_by(|a, b| a.key == b.key);
+    marks.truncate(limit);
+    Ok(marks)
 }
 
 /// 起動時に周回を始める (`FLOW_ENABLED` が無ければ何もしない。HubSpot も読まない)
