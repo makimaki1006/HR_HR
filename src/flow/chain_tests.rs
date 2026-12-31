@@ -2184,6 +2184,97 @@ async fn order_followup(c: &mut Chain) {
     c.step("2 回目の契約", t, &want).await;
 }
 
+/// A ヨミの取引で締結された申込書の記録
+fn signed_order(doc: Option<&str>) -> FlowRecord {
+    let unsure = (crate::flow::detect::UNSURE.to_string(), "yes".to_string());
+    FlowRecord {
+        id: FS_DEAL.into(),
+        title: "架空商事".into(),
+        pipeline: SHO.into(),
+        stage: "52035891".into(),
+        key_suffix: doc.map(|d| format!(":doc:{d}")).unwrap_or_default(),
+        props: doc.is_none().then_some(unsure).into_iter().collect(),
+        ..Default::default()
+    }
+}
+
+/// 出ている行を、決めた時刻に「済み」にして、その番号を返す
+fn done_at(c: &Chain, junction: &str, time: &str) -> String {
+    let tasks = c.flow.snapshot().tasks;
+    let row = (tasks.iter().find(|t| t.junction == junction))
+        .unwrap_or_else(|| panic!("{junction} が無い ({time})"));
+    c.flow
+        .mark_done_at(&row.key, at(&format!("{time}:00+09:00")));
+    row.key.clone()
+}
+
+/// 間違えて成約へ移し、A ヨミへ戻した (D182)。前の締結は使わず、すぐ「申込書を作って送る」から出る
+async fn wrong_close(c: &mut Chain) {
+    let owner = [("hubspot_owner_id", "101")];
+    c.deal(FS_DEAL, "2027-05-06T10:00", SHO, "52035891", &owner);
+    c.record(FS_DEAL, "order_sent", "", "2027-05-06").await;
+    let signed = "2027-05-12T11:00:00+09:00";
+    c.feed(
+        RecordSource::OrderReturned,
+        signed,
+        signed_order(Some("abc123")),
+    );
+    let row = [("J13", "ops", "2027-05-13")];
+    c.step("申込書が返ってきた", "2027-05-13T10:00", &row).await;
+    done_at(c, "J13", "2027-05-13T11:00");
+    let row = [("J13c", "fs1", "2027-05-17")];
+    c.step("確かめた", "2027-05-13T12:00", &row).await;
+    c.stage(FS_DEAL, "2027-05-13T13:00", SHO, "52017683");
+    c.stage(FS_DEAL, "2027-05-13T14:00", SHO, "52035891");
+    // 計算にはまだ前の締結が残っている
+    let row = [("J10", "ops", "2027-05-17")];
+    c.step("成約から戻した", "2027-05-13T15:00", &row).await;
+    // 送った日を入れ直せば、返事を待つ行に移る。J14b は、この話で計上の取引を作っていないため
+    c.record(FS_DEAL, "order_sent", "", "2027-05-14").await;
+    let rows = [("J10c", "fs1", "2027-05-18"), ("J14b", "ops", "2027-05-14")];
+    c.step("送った日を入れ直した", "2027-05-18T10:00", &rows)
+        .await;
+}
+
+/// 違う申込書で「成約へ移す」を済みにした後に、本物の申込書が返る (D182)
+async fn second_order(c: &mut Chain) {
+    let owner = [("hubspot_owner_id", "101")];
+    c.deal(FS_DEAL, "2027-05-06T10:00", SHO, "52035891", &owner);
+    c.record(FS_DEAL, "order_sent", "", "2027-05-06").await;
+    let signed = "2027-05-12T11:00:00+09:00";
+    c.feed(RecordSource::OrderReturned, signed, signed_order(None));
+    let wait = ("J10c", "fs1", "2027-05-10");
+    let rows = [wait, ("J13", "ops", "2027-05-13")];
+    c.step("この商談のものか分からない", "2027-05-13T10:00", &rows)
+        .await;
+    done_at(c, "J13", "2027-05-13T11:00");
+    let rows = [wait, ("J13c", "fs1", "2027-05-17")];
+    c.step("確かめた", "2027-05-13T12:00", &rows).await;
+    done_at(c, "J13c", "2027-05-13T13:00");
+    c.step("違う契約のものだった", "2027-05-13T14:00", &[wait])
+        .await;
+    // 本物が返った
+    c.fed.clear();
+    let signed = "2027-05-18T11:00:00+09:00";
+    c.feed(
+        RecordSource::OrderReturned,
+        signed,
+        signed_order(Some("def456")),
+    );
+    let row = [("J13", "ops", "2027-05-19")];
+    c.step("本物が返ってきた", "2027-05-19T10:00", &row).await;
+    let first = done_at(c, "J13", "2027-05-19T11:00");
+    let row = [("J13c", "fs1", "2027-05-21")];
+    c.step("本物を確かめた", "2027-05-19T12:00", &row).await;
+    // 同じ申込書で J13 を戻して押し直しても、済みにした「成約へ移す」は出直さない
+    done_at(c, "J13c", "2027-05-19T13:00");
+    c.flow.unmark_done_local(&first);
+    let row = [("J13", "ops", "2027-05-19")];
+    c.step("済みを戻した", "2027-05-19T14:00", &row).await;
+    done_at(c, "J13", "2027-05-19T15:00");
+    c.step("押し直した", "2027-05-19T16:00", &[]).await;
+}
+
 /// 動かし始める日 (2027-01-04) をまたぐ取引。12/29〜1/3 は休み。
 /// 始まりも期限も前のものだけを畳み (D108)、商談がこれからのアポは畳まない (D116)
 async fn go_live(c: &mut Chain) {
@@ -2336,7 +2427,7 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
             }
         };
     }
-    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r) = futures::join!(
+    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t) = futures::join!(
         main(true),
         main(false),
         branch!("未実施", not_held),
@@ -2355,8 +2446,10 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
         branch!("同じ取引が動く", one_deal),
         branch!("続きの契約", next_contract),
         branch!("申込書の続き", order_followup),
+        branch!("成約から戻す", wrong_close),
+        branch!("申込書が 2 通", second_order),
     );
-    for c in [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r] {
+    for c in [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t] {
         c.end(&mut seen, &mut made, &mut errors);
     }
 

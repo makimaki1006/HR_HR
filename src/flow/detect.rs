@@ -794,6 +794,10 @@ pub(super) fn keep_after_done(records: &mut Vec<FlowRecord>, marks: &HashMap<Str
         };
         let from = m.start.max(m.done_at);
         r.props.insert(VALUE_SET_AT.into(), from.to_rfc3339());
+        // どの申込書の分かを番号に入れる。違う申込書だったと済みにしても、本物が返れば新しい行が出る。
+        // 済みにした時刻は入れない (元の行を戻して押し直しても、番号は変わらない)
+        let doc = if m.sure { ":doc" } else { "" };
+        r.key_suffix = format!(":{}{doc}", m.start.timestamp());
         let check = if m.sure {
             ""
         } else {

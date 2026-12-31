@@ -1276,6 +1276,14 @@ impl FlowState {
                     now_in.insert(r.id.clone(), super::detect::current_stage_entered(r));
                 }
             }
+            let orders: Vec<&str> = (rules.iter())
+                .filter(|r| r.rule.source == Some(RecordSource::OrderReturned))
+                .map(|r| r.rule.id.as_str())
+                .collect();
+            for id in &orders {
+                let list = inner.records.get(*id).into_iter();
+                with.extend(list.flat_map(|r| r.records.iter()).map(|r| r.id.clone()));
+            }
             now_in.retain(|id, _| with.contains(id));
             inner.closed.retain(|id, _| now_in.contains_key(id));
             let ids: Vec<String> = (now_in.iter())
@@ -1299,6 +1307,21 @@ impl FlowState {
                     }
                 }
                 stats.add(s);
+            }
+            // 計算から受け取った申込書も、締結が最後の成約・納品管理より前なら前の契約のもの (印と同じ見方)。
+            // 残すと、確かめる行も送る行も出ない取引ができる
+            let closed: HashMap<String, DateTime<FixedOffset>> = (inner.closed.iter())
+                .filter_map(|(id, c)| Some((id.clone(), c.closed?)))
+                .collect();
+            for id in orders {
+                if let Some(list) = inner.records.get_mut(id) {
+                    Arc::make_mut(&mut list.records).retain(|r| {
+                        let signed = r
+                            .prop(RecordSource::OrderReturned.start_property())
+                            .and_then(super::detect::parse_hubspot_time);
+                        !matches!((signed, closed.get(&r.id)), (Some(s), Some(c)) if s < *c)
+                    });
+                }
             }
         }
 
