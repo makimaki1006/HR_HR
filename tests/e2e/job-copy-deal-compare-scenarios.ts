@@ -147,6 +147,6 @@ export function registerDealCompareTests(path: string) {
     await expect(comparison).not.toContainText('基本給与 最小');
     await page.getByRole('button', { name: '前の50件' }).click();
     await table.getByRole('button', { name: '配送スタッフ051', exact: true }).click();
-    await expect(page.getByTestId('band-version')).toHaveText('10/10 の本文（最新）');
+    await expect(page.getByTestId('band-version')).toHaveText(/^(2026\/)?10\/10 の本文（最新）$/); // 今年と違う年は年つきで出る
   });
 }
