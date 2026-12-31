@@ -9,8 +9,8 @@ test('appointer strip shows own values with the average and no rank; collapses; 
   await expect(page.getByTestId('metrics-as-of')).toHaveText('14時05分時点');
   await expect(page.getByTestId('metric-outbound')).toContainText('52');
   await expect(page.getByTestId('metric-outbound')).toContainText('チーム平均 47.5');
-  // BPO の既定: 架電数・接触件数・日程設定件数・アポ。順位は出さない (2026-11-16)
-  await expect(page.getByTestId('metric-contacts')).toContainText('接触件数14');
+  // BPO の既定: 架電数・接触（入力）・日程設定件数・アポ。順位は出さない (2026-11-16)
+  await expect(page.getByTestId('metric-contacts')).toContainText('接触（入力）14');
   await expect(page.getByTestId('metric-contacts')).toContainText('チーム平均 11.3');
   await expect(page.getByTestId('metric-scheduled')).toContainText('日程設定件数9');
   await expect(page.getByTestId('metric-appointments')).toContainText('チーム平均 1.1');

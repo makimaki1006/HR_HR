@@ -68,12 +68,13 @@ async fn company_domain_google_login_reads_regardless_of_the_old_email_list() {
     }
 }
 
-/// 応募の報告はテスターだけ。ほかの人には、HubSpot・シートを読む前に断る。
+/// 応募の報告はテスターと管理者だけ (D161)。ほかの人には、HubSpot・シートを読む前に断る。
 #[tokio::test]
-async fn applicant_reports_are_for_testers_only() {
+async fn applicant_reports_are_for_testers_and_admins() {
     let mut state = moc_state();
     Arc::get_mut(&mut state).unwrap().config.consulting_testers =
         crate::auth::consulting_testers::ConsultingTesters::from_list("tester@example.test");
+    Arc::get_mut(&mut state).unwrap().config.admin_emails = vec!["admin@example.test".into()];
     // service が無いので、読む所まで進んだ要求は別のエラーになる
     let access = Access {
         service: None,
@@ -113,8 +114,10 @@ async fn applicant_reports_are_for_testers_only() {
         code("tester@example.test", "password").await.1,
         "job_copy_access_denied"
     );
-    let tester = code("tester@example.test", google).await;
-    assert_ne!(tester.0, StatusCode::FORBIDDEN, "{tester:?}");
+    for who in ["tester@example.test", "admin@example.test"] {
+        let passed = code(who, google).await;
+        assert_ne!(passed.0, StatusCode::FORBIDDEN, "{who} {passed:?}");
+    }
 }
 
 #[tokio::test]
@@ -2002,5 +2005,61 @@ async fn the_same_person_applying_twice_counts_once_on_the_listing_page() {
             !text.contains(secret),
             "{secret} must not be in the response"
         );
+    }
+}
+
+/// 「やること」から進む画面は、どれもテスターと管理者が開ける (D161)。ほかの人は 403。
+#[tokio::test]
+async fn screens_reached_from_the_task_list_open_for_testers_and_admins() {
+    use tower::ServiceExt;
+    let mut state = moc_state();
+    let config = &mut Arc::get_mut(&mut state).unwrap().config;
+    config.consulting_testers =
+        crate::auth::consulting_testers::ConsultingTesters::from_list("tester@example.test");
+    config.admin_emails = vec!["admin@example.test".into()];
+    // service が無いので、認可を通った要求は別のエラーになる
+    let access = Access {
+        service: None,
+        moc_path: None,
+        moc_drive: Ok(None),
+        snapshot_reader: None,
+        snapshot_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        resolved_jobs: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+        images: None,
+        drive_listings: BTreeSet::new(),
+        drive_config_error: None,
+    };
+    for path in [
+        "/api/mtg-reminder",
+        "/api/job-copy/proactive",
+        "/api/job-copy/weekly-review",
+    ] {
+        for (email, open) in [
+            ("tester@example.test", true),
+            ("admin@example.test", true),
+            ("reader@example.test", false),
+        ] {
+            let mut request = axum::http::Request::get(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(seeded_session(email, LOGIN_METHOD_GOOGLE_OIDC).await);
+            let response = Router::new()
+                .merge(mtg_reminder::router())
+                .merge(proactive_page::router())
+                .merge(weekly_review::router())
+                .layer(Extension(access.clone()))
+                .with_state(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status() != StatusCode::FORBIDDEN,
+                open,
+                "{path} {email} {}",
+                response.status()
+            );
+        }
     }
 }

@@ -167,7 +167,7 @@ export function TeamView({ go }: { go: (r: Partial<Route>) => void }) {
                           {r.no_contact !== null && <Delta v={r.delta?.no_contact} />}
                         </td>
                         <td className="cv2-num">
-                          {drill(r.expiring60, { view: 'board', c: r.consultant, flag: labels.expiring60 ?? '' }, 'この担当の満了が近い案件を開く')}
+                          {drill(r.expiring60, { view: 'board', c: r.consultant, flag: labels.expiring60 ?? '' }, 'この担当の満了まで60日以内の案件を開く')}
                           <Delta v={r.delta?.expiring60} />
                         </td>
                         <td className="cv2-num">

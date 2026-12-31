@@ -869,7 +869,7 @@ fn a_missing_section_says_why_in_plain_words() {
     // 待てる間は待つ。設定が無いときは、待っても変わらないので待たない。
     assert_eq!(text(&ToolError::Preparing, false, false), None);
     assert_eq!(text(&other, false, false), None);
-    let what = "⚠ 「今日の MTG の前に確かめること」は、";
+    let what = "⚠ 「今日の MTG」は、";
     for (got, why) in [
         (
             text(&ToolError::Preparing, false, true),
@@ -3807,7 +3807,7 @@ async fn holidays_are_not_counted_as_undelivered() {
     assert_eq!(shown(w.task), ("retrying".into(), 1));
 }
 
-/// 週 1 の見直しの行を出すのは週の最初の営業日。
+/// 今週の見直しの行を出すのは週の最初の営業日。
 #[test]
 fn the_weekly_day_is_the_first_business_day() {
     let cal = holidays();

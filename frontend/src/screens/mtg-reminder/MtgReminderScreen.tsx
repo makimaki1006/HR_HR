@@ -8,6 +8,7 @@ import type { ReminderDealRef } from "../../generated/ReminderDealRef";
 import type { ReminderItem } from "../../generated/ReminderItem";
 import type { ReminderSourceKind } from "../../generated/ReminderSourceKind";
 import type { ReminderWho } from "../../generated/ReminderWho";
+import { BackToFlow } from "../../shared/backToFlow";
 import { runWhenDue } from "../../shared/preparingRetry";
 import { day, num, Out } from "../ask/parts";
 
@@ -83,9 +84,10 @@ export function MtgReminderScreen() {
     <main className="ask-page">
       <div className="ask-sheet">
         <p className="ask-nav">
+          <BackToFlow />
           <a href="/app/job-copy">案件管理へ</a>
         </p>
-        <h1>MTG の前に確かめること</h1>
+        <h1>MTG の前に</h1>
         <div className="rem-controls">
           <label>
             担当{" "}
@@ -281,7 +283,7 @@ function Items({ items }: { items: ReminderItem[] }) {
         <thead>
           <tr>
             <th>だれ</th>
-            <th>やること</th>
+            <th>約束</th>
             <th>期限</th>
             <th>終わったか</th>
             <th>根拠</th>
@@ -319,7 +321,7 @@ function Row({ item, repeat }: { item: ReminderItem; repeat: boolean }) {
         <small>
           {day(item.said_on)} の{item.from === "minutes" ? " MTG の議事" : "電話の要約"}
         </small>
-        {item.event && <span className="rem-tag">予定の確認（やることではありません）</span>}
+        {item.event && <span className="rem-tag">予定の確認（約束ではありません）</span>}
         {item.stale && <span className="rem-tag">古いかも: {item.stale}</span>}
       </td>
       <td>

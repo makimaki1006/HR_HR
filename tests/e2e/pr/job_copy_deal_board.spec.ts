@@ -206,7 +206,7 @@ test('求人と応募の前回集計をやることと案件一覧に残して�
   await login(page);
   await page.goto('/app/job-copy?owner=11&owner_field=consultant');
   await expect(page.getByText('2026/10/16 00:10 時点の集計です。新しい集計を作っています。')).toBeVisible();
-  await expect(page.locator('.jh-todo-cards').getByRole('button', { name: /満了間近/ }).locator('.jh-count')).toHaveText('1件');
+  await expect(page.locator('.jh-todo-cards').getByRole('button', { name: /満了 60 日以内/ }).locator('.jh-count')).toHaveText('1件');
   await page.getByRole('navigation', { name: '案件管理のメニュー' }).getByRole('button', { name: '案件一覧', exact: true }).click();
   await expect(page.getByText('2026/10/16 00:10 時点の集計です。新しい集計を作っています。')).toBeVisible();
   await expect(page.locator('.db-table tbody > tr')).toHaveCount(20);

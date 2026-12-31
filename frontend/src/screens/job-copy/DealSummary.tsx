@@ -344,7 +344,7 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
         {interactionsLoading && <p className="ds-note" role="status">電話・メール・MTGの記録を読み込んでいます…</p>}{scope === 'deal' && !!dealId && !interactionsLoading && interactions === null && <p className="ds-note" role="alert">電話・メール・MTGの記録を読み込めませんでした。表示している出来事は求人の変更だけです。</p>}
         {merged.length > 0 && <InfoTip className="jc-infotip-left" iconFirst label="見方"><p>{contactLinks.status === 'unavailable' ? '求人の変更・電話・メール・MTGを、新しい順に並べています。' : '求人の変更を新しい順に並べています。「過去の連絡」に入っていない電話・メール・MTG（メールから推定したMTG・録画の無いMTGなど）もここに出します。'}求人の変更の番号は古い順で、色は求人の色です。{colorsRepeat ? '9件以上は色が重なります。' : ''}掲載を終えた求人は灰色です。押すとその求人の内容を開きます。内容の右上の「求人の画面を開く」で、求人の画面へ進めます。</p>
         <p>本文と画像の変更は、HubSpot に残っている求人ごとの新しい20回分までです。空白だけの違いは変更に数えません。給与だけを変えたときも「本文を変えました」と出します（求人の画面では「給与を変更」と分けています）。掲載の開始・終了は HubSpot に履歴が残っている分だけです。</p>
-        {contactLinks.status === 'unavailable' && <p>電話・メール・MTGは、コンサルKPIの案件の詳細と同じ記録です。MTGは「やること」があれば1行添えています。</p>}</InfoTip>}
+        {contactLinks.status === 'unavailable' && <p>電話・メール・MTGは、コンサルKPIの案件の詳細と同じ記録です。MTGは「約束」があれば1行添えています。</p>}</InfoTip>}
       </section>}
     </div>
   </section>;

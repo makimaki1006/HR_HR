@@ -148,7 +148,7 @@ export function CustomerView({ route, go }: { route: Route; go: (r: Partial<Rout
                   {(d.mtgs ?? []).filter((m) => m.extracted === true).slice(0, 20).map((m) => (
                     <li key={`${m.deal_id}-${m.date ?? ''}`}>
                       <b>{m.date ?? DASH}</b> {m.risk ? <span className="cv2-tag">{m.risk}</span> : null}
-                      <p className="cv2-dim">やること: {orText(m.todo, '記載なし')} ／ 顧客の懸念: {orText(m.concern, '記載なし')}</p>
+                      <p className="cv2-dim">約束: {orText(m.todo, '記載なし')} ／ 顧客の懸念: {orText(m.concern, '記載なし')}</p>
                     </li>
                   ))}
                 </ul>

@@ -12,7 +12,7 @@
 //!   `FLOW_ENABLED` が無いときは欄そのものを出さない (今の文面を 1 字も変えない)。
 //! - 数えるのは応答の `tasks` だけ。動かし始める日より前から残っているもの (`carried`) は入れず、
 //!   オーナーにだけ件数を 1 行で書く (分けるのは見張り役の側。日は決まりの表の `go_live_date`)。
-//! - 週の最初の営業日だけ、週 1 の見直しで理由のある案件の件数を添える (画面と同じ計算)。マネージャーとオーナーだけ
+//! - 週の最初の営業日だけ、今週の見直しで理由のある案件の件数を添える (画面と同じ計算)。マネージャーとオーナーだけ
 //!   (担当には、満了などの行が 1 件ずつ出るため。D159)。
 //! - 今日 MTG がある案件の約束と準備は「今日の MTG」の欄に出るので、ここには並べない (D159)。オーナーの件数は変えない。
 //! - 取引名は今の知らせと同じ範囲 (60 字まで・Slack の飾りを効かない形)。応募者の名前は出さない
@@ -62,7 +62,7 @@ const SECTION_ENV: &str = "NOTICE_DM_FLOW_SECTION";
 const MAX_ROWS_ENV: &str = "NOTICE_DM_FLOW_MAX_ROWS";
 /// 画面へのリンク。
 const SCREEN: &str = "/app/flow";
-/// 週 1 の見直しの画面。
+/// 今週の見直しの画面。
 const WEEKLY_SCREEN: &str = "/app/job-copy?view=weekly";
 
 /// 設定を読む (**ここ 1 か所だけ**)。欄を止める設定のときは `None`。
@@ -111,7 +111,7 @@ pub(super) async fn read_units(audit: AuditDb, now: DateTime<Utc>) -> Option<Uni
         .ok()
 }
 
-/// 週 1 の見直しの件数を読む日か (週の最初の営業日で、欄を出すとき)。ほかの日は計算もしない。
+/// 今週の見直しの件数を読む日か (週の最初の営業日で、欄を出すとき)。ほかの日は計算もしない。
 /// 月曜が休みなら次の営業日 (D158)。
 pub(super) fn wants_weekly(day: NaiveDate, cal: &BusinessCalendar) -> bool {
     cal.is_first_of_week(day) && on()
@@ -125,7 +125,7 @@ fn weekly_line(weekly: Option<&Flagged>, who: &Audience) -> Option<String> {
     let open = link(&format!("{WEEKLY_SCREEN}&owner=all"), "開く");
     let Some(weekly) = weekly else {
         return Some(format!(
-            "⚠ 今日は、週 1 の見直しの件数は読めませんでした。　{open}"
+            "⚠ 今日は、今週の見直しの件数は読めませんでした。　{open}"
         ));
     };
     let n = weekly
@@ -142,7 +142,7 @@ fn weekly_line(weekly: Option<&Flagged>, who: &Audience) -> Option<String> {
         return None;
     }
     Some(format!(
-        "*週 1 の見直し*: 理由のある案件 {n} 件{missing}　{open}"
+        "*今週の見直し*: 理由のある案件 {n} 件{missing}　{open}"
     ))
 }
 
@@ -616,7 +616,7 @@ fn lines_and_quiet(input: &Input) -> (Vec<String>, HashSet<String>) {
     }
     if !input.moved.is_empty() && (!out.is_empty() || counting.is_some()) {
         out.push(format!(
-            "今日 MTG がある案件の約束と準備 {} 件は、「今日の MTG の前に確かめること」に入れています。",
+            "今日 MTG がある案件の約束と準備 {} 件は、「今日の MTG」に入れています。",
             input.moved.len()
         ));
     }
@@ -667,7 +667,7 @@ fn in_today_mtg(
 }
 
 /// 欄を作って返す。欄を出さないときは `None`。
-/// `weekly` は週 1 の見直しの件数 (週の最初の営業日だけ `Some`。中が `None` なら読めなかった)。
+/// `weekly` は今週の見直しの件数 (週の最初の営業日だけ `Some`。中が `None` なら読めなかった)。
 /// `in_mtg` は、同じ 1 通の「今日の MTG」の欄に出るもの。
 pub(super) fn read(
     day: NaiveDate,
@@ -885,10 +885,7 @@ mod tests {
         ] {
             assert_eq!(text.contains(key), shown, "{key}: {text}");
         }
-        assert!(
-            text.contains("約束と準備 2 件は、「今日の MTG の前に確かめること」"),
-            "{text}"
-        );
+        assert!(text.contains("約束と準備 2 件は、「今日の MTG」"), "{text}");
         assert_eq!(about(&i), "期限を過ぎたもの 1 件・今日が期限のもの 1 件");
         // ほかに出すことが無ければ、欄ごと出さない
         let only = Input {

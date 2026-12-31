@@ -11,7 +11,7 @@
 //! - 宛先は `NOTICE_DM_OWNER_EMAIL` の 1 人が基本。この人が `CONSULTING_TESTER_EMAILS` (画面を見られる人の一覧) に無ければ送らない。
 //! - 土日・祝日・年末年始は送らず、「届かなかった日」にも数えない。休みは「やること」と同じ表で決める (D158)。
 //! - 同じ用件は 1 通に 1 回だけ出す (D159)。今日 MTG がある案件の約束と準備は「今日の MTG」、応募の減りは
-//!   「やること」に名前の出ている案件なら「やること」だけ、週 1 の見直しの件数はマネージャーとオーナーだけ。
+//!   「やること」に名前の出ている案件なら「やること」だけ、今週の見直しの件数はマネージャーとオーナーだけ。
 //! - 知らせることが無い日は送らない。元の数字が古い・読めないときは「読めませんでした」と書き、0 件とは書かない。
 //! - 電話・メール・MTG の本文と引用、メールの件名、応募者のこと、ID・パスワードは載せない。約束は件数だけ。
 //! - ログに宛先・会社名・文面を出さない。
@@ -97,7 +97,7 @@ const PER_RECIPIENT: Duration = Duration::from_secs(30);
 const WATCH_TIMEOUT: Duration = Duration::from_secs(90);
 /// 担当で絞るための対応 (取引の一覧・担当の一覧) を読む上限。
 const OWNERS_TIMEOUT: Duration = Duration::from_secs(30);
-/// 週 1 の見直しの件数 (月曜だけ) を読む上限。
+/// 今週の見直しの件数 (月曜だけ) を読む上限。
 const WEEKLY_TIMEOUT: Duration = Duration::from_secs(60);
 /// 同じ会社の別の契約を見分けるための、会社の契約の一覧を読む上限。
 /// 過ぎたら読めなかったとして、空の集まりで進める (知らせは止めない)。
@@ -115,7 +115,7 @@ enum Kind {
     Watch,
     /// 期限を過ぎた・今日が期限の「やること」 (1-1 の今の一覧)
     Flow,
-    /// 今日の MTG の前に確かめること
+    /// 今日の MTG
     Mtg,
     /// 応募が急に減った案件 (前に知らせた後で新しく入ったものだけ)
     Drops,
@@ -140,9 +140,9 @@ impl Kind {
     fn title(self) -> &'static str {
         match self {
             Kind::Undelivered => "知らせが届かなかった人",
-            Kind::Watch => "止まっているもの",
+            Kind::Watch => "裏の処理で止まっているもの",
             Kind::Flow => "やること",
-            Kind::Mtg => "今日の MTG の前に確かめること",
+            Kind::Mtg => "今日の MTG",
             Kind::Drops => "応募が急に減った案件",
             Kind::Logins => "媒体にログインできない会社",
             Kind::Recipients => "宛先について",
@@ -295,7 +295,7 @@ struct Collected {
     consultants: Option<BTreeMap<String, String>>,
     /// メール → 担当の ID。読めなかったら None。
     owner_ids: Option<Vec<(String, String)>>,
-    /// 週 1 の見直しで理由のある案件 (月曜だけ読む。中が None なら読めなかった)。
+    /// 今週の見直しで理由のある案件 (月曜だけ読む。中が None なら読めなかった)。
     weekly: Option<Option<weekly_review::Flagged>>,
     /// 確かめたユニットの所属。`manager` の宛先があるときだけ読む。読めなかったら None。
     units: Option<crate::flow::units::Units>,
@@ -1899,12 +1899,12 @@ async fn collect(
     } else {
         (None, None)
     };
-    // 週 1 の見直しの件数。週の最初の営業日で「やること」の欄を出すときだけ読む (ほかの日は計算しない)。
+    // 今週の見直しの件数。週の最初の営業日で「やること」の欄を出すときだけ読む (ほかの日は計算しない)。
     // MTG の計算が読んだシートの控えを使うので、ふだんは読み直しが無い。読めなくても知らせは止めない。
     let weekly = if flow_section::wants_weekly(day, cal) {
         let read = tokio::time::timeout(WEEKLY_TIMEOUT, weekly_review::flagged(service)).await;
         if !matches!(read, Ok(Ok(_))) {
-            tracing::warn!("知らせの DM: 週 1 の見直しの件数を読めませんでした");
+            tracing::warn!("知らせの DM: 今週の見直しの件数を読めませんでした");
         }
         Some(read.ok().and_then(Result::ok))
     } else {

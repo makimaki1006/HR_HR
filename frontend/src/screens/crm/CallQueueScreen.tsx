@@ -4,7 +4,8 @@ import { WINBACK_RESULT_NOTE, WINBACK_UNREAD_EMPTY, winbackExcludedNotes, winbac
 import './applicants.css';
 import { QueueToolbar } from './QueueToolbar';
 import { QueuePipelinePicker } from './QueuePipelinePicker';
-import { selectedPipelineIds, withPipelines, withTarget, sortsFor } from './queueModel';
+import { selectedPipelineIds, withPipelines, withTarget, sortsFor, RANK_SORT } from './queueModel';
+import { cameFromFlow } from '../../shared/backToFlow';
 import { SavedViews } from './SavedViews';
 import { BarMenu } from './BarMenu';
 import { queueQuery, selectedViewId, viewSearch } from './savedViewsModel';
@@ -235,11 +236,11 @@ export const UNSAVED_RECORDED_TITLE = 'HubSpot には保存しました。この
 /** 行は props が同じなら描き直さない (架電結果を 1 文字打つたび・矢印キーで 1 行動くたびに全行を描き直さない) */
 /** 点の補足 (title)。何件から出したかと、件数が少ない枠をどの広い枠に寄せたか */
 function scoreNote(s: NonNullable<CallQueueItem['contact_score']>): string {
-  const cell = `この枠 ${String(s.dials)} 件中 ${String(s.contacts)} 接触`;
+  const cell = `この枠 ${String(s.dials)} 件中、担当者と話せた ${String(s.contacts)} 件`;
   if (s.basis === 'cell') return `${cell}から出した点`;
   const wide = s.prior_basis === 'slot' ? '同じ曜日・時間帯' : s.prior_basis === 'industry' ? '業種全体' : '全体';
   const how = s.basis === 'blend' ? 'の率に寄せた点' : 'の率に置き換えた点';
-  return `${cell}。件数が少ないので${wide} (${String(s.prior_dials)} 件中 ${String(s.prior_contacts)} 接触) ${how}`;
+  return `${cell}。件数が少ないので${wide} (${String(s.prior_dials)} 件中 ${String(s.prior_contacts)} 件) ${how}`;
 }
 
 const QueueRow = memo(function QueueRow({ item, ownerName, selected, focusable, recorded, leaving, unsaved, stopLabel, onSelect, onHoverStart, onHoverEnd, catalogIndex }: {
@@ -312,6 +313,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   zoomOptions?: ZoomOptions | undefined; initialSearch?: string; now?: () => number;
 }) {
   const search = initialSearch ?? window.location.search;
+  const fromFlow = cameFromFlow(search);
   const [mode, setMode] = useState<QueueMode>(() => winback ? 'live' : parseMode(search));
   const [filters, setFilters] = useState<QueueFilters>(() => winback ? DEFAULT_FILTERS : parseFilters(search));
   const [breakdownOpen, setBreakdownOpen] = useState(false);
@@ -362,6 +364,8 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   const [today, setToday] = useState(() => todayJst(nowFn()));
   // 「次回日が来たものだけ」は今日で決まるので、日付が変わったら一覧も取り直す
   const { state: rawState, loadMore, reload } = useCallQueue(filters, mode, fetcher ?? (winback ? winbackFetch : undefined), filters.due === 'today' || groupsOf(filters).some(g => g.some(c => ['TODAY', 'BEFORE_TODAY', 'THIS_MONTH', 'LAST_N_DAYS', 'NEXT_N_DAYS'].includes(c.operator))) ? today : '');
+  // 「やること」はつながりやすさ順で開く。その順がまだ使えない (点を作っていない・使える人でない) ときは、エラーで止めず今の順で出す
+  if (fromFlow && filters.sort === RANK_SORT.value && (rawState.errorKind === 'score_not_ready' || rawState.errorKind === 'score_sort_not_allowed')) setFilters({ ...filters, sort: 'default' });
   // 選んだ案件。モードを切り替えたら選び直す (実データの ID と架空の ID を取り違えない)
   // `?deal=取引ID` (「やること」からの入口) は、一覧に無くてもその取引を開いておく
   const [linked] = useState(() => {
@@ -613,11 +617,12 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
 
   // 条件を URL に残す (再読み込みで復元)。履歴は増やさない。
   // 「やること」から開いた取引は、ほかの取引を選ぶまで残す (保存するビューの条件には入れない)
+  // 「やることへ戻る」の印も残す (読み込み直しても戻れる)
   const linkedOpen = linked !== null && selectedId === linked.id ? `deal=${linked.id}` : '';
   useEffect(() => {
     if (initialSearch !== undefined || winback) return;
-    try { window.history.replaceState(null, '', viewSearch([currentQuery, linkedOpen].filter(Boolean).join('&'), selectedViewId(search), mode === 'fixture') || window.location.pathname); } catch { /* URL を書けない環境では何もしない */ }
-  }, [currentQuery, linkedOpen, search, mode, initialSearch, winback]);
+    try { window.history.replaceState(null, '', viewSearch([currentQuery, linkedOpen, fromFlow ? 'back=flow' : ''].filter(Boolean).join('&'), selectedViewId(search), mode === 'fixture') || window.location.pathname); } catch { /* URL を書けない環境では何もしない */ }
+  }, [currentQuery, linkedOpen, fromFlow, search, mode, initialSearch, winback]);
 
   // 「条件をクリア」はパイプラインを残す (選んだパイプラインの中で条件だけ戻す)
   const hasConditions = useMemo(() => filtersKey(filters) !== filtersKey({ ...DEFAULT_FILTERS, pipeline: filters.pipeline }), [filters]);

@@ -89,7 +89,7 @@ pub enum Feature {
     Crm,
     /// 質問に答える画面 (`/app/ask`)。決めたテスターだけ (`auth::consulting_testers`)。
     Ask,
-    /// やることの画面 (`/app/flow`)。テスターか管理者 (`flow_visible`)。1-1 の API と同じ条件。
+    /// やることの画面 (`/app/flow`) と、そこから進む画面 (MTG の前に・急に減った案件)。テスターか管理者 (`flow_visible`)。
     Flow,
     /// リストの受け取りと配る案の画面 (`/app/list-intake`、5-6)。管理者だけ。
     ListIntake,
@@ -395,15 +395,15 @@ pub const NAV_DEFS: &[NavDef] = &[
         requires: Some(Feature::Ask),
         hidden: None,
     },
-    // 応募が急に減った案件 (React 画面 /app/proactive)。質問と同じく、テスターだけに出す。
+    // 応募が急に減った案件 (React 画面 /app/proactive)。やることと同じく、テスターと管理者だけに出す (D161)。
     NavDef {
         id: "proactive",
         label: "応募が急に減った案件",
-        title: Some("HubSpot の応募の記録が急に減った案件の知らせ（テスターだけ）"),
+        title: Some("HubSpot の応募の記録が急に減った案件の知らせ（テスターと管理者だけ）"),
         kind: NavKind::App,
         target: "/app/proactive",
         group: None,
-        requires: Some(Feature::Ask),
+        requires: Some(Feature::Flow),
         hidden: None,
     },
     // MTG から求人の修正案 (React 画面 /app/fix-from-mtg)。テスターだけに出す (質問と同じ条件)。
@@ -417,7 +417,7 @@ pub const NAV_DEFS: &[NavDef] = &[
         requires: Some(Feature::Ask),
         hidden: None,
     },
-    // MTG の前に確かめること (React 画面 /app/mtg-reminder)。質問の画面と同じくテスターだけに出す。
+    // MTG の前に (React 画面 /app/mtg-reminder)。やることと同じく、テスターと管理者だけに出す (D161)。
     NavDef {
         id: "mtg-reminder",
         label: "MTG の前に",
@@ -425,7 +425,7 @@ pub const NAV_DEFS: &[NavDef] = &[
         kind: NavKind::App,
         target: "/app/mtg-reminder",
         group: None,
-        requires: Some(Feature::Ask),
+        requires: Some(Feature::Flow),
         hidden: None,
     },
     // 求人チェック (React 画面 /app/listing-check)。データ (`/api/listing-check/salary`) は案件管理と同じく
@@ -1309,6 +1309,18 @@ mod tests {
                     ..features(false, false)
                 },
             );
+            // そこから進む画面も同じ人に出す (D161)。質問は今までどおりテスターだけ
+            for (id, shown) in [
+                ("proactive", tester || admin),
+                ("mtg-reminder", tester || admin),
+                ("ask", tester),
+            ] {
+                assert_eq!(
+                    response.items.iter().any(|i| i.id == id),
+                    shown,
+                    "{id} tester={tester} admin={admin}"
+                );
+            }
             let item = response.items.iter().find(|i| i.id == "flow");
             assert_eq!(
                 item.is_some(),

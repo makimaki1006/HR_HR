@@ -56,7 +56,7 @@ export type BuiltinKey = 'outbound' | 'inbound' | 'over_30s' | 'over_60s' | 'ove
 export const BUILTIN_KEYS: readonly BuiltinKey[] = ['outbound', 'inbound', 'over_30s', 'over_60s', 'over_90s', 'over_360s', 'duration', 'avg_duration', 'appointments', 'contacts', 'scheduled'];
 export const BUILTIN_LABELS: Record<BuiltinKey, string> = {
   outbound: '架電数', inbound: '着信', over_30s: '30秒以上', over_60s: '60秒以上', over_90s: '90秒以上', over_360s: '360秒以上',
-  duration: '通話時間', avg_duration: '1件平均', appointments: 'アポ', contacts: '接触件数', scheduled: '日程設定件数',
+  duration: '通話時間', avg_duration: '1件平均', appointments: 'アポ', contacts: '接触（入力）', scheduled: '日程設定件数',
 };
 /** 設定の無い人の帯 (Rust の DEFAULT_ITEMS と同じ) */
 export const DEFAULT_ITEMS: readonly string[] = ['outbound', 'contacts', 'scheduled', 'appointments'];

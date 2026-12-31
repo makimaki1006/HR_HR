@@ -19,11 +19,11 @@ function metrics(d: TalkSummaryResponse): Metric[] {
     { label: '架電数', group: '数字', unit: '本', digits: 0, rate: false, get: r => r.dials },
     { label: 'アポ数', group: '数字', unit: '件', digits: 0, rate: false, get: r => r.appointments },
     { label: 'アポ率', group: '数字', unit: '%', digits: 2, rate: true, get: r => r.appointment_rate_pct },
-    { label: '接触数', group: '数字', unit: '本', digits: 0, rate: false, get: r => r.contacts },
-    { label: '接触率', group: '数字', unit: '%', digits: 1, rate: true, get: r => r.contact_rate_pct },
+    { label: '担当者と話せた電話', group: '数字', unit: '本', digits: 0, rate: false, get: r => r.contacts },
+    { label: '担当者と話せた割合', group: '数字', unit: '%', digits: 1, rate: true, get: r => r.contact_rate_pct },
     { label: '日程切り本数', group: '数字', unit: '本', digits: 0, rate: false, get: r => r.date_proposal_calls },
     { label: '日程切り率', group: '数字', unit: '%', digits: 1, rate: true, get: r => r.date_proposal_rate_pct },
-    { label: '1接触あたりの日程切り回数', group: '数字', unit: '回', digits: 2, rate: true, get: r => r.proposals_per_contact },
+    { label: '話せた電話1本あたりの日程切り回数', group: '数字', unit: '回', digits: 2, rate: true, get: r => r.proposals_per_contact },
   ];
   const talk: Metric[] = checksForTab(d.checks, 'talk').map(c => ({
     label: c.title, group: 'アポ前', unit: '%', digits: 0, rate: true,

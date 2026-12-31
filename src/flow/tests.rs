@@ -569,6 +569,12 @@ fn j03_架電していない未済を1000件以上持つ人は預かりとして
     assert_eq!(h.count, Some(1200));
     assert_eq!(h.assignee_email.as_deref(), Some("head@example.com"));
     assert!(!h.can_mark_done);
+    // 預かっている人の分の一覧を開く
+    let url = h.app_url.as_deref().unwrap();
+    assert!(
+        url.starts_with("/app/crm?pipelines=") && url.contains("&owner=301&"),
+        "{url}"
+    );
     // 預かりの人の分は J04 から外し、ほかの人は残す
     let rest: Vec<&str> = tasks
         .iter()
@@ -814,7 +820,17 @@ fn j04_付け替えから5営業日たって架電の無い取引を担当ごと
     assert_eq!(t.title, "担当bpo1 さんの担当分");
     // 12/07 + 5 営業日 = 12/14 に出て、期限はそこから 5 営業日
     assert_eq!(t.due_on, "2026-12-21");
-    assert_eq!(t.app_url.as_deref(), Some("/app/crm"));
+    // 担当・未済・架電日が空、で絞った架電一覧を、つながりやすさ順で開く
+    let url = t.app_url.as_deref().unwrap();
+    assert_eq!(
+        urlencoding::decode(url).unwrap(),
+        concat!(
+            "/app/crm?pipelines=753186575,default&stage=1095387442&stage=appointmentscheduled&owner=301",
+            r#"&conditions=[{"property":"bpo_20","operator":"NOT_HAS_PROPERTY","values":[]},"#,
+            r#"{"property":"risuto_kadennbi","operator":"NOT_HAS_PROPERTY","values":[]}]"#,
+            "&sort=contact_score_desc"
+        )
+    );
     // 架電して最終架電日が入れば消える
     run.none(
         "J04",
@@ -982,7 +998,8 @@ fn j10_aヨミに入ったら業務管理部に2営業日で出る() {
     );
     assert_eq!(t.due_on, "2026-12-16");
     assert_eq!(t.assignee_email.as_deref(), Some("ops@example.com"));
-    assert_eq!(t.app_url, None);
+    // 決まりの表に行き先が無くても、取引 1 件の行は CRM のその取引を開く
+    assert_eq!(t.app_url.as_deref(), Some("/app/crm?deal=50"));
     run.none(
         "J10",
         &[staged("50", SHO, "52017683", "2026-12-15T01:00:00Z", &[])],
@@ -2954,4 +2971,35 @@ fn 保存した表に再契約の先の条件が無ければ知らせる() {
         cfg.rules_without_winback_clear(),
         ["解約から 3 か月で FS に戻す"]
     );
+}
+
+/// 行の仕事をする画面を開く (13 番)。保存した決まりの表の行き先が古くても、行の形から決める
+#[test]
+fn 行の行き先は仕事をする画面になる() {
+    use super::links::{app_url, row_url};
+    let run = Run::new();
+    let url = |id: &str, key: &str, object: &str| app_url(run.rule(id), key, object);
+    // 再契約の先は、解約した案件ではなく一覧
+    assert_eq!(url("J25", "J25:9:1", "9"), "/app/crm?list=winback");
+    // CRM の入口だけの行も、行き先の無い行も、取引 1 件ならその取引
+    assert_eq!(url("J07", "J07:9:1", "9"), "/app/crm?deal=9");
+    assert_eq!(url("J16", "J16:9:1", "9"), "/app/crm?deal=9");
+    assert_eq!(url("J22", "J22:9:1", "9"), "/app/job-copy?deal=9");
+    // 取引が 1 件に決まらない行は「やること」でその行を開いた形
+    let key = "J01:cal:2027-01-04";
+    assert_eq!(url("J01", key, ""), "/app/flow?task=J01%3Acal%3A2027-01-04");
+    assert_eq!(url("J01", key, ""), row_url(key));
+    // 次回日が来るまで架電対象に出ないステージは「すべての取引」で、次回日の古い順
+    assert_eq!(
+        url("J09b", "J09b:owner:101:before", ""),
+        "/app/crm?pipelines=753186575&scope=all&stage=1330563334&owner=101&sort=next_call_asc"
+    );
+    assert!(url("J08c", "J08c:owner:none", "").contains("&owner=unassigned&"));
+    // ステージを書いていない決まりは、外すステージを除いた全部
+    let j11 = url("J11", "J11:owner:101", "");
+    assert!(
+        j11.starts_with("/app/crm?pipelines=62583420%2C913508269&scope=all&stage="),
+        "{j11}"
+    );
+    assert!(!j11.contains("155012220"), "ターゲット外は入れない: {j11}");
 }

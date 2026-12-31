@@ -10,20 +10,29 @@
 //   読み直しが 1 回失敗しても、出ていた一覧は残して「読み直せませんでした」を上に足す。
 // - テスターでない人が直接開いたときは、proactive と同じ文面を出す（API が 403 で返す）。
 // - 見本（?mode=fixture）も、テスターか管理者のときだけ出す。
-import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  apiGet,
-  apiPost,
-  ApiHttpError,
-  AuthRequiredError,
-  type ApiError,
-} from "../../api/client";
+  createContext,
+  lazy,
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { apiGet, apiPost, ApiHttpError, AuthRequiredError, type ApiError } from "../../api/client";
 import { AppShell } from "../../shell";
+import { NavAdminContext, useNavAdmin } from "../../shell/consultingTester";
 import { useNav } from "../../shell/useNav";
 import { formatDateJst, formatDateTimeJst } from "../job-copy/format";
 import { OutLink } from "../job-copy/Pressable";
+import { withBack } from "../../shared/backToFlow";
 import { dealRecordsUrl, parseDealId } from "./dealRecordsUrl";
 import { buildFixtureResponse } from "./fixture";
+import { rememberView, startView, type Focus, type Scope } from "./flowView";
 import { Members } from "./Members";
 import { Watch } from "./Watch";
 import {
@@ -36,7 +45,7 @@ import {
   isOverdue,
   peopleOf,
   summarize,
-  taskAppUrl,
+  taskLinks,
   todayJst,
   unassignedOnly,
   unconfirmedKinds,
@@ -74,19 +83,13 @@ const NOT_RUNNING_DISABLED =
 const NOT_CHECKED = "まだ 1 回も確かめていません。";
 const TESTER_ONLY = "この画面は、いまは決まった人だけが使えます。";
 const FORBIDDEN = "この画面を見る権限がありません。";
-const LOGIN_EXPIRED =
-  "ログインが切れています。開き直してログインしてください。";
-const UNREADABLE =
-  "読み込めませんでした。少し待ってから「読み直す」を押してください。";
-const REFRESH_FAILED =
-  "読み直せませんでした。いま出ているのは、最後に読めた内容です。";
-const DONE_FAILED =
-  "済みにできませんでした。少し待ってからもう一度押してください。";
+const LOGIN_EXPIRED = "ログインが切れています。開き直してログインしてください。";
+const UNREADABLE = "読み込めませんでした。少し待ってから「読み直す」を押してください。";
+const REFRESH_FAILED = "読み直せませんでした。いま出ているのは、最後に読めた内容です。";
+const DONE_FAILED = "済みにできませんでした。少し待ってからもう一度押してください。";
 
 /** 「人で絞る」の「全員」。担当が無い行（空のメール）と分ける。 */
 const ALL_PEOPLE = "*";
-
-type Scope = "me" | "all" | "unassigned";
 
 const SCOPE_LABEL: Record<Scope, string> = {
   me: "自分",
@@ -139,10 +142,8 @@ function assigneeText(task: FlowTask): string {
   return task.assignee_name ?? task.assignee_email ?? "担当なし";
 }
 
-/** `app_url` の行き先に合わせたラベル（案件管理か、それ以外の画面か）。 */
-function appLinkLabel(appUrl: string): string {
-  return appUrl.startsWith("/app/job-copy") ? "案件管理で開く" : "該当ページで開く";
-}
+/** はじめに見せる 1 行（?task= か、戻ってきたときの行）。 */
+const FocusContext = createContext<Focus | null>(null);
 
 function Row({
   task,
@@ -163,13 +164,21 @@ function Row({
   carried?: boolean;
   onDone: (task: FlowTask) => Promise<void>;
 }) {
-  const [open, setOpen] = useState(false);
-  const [listOpen, setListOpen] = useState(false);
+  const focus = useContext(FocusContext);
+  const isAdmin = useNavAdmin();
+  const focused = focus?.key === task.key;
+  // 朝の知らせから開いた行は、中（下書き・取引の並び）も開いておく
+  const [open, setOpen] = useState(focused && focus.open);
+  const [listOpen, setListOpen] = useState(focused && focus.open);
+  const rowRef = useRef<HTMLTableRowElement>(null);
+  useEffect(() => {
+    if (focused) rowRef.current?.scrollIntoView({ block: "center" });
+  }, [focused]);
   const draftId = useId();
   const listId = useId();
   const hasDraft = task.has_draft;
   const members = hasMembers(task);
-  const appUrl = taskAppUrl(task);
+  const links = taskLinks(task, isAdmin);
   const bucket = carried ? "later" : bucketOf(task, today);
   const assignee = assigneeState(task);
   const bucketClass =
@@ -178,15 +187,15 @@ function Row({
       : bucket === "today"
         ? "flow-row flow-row-today"
         : "flow-row";
-  const rowClass = inFold ? `${bucketClass} flow-row-in-fold` : bucketClass;
+  const rowClass = [bucketClass, inFold && "flow-row-in-fold", focused && "flow-row-focused"]
+    .filter(Boolean)
+    .join(" ");
   const main = (
-    <tr className={rowClass}>
+    <tr ref={rowRef} className={rowClass}>
       <th scope="row">
         <span className="flow-action">{task.action}</span>
         <small className="flow-rule">{task.junction_label}</small>
-        {task.count !== null && (
-          <small className="flow-rule">対象 {task.count} 件</small>
-        )}
+        {task.count !== null && <small className="flow-rule">対象 {task.count} 件</small>}
         {hasDraft && (
           <button
             type="button"
@@ -220,8 +229,7 @@ function Row({
         {task.title}
         {task.meeting_on !== undefined && (
           <small className="flow-rule">
-            商談{" "}
-            <time dateTime={task.meeting_on}>{formatDateJst(task.meeting_on, "—")}</time>
+            商談 <time dateTime={task.meeting_on}>{formatDateJst(task.meeting_on, "—")}</time>
           </small>
         )}
         {assignee === "fallback" && (
@@ -238,9 +246,7 @@ function Row({
         {bucket === "overdue" && (
           <span className="flow-mark flow-mark-overdue">▲ 期限を過ぎた</span>
         )}
-        {bucket === "today" && (
-          <span className="flow-mark flow-mark-today">◆ 今日</span>
-        )}
+        {bucket === "today" && <span className="flow-mark flow-mark-today">◆ 今日</span>}
       </td>
       <td
         className={bucket === "overdue" ? "flow-num" : "flow-num flow-cell-none"}
@@ -262,16 +268,30 @@ function Row({
               name={`${task.title} を HubSpot で開く`}
             />
           )}
-          {appUrl && <a href={appUrl}>{appLinkLabel(appUrl)}</a>}
+          {links.map((link) => (
+            <a
+              key={link.label}
+              href={link.href}
+              aria-label={`${task.title} を${link.label}`}
+              onClick={() => {
+                rememberView({ task: task.key });
+              }}
+            >
+              {link.label}
+            </a>
+          ))}
           {task.object_type === "deal" && parseDealId(task.object_id) !== null && (
             <a
               href={dealRecordsUrl(task.object_id)}
               aria-label={`${task.title} の記録を開く`}
+              onClick={() => {
+                rememberView({ task: task.key });
+              }}
             >
               記録を開く
             </a>
           )}
-          {(!task.hubspot_url || members) && !appUrl && (
+          {(!task.hubspot_url || members) && links.length === 0 && (
             <span className="flow-none">—</span>
           )}
         </div>
@@ -368,9 +388,7 @@ function FoldRow({
       <td>
         <strong>{count}</strong>
         {missing > 0 && (
-          <span className="flow-mark flow-mark-missing">
-            担当が決まっていない {missing} 件
-          </span>
+          <span className="flow-mark flow-mark-missing">担当が決まっていない {missing} 件</span>
         )}
         {candidates > 0 && (
           <span className="flow-mark flow-mark-candidate">担当は候補 {candidates} 件</span>
@@ -387,18 +405,13 @@ function FoldRow({
       <td data-label="一番早い期限">
         <time dateTime={dueOn}>{formatDateJst(dueOn, "—")}</time>
         {fold.overdue > 0 && (
-          <span className="flow-mark flow-mark-overdue">
-            ▲ 期限を過ぎた {fold.overdue} 件
-          </span>
+          <span className="flow-mark flow-mark-overdue">▲ 期限を過ぎた {fold.overdue} 件</span>
         )}
         {fold.today > 0 && (
           <span className="flow-mark flow-mark-today">◆ 今日 {fold.today} 件</span>
         )}
       </td>
-      <td
-        className={longest > 0 ? "flow-num" : "flow-num flow-cell-none"}
-        data-label="過ぎた日数"
-      >
+      <td className={longest > 0 ? "flow-num" : "flow-num flow-cell-none"} data-label="過ぎた日数">
         {longest > 0 ? `最長 ${String(longest)} 営業日` : "—"}
       </td>
       <td className="flow-cell-none">
@@ -445,9 +458,19 @@ function Group({
 }) {
   // 人が開け閉めした後は、その操作を優先する。
   const [toggled, setToggled] = useState<boolean | null>(null);
-  const open = toggled ?? startOpen;
-  // たたんだ行のうち、人が開いたもの
-  const [openFolds, setOpenFolds] = useState<ReadonlySet<string>>(() => new Set());
+  const focus = useContext(FocusContext);
+  const open = toggled ?? (startOpen || group.tasks.some((task) => task.key === focus?.key));
+  // たたんだ行のうち、人が開いたもの（はじめに見せる行が中にあれば、開いておく）
+  const [openFolds, setOpenFolds] = useState<ReadonlySet<string>>(
+    () =>
+      new Set(
+        foldTasks(group.tasks, today).flatMap((line) =>
+          line.kind === "fold" && line.fold.tasks.some((task) => task.key === focus?.key)
+            ? [line.fold.key]
+            : [],
+        ),
+      ),
+  );
   const toggleFold = (key: string): void => {
     setOpenFolds((previous) => {
       const next = new Set(previous);
@@ -478,9 +501,7 @@ function Group({
         <span className="flow-stage">{group.label}</span>
         <span className="flow-count">{group.tasks.length} 件</span>
         {group.overdue > 0 && (
-          <span className="flow-mark flow-mark-overdue">
-            ▲ 期限を過ぎた {group.overdue} 件
-          </span>
+          <span className="flow-mark flow-mark-overdue">▲ 期限を過ぎた {group.overdue} 件</span>
         )}
         {group.today > 0 && (
           <span className="flow-mark flow-mark-today">◆ 今日 {group.today} 件</span>
@@ -528,7 +549,8 @@ function CarriedDetails({
   pendingKeys: ReadonlySet<string>;
   onDone: (task: FlowTask) => Promise<void>;
 }) {
-  const [open, setOpen] = useState(false);
+  const focus = useContext(FocusContext);
+  const [open, setOpen] = useState(() => group.tasks.some((task) => task.key === focus?.key));
   return (
     <details
       className="flow-group flow-carried-group"
@@ -682,8 +704,7 @@ function Body({
   onDone: (task: FlowTask) => Promise<void>;
 }) {
   const showAssignee = scope !== "me";
-  const openAll =
-    groups.reduce((sum, group) => sum + group.tasks.length, 0) <= SMALL_LIST_ROWS;
+  const openAll = groups.reduce((sum, group) => sum + group.tasks.length, 0) <= SMALL_LIST_ROWS;
   const zeroText = zeroMessage(scope, data, carried.length);
   return (
     <>
@@ -699,9 +720,7 @@ function Body({
         </span>
         {data.stale && <span>少し古い内容です</span>}
         {data.problems.length > 0 && (
-          <a href={`#${NOTES_ID}`}>
-            読めなかったもの・注意 {data.problems.length} 件（下）
-          </a>
+          <a href={`#${NOTES_ID}`}>読めなかったもの・注意 {data.problems.length} 件（下）</a>
         )}
       </p>
       <div className="flow-body">
@@ -826,8 +845,9 @@ export function FlowScreen() {
   const fixtureAllowed = nav !== null && (nav.consulting_tester || nav.is_admin);
   const fixtureRefused = fixtureMode && nav !== null && !fixtureAllowed;
   const fixturePending = fixtureMode && nav === null;
-  const [scope, setScope] = useState<Scope>("me");
-  const [person, setPerson] = useState<string | null>(null);
+  const [start] = useState(() => startView(window.location.search));
+  const [scope, setScope] = useState<Scope>(start.scope);
+  const [person, setPerson] = useState<string | null>(start.person);
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
   const [doneKeys, setDoneKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [doneError, setDoneError] = useState("");
@@ -846,10 +866,7 @@ export function FlowScreen() {
         return;
       }
       const owner = scope === "me" ? "me" : "all";
-      const result = await apiGet<FlowTasksResponse>(
-        `/api/flow/tasks?owner=${owner}`,
-        { signal },
-      );
+      const result = await apiGet<FlowTasksResponse>(`/api/flow/tasks?owner=${owner}`, { signal });
       if (signal.aborted) return;
       if (!result.ok) {
         const judged = classify(result.error);
@@ -946,9 +963,7 @@ export function FlowScreen() {
   // 切り替え中の間は、前の範囲の行を見せない（範囲をまたいだ行が混ざらないように）。
   const data = phase.kind === "ready" && phase.scope === scope ? phase.data : null;
   const failure =
-    phase.kind === "not-running" ||
-    phase.kind === "blocked" ||
-    phase.kind === "unreadable"
+    phase.kind === "not-running" || phase.kind === "blocked" || phase.kind === "unreadable"
       ? phase
       : null;
   const today = todayJst();
@@ -972,6 +987,15 @@ export function FlowScreen() {
       picked === null ? rows : rows.filter((task) => (task.assignee_email ?? "") === picked);
     return [byPerson(allTasks), byPerson(allCarried)];
   }, [allTasks, allCarried, picked]);
+  // 行から別の画面へ進んで戻ったときに、同じ絞り込みで出す
+  useEffect(() => {
+    rememberView({ scope, person });
+  }, [scope, person]);
+  const { focus } = start;
+  const focusMissing =
+    focus?.open === true &&
+    data !== null &&
+    ![...tasks, ...carried].some((task) => task.key === focus.key);
   const groups = useMemo(() => arrangeTasks(tasks, today), [tasks, today]);
   const counts = useMemo(() => summarize(tasks, today), [tasks, today]);
 
@@ -983,6 +1007,7 @@ export function FlowScreen() {
           期限切れと今日の分が先、そのあとは工程の順です。開いただけでは何も送りません。
         </p>
         <a href="/app/flow?records=">案件の記録を開く</a>
+        <a href={withBack("/app/job-copy?view=weekly")}>今週の見直しを開く</a>
         <button type="button" className="jc-button" onClick={retry}>
           読み直す
         </button>
@@ -999,23 +1024,37 @@ export function FlowScreen() {
       ) : fixturePending ? (
         <Loading />
       ) : data ? (
-        <Body
-          data={data}
-          groups={groups}
-          carried={carried}
-          counts={counts}
-          scope={scope}
-          isAdmin={isAdmin}
-          today={today}
-          people={people}
-          person={picked}
-          doneError={doneError}
-          refreshError={refreshError}
-          pendingKeys={pendingKeys}
-          onScope={setScope}
-          onPerson={setPerson}
-          onDone={markDone}
-        />
+        <NavAdminContext.Provider value={isAdmin}>
+          <FocusContext.Provider value={focus}>
+            {focusMissing && (
+              <div className="flow-body">
+                <p className="jc-notice">
+                  開こうとした行は、いまの一覧にありません。終わって消えたか、
+                  {isAdmin && scope === "me"
+                    ? "ほかの人の行です（「全員」にすると探せます）。"
+                    : "条件から外れました。"}
+                </p>
+              </div>
+            )}
+            <Body
+              data={data}
+              groups={groups}
+              carried={carried}
+              counts={counts}
+              scope={scope}
+              isAdmin={isAdmin}
+              today={today}
+              people={people}
+              person={picked}
+              doneError={doneError}
+              refreshError={refreshError}
+              pendingKeys={pendingKeys}
+              onScope={setScope}
+              onPerson={setPerson}
+              onDone={markDone}
+            />
+          </FocusContext.Provider>
+        </NavAdminContext.Provider>
       ) : phase.kind === "not-checked" ? (
         <div className="flow-body">
           <p className="jc-notice flow-failure">{NOT_CHECKED}</p>
