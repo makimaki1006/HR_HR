@@ -79,6 +79,7 @@ const NO_DRAFT: &[(&str, &str)] = &[
         "J04",
         "架電の並びは架電一覧で見る。やることに付ける下書きは無い",
     ),
+    ("J07b", "日を入れるのは HubSpot。足す材料は無い"),
     (
         "J11",
         "架電の並びは架電一覧で見る。やることに付ける下書きは無い",
@@ -1152,7 +1153,7 @@ async fn bpo_front(c: &mut Chain) {
     c.step(
         "商談の翌営業日、BPO の取引がそのまま",
         "2027-04-26T10:00",
-        &[("J09", "sv", "2027-04-26")],
+        &[("J09", "fs1", "2027-04-26")],
     )
     .await;
     let t = "2027-04-27T10:00";
@@ -1520,10 +1521,10 @@ async fn not_held(c: &mut Chain) {
     c.step(
         "商談の翌営業日",
         "2027-04-26T10:00",
-        &[("J06b", "fs1", "2027-04-16"), ("J09", "sv", "2027-04-26")],
+        // 会議と案内 (J06b) は、済みを押さなくても商談の日を過ぎたら消える (D172)
+        &[("J09", "fs1", "2027-04-26")],
     )
     .await;
-    c.done("J06b");
     let t = "2027-04-27T10:00";
     c.stage(BPO_DEAL, t, BPO, "1330563334");
     c.set(BPO_DEAL, t, &[("bpo_13", "2027-04-28")]);
@@ -1563,13 +1564,69 @@ async fn rescheduled(c: &mut Chain) {
         "2027-04-27T09:00",
         &[("scheduled_business_meeting_date", "2027-05-06")],
     );
-    c.step("商談の日を決め直した", "2027-04-27T10:00", &[])
-        .await;
+    // 会議と案内は、済みにした後でも新しい日の分をもう一度出す (D171)。
     // 5/3〜5/5 は休みなので、前の営業日は 4/30
+    c.step(
+        "商談の日を決め直した",
+        "2027-04-27T10:00",
+        &[("J06c", "fs1", "2027-04-30")],
+    )
+    .await;
+    c.done("J06c");
     c.step(
         "新しい商談の前の営業日",
         "2027-04-30T10:00",
         &[("J07", "fs1", "2027-04-30")],
+    )
+    .await;
+}
+
+/// 分かれ道: 前に BPO がアポを取った取引を、新規営業が取り直した (アポ獲得者が残っている。D163)。
+/// 商談の後は FS次回アクション日だけを入れる (D164)
+async fn retaken(c: &mut Chain) {
+    c.deal(
+        BPO_DEAL,
+        "2027-03-10T10:00",
+        BPO,
+        "1095457875",
+        &[
+            ("hubspot_owner_id", "101"),
+            ("bpo_26", "301"),
+            ("scheduled_business_meeting_date", "2027-03-18"),
+        ],
+    );
+    c.stage(BPO_DEAL, "2027-03-19T10:00", BPO, "1330563334");
+    let t = "2027-04-15T10:00";
+    c.set(BPO_DEAL, t, &[("scheduled_business_meeting_date", "")]);
+    c.stage(BPO_DEAL, t, SHO, "52035886");
+    // 日が空の間は、会議と案内でなく「商談日を入れる」だけ (D175)
+    c.step(
+        "新規営業が取り直したが、商談の日が空",
+        t,
+        &[("J07b", "fs1", "2027-04-16")],
+    )
+    .await;
+    c.set(BPO_DEAL, "2027-04-15T11:00", MEETING);
+    c.step(
+        "商談の日を入れた",
+        "2027-04-15T11:00",
+        &[("J06c", "fs1", "2027-04-15")],
+    )
+    .await;
+    c.done("J06c");
+    let t = "2027-04-27T10:00";
+    c.stage(BPO_DEAL, t, SHO, "52035888");
+    c.set(BPO_DEAL, t, &[("date_of_next_action", "2027-05-20")]);
+    c.step(
+        "D ヨミで 14 日動きが無いが、次回アクション日は先",
+        "2027-05-17T10:00",
+        &[],
+    )
+    .await;
+    c.step(
+        "次回アクション日を過ぎた次の月曜",
+        "2027-05-24T10:00",
+        &[("J08c", "fs1", "2027-05-27")],
     )
     .await;
 }
@@ -1872,6 +1929,8 @@ async fn go_live(c: &mut Chain) {
     ];
     let mut want = both.to_vec();
     want.extend([("J07", "fs1", "2027-01-04"), ("J07", "fs1", "2027-01-04")]);
+    // 前の BPO のアポ獲得者が残っている 2 件も、会議と案内を出す (D163)。商談の日を過ぎたら消える
+    want.extend([("前:J06c", "fs1", "2026-12-21"); 2]);
     // 前に期日を過ぎた入金: 業務管理部の行は畳まず、期限を動かし始める日にする。CS の行は畳む (D126)
     for (suffix, prop) in [
         (":to:ops", ("chase_on", "2027-01-04")),
@@ -1970,12 +2029,13 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
             }
         };
     }
-    let (a, b, c, d, e, f, g, h, i, j, k, l) = futures::join!(
+    let (a, b, c, d, e, f, g, h, i, j, k, l, m) = futures::join!(
         main(true),
         main(false),
         branch!("未実施", not_held),
         branch!("日を決め直す", rescheduled),
         branch!("失注", lost),
+        branch!("BPO のアポを取り直す", retaken),
         branch!("キャンセル", cancelled),
         branch!("初回 MTG が遅れる", late_first_mtg),
         branch!("未入金", unpaid),
@@ -1984,7 +2044,7 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
         branch!("動かし始める日", go_live),
         branch!("暦", calendar_rows),
     );
-    for c in [a, b, c, d, e, f, g, h, i, j, k, l] {
+    for c in [a, b, c, d, e, f, g, h, i, j, k, l, m] {
         c.end(&mut seen, &mut made, &mut errors);
     }
 

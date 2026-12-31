@@ -778,6 +778,9 @@ fn object_type(o: ObjectKind) -> FlowObjectType {
     }
 }
 
+/// 「済み」を日付ごとに覚える決まり (`done_per_date`) の、key の末尾の日付の前に付ける印
+const DONE_ON: &str = ":on:";
+
 /// 動かし始める前から残っていた集計の行の key の末尾
 pub const CARRIED_SUFFIX: &str = ":before";
 
@@ -992,6 +995,13 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         (String, bool),
         (u32, DateTime<FixedOffset>, NaiveDate, &FlowRecord),
     > = BTreeMap::new();
+    // 日付ごとに「済み」を覚える決まり (D171) の、済みにした key から日付を除いたもの
+    let done_base: HashSet<&str> = match rule.rule.done_per_date {
+        Some(_) => (ctx.done.iter())
+            .map(|k| k.split_once(DONE_ON).map_or(k.as_str(), |(base, _)| base))
+            .collect(),
+        None => HashSet::new(),
+    };
     let mut seen = HashSet::new();
     for r in records {
         if !seen.insert((r.id.as_str(), r.key_suffix.as_str())) || !in_scope(rule, r, ctx.owners) {
@@ -1071,6 +1081,16 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             key_start.timestamp(),
             r.key_suffix
         );
+        let again = done_base.contains(key.as_str());
+        let done_day = rule
+            .rule
+            .done_per_date
+            .as_deref()
+            .and_then(|p| day_of(r, p));
+        let key = match done_day {
+            Some(d) => format!("{key}{DONE_ON}{d}"),
+            None => key,
+        };
         if ctx.done.contains(&key) {
             continue;
         }
@@ -1082,7 +1102,15 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             visible,
             count: None,
         };
-        out.tasks.push(make_task(rule, base, Some(r), ctx));
+        let mut t = make_task(rule, base, Some(r), ctx);
+        // 済みにした後で日を決め直した行: 元の期限 (アポの日から数える) のままだと、出たとたんに期限切れになる
+        if let Some(due) = done_day.filter(|_| again).map(|d| ctx.cal.sub(d, 1)) {
+            if t.due_on < due.to_string() {
+                t.due_on = due.to_string();
+                t.overdue_days = ctx.cal.between(due, today);
+            }
+        }
+        out.tasks.push(t);
     }
     // 同じ担当 (取り込み) の前から残っている分の件数 (どちらの行にも添える)
     let mut carried_of: HashMap<String, u32> = HashMap::new();

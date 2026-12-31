@@ -641,6 +641,10 @@ pub struct Rule {
     /// 前から残っているものに畳まずに出し、期限は動かし始める日に直して見せる (D116)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_if_on_or_after_go_live: Option<String>,
+    /// 「済み」をこの日付の項目 (商談日など) ごとに覚える。日を決め直したら、済みにした後でももう一度出す (D171)。
+    /// もう一度出した行の期限は、新しい日の前の営業日 (仮) と元の期限の遅い方
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_per_date: Option<String>,
     /// `keep_if_on_or_after_go_live` で出すときの期限を、動かし始める日と「その日付の n 営業日前」の遅い方にする (D117)。
     /// 無ければ動かし始める日
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1035,6 +1039,12 @@ impl Rule {
         props.extend(self.start_property.as_deref());
         props.extend(self.start_fallback_property.as_deref());
         props.extend(self.due.property.as_deref());
+        props.extend(self.done_per_date.as_deref());
+        if self.done_per_date.is_some() && !self.can_mark_done {
+            e.push(p(
+                "done_per_date は「済み」を押せる決まりにだけ書けます".into()
+            ));
+        }
         match &self.date {
             Some(DateSource::Property { property }) => props.push(property),
             Some(DateSource::NextAction {
@@ -1396,6 +1406,7 @@ impl ResolvedRule {
         }
         out.extend(self.rule.due.property.clone());
         out.extend(self.rule.keep_if_on_or_after_go_live.clone());
+        out.extend(self.rule.done_per_date.clone());
         for c in &self.rule.conditions {
             out.extend(c.properties().into_iter().map(String::from));
         }

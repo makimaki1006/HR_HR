@@ -850,6 +850,7 @@ impl FlowState {
 
         // 決まりごとに読み直す
         if let Some(p) = &pipelines {
+            let mut shared = read::SharedReads::new(&rules, p, today, &cal, cfg.lookback_days);
             for rule in rules.iter().filter(|r| reads_records(r)) {
                 let every = rule
                     .rule
@@ -868,7 +869,17 @@ impl FlowState {
                     continue;
                 }
                 let mut s = ReadStats::default();
-                match read::read_rule(client, rule, p, today, &cal, cfg.lookback_days, &mut s).await
+                match read::read_rule(
+                    client,
+                    rule,
+                    p,
+                    today,
+                    &cal,
+                    cfg.lookback_days,
+                    &mut shared,
+                    &mut s,
+                )
+                .await
                 {
                     Ok(mut r) => {
                         // 同じ会社の取引を確かめられなかった取引は、前に確かめた結果を使う。無ければ外して数え、

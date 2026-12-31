@@ -688,6 +688,51 @@ async fn search_page(
         .await
 }
 
+/// 1 周の中で、同じ検索をする決まりどうしの読み取りを 1 回にまとめる入れ物 (例: J17b と J18 は同じステージを読み、
+/// 分けるのは判定)。周回ごとに作り、終わったら捨てる
+#[derive(Default)]
+pub struct SharedReads {
+    /// 検索 → その検索を使う決まりの項目の全部
+    props: HashMap<String, BTreeSet<String>>,
+    /// 検索 → 読めた記録と、途中で打ち切ったか
+    raw: HashMap<String, (Vec<Value>, bool)>,
+}
+
+impl SharedReads {
+    /// 2 つ以上の決まりが使う検索だけを覚える
+    pub fn new(
+        rules: &[ResolvedRule],
+        pipelines: &Pipelines,
+        today: NaiveDate,
+        cal: &BusinessCalendar,
+        default_lookback: u32,
+    ) -> Self {
+        let mut users: HashMap<String, (u32, BTreeSet<String>)> = HashMap::new();
+        for rule in rules
+            .iter()
+            .filter(|r| r.rule.aggregate != Some(Aggregate::Owner))
+        {
+            if let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) {
+                let u = users.entry(Self::key(rule, &p)).or_default();
+                u.0 += 1;
+                u.1.extend(rule.properties());
+            }
+        }
+        Self {
+            props: users
+                .into_iter()
+                .filter(|(_, (n, _))| *n > 1)
+                .map(|(k, (_, props))| (k, props))
+                .collect(),
+            raw: HashMap::new(),
+        }
+    }
+
+    fn key(rule: &ResolvedRule, p: &RulePlan) -> String {
+        format!("{} {p:?}", rule.rule.object.api_name())
+    }
+}
+
 /// 決まり 1 行の記録を読む
 #[allow(clippy::too_many_arguments)]
 pub async fn read_rule(
@@ -697,6 +742,7 @@ pub async fn read_rule(
     today: NaiveDate,
     cal: &BusinessCalendar,
     default_lookback: u32,
+    shared: &mut SharedReads,
     stats: &mut ReadStats,
 ) -> Result<RuleRead, HubSpotError> {
     let mut out = RuleRead::default();
@@ -706,27 +752,41 @@ pub async fn read_rule(
     let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
         return Ok(out);
     };
-    let props = rule.properties();
-    let mut raw = Vec::new();
-    let mut pages_left = MAX_PAGES_PER_RULE;
-    let object = rule.rule.object.api_name();
-    for sp in &p.searches {
-        if read_search(
-            client,
-            object,
-            sp,
-            p.lo_ms,
-            p.hi_ms,
-            &props,
-            stats,
-            &mut pages_left,
-            &mut raw,
-        )
-        .await?
-        {
-            out.truncated = true;
+    let key = SharedReads::key(rule, &p);
+    let raw = match shared.raw.get(&key) {
+        Some((raw, truncated)) => {
+            out.truncated = *truncated;
+            raw.clone()
         }
-    }
+        None => {
+            let all = shared.props.get(&key);
+            let props = all.map_or_else(|| rule.properties(), |a| a.iter().cloned().collect());
+            let mut raw = Vec::new();
+            let mut pages_left = MAX_PAGES_PER_RULE;
+            let object = rule.rule.object.api_name();
+            for sp in &p.searches {
+                if read_search(
+                    client,
+                    object,
+                    sp,
+                    p.lo_ms,
+                    p.hi_ms,
+                    &props,
+                    stats,
+                    &mut pages_left,
+                    &mut raw,
+                )
+                .await?
+                {
+                    out.truncated = true;
+                }
+            }
+            if all.is_some() {
+                shared.raw.insert(key, (raw.clone(), out.truncated));
+            }
+            raw
+        }
+    };
     let mut seen = BTreeSet::new();
     out.records = raw
         .iter()
