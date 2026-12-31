@@ -126,6 +126,8 @@ struct RuleRecords {
     records: Arc<Vec<FlowRecord>>,
     truncated: bool,
     problems: Vec<String>,
+    /// 「再契約の先」の決まりで外した・確かめられなかった件数 (D150・D152)。確かめの続きで入れ替えるので、注意の文とは分けて持つ
+    winback: WinbackCounts,
 }
 
 /// HR_HR の中の計算から受け取った記録 (読めなければ、人に見せる理由)
@@ -340,6 +342,12 @@ impl FlowState {
 
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.read().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// 周回が覚えている、決まりの記録 (「再契約の先」の答えを含む)。周回の途中 (鍵を持っている間) は待たずに `None`
+    pub fn rule_records(&self, rule_id: &str) -> Option<Arc<Vec<FlowRecord>>> {
+        let inner = self.inner.try_lock().ok()?;
+        inner.records.get(rule_id).map(|r| r.records.clone())
     }
 
     /// 試験用: 今の一覧を差し込む
@@ -865,6 +873,36 @@ impl FlowState {
                     }
                 });
                 if !due && !dirty {
+                    // 架電禁止の会社でないかの確かめが残っている決まりは、検索を読み直さず、
+                    // 覚えている記録で続きを確かめる (D152。HubSpot の Search は増えない)
+                    let left = (inner.records.get(&rule.rule.id))
+                        .filter(|o| o.winback.pending + o.winback.unread > 0)
+                        .map(|o| o.records.clone());
+                    if let (true, Some(old)) = (
+                        rule.rule.conditions.contains(&Condition::WinbackClear),
+                        left,
+                    ) {
+                        let mut recs = (*old).clone();
+                        let mut s = ReadStats::default();
+                        let wb = apply_winback(
+                            client,
+                            rule,
+                            &mut recs,
+                            Some(old.as_slice()),
+                            now,
+                            today,
+                            &cal,
+                            &cfg.no_call_stages,
+                            WINBACK_CHECKS_PER_CYCLE,
+                            &mut s,
+                        )
+                        .await;
+                        if let Some(e) = inner.records.get_mut(&rule.rule.id) {
+                            e.records = Arc::new(recs);
+                            e.winback = wb;
+                        }
+                        stats.add(s);
+                    }
                     continue;
                 }
                 let mut s = ReadStats::default();
@@ -898,7 +936,6 @@ impl FlowState {
                         } else {
                             WinbackCounts::default()
                         };
-                        r.problems.extend(wb.lines(&rule.rule.label));
                         if unverified > 0 {
                             r.problems.push(format!(
                                 "「{}」: 同じ会社の取引を{NOT_VERIFIED}が {unverified} 件あります（やることには出していません。次の周回で確かめます）",
@@ -921,8 +958,9 @@ impl FlowState {
                             }
                             _ => now,
                         };
-                        // 確かめられなかった取引があれば、間隔の長い決まりでも次の周回で読み直す
-                        let at = if unverified > 0 || wb.pending > 0 || wb.unread > 0 {
+                        // 同じ会社の取引を確かめられなかった取引があれば、間隔の長い決まりでも次の周回で読み直す。
+                        // 架電禁止の確かめの残り (pending・unread) は、読み直さずに覚えている記録で続ける (D152)
+                        let at = if unverified > 0 {
                             now - chrono::Duration::from_std(every).unwrap_or_default()
                         } else {
                             at
@@ -934,6 +972,7 @@ impl FlowState {
                                 records: Arc::new(r.records),
                                 truncated: r.truncated,
                                 problems: r.problems,
+                                winback: wb,
                             },
                         );
                     }
@@ -1035,6 +1074,7 @@ impl FlowState {
                                 .into_iter()
                                 .map(|n| format!("「{}」: {n}", rule.rule.label))
                                 .collect(),
+                            winback: WinbackCounts::default(),
                         },
                     );
                 }
@@ -1279,6 +1319,7 @@ impl FlowState {
                         records: Arc::new(records),
                         truncated: false,
                         problems: rp,
+                        winback: WinbackCounts::default(),
                     },
                 );
             }
@@ -1453,6 +1494,7 @@ impl FlowState {
             tasks.extend(out.tasks);
             if let Some(r) = rec {
                 problems.extend(r.problems.iter().cloned());
+                problems.extend(r.winback.lines(&rule.rule.label));
                 if r.truncated {
                     problems.push(format!("「{}」: 件数が多く、{CUT_SHORT}", rule.rule.label));
                 }

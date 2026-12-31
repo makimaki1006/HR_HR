@@ -83,6 +83,7 @@ pub async fn read(
     key: &str,
     portal_id: &str,
     now: DateTime<FixedOffset>,
+    prev: Option<std::sync::Arc<Vec<super::detect::FlowRecord>>>,
 ) -> Result<FlowMembersResponse, String> {
     const NO_LIST: &str = "この行は、取引を 1 件ずつ並べられません";
     let (id, owner, carried) = parse_key(key).ok_or(NO_LIST)?;
@@ -108,17 +109,36 @@ pub async fn read(
             .await
             .map_err(failed);
     }
-    let read = read_rule(
+    let mut stats = ReadStats::default();
+    let mut read = read_rule(
         client,
         &one,
         pipelines,
         now.date_naive(),
         &cal,
         cfg.lookback_days,
-        &mut ReadStats::default(),
+        &mut stats,
     )
     .await
     .map_err(failed)?;
+    // 「再契約の先」の決まりで外す決まり (J11・J25。D152) は、周回と同じ答えで外す。
+    // 周回の答えを使い、答えの無い取引だけを確かめる (この人の分だけなので、全部を確かめる)
+    if one.rule.conditions.contains(&Condition::WinbackClear) {
+        let n = read.records.len();
+        super::worker::apply_winback(
+            client,
+            &one,
+            &mut read.records,
+            prev.as_deref().map(Vec::as_slice),
+            now,
+            now.date_naive(),
+            &cal,
+            &cfg.no_call_stages,
+            n,
+            &mut stats,
+        )
+        .await;
+    }
     let ctx = DetectCtx {
         now,
         cal: &cal,

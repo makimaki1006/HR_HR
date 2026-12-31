@@ -312,7 +312,8 @@ async fn members(
     let cfg = FlowState::effective(&ctx.flow.settings(state.audit.as_ref()).await);
     let portal = crate::hubspot::deep_link::hubspot_portal_id();
     let now = chrono::Utc::now().with_timezone(&jst());
-    match super::members::read(&client, &cfg, &pipelines, &key, &portal, now).await {
+    let prev = (key.split(':').next()).and_then(|id| ctx.flow.rule_records(id));
+    match super::members::read(&client, &cfg, &pipelines, &key, &portal, now, prev).await {
         Ok(body) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
         Err(why) => err(StatusCode::SERVICE_UNAVAILABLE, "unreadable", &why),
     }
