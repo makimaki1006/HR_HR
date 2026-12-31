@@ -222,8 +222,13 @@ pub enum Condition {
     },
     /// 日付の項目が今日より前 (空は成り立つ)。例: 先の予定 (再架電日など) が今日以降に入っていれば出さない (D198)
     DatePassed { property: String },
-    /// 日時の項目が始まりより後でない (空は成り立つ)。例: 始まりより後に架電したら消える
-    NotAfterStart { property: String },
+    /// 日時の項目が始まりより後でない (空は成り立つ)。例: 始まりより後に架電したら消える。
+    /// `before_start_days` を書くと、始まりの n 日前と比べる (例: J11b は J11 の始まりと同じ日で、架電を済んだとみなす)
+    NotAfterStart {
+        property: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_start_days: Option<u32>,
+    },
     /// 同じ会社に、始まりの元の日 (解約) より後に作られた取引が無い。読み取り側が調べて渡す
     NoNewerCompanyDeal,
     /// 2 つの日付の項目が同じ日でない (どちらかが空なら成り立つ)。例: 確かめた商談の日 = 今の商談日 なら消える。
@@ -326,7 +331,7 @@ impl Condition {
             | Condition::UnrecordedSinceGoLive { property, .. }
             | Condition::DateNotPassed { property, .. }
             | Condition::DatePassed { property }
-            | Condition::NotAfterStart { property }
+            | Condition::NotAfterStart { property, .. }
             | Condition::SpanLongerThan { property, .. }
             | Condition::DaysPassedSince { property, .. }
             | Condition::WaitUnlessStage { property, .. }
@@ -778,6 +783,12 @@ impl Rule {
             Assignee::OwnerProperty(p) => Some(p.as_str()),
             Assignee::Role(_) | Assignee::Instead(_) => None,
         })
+    }
+
+    /// 始まりが「担当が付いた日」の決まり (J04 の形)。担当が空の取引は担当が付いたことが無いことがあるので、
+    /// 始まりを作成日に差し替えて数える。ほかの決まり (J04c の再架電日など) は差し替えない
+    pub fn starts_at_owner_assigned(&self) -> bool {
+        self.start_property.as_deref() == Some("hubspot_owner_assigneddate")
     }
 }
 

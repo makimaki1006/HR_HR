@@ -436,7 +436,11 @@ pub(crate) fn fails_before_winback(
     cal: &BusinessCalendar,
 ) -> bool {
     rule.rule.conditions.iter().any(|c| match c {
-        Condition::NotAfterStart { property } => {
+        Condition::NotAfterStart {
+            property,
+            before_start_days,
+        } => {
+            let start = start - Duration::days(i64::from(before_start_days.unwrap_or(0)));
             r.prop(property)
                 .is_some_and(|v| match (is_date_only(v), parse_hubspot_time(v)) {
                     (_, None) => false,
@@ -487,7 +491,11 @@ fn time_conditions_hold(
             .and_then(parse_hubspot_time)
             .is_none_or(|d| d.date_naive() < today),
         // 日付型の項目 (YYYY-MM-DD) は日で比べ、始まりの日にした架電でも消える
-        Condition::NotAfterStart { property } => {
+        Condition::NotAfterStart {
+            property,
+            before_start_days,
+        } => {
+            let start = start - Duration::days(i64::from(before_start_days.unwrap_or(0)));
             r.prop(property)
                 .is_none_or(|v| match (is_date_only(v), parse_hubspot_time(v)) {
                     (_, None) => true,
@@ -638,9 +646,35 @@ pub const MANY_COMPANY_DEALS: &str = "flow_many_company_deals";
 /// 読み取り側が入れ、周回が前に確かめた結果に置き換えるか、やることから外して数える
 pub const COMPANY_UNVERIFIED: &str = "flow_company_unverified";
 
+/// 退職・空の行に添える、数えている止めの理由 (決まりの条件で外していない分)
+fn counted_stops(rule: &super::rules::Rule) -> String {
+    let excluded = |p: &str| {
+        (rule.conditions.iter())
+            .any(|c| matches!(c, Condition::Empty { property } if property == p))
+    };
+    let mut kinds: Vec<&str> = Vec::new();
+    if !excluded("bpo_3") {
+        kinds.push("架電禁止");
+    }
+    if !excluded("bpo_4") {
+        kinds.push("ブロック");
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !kinds.is_empty() {
+        parts.push(format!("{}の理由", kinds.join("・")));
+    }
+    if !excluded("forbidden_destination_of_call") {
+        parts.push("架電禁止先の印".to_string());
+    }
+    if parts.is_empty() {
+        return "架電禁止・ブロックの理由と、架電禁止先の印のある取引は数えていません".to_string();
+    }
+    format!("{}のある取引も数えています", parts.join("と、"))
+}
+
 /// 次の契約を確かめられなかった取引の言い方 (D205。全部で 1 行の件数の決まりで、件数に入れて添える。仮)
 pub const UNKNOWN_NEXT_NOTE: &str =
-    "契約開始日か会社が分からず、次の契約があるかを確かめられない取引";
+    "契約開始日か会社が分からないか、読めず、次の契約があるかを確かめられない取引";
 
 /// 同じ会社の新しい取引を最後に確かめた時刻 (RFC 3339)。周回が入れ、前の結果を使ってよいかを見るのに使う
 pub const COMPANY_CHECKED_AT: &str = "flow_company_checked_at";
@@ -1566,8 +1600,9 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         if let Some(retired) = orphans {
             // 行を開くと (「取引を並べる」)、退職した人の分も担当が空の分も並ぶ
             t.action = format!(
-                "{INSTEAD_ACTION}（退職した人の名前のまま {retired} 件・担当が空 {} 件。架電禁止・ブロックの理由のある取引も数えています）",
+                "{INSTEAD_ACTION}（退職した人の名前のまま {retired} 件・担当が空 {} 件。{}）",
                 n.saturating_sub(retired),
+                counted_stops(&rule.rule),
             );
             t.app_url = Some(super::links::row_url(&t.key));
             if !t.junction_label.ends_with(INSTEAD_LABEL) {

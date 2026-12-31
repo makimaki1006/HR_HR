@@ -46,9 +46,16 @@ pub fn app_url(rule: &ResolvedRule, key: &str, id: &str) -> String {
         return row_url(key);
     }
     if rule.rule.app_url.as_deref() == Some(RECALL_LIST) {
+        // 「前から残っているもの」の行は古い分が多いので、30 日より前の並びを開く (開いた先から 30 日以内にも戻れる)
         return match parse_key(key) {
-            Some((_, owner, _)) if owner != "none" => format!("{RECALL_LIST}&owner={owner}"),
-            _ => RECALL_LIST.to_string(),
+            Some((_, owner, carried)) => {
+                let old = if carried { "&old=1" } else { "" };
+                match owner {
+                    "none" => format!("{RECALL_LIST}{old}"),
+                    o => format!("{RECALL_LIST}&owner={o}{old}"),
+                }
+            }
+            None => RECALL_LIST.to_string(),
         };
     }
     if let Some(url) = owner_list(rule, key) {

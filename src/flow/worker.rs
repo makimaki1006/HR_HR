@@ -125,7 +125,10 @@ pub struct StoredSettings {
 /// 決まり 1 つの最後に読めた記録
 #[derive(Debug, Clone)]
 struct RuleRecords {
+    /// 次に読む時刻を決める元 (初めて読んだときは周回をずらすために前へずらす)
     at: DateTime<FixedOffset>,
+    /// 実際に読んだ時刻 (古い読み取りの注意に出す)
+    read: DateTime<FixedOffset>,
     records: Arc<Vec<FlowRecord>>,
     truncated: bool,
     problems: Vec<String>,
@@ -267,6 +270,8 @@ pub const CUT_SHORT: &str = "読み取りの上限で途中までしか数えて
 pub const NOT_COUNTED: &str = "まだ数えていません";
 /// 同じ会社の取引を確かめられず、やることから外した取引がある (朝の知らせが拾う)
 pub const NOT_VERIFIED: &str = "まだ確かめられていない取引";
+/// 読んでから決めた間隔の 2 倍を過ぎた決まりの注意 (D198 の 6)
+pub const STALE_NOTE: &str = "検索の多い周回が続き、読み直しが遅れています";
 /// 急がない読み取りを次の周回に回した、まだ一度も読んでいない決まりの注意 (D198 の 6)
 pub const DEFERRED_NOTE: &str =
     "まだ読んでいません（検索の多い周回では、急がない読み取りを次の周回に回します）";
@@ -1013,20 +1018,36 @@ impl FlowState {
                 read::SharedReads::new(due_now.iter().copied(), p, today, &cal, cfg.lookback_days);
             let due_ids: HashSet<&str> = due_now.iter().map(|r| r.rule.id.as_str()).collect();
             // 1 周の Search を目安の上限 (CYCLE_SEARCH_BUDGET) に収める (D198 の 6)。
-            // 周回ごとに読む決まりを先に読み、間隔の長い決まり (急がない読み取り) は後に回す。
-            // 最初の周回 (起動した直後で、まだ何も読んでいない) は全部読む (as_of を早く出す)。
-            // 2 周目からは、間隔の長い決まりの前に読んだときの回数を足すと上限を超えるとき、次の周回に回す
+            // 周回ごとに読む決まりを先に読み、間隔の長い決まり (急がない読み取り) は後に、長く待っている順に読む。
+            // 起動した直後と、決まりの表を保存した後の周回は全部読む (as_of を早く出す・古い読み取りで判定しない)。
+            // ほかの周回は、前に読んだときの回数を足すと上限を超える決まりを次の周回に回す。
+            // ただし、いちばん長く待っている 1 つは上限を超えても読む (1 周に 1 つまで。回すだけで読まれない決まりを作らない)
             let slow = |r: &ResolvedRule| {
                 r.rule.daily_read_time().is_some()
                     || r.rule
                         .refresh_minutes
                         .is_some_and(|m| m > cfg.cadence_minutes)
             };
-            let first = inner.records.is_empty();
+            let full = inner.records.is_empty() || dirty;
+            // 待っている長さ (一度も読んでいなければいちばん長い)
+            let waited = |r: &ResolvedRule| {
+                inner
+                    .records
+                    .get(&r.rule.id)
+                    .map_or(Duration::MAX, |x| age(now, x.at))
+            };
             let mut order: Vec<&ResolvedRule> = rules.iter().filter(|r| reads_records(r)).collect();
-            order.sort_by_key(|r| due_ids.contains(r.rule.id.as_str()) && slow(r));
+            order.sort_by_key(|r| {
+                let later = due_ids.contains(r.rule.id.as_str()) && slow(r);
+                (
+                    later,
+                    std::cmp::Reverse(if later { waited(r) } else { Duration::ZERO }),
+                )
+            });
             let mut used = 0u32;
+            let mut forced = false;
             for rule in order {
+                let mut deferred = false;
                 if due_ids.contains(rule.rule.id.as_str()) && slow(rule) {
                     let est = inner.records.get(&rule.rule.id).map_or_else(
                         || {
@@ -1035,18 +1056,23 @@ impl FlowState {
                         },
                         |r| r.searches.max(1),
                     );
-                    if !first && used > 0 && used + est > CYCLE_SEARCH_BUDGET {
-                        tracing::info!(rule = %rule.rule.id, used, est, "flow: 急がない読み取りを次の周回に回します");
-                        if !inner.records.contains_key(&rule.rule.id) {
-                            // 「0 件」と読ませないよう、まだ読んでいないと書く (as_of は出す)
-                            inner.attempted.insert(rule.rule.id.clone());
-                            problems.push(format!("「{}」: {DEFERRED_NOTE}", rule.rule.label));
+                    if !full && used > 0 && used + est > CYCLE_SEARCH_BUDGET {
+                        if forced {
+                            tracing::info!(rule = %rule.rule.id, used, est, "flow: 急がない読み取りを次の周回に回します");
+                            if !inner.records.contains_key(&rule.rule.id) {
+                                // 「0 件」と読ませないよう、まだ読んでいないと書く (as_of は出す)
+                                inner.attempted.insert(rule.rule.id.clone());
+                                problems.push(format!("「{}」: {DEFERRED_NOTE}", rule.rule.label));
+                            }
+                            deferred = true;
+                        } else {
+                            tracing::info!(rule = %rule.rule.id, used, est, "flow: いちばん長く待っている決まりを、上限を超えて読みます");
+                            forced = true;
                         }
-                        continue;
                     }
                 }
                 let before = stats.searches - stats.range_searches;
-                if !due_ids.contains(rule.rule.id.as_str()) {
+                if !due_ids.contains(rule.rule.id.as_str()) || deferred {
                     // 架電禁止の会社でないかの確かめが残っている決まりは、検索を読み直さず、
                     // 覚えている記録で続きを確かめる (D152。HubSpot の Search は増えない)
                     let left = (inner.records.get(&rule.rule.id))
@@ -1164,6 +1190,7 @@ impl FlowState {
                             rule.rule.id.clone(),
                             RuleRecords {
                                 at,
+                                read: now,
                                 records: Arc::new(r.records),
                                 truncated: r.truncated,
                                 problems: r.problems,
@@ -1189,6 +1216,23 @@ impl FlowState {
                 }
                 stats.add(s);
                 used += (stats.searches - stats.range_searches).saturating_sub(before);
+            }
+            // 読んでから決めた間隔の 2 倍を過ぎた決まりは、いつ読んだ内容かを注意に出す (読み直しを後に回し続けたとき)
+            for rule in rules.iter().filter(|r| reads_records(r)) {
+                let Some(r) = inner.records.get(&rule.rule.id) else {
+                    continue;
+                };
+                let every = match rule.rule.daily_read_time() {
+                    Some(_) => Duration::from_secs(24 * 3600),
+                    None => every_of(rule),
+                };
+                if age(now, r.read) > every * 2 {
+                    problems.push(format!(
+                        "「{}」: {} に読んだ内容です（{STALE_NOTE}）",
+                        rule.rule.label,
+                        r.read.with_timezone(&jst()).format("%-m/%-d %H:%M")
+                    ));
+                }
             }
             // 範囲より前の件数 (決まりごとに 6 時間おき。1 周に数えるのは RANGE_PER_CYCLE まで)
             if dirty {
@@ -1323,6 +1367,7 @@ impl FlowState {
                         rule.rule.id.clone(),
                         RuleRecords {
                             at: now,
+                            read: now,
                             records: Arc::new(records),
                             truncated: false,
                             problems: notes
@@ -1654,6 +1699,7 @@ impl FlowState {
                     id.clone(),
                     RuleRecords {
                         at: read_at,
+                        read: read_at,
                         records: Arc::new(list),
                         truncated: false,
                         problems: (notes.iter())
@@ -1855,6 +1901,7 @@ impl FlowState {
                     rule.rule.id.clone(),
                     RuleRecords {
                         at: now,
+                        read: now,
                         records: Arc::new(records),
                         truncated: false,
                         problems: rp,

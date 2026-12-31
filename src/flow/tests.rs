@@ -3501,8 +3501,8 @@ fn 条件が多すぎる決まりは名前を挙げて知らせる() {
         }
         search_limits(&cfg)
     };
-    // J04 は担当を名指しする条件を入れてちょうど 6 個。1 つ足すと 7 個
-    let j04 = with("J04", 1);
+    // J04 は担当を名指しする条件を入れてちょうど 6 個。日付の窓を BETWEEN 1 つにまとめても、2 つ足すと 7 個
+    let j04 = with("J04", 2);
     assert_eq!(j04.len(), 1, "{j04:?}");
     assert!(j04[0].contains("「配ったリストに架電する」"), "{j04:?}");
     assert!(j04[0].contains("条件が 7 個（上限 6 個"), "{j04:?}");
@@ -3522,7 +3522,10 @@ fn 担当の条件が無い表では_名指しする分を足して数える() {
             };
         }
     }
-    // 表に書いた条件だけなら 6 個。担当 1 人ずつの検索は 7 個
+    // 表に書いた条件だけなら 6 個 (日付の窓を BETWEEN 1 つにまとめる)。担当 1 人ずつの検索は 7 個
+    r.conditions.push(Condition::NotEmpty {
+        property: "kakuu_2".into(),
+    });
     let got = search_limits(&cfg);
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].contains("7 個"), "{got:?}");

@@ -306,6 +306,12 @@ export function taskLinks(task: FlowTask, isAdmin: boolean): TaskLink[] {
  * 一覧には日数・次の予定の条件が付かない。架電一覧の表に無いステージの取引は、開いても出ない（D176。J04 は行の文に書いてあるので、ここでは重ねない）。
  */
 export function listNote(task: FlowTask): string | null {
+  // 再架電日が来た取引 (J04c) の並びは、件数と同じ取引を再架電日で分けて出す
+  if (task.junction === "J04c") {
+    return task.key.endsWith(":before")
+      ? "開いた並びは、再架電日が 30 日より前の分です。30 日以内の分は、並びの上のリンクから開きます。"
+      : "開いた並びは、再架電日が 30 日以内の分です。それより前の分は、並びの上のリンクから開きます。";
+  }
   if (!hasMembers(task) || !task.app_url?.startsWith(`${CRM_TOP}?`)) return null;
   const more =
     "この一覧には、まだ日数がたっていない、先の予定が入っているなど、対象でない取引も入ります。対象の取引だけを見るときは「取引を並べる」を押してください。";

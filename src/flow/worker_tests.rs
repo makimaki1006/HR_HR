@@ -41,6 +41,8 @@ struct Fake {
     objects: Vec<((String, String), Value)>,
     /// Search の本文にこの文字があれば 429
     rate_limited: Option<String>,
+    /// Search の本文にこの文字があれば、このページ数に分けて返す (件数の多い決まり)
+    pages: Vec<(String, u32)>,
 }
 
 /// 偽の HubSpot の項目の一覧: 決まりの表が使う項目全部 (`missing` を除く)
@@ -148,7 +150,17 @@ async fn fake(State(st): State<Shared>, req: Request<Body>) -> Response {
                 .find(|(n, _)| body.contains(n.as_str()))
                 .map(|(_, t)| *t)
                 .unwrap_or(rs.len() as u64);
-            json!({"total": total, "results": rs})
+            let mut v = json!({"total": total, "results": rs});
+            if let Some((_, n)) = f.pages.iter().find(|(m, _)| body.contains(m.as_str())) {
+                let page: u32 = b["after"]
+                    .as_str()
+                    .and_then(|a| a.parse().ok())
+                    .unwrap_or(0);
+                if page + 1 < *n {
+                    v["paging"] = json!({"next": {"after": (page + 1).to_string()}});
+                }
+            }
+            v
         }
         p if p.starts_with("/crm/v4/associations/") => {
             if f.fail_links
@@ -329,6 +341,74 @@ async fn flow_enabledが無ければhubspotを1回も読まない() {
         assert!(!super::worker::enabled_from(v));
     }
     assert!(super::worker::enabled_from(Some(" 1 ")));
+}
+
+/// D198 の 6: 1 つで 15 回の検索が要る決まり (J11b) も、上限を超えて後に回し続けず、数時間のうちに必ず読む
+#[tokio::test]
+async fn 検索の多い決まりも後に回し続けず数時間のうちに読む() {
+    let cfg = config();
+    let (rules, _) = resolve(&cfg, &real_like());
+    let today = at(NOW).date_naive();
+    let (d, y) = cfg.holiday_set();
+    let cal = super::detect::BusinessCalendar::new(d, y);
+    let j11b = rules.iter().find(|r| r.rule.id == "J11b").expect("J11b");
+    let lo = plan(j11b, &real_like(), today, &cal, 90, false)
+        .expect("J11b の読み方")
+        .lo_ms
+        .to_string();
+    let marker = format!("\"{lo}\"");
+    let (client, st) = start_fake(Fake {
+        pages: vec![(marker.clone(), 15)],
+        ..Default::default()
+    })
+    .await;
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let flow = Arc::new(FlowState::new(true));
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    // 15 分おきに 8 時間ぶん回す (日をまたがない)
+    let start = at(NOW);
+    let mut reads = Vec::new();
+    let mut per_cycle = Vec::new();
+    for i in 0..32 {
+        let before = st.lock().unwrap().requests.len();
+        let t = start + chrono::Duration::minutes(15 * i);
+        let s = flow.run_cycle(&client, Some(&audit), t, "1234").await;
+        per_cycle.push(s.searches - s.range_searches);
+        let first_pages = (st.lock().unwrap().requests[before..].iter())
+            .filter(|(_, p, b)| {
+                p.ends_with("/search") && b.contains(&marker) && !b.contains("\"after\"")
+            })
+            .count();
+        if first_pages > 0 {
+            reads.push(i);
+        }
+        let r = flow.response(t, |_| true);
+        assert!(
+            !r.problems
+                .iter()
+                .any(|p| p.contains(super::worker::STALE_NOTE)),
+            "{i}: {:?}",
+            r.problems
+        );
+    }
+    // 1 周目のほかにも読み、読む間が 3 時間 (12 周) を超えない
+    assert!(reads.len() >= 3, "{reads:?} / {per_cycle:?}");
+    let gaps: Vec<i64> = reads.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.iter().all(|g| *g <= 12), "{reads:?}");
+    assert!(32 - reads.last().copied().unwrap_or(0) <= 12, "{reads:?}");
+    // 上限を超えるのは、上限を超えて読む 1 つの分まで
+    use super::worker::CYCLE_SEARCH_BUDGET;
+    assert!(
+        per_cycle
+            .iter()
+            .skip(1)
+            .all(|n| *n <= CYCLE_SEARCH_BUDGET + 15),
+        "{per_cycle:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2814,12 +2894,14 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     )
     .await;
     assert_eq!(v["error"], "audit_unavailable", "{v}");
-    // 検索の条件が多すぎる → 400 (担当を名指しする分も数える)
+    // 検索の条件が多すぎる → 400 (担当を名指しする分も数える。日付の窓は BETWEEN 1 つにまとめても 7 個になるよう 2 つ足す)
     let mut cfg = FlowConfig::default_rules();
     let j04 = cfg.rules.iter_mut().find(|r| r.id == "J04").unwrap();
-    j04.conditions.push(super::rules::Condition::NotEmpty {
-        property: "dealname".into(),
-    });
+    for property in ["dealname", "amount"] {
+        j04.conditions.push(super::rules::Condition::NotEmpty {
+            property: property.into(),
+        });
+    }
     let (s, v) = call(
         &app,
         "PUT",

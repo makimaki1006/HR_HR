@@ -2047,15 +2047,29 @@ async fn lost(c: &mut Chain) {
         &[("risuto_kadennbi", "2027-07-27")],
     );
     c.step("架電した", "2027-07-27T10:00", &[]).await;
-    // 失注から 181 日を過ぎても架電していなければ、J11 の範囲の外なので事業部長に件数で出す (D198)
+    // 失注に入って 90 日目以降に架電した取引は J11 で済んでいるので、181 日を過ぎても J11b に数えない
     c.step(
-        "失注から 181 日、また架電していない",
+        "失注から 181 日、90 日目以降に架電した",
         "2027-10-25T11:00",
+        &[],
+    )
+    .await;
+    // 90 日目より前にしか架電していない取引は、J11 の範囲の外なので事業部長に件数で出す (D198)
+    c.deal(
+        "1008",
+        "2027-04-27T10:00",
+        "62583420",
+        "1422059151",
+        &[("risuto_kadennbi", "2027-05-10")],
+    );
+    c.step(
+        "失注から 181 日、90 日目より前にしか架電していない",
+        "2027-10-25T12:00",
         &[("J11b", "head", "2027-11-01")],
     )
     .await;
     c.set(
-        FS_DEAL,
+        "1008",
         "2027-10-26T09:00",
         &[("risuto_kadennbi", "2027-10-26")],
     );
@@ -2106,6 +2120,48 @@ async fn recall_due(c: &mut Chain) {
     c.set(BPO_DEAL, "2027-04-14T11:00", &[("bpo_13", "2027-04-20")]);
     c.step("次回架電日を入れた次の日", "2027-04-15T10:00", &[])
         .await;
+}
+
+/// 分かれ道: J04c は架電禁止先の印の取引を数えない。担当が空の取引は、再架電日が来たものだけ事業部長の行に数える
+/// (再架電日が空・先の日は数えない。始まりを作成日に差し替えるのは J04 だけ)
+async fn recall_excluded(c: &mut Chain) {
+    let t = "2027-04-05T10:00";
+    let mark = ("forbidden_destination_of_call", "true");
+    let came = ("risuto_saikadennbi", "2027-04-05");
+    c.deal(
+        FS_DEAL,
+        t,
+        "default",
+        "qualifiedtobuy",
+        &[("hubspot_owner_id", "101"), came, mark],
+    );
+    c.deal(BPO_DEAL, t, "default", "qualifiedtobuy", &[]);
+    c.deal(
+        "1006",
+        t,
+        "default",
+        "qualifiedtobuy",
+        &[("risuto_saikadennbi", "2027-05-10")],
+    );
+    c.step(
+        "印の取引と、担当が空で再架電日が空・先の日",
+        "2027-04-06T10:00",
+        &[],
+    )
+    .await;
+    c.deal(
+        "1007",
+        "2027-04-06T11:00",
+        "default",
+        "qualifiedtobuy",
+        &[came],
+    );
+    c.step(
+        "担当が空で、再架電日が来た",
+        "2027-04-07T10:00",
+        &[("J04c", "head", "2027-04-06")],
+    )
+    .await;
 }
 
 /// 分かれ道: 継続済で次の契約が無いまま 91 日 (J24d。D198)。J24c の範囲を過ぎた分は業務管理部に件数で出す
@@ -3430,7 +3486,7 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
             }
         };
     }
-    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y) = futures::join!(
+    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z) = futures::join!(
         main(true),
         main(false),
         branch!("未実施", not_held),
@@ -3456,9 +3512,10 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
         branch!("リクロジエージェント", agent),
         branch!("再架電日と次回架電日", recall_due),
         branch!("古い継続済", old_renewal),
+        branch!("再架電日の数えない取引", recall_excluded),
     );
     for c in [
-        a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y,
+        a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z,
     ] {
         c.end(&mut seen, &mut made, &mut errors);
     }
