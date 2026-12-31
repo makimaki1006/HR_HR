@@ -87,6 +87,7 @@ fn card(deal_id: &str, upcoming: Vec<Upcoming>) -> DealCard {
             link: Some("https://example.invalid/目印クリンク/call".into()),
         }],
         unsummarized_count: 1,
+        indeed: None,
     }
 }
 

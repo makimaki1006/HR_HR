@@ -24,6 +24,7 @@ pub mod drafts;
 pub mod external;
 pub mod feeds;
 pub mod heartbeat;
+pub mod indeed;
 pub mod list_intake;
 pub mod maekaku;
 pub mod members;
@@ -147,6 +148,7 @@ pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     drafts::export_ts(cfg);
     watch::WatchResponse::export_all(cfg).expect("WatchResponse");
     deal_records::FlowDealRecords::export_all(cfg).expect("FlowDealRecords");
+    indeed::export_ts(cfg);
 }
 
 #[cfg(test)]

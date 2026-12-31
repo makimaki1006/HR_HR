@@ -222,6 +222,8 @@ pub(crate) struct DealCard {
     pub(crate) unsummarized_calls: Vec<CallRef>,
     /// 要約の無い電話の本数（並べなかった分も含む）。
     pub(crate) unsummarized_count: usize,
+    /// 人が入れた Indeed の一覧の要約（下調べと同じ記録。D151）。入っていない・止まっていれば None。
+    pub(crate) indeed: Option<crate::flow::indeed::IndeedSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
@@ -1928,6 +1930,7 @@ pub(crate) fn card(
         applicant_mails,
         unsummarized_calls,
         unsummarized_count,
+        indeed: None,
     }
 }
 
@@ -2847,6 +2850,7 @@ pub(crate) fn sample_card(id: &str) -> DealCard {
         applicant_mails: 0,
         unsummarized_calls: vec![],
         unsummarized_count: 0,
+        indeed: None,
     }
 }
 
@@ -3050,7 +3054,45 @@ async fn answer(
         .await
         .map_err(|_| ToolError::Cannot("取引の記録を組み立てられませんでした".into()))?;
     answer.owners = choices;
+    attach_indeed(service, &snapshot, &mut answer.cards).await;
     Ok(answer)
+}
+
+/// D151: 人が入れた Indeed の一覧の要約をカードに添える (下調べと同じ記録。スイッチが止まっていれば読まない)。
+/// 読めなければ添えない (カードは今までどおり)。
+async fn attach_indeed(
+    service: &JobReadService,
+    snapshot: &owner_todo::Snapshot,
+    cards: &mut [DealCard],
+) {
+    if crate::flow::indeed::SWITCH.mode() != crate::flow::drafts::switch::FlowSwitchMode::Button {
+        return;
+    }
+    let Some(audit) = service.audit.as_ref() else {
+        return;
+    };
+    let deals: Vec<(String, Vec<String>)> = cards
+        .iter()
+        .map(|card| {
+            let companies = snapshot
+                .companies
+                .get(&card.deal_id)
+                .map(|c| c.0.clone())
+                .filter(|c| !c.is_empty())
+                .into_iter()
+                .collect();
+            (card.deal_id.clone(), companies)
+        })
+        .collect();
+    let Ok(mut found) = crate::flow::indeed::for_deals(audit, &deals).await else {
+        tracing::warn!("mtg reminder: Indeed の一覧を読めませんでした (カードには添えません)");
+        return;
+    };
+    for card in cards.iter_mut() {
+        card.indeed = found
+            .remove(&card.deal_id)
+            .and_then(|sets| crate::flow::indeed::summary(&sets));
+    }
 }
 
 /// 夜の更新と同じ結び付けの道具。取引は納品管理の全取引、案内メールの会議番号は `CS_メール履歴`、

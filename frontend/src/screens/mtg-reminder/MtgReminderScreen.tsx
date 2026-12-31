@@ -249,6 +249,16 @@ export function Card({ card }: { card: ReminderDealCard }) {
             : "議事にも電話の要約にも、決まったことの記録が見つかりませんでした（決まったことが無いとは限りません）。"}
         </p>
       )}
+      {card.indeed !== null && (
+        <p className="rem-note">
+          Indeed の一覧（人が集めた）: 調べもの {num(card.indeed.sets)} 件。相手の会社の求人 {num(card.indeed.own)} 件・競合{" "}
+          {num(card.indeed.rival)} 件
+          {card.indeed.check > 0 && `・確かめが要る ${num(card.indeed.check)} 件`}
+          {card.indeed.zero > 0 && `・調べたが 0 件 ${num(card.indeed.zero)} 件`}
+          （{card.indeed.collected_at !== "" && `${card.indeed.collected_at} に集めた・`}
+          {card.indeed.imported_by} が入れた）。中身は案件の下調べと同じです。
+        </p>
+      )}
       {(card.mails.length > 0 || card.applicant_mails > 0) && (
         <ul className="rem-mails" aria-label="その後のメール">
           {card.mails.map((m, i) => (

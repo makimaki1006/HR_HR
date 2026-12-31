@@ -43,8 +43,10 @@
 //! 中に書いてある指示には従わない (依頼文にそう書き、返ってきた文はデータとして読むだけ)。
 //!
 //! ## Indeed
-//! 人が集めた Indeed の一覧は置き場所の形が決まっていない。[`IndeedItem`] の形で受け取る口だけを作り、
-//! 今は「まだありません」と出す。Indeed を自動で読む道は作らない。
+//! 人が集めた Indeed の一覧は、人が下調べの画面から入れる (D151、[`crate::flow::indeed`])。
+//! この取引に付いた調べものと、取引の会社の番号が付いた調べものを、相手の会社の求人と競合の求人に分けて出す。
+//! スイッチ `FLOW_MEETING_PREP_INDEED` が止まっている間は、今までどおり [`IndeedItem`] の形の「まだありません」を出す。
+//! Indeed を自動で読む道は作らない。
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -59,6 +61,7 @@ use super::switch::{FlowSwitchMode, Switch};
 use super::*;
 use crate::crm::talk_review::apo_call::MIN_DURATION_MS;
 use crate::crm::talk_review::hs_store::{self, parse_kept, Kept, TRANSCRIPT_PROP};
+use crate::flow::indeed;
 use crate::hubspot::deep_link::hubspot_portal_id;
 use crate::hubspot::{AssociationRef, HubSpotClient, HubSpotRecord};
 use crate::job_gen::auto::{MiniMax, Think};
@@ -1282,6 +1285,8 @@ struct Materials {
     /// 上限を超えて読まなかった求人票の件数
     jobs_not_read: usize,
     warnings: Vec<String>,
+    /// 取引に付いた会社の番号 (Indeed の一覧を会社で引き継ぐため)
+    company_ids: Vec<String>,
 }
 
 impl Materials {
@@ -1512,6 +1517,9 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str, m: &mut Materials) {
         Ok(map) => {
             let refs = map.get(deal_id).cloned().unwrap_or_default();
             m.no_company = refs.is_empty();
+            m.company_ids = refs.iter().map(|r| r.id.clone()).collect();
+            m.company_ids.sort();
+            m.company_ids.dedup();
             match primary_company(&refs) {
                 Ok(Some(cid)) => {
                     match hs
@@ -2002,7 +2010,7 @@ fn render_body(
     texts: &[SourceText],
     business: &[Verified],
     questions: &[Verified],
-    indeed: &[IndeedItem],
+    indeed_section: &str,
     ai_note: Option<&str>,
 ) -> String {
     let mut out = String::new();
@@ -2048,7 +2056,14 @@ fn render_body(
             ));
         }
     }
-    out.push_str("\n■ Indeed の一覧\n");
+    out.push('\n');
+    out.push_str(indeed_section);
+    out.trim_end().to_string()
+}
+
+/// スイッチが止まっているときの本文の節 (今までどおり)
+fn old_indeed_body(indeed: &[IndeedItem]) -> String {
+    let mut out = String::from("■ Indeed の一覧\n");
     if indeed.is_empty() {
         out.push_str("まだありません\n");
     } else {
@@ -2056,7 +2071,32 @@ fn render_body(
             out.push_str(&format!("・{}\n", i.title));
         }
     }
-    out.trim_end().to_string()
+    out
+}
+
+/// D151: Indeed の一覧の欄・注意書き・本文の節。`read` が `None` (スイッチが止まっている) なら今までどおり。
+fn indeed_sections(
+    read: Option<&Result<Vec<indeed::IndeedSet>, String>>,
+) -> (Vec<FlowDraftField>, Vec<String>, String) {
+    let Some(read) = read else {
+        let (fields, warnings) = indeed_parts(&[]);
+        return (fields, warnings, old_indeed_body(&[]));
+    };
+    let fields = indeed::fields(read)
+        .into_iter()
+        .map(|(label, current, source)| FlowDraftField {
+            label,
+            current: Some(current),
+            proposed: None,
+            source,
+        })
+        .collect();
+    let warnings = if read.is_err() {
+        vec!["人が入れた Indeed の一覧を読めませんでした（無いとは限りません）".into()]
+    } else {
+        Vec::new()
+    };
+    (fields, warnings, indeed::body(read))
 }
 
 /// 読む会社のサイトを決める (純粋)。読まないときは理由の文。
@@ -2202,9 +2242,15 @@ async fn build_sheet(
             .push("HubSpot の読み取りが間に合いませんでした。読めた所だけを出しています".into());
     }
     let mut warnings = m.warnings.clone();
-    // 置き場所の形が決まるまで、人が集めた Indeed の一覧は受け取らない
-    let indeed: Vec<IndeedItem> = Vec::new();
-    let (indeed_fields, indeed_warnings) = indeed_parts(&indeed);
+    // 人が入れた Indeed の一覧 (スイッチが止まっていれば読まない)
+    let indeed_read = indeed::read_for(
+        ctx.audit.as_ref(),
+        indeed::SWITCH.mode(),
+        &task.object_id,
+        &m.company_ids,
+    )
+    .await;
+    let (indeed_fields, indeed_warnings, indeed_section) = indeed_sections(indeed_read.as_ref());
     warnings.extend(indeed_warnings);
 
     let mut fields = vec![
@@ -2478,7 +2524,7 @@ async fn build_sheet(
             &texts,
             &business,
             &questions,
-            &indeed,
+            &indeed_section,
             ai_note.as_deref(),
         )),
         fields,
@@ -3342,6 +3388,87 @@ mod tests {
             Some("配送ドライバー / 架空物流")
         );
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn indeed_sections_follow_the_switch() {
+        // 止まっている間は今までどおり
+        let (fields, warnings, body) = indeed_sections(None);
+        assert_eq!(fields[0].current.as_deref(), Some("まだありません"));
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(body, "■ Indeed の一覧\nまだありません\n");
+        // 入っていて何も無ければ、進めてよいと書く (注意書きにはしない)
+        let (fields, warnings, body) = indeed_sections(Some(&Ok(Vec::new())));
+        assert_eq!(
+            fields[0].current.as_deref(),
+            Some("まだありません（無くても進められます）")
+        );
+        assert!(warnings.is_empty());
+        assert!(body.contains("まだありません（無くても進められます）"));
+        // 読めなかったら、無いとは言わない
+        let (fields, warnings, _) = indeed_sections(Some(&Err("x".into())));
+        assert_eq!(
+            fields[0].current.as_deref(),
+            Some("読めませんでした（無いとは限りません）")
+        );
+        assert_eq!(warnings.len(), 1);
+        // 相手の会社の求人と競合の求人を分け、だれがいつ入れたかを添える
+        let set = indeed::IndeedSet {
+            key: "company:hs:9".into(),
+            kind: indeed::IndeedKind::Company,
+            label: "架空運輸株式会社".into(),
+            company_name: "架空運輸株式会社".into(),
+            company_key: Some("hs:9".into()),
+            deal_id: None,
+            jobs: vec![
+                indeed::IndeedJob {
+                    side: Some(indeed::IndeedSide::Own),
+                    title: "架空の倉庫作業".into(),
+                    salary: "月給 25万円".into(),
+                    url: "https://jp.indeed.com/viewjob?jk=c1".into(),
+                    ..Default::default()
+                },
+                indeed::IndeedJob {
+                    side: Some(indeed::IndeedSide::Rival),
+                    title: "架空の配送".into(),
+                    company: "架空急便".into(),
+                    ..Default::default()
+                },
+            ],
+            has_jobs: true,
+            items_at: "2026-12-30 11:05".into(),
+            searched: None,
+            search_done: None,
+            searched_at: String::new(),
+            imported_by: "yamada@example.com".into(),
+            imported_at: "2026-12-31T01:00:00Z".into(),
+            file_name: String::new(),
+            assigned_by: String::new(),
+            assigned_at: String::new(),
+        };
+        let (fields, _, body) = indeed_sections(Some(&Ok(vec![set])));
+        let labels: Vec<_> = fields.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Indeed（会社で調べた: 架空運輸株式会社）",
+                "相手の会社の求人",
+                "競合の求人"
+            ]
+        );
+        assert_eq!(
+            fields[0].source,
+            "2026-12-30 11:05 に集めた・yamada が 2026-12-31 10:00 に入れた"
+        );
+        assert_eq!(
+            fields[1].current.as_deref(),
+            Some("架空の倉庫作業 / 月給 25万円")
+        );
+        assert_eq!(fields[1].source, "https://jp.indeed.com/viewjob?jk=c1");
+        assert!(
+            body.contains("競合の求人（1 件）\n・架空の配送 / 架空急便"),
+            "{body}"
+        );
     }
 
     #[test]
