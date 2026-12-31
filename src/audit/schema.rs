@@ -214,11 +214,16 @@ const TABLE_DDL: &[&str] = &[
     )"#,
     // D151: 人が集めた Indeed の求人の一覧。調べもの 1 つに 1 行。求人は名前・勤務地・給与・URL だけを持つ (1 年で消す)
     r#"CREATE TABLE IF NOT EXISTS flow_indeed_sets (
-        set_key TEXT PRIMARY KEY, kind TEXT NOT NULL, label TEXT NOT NULL, company_name TEXT NOT NULL,
+        set_key TEXT PRIMARY KEY, base_key TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, company_name TEXT NOT NULL,
         company_key TEXT, deal_id TEXT, items TEXT, items_at TEXT NOT NULL,
         searched INTEGER, search_done INTEGER, searched_at TEXT NOT NULL,
         imported_by TEXT NOT NULL, imported_at TEXT NOT NULL, file_name TEXT NOT NULL,
         assigned_by TEXT NOT NULL, assigned_at TEXT NOT NULL
+    )"#,
+    // D151: 会社の番号で出る Indeed の調べものを、この取引には出さない印 (入れ直しても戻らない)
+    r#"CREATE TABLE IF NOT EXISTS flow_indeed_hidden (
+        deal_id TEXT NOT NULL, set_key TEXT NOT NULL, hidden_by TEXT NOT NULL, hidden_at TEXT NOT NULL,
+        PRIMARY KEY (deal_id, set_key)
     )"#,
     // 土台の止まりの見張り (2-14): GAS の心拍の最後の時刻。1 名前 1 行で、書くのは 6 時間おきまで
     r#"CREATE TABLE IF NOT EXISTS flow_heartbeats (name TEXT PRIMARY KEY, at TEXT NOT NULL)"#,
@@ -291,6 +296,7 @@ const INDEX_DDL: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_deal_talk_shares_met_at ON deal_talk_shares (met_at)",
     "CREATE INDEX IF NOT EXISTS idx_flow_indeed_sets_deal ON flow_indeed_sets(deal_id)",
     "CREATE INDEX IF NOT EXISTS idx_flow_indeed_sets_company ON flow_indeed_sets(company_key)",
+    "CREATE INDEX IF NOT EXISTS idx_flow_indeed_sets_base ON flow_indeed_sets(base_key)",
     // 案件の記録の「直した人と前の値」。流れの記録の行だけの索引なので、ほかの操作の記録の書き込みは増えない
     "CREATE INDEX IF NOT EXISTS idx_activity_flow_record ON activity_logs(target_id, at) WHERE event_type = 'flow_record'",
     "CREATE INDEX IF NOT EXISTS idx_flow_actions_task ON flow_actions(task_key)",

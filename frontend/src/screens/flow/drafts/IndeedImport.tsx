@@ -32,7 +32,8 @@ function who(email: string): string {
 
 /** 区分ごとの件数・0 件・一覧がまだ。 */
 export function setSummary(s: FlowIndeedSet): string {
-  if (s.has_jobs ? s.jobs.length === 0 : s.searched === 0) return "調べたが 0 件";
+  const partway = s.search_done === false ? "（検索は途中）" : "";
+  if (s.has_jobs ? s.jobs.length === 0 : s.searched === 0) return `調べたが 0 件${partway}`;
   if (!s.has_jobs) {
     return s.searched === null
       ? "求人の一覧はまだ入っていません"
@@ -43,11 +44,23 @@ export function setSummary(s: FlowIndeedSet): string {
     ["rival", "競合"],
     ["check", "確かめが要る"],
   ];
-  return sides
+  const parts = sides
     .map(([side, label]) => [label, s.jobs.filter((j) => j.side === side).length] as const)
     .filter(([, n]) => n > 0)
-    .map(([label, n]) => `${label} ${String(n)} 件`)
-    .join("・");
+    .map(([label, n]) => `${label} ${String(n)} 件`);
+  if (s.search_done === false) parts.push("検索は途中");
+  if (s.searched === 0 && s.searched_at > s.items_at) parts.push(`${s.searched_at} に調べ直して 0 件`);
+  return parts.join("・");
+}
+
+/** ファイルの文字を読む。UTF-8 で読めなければ、Excel で保存し直した CSV（Shift_JIS）として読む。 */
+export async function readCsvFile(file: Blob): Promise<string> {
+  const bytes = await file.arrayBuffer();
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return new TextDecoder("shift_jis").decode(bytes);
+  }
 }
 
 function setName(s: FlowIndeedSet): string {
@@ -69,9 +82,23 @@ function importText(r: FlowIndeedImportResponse): string {
   if (r.attached > 0) parts.push(`この取引に付いたもの ${n(r.attached)} 件`);
   if (r.other_company > 0) parts.push(`ほかの会社の取引に出るもの ${n(r.other_company)} 件`);
   if (r.pending > 0) parts.push(`会社を決められず、下の一覧から選ぶもの ${n(r.pending)} 件`);
+  if (r.unchanged > 0) parts.push(`前と同じ中身で、もう入っていたもの ${n(r.unchanged)} 件`);
   if (r.skipped > 0) parts.push(`中身が無く飛ばした行 ${n(r.skipped)} 行`);
   if (r.jobs_cut > 0) parts.push(`多すぎて持たなかった求人 ${n(r.jobs_cut)} 件`);
   return `${parts.join("。")}。`;
+}
+
+/** 外すボタンの名前（調べものの付き方で、外したあとが違う）。 */
+function removeLabel(s: FlowIndeedSet): string {
+  if (s.kind === "table") return "消す";
+  return s.company_key === null ? "この取引から外す（一覧に戻す）" : "この取引に出さない";
+}
+
+function removedText(s: FlowIndeedSet): string {
+  if (s.kind === "table") return "貼り付けた表を消しました。";
+  return s.company_key === null
+    ? "この取引から外し、会社を決められなかった調べものの一覧に戻しました。"
+    : "この取引には出さないようにしました。入れ直しても戻りません。";
 }
 
 export function IndeedPanel({ dealId, onChanged }: { dealId: string; onChanged?: () => Promise<void> }) {
@@ -118,12 +145,13 @@ export function IndeedPanel({ dealId, onChanged }: { dealId: string; onChanged?:
       setPaste("");
       await after();
     } else {
+      // 1 回でまとめて書くので、失敗したときは何も入っていない
       setMessage(errorText(res.error, "入れられませんでした。何も変わっていません。"));
     }
     setBusy(false);
   }
 
-  async function change(path: "assign" | "detach", setKey: string, done: string) {
+  async function change(path: "assign" | "detach" | "restore", setKey: string, done: string) {
     setBusy(true);
     setMessage("");
     const res = await apiPost<unknown>(`${base}/${path}`, { set_key: setKey });
@@ -153,7 +181,7 @@ export function IndeedPanel({ dealId, onChanged }: { dealId: string; onChanged?:
             const file = event.target.files?.[0];
             event.target.value = "";
             if (file === undefined) return;
-            void file.text().then((text) => send(text, file.name));
+            void readCsvFile(file).then((text) => send(text, file.name));
           }}
         />
       </label>
@@ -189,25 +217,43 @@ export function IndeedPanel({ dealId, onChanged }: { dealId: string; onChanged?:
           {data.sets.map((s) => (
             <li key={s.key}>
               {setName(s)} {setSummary(s)}（{provenance(s)}）
-              {s.company_key === null && s.deal_id === dealId && (
+              <button
+                type="button"
+                className="jc-button"
+                disabled={busy}
+                onClick={() => {
+                  void change("detach", s.key, removedText(s));
+                }}
+              >
+                {removeLabel(s)}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {data.hidden.length > 0 && (
+        <details>
+          <summary>この取引に出さないことにした調べもの {String(data.hidden.length)} 件</summary>
+          <p>会社の番号で出ていたものです。入れ直しても戻りません。</p>
+          <ul>
+            {data.hidden.map((s) => (
+              <li key={s.key}>
+                {setName(s)} {setSummary(s)}（{provenance(s)}）
                 <button
                   type="button"
                   className="jc-button"
                   disabled={busy}
                   onClick={() => {
-                    void change(
-                      "detach",
-                      s.key,
-                      s.kind === "table" ? "貼り付けた表を消しました。" : "この取引から外しました。",
-                    );
+                    void change("restore", s.key, "この取引にまた出すようにしました。");
                   }}
                 >
-                  {s.kind === "table" ? "消す" : "この取引から外す"}
+                  また出す
                 </button>
-              )}
-            </li>
-          ))}
-        </ul>
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
 
       {data.pending.length > 0 && (
@@ -218,6 +264,11 @@ export function IndeedPanel({ dealId, onChanged }: { dealId: string; onChanged?:
             {data.pending.map((s) => (
               <li key={s.key}>
                 {setName(s)} {setSummary(s)}（{provenance(s)}）
+                {s.same_base_deals.length > 0 && (
+                  <span className="flow-off">
+                    同じ名前・同じ条件の調べものが、ほかの取引（{String(s.same_base_deals.length)} 件）に付いています。別の会社のことがあります。中身を確かめてから付けてください。
+                  </span>
+                )}
                 <button
                   type="button"
                   className="jc-button"

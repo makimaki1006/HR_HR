@@ -3,10 +3,13 @@
 //!
 //! - `GET /api/flow/indeed/{deal_id}`: この取引に出る調べものと、人が選ぶ一覧
 //! - `POST /api/flow/indeed/{deal_id}/import`: CSV のファイルか表の貼り付け (`{ text, file_name }`)
-//! - `POST /api/flow/indeed/{deal_id}/assign`・`/detach`: 人が選ぶ一覧の調べものを付ける・外す (`{ set_key }`)
+//! - `POST /api/flow/indeed/{deal_id}/assign`: 人が選ぶ一覧の調べものを、この取引に付ける (`{ set_key }`)
+//! - `POST /api/flow/indeed/{deal_id}/detach`: この取引から外す (人が付けたものは一覧に戻し、貼り付けた表は消し、
+//!   会社の番号で出ているものは「この取引に出さない」印を残す。入れ直しても戻らない)
+//! - `POST /api/flow/indeed/{deal_id}/restore`: 外した印を消して、また出す
 //!
-//! スイッチ `FLOW_MEETING_PREP_INDEED` が `button` でなければ、GET は `enabled: false` だけを返し、
-//! ほかは 403 で断る (HubSpot も監査 DB も読まない)。HubSpot には書かない。
+//! スイッチ `FLOW_MEETING_PREP_INDEED` が `button` でなければ、GET は `enabled: false` と空だけを返し
+//! (画面の欄を隠すため)、書く口は 403 で断る。どちらも HubSpot も監査 DB も読まない。HubSpot には書かない。
 
 use super::*;
 use crate::flow::indeed::{self, AssignOutcome, Importer, IndeedDealResponse};
@@ -17,6 +20,7 @@ pub(super) fn router() -> Router<Arc<AppState>> {
         .route("/api/flow/indeed/{deal_id}/import", routing::post(import))
         .route("/api/flow/indeed/{deal_id}/assign", routing::post(assign))
         .route("/api/flow/indeed/{deal_id}/detach", routing::post(detach))
+        .route("/api/flow/indeed/{deal_id}/restore", routing::post(restore))
 }
 
 fn enabled() -> bool {
@@ -136,13 +140,14 @@ async fn get_indeed(
         Err(r) => return r,
     };
     let (sets, pending) = tokio::join!(
-        indeed::for_deal(&audit, &deal_id, &ids),
+        indeed::for_deal_with_hidden(&audit, &deal_id, &ids),
         indeed::pending(&audit)
     );
     match (sets, pending) {
-        (Ok(sets), Ok(pending)) => ok(IndeedDealResponse {
+        (Ok((sets, hidden)), Ok(pending)) => ok(IndeedDealResponse {
             enabled: true,
             sets,
+            hidden,
             pending,
         }),
         _ => unavailable(),
@@ -222,10 +227,18 @@ async fn import(
             ok(res)
         }
         Err(e) => {
-            tracing::warn!("flow: Indeed の一覧を置けませんでした: {e}");
+            // 1 つの文で書くので、失敗したときは何も入っていない
+            tracing::warn!("flow: Indeed の一覧を置けませんでした: {}", e.0);
             unavailable()
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Assign,
+    Detach,
+    Restore,
 }
 
 async fn change(
@@ -234,7 +247,7 @@ async fn change(
     session: Session,
     deal_id: String,
     request: axum::extract::Request,
-    attach: bool,
+    op: Op,
 ) -> Response {
     if let Err(r) = csrf(&request) {
         return r;
@@ -260,16 +273,17 @@ async fn change(
         return unavailable();
     };
     let who = importer(&session, &v).await;
-    let done = if attach {
-        indeed::assign(&audit, &body.set_key, &deal_id, &who).await
-    } else {
-        // 人が選んで付けたものは一覧に戻し、貼り付けた表は消す
-        match indeed::detach(&audit, &body.set_key, &deal_id, &who).await {
-            Ok(AssignOutcome::Gone) => {
-                indeed::remove_table(&audit, &body.set_key, &deal_id, &who).await
-            }
-            r => r,
+    let done = match op {
+        Op::Assign => indeed::assign(&audit, &body.set_key, &deal_id, &who).await,
+        Op::Detach => {
+            // 会社の番号で出ているかを確かめるため、取引の会社を読む
+            let (ids, _) = match deal_companies(&state, &deal_id, false).await {
+                Ok(c) => c,
+                Err(r) => return r,
+            };
+            indeed::remove_from_deal(&audit, &body.set_key, &deal_id, &ids, &who).await
         }
+        Op::Restore => indeed::restore(&audit, &body.set_key, &deal_id, &who).await,
     };
     match done {
         Ok(AssignOutcome::Done) => {
@@ -279,10 +293,10 @@ async fn change(
         Ok(AssignOutcome::Gone) => err(
             StatusCode::CONFLICT,
             "indeed_changed",
-            if attach {
-                "この調べものは、もうほかの取引に付いています。開き直してください。何も変わっていません"
-            } else {
-                "この調べものは外せません（会社の番号で付いているか、もう外れています）。何も変わっていません"
+            match op {
+                Op::Assign => "この調べものは、もうほかの取引に付いています。開き直してください。何も変わっていません",
+                Op::Detach => "この調べものは、もうこの取引に出ていません。開き直してください。何も変わっていません",
+                Op::Restore => "この調べものは、もう戻っています。開き直してください。何も変わっていません",
             },
         ),
         Err(e) => {
@@ -299,7 +313,7 @@ async fn assign(
     Path(deal_id): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
-    change(state, ctx, session, deal_id, request, true).await
+    change(state, ctx, session, deal_id, request, Op::Assign).await
 }
 
 async fn detach(
@@ -309,5 +323,15 @@ async fn detach(
     Path(deal_id): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
-    change(state, ctx, session, deal_id, request, false).await
+    change(state, ctx, session, deal_id, request, Op::Detach).await
+}
+
+async fn restore(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Path(deal_id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    change(state, ctx, session, deal_id, request, Op::Restore).await
 }

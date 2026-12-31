@@ -8,4 +8,8 @@ export type FlowIndeedDealResponse = {
 /**
  * スイッチが入っているか (入っていなければ、ほかは空)
  */
-enabled: boolean, sets: Array<FlowIndeedSet>, pending: Array<FlowIndeedSet>, };
+enabled: boolean, sets: Array<FlowIndeedSet>, 
+/**
+ * この取引から外したもの (会社の番号で出るもの。戻せる)
+ */
+hidden: Array<FlowIndeedSet>, pending: Array<FlowIndeedSet>, };

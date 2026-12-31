@@ -245,8 +245,20 @@ fn who(email: &str) -> Importer {
     }
 }
 
+const MARKET: &str = "market:ドライバー|群馬県|高崎市";
+
+/// 人が選ぶ一覧の、もとの鍵が `base` のもの
+async fn waiting(audit: &crate::audit::AuditDb, base: &str) -> Vec<IndeedSet> {
+    pending(audit)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.base_key == base)
+        .collect()
+}
+
 #[tokio::test]
-async fn 会社の番号で取引に付き_成約の後の取引にも出る_名前だけは人が選ぶ() {
+async fn 会社の番号で出て_成約の後の取引にも出る_名前だけは人が選ぶ() {
     let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
     let parsed = parse(&listing_csv(), &[]).unwrap();
     let res = store(
@@ -260,14 +272,21 @@ async fn 会社の番号で取引に付き_成約の後の取引にも出る_名
     .await
     .expect("置ける");
     assert_eq!(
-        (res.sets, res.attached, res.other_company, res.pending),
-        (3, 1, 0, 2)
+        (
+            res.sets,
+            res.attached,
+            res.other_company,
+            res.pending,
+            res.unchanged
+        ),
+        (3, 1, 0, 2, 0)
     );
 
     let mine = for_deal(&audit, "100", &["9".into()]).await.unwrap();
     assert_eq!(mine.len(), 1);
     assert_eq!(mine[0].key, "company:hs:9");
-    assert_eq!(mine[0].deal_id.as_deref(), Some("100"));
+    // 会社の番号で出るものは、取引の番号を持たない (取引の会社を直せば出なくなる)
+    assert_eq!(mine[0].deal_id, None);
     assert_eq!(mine[0].count(IndeedSide::Own), 1);
     assert_eq!(mine[0].imported_by, "a@example.com");
     assert_eq!(mine[0].file_name, "indeed_一覧_20261230.csv");
@@ -277,45 +296,40 @@ async fn 会社の番号で取引に付き_成約の後の取引にも出る_名
         for_deal(&audit, "200", &["9".into()]).await.unwrap().len(),
         1
     );
-    assert!(for_deal(&audit, "300", &["8".into()])
+    assert!(for_deal(&audit, "100", &["8".into()])
         .await
         .unwrap()
         .is_empty());
 
     // 名前だけ・職種×地域は人が選ぶ一覧
-    let waiting = pending(&audit).await.unwrap();
-    let mut keys: Vec<_> = waiting.iter().map(|s| s.key.as_str()).collect();
-    keys.sort();
-    assert_eq!(
-        keys,
-        vec!["company:name:架空商事", "market:ドライバー|群馬県|高崎市"]
-    );
+    let market = waiting(&audit, MARKET).await;
+    assert_eq!(market.len(), 1);
+    assert_eq!(waiting(&audit, "company:name:架空商事").await.len(), 1);
 
     // 人が付ける。2 回目は付かない (もう付いている)
-    let market = "market:ドライバー|群馬県|高崎市";
+    let key = market[0].key.clone();
     assert_eq!(
-        assign(&audit, market, "100", &who("b@example.com"))
+        assign(&audit, &key, "100", &who("b@example.com"))
             .await
             .unwrap(),
         AssignOutcome::Done
     );
     assert_eq!(
-        assign(&audit, market, "300", &who("c@example.com"))
+        assign(&audit, &key, "300", &who("c@example.com"))
             .await
             .unwrap(),
         AssignOutcome::Gone
     );
-    let mine = for_deal(&audit, "100", &["9".into()]).await.unwrap();
-    assert_eq!(mine.len(), 2);
-    assert_eq!(pending(&audit).await.unwrap().len(), 1);
+    assert_eq!(
+        for_deal(&audit, "100", &["9".into()]).await.unwrap().len(),
+        2
+    );
+    assert!(waiting(&audit, MARKET).await.is_empty());
 
-    // 入れ直しても付けた取引は残り、一覧は新しく集めた方
-    let again = listing_csv()
-        .replace("架空の求人 p1b", "架空の求人 p1b（直した）")
-        .replace("2026-12-30 11:00:00", "2026-12-31 09:00:00");
-    store(
+    // 同じ中身を入れ直しても、付いたまま・書き直さない
+    let res = store(
         &audit,
-        parse(&again, &[]).unwrap(),
+        parse(&listing_csv(), &[]).unwrap(),
         "300",
         &[],
         "",
@@ -323,25 +337,241 @@ async fn 会社の番号で取引に付き_成約の後の取引にも出る_名
     )
     .await
     .unwrap();
+    assert_eq!((res.pending, res.unchanged, res.other_company), (0, 2, 1));
     let m = for_deal(&audit, "100", &[]).await.unwrap();
-    let m = m.iter().find(|s| s.key == market).expect("付いたまま");
-    assert!(m.jobs.iter().any(|j| j.title == "架空の求人 p1b（直した）"));
-    assert_eq!(m.imported_by, "d@example.com");
-
-    // 外すと人が選ぶ一覧に戻る。会社の番号で付いたものは外せない
     assert_eq!(
-        detach(&audit, market, "100", &who("b@example.com"))
+        m.iter().find(|s| s.key == key).unwrap().imported_by,
+        "a@example.com"
+    );
+
+    // 人が付けたものを外すと、人が選ぶ一覧に戻る
+    assert_eq!(
+        remove_from_deal(&audit, &key, "100", &[], &who("b@example.com"))
+            .await
+            .unwrap(),
+        AssignOutcome::Done
+    );
+    assert_eq!(waiting(&audit, MARKET).await.len(), 1);
+}
+
+/// 確認の 1: 同じ名前の別の会社の結果に、黙って入れ替わらない
+#[tokio::test]
+async fn 同じ名前の別の会社の結果は付いた分を書き換えず_別に人に見せる() {
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let name = "company:name:架空商事";
+    let a_co = format!(
+        "{LISTING_HEAD}\n{}",
+        listing_row(
+            "2026-12-30 11:06:00",
+            "会社",
+            "架空商事",
+            "同じ会社",
+            "A 社の事務",
+            "架空商事",
+            "a1",
+            name
+        )
+    );
+    let b_co = format!(
+        "{LISTING_HEAD}\n{}",
+        listing_row(
+            "2026-12-31 09:00:00",
+            "会社",
+            "架空商事",
+            "同じ会社",
+            "B 社の配送",
+            "架空商事",
+            "b1",
+            name
+        )
+    );
+    store(
+        &audit,
+        parse(&a_co, &[]).unwrap(),
+        "100",
+        &[],
+        "",
+        &who("a@example.com"),
+    )
+    .await
+    .unwrap();
+    let a_key = waiting(&audit, name).await[0].key.clone();
+    assign(&audit, &a_key, "100", &who("a@example.com"))
+        .await
+        .unwrap();
+
+    // 同じ名前の別の会社の分を、別の取引から入れる
+    let res = store(
+        &audit,
+        parse(&b_co, &[]).unwrap(),
+        "200",
+        &[],
+        "",
+        &who("b@example.com"),
+    )
+    .await
+    .unwrap();
+    assert_eq!((res.pending, res.unchanged), (1, 0));
+    // 取引 100 は A 社のまま
+    let on100 = for_deal(&audit, "100", &[]).await.unwrap();
+    assert_eq!(on100.len(), 1);
+    assert_eq!(on100[0].jobs[0].title, "A 社の事務");
+    // B 社の分は人が選ぶ一覧に出て、同じ名前の調べものが取引 100 に付いていることも添える
+    let b = waiting(&audit, name).await;
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].jobs[0].title, "B 社の配送");
+    assert_eq!(b[0].same_base_deals, vec!["100".to_string()]);
+    assert_ne!(b[0].key, a_key);
+}
+
+/// 確認の 1: 公式の検索も、日・目的・言葉・場所が同じ 2 社を 1 件に混ぜない
+#[tokio::test]
+async fn 公式の検索は同じ条件でも中身が違えば別のもの() {
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let head = "商談・MTGの日,目的,検索の言葉,検索の場所,順位,調べた会社との一致,勤務地が調べた市区町村か,求人名,会社名,勤務地,給与（詳細の本文から）,給与の確認,雇用形態,公開日,求人のURL,取得日時UTC";
+    let one = |title: &str| {
+        format!("{head}\n2027-01-08,商談の前,架空,群馬県,1,同じ会社,はい,{title},架空商事,群馬県,,,,,,2026-12-30T02:00:00Z\n")
+    };
+    store(
+        &audit,
+        parse(&one("A 社の求人"), &[]).unwrap(),
+        "100",
+        &[],
+        "",
+        &who("a@example.com"),
+    )
+    .await
+    .unwrap();
+    store(
+        &audit,
+        parse(&one("B 社の求人"), &[]).unwrap(),
+        "200",
+        &[],
+        "",
+        &who("b@example.com"),
+    )
+    .await
+    .unwrap();
+    let both = waiting(&audit, "official:2027-01-08|商談の前|架空|群馬県").await;
+    let mut titles: Vec<_> = both.iter().map(|s| s.jobs[0].title.clone()).collect();
+    titles.sort();
+    assert_eq!(titles, vec!["A 社の求人", "B 社の求人"]);
+}
+
+/// 確認の 2: 会社の番号で出た結果を、この取引から外せて、入れ直しても戻らない
+#[tokio::test]
+async fn 会社の番号で出た結果をこの取引から外せ_入れ直しても戻らない() {
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    store(
+        &audit,
+        parse(&listing_csv(), &[]).unwrap(),
+        "100",
+        &["9".into()],
+        "",
+        &who("a@example.com"),
+    )
+    .await
+    .unwrap();
+    let hs9 = "company:hs:9";
+    // 取引の会社に出ていないものは外せない
+    assert_eq!(
+        remove_from_deal(&audit, hs9, "100", &["8".into()], &who("b@example.com"))
+            .await
+            .unwrap(),
+        AssignOutcome::Gone
+    );
+    assert_eq!(
+        remove_from_deal(&audit, hs9, "100", &["9".into()], &who("b@example.com"))
+            .await
+            .unwrap(),
+        AssignOutcome::Done
+    );
+    let (shown, hidden) = for_deal_with_hidden(&audit, "100", &["9".into()])
+        .await
+        .unwrap();
+    assert!(shown.is_empty());
+    assert_eq!(hidden.len(), 1);
+    // 入れ直しても戻らない
+    let again = listing_csv().replace("2026-12-30 11:05:00", "2026-12-31 11:05:00");
+    store(
+        &audit,
+        parse(&again, &[]).unwrap(),
+        "100",
+        &["9".into()],
+        "",
+        &who("a@example.com"),
+    )
+    .await
+    .unwrap();
+    assert!(for_deal(&audit, "100", &["9".into()])
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(for_deals(&audit, &[("100".into(), vec!["9".into()])])
+        .await
+        .unwrap()["100"]
+        .is_empty());
+    // 同じ会社のほかの取引には出たまま
+    assert_eq!(
+        for_deal(&audit, "200", &["9".into()]).await.unwrap().len(),
+        1
+    );
+    // 戻せる
+    assert_eq!(
+        restore(&audit, hs9, "100", &who("b@example.com"))
             .await
             .unwrap(),
         AssignOutcome::Done
     );
     assert_eq!(
-        detach(&audit, "company:hs:9", "100", &who("b@example.com"))
+        for_deal(&audit, "100", &["9".into()]).await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        restore(&audit, hs9, "100", &who("b@example.com"))
             .await
             .unwrap(),
         AssignOutcome::Gone
     );
-    assert_eq!(pending(&audit).await.unwrap().len(), 2);
+}
+
+/// 確認の 3: 途中で失敗したら、何も入っていない (全部入るか、何も入らないか)
+#[tokio::test]
+async fn 途中で失敗したら何も入らない() {
+    let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    // 2 つ目の調べものを書くときに失敗させる
+    conn.lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER boom BEFORE INSERT ON flow_indeed_sets WHEN NEW.set_key = 'company:hs:9' \
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+    let err = store(
+        &audit,
+        parse(&listing_csv(), &[]).unwrap(),
+        "100",
+        &["9".into()],
+        "",
+        &who("a@example.com"),
+    )
+    .await;
+    assert!(err.is_err());
+    let n: i64 = conn
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM flow_indeed_sets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0, "途中までの分が入っている");
+}
+
+#[test]
+fn 調べものが多すぎる表は断る() {
+    let mut text = String::from(SEARCHES_HEAD);
+    for i in 0..=MAX_SETS {
+        text.push_str(&format!("\n2026-12-30 10:00:00,会社,架空{i},架空,群馬県,0,30,1,1,出なかった,終わった,company:hs:{i}"));
+    }
+    assert_eq!(parse(&text, &[]), Err(IndeedParseError::TooManySets));
 }
 
 #[tokio::test]
@@ -357,14 +587,10 @@ async fn 今日のmtgは取引をまとめて1回で読む() {
     )
     .await
     .unwrap();
-    assign(
-        &audit,
-        "market:ドライバー|群馬県|高崎市",
-        "300",
-        &who("a@example.com"),
-    )
-    .await
-    .unwrap();
+    let market = waiting(&audit, MARKET).await[0].key.clone();
+    assign(&audit, &market, "300", &who("a@example.com"))
+        .await
+        .unwrap();
     let got = for_deals(
         &audit,
         &[
@@ -380,7 +606,7 @@ async fn 今日のmtgは取引をまとめて1回で読む() {
     assert_eq!(keys("100"), vec!["company:hs:9"]);
     // 同じ会社の別の取引にも出る
     assert_eq!(keys("200"), vec!["company:hs:9"]);
-    assert_eq!(keys("300"), vec!["market:ドライバー|群馬県|高崎市"]);
+    assert_eq!(keys("300"), vec![market]);
     assert!(got["400"].is_empty());
     assert!(for_deals(&audit, &[]).await.unwrap().is_empty());
 }
@@ -439,6 +665,33 @@ async fn 検索ごとの0件と一覧は同じ調べものにまとまる() {
     assert!(text.contains("a が "), "{text}");
     let s = summary(&sets).unwrap();
     assert_eq!((s.sets, s.own, s.rival, s.zero), (2, 1, 1, 1));
+
+    // 一覧の後に調べ直して 0 件なら、そう添える
+    let later = format!("{SEARCHES_HEAD}\n2026-12-31 10:00:00,会社,架空運輸株式会社,架空運輸,群馬県,0,30,1,1,出なかった,終わった,company:hs:9\n");
+    store(
+        &audit,
+        parse(&later, &[]).unwrap(),
+        "100",
+        &["9".into()],
+        "",
+        &who("a@example.com"),
+    )
+    .await
+    .unwrap();
+    let sets = for_deal(&audit, "100", &["9".into()]).await.unwrap();
+    assert_eq!(
+        headline(&sets[0]),
+        "相手の会社の求人 1 件・競合の求人 1 件・2026-12-31 10:00 に調べ直して 0 件"
+    );
+}
+
+#[test]
+fn 跡の鍵は名前を伏せる() {
+    assert_eq!(log_key("company:hs:9"), "company:hs:9");
+    let k = log_key("company:name:架空商事#0011223344556677");
+    assert!(k.starts_with("company:(伏せた):"), "{k}");
+    assert!(!k.contains("架空商事"));
+    assert!(!log_key("official:2027-01-08|商談の前|架空運輸|群馬県").contains("架空運輸"));
 }
 
 #[test]

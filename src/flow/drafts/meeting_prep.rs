@@ -3415,6 +3415,7 @@ mod tests {
         // 相手の会社の求人と競合の求人を分け、だれがいつ入れたかを添える
         let set = indeed::IndeedSet {
             key: "company:hs:9".into(),
+            base_key: "company:hs:9".into(),
             kind: indeed::IndeedKind::Company,
             label: "架空運輸株式会社".into(),
             company_name: "架空運輸株式会社".into(),
@@ -3445,6 +3446,7 @@ mod tests {
             file_name: String::new(),
             assigned_by: String::new(),
             assigned_at: String::new(),
+            same_base_deals: Vec::new(),
         };
         let (fields, _, body) = indeed_sections(Some(&Ok(vec![set])));
         let labels: Vec<_> = fields.iter().map(|f| f.label.as_str()).collect();

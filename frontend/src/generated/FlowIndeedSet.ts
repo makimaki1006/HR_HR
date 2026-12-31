@@ -5,8 +5,20 @@ import type { FlowIndeedKind } from "./FlowIndeedKind";
 /**
  * 置いた調べもの 1 つ。
  */
-export type FlowIndeedSet = { key: string, kind: FlowIndeedKind, label: string, company_name: string, company_key: string | null, deal_id: string | null, 
+export type FlowIndeedSet = { key: string, 
+/**
+ * もとの調べものの鍵 (会社の番号の無い調べものは、中身ごとに別の 1 行にするので、`key` と違う)
+ */
+base_key: string, kind: FlowIndeedKind, label: string, company_name: string, company_key: string | null, 
+/**
+ * 人が付けた取引 (会社の番号の無い調べもの)・入れた取引 (貼り付けた表)。会社の番号で出るものは空
+ */
+deal_id: string | null, 
 /**
  * 求人の一覧 (まだ入っていなければ空で `has_jobs` が false)
  */
-jobs: Array<FlowIndeedJob>, has_jobs: boolean, items_at: string, searched: number | null, search_done: boolean | null, searched_at: string, imported_by: string, imported_at: string, file_name: string, assigned_by: string, assigned_at: string, };
+jobs: Array<FlowIndeedJob>, has_jobs: boolean, items_at: string, searched: number | null, search_done: boolean | null, searched_at: string, imported_by: string, imported_at: string, file_name: string, assigned_by: string, assigned_at: string, 
+/**
+ * 同じもとの鍵 (同じ名前など) の調べものが付いている取引 (人が選ぶ一覧だけ。別の会社のことがある)
+ */
+same_base_deals: Array<string>, };

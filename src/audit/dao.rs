@@ -552,6 +552,11 @@ pub fn purge_old_activity(audit: &AuditDb) -> Result<(), String> {
         "DELETE FROM flow_indeed_sets WHERE imported_at < ?1",
         &[&cutoff],
     )?;
+    // 消えた調べものの「この取引に出さない」印も消す
+    audit.turso().execute(
+        "DELETE FROM flow_indeed_hidden WHERE set_key NOT IN (SELECT set_key FROM flow_indeed_sets)",
+        &[],
+    )?;
     let marks_cutoff = (chrono::Utc::now()
         - chrono::Duration::days(crate::flow::worker::MARK_KEEP_DAYS))
     .to_rfc3339();
