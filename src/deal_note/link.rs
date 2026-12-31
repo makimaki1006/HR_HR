@@ -257,7 +257,7 @@ pub fn day_of(s: &str) -> Option<String> {
     chrono::NaiveDate::from_ymd_opt(y, m, d).map(|x| x.format("%Y-%m-%d").to_string())
 }
 
-/// 自由記述の時刻 (「11：00」「13時」「13時30分」「13時半」「午後1時30分」「1630」「900」「16:00~17:00」) を 0 時からの分に。
+/// 自由記述の時刻 (「11：00」「13時」「13時30分」「13時半」「午後1時30分」「11.00」「1630」「900」「16:00~17:00」) を 0 時からの分に。
 /// 全角も半角と同じに読む。分を書いてあるのに読めないとき (「13時三十分」「13:3」など) は、00 分とせず None にする。
 /// 区切りの無い 3 桁は「900」のような朝の時刻だけを読む (「130」は 1:30 か 13:0 か分からないので捨てる)
 pub fn parse_jikan(s: &str) -> Option<i64> {
@@ -291,6 +291,8 @@ pub fn parse_jikan(s: &str) -> Option<i64> {
                     return None;
                 }
                 (m.parse().ok()?, tail)
+            } else if let Some(r) = rest.strip_prefix('.') {
+                minutes_after_dot(digits, r, pm.is_some())?
             } else if let Some(r) = rest.strip_prefix('時') {
                 minutes_after_ji(r)?
             } else if ends_or_range(rest) || half_day(rest).is_some() {
@@ -329,6 +331,17 @@ fn ends_or_range(rest: &str) -> bool {
         || ["から", "頃", "ごろ", "開始"]
             .iter()
             .any(|w| rest.starts_with(w))
+}
+
+/// 「11.00」の点の後ろから (分, 残り)。「12.25」のように月日とも読めるものは、午前・午後が無ければ None
+fn minutes_after_dot<'a>(hour: &str, r: &'a str, half_day: bool) -> Option<(i64, &'a str)> {
+    let (m, tail) = r.split_at(r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len()));
+    let date = (hour.parse().ok())
+        .zip(m.parse().ok())
+        // うるう年で見る (2.29 も月日とみなす)
+        .and_then(|(h, m)| chrono::NaiveDate::from_ymd_opt(2028, h, m));
+    let ok = m.len() == 2 && ends_or_range(tail) && (half_day || date.is_none());
+    ok.then(|| Some((m.parse().ok()?, tail)))?
 }
 
 /// 「13時」の後ろから (分, 残り)。分を書いていなければ 0、書いてあるのに読めなければ None

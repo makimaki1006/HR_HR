@@ -213,6 +213,7 @@ impl Drafts {
             records: own,
             unread,
             folded_from: FlowState::global().folded_from(&task.key),
+            sent_urls: Arc::default(),
         }
     }
 

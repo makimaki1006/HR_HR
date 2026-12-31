@@ -16,6 +16,7 @@ use chrono::{DateTime, FixedOffset};
 use tokio::sync::Mutex;
 
 use super::detect::{detect, jst, sort_tasks, BusinessCalendar, DetectCtx, FlowRecord, OwnerInfo};
+use super::drafts::premeeting::InviteSent;
 use super::external::{self, ExternalPromise, PhoneRead, PromiseRead};
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
@@ -326,6 +327,8 @@ pub struct FlowState {
     fed: std::sync::Mutex<HashMap<RecordSource, Fed>>,
     /// 「済み」の印を監査 DB から読めた (読めるまで周回ごとに読み直す)
     marks_loaded: std::sync::atomic::AtomicBool,
+    /// 社内のドメイン ([`FlowState::set_domains`])
+    domains: std::sync::RwLock<Vec<String>>,
 }
 
 impl FlowState {
@@ -341,6 +344,7 @@ impl FlowState {
             cycle: Mutex::new(()),
             promises: std::sync::Mutex::new(Promises::default()),
             fed: std::sync::Mutex::new(HashMap::new()),
+            domains: std::sync::RwLock::new(Vec::new()),
         }
     }
 
@@ -762,6 +766,13 @@ impl FlowState {
                 tracing::warn!("flow: 「済み」の印を読めませんでした (次の周回で読み直します)");
                 false
             }
+        }
+    }
+
+    /// 社内のドメイン。社内あてだけのメールを、顧客への案内とみなさないため
+    pub(crate) fn set_domains(&self, domains: &[String]) {
+        if let Ok(mut d) = self.domains.write() {
+            *d = domains.to_vec();
         }
     }
 
@@ -2254,6 +2265,14 @@ impl FlowState {
             });
         apply_yield_to(&rules, cfg.go_live_date, &mut tasks);
         let folded = apply_fold_into(&rules, cfg.go_live_date, &mut tasks);
+        // まとめた行の題: 案内を送ってあれば「まだです」と書かない (メールは周回ごとに見る)
+        let domains = (self.domains.read()).map_or_else(|_| vec![], |d| d.clone());
+        let deals = (folded.values())
+            .map(|f| (f.deal_id.clone(), f.entered))
+            .collect();
+        let invites = super::drafts::premeeting::invites_sent(client, &deals, &domains).await;
+        note_invites(&folded, &invites, &mut tasks);
+        let folded = (folded.into_iter()).map(|(k, f)| (k, f.rule)).collect();
         tasks.extend(hidden);
         sort_tasks(&mut tasks);
         // 定義・担当者を読めて、記録を読む決まり全部を一度は読もうとしたか (担当ごとの件数は数え終わりを待たない)。
@@ -2838,14 +2857,14 @@ pub(crate) fn apply_fold_into(
     rules: &[ResolvedRule],
     go_live: Option<chrono::NaiveDate>,
     tasks: &mut Vec<FlowTask>,
-) -> HashMap<String, String> {
+) -> HashMap<String, Folded> {
     let mut out = HashMap::new();
     for rule in rules {
         let Some(spec) = &rule.rule.fold_into else {
             continue;
         };
         let mut folded: HashSet<String> = HashSet::new();
-        let mut noted: HashSet<String> = HashSet::new();
+        let mut noted: HashMap<String, Folded> = HashMap::new();
         for t in (tasks.iter()).filter(|t| t.junction == rule.rule.id && t.can_mark_done) {
             let partner = tasks.iter().find(|p| {
                 p.junction == spec.rule
@@ -2857,16 +2876,57 @@ pub(crate) fn apply_fold_into(
             });
             if let Some(p) = partner {
                 folded.insert(t.key.clone());
-                noted.insert(p.key.clone());
+                let from = Folded {
+                    rule: rule.rule.id.clone(),
+                    note: spec.note.clone(),
+                    deal_id: t.object_id.clone(),
+                    entered: super::detect::parse_hubspot_time(&t.started_at),
+                };
+                noted.insert(p.key.clone(), from);
             }
         }
         tasks.retain(|t| !folded.contains(&t.key));
-        for t in tasks.iter_mut().filter(|t| noted.contains(&t.key)) {
-            t.title = format!("{}（{}）", t.title, spec.note);
-            out.insert(t.key.clone(), rule.rule.id.clone());
+        for t in tasks.iter_mut() {
+            if let Some(from) = noted.remove(&t.key) {
+                t.title = format!("{}（{}）", t.title, from.note);
+                out.insert(t.key.clone(), from);
+            }
         }
     }
     out
+}
+
+/// 別の決まりの行をまとめた記録 ([`apply_fold_into`])
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Folded {
+    /// まとめた (消えた) 決まりの ID
+    pub rule: String,
+    /// 題に添えた文
+    pub note: String,
+    pub deal_id: String,
+    /// 消えた行の始まり (アポ日確定に入った日時)
+    pub entered: Option<DateTime<FixedOffset>>,
+}
+
+/// まとめた行の題に添えた文を、案内を送ったかに合わせて直す。まだなら「まだです」のまま
+pub(crate) fn note_invites(
+    folded: &HashMap<String, Folded>,
+    invites: &BTreeMap<String, InviteSent>,
+    tasks: &mut [FlowTask],
+) {
+    for t in tasks.iter_mut() {
+        let Some(f) = folded.get(&t.key) else {
+            continue;
+        };
+        let note = match invites.get(&f.deal_id) {
+            Some(InviteSent::On(day)) => format!("案内らしいメールを {day} に送っています"),
+            Some(InviteSent::NotYet) => continue,
+            _ => "案内をもう送ったかは確かめられていません".to_string(),
+        };
+        if let Some(title) = t.title.strip_suffix(&format!("（{}）", f.note)) {
+            t.title = format!("{title}（{note}）");
+        }
+    }
 }
 
 /// `read_daily_at` の決まりを読み直すか: 今日のその時刻を過ぎていて、最後に読んだのがその時刻より前
@@ -3224,6 +3284,7 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
                     flow.feed(source, got);
                 }
                 super::feeds::feed_all(&flow, &state).await;
+                flow.set_domains(&state.config.allowed_domains);
                 flow.run_cycle(&client, state.audit.as_ref(), now, &portal)
                     .await
             };

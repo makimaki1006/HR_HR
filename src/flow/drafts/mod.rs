@@ -344,6 +344,9 @@ pub struct DraftCtx {
     pub stored_settings: Arc<BTreeMap<String, Value>>,
     /// この行にまとまっている別の決まりの ID (J07 にまとまった J06b・J06c。その分の下書きも並べる)
     pub folded_from: Option<String>,
+    /// まとまった行で、案内を送ったかを部品どうしで同じに見るための控え
+    /// ([`premeeting::folded_meeting_urls`]。片方だけ読めずに、顧客に送る文が 2 通・0 通になるのを防ぐ)
+    pub(super) sent_urls: Arc<tokio::sync::OnceCell<Result<Vec<premeeting::FoundUrl>, String>>>,
 }
 
 impl DraftCtx {
@@ -401,6 +404,7 @@ impl DraftCtx {
             unread: false,
             stored_settings: Arc::default(),
             folded_from: None,
+            sent_urls: Arc::default(),
         }
     }
 }

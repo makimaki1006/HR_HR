@@ -3243,7 +3243,32 @@ fn 受け取りは同じ担当の前日の確認にまとめる() {
     assert_eq!(rows(&tasks), [row("J06b", false), row("J07", false)]);
     let into = super::worker::apply_fold_into(&run.rules, run.go_live, &mut tasks);
     assert_eq!(rows(&tasks), [row("J07", true)]);
-    assert_eq!(into, HashMap::from([(tasks[0].key.clone(), "J06b".into())]));
+    let from = &into[&tasks[0].key];
+    assert_eq!((into.len(), from.rule.as_str()), (1, "J06b"));
+    assert!(from.entered.is_some());
+    // 案内を送ってあれば「まだです」と書かず、送った日を書く。読めなければ言い切らない
+    use super::drafts::premeeting::InviteSent;
+    for (sent, want) in [
+        (
+            Some(InviteSent::On("12/15".into())),
+            "（案内らしいメールを 12/15 に送っています）",
+        ),
+        (Some(InviteSent::NotYet), "（受け取りの確認もまだです）"),
+        (
+            Some(InviteSent::Unknown),
+            "（案内をもう送ったかは確かめられていません）",
+        ),
+        (None, "（案内をもう送ったかは確かめられていません）"),
+    ] {
+        let mut tasks = tasks.clone();
+        let invites = (sent.into_iter())
+            .map(|s| (from.deal_id.clone(), s))
+            .collect();
+        super::worker::note_invites(&into, &invites, &mut tasks);
+        let title = &tasks[0].title;
+        assert!(title.ends_with(want), "{title}");
+        assert_eq!(title.matches('（').count(), 1, "{title}");
+    }
     // 前日の確認がまだ出ない日は、受け取りの行のまま
     let mut tasks = both(&run, "2026-12-25");
     fold(&run, &mut tasks);
