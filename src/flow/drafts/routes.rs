@@ -743,6 +743,7 @@ async fn get_records(
                 &deal_id,
                 name,
                 Utc::now(),
+                |r| ctx.flow.is_previous_contract(r),
             )
             .await
         }

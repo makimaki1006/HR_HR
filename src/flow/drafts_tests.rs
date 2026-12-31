@@ -1026,6 +1026,20 @@ async fn 先に直した人の予定日の合わせは_後の人の日時を戻�
         .await
         .unwrap();
     assert_eq!(day().await, "2099-12-23");
+    // 案件の記録でも、日が違うと言うのは同じ契約の記録どうしだけ (D182)
+    let differs = |old: bool| {
+        let (audit, now) = (&audit, chrono::Utc::now());
+        async move {
+            let r = super::deal_records::load(audit, None, DEAL, String::new(), now, |r| {
+                old && r.kind == "first_mtg_date"
+            })
+            .await
+            .unwrap();
+            r.problems.iter().any(|p| p.contains("日が違います"))
+        }
+    };
+    assert!(differs(false).await);
+    assert!(!differs(true).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

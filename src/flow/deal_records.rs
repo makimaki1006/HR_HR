@@ -212,6 +212,7 @@ pub async fn load(
     deal_id: &str,
     deal_name: String,
     now: DateTime<Utc>,
+    previous: impl Fn(&FlowRecordValue) -> bool,
 ) -> Result<FlowDealRecords, String> {
     let (values, made) = tokio::join!(
         records::of_deal(audit, deal_id),
@@ -226,7 +227,10 @@ pub async fn load(
     };
     let mut problems = Vec::new();
     let at = find(FIRST_MTG_AT);
-    if let (Some(at), Some(day)) = (at, find(records::FIRST_MTG_DATE)) {
+    // 前の契約で入れた予定日とは比べない (言われたとおり直すと、今の契約の案内を送った印になる。D171)
+    let old = |kind: &str| values.iter().any(|r| r.kind == kind && previous(r));
+    let same_contract = !old(FIRST_MTG_AT) && !old(records::FIRST_MTG_DATE);
+    if let (Some(at), Some(day), true) = (at, find(records::FIRST_MTG_DATE), same_contract) {
         if !at.starts_with(day) {
             problems.push("初回 MTG の日時と予定日の日が違います。どちらかを直してください".into());
         }

@@ -181,6 +181,8 @@ struct Inner {
     complete_listings: HashSet<String>,
     /// 同じ会社のほかの取引 (取引ID → 一覧。確かめられなければ None)。キャンセル・次の契約を見る決まりが使う
     company_deals: HashMap<String, CompanyEntry>,
+    /// 取引が最後に成約・納品管理へ入った日時 (前の契約の「送った」・締結を見分ける。D182)
+    closed: HashMap<String, Closed>,
     /// 担当ごとの件数 (決まりID → 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻))
     owner_counts: HashMap<String, OwnerCounts>,
     /// 周回のあとで数える、担当ごとの件数 ([`FlowState::count_owners`])
@@ -193,6 +195,13 @@ struct Inner {
     ever_complete: bool,
     /// 読もうとして読めなかった決まり (読めなくても、ほかの決まりの結果と as_of は出す)
     attempted: HashSet<String>,
+}
+
+/// 取引 1 件の、最後に成約・納品管理へ入った日時の覚え
+struct Closed {
+    /// 読んだときの、今のステージに入った時刻。動いていなければ読み直さない
+    entered: Option<DateTime<FixedOffset>>,
+    closed: Option<DateTime<FixedOffset>>,
 }
 
 /// 取引 1 件の、同じ会社の取引の覚え
@@ -260,8 +269,8 @@ pub struct Snapshot {
     pub owner_emails: HashMap<String, String>,
     /// 「やること」の key → 取引の担当 (`hubspot_owner_id`) のメール (下書きを見せてよい人を決める用)
     pub deal_owners: HashMap<String, String>,
-    /// 取引 → 今のステージと、そこに入った時刻 (前の契約で入れた記録を見分ける。D171)
-    pub entered: HashMap<String, (String, DateTime<FixedOffset>)>,
+    /// 取引 → 今の契約がいつ始まったか (前の契約で入れた記録を見分ける。D171)
+    pub entered: HashMap<String, records::ContractFrom>,
     /// 一覧を作った時刻
     pub made_at: Option<Instant>,
     /// 動かし始める日 (応答で `carried` に分ける)
@@ -277,7 +286,8 @@ pub struct FlowState {
     pub enabled: bool,
     inner: Mutex<Inner>,
     snapshot: std::sync::RwLock<Snapshot>,
-    done: std::sync::RwLock<HashSet<String>>,
+    /// 「済み」の印 (key → 済みにした時刻)
+    done: std::sync::RwLock<HashMap<String, DateTime<FixedOffset>>>,
     settings: std::sync::Mutex<Option<(Instant, StoredSettings)>>,
     /// 周回が 2 つ同時に走らない
     cycle: Mutex<()>,
@@ -295,7 +305,7 @@ impl FlowState {
             inner: Mutex::new(Inner::default()),
             marks_loaded: std::sync::atomic::AtomicBool::new(false),
             snapshot: std::sync::RwLock::new(Snapshot::default()),
-            done: std::sync::RwLock::new(HashSet::new()),
+            done: std::sync::RwLock::new(HashMap::new()),
             settings: std::sync::Mutex::new(None),
             cycle: Mutex::new(()),
             promises: std::sync::Mutex::new(Promises::default()),
@@ -384,12 +394,12 @@ impl FlowState {
         self.snapshot.read().is_ok_and(|s| {
             s.entered
                 .get(&v.deal_id)
-                .is_some_and(|(stage, at)| records::is_previous_contract(v, stage, Some(*at)))
+                .is_some_and(|from| records::is_previous_contract(v, from))
         })
     }
 
     pub fn is_done(&self, key: &str) -> bool {
-        self.done.read().is_ok_and(|d| d.contains(key))
+        self.done.read().is_ok_and(|d| d.contains_key(key))
     }
 
     /// 「済み」の印を監査 DB から読み終えたか (読み終えるまでは、済みにした行が残って見えることがある)
@@ -398,8 +408,12 @@ impl FlowState {
     }
 
     pub fn mark_done_local(&self, key: &str) {
+        self.mark_done_at(key, chrono::Utc::now().with_timezone(&jst()));
+    }
+
+    pub(crate) fn mark_done_at(&self, key: &str, at: DateTime<FixedOffset>) {
         if let Ok(mut d) = self.done.write() {
-            d.insert(key.to_string());
+            d.insert(key.to_string(), at);
         }
     }
 
@@ -410,8 +424,37 @@ impl FlowState {
         }
     }
 
+    /// 決まり `rule_id` の行を済みにした取引と、その印。今の契約のもの (最後の成約・納品管理より後に締結) だけ。
+    /// いくつもあれば、この商談のものだと確かめられたもの、次に締結の新しいもの
+    fn done_marks(
+        &self,
+        rule_id: &str,
+        closed: &HashMap<String, Closed>,
+    ) -> HashMap<String, super::detect::DoneMark> {
+        let mut out: HashMap<String, super::detect::DoneMark> = HashMap::new();
+        let Ok(done) = self.done.read() else {
+            return out;
+        };
+        for (deal, m) in done
+            .iter()
+            .filter_map(|(key, at)| super::detect::parse_mark(rule_id, key, *at))
+        {
+            let last = closed.get(&deal).and_then(|c| c.closed);
+            if last.is_some_and(|c| m.start < c) {
+                continue;
+            }
+            let old = out.entry(deal).or_insert(m);
+            if (old.sure, old.start) < (m.sure, m.start) {
+                *old = m;
+            }
+        }
+        out
+    }
+
     fn done_set(&self) -> HashSet<String> {
-        self.done.read().map(|d| d.clone()).unwrap_or_default()
+        (self.done.read())
+            .map(|d| d.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// 議事の約束の元を取り直す回か。真を返したら、始めたものとして数える。
@@ -644,12 +687,19 @@ impl FlowState {
             audit
                 .turso()
                 .query(
-                    "SELECT key FROM flow_task_marks WHERE marked_at >= ?1",
+                    "SELECT key, marked_at FROM flow_task_marks WHERE marked_at >= ?1",
                     &[&since],
                 )
                 .map(|rows| {
                     rows.into_iter()
-                        .filter_map(|r| r.get("key").and_then(|v| v.as_str()).map(String::from))
+                        .filter_map(|r| {
+                            let text = |k: &str| r.get(k).and_then(|v| v.as_str());
+                            // 時刻が読めない印も、済みとして残す
+                            let at = text("marked_at")
+                                .and_then(super::detect::parse_hubspot_time)
+                                .unwrap_or_default();
+                            Some((text("key")?.to_string(), at))
+                        })
                         .collect::<Vec<_>>()
                 })
         })
@@ -1101,7 +1151,7 @@ impl FlowState {
         }
 
         // HR_HR の中の計算から受け取る決まり。読めなかった周回は、前に受け取った分を FED_KEEP まで使う
-        let fed = self
+        let mut fed = self
             .fed
             .lock()
             .map(|mut m| std::mem::take(&mut *m))
@@ -1110,8 +1160,12 @@ impl FlowState {
             let Some(source) = rule.rule.source else {
                 continue;
             };
-            // 同じ計算を使う決まりが 2 つある (J13 と J13c) ので、取り出さずに写す
-            match fed.get(&source).cloned() {
+            // 「済み」の後に出す決まり (J13c) の担当にも、計算の注意を見せる。注意は決まりの名前で担当を決めるので、名前ごとに書く
+            let next: Vec<&str> = (rules.iter())
+                .filter(|r| r.rule.after_done.as_ref() == Some(&rule.rule.id))
+                .map(|r| r.rule.label.as_str())
+                .collect();
+            match fed.remove(&source) {
                 Some(Ok((records, notes))) => {
                     inner.records.insert(
                         rule.rule.id.clone(),
@@ -1121,8 +1175,12 @@ impl FlowState {
                             truncated: false,
                             problems: notes
                                 .into_iter()
-                                .filter(|_| rule.rule.after_done.is_none())
-                                .map(|n| format!("「{}」: {n}", rule.rule.label))
+                                .flat_map(|n| {
+                                    (std::iter::once(rule.rule.label.as_str()))
+                                        .chain(next.iter().copied())
+                                        .map(|l| format!("「{l}」: {n}"))
+                                        .collect::<Vec<_>>()
+                                })
                                 .collect(),
                             winback: WinbackCounts::default(),
                         },
@@ -1143,10 +1201,10 @@ impl FlowState {
                         }
                         None => "この決まりのやることは出していません".to_string(),
                     };
-                    // 元の決まりと同じ理由を 2 回は出さない
-                    if rule.rule.after_done.is_none() {
-                        problems.push(format!("「{}」: {why}（{after}）", rule.rule.label));
-                    }
+                    problems.extend(next.iter().map(|l| {
+                        format!("「{l}」: {why}（新しく返ってきた申込書の分は、まだ出ていないことがあります）")
+                    }));
+                    problems.push(format!("「{}」: {why}（{after}）", rule.rule.label));
                 }
             }
         }
@@ -1212,6 +1270,51 @@ impl FlowState {
                     "HR_HR 側の記録（初回 MTG の予定日など）を読めないため、それを使う決まりを判定できません"
                         .to_string(),
                 );
+            }
+        }
+
+        // 前の契約の「送った」・締結を見分けるため、最後に成約・納品管理へ入った日時を読む (D182)。
+        // その記録か印のある取引だけを、今のステージに入ってから 1 回だけ読む (Search は使わない)
+        {
+            let sent = (inner.own_records.iter().flatten())
+                .filter(|v| records::renews_at_close(&v.kind))
+                .map(|v| v.deal_id.clone());
+            let mut with: HashSet<String> = sent.collect();
+            let mut now_in: HashMap<String, Option<DateTime<FixedOffset>>> = HashMap::new();
+            for rule in rules.iter().filter(|r| r.follows_contract_close()) {
+                for other in [&rule.rule.after_done, &rule.rule.unless_rule]
+                    .into_iter()
+                    .flatten()
+                {
+                    with.extend(self.done_marks(other, &HashMap::new()).into_keys());
+                }
+                for r in (inner.records.get(&rule.rule.id).iter()).flat_map(|r| r.records.iter()) {
+                    now_in.insert(r.id.clone(), super::detect::current_stage_entered(r));
+                }
+            }
+            now_in.retain(|id, _| with.contains(id));
+            inner.closed.retain(|id, _| now_in.contains_key(id));
+            let ids: Vec<String> = (now_in.iter())
+                .filter(|(id, at)| inner.closed.get(*id).is_none_or(|c| c.entered != **at))
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !ids.is_empty() {
+                let mut s = ReadStats::default();
+                match read::contract_closed_at(client, &ids, &mut s).await {
+                    Ok(found) => inner.closed.extend(found.into_iter().map(|(id, closed)| {
+                        let entered = now_in.get(&id).copied().flatten();
+                        (id, Closed { entered, closed })
+                    })),
+                    Err(e) => {
+                        failed = true;
+                        tracing::warn!(
+                            error_kind = e.error_kind(),
+                            "flow: 成約・納品管理へ入った日を読めませんでした"
+                        );
+                        problems.push("取引の前の契約があるかを読めなかったので、前の契約で送った申込書を今のものとして扱っていることがあります。次の周回で確かめます".to_string());
+                    }
+                }
+                stats.add(s);
             }
         }
 
@@ -1397,43 +1500,44 @@ impl FlowState {
         };
         let mut tasks = Vec::new();
         let mut deal_owners: HashMap<String, String> = HashMap::new();
-        let mut entered: HashMap<String, (String, DateTime<FixedOffset>)> = HashMap::new();
+        let mut entered: HashMap<String, records::ContractFrom> = HashMap::new();
         for rule in &rules {
             let rec = inner.records.get(&rule.rule.id);
             let mut records = rec
                 .map(|r| r.records.clone())
                 .unwrap_or_else(|| empty.clone());
-            // 元の行が「済み」の取引だけに出す決まり (D170)。計算は朝 1 回なので、今のステージと担当は読み直す
-            if rule.rule.after_done.is_some() {
-                let list = Arc::make_mut(&mut records);
-                super::detect::keep_after_done(rule, list, &cal, &self.done_set());
-                if let Err(e) = read::refresh_stage(client, list, &mut stats).await {
-                    tracing::warn!(
-                        error_kind = e.error_kind(),
-                        "flow: 済みの後の取引のステージを読めませんでした"
-                    );
-                    problems.push(format!(
-                        "「{}」: 今のステージを読めないので、もう動かした取引も出ていることがあります",
-                        rule.rule.label
-                    ));
+            for r in Arc::make_mut(&mut records).iter_mut() {
+                if let Some(at) = inner.closed.get(&r.id).and_then(|c| c.closed) {
+                    r.props
+                        .insert(super::detect::CONTRACT_CLOSED_AT.into(), at.to_rfc3339());
                 }
+            }
+            // 元の行が「済み」の取引だけに出す決まり (D170)
+            if let Some(other) = &rule.rule.after_done {
+                let marks = self.done_marks(other, &inner.closed);
+                super::detect::keep_after_done(Arc::make_mut(&mut records), &marks);
             }
             // ほかの決まりに記録がある取引には出さない決まり (予定日の分かる取引は J22d だけに出す)。
             // その取引のことだと言い切れない記録では外さない
             let other = (rule.rule.unless_rule.as_ref())
-                .filter(|id| rules.iter().any(|r| r.rule.id == **id))
-                .and_then(|id| inner.records.get(id));
-            if let Some(other) = other {
-                let there: HashSet<&str> = (other.records.iter())
+                .filter(|id| rules.iter().any(|r| r.rule.id == **id));
+            if let Some(id) = other {
+                let there: HashSet<&str> = (inner.records.get(id).iter())
+                    .flat_map(|o| o.records.iter())
                     .filter(|r| r.prop(super::detect::UNSURE).is_none())
                     .map(|r| r.id.as_str())
                     .collect();
-                Arc::make_mut(&mut records).retain(|r| !there.contains(r.id.as_str()));
+                // 計算は最近の締結しか読まない。済みにした分は、その後も出さないままにする (D182)
+                let marks = self.done_marks(id, &inner.closed);
+                Arc::make_mut(&mut records).retain(|r| {
+                    !there.contains(r.id.as_str()) && !marks.get(&r.id).is_some_and(|m| m.sure)
+                });
             }
             if rule.uses_records() || rule.rule.hide_when_recorded.is_some() {
                 for r in records.iter() {
-                    if let Some(at) = super::detect::current_stage_entered(r) {
-                        entered.insert(r.id.clone(), (r.stage.clone(), at));
+                    let from = records::ContractFrom::of(r);
+                    if from.entered.is_some() {
+                        entered.insert(r.id.clone(), from);
                     }
                 }
             }
@@ -2204,6 +2308,8 @@ pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
         // 今のステージの取引を全部読む決まりは、判定で数えた件数を出す
         || rule.reads_whole_stage()
         || rule.rule.source.is_some()
+        // 出すのは元の行を済みにした取引だけなので、数えると全部の取引になる
+        || rule.rule.after_done.is_some()
     {
         return false;
     }

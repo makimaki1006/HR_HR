@@ -583,7 +583,8 @@ pub struct Rule {
     /// (予定日の分かる取引の J22d と、分からない取引の J22 を重ねない)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unless_rule: Option<String>,
-    /// この決まり (同じ `source`) の行が「済み」になった取引だけに出す (D170)。取引が `stages` から動いていれば出さない
+    /// 計算から受け取る (`source` のある) この決まりの行が「済み」になった取引だけに出す (D170)。
+    /// 元の計算から消えても、取引が `stages` を出るまで残す (D182)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_done: Option<String>,
     /// 今いるステージ (どれか)。`in_stage` では始まりの印、`date_offset` では「ここから出たら消える」
@@ -953,11 +954,15 @@ impl FlowConfig {
             }
             if let Some(other) = &r.after_done {
                 let ok = (self.rules.iter()).any(|x| {
-                    x.id == *other && x.id != r.id && x.can_mark_done && x.source == r.source
+                    x.id == *other && x.id != r.id && x.can_mark_done && x.source.is_some()
                 });
-                if !ok || r.source.is_none() || r.stages.is_empty() {
+                let plain = r.kind == RuleKind::InStage
+                    && r.object == ObjectKind::Deal
+                    && r.source.is_none()
+                    && r.aggregate.is_none();
+                if !ok || !plain || r.stages.is_empty() {
                     e.push(format!(
-                        "{}: after_done「{other}」は、同じ source で「済み」を押せるほかの決まりにし、stages も書いてください",
+                        "{}: after_done「{other}」は、計算から受け取る (source のある)「済み」を押せるほかの決まりにし、取引の in_stage で stages も書いてください",
                         r.id
                     ));
                 }
@@ -1501,6 +1506,21 @@ impl ResolvedRule {
         }
         out.retain(|p| !super::records::is_record_property(p));
         out.into_iter().collect()
+    }
+
+    /// 前の契約のものかを、成約・納品管理へ入った日時で見分けるものを使うか (「申込書を送った」・J13 の印。D182)
+    pub fn follows_contract_close(&self) -> bool {
+        let at_close = |p: &str| {
+            p.strip_prefix(super::records::PREFIX)
+                .is_some_and(super::records::renews_at_close)
+        };
+        self.rule.after_done.is_some()
+            || self
+                .rule
+                .hide_when_recorded
+                .as_deref()
+                .is_some_and(at_close)
+            || self.uses_property(at_close)
     }
 
     /// HR_HR 側の記録 (`record:...`) を日付の元・条件・期限のどれかに使うか

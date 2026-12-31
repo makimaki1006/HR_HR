@@ -642,6 +642,9 @@ pub const NOTE_ON_START_DAY: &str = "flow_note_on_start_day";
 
 /// `start_when_set` の項目に今の値が入った日時を、読み取り側が記録に入れる所 (HubSpot の項目ではない)
 pub const VALUE_SET_AT: &str = "flow_value_set_at";
+/// 取引が最後に成約か納品管理へ入った日時 (HubSpot の項目ではない。周回が変更の履歴から入れる)。
+/// これより前の「申込書を送った」・締結は、前の契約のもの (D182)
+pub const CONTRACT_CLOSED_AT: &str = "flow_contract_closed_at";
 
 /// 計算から受け取る記録のうち、その取引のことだとまだ言い切れないもの (`"yes"`)。
 /// `unless_rule` で外すときは数えない (例: この商談のものか分からない申込書では、返事を待つ行を消さない。D127)
@@ -696,24 +699,53 @@ pub fn start_with(
     }
 }
 
-/// 記録 1 件の行の key
-fn row_key(rule_id: &str, r: &FlowRecord, start: DateTime<FixedOffset>) -> String {
-    format!("{rule_id}:{}:{}{}", r.id, start.timestamp(), r.key_suffix)
+/// 済みにした申込書の行 (J13) の印 1 つ。key は `J13:<取引>:<締結の時刻>` に、この商談の書類だと
+/// 確かめられたときだけ `:doc:<書類の ID>` が付く
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DoneMark {
+    /// この商談のものだと確かめられていた
+    pub sure: bool,
+    /// 元の行の始まり (申込書の締結)
+    pub start: DateTime<FixedOffset>,
+    pub done_at: DateTime<FixedOffset>,
 }
 
-/// `after_done` の決まりの元の行が「済み」になっている記録だけにする。判定 ([`detect`]) には「済み」の印を渡さないので、
-/// 周回が判定の前に呼ぶ
-pub(super) fn keep_after_done(
-    rule: &ResolvedRule,
-    records: &mut Vec<FlowRecord>,
-    cal: &BusinessCalendar,
-    done: &HashSet<String>,
-) {
-    if let Some(other) = &rule.rule.after_done {
-        records.retain(|r| {
-            start_with(rule, r, cal).is_some_and(|s| done.contains(&row_key(other, r, s)))
-        });
-    }
+/// 「済み」の印のうち、決まり `rule_id` の行の (取引, 印)
+pub(super) fn parse_mark(
+    rule_id: &str,
+    key: &str,
+    done_at: DateTime<FixedOffset>,
+) -> Option<(String, DoneMark)> {
+    let mut parts = key.strip_prefix(rule_id)?.strip_prefix(':')?.splitn(3, ':');
+    let (deal, ts) = (parts.next()?, parts.next()?.parse::<i64>().ok()?);
+    let mark = DoneMark {
+        sure: parts.next().is_some_and(|s| s.starts_with("doc:")),
+        start: DateTime::from_timestamp(ts, 0)?.with_timezone(&jst()),
+        done_at,
+    };
+    Some((deal.to_string(), mark))
+}
+
+/// 元の行が「済み」の取引だけを残し (D170)、期限を元の行の始まりと済みにした日の遅い方から数える (D182)
+pub(super) fn keep_after_done(records: &mut Vec<FlowRecord>, marks: &HashMap<String, DoneMark>) {
+    records.retain_mut(|r| {
+        let Some(m) = marks.get(&r.id) else {
+            return false;
+        };
+        let from = m.start.max(m.done_at);
+        r.props.insert(VALUE_SET_AT.into(), from.to_rfc3339());
+        let check = if m.sure {
+            ""
+        } else {
+            "。この商談の申込書かを確かめる"
+        };
+        r.title = format!(
+            "{}（申込書の締結 {}{check}）",
+            r.title.trim(),
+            m.start.format("%m/%d")
+        );
+        true
+    });
 }
 
 /// 日付の元を読む (始まりの日時・`date_offset` の元の日は全部ここを通る)。
@@ -1153,7 +1185,13 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             }
             continue;
         }
-        let key = row_key(&rule.rule.id, r, key_start);
+        let key = format!(
+            "{}:{}:{}{}",
+            rule.rule.id,
+            r.id,
+            key_start.timestamp(),
+            r.key_suffix
+        );
         if ctx.done.contains(&key) {
             continue;
         }
