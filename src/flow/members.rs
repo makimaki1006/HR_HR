@@ -12,6 +12,7 @@ use ts_rs::TS;
 
 use super::detect::{
     carry_split_day, detect, jst, parse_hubspot_time, BusinessCalendar, DetectCtx, CARRIED_SUFFIX,
+    TOTAL_KEY,
 };
 use super::read::{plan, read_rule, ReadStats};
 use super::rules::{resolve, Aggregate, Condition, FlowConfig, Pipelines, ResolvedRule};
@@ -47,7 +48,10 @@ pub struct FlowMember {
     pub note: String,
 }
 
-/// 件数の行の key: (決まりID, 担当者ID か "none", 動かし始める前からの分か)
+/// 担当が空の取引の行の key で、担当者 ID の代わりに入る文字
+const NO_OWNER: &str = "none";
+
+/// 件数の行の key: (決まりID, 担当者ID か "none" か "all" (全部で 1 行), 動かし始める前からの分か)
 pub fn parse_key(key: &str) -> Option<(&str, &str, bool)> {
     let (rule, rest) = key
         .split_once(":owner:")
@@ -56,21 +60,26 @@ pub fn parse_key(key: &str) -> Option<(&str, &str, bool)> {
         Some(o) => (o, true),
         None => (rest, false),
     };
-    let ok = owner == "none" || (!owner.is_empty() && owner.bytes().all(|b| b.is_ascii_digit()));
+    let ok = [NO_OWNER, TOTAL_KEY].contains(&owner)
+        || (!owner.is_empty() && owner.bytes().all(|b| b.is_ascii_digit()));
     ok.then_some((rule, owner, carried))
 }
 
 /// 担当ごとにまとめる決まりを、この担当の 1 件ずつの決まりにする
 fn per_deal(rule: &ResolvedRule, owner: &str) -> Option<ResolvedRule> {
-    let property = rule.rule.aggregate_owner_property()?.to_string();
     let mut one = rule.clone();
     one.rule.aggregate = None;
+    // 全部で 1 行の決まりは、担当で絞らない
+    if owner == TOTAL_KEY {
+        return Some(one);
+    }
+    let property = rule.rule.aggregate_owner_property()?.to_string();
     // 担当を名指しするので「担当が空でない」は要らない (HubSpot の条件は 1 まとまり 6 個まで)
     one.rule
         .conditions
         .retain(|c| !matches!(c, Condition::NotEmpty { property: p } if *p == property));
     one.rule.conditions.push(match owner {
-        "none" => Condition::Empty { property },
+        NO_OWNER => Condition::Empty { property },
         id => Condition::Eq {
             property,
             value: id.into(),
@@ -292,6 +301,7 @@ mod tests {
             Some(("J03", "101", true))
         );
         assert_eq!(parse_key("J11:owner:none"), Some(("J11", "none", false)));
+        assert_eq!(parse_key("J06d:owner:all"), Some(("J06d", "all", false)));
         assert_eq!(parse_key("J07:900:1"), None);
         assert_eq!(parse_key("J04:owner:x y"), None);
     }
@@ -307,7 +317,7 @@ mod tests {
         let (d, y) = cfg.holiday_set();
         let cal = BusinessCalendar::new(d, y);
         let today = NaiveDate::from_ymd_opt(2027, 1, 6).unwrap();
-        for id in ["J04", "J11", "J08c", "J09b"] {
+        for id in ["J04", "J11", "J08c", "J08d", "J09b"] {
             let rule = rules.iter().find(|r| r.rule.id == id).unwrap();
             let one = per_deal(rule, "101").unwrap();
             assert!(one.rule.aggregate.is_none());

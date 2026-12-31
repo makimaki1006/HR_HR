@@ -905,6 +905,9 @@ fn object_type(o: ObjectKind) -> FlowObjectType {
 /// 「済み」を日付ごとに覚える決まり (`done_per_date`) の、key の末尾の日付の前に付ける印
 const DONE_ON: &str = ":on:";
 
+/// 全部で 1 行の集計 ([`Aggregate::Total`]) の key で、担当者 ID の代わりに入れる文字
+pub const TOTAL_KEY: &str = "all";
+
 /// 動かし始める前から残っていた集計の行の key の末尾
 pub const CARRIED_SUFFIX: &str = ":before";
 
@@ -1202,6 +1205,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
                     .and_then(|p| r.prop(p))
                     .unwrap_or("")
                     .to_string(),
+                Aggregate::Total => TOTAL_KEY.to_string(),
                 Aggregate::ImportName => import_name(
                     r.prop("hs_object_source"),
                     r.prop("hs_object_source_detail_1"),
@@ -1271,6 +1275,10 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
     for ((group, carried), (n, start, visible, sample, noted)) in groups {
         let carried_n = carried_of.get(&group).copied().unwrap_or(0);
         let (key, title) = match rule.rule.aggregate {
+            Some(Aggregate::Total) => (
+                format!("{}:owner:{TOTAL_KEY}", rule.rule.id),
+                "全員の分".to_string(),
+            ),
             Some(Aggregate::Owner | Aggregate::OwnerRows | Aggregate::Holding) => {
                 let name = ctx
                     .owners

@@ -460,6 +460,8 @@ pub enum Aggregate {
     /// 配る前の預かり: `holding.from` の担当ごとの件数が `holding.threshold` 以上の人を 1 行ずつ出す
     /// (HubSpot は読まない)。その人の分は `from` の決まりから外す
     Holding,
+    /// 担当で分けず、全部で 1 行 (記録は普通に読む)。役割の人が件数だけを見る決まり用
+    Total,
     /// 取り込み名ごと (`hs_object_source_detail_1`。末尾の「 (31-40)」は外す)
     ImportName,
 }
