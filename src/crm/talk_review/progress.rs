@@ -1,11 +1,11 @@
 //! その日の数字の途中経過を Slack の DM で送る (2026-12-22 ユーザー決定)。
 //!
-//! - 平日の 12 時・15 時・18 時 (JST)。BPO と新規営業を分けて 1 通ずつ
+//! - 営業日の 12 時・15 時・18 時 (JST)。BPO と新規営業を分けて 1 通ずつ
 //! - 送り先は `TALK_REVIEW_PROGRESS_DM_EMAILS` (カンマ区切りのメール)。宛先の表 (`社員マスタ_API`) で Slack の ID に直す。
 //!   Bot は新規営業のアポ通知と同じ (`TALK_REVIEW_SLACK_BOT_TOKEN`)。どちらかが無ければ送らない
 //! - 数字: 発信・架電・接触・日程切り・アポ。その時刻まで (時刻はちょうど H:00 で切る)
 //! - 比べる相手 (ユーザー決定): 前の営業日の同じ時刻、先週の同じ曜日の同じ時刻、先月の同じ営業日の同じ時刻までの累計
-//! - 営業日は月〜金 (祝日は数える。Claude の案、未合意)
+//! - 営業日は「やること」と同じ休みの表 (土日・祝日・年末年始。決まりの表の `holidays`) で決める。休みの日は送らない (D158)
 //! - 発信・架電: 今日は Zoom から数えた時間帯ごとの数、過去の全日は営業KPI と同じシート、比べる時刻で切る日は
 //!   Zoom の時間帯ごとの数 (`dial_breakdown`)。接触・日程切り: 接触の印 (`call_contact_marks`) を時刻で区切る。
 //!   アポ: アポ日確定に入った時刻 (`counts` の控え)
@@ -16,12 +16,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, Duration as CDuration, NaiveDate, Utc, Weekday};
+use chrono::{DateTime, Datelike, Duration as CDuration, NaiveDate, Utc};
 
 use super::config::TalkReviewConfig;
 use super::store::ts_text;
 use super::zoom::ZoomClient;
 use crate::audit::AuditDb;
+use crate::flow::detect::BusinessCalendar;
 use crate::hubspot::HubSpotClient;
 
 /// 送る時刻 (JST の時)
@@ -60,18 +61,6 @@ pub struct Report {
     pub last_month_total: Nums,
 }
 
-pub fn is_business_day(d: NaiveDate) -> bool {
-    !matches!(d.weekday(), Weekday::Sat | Weekday::Sun)
-}
-
-pub fn prev_business_day(d: NaiveDate) -> NaiveDate {
-    let mut x = d - CDuration::days(1);
-    while !is_business_day(x) {
-        x -= CDuration::days(1);
-    }
-    x
-}
-
 fn month_start(d: NaiveDate) -> NaiveDate {
     d.with_day(1).expect("day 1")
 }
@@ -81,22 +70,22 @@ fn prev_month_start(d: NaiveDate) -> NaiveDate {
 }
 
 /// 月の何営業日目か (1 から)
-pub fn business_index(d: NaiveDate) -> u32 {
+pub fn business_index(d: NaiveDate, cal: &BusinessCalendar) -> u32 {
     month_start(d)
         .iter_days()
         .take_while(|x| *x <= d)
-        .filter(|x| is_business_day(*x))
+        .filter(|x| cal.is_business_day(*x))
         .count() as u32
 }
 
 /// 先月の n 営業日目 (足りなければ先月の最後の営業日)
-pub fn nth_business_day_of_prev_month(d: NaiveDate, n: u32) -> NaiveDate {
+pub fn nth_business_day_of_prev_month(d: NaiveDate, n: u32, cal: &BusinessCalendar) -> NaiveDate {
     let start = prev_month_start(d);
     let end = month_start(d) - CDuration::days(1);
     let days: Vec<NaiveDate> = start
         .iter_days()
         .take_while(|x| *x <= end)
-        .filter(|x| is_business_day(*x))
+        .filter(|x| cal.is_business_day(*x))
         .collect();
     days.get(n.saturating_sub(1) as usize)
         .or(days.last())
@@ -105,12 +94,12 @@ pub fn nth_business_day_of_prev_month(d: NaiveDate, n: u32) -> NaiveDate {
 }
 
 /// 月の残りの営業日 (今日を含まない)
-pub fn remaining_business_days(d: NaiveDate) -> u32 {
+pub fn remaining_business_days(d: NaiveDate, cal: &BusinessCalendar) -> u32 {
     let next = month_start(month_start(d) + CDuration::days(32));
     (d + CDuration::days(1))
         .iter_days()
         .take_while(|x| *x < next)
-        .filter(|x| is_business_day(*x))
+        .filter(|x| cal.is_business_day(*x))
         .count() as u32
 }
 
@@ -157,11 +146,17 @@ fn comma(n: u32) -> String {
 }
 
 /// 1 通の本文 (純粋)
-pub fn message(team: &str, today: NaiveDate, hour: u32, r: &Report) -> String {
-    let p = prev_business_day(today);
+pub fn message(
+    team: &str,
+    today: NaiveDate,
+    hour: u32,
+    r: &Report,
+    cal: &BusinessCalendar,
+) -> String {
+    let p = cal.sub(today, 1);
     let w = today - CDuration::days(7);
-    let n = business_index(today);
-    let l = nth_business_day_of_prev_month(today, n);
+    let n = business_index(today, cal);
+    let l = nth_business_day_of_prev_month(today, n, cal);
     // 項目名は全角 4 文字の幅にそろえる (コードブロックで列がずれないように)
     let rows: [Row; 5] = [
         ("発信　　", |x| x.calls),
@@ -199,7 +194,7 @@ pub fn message(team: &str, today: NaiveDate, hour: u32, r: &Report) -> String {
         ));
     }
     s.push_str("```\n");
-    let left = remaining_business_days(today);
+    let left = remaining_business_days(today, cal);
     let total = r.last_month_total.apo;
     let rest = total.saturating_sub(r.month.apo);
     if left > 0 && total > 0 {
@@ -297,9 +292,6 @@ impl Progress {
     async fn tick(&mut self, now: DateTime<Utc>) {
         let jst = now + CDuration::hours(9);
         let today = jst.date_naive();
-        if !is_business_day(today) {
-            return;
-        }
         let Some(&hour) = SLOTS.iter().find(|h| {
             let at = jst_at(today, **h);
             now >= at && now < at + CDuration::minutes(SLOT_WINDOW_MIN)
@@ -307,6 +299,13 @@ impl Progress {
             return;
         };
         if self.sent.contains(&(today, hour)) {
+            return;
+        }
+        let cal = crate::flow::worker::FlowState::global()
+            .calendar(Some(&self.audit))
+            .await;
+        if !cal.is_business_day(today) {
+            self.sent.insert((today, hour));
             return;
         }
         let to = match self.slack_ids().await {
@@ -317,7 +316,7 @@ impl Progress {
                 return;
             }
         };
-        let reports = match self.collect(today, hour).await {
+        let reports = match self.collect(today, hour, &cal).await {
             Some(r) => r,
             // まだ数がそろっていない (次の 1 分でやり直す)
             None => return,
@@ -332,8 +331,7 @@ impl Progress {
                     None if self.started > jst_at(today, hour) => continue,
                     None => {}
                 }
-                let body =
-                    serde_json::json!({"channel": user, "text": message(team, today, hour, r)});
+                let body = serde_json::json!({"channel": user, "text": message(team, today, hour, r, &cal)});
                 if let Err(e) = super::slack_bot::chat_post(
                     &self.http,
                     super::slack_bot::SLACK_API,
@@ -415,7 +413,12 @@ impl Progress {
     }
 
     /// チームごとの数字。発信の時間帯の取り込み・アポの数えが済んでいなければ None
-    async fn collect(&self, today: NaiveDate, hour: u32) -> Option<Vec<(String, Report)>> {
+    async fn collect(
+        &self,
+        today: NaiveDate,
+        hour: u32,
+        cal: &BusinessCalendar,
+    ) -> Option<Vec<(String, Report)>> {
         let bg = self.client.background();
         let list = crate::crm::owners::fetch_all(&bg).await.ok()?;
         let members = super::worker::team_members(&list.owners, &self.cfg.teams);
@@ -438,9 +441,9 @@ impl Progress {
             ),
         ];
         let owner_map = super::live_dials::owner_by_email(&list.owners);
-        let prev = prev_business_day(today);
+        let prev = cal.sub(today, 1);
         let week = today - CDuration::days(7);
-        let l = nth_business_day_of_prev_month(today, business_index(today));
+        let l = nth_business_day_of_prev_month(today, business_index(today, cal), cal);
         let m1 = month_start(today);
         let lm1 = prev_month_start(today);
 
@@ -571,5 +574,29 @@ impl Progress {
             ));
         }
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 休みは「やること」と同じ表で決める (D158)。
+    #[test]
+    fn holidays_do_not_count_as_business_days() {
+        let d = |s: &str| s.parse::<NaiveDate>().unwrap();
+        let (days, yearly) = crate::flow::rules::FlowConfig::default_rules().holiday_set();
+        let cal = BusinessCalendar::new(days, yearly);
+        // 1/4 (月) が最初の営業日。1/11 は成人の日
+        assert_eq!(business_index(d("2027-01-04"), &cal), 1);
+        assert_eq!(business_index(d("2027-01-12"), &cal), 6);
+        // 12/29 からは休みなので、12/28 の後に営業日は残らない
+        assert_eq!(remaining_business_days(d("2026-12-28"), &cal), 0);
+        // 11/3 と 11/23 は祝日
+        let nth = |n| nth_business_day_of_prev_month(d("2026-12-01"), n, &cal);
+        assert_eq!((nth(1), nth(2)), (d("2026-11-02"), d("2026-11-04")));
+        let text = message("架空", d("2027-01-12"), 12, &Report::default(), &cal);
+        assert!(text.contains("前の営業日 1/8(金)"), "{text}");
+        assert!(text.contains("今月 (6 営業日目"), "{text}");
     }
 }

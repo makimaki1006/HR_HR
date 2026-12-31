@@ -2,6 +2,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import type { ReminderDealCard } from "../../generated/ReminderDealCard";
+import type { ReminderItem } from "../../generated/ReminderItem";
 import { Card } from "./MtgReminderScreen";
 
 afterEach(cleanup);
@@ -52,4 +53,35 @@ it("人が入れた Indeed の一覧の要約を、下調べと同じ記録か�
       "Indeed の一覧（人が集めた）: 調べもの 2 件。相手の会社の求人 1 件・競合 3 件・調べたが 0 件 1 件（2026-12-30 11:05 に集めた・yamada が入れた）。中身は案件の下調べと同じです。",
     ),
   ).toBeTruthy();
+});
+
+it("「やること」で済みにした約束は、確かめるものから外して畳む", () => {
+  const item: ReminderItem = {
+    from: "minutes",
+    said_on: "2026-12-11",
+    text: "架空の約束 1",
+    who: "ours",
+    who_raw: "",
+    due: null,
+    due_raw: "",
+    due_next_mtg: false,
+    overdue: false,
+    state: "check",
+    evidence: null,
+    quote: null,
+    basis: null,
+    link: null,
+    link_label: "",
+    stale: null,
+    limit: null,
+    event: false,
+    old: false,
+  };
+  render(<Card card={{ ...card, items: [item, { ...item, text: "架空の約束 2", state: "done" }] }} />);
+  const fold = screen.getByText("「やること」で済みにしたもの 1 件").closest("details");
+  expect(fold?.open).toBe(false);
+  expect(fold?.textContent).toContain("架空の約束 2");
+  expect(fold?.textContent).toContain("✓ 済み");
+  expect(fold?.textContent).not.toContain("架空の約束 1");
+  expect(screen.getAllByText(/○ 確かめてください/)).toHaveLength(1);
 });

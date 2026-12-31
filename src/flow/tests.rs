@@ -1009,13 +1009,17 @@ fn j10_aヨミに入ったら業務管理部に2営業日で出る() {
 #[test]
 fn j11_商談済リードから90日で担当に出て架電で消える() {
     let run = Run::new();
+    // 「再契約の先」の決まりで出してよいと答えた取引 (D152)
     let lost = |last: &str, owner: &str| {
-        staged(
-            "60",
-            "62583420",
-            "155012224",
-            "2026-09-10T01:00:00Z",
-            &[("bpo_20", last), ("hubspot_owner_id", owner)],
+        winback(
+            staged(
+                "60",
+                "62583420",
+                "155012224",
+                "2026-09-10T01:00:00Z",
+                &[("bpo_20", last), ("hubspot_owner_id", owner)],
+            ),
+            "show",
         )
     };
     let t = run.one("J11", &[lost("", "102")]);
@@ -1301,6 +1305,48 @@ fn winback(mut r: FlowRecord, v: &str) -> FlowRecord {
     r
 }
 
+/// D152: J11 も「再契約の先」の一覧と同じ決まりで外す。担当ごとの件数は、外した後の取引だけで数える
+#[test]
+fn j11は再契約の先の決まりで外してから担当ごとに数える() {
+    let run = Run::new();
+    let lost = |id: &str, v: &str| {
+        winback(
+            staged(
+                id,
+                "62583420",
+                "155012224",
+                "2026-09-10T01:00:00Z",
+                &[("hubspot_owner_id", "102")],
+            ),
+            v,
+        )
+    };
+    let out = run.run(
+        "J11",
+        &[
+            lost("81", "show"),
+            lost("82", "show"),
+            lost("83", "blocked"),
+            lost("84", "contracted"),
+            lost("85", "unread"),
+            lost("86", "pending"),
+            lost("87", "newer"),
+        ],
+    );
+    assert_eq!(out.tasks.len(), 1, "{:?}", out.tasks);
+    assert_eq!(out.tasks[0].count, Some(2));
+    // 答えの無い取引も数えない
+    let mut bare = lost("88", "show");
+    bare.props.remove(super::detect::WINBACK);
+    run.none("J11", &[bare]);
+    // 決まりの表の J11 に条件がある
+    assert!(run
+        .rule("J11")
+        .rule
+        .conditions
+        .contains(&super::rules::Condition::WinbackClear));
+}
+
 /// D150: J25 は「再契約の先」の一覧と同じ決まりで出してよいと答えた取引だけ出す。
 /// 架電禁止・契約が続いている・確かめられなかった・まだ確かめていない・答えが無い取引は出さない
 #[test]
@@ -1520,12 +1566,15 @@ fn j04_新規営業の架電日が入っていれば数えない() {
 fn j11_始まりの日にした架電でも消える() {
     let run = Run::new();
     let lost = |prop: &str, last: &str| {
-        staged(
-            "61",
-            "62583420",
-            "155012224",
-            "2026-09-10T01:00:00Z",
-            &[(prop, last), ("hubspot_owner_id", "102")],
+        winback(
+            staged(
+                "61",
+                "62583420",
+                "155012224",
+                "2026-09-10T01:00:00Z",
+                &[(prop, last), ("hubspot_owner_id", "102")],
+            ),
+            "show",
         )
     };
     // 始まりは 2026-12-09。その日の架電 (日付型) で消える
@@ -1541,33 +1590,24 @@ fn j11_ターゲット外は外し_新しい商談実施済リードも見る_�
     let run = Run::new();
     run.none(
         "J11",
-        &[staged(
-            "62",
-            "62583420",
-            "155012220",
-            "2026-09-10T01:00:00Z",
-            &[],
+        &[winback(
+            staged("62", "62583420", "155012220", "2026-09-10T01:00:00Z", &[]),
+            "show",
         )],
     );
     run.one(
         "J11",
-        &[staged(
-            "63",
-            "913508269",
-            "1387986832",
-            "2026-09-10T01:00:00Z",
-            &[],
+        &[winback(
+            staged("63", "913508269", "1387986832", "2026-09-10T01:00:00Z", &[]),
+            "show",
         )],
     );
     // 再アプローチの必要なしは外す
     run.none(
         "J11",
-        &[staged(
-            "66",
-            "913508269",
-            "1388087372",
-            "2026-09-10T01:00:00Z",
-            &[],
+        &[winback(
+            staged("66", "913508269", "1388087372", "2026-09-10T01:00:00Z", &[]),
+            "show",
         )],
     );
     // 今のステージに入った日は 1 つの項目で読む (ステージごとの項目は無いステージがあるので読まない)
@@ -1626,12 +1666,9 @@ fn 範囲の外は今日の時点で消える記録を数えない() {
     // 架電していなければ数える
     let out = run.run(
         "J11",
-        &[staged(
-            "65",
-            "62583420",
-            "155012224",
-            "2023-01-10T01:00:00Z",
-            &[],
+        &[winback(
+            staged("65", "62583420", "155012224", "2023-01-10T01:00:00Z", &[]),
+            "show",
         )],
     );
     assert_eq!(out.out_of_range, 1);
@@ -1774,12 +1811,15 @@ fn 確かめた役割の形の検査() {
 fn 退職した人は担当にせず次の決め方へ_最後はfallback() {
     let mut run = Run::new();
     run.owners.get_mut("102").unwrap().active = false;
-    let lost = staged(
-        "67",
-        "62583420",
-        "155012224",
-        "2026-09-10T01:00:00Z",
-        &[("hubspot_owner_id", "102")],
+    let lost = winback(
+        staged(
+            "67",
+            "62583420",
+            "155012224",
+            "2026-09-10T01:00:00Z",
+            &[("hubspot_owner_id", "102")],
+        ),
+        "show",
     );
     // J11 は担当 → 事業部長
     let t = run.one("J11", &[lost.clone()]);
