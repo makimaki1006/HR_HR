@@ -1861,11 +1861,10 @@ async fn dashboard_page(State(state): State<Arc<AppState>>, session: Session) ->
     let legacy_nav = handlers::nav::render_legacy_nav(&nav_items);
     // 2026-08-10: 「履歴」(自分の操作履歴だけが見える画面) はヘッダーから外し、
     // 管理者にだけ「管理」リンクを出す。他ユーザーを含む利用状況は /admin/usage で見る。
-    // 管理者判定は handlers::nav::is_admin (/api/nav と共通、config の admin_emails で判定)。
-    let admin_link = handlers::nav::render_legacy_admin_link(handlers::nav::is_admin(
-        &state.config,
-        &user_email,
-    ));
+    // 管理者判定は handlers::nav::is_admin_user (/api/nav と共通)。
+    let admin_link = handlers::nav::render_legacy_admin_link(
+        handlers::nav::is_admin_user(&state, &user_email).await,
+    );
 
     let html = include_str!("../templates/dashboard_inline.html")
         .replace("{{ASSET_V}}", asset_version())

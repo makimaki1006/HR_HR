@@ -1,3 +1,4 @@
+import { BackToFlow } from '../../shared/backToFlow';
 import { WINBACK_URL } from './winbackList';
 
 /** 既存の取引 URL とビュー条件はそのまま持ち、応募だけ別モードにする。 */
@@ -16,6 +17,7 @@ export function modeUrl(search: string, applicants: boolean): string {
 export function CrmModeSwitch({ applicants = false, winback = false, showWinback = false }: { applicants?: boolean; winback?: boolean; showWinback?: boolean }) {
   const search = window.location.search;
   return <nav aria-label="CRM のモード" className="crm-mode-switch">
+    <BackToFlow />
     <a href={modeUrl(search, false)} aria-current={!applicants && !winback ? 'page' : undefined}>取引</a>
     {(showWinback || winback) && <a href={WINBACK_URL} aria-current={winback ? 'page' : undefined}>再契約の先</a>}
     <a href={modeUrl(search, true)} aria-current={applicants ? 'page' : undefined}>応募</a>

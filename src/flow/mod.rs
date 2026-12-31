@@ -24,6 +24,7 @@ pub mod drafts;
 pub mod external;
 pub mod feeds;
 pub mod heartbeat;
+pub mod links;
 pub mod list_intake;
 pub mod maekaku;
 pub mod members;
@@ -135,7 +136,7 @@ pub struct FlowTask {
     pub can_mark_done: bool,
     /// HubSpot で開く (portal ID とオブジェクト ID から作る。対象が 1 件に決まらないときは一覧)
     pub hubspot_url: String,
-    /// 案件管理・CRM の該当ページ
+    /// 行の仕事をする画面 (案件管理・CRM の取引か一覧)。無ければ「やること」でその行を開いた形 (`links::app_url`)
     pub app_url: Option<String>,
 }
 

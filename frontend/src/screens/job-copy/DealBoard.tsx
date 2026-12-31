@@ -26,7 +26,7 @@ const PAGE_SIZE = 20;
 const boardSignalCards: (readonly [string, string, string])[] = signalCards.flatMap((card): (readonly [string, string, string])[] => card[0] === 'mtg' ? [card, ['mtg_gap', 'MTGが30〜59日', '最後のMTGから30〜59日']] : [card]);
 // 一覧のタグは短い名前で出す。日数などの長い文は、指を乗せたときと「数字を見る」で見られる（日数の多くは右の列にもある）。
 const shortReasonLabels: Record<DealBoardReason['kind'], string> = {
-  expiration: '満了間近', expired: '満了後も稼働', contact: '接触が空いている', stalled: '応募が止まっている', first_contract: '初回の応募が少ない',
+  expiration: '満了 60 日以内', expired: '満了日を過ぎた契約', contact: '接触が空いている', stalled: '14 日応募なし', first_contract: '初回の応募が少ない',
   nps: '満足度が低い', target: '採用目標の半分未満', cpa: '採用単価が高い', mtg: 'MTGが60日以上', mtg_gap: 'MTGが30〜59日',
 };
 // 急ぐタグは赤、それ以外は控えめな色にする。上の絞り込みのボタンも同じタグに赤い印を付ける。

@@ -47,7 +47,7 @@ export function overdueDays(due: string | null | undefined, today = todayJst()):
 export function OverdueBadge({ due, expiration = null }: { due: string | null | undefined; /** 契約満了日。満了から8週を過ぎた案件は、やることに出さないので赤い札にしない。 */ expiration?: string | null }) {
   const days = overdueDays(due);
   const sinceEnd = overdueDays(expiration);
-  if (days !== null && sinceEnd !== null && sinceEnd >= 56) return <span className="nt-note">（満了から{sinceEnd}日たった案件のため、やることには出していません）</span>;
+  if (days !== null && sinceEnd !== null && sinceEnd >= 56) return <span className="nt-note">（満了から{sinceEnd}日たった案件のため、次のアクションの予定には出していません）</span>;
   return days === null ? null : <span className="nt-overdue">{days}日過ぎています</span>;
 }
 /** compact: 表の中に置くときの短い文字。読み上げと title は全文のまま。 */

@@ -113,8 +113,8 @@ export function JobCopyHome({ onOpenCompany, onOpenListing, onOpenDeal, cache }:
     {error && <p role="alert">{error}</p>}
     {!data && !error && <p role="status">サマリーを読み込んでいます…</p>}
     {data?.status === 'preparing' && <ListingPreparationNotice progress={data.progress} />}
-    {data?.status === 'ready' && data.work?.status === 'preparing' && <section className="jh-todo"><h2>やること</h2><p role="status">担当者とやることを集計しています…</p></section>}
-    {data?.status === 'ready' && data.work?.status === 'failed' && <p role="alert">担当者とやることの情報を読み込めませんでした。再読み込みしてください。</p>}
+    {data?.status === 'ready' && data.work?.status === 'preparing' && <section className="jh-todo"><h2>次のアクションの予定</h2><p role="status">担当者と次のアクションの予定を集計しています…</p></section>}
+    {data?.status === 'ready' && data.work?.status === 'failed' && <p role="alert">担当者と次のアクションの予定の情報を読み込めませんでした。再読み込みしてください。</p>}
     {ready && <>
       {work && <><OwnerFilter work={work} /><div className="jh-panel jh-todo-panel"><OwnerTodo work={work} onOpenCompany={onOpenCompany} onOpenDeal={onOpenDeal} onShowList={() => { setReload(value => value + 1); }} /><ApplicantReportLine /><UnlinkedMtgLine /></div></>}
       <section aria-labelledby="jh-look" className="jh-panel"><div className="jh-section-head"><h2 id="jh-look">気になる求人</h2><InfoTip className="jc-infotip-aside" iconFirst label="数え方を見る"><p>応募・課金のカードは掲載中の求人だけを数えています。応募・課金は媒体の週ごとの実績で、実績のない求人は増減に入りません。直近4週とその前の4週を比べ、{ready.rules.trend_min_diff}件以上、または{ready.rules.trend_min_percent}%以上の差を増減として数えます。応募がゼロのまま・ゼロになった求人は分けて表示します。</p><p>求人の一覧を読み込んだ時刻：{formatDateTimeJst(ready.index_built_at, '日時不明')}。媒体の実績はこの時刻ではなく、週ごとに届いた分までです。</p><ul>{cards.map(item => <li key={item.key}>{item.title}：{item.rule}</li>)}<li>直近7日に変更：{recentChangesRule}</li><ListingMovesRule moves={recent.data.status === 'ready' ? recent.data.moves : null} /></ul><p>色の意味：橙は注意、灰は0件です。</p></InfoTip></div>

@@ -125,6 +125,33 @@ impl From<crate::auth::consulting_testers::NotTester> for ReadError {
         ReadError(NotTester::STATUS, NotTester::CODE)
     }
 }
+/// テスターか管理者だけを通す（案件管理と同じ認可を通したあとに呼ぶ）。
+/// 「やること」から進む画面（今週の見直し・急に減った案件・MTG の前に・応募の報告）は、どれもこの条件（D161）。
+pub(super) async fn require_tester_or_admin(
+    state: &AppState,
+    session: &Session,
+) -> Result<(), ReadError> {
+    if crate::auth::consulting_testers::require(session, state)
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
+    let email: String = session
+        .get(SESSION_USER_KEY)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if crate::handlers::nav::is_admin_user(state, &email).await {
+        return Ok(());
+    }
+    Err(ReadError(
+        crate::auth::consulting_testers::NotTester::STATUS,
+        crate::auth::consulting_testers::NotTester::CODE,
+    ))
+}
+
 fn fail(code: &'static str) -> ReadError {
     ReadError(StatusCode::BAD_GATEWAY, code)
 }

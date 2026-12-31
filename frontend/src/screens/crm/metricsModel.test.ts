@@ -37,7 +37,7 @@ describe('stripItems', () => {
     const items = stripItems(FIXTURE_TODAY);
     expect(items?.map(i => [i.key, i.label, i.value, i.compare, i.compareShort, i.extra])).toEqual([
       ['outbound', '架電数', '52', 'チーム平均 47.5', '平均47.5', '着信 3'],
-      ['contacts', '接触件数', '14', 'チーム平均 11.3', '平均11.3', null],
+      ['contacts', '接触（入力）', '14', 'チーム平均 11.3', '平均11.3', null],
       ['scheduled', '日程設定件数', '9', 'チーム平均 6.8', '平均6.8', null],
       ['appointments', 'アポ', '2', 'チーム平均 1.1', '平均1.1', null],
     ]);
