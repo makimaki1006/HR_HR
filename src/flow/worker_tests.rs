@@ -519,6 +519,11 @@ async fn かけ直す行は架電禁止の会社を出さず件数だけを知�
                 deal("4", json!({})),
                 // 同じ会社に契約中の取引
                 deal("5", json!({})),
+                // 同じ会社の別の取引の理由が、本部一括だけ (D204)・本部一括と印
+                deal("6", json!({})),
+                deal("7", json!({})),
+                // その取引が本部一括
+                deal("8", json!({"bpo_4": "本部一括"})),
             ],
             links: vec![
                 link("deals", "companies", "1", &[901]),
@@ -529,8 +534,19 @@ async fn かけ直す行は架電禁止の会社を出さず件数だけを知�
                 link("companies", "deals", "904", &[4, 14]),
                 link("deals", "companies", "5", &[905]),
                 link("companies", "deals", "905", &[5, 15]),
+                link("deals", "companies", "6", &[906]),
+                link("companies", "deals", "906", &[6, 16, 26]),
+                link("deals", "companies", "7", &[907]),
+                link("companies", "deals", "907", &[7, 17, 27]),
             ],
             objects: vec![
+                other("16", json!({"bpo_4": "本部一括"})),
+                other("26", json!({"bpo_4": "リスト被り"})),
+                other("17", json!({"bpo_4": "本部一括"})),
+                other(
+                    "27",
+                    json!({"bpo_4": "リスト被り", "forbidden_destination_of_call": "はい"}),
+                ),
                 other("13", json!({"forbidden_destination_of_call": "はい"})),
                 other("14", json!({"bpo_4": "架空の理由"})),
                 other(
@@ -550,7 +566,7 @@ async fn かけ直す行は架電禁止の会社を出さず件数だけを知�
         assert!(
             r.problems
                 .iter()
-                .any(|p| p.contains("確かめられなかった取引が 4 件")),
+                .any(|p| p.contains("確かめられなかった取引が 6 件")),
             "{rule}: {:?}",
             r.problems
         );
@@ -561,9 +577,10 @@ async fn かけ直す行は架電禁止の会社を出さず件数だけを知�
         let r = flow.response(t1, |_| true);
         let note = rule == "J08c";
         assert_eq!(r.tasks.len(), 1, "{rule}: {:?}", r.problems);
-        assert_eq!(r.tasks[0].count, Some(if note { 4 } else { 2 }), "{rule}");
-        assert_eq!(r.tasks[0].action.contains("うち 2 件は、かける前に"), note);
-        let hidden = format!("印がある {} 件を出していません", if note { 1 } else { 3 });
+        assert_eq!(r.tasks[0].count, Some(if note { 6 } else { 3 }), "{rule}");
+        let noted = format!("うち {} 件は、かける前に", if note { 4 } else { 1 });
+        assert!(r.tasks[0].action.contains(&noted), "{rule}");
+        let hidden = format!("印がある {} 件を出していません", if note { 2 } else { 5 });
         assert!(
             r.problems.iter().any(|p| p.contains(&hidden)),
             "{rule}: {:?}",
@@ -588,12 +605,48 @@ async fn かけ直す行は架電禁止の会社を出さず件数だけを知�
             .collect();
         let same = super::worker::COMPANY_NO_CALL_NOTE;
         let want = if note {
-            std::collections::BTreeMap::from([("1", ""), ("3", same), ("4", same), ("5", "")])
+            std::collections::BTreeMap::from([
+                ("1", ""),
+                ("3", same),
+                ("4", same),
+                ("5", ""),
+                ("6", same),
+                ("7", same),
+            ])
         } else {
-            std::collections::BTreeMap::from([("1", ""), ("5", "")])
+            std::collections::BTreeMap::from([("1", ""), ("5", ""), ("6", same)])
         };
         assert_eq!(notes, want, "{rule}");
     }
+}
+
+/// D203: 始めていない決まり (J14c) は行を出さず、当てはまる件数だけを知らせる
+#[tokio::test]
+async fn 始めていない決まりは件数だけを知らせる() {
+    let deal = |id: &str, owner: &str| {
+        let p = json!({
+            "dealname": format!("架空取引{id}"), "pipeline": "681393283", "dealstage": "4766236380",
+            "hs_v2_date_entered_current_stage": "2026-11-02T03:00:00Z", "hubspot_owner_id": owner
+        });
+        ("4766236380".to_string(), json!({"id": id, "properties": p}))
+    };
+    let (client, _st) = start_fake(Fake {
+        results: vec![deal("1", "101"), deal("2", "101"), deal("3", "102")],
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J14c").await;
+    let t0 = at("2026-12-21T10:00:00+09:00");
+    flow.run_cycle(&client, None, t0, "1234").await;
+    let r = flow.response(t0, |_| true);
+    assert!(r.tasks.is_empty(), "{:?}", r.tasks);
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("当てはまる取引が 3 件あります")),
+        "{:?}",
+        r.problems
+    );
 }
 
 async fn only(rule: &str) -> Arc<FlowState> {
@@ -1572,6 +1625,20 @@ async fn 範囲より前の件数は普段とは別の枠で数え_429ならそ�
         (1..=RANGE_SEARCH_BUDGET).contains(&s.range_searches),
         "{s:?}"
     );
+    // 記録を読んで数える決まりは、枠で止めたら「途中まで」と出す
+    let r = flow.response(at(NOW), |_| true);
+    let cut = |p: &String| p.contains("古い取引は件数が多く") && p.contains("途中まで");
+    let label = "今回の商談日を入れる（リクロジエージェント）";
+    // 次の周回からは、ほかの決まりが枠を使い終わっているので、枠の全部で読む
+    let mut told = r.problems.iter().any(|p| cut(p));
+    for i in 1..8 {
+        let t = at(NOW) + chrono::Duration::minutes(15 * i);
+        let s = flow.run_cycle(&client, None, t, "1234").await;
+        assert!(s.range_searches <= RANGE_SEARCH_BUDGET, "{s:?}");
+        let r = flow.response(t, |_| true);
+        told |= r.problems.iter().any(|p| cut(p) && p.contains(label));
+    }
+    assert!(told);
     // 429: 数え始めた 1 回目で止め、残りの決まりは次の周回に回す
     let (client, st2) = start_fake(Fake {
         rate_limited: Some("\"limit\":1}".into()),

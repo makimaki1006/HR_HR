@@ -177,6 +177,8 @@ struct Inner {
     range: HashMap<String, (u64, DateTime<FixedOffset>)>,
     /// 範囲より前の記録 (`count_old` の決まり。決まりID → (記録, 読んだ時刻))。判定が件数だけを数える
     old: HashMap<String, (Vec<FlowRecord>, DateTime<FixedOffset>)>,
+    /// `old` のうち、1 周の枠を超えて途中までしか読めなかった決まり
+    old_cut: HashSet<String>,
     /// 最後に読めた HR_HR 側の記録
     own_records: Option<Vec<FlowRecordValue>>,
     /// 「まだ入っていない」と入れた請求のうち期日を過ぎたもの (最後に読めた行と注意。J16e、[`super::hand::unpaid`])
@@ -1172,15 +1174,23 @@ impl FlowState {
                 if range_used + need > RANGE_SEARCH_BUDGET {
                     break;
                 }
-                range_used += need;
+                let left = RANGE_SEARCH_BUDGET - range_used;
                 let mut s = ReadStats::default();
                 let days = cfg.lookback_days;
                 // 条件も見て数える決まりは、記録を読んでおき、件数は判定で数える
                 let counted = if rule.rule.count_old {
-                    read::read_out_of_range(client, rule, p, today, &cal, days, &mut s)
+                    read::read_out_of_range(client, rule, p, today, &cal, days, left, &mut s)
                         .await
-                        .map(|r| {
-                            inner.old.insert(rule.rule.id.clone(), (r, now));
+                        .map(|(r, cut)| {
+                            // ほかの決まりが枠を使った残りで足りなければ、次の周回で読み直す
+                            if !cut || range_used == 0 {
+                                inner.old.insert(rule.rule.id.clone(), (r, now));
+                                if cut {
+                                    inner.old_cut.insert(rule.rule.id.clone());
+                                } else {
+                                    inner.old_cut.remove(&rule.rule.id);
+                                }
+                            }
                             None
                         })
                 } else {
@@ -1203,6 +1213,7 @@ impl FlowState {
                         }
                     }
                 }
+                range_used += s.searches;
                 s.range_searches = s.searches;
                 stats.add(s);
             }
@@ -1857,6 +1868,16 @@ impl FlowState {
                 continue;
             }
             let mut out = detect(rule, &records, &ctx);
+            // 始めるかを決めていない決まりは、行を出さず件数だけを知らせる (D203)
+            if rule.rule.count_only {
+                let n: u32 = out.tasks.drain(..).map(|t| t.count.unwrap_or(1)).sum();
+                if n > 0 {
+                    problems.push(format!(
+                        "「{}」: 当てはまる取引が {n} 件あります（この行は始めていないので、やることには出していません）",
+                        rule.rule.label
+                    ));
+                }
+            }
             // 担当ごとの件数は 1 日 1 回なので、いつ数えた件数かを添える
             if rule.rule.aggregate == Some(Aggregate::Owner) {
                 if let Some(counts) = inner.owner_counts.get(&rule.rule.id) {
@@ -1921,6 +1942,12 @@ impl FlowState {
                     rule.rule.label,
                     rule.rule.lookback_days.unwrap_or(cfg.lookback_days),
                     out.out_of_range
+                ));
+            }
+            if rule.rule.count_old && inner.old_cut.contains(&rule.rule.id) {
+                problems.push(format!(
+                    "「{}」: 古い取引は件数が多く、{CUT_SHORT}",
+                    rule.rule.label
                 ));
             }
         }
@@ -2468,12 +2495,15 @@ pub(crate) async fn apply_winback(
                     }
                     "show"
                 }
-                Some(WinbackVerdict::Blocked) if note == Some(true) => {
+                // 本部一括・リスト被りは「かけるな」ではないので、どの決まりでも添えて出す (D204)
+                Some(WinbackVerdict::Blocked | WinbackVerdict::CompanySoft)
+                    if note == Some(true) || answer == Some(&WinbackVerdict::CompanySoft) =>
+                {
                     r.props
                         .insert(WINBACK_NOTES.into(), COMPANY_NO_CALL_NOTE.into());
                     "show"
                 }
-                Some(WinbackVerdict::Blocked) => "blocked",
+                Some(WinbackVerdict::Blocked | WinbackVerdict::CompanySoft) => "blocked",
                 Some(WinbackVerdict::Contracted) => "contracted",
                 Some(WinbackVerdict::NewerDeal) => "newer",
                 Some(WinbackVerdict::Unread) | None => "unread",

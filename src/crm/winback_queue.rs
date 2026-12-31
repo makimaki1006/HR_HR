@@ -15,8 +15,8 @@
 use super::*;
 use crate::flow::detect::parse_hubspot_time;
 use crate::flow::drafts::winback::{
-    blocked_reason, is_contracted, is_suspect, MANY_COMPANY_DEALS, MANY_COMPANY_DEALS_NOTE,
-    MAX_MANY_COMPANY_DEALS, MAX_OTHER_DEALS, OTHER_PROPS,
+    blocked_reason, is_contracted, is_suspect, soft_block_only, MANY_COMPANY_DEALS,
+    MANY_COMPANY_DEALS_NOTE, MAX_MANY_COMPANY_DEALS, MAX_OTHER_DEALS, OTHER_PROPS,
 };
 use crate::flow::rules::{self, FlowConfig, NoCallStage, PipelineDef, Pipelines};
 use crate::flow::worker::FlowState;
@@ -176,6 +176,8 @@ pub enum WinbackVerdict {
     Show(Vec<String>),
     /// その取引か同じ会社の取引が、架電禁止・担当者ブロック・着信拒否
     Blocked,
+    /// 同じ会社のほかの取引にあるブロックの理由が、本部一括・リスト被りだけ (架電禁止だけを見るとき。D204)
+    CompanySoft,
     /// 同じ会社の契約が続いている
     Contracted,
     /// 解約のあとに同じ会社の取引ができている
@@ -209,6 +211,7 @@ pub async fn check_winback(
             } {
                 Verdict::Show(n) => WinbackVerdict::Show(n),
                 Verdict::Blocked => WinbackVerdict::Blocked,
+                Verdict::CompanySoft => WinbackVerdict::CompanySoft,
                 Verdict::Contracted => WinbackVerdict::Contracted,
                 Verdict::NewerDeal => WinbackVerdict::NewerDeal,
                 Verdict::Unread => WinbackVerdict::Unread,
@@ -221,6 +224,7 @@ pub async fn check_winback(
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Blocked,
+    CompanySoft,
     Contracted,
     NewerDeal,
     Unread,
@@ -236,7 +240,8 @@ struct Others<'a> {
     many: bool,
 }
 
-/// 架電禁止だけを見る。その取引か同じ会社のほかの取引に付いていれば `Blocked`
+/// 架電禁止だけを見る。その取引か同じ会社のほかの取引に付いていれば `Blocked` (同じ会社のほかの取引の
+/// 本部一括・リスト被りだけなら `CompanySoft`)
 fn judge_no_call(deal: &HubSpotRecord, others: &Others<'_>, no_call: &[NoCallStage]) -> Verdict {
     if blocked_reason(&deal.properties, no_call).is_some() {
         return Verdict::Blocked;
@@ -244,11 +249,16 @@ fn judge_no_call(deal: &HubSpotRecord, others: &Others<'_>, no_call: &[NoCallSta
     let Some(rows) = &others.deals else {
         return Verdict::Unread;
     };
-    if rows
+    let mut blocked = rows
         .iter()
-        .any(|r| blocked_reason(&r.properties, no_call).is_some())
-    {
-        return Verdict::Blocked;
+        .filter(|r| blocked_reason(&r.properties, no_call).is_some())
+        .peekable();
+    if blocked.peek().is_some() {
+        return if blocked.all(|r| soft_block_only(&r.properties, no_call)) {
+            Verdict::CompanySoft
+        } else {
+            Verdict::Blocked
+        };
     }
     let mut notices = Vec::new();
     if rows.iter().any(|r| is_suspect(r)) {
@@ -279,6 +289,8 @@ fn judge(
 ) -> Verdict {
     let cautions = match judge_no_call(deal, others, no_call) {
         Verdict::Show(n) => n,
+        // 再契約の先では、本部一括・リスト被りの会社も外す
+        Verdict::CompanySoft => return Verdict::Blocked,
         v => return v,
     };
     let rows = others.deals.as_deref().unwrap_or(&[]);

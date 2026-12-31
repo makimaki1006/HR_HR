@@ -1066,6 +1066,10 @@ fn table() -> FlowConfig {
     cfg.roles
         .insert(role_key(UNIT_LEAD, "第1"), "lead@example.com".into());
     cfg.go_live_date = FlowConfig::default_rules().go_live_date;
+    // 件数だけにしてある決まり (D203) も、始めたときに行が出るかを見る
+    for r in &mut cfg.rules {
+        r.count_only = false;
+    }
     cfg
 }
 
@@ -1805,6 +1809,15 @@ async fn agent(c: &mut Chain) {
     )
     .await;
     let t = "2027-05-14T14:00";
+    c.stage(FS_DEAL, t, AGENT, "4766373572");
+    c.step("アポ再調整になった (D203)", t, &[]).await;
+    c.step(
+        "日を取り直していない翌営業日",
+        "2027-05-17T10:00",
+        &[("J09b", "fs1", "2027-05-19")],
+    )
+    .await;
+    let t = "2027-05-17T14:00";
     c.stage(FS_DEAL, t, AGENT, "4766373573");
     c.step("商談済｜検討中へ移した", t, &[]).await;
     c.set(FS_DEAL, t, &[("risuto_saikadennbi", "2027-05-20")]);

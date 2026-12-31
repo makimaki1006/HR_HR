@@ -63,6 +63,7 @@ pub(super) fn pipelines() -> Pipelines {
                     ("4766327533", "アポ確定"),
                     ("4766327534", "開拓合意"),
                     ("4766373573", "商談済｜検討中"),
+                    ("4766373572", "アポ再調整"),
                     ("4766236380", "契約締結"),
                 ],
             ),
@@ -320,7 +321,7 @@ fn 既定の表の済みと範囲() {
         .filter(|r| r.count_old)
         .map(|r| r.id.as_str())
         .collect();
-    assert_eq!(counted, ["J13c", "J15b", "J19c"]);
+    assert_eq!(counted, ["J07c", "J13c", "J15b", "J19c"]);
     // 保存した表が古いままなら、管理者に知らせる
     assert!(cfg.rules_without_redo().is_empty());
     let mut old = cfg.clone();
@@ -3723,6 +3724,39 @@ fn 保存した表に再契約の先の条件が無ければ知らせる() {
         cfg.rules_without_no_call_clear(),
         ["実施できなかった商談を取り直す"]
     );
+}
+
+/// D203: 後から足したステージが HubSpot から消えても、そのステージだけを外して知らせ、もとからの行は動かす。
+/// もとからのステージが無い・1 つも残らないときは、決まりごと止める
+#[test]
+fn 足した側のステージが消えたらそのステージだけを外す() {
+    let without = |gone: &[&str]| {
+        let mut p = pipelines();
+        for d in &mut p.deals {
+            d.stages.retain(|(id, _)| !gone.contains(&id.as_str()));
+        }
+        resolve(&super::rules::FlowConfig::default_rules(), &p)
+    };
+    let (rules, problems) = without(&["4766327533", "1078254418", "1078254419", "4766373572"]);
+    for id in ["J07", "J08", "J09b", "J15", "J15c"] {
+        let r = rules.iter().find(|r| r.rule.id == id).expect(id);
+        assert!(!r.stages.is_empty(), "{id}");
+        let label = format!("「{}」: {}", r.rule.label, super::rules::STAGE_DROPPED);
+        assert!(
+            problems.iter().any(|p| p.starts_with(&label)),
+            "{problems:?}"
+        );
+    }
+    // アポ確定だけを見る J07c は止まる
+    assert!(!rules.iter().any(|r| r.rule.id == "J07c"));
+    // もとからのステージが無い
+    let (rules, _) = without(&["52035886"]);
+    assert!(!rules
+        .iter()
+        .any(|r| ["J07", "J08"].contains(&r.rule.id.as_str())));
+    // 1 つも残らない
+    let (rules, _) = without(&["4766327532", "4766327534", "4766373573"]);
+    assert!(!rules.iter().any(|r| r.rule.id == "J08e"));
 }
 
 /// 行の仕事をする画面を開く (13 番)。保存した決まりの表の行き先が古くても、行の形から決める
