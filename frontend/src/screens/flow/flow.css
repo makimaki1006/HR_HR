@@ -54,6 +54,7 @@
 .flow-num { text-align: right; white-space: nowrap; }
 .flow-links { display: flex; flex-direction: column; gap: 4px; }
 .flow-links a { color: #0a5fb4; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.flow-list-note { max-width: 260px; color: var(--jc-muted); font-size: 12px; line-height: 1.5; }
 .flow-none { color: var(--jc-muted); }
 
 /* 印。文字と記号が本体で、色は左の太い線だけ（見え方が違っても区別できる）。 */

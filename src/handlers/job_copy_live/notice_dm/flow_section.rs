@@ -474,7 +474,11 @@ fn row(t: &FlowTask, today: &str) -> String {
         .as_deref()
         .filter(|u| u.starts_with('/'))
         .unwrap_or(SCREEN);
-    format!("・{}{count}{days}　{}", escape(&t.title), link(url, "開く"))
+    format!(
+        "・{}{count}{days}　{}",
+        escape(&t.title),
+        link(&crate::flow::links::with_back(url), "開く")
+    )
 }
 
 /// 同じ種類が多いときの 1 行。担当ごとに件数をまとめた行は、中の件数の合計も添える。
@@ -961,6 +965,30 @@ mod tests {
             .map(|i| own("J22c", &format!("q{i}"), &i.to_string(), TODAY))
             .collect();
         assert!(lines_and_quiet(&input(&many, Role::Cs, ME)).1.is_empty());
+    }
+
+    /// 点がまだ無いときも一覧が出るよう、行の URL に「やることから開いた」印を付ける (印があると今の順に戻る)
+    #[test]
+    fn a_row_opens_its_screen_with_the_mark_to_fall_back_and_return() {
+        let mut t = task(
+            "J04",
+            "配ったリストに架電する",
+            "架空 花子 さんの担当分",
+            DAY,
+            0,
+            Some(ME),
+            AssigneeSource::DealField,
+        );
+        t.count = Some(12);
+        t.app_url = Some("/app/crm?owner=301&sort=contact_score_desc".into());
+        let text = row(&t, DAY);
+        assert!(
+            text.contains("</app/crm?owner=301&amp;sort=contact_score_desc&amp;back=flow|開く>"),
+            "{text}"
+        );
+        // 「やること」自身を開く行には付けない
+        t.app_url = Some("/app/flow?task=J01%3Acal".into());
+        assert!(row(&t, DAY).contains("</app/flow?task=J01%3Acal|開く>"));
     }
 
     #[test]

@@ -582,6 +582,24 @@ describe("API を読む", () => {
     expect(reads.at(-1)).toContain("owner=me");
   });
 
+  it("件数の行には、開く一覧が件数と合わない理由を書く。J04 は一覧に出ない分も書く", async () => {
+    setUrl("");
+    const list = (junction: string): FlowTask => ({
+      ...row(1, junction, "2099-01-01"),
+      key: `${junction}:owner:101`,
+      object_id: "",
+      count: 3,
+      app_url: "/app/crm?owner=101",
+    });
+    installFetch(() =>
+      jsonResponse({ ...buildEmptyResponse(), tasks: [list("J04"), list("J11"), row(7, "J07", "2099-01-01")] }),
+    );
+    render(<FlowScreen />);
+    const notes = await screen.findAllByText(/対象でない取引も入ります。.*「取引を並べる」/);
+    expect(notes).toHaveLength(2);
+    expect(screen.getAllByText(/新しい「未済」は、対象に入っていても架電一覧には出ません/)).toHaveLength(1);
+  });
+
   it("今週の見直しへ行ける", async () => {
     setUrl("");
     installFetch(() => jsonResponse(buildEmptyResponse()));

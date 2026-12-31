@@ -286,6 +286,19 @@ export function taskLinks(task: FlowTask, isAdmin: boolean): TaskLink[] {
   return links.map((link) => ({ ...link, href: withBack(link.href) }));
 }
 
+/**
+ * 件数だけの行から開く架電一覧が、行の件数と合わない理由。一覧を開く行でなければ null。
+ * 一覧には日数の条件が付かない。架電一覧の表に無いステージの取引は、開いても出ない（D176）。
+ */
+export function listNote(task: FlowTask): string | null {
+  if (!hasMembers(task) || !task.app_url?.startsWith(`${CRM_TOP}?`)) return null;
+  const more =
+    "この一覧には、まだ日数がたっていないなど、対象でない取引も入ります。対象の取引だけを見るときは「取引を並べる」を押してください。";
+  return task.junction === "J04" || task.junction === "J03"
+    ? `${more}リクロジエージェントの新しい「未済」は、対象に入っていても架電一覧には出ません。`
+    : more;
+}
+
 /** 担当 1 人（管理者の「全員」を人で絞る欄）。 */
 export interface Person {
   /** メール。担当が無い行は空 */

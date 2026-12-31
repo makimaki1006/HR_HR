@@ -2017,6 +2017,16 @@ async fn screens_reached_from_the_task_list_open_for_testers_and_admins() {
     config.consulting_testers =
         crate::auth::consulting_testers::ConsultingTesters::from_list("tester@example.test");
     config.admin_emails = vec!["admin@example.test".into()];
+    // 管理画面でだけ管理者にした人 (accounts.role)。役割の控えに入れておく
+    const BY_ROLE: &str = "admin-by-role@example.test";
+    crate::crm::rbac::global_role_cache().put(
+        BY_ROLE,
+        std::time::Instant::now(),
+        crate::crm::rbac::RoleLookup::Found(crate::crm::rbac::CrmRole::Admin),
+    );
+    let session = seeded_session(BY_ROLE, LOGIN_METHOD_GOOGLE_OIDC).await;
+    let nav = crate::handlers::nav::features_for_session(&session, &state).await;
+    assert!(nav.flow && !nav.ask, "ナビにも出す: {nav:?}");
     // service が無いので、認可を通った要求は別のエラーになる
     let access = Access {
         service: None,
@@ -2037,6 +2047,7 @@ async fn screens_reached_from_the_task_list_open_for_testers_and_admins() {
         for (email, open) in [
             ("tester@example.test", true),
             ("admin@example.test", true),
+            (BY_ROLE, true),
             ("reader@example.test", false),
         ] {
             let mut request = axum::http::Request::get(path)

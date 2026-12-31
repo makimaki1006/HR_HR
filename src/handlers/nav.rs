@@ -25,7 +25,6 @@ use ts_rs::TS;
 
 use super::helpers::escape_html;
 use crate::auth::SESSION_USER_KEY;
-use crate::config::AppConfig;
 use crate::AppState;
 
 /// ナビ項目の種類。`legacy_tab` は旧シェルの HTMX タブ (`/tab/*` partial)、
@@ -676,14 +675,13 @@ pub fn nav_groups() -> Vec<NavGroup> {
         .collect()
 }
 
-/// 管理者判定 (旧 `dashboard_page` から移動)。config の admin_emails で判定する (DB 往復を避ける)。
-/// `upsert_account` は「昇格のみ」なので config に載っている限り DB 側も admin になる。
-/// 実際の入場ゲートは `require_admin_mw` (DB の role を見る) で、ここはリンクの出し分けだけに使う。
-pub fn is_admin(config: &AppConfig, user_email: &str) -> bool {
-    config
-        .admin_emails
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case(user_email))
+/// 管理者か。`ADMIN_EMAILS` のほか、管理画面で管理者にした人 (`accounts.role`) も入る。
+/// 「やること」・CRM の API と同じ役割の決め方 (`crm::rbac`。監査 DB の答えは短い間覚える)
+pub async fn is_admin_user(state: &AppState, user_email: &str) -> bool {
+    use crate::crm::rbac;
+    let cache = rbac::global_role_cache();
+    let lookup = rbac::lookup_role(state, &cache, user_email, std::time::Instant::now()).await;
+    rbac::finalize_role(lookup, user_email, &state.config.admin_emails).is_admin()
 }
 
 /// ヘッダー右側のリンク。旧シェルの並び (管理 / 設定 / ログアウト) と同じ。
@@ -864,6 +862,7 @@ pub async fn features_for_session(session: &Session, state: &Arc<AppState>) -> N
     let tester = crate::auth::consulting_testers::require(session, state)
         .await
         .is_ok();
+    let admin = is_admin_user(state, &user_email).await;
     NavFeatures {
         crm: crate::crm::rbac::session_may_open_crm(
             session,
@@ -872,8 +871,8 @@ pub async fn features_for_session(session: &Session, state: &Arc<AppState>) -> N
         )
         .await,
         ask: tester,
-        flow: flow_visible(tester, is_admin(&state.config, &user_email)),
-        list_intake: list_intake_visible(is_admin(&state.config, &user_email)),
+        flow: flow_visible(tester, admin),
+        list_intake: list_intake_visible(admin),
         ..NavFeatures::from_env()
     }
 }
@@ -886,7 +885,7 @@ pub async fn api_nav(State(state): State<Arc<AppState>>, session: Session) -> Js
         .ok()
         .flatten()
         .unwrap_or_else(|| "unknown".to_string());
-    let admin = is_admin(&state.config, &user_email);
+    let admin = is_admin_user(&state, &user_email).await;
     let features = features_for_session(&session, &state).await;
     let mut nav = build_nav_response(user_email, admin, &features);
     nav.consulting_tester = features.ask;
@@ -1111,16 +1110,6 @@ mod tests {
             r#"<a href="/admin/usage" class="text-slate-400 hover:text-white text-sm transition" title="利用状況・ユーザー管理">管理</a>"#
         );
         assert_eq!(render_legacy_admin_link(false), "");
-    }
-
-    #[test]
-    fn is_adminは大文字小文字を区別しない() {
-        let mut config = crate::config::AppConfig::from_env();
-        config.admin_emails = vec!["Boss@f-a-c.co.jp".to_string()];
-        assert!(is_admin(&config, "boss@f-a-c.co.jp"));
-        assert!(!is_admin(&config, "staff@f-a-c.co.jp"));
-        config.admin_emails.clear();
-        assert!(!is_admin(&config, "boss@f-a-c.co.jp"));
     }
 
     #[test]
