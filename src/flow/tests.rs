@@ -2252,21 +2252,25 @@ fn 続きの契約は1行だけにし_新しい契約と再契約は今までど
         d
     };
     let with = |d: Vec<super::detect::CompanyDeal>| deal(Some(d));
-    // 続き: 前の契約が継続済・運用中・満了が空
-    for (stage, end) in [
-        ("66848546", "2026-12-09"),
-        ("52016156", "2026-12-31"),
-        ("1216616083", ""),
+    // 続き (D178): 解約済でない前の契約 (継続済・運用中) が、ちょうど前の日に満了
+    let mine = || prior("66848546", "2026-06-10", "2026-12-09");
+    let other_site_ended = prior("52016159", "2026-08-01", "2026-11-30");
+    let other_site_running = prior("52016156", "2026-08-01", "2027-01-31");
+    for others in [
+        vec![mine()],
+        vec![prior("52016156", "2026-06-10", "2026-12-09")],
+        // 別の拠点の新しい契約が解約になっていても・運用中でも、自分の前の契約で見る
+        vec![mine(), other_site_ended.clone()],
+        vec![other_site_running.clone(), mine()],
     ] {
-        let r = with(vec![prior(stage, "2026-06-10", end)]);
-        assert_eq!(shown(&r), ["J19c"], "{stage} {end}");
+        assert_eq!(shown(&with(others.clone())), ["J19c"], "{others:?}");
     }
-    let t = run.one("J19c", &[with(vec![prior("66848546", "2026-06-10", "")])]);
+    let t = run.one("J19c", &[with(vec![mine()])]);
     assert_eq!(t.assignee_email.as_deref(), Some("cs1@example.com"));
     assert_eq!(t.due_on, "2026-12-11");
     assert!(t.can_mark_done);
     // 初回 MTG の予定日の記録が入っていても、続きの契約に J19b は出さない
-    let mut r = with(vec![prior("66848546", "2026-06-10", "")]);
+    let mut r = with(vec![mine()]);
     r.props
         .insert("record:first_mtg_date".into(), "2026-12-14".into());
     run.none("J19b", &[r.clone()]);
@@ -2280,20 +2284,25 @@ fn 続きの契約は1行だけにし_新しい契約と再契約は今までど
         vec![prior("1049738304", "2026-06-10", "")],
         vec![later],
         vec![other_deal(SHO, "52017683", 1, "2026-06-10")],
-        // 解約の後の再契約。前に続いていた契約があっても、一番新しい契約の解約で切れる
+        // 解約の後の再契約。前の日に満了していても、解約なら続きではない
+        vec![prior("52016159", "2026-06-10", "2026-12-09")],
         vec![
             prior("66848546", "2025-06-10", "2025-12-09"),
             prior("52016159", "2025-12-10", "2026-09-30"),
         ],
-        // 満了から 90 日より空いた・満了がずっと先の、並んで動く契約 (拠点の追加)
-        vec![prior("66848546", "2025-06-10", "2026-06-09")],
-        vec![prior("52016156", "2026-11-10", "2027-05-09")],
+        // 別の拠点の契約が、近い日に満了しているだけ (前後の 1 日違い・25 日後・運用中)
+        vec![prior("52016156", "2026-06-10", "2026-12-08")],
+        vec![prior("52016156", "2026-06-10", "2026-12-10")],
+        vec![prior("52016156", "2026-07-05", "2027-01-04")],
+        vec![other_site_running, other_site_ended],
+        // 満了日が空
+        vec![prior("66848546", "2026-06-10", "")],
     ] {
         assert_eq!(shown(&with(others.clone())), new, "{others:?}");
     }
     // 調べられない・取引の多い会社は、新しい契約の行を落とさない
     assert_eq!(shown(&deal(None)), new);
-    let mut many = with(vec![prior("66848546", "2026-06-10", "")]);
+    let mut many = with(vec![mine()]);
     many.props
         .insert(super::detect::MANY_COMPANY_DEALS.into(), "yes".into());
     assert_eq!(shown(&many), new);

@@ -465,11 +465,8 @@ fn time_conditions_hold(
             pipeline,
             ended_stage_ids,
             not_stage_ids,
-            overlap_days,
-            gap_days,
         } => {
-            let days = (*gap_days, *overlap_days);
-            let is = is_renewal(r, pipeline, ended_stage_ids, not_stage_ids, days);
+            let is = is_renewal(r, pipeline, ended_stage_ids, not_stage_ids);
             is.unwrap_or(false) == *renewal
         }
         Condition::NoBookingDeal => r.prop(BOOKING_DEAL) == Some("no"),
@@ -532,25 +529,16 @@ fn is_renewal(
     pipeline: &str,
     ended: &[String],
     not_stage_ids: &[String],
-    (gap, overlap): (u32, u32),
 ) -> Option<bool> {
     if many_company_deals(r) {
         return None;
     }
     let (deals, start) = (r.company_deals.as_ref()?, contract_start(r)?);
-    let before = (deals.iter())
-        .filter(|d| d.pipeline == pipeline && !not_stage_ids.contains(&d.stage))
-        .filter(|d| d.contract_start.is_some_and(|s| s < start))
-        // 並んで動く別の契約は、続きの元にしない
-        .filter(|d| {
-            d.contract_end
-                .is_none_or(|e| e <= start + Duration::days(i64::from(overlap)))
-        })
-        .max_by_key(|d| (d.contract_start, d.created_ms));
-    Some(before.is_some_and(|d| {
-        !ended.contains(&d.stage)
-            && d.contract_end
-                .is_none_or(|e| e >= start - Duration::days(i64::from(gap)))
+    Some(deals.iter().any(|d| {
+        d.pipeline == pipeline
+            && !ended.contains(&d.stage)
+            && !not_stage_ids.contains(&d.stage)
+            && d.contract_end.and_then(|e| e.succ_opt()) == Some(start)
     }))
 }
 

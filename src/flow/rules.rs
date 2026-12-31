@@ -243,10 +243,9 @@ pub enum Condition {
         not_stage_ids: Vec<String>,
     },
     /// 同じ会社で続いている契約の、次の契約か (`renewal: true` なら続きの契約だけ、`false` なら続きでない契約だけ。D167)。
-    /// 続きとみなすのは、同じ会社の `pipeline` の取引のうち、この契約より前に始まった一番新しいものが
-    /// `ended_stage_ids` (解約済) におらず、満了がこの契約の始まりの `gap_days` 日前から `overlap_days` 日後まで
-    /// (満了が空なら続きとみなす) のとき。
-    /// 満了がずっと先の契約は、並んで動く別の契約 (拠点の追加など) なので続きとみなさない。`not_stage_ids` (オプション) は数えない。
+    /// 続きとみなすのは、同じ会社の `pipeline` の取引のうち、`ended_stage_ids` (解約済) でないもののどれかが、
+    /// この契約の始まりのちょうど前の日に満了しているときだけ (D178)。拠点が違う契約は満了の日がずれるので当たらない。
+    /// 満了が空・日が空いているものは続きとみなさない。`not_stage_ids` (オプション) は数えない。
     /// 読み取り側が調べて渡す。調べられなければ続きでないとみなす (新しいお客様の行を落とさない)
     Renewal {
         renewal: bool,
@@ -254,8 +253,6 @@ pub enum Condition {
         ended_stage_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_stage_ids: Vec<String>,
-        overlap_days: u32,
-        gap_days: u32,
     },
     /// 2 つの日付の項目 (始まり `property` と終わり `other`) の間が `days` 日より長い
     /// (どちらかが空・読めなければ成り立つ)。例: 120 日以下の短い契約には満了 90 日前の材料集めを出さない (D139)
