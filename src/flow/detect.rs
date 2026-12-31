@@ -267,6 +267,8 @@ pub struct RuleOutput {
     pub missing_start: usize,
     /// 次の契約があるかを確かめられず、出さなかった件数 (`no_next_contract`)
     pub unverified: usize,
+    /// 「済み」にしたのに動いていないので、もう一度出す行 (key, その「済み」を押した時刻)
+    pub redo: Vec<(String, DateTime<FixedOffset>)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -373,10 +375,14 @@ fn in_scope(rule: &ResolvedRule, r: &FlowRecord, owners: &HashMap<String, OwnerI
     {
         return false;
     }
-    rule.rule
-        .conditions
-        .iter()
-        .all(|c| scope_holds(c, r, owners))
+    // 退職した人の名前のまま・担当が空の取引 (D193) は、担当を外して数えてあるので「担当が空でない」を見ない
+    let orphan = r.prop(super::read::ORPHAN_KIND).is_some();
+    let owner = rule.rule.aggregate_owner_property();
+    rule.rule.conditions.iter().all(|c| {
+        (orphan
+            && matches!(c, Condition::NotEmpty { property } if Some(property.as_str()) == owner))
+            || scope_holds(c, r, owners)
+    })
 }
 
 /// 今いる所の条件 1 つ (時刻による条件は始まりが決まってから見るので、ここでは成り立つ)
@@ -904,14 +910,39 @@ fn due_of(
     }
 }
 
-/// 担当 (メール, 名前, 決まらず fallback に出したか, どこから決めたか)
+/// 担当 (メール, 名前, 決まらず fallback に出したか, どこから決めたか, 担当が退職・空のため代わりに出した役割)
 fn assignee_of(
     rule: &ResolvedRule,
     r: Option<&FlowRecord>,
     ctx: &DetectCtx,
-) -> (Option<String>, Option<String>, bool, AssigneeSource) {
+) -> (
+    Option<String>,
+    Option<String>,
+    bool,
+    AssigneeSource,
+    Option<String>,
+) {
     for a in &rule.rule.assignee {
         match a {
+            // 担当の項目の人が退職した・空のときの代わり (D193)。確かめた役割だけ (候補の人には出さない)。
+            // 担当者の一覧をまだ一度も読めていない (空) 間は、今いる担当も退職に見えるので使わない
+            Assignee::Instead(role) if !ctx.owners.is_empty() => {
+                if let Some(e) = ctx
+                    .roles
+                    .get(role)
+                    .map(|e| e.trim().to_string())
+                    .filter(|e| !e.is_empty())
+                {
+                    return (
+                        Some(e),
+                        Some(role.clone()),
+                        false,
+                        AssigneeSource::Instead,
+                        Some(role.clone()),
+                    );
+                }
+            }
+            Assignee::Instead(_) => {}
             Assignee::OwnerProperty(p) => {
                 // 退職した人は担当にしない (次の決め方へ。最後は fallback)
                 if let Some(o) = r.and_then(|r| r.prop(p)).and_then(|id| ctx.owners.get(id)) {
@@ -921,6 +952,7 @@ fn assignee_of(
                             Some(o.name.clone()),
                             false,
                             AssigneeSource::DealField,
+                            None,
                         );
                     }
                 }
@@ -937,6 +969,7 @@ fn assignee_of(
                         Some(role.clone()),
                         false,
                         AssigneeSource::Confirmed,
+                        None,
                     );
                 }
                 if let Some(e) = pick(ctx.role_candidates) {
@@ -945,6 +978,7 @@ fn assignee_of(
                         Some(role.clone()),
                         false,
                         AssigneeSource::Candidate,
+                        None,
                     );
                 }
             }
@@ -956,8 +990,14 @@ fn assignee_of(
         None,
         true,
         AssigneeSource::Fallback,
+        None,
     )
 }
+
+/// 担当が退職・空のため、役割の人に代わりに出した行のやること (D193・D194)
+pub const INSTEAD_ACTION: &str = "担当が退職・空です。HubSpot で担当を付け直してください";
+/// 代わりに受けた行の種類の名前の後ろに付ける文字 (D193)
+pub const INSTEAD_LABEL: &str = "（担当の付け直し）";
 
 fn hubspot_url(object: ObjectKind, id: &str, portal: &str) -> String {
     if id.is_empty() {
@@ -1107,7 +1147,7 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
     // 集計の行は代表の記録の項目で期限を決めない
     let one = r.filter(|_| b.count.is_none());
     let due = due_of(rule, one, b.visible, ctx);
-    let (email, name, missing, source) = assignee_of(rule, r, ctx);
+    let (email, name, missing, source, instead) = assignee_of(rule, r, ctx);
     // 商談日が動かし始める日以降なら畳まず、期限が動かし始める日より前なら直す (D116・D117)
     let kept = kept_due(rule, one, ctx);
     let due = match (kept, ctx.go_live) {
@@ -1116,21 +1156,32 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
     };
     let carried = kept.is_none() && is_carried(b.start, due, ctx);
     FlowTask {
-        app_url: Some(super::links::app_url(rule, &b.key, &b.object_id)),
+        // 代わりに受けた行は、その行を開く (HubSpot へは「HubSpot で開く」1 つ。朝の知らせの「開く」も、この行に行く)
+        app_url: Some(match &instead {
+            Some(_) => super::links::row_url(&b.key),
+            None => super::links::app_url(rule, &b.key, &b.object_id),
+        }),
         key: b.key,
         junction: rule.rule.id.clone(),
         // MTG の記録があってステージが前のままの行は、種類の名前でも分ける (朝の知らせは名前で束ねる。D181)
+        // 担当が退職・空のため代わりに受けた行も、種類の名前で分ける (朝の知らせで付け直しの行と分かるように)
         junction_label: match (&rule.rule.mtg_held, one.and_then(|r| r.prop(MTG_HELD))) {
+            _ if instead.is_some() => format!("{}{INSTEAD_LABEL}", rule.rule.label),
             (Some(_), Some(_)) => format!("{}（済み・ステージを進める）", rule.rule.label),
             _ => rule.rule.label.clone(),
         },
         step_from: rule.rule.step_from.clone(),
-        action: row_action(rule, one),
+        // 担当が退職・空のため代わりに受けた行は、担当を付け直してもらうだけ (D194)。
+        // 下書き・「済み」は出さず、取引を HubSpot で開く
+        action: match &instead {
+            Some(_) => INSTEAD_ACTION.to_string(),
+            None => row_action(rule, one),
+        },
         assignee_email: email,
         assignee_name: name,
         assignee_missing: missing,
         assignee_source: source,
-        has_draft: super::drafts::has_draft(&rule.rule.id),
+        has_draft: instead.is_none() && super::drafts::has_draft(&rule.rule.id),
         object_type: object_type(rule.rule.object),
         hubspot_url: hubspot_url(rule.rule.object, &b.object_id, ctx.portal_id),
         object_id: b.object_id,
@@ -1148,7 +1199,7 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         meeting_on: one
             .and_then(|r| day_of(r, MEETING_DATE))
             .map(|d| d.to_string()),
-        can_mark_done: rule.rule.can_mark_done,
+        can_mark_done: instead.is_none() && rule.rule.can_mark_done,
     }
 }
 
@@ -1203,6 +1254,27 @@ fn record_title(rule: &ResolvedRule, r: &FlowRecord) -> String {
     }
 }
 
+/// もう一度出した行の題に添える文 (D191)
+pub const REDO_NOTE: &str = "前に済みにしたが、まだ動いていない";
+
+/// `done_at` に「済み」にした行を、もう一度出す日 (D191)。出し直さない行なら None
+fn redo_day(
+    rule: &ResolvedRule,
+    key: &str,
+    r: &FlowRecord,
+    done_at: DateTime<FixedOffset>,
+    cal: &BusinessCalendar,
+) -> Option<NaiveDate> {
+    let s = rule.rule.redo_after_done.as_ref()?;
+    if !key.ends_with(&s.key_end) {
+        return None;
+    }
+    let after = cal.add(done_at.with_timezone(&jst()).date_naive(), s.business_days);
+    let not_before = (s.not_before.as_ref())
+        .and_then(|b| Some(cal.add(day_of(r, &b.property)?, b.business_days)));
+    Some(not_before.map_or(after, |d| d.max(after)))
+}
+
 /// 決まり 1 つを判定する。
 pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> RuleOutput {
     let mut out = RuleOutput::default();
@@ -1216,11 +1288,19 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
     if rule.rule.aggregate == Some(Aggregate::Holding) {
         return out;
     }
-    // 集計: (分ける値, 動かし始める前からか) → (件数, 一番早い始まり, 一番早く出た日, 代表の記録)
+    // 集計: (分ける値, 動かし始める前からか) → (件数, 一番早い始まり, 一番早く出た日, 代表の記録,
+    // かける前に確かめることのある件数, 退職した人の名前のまま・担当が空の取引ならそのうち退職した人の分の件数)
     #[allow(clippy::type_complexity)]
     let mut groups: BTreeMap<
         (String, bool),
-        (u32, DateTime<FixedOffset>, NaiveDate, &FlowRecord, u32),
+        (
+            u32,
+            DateTime<FixedOffset>,
+            NaiveDate,
+            &FlowRecord,
+            u32,
+            Option<u32>,
+        ),
     > = BTreeMap::new();
     // 日付ごとに「済み」を覚える決まり (D171) の、済みにした key (日付を除いた key → 済みにした日付)
     let mut done_dates: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -1246,7 +1326,9 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             continue;
         };
         let start_day = start.date_naive();
-        if start_day < cutoff {
+        // 退職した人の名前のまま・担当が空の取引 (D193) は、範囲より前からの分も数えてある (担当が空の分は下限なし)
+        let orphan = r.prop(super::read::ORPHAN_KIND).is_some();
+        if start_day < cutoff && !orphan {
             // 今日の時点で消える記録 (過ぎた商談など) は、止まっているとは数えない
             if time_conditions_hold(rule, r, start, ctx) {
                 out.out_of_range += 1;
@@ -1276,6 +1358,12 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             continue;
         }
         if let Some(agg) = rule.rule.aggregate {
+            // 退職・空の取引の行は、古い分も「前から残っているもの」に畳まず、事業部長の普通の件数の行にする (D193)。
+            // 動かし始める日より前に始まった分は、動かし始める日に始まったものとして期限を決める
+            let (start, visible) = match ctx.go_live.filter(|g| orphan && start.date_naive() < *g) {
+                Some(g) => (midnight(g), visible.max(g)),
+                None => (start, visible),
+            };
             let group = match agg {
                 Aggregate::Owner | Aggregate::OwnerRows | Aggregate::Holding => rule
                     .rule
@@ -1293,8 +1381,15 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             let carried = is_carried(start, due_of(rule, None, visible, ctx), ctx);
             let e = groups
                 .entry((group, carried))
-                .or_insert((0, start, visible, r, 0));
+                .or_insert((0, start, visible, r, 0, None));
             e.0 += r.weight.unwrap_or(1);
+            // 退職した人の名前のまま・担当が空の取引 (D193): 退職した人の分の件数
+            if let Some(kind) = r.prop(super::read::ORPHAN_KIND) {
+                let retired = e.5.get_or_insert(0);
+                if kind == super::read::ORPHAN_RETIRED {
+                    *retired += r.weight.unwrap_or(1);
+                }
+            }
             // かける前に確かめることのある取引 (「再契約の先」の一覧と同じ注意。D150・D152)
             if r.prop(WINBACK_NOTES).is_some_and(|n| !n.trim().is_empty()) {
                 e.4 += r.weight.unwrap_or(1);
@@ -1347,6 +1442,21 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
                 t.overdue_days = ctx.cal.between(due, today);
             }
         }
+        // 済みにしたのに条件に合ったままの行: 日がたったら、期限をその日にしてもう一度出す (番号は同じ)
+        // 「済み」を押せない行 (担当の付け直しなど) は、印があっても出ているので、出し直しにしない
+        let done_at = (ctx.marked.get(&t.key).copied()).filter(|_| t.can_mark_done);
+        if let Some((at, day)) =
+            done_at.and_then(|at| Some((at, redo_day(rule, &t.key, r, at, ctx.cal)?)))
+        {
+            if today >= day {
+                t.title = format!("{}（{REDO_NOTE}）", t.title);
+                if t.due_on < day.to_string() {
+                    t.due_on = day.to_string();
+                    t.overdue_days = ctx.cal.between(day, today);
+                }
+                out.redo.push((t.key.clone(), at));
+            }
+        }
         out.tasks.push(t);
     }
     // 同じ担当 (取り込み) の前から残っている分の件数 (どちらの行にも添える)
@@ -1356,7 +1466,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             *carried_of.entry(group.clone()).or_default() += n;
         }
     }
-    for ((group, carried), (n, start, visible, sample, noted)) in groups {
+    for ((group, carried), (n, start, visible, sample, noted, orphans)) in groups {
         let carried_n = carried_of.get(&group).copied().unwrap_or(0);
         let (key, title) = match rule.rule.aggregate {
             Some(Aggregate::Total) => (
@@ -1370,6 +1480,9 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
                     .map(|o| o.name.clone())
                     .filter(|n| !n.trim().is_empty());
                 let title = match (group.is_empty(), name) {
+                    (true, _) if orphans.is_some() => {
+                        "退職した人の名前のまま・担当が空の取引".to_string()
+                    }
                     (true, _) => "担当が空の取引".to_string(),
                     (false, Some(n)) => format!("{n} さんの担当分"),
                     (false, None) => format!("担当者 {group} の担当分"),
@@ -1414,6 +1527,20 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
                 "{}（うち {noted} 件は、かける前に確かめることがあります。行を開くと理由が出ます）",
                 t.action
             );
+        }
+        // 人の名前は出さず、件数だけ (D193)。架電一覧の「担当なし」には担当が空の分だけが出る
+        if let Some(retired) = orphans {
+            // 行を開くと (「取引を並べる」)、退職した人の分も担当が空の分も並ぶ
+            t.action = format!(
+                "{INSTEAD_ACTION}（退職した人の名前のまま {retired} 件・担当が空 {} 件。架電禁止・ブロックの理由のある取引も数えています）",
+                n.saturating_sub(retired),
+            );
+            t.app_url = Some(super::links::row_url(&t.key));
+            if !t.junction_label.ends_with(INSTEAD_LABEL) {
+                t.junction_label = format!("{}{INSTEAD_LABEL}", t.junction_label);
+            }
+            t.has_draft = false;
+            t.can_mark_done = false;
         }
         out.tasks.push(t);
     }

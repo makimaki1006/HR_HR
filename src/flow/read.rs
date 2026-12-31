@@ -1162,6 +1162,28 @@ pub async fn count_out_of_range(
     Ok(Some(n))
 }
 
+/// 範囲より前の記録 (`count_old` の決まり。条件を見るのは判定)
+pub async fn read_out_of_range(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    pipelines: &Pipelines,
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+    default_lookback: u32,
+    stats: &mut ReadStats,
+) -> Result<Vec<FlowRecord>, HubSpotError> {
+    let Some(p) = plan(rule, pipelines, today, cal, default_lookback, true) else {
+        return Ok(vec![]);
+    };
+    let (raw, _) = read_plan(client, rule, &p, &rule.properties(), stats).await?;
+    let mut seen = BTreeSet::new();
+    Ok(raw
+        .iter()
+        .filter_map(|r| record_of(rule, r))
+        .filter(|r| seen.insert(r.id.clone()))
+        .collect())
+}
+
 /// 担当者 1 人の件数を Search の total で数える (記録は 1 件だけ読む)。
 /// 返すのは、一番早い始まりの記録に件数を `weight` として載せたもの。0 件なら None
 #[allow(clippy::too_many_arguments)]
@@ -1180,10 +1202,111 @@ pub async fn count_for_owner(
     let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
         return Ok(Vec::new());
     };
+    let (all, fresh, split) = count_by(client, rule, &p, split, stats, |sp, g| {
+        for_owner(sp, g, owner_property, owner_id)
+    })
+    .await?;
+    Ok(weighed(all, fresh, split))
+}
+
+/// 退職した人の名前のまま・担当が空の取引 (D193) の記録に付ける印。値は [`ORPHAN_RETIRED`] か [`ORPHAN_EMPTY`]
+pub const ORPHAN_KIND: &str = "flow_orphan_kind";
+pub const ORPHAN_RETIRED: &str = "retired";
+pub const ORPHAN_EMPTY: &str = "empty";
+
+/// HubSpot の IN の条件に入れる値の数の上限
+const IN_VALUES: usize = 100;
+
+/// 担当ごとの件数の決まり (J04) と同じ条件で、担当が退職した人 (`retired`) か空の取引を数える (D193)。
+/// 担当の「空でない」の条件を「退職した人のどれか (100 人ずつ)」と「空」に置き換えるので、条件の数は担当 1 人の数え方と同じ。
+/// 返す記録は担当の項目を外し、[`ORPHAN_KIND`] の印を付ける (担当が空の 1 行にまとまる)
+#[allow(clippy::too_many_arguments)]
+pub async fn count_orphans(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    pipelines: &Pipelines,
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+    default_lookback: u32,
+    owner_property: &str,
+    retired: &[String],
+    _split: Option<NaiveDate>,
+    stats: &mut ReadStats,
+) -> Result<Vec<FlowRecord>, HubSpotError> {
+    let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
+        return Ok(Vec::new());
+    };
+    let replace = |sp: &SearchPlan, g: &GroupSpec, filter: Value, time_prop: Option<&str>| {
+        let mut base = sp.base.clone();
+        base.retain(|x| x["propertyName"] != owner_property || x["operator"] != "HAS_PROPERTY");
+        base.push(filter);
+        let mut g = g.clone();
+        if let Some(t) = time_prop {
+            g.time_prop = t.to_string();
+        }
+        SearchPlan {
+            base,
+            groups: vec![g],
+        }
+    };
+    let mut out = Vec::new();
+    // 担当が空の取引は、担当が付いたことが無いことがあるので、始まりを作成日にする (条件の数は変わらない)。
+    // 判定は始まりの項目を読むので、作成日の値を始まりの項目に写す
+    let created = rule.rule.object.created_property();
+    let start = rule.rule.start_property.clone();
+    let mark = |records: Vec<FlowRecord>, kind: &str| -> Vec<FlowRecord> {
+        records
+            .into_iter()
+            .map(|mut r| {
+                r.props.remove(owner_property);
+                r.props.insert(ORPHAN_KIND.into(), kind.to_string());
+                if kind == ORPHAN_EMPTY {
+                    if let (Some(start), Some(c)) = (&start, r.props.get(created).cloned()) {
+                        r.props.insert(start.clone(), c);
+                    }
+                }
+                r
+            })
+            .collect()
+    };
+    // 退職・空の行は「前から残っているもの」に分けないので、境目で分けて数えない
+    let split = None;
+    // 退職した人の分 (100 人ずつまとめて数え、足す)
+    let mut sum = (Count::default(), Count::default(), None);
+    for chunk in retired.chunks(IN_VALUES) {
+        let (all, fresh, sp) = count_by(client, rule, &p, split, stats, |s, g| {
+            replace(s, g, f_values(owner_property, "IN", chunk.to_vec()), None)
+        })
+        .await?;
+        sum.0.add(all);
+        sum.1.add(fresh);
+        sum.2 = sp;
+    }
+    out.extend(mark(weighed(sum.0, sum.1, sum.2), ORPHAN_RETIRED));
+    // 担当が空の取引は、どれも古いことが多い (リストを取り込んだまま配っていない) ので、始まりの下限を外す
+    let mut whole = p.clone();
+    whole.lo_ms = NaiveDate::from_ymd_opt(2000, 1, 1).map_or(0, day_start_ms);
+    let (all, fresh, sp) = count_by(client, rule, &whole, split, stats, |s, g| {
+        replace(s, g, f_has(owner_property, false), Some(created))
+    })
+    .await?;
+    out.extend(mark(weighed(all, fresh, sp), ORPHAN_EMPTY));
+    Ok(out)
+}
+
+/// 決まりの Search を `one` で組み直して total を数える。戻り値は (全部, 境目より後に始まった分, 境目があったか)。
+/// 境目 (期限が動かし始める日以降になる最初の始まりの日。[`super::detect::carry_split_day`]) が窓の中にあれば、
+/// それより後に始まった分を別に数える (前から残っている分と分けるため)
+async fn count_by(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    p: &RulePlan,
+    split: Option<NaiveDate>,
+    stats: &mut ReadStats,
+    one: impl Fn(&SearchPlan, &GroupSpec) -> SearchPlan,
+) -> Result<(Count, Count, Option<i64>), HubSpotError> {
     let object = rule.rule.object.api_name();
-    let props = rule.properties();
-    // 境目 (期限が動かし始める日以降になる最初の始まりの日。[`super::detect::carry_split_day`]) が窓の中にあれば、
-    // それより後に始まった分を別に数える (前から残っている分と分けるため)
+    let mut props = rule.properties();
     let split_ms = split
         .map(day_start_ms)
         .filter(|g| *g > p.lo_ms && *g <= p.hi_ms);
@@ -1191,57 +1314,78 @@ pub async fn count_for_owner(
     let mut fresh = Count::default();
     for sp in &p.searches {
         for g in &sp.groups {
-            let one = for_owner(sp, g, owner_property, owner_id);
+            let shaped = one(sp, g);
+            // 組み直しで時刻の項目を変えたら (担当が空の取引の作成日)、その項目で並べて読む
+            let g = shaped.groups.first().unwrap_or(g);
+            if !props.contains(&g.time_prop) {
+                props.push(g.time_prop.clone());
+            }
             for (lo, into) in [(Some(p.lo_ms), &mut all), (split_ms, &mut fresh)] {
                 let Some(lo) = lo else { continue };
-                let mut b = body(&one, lo, p.hi_ms, &props, 1, None);
+                let mut b = body(&shaped, lo, p.hi_ms, &props, 1, None);
                 // 一番早い始まりの 1 件を返させる (期限はそこから数える)
                 b["sorts"] = json!([{ "propertyName": g.time_prop, "direction": "ASCENDING" }]);
                 stats.searches += 1;
                 let v = client.search(object, b).await?;
-                into.n += total_of(&v);
                 let r = v
                     .get("results")
                     .and_then(Value::as_array)
                     .and_then(|a| a.first())
                     .and_then(|r| record_of(rule, r));
-                if let Some(r) = r {
-                    let t = r
-                        .props
+                let t = r.as_ref().map(|r| {
+                    r.props
                         .get(&g.time_prop)
                         .and_then(|s| parse_hubspot_time(s))
                         .map(|t| t.timestamp_millis())
-                        .unwrap_or(i64::MAX);
-                    if into.first.as_ref().is_none_or(|(ft, _)| t < *ft) {
-                        into.first = Some((t, r));
-                    }
-                }
+                        .unwrap_or(i64::MAX)
+                });
+                into.add(Count {
+                    n: total_of(&v),
+                    first: r.map(|r| (t.unwrap_or(i64::MAX), r)),
+                });
             }
         }
     }
+    Ok((all, fresh, split_ms))
+}
+
+/// 数えた件数を、代表の記録 (一番早い 1 件) の重みにする。境目があれば、前から残っている分と新しく始まった分の 2 件
+fn weighed(all: Count, fresh: Count, split: Option<i64>) -> Vec<FlowRecord> {
     let weigh = |c: Count, n: u64| {
         c.first.filter(|_| n > 0).map(|(_, mut r)| {
             r.weight = Some(n.min(u32::MAX as u64) as u32);
             r
         })
     };
-    if split_ms.is_none() {
+    if split.is_none() {
         let n = all.n;
-        return Ok(weigh(all, n).into_iter().collect());
+        return weigh(all, n).into_iter().collect();
     }
     // 一番早い 1 件 (前から残っている分の代表) と、新しく始まった分の一番早い 1 件
     let older = all.n.saturating_sub(fresh.n);
     let fresh_n = fresh.n;
-    Ok(weigh(all, older)
+    weigh(all, older)
         .into_iter()
         .chain(weigh(fresh, fresh_n))
-        .collect())
+        .collect()
 }
 
 #[derive(Default)]
 struct Count {
     n: u64,
     first: Option<(i64, FlowRecord)>,
+}
+
+impl Count {
+    /// 件数を足し、一番早い 1 件を残す
+    fn add(&mut self, o: Count) {
+        self.n += o.n;
+        if let Some((t, r)) = o.first {
+            if self.first.as_ref().is_none_or(|(ft, _)| t < *ft) {
+                self.first = Some((t, r));
+            }
+        }
+    }
 }
 
 /// 求人 (0-420) の `kyuujin_status` の値

@@ -238,7 +238,7 @@ pub(super) fn concerns(
             .filter_map(|a| match a {
                 Assignee::OwnerProperty(p) if p == "cs_owner" => Some("consultant".to_string()),
                 Assignee::OwnerProperty(p) => Some(p.clone()),
-                Assignee::Role(_) => None,
+                Assignee::Role(_) | Assignee::Instead(_) => None,
             })
             .collect()
     };
@@ -266,10 +266,9 @@ pub(super) fn concerns(
         .iter()
         .filter(|r| r.label == label)
         .map(|r| {
-            let role = r
-                .assignee
-                .iter()
-                .any(|a| matches!(a, Assignee::Role(role) if has_role(role)));
+            let role = r.assignee.iter().any(
+                |a| matches!(a, Assignee::Role(role) | Assignee::Instead(role) if has_role(role)),
+            );
             (r.id.as_str(), properties(&r.assignee), role)
         })
         .collect();
@@ -323,7 +322,12 @@ async fn members(
     let portal = crate::hubspot::deep_link::hubspot_portal_id();
     let now = chrono::Utc::now().with_timezone(&jst());
     let prev = (key.split(':').next()).and_then(|id| ctx.flow.rule_records(id));
-    match super::members::read(&client, &cfg, &pipelines, &key, &portal, now, prev).await {
+    let retired = ctx.flow.retired_owner_ids().await;
+    match super::members::read(
+        &client, &cfg, &pipelines, &key, &portal, now, prev, &retired,
+    )
+    .await
+    {
         Ok(body) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
         Err(why) => err(StatusCode::SERVICE_UNAVAILABLE, "unreadable", &why),
     }
@@ -379,8 +383,10 @@ async fn done(
             "いまは「済み」を残せません",
         );
     };
+    // 出し直した行 (D191) は、前の印の人と時刻を置き換える
+    let again = ctx.flow.is_done(&key) && !ctx.flow.is_hidden(task);
     let (k, by) = (key.clone(), w.email.clone());
-    let saved = tokio::task::spawn_blocking(move || save_mark(&audit, &k, &by)).await;
+    let saved = tokio::task::spawn_blocking(move || save_mark(&audit, &k, &by, again)).await;
     if !matches!(saved, Ok(Ok(()))) {
         return err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -434,6 +440,10 @@ async fn done_list(
     let Ok(Ok(mut marks)) = read else {
         return failed();
     };
+    // 印があっても今出ている行 (出し直した行・「済み」を押せなくなった行) は、戻すものが無い
+    marks.retain(|m| {
+        (snap.tasks.iter().find(|t| t.key == m.key)).is_none_or(|t| ctx.flow.is_hidden(t))
+    });
     let more = marks.len() > DONE_MAX;
     marks.truncate(DONE_MAX);
     let cfg = FlowState::effective(&ctx.flow.settings(state.audit.as_ref()).await);

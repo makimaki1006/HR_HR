@@ -216,7 +216,7 @@ pub(super) struct Input<'a> {
 fn is_confirmed(t: &FlowTask) -> bool {
     matches!(
         t.assignee_source,
-        AssigneeSource::Confirmed | AssigneeSource::DealField
+        AssigneeSource::Confirmed | AssigneeSource::DealField | AssigneeSource::Instead
     )
 }
 
@@ -265,6 +265,7 @@ fn person_name(rows: &[&FlowTask], email: &str, names: &HashMap<String, String>)
         .and_then(|n| real(n))
         .or_else(|| of(AssigneeSource::DealField))
         .or_else(|| of(AssigneeSource::Confirmed).map(|role| format!("{role}（役割）")))
+        .or_else(|| of(AssigneeSource::Instead).map(|role| format!("{role}（役割）")))
         .unwrap_or_else(|| "名前の分からない担当".into())
 }
 

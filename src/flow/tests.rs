@@ -290,6 +290,40 @@ fn entered(_stage: &str) -> String {
 // 決まりの表
 // ---------------------------------------------------------------------------
 
+/// D190〜D192: 「済み」を押せない行・出し直す行・見る範囲
+#[test]
+fn 既定の表の済みと範囲() {
+    let cfg = FlowConfig::default_rules();
+    let rule = |id: &str| cfg.rules.iter().find(|r| r.id == id).unwrap();
+    for id in ["J13c", "J14b"] {
+        assert!(!rule(id).can_mark_done, "{id}");
+    }
+    let redo: Vec<(&str, u32)> = (cfg.rules.iter())
+        .filter_map(|r| Some((r.id.as_str(), r.redo_after_done.as_ref()?.business_days)))
+        .collect();
+    let want = [("J16e", 5), ("J17b", 5), ("J19c", 5), ("J24c", 5)];
+    assert_eq!(redo, want);
+    for (id, days) in [("J14b", 90), ("J24c", 90), ("J22", 365)] {
+        assert_eq!(rule(id).lookback_days, Some(days), "{id}");
+    }
+    let counted: Vec<&str> = (cfg.rules.iter())
+        .filter(|r| r.count_old)
+        .map(|r| r.id.as_str())
+        .collect();
+    assert_eq!(counted, ["J13c", "J15b", "J19c"]);
+    // 保存した表が古いままなら、管理者に知らせる
+    assert!(cfg.rules_without_redo().is_empty());
+    let mut old = cfg.clone();
+    for r in &mut old.rules {
+        if r.id == "J13c" || r.id == "J24c" {
+            r.can_mark_done = true;
+            r.redo_after_done = None;
+        }
+    }
+    let labels = [&rule("J13c").label, &rule("J24c").label];
+    assert_eq!(old.rules_without_redo(), labels);
+}
+
 #[test]
 fn 既定の決まりの表は形の検査を通り52行ある() {
     let cfg = FlowConfig::default_rules();
@@ -1501,7 +1535,8 @@ fn 役割が空ならfallbackに出して印を付ける() {
         Some("sv-candidate@example.com")
     );
     run.cfg.role_candidates.clear();
-    // 担当の項目が知らない owner なら、次の候補 (無ければ fallback)
+    // 担当の項目が知らない owner で、代わりの役割 (D193) も確かめていなければ fallback
+    run.cfg.roles.insert("事業部長".into(), "".into());
     let t = run.one(
         "J07",
         &[{
@@ -1907,6 +1942,176 @@ fn 退職した人は担当にせず次の決め方へ_最後はfallback() {
     let t = run.one("J11", &[lost]);
     assert_eq!(t.assignee_email.as_deref(), Some("fallback@example.com"));
     assert!(t.assignee_missing);
+}
+
+/// D193: 取引の担当だけで決まる行は、担当が退職・空なら確かめた事業部長に出し、行の文にそう書く。
+/// 事業部長が確かめられていなければ (候補のまま・空)、今までどおり代わりの宛先 (fallback)
+#[test]
+fn 担当が退職空の営業の行は確かめた事業部長に出す() {
+    use super::detect::INSTEAD_ACTION;
+    use super::AssigneeSource;
+    let mut run = Run::new();
+    run.owners.get_mut("102").unwrap().active = false;
+    let apo = |owner: &str| {
+        let mut r = meeting("24", SHO, "52035886", "2026-12-17T05:00:00Z");
+        r.props.insert("hubspot_owner_id".into(), owner.into());
+        r
+    };
+    // 今いる担当: その人に出し、文はそのまま
+    let t = run.one("J07", &[apo("101")]);
+    assert_eq!(t.assignee_email.as_deref(), Some("fs1@example.com"));
+    assert_eq!(t.assignee_source, AssigneeSource::DealField);
+    assert_ne!(t.action, INSTEAD_ACTION);
+    // 退職した担当・空の担当: 事業部長に出す。担当を付け直してもらうだけで、
+    // 下書き・「済み」は出さず、取引を HubSpot で開く (D194)
+    for owner in ["102", ""] {
+        let t = run.one("J07", &[apo(owner)]);
+        assert_eq!(
+            t.assignee_email.as_deref(),
+            Some("head@example.com"),
+            "{owner}"
+        );
+        assert!(!t.assignee_missing);
+        assert_eq!(t.assignee_source, AssigneeSource::Instead);
+        assert_eq!(
+            t.action,
+            "担当が退職・空です。HubSpot で担当を付け直してください"
+        );
+        assert!(!t.has_draft && !t.can_mark_done);
+        // 開くのはこの行 (HubSpot へは「HubSpot で開く」の 1 つだけ)。朝の知らせで付け直しの行と分かる名前
+        assert_eq!(t.app_url, Some(super::links::row_url(&t.key)));
+        assert!(t.hubspot_url.contains("hubspot.com"));
+        assert_eq!(t.junction_label, "商談の前日の確認（担当の付け直し）");
+    }
+    // 担当者の一覧をまだ一度も読めていない (空) 間は、今いる担当も退職に見えるので、代わりの役割を使わない
+    let owners = std::mem::take(&mut run.owners);
+    let t = run.one("J07", &[apo("101")]);
+    assert_eq!(t.assignee_email.as_deref(), Some("fallback@example.com"));
+    assert!(t.assignee_missing);
+    run.owners = owners;
+    // 事業部長が候補のままなら、候補の人には出さず fallback (今の代わりの宛先)
+    run.cfg.roles.insert("事業部長".into(), String::new());
+    run.cfg
+        .role_candidates
+        .insert("事業部長".into(), "maybe@example.com".into());
+    let t = run.one("J07", &[apo("102")]);
+    assert_eq!(t.assignee_email.as_deref(), Some("fallback@example.com"));
+    assert!(t.assignee_missing);
+    assert_ne!(t.action, INSTEAD_ACTION);
+}
+
+/// D193: コンサル担当だけで決まる行は、担当が退職・空なら確かめたマネージャーに出す
+#[test]
+fn コンサル担当が退職空の行は確かめたマネージャーに出す() {
+    let mut run = Run::new();
+    run.owners.get_mut("201").unwrap().active = false;
+    // 満了日を過ぎた契約 (J24b) と、定期 MTG (J22)
+    let t = run.one("J24b", &[expiring("52016156", "2026-12-15", "")]);
+    assert_eq!(t.assignee_email.as_deref(), Some("manager@example.com"));
+    assert_eq!(t.action, super::detect::INSTEAD_ACTION);
+    assert_eq!(t.assignee_source, super::AssigneeSource::Instead);
+    let mut r = staged("26", NOU, "52016156", "2026-11-01T01:00:00Z", &[]);
+    r.props.insert("consultant".into(), String::new());
+    let t = run.one("J22", &[r]);
+    assert_eq!(t.assignee_email.as_deref(), Some("manager@example.com"));
+    // 決まりの表で、取引の担当・コンサル担当だけで決まる行には全部、代わりの役割がある
+    use super::rules::Assignee;
+    for r in &run.cfg.rules {
+        let owner = r.assignee.iter().find_map(|a| match a {
+            Assignee::OwnerProperty(p) => Some(p.as_str()),
+            _ => None,
+        });
+        let roles: Vec<&Assignee> = r
+            .assignee
+            .iter()
+            .filter(|a| !matches!(a, Assignee::OwnerProperty(_)))
+            .collect();
+        let want = match owner {
+            Some("hubspot_owner_id")
+                if roles.is_empty() || matches!(roles[..], [Assignee::Instead(_)]) =>
+            {
+                Some("事業部長")
+            }
+            Some("consultant")
+                if roles.is_empty() || matches!(roles[..], [Assignee::Instead(_)]) =>
+            {
+                Some("マネージャー")
+            }
+            _ => None,
+        };
+        if let Some(role) = want {
+            assert_eq!(roles, [&Assignee::Instead(role.into())], "{}", r.id);
+        }
+    }
+}
+
+/// D193: 退職した人の名前のまま・担当が空の未架電の取引は、J04 と同じ条件で数えた件数を事業部長に 1 行で出す。
+/// 人の名前は出さず、預かり (J03) にもしない
+#[test]
+fn 退職した人と担当が空の未架電は事業部長に件数の1行() {
+    use super::read::{ORPHAN_EMPTY, ORPHAN_KIND, ORPHAN_RETIRED};
+    let run = Run::new();
+    let orphan = |id: &str, kind: &str, n: u32| {
+        let mut r = unworked(id, "", "2026-12-07T01:00:00Z", "");
+        r.props.remove("hubspot_owner_id");
+        r.props.insert(ORPHAN_KIND.into(), kind.into());
+        r.weight = Some(n);
+        r
+    };
+    let recs = [
+        unworked("1", "301", "2026-12-07T01:00:00Z", ""),
+        orphan("2", ORPHAN_RETIRED, 3),
+        orphan("3", ORPHAN_EMPTY, 2),
+    ];
+    let mut tasks = run.run("J04", &recs).tasks;
+    run.holding(NOW, &mut tasks);
+    let t = tasks
+        .iter()
+        .find(|t| t.key == "J04:owner:none")
+        .expect("退職・空の行");
+    assert_eq!(t.count, Some(5));
+    assert_eq!(t.title, "退職した人の名前のまま・担当が空の取引");
+    assert_eq!(t.assignee_email.as_deref(), Some("head@example.com"));
+    assert!(
+        t.action.starts_with("担当が退職・空です。HubSpot で担当を付け直してください（退職した人の名前のまま 3 件・担当が空 2 件。"),
+        "{}",
+        t.action
+    );
+    // 行を開くと「取引を並べる」(退職した人の分も並ぶ)
+    assert_eq!(
+        t.app_url.as_deref(),
+        Some("/app/flow?task=J04%3Aowner%3Anone")
+    );
+    assert_eq!(t.junction_label, "配ったリストに架電する（担当の付け直し）");
+    // 今いる人の行はそのまま
+    assert!(tasks.iter().any(|t| t.key == "J04:owner:301"));
+    assert!(!tasks.iter().any(|t| t.junction == "J03"));
+}
+
+/// D193: 担当が空の取引は、作成日が 1 年前でも数え (見る範囲の下限なし)、「前から残っているもの」に畳まない
+#[test]
+fn 担当が空の古い未架電も数えて普通の行に出す() {
+    use super::read::{ORPHAN_EMPTY, ORPHAN_KIND};
+    let mut run = Run::new();
+    run.go_live = NaiveDate::from_ymd_opt(2026, 12, 21);
+    let mut r = unworked("5", "", "2025-12-01T01:00:00Z", "");
+    r.props.remove("hubspot_owner_id");
+    r.props.insert(ORPHAN_KIND.into(), ORPHAN_EMPTY.into());
+    r.weight = Some(4);
+    let out = run.run("J04", &[r.clone()]);
+    let t = out
+        .tasks
+        .iter()
+        .find(|t| t.key == "J04:owner:none")
+        .expect("前から残っているものに畳まない");
+    assert_eq!(t.count, Some(4));
+    assert!(!super::worker::is_carried(t, run.go_live));
+    assert_eq!(out.out_of_range, 0);
+    // ふつうの担当の取引なら、90 日より前は数えない (今までどおり)
+    let old = unworked("6", "301", "2025-12-01T01:00:00Z", "");
+    let out = run.run("J04", &[old]);
+    assert!(out.tasks.is_empty());
+    assert_eq!(out.out_of_range, 1);
 }
 
 #[test]

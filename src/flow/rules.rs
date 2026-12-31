@@ -447,6 +447,9 @@ pub enum Assignee {
     OwnerProperty(String),
     /// 役割 (`roles` の表でメールに直す)
     Role(String),
+    /// 上の担当の項目の人が退職した・空のときだけ使う役割 (D193)。確かめた役割の人だけに出し、
+    /// 行に「担当が退職・空のため」と書く。役割が確かめられていなければ使わず、次の決め方 (最後は fallback) へ進む
+    Instead(String),
 }
 
 /// 集計の決まり (1 件ずつでなく、まとめて 1 件の「やること」にする)
@@ -638,9 +641,16 @@ pub struct Rule {
     /// 人が「済み」を押せる
     #[serde(default)]
     pub can_mark_done: bool,
+    /// 「済み」にしても条件に合ったまま (動いていない) なら、日がたってもう一度出す (D191)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redo_after_done: Option<RedoSpec>,
     /// 何日前までの始まりを見るか (無ければ全体の `lookback_days`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookback_days: Option<u32>,
+    /// 範囲より前の分の件数を、条件も見て数える (D192)。Search の total だけでは数えられない条件
+    /// (HR_HR の記録・同じ会社の取引・元の行の「済み」) を持つ決まり用で、範囲より前の記録も 6 時間おきに読む
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub count_old: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregate: Option<Aggregate>,
     /// `aggregate: "holding"` の決め方
@@ -733,9 +743,31 @@ impl Rule {
     pub fn aggregate_owner_property(&self) -> Option<&str> {
         self.assignee.iter().find_map(|a| match a {
             Assignee::OwnerProperty(p) => Some(p.as_str()),
-            Assignee::Role(_) => None,
+            Assignee::Role(_) | Assignee::Instead(_) => None,
         })
     }
+}
+
+/// 「済み」の後でもう一度出す日の決め方 ([`Rule::redo_after_done`])
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedoSpec {
+    /// 済みにした日から数える営業日 (仮)
+    pub business_days: u32,
+    /// この日付の n 営業日後より前には出さない (遅い方の日に出す)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<NotBefore>,
+    /// 1 つの取引から何行も出る決まりで、番号の末尾がこの文字の行だけを出し直す
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_end: String,
+}
+
+/// 日付の項目の n 営業日後
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotBefore {
+    pub property: String,
+    pub business_days: u32,
 }
 
 /// 公開中の求人がある取引での行の形 ([`Rule::live_listing`])
@@ -862,6 +894,22 @@ impl FlowConfig {
             })
             .map(|r| r.label.as_str())
             .collect()
+    }
+
+    /// 保存された表に、後から既定で直した「済み」の扱い (押せない・日がたったら出し直す。D190・D191) が無い決まりの見出し
+    pub fn rules_without_redo(&self) -> Vec<&str> {
+        let default = Self::default_rules();
+        let old = |r: &&Rule| {
+            r.enabled
+                && r.can_mark_done
+                && r.redo_after_done.is_none()
+                && default
+                    .rules
+                    .iter()
+                    .any(|d| d.id == r.id && (!d.can_mark_done || d.redo_after_done.is_some()))
+        };
+        let found = self.rules.iter().filter(old);
+        found.map(|r| r.label.as_str()).collect()
     }
 
     /// 既定の決まりの表
@@ -1130,6 +1178,32 @@ impl Rule {
         }
         props.extend(self.due.property.as_deref());
         props.extend(self.done_per_date.as_deref());
+        if let Some(x) = &self.redo_after_done {
+            let days = |n: u32| (1..=60).contains(&n);
+            if !self.can_mark_done
+                || self.kind == RuleKind::Calendar
+                || !days(x.business_days)
+                || x.not_before
+                    .as_ref()
+                    .is_some_and(|b| !days(b.business_days))
+            {
+                e.push(p(
+                    "redo_after_done は「済み」を押せる、暦でない決まりに、1〜60 営業日で書いてください"
+                        .into(),
+                ));
+            }
+            props.extend(x.not_before.as_ref().map(|b| b.property.as_str()));
+        }
+        if self.count_old
+            && (self.kind == RuleKind::Calendar
+                || self.source.is_some()
+                || self.aggregate.is_some()
+                || self.old_as_count.is_some())
+        {
+            e.push(p(
+                "count_old は、HubSpot を検索して 1 件ずつ出す決まりにだけ書けます".into(),
+            ));
+        }
         if self.done_per_date.is_some() && !self.can_mark_done {
             e.push(p(
                 "done_per_date は「済み」を押せる決まりにだけ書けます".into()
@@ -1152,12 +1226,26 @@ impl Rule {
             }
             _ => {}
         }
+        let mut owner_seen = false;
         for a in &self.assignee {
             match a {
-                Assignee::OwnerProperty(x) => props.push(x),
+                Assignee::OwnerProperty(x) => {
+                    owner_seen = true;
+                    props.push(x)
+                }
                 Assignee::Role(r) => {
                     if !KNOWN_ROLES.contains(&r.as_str()) {
                         e.push(p(format!("役割「{r}」は決まった名前ではありません")));
+                    }
+                }
+                Assignee::Instead(r) => {
+                    if !KNOWN_ROLES.contains(&r.as_str()) || r == UNIT_LEAD {
+                        e.push(p(format!("役割「{r}」は決まった名前ではありません")));
+                    }
+                    if !owner_seen {
+                        e.push(p(
+                            "instead は担当の項目 (owner_property) の後に書いてください".into(),
+                        ));
                     }
                 }
             }
@@ -1507,6 +1595,8 @@ impl ResolvedRule {
         out.extend(self.rule.due.property.clone());
         out.extend(self.rule.keep_if_on_or_after_go_live.clone());
         out.extend(self.rule.done_per_date.clone());
+        let redo = self.rule.redo_after_done.as_ref();
+        out.extend(redo.and_then(|x| Some(x.not_before.as_ref()?.property.clone())));
         for c in &self.rule.conditions {
             out.extend(c.properties().into_iter().map(String::from));
         }

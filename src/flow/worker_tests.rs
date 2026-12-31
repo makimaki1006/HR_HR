@@ -905,6 +905,7 @@ async fn j11は架電禁止と契約が続いている会社を担当ごとに�
         "1234",
         t0,
         flow.rule_records("J11"),
+        &[],
     )
     .await
     .unwrap();
@@ -939,6 +940,7 @@ async fn j11は架電禁止と契約が続いている会社を担当ごとに�
         "1234",
         t0,
         Some(Arc::new(prev)),
+        &[],
     )
     .await
     .unwrap();
@@ -1628,8 +1630,9 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
         "{:?}",
         r.problems
     );
-    // 全員を 1 回で数え、次の周回で出る
-    assert_eq!(flow.count_owners(&client, t).await.searches, 2);
+    // 全員を 1 回で数え、次の周回で出る (担当者 2 人と、退職した人の名前のまま・担当が空の取引の分。
+    // 偽物に退職した人はいないので、担当が空の分の 1 回だけ。D193)
+    assert_eq!(flow.count_owners(&client, t).await.searches, 3);
     t += chrono::Duration::minutes(15);
     flow.run_cycle(&client, None, t, "1234").await;
     let r = flow.response(t, |x| x.junction == "J04");
@@ -1645,7 +1648,7 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
     assert_eq!(flow.count_owners(&client, t).await.searches, 0);
     for (next, searches) in [
         ("2026-12-17T06:50:00+09:00", 0),
-        ("2026-12-17T07:05:00+09:00", 2),
+        ("2026-12-17T07:05:00+09:00", 3),
     ] {
         flow.run_cycle(&client, None, at(next), "1234").await;
         assert_eq!(
@@ -1679,6 +1682,182 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
     // 件数が 0 の担当者 (201) の行は出さない
     let r = flow.response(t, |x| x.junction == "J04");
     assert_eq!(r.tasks.len(), 1);
+}
+
+/// 検索の、担当の条件の比べ方 (段階の条件も IN なので、文字の有無では見分けられない)
+fn owner_op(body: &Value) -> String {
+    (body["filterGroups"][0]["filters"]
+        .as_array()
+        .unwrap()
+        .iter())
+    .find(|f| f["propertyName"] == "hubspot_owner_id")
+    .and_then(|f| f["operator"].as_str())
+    .unwrap()
+    .to_string()
+}
+
+/// D193: 退職した人の名前のまま・担当が空の未架電の取引を、J04 と同じ条件で数える。
+/// 担当の「空でない」を「退職した人のどれか (100 人ずつ)」と「空」に置き換えるだけなので、条件の数は担当 1 人の数え方と同じ
+#[tokio::test]
+async fn 退職した人と担当が空の取引をj04と同じ条件で数える() {
+    let deal = json!({"id": "71", "properties": {
+        "dealname": "架空取引71", "pipeline": "753186575", "dealstage": "1095387442",
+        "hubspot_owner_id": "401", "hubspot_owner_assigneddate": "2026-12-01T01:00:00Z",
+        "createdate": "2026-11-20T01:00:00Z"
+    }});
+    let (client, st) = start_fake(Fake {
+        results: vec![("\"filterGroups\"".into(), deal)],
+        // 先に当たったものを使う: 401 を含む回は 3 件、ほかの退職した人の回は 0 件、担当が空の回は 2 件
+        totals: vec![
+            ("\"401\"".into(), 3),
+            ("\"300\"".into(), 0),
+            ("NOT_HAS_PROPERTY".into(), 2),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let cfg = config();
+    let (rules, _) = resolve(&cfg, &real_like());
+    let j04 = rules.iter().find(|r| r.rule.id == "J04").unwrap();
+    let (d, y) = cfg.holiday_set();
+    let cal = super::detect::BusinessCalendar::new(d, y);
+    let mut stats = super::read::ReadStats::default();
+    // 退職した人が 101 人 (100 人ずつなので 2 回に分かれる)
+    let mut retired: Vec<String> = (300..400).map(|i| i.to_string()).collect();
+    retired.push("401".into());
+    let recs = super::read::count_orphans(
+        &client,
+        j04,
+        &real_like(),
+        at(NOW).date_naive(),
+        &cal,
+        cfg.lookback_days,
+        "hubspot_owner_id",
+        &retired,
+        None,
+        &mut stats,
+    )
+    .await
+    .unwrap();
+    // 退職した人の分 (100 人の分は 0 件、401 の分は 3 件) と、担当が空の分 (2 件)
+    let kinds: Vec<(Option<&str>, Option<u32>, Option<&str>)> = recs
+        .iter()
+        .map(|r| {
+            (
+                r.prop(super::read::ORPHAN_KIND),
+                r.weight,
+                r.prop("hubspot_owner_id"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (Some(super::read::ORPHAN_RETIRED), Some(3), None),
+            (Some(super::read::ORPHAN_EMPTY), Some(2), None)
+        ]
+    );
+    let bodies: Vec<Value> = (st.lock().unwrap().requests.iter())
+        .filter(|(_, p, _)| p.ends_with("/search"))
+        .map(|(_, _, b)| serde_json::from_str(b).unwrap())
+        .collect();
+    assert_eq!(bodies.len() as u32, stats.searches);
+    assert_eq!(bodies.len(), 3, "100 人ずつ 2 回 + 担当が空 1 回");
+    // 担当が空の分は、担当が付いたことの無い取引も数えるので、始まりを作成日にする (判定には始まりの項目で渡す)
+    assert_eq!(
+        recs[1].prop("hubspot_owner_assigneddate"),
+        Some("2026-11-20T01:00:00Z")
+    );
+    assert_eq!(
+        recs[0].prop("hubspot_owner_assigneddate"),
+        Some("2026-12-01T01:00:00Z")
+    );
+    for b in &bodies {
+        let empty = owner_op(b) == "NOT_HAS_PROPERTY";
+        let time = if empty {
+            "createdate"
+        } else {
+            "hubspot_owner_assigneddate"
+        };
+        assert_eq!(b["sorts"][0]["propertyName"], time);
+        // 担当が空の分は、作成日が古い取引も数える (下限は 2000 年。退職した人の分は 90 日のまま)
+        let lo: i64 = (b["filterGroups"][0]["filters"].as_array().unwrap().iter())
+            .find(|f| f["operator"] == "GTE")
+            .and_then(|f| f["value"].as_str()?.parse().ok())
+            .unwrap();
+        let year_ago = at("2025-12-16T00:00:00+09:00").timestamp_millis();
+        assert_eq!(lo < year_ago, empty, "{b}");
+        for g in b["filterGroups"].as_array().unwrap() {
+            let filters = g["filters"].as_array().unwrap();
+            assert!(filters.len() <= 6, "{filters:?}");
+            let ranges: Vec<&Value> = filters
+                .iter()
+                .filter(|f| f["operator"] == "GTE" || f["operator"] == "LTE")
+                .collect();
+            assert!(
+                ranges.len() == 2 && ranges.iter().all(|f| f["propertyName"] == time),
+                "{filters:?}"
+            );
+            let owner: Vec<&Value> = filters
+                .iter()
+                .filter(|f| f["propertyName"] == "hubspot_owner_id")
+                .collect();
+            assert_eq!(owner.len(), 1, "{filters:?}");
+            assert_ne!(owner[0]["operator"], "HAS_PROPERTY");
+            if owner[0]["operator"] == "IN" {
+                assert!(owner[0]["values"].as_array().unwrap().len() <= 100);
+            } else {
+                assert_eq!(owner[0]["operator"], "NOT_HAS_PROPERTY");
+            }
+        }
+    }
+}
+
+/// D193: 退職・空の件数の行を開くと (「取引を並べる」)、退職した人の分 (担当が付いた日から) と
+/// 担当が空の分 (作成日から) を、数えたときと同じ条件で並べる
+#[tokio::test]
+async fn 退職と空の行を開くと退職した人の分も並ぶ() {
+    let deal = |id: &str, owner: &str| {
+        json!({"id": id, "properties": {
+            "dealname": format!("架空取引{id}"), "pipeline": "753186575", "dealstage": "1095387442",
+            "hubspot_owner_id": owner, "hubspot_owner_assigneddate": "2026-12-01T01:00:00Z",
+            "createdate": "2026-11-20T01:00:00Z"
+        }})
+    };
+    let (client, st) = start_fake(Fake {
+        results: vec![
+            ("\"401\"".into(), deal("81", "401")),
+            ("\"createdate\",\"operator\":\"GTE\"".into(), deal("82", "")),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = true;
+    }
+    let m = super::members::read(
+        &client,
+        &cfg,
+        &real_like(),
+        "J04:owner:none",
+        "1234",
+        at(NOW),
+        None,
+        &["401".to_string()],
+    )
+    .await
+    .unwrap();
+    let ids: Vec<&str> = m.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, ["82", "81"], "作成日の早い順");
+    assert_eq!(m.items[0].since, "2026-11-20");
+    let bodies: Vec<Value> = (st.lock().unwrap().requests.iter())
+        .filter(|(_, p, _)| p.ends_with("/search"))
+        .map(|(_, _, b)| serde_json::from_str(b).unwrap())
+        .collect();
+    let ops: Vec<String> = bodies.iter().map(owner_op).collect();
+    assert_eq!(ops, ["IN", "NOT_HAS_PROPERTY"], "{bodies:?}");
+    assert!(bodies[0].to_string().contains("hubspot_owner_assigneddate"));
 }
 
 #[tokio::test]
@@ -2613,6 +2792,34 @@ async fn 済みは自分の分だけ戻せて行がすぐ戻る() {
     assert!(!shown());
 }
 
+/// 出し直した行 (D191) をもう一度済みにすると、前の印の人と時刻を置き換える。ふつうの 2 回押しでは変えない
+#[tokio::test(flavor = "multi_thread")]
+async fn 出し直した行の済みは前の印を置き換える() {
+    let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let save = |by: &'static str, again: bool| {
+        let audit = audit.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                super::worker::save_mark(&audit, "J24c:1:1", by, again)
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        }
+    };
+    let by = || -> Vec<String> {
+        let c = conn.lock().unwrap();
+        let mut q = c.prepare("SELECT marked_by FROM flow_task_marks").unwrap();
+        let rows = q.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    save(TESTER, false).await;
+    save(ADMIN, false).await;
+    assert_eq!(by(), [TESTER]);
+    save(ADMIN, true).await;
+    assert_eq!(by(), [ADMIN]);
+}
+
 /// 今の一覧の対象に無い済みは、番号から分かることだけを出す。印を読み終える前は戻さない
 #[tokio::test(flavor = "multi_thread")]
 async fn 対象から外れた済みも一覧に出し_印を読む前は戻さない() {
@@ -2620,7 +2827,7 @@ async fn 対象から外れた済みも一覧に出し_印を読む前は戻さ�
     let flow = flow_with_config().await;
     for key in ["J23:41:1796000000", "J20c:42:2026-12-01:abc"] {
         let audit = audit.clone();
-        tokio::task::spawn_blocking(move || super::worker::save_mark(&audit, key, TESTER))
+        tokio::task::spawn_blocking(move || super::worker::save_mark(&audit, key, TESTER, false))
             .await
             .unwrap()
             .unwrap();
