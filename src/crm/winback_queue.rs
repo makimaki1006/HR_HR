@@ -476,7 +476,7 @@ async fn read_page(
                 &cfg.no_call_stages,
             ) {
                 Verdict::Show(n) => n,
-                Verdict::Blocked => {
+                Verdict::Blocked | Verdict::CompanySoft => {
                     excluded.blocked += 1;
                     continue;
                 }
