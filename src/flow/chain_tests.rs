@@ -1263,7 +1263,25 @@ async fn won(c: &mut Chain) {
         &[("J13", "ops", "2027-05-07")],
     )
     .await;
-    c.fed.clear();
+    c.done("J13");
+    c.step(
+        "業務管理部が申込書を確かめた (D170)",
+        "2027-05-06T17:00",
+        &[("J13c", "fs1", "2027-05-10")],
+    )
+    .await;
+    // 「済み」を戻せば、元の行だけに戻る
+    let tasks = c.flow.snapshot().tasks;
+    let row = tasks.iter().find(|t| t.junction == "J13").expect("J13");
+    c.flow.unmark_done_local(&row.key);
+    c.step(
+        "確かめ直すために「済み」を戻した",
+        "2027-05-06T17:30",
+        &[("J13", "ops", "2027-05-07")],
+    )
+    .await;
+    c.done("J13");
+    // 申込書の計算は翌朝まで変わらないが、成約へ移せば「成約へ移す」はすぐ消える
     let t = "2027-05-07T10:00";
     c.stage(FS_DEAL, t, SHO, "52017683");
     c.deal(
@@ -1298,6 +1316,7 @@ async fn won(c: &mut Chain) {
         ],
     )
     .await;
+    c.fed.clear();
 }
 
 /// 計上 → 引き継ぎ → 初回 MTG → 掲載前の確認 → 掲載 (6/1)
@@ -1473,12 +1492,19 @@ async fn renewal(c: &mut Chain) {
     let t = "2027-09-21T10:00";
     c.stage(NOU_DEAL, t, NOU, "1216616082");
     c.step("継続のヨミを入れた", t, &[]).await;
-    c.step("満了の日、ヨミのまま", "2027-11-16T09:00", &[])
+    c.step("満了 15 日前、ヨミのまま", "2027-11-01T09:00", &[])
         .await;
+    // D174: 継続のヨミのままなら満了 14 日前から「続け方を決める」が出て、満了日を過ぎても出し続ける。期限は満了日 (D180)
+    c.step(
+        "満了 14 日前、ヨミのまま (D174)",
+        "2027-11-02T09:00",
+        &[("J24b", "cs1", "2027-11-16")],
+    )
+    .await;
     c.step(
         "満了の翌営業日、ヨミのまま (D111)",
         "2027-11-17T09:00",
-        &[("J24b", "cs1", "2027-11-17")],
+        &[("J24b", "cs1", "2027-11-16")],
     )
     .await;
     let t = "2027-11-17T10:00";
@@ -2014,6 +2040,41 @@ async fn one_deal(c: &mut Chain) {
         &[("J17b", "cs1", next), ("J18", "fs1", next)],
     )
     .await;
+    // 記録を入れて行を消し、解約の後に同じ取引で 2 回目の契約に進む (D171)
+    c.done("J18");
+    c.record(id, "order_sent", "", "2027-05-06").await;
+    c.record(id, "first_mtg_date", "", "2027-05-20").await;
+    let t = "2027-05-14T10:00";
+    c.step("案内を送り、初回 MTG の日を入れた", t, &[]).await;
+    let t = "2027-05-20T15:00";
+    c.stage(id, t, NOU, "52016155");
+    c.step("運用中に入った", t, &[]).await;
+    c.stage(id, "2027-06-10T10:00", NOU, "52016159");
+    c.step("解約になった", "2027-06-10T10:00", &[]).await;
+    let t = "2027-07-01T10:00";
+    c.set(id, t, &[("consultant", "")]);
+    c.stage(id, t, SHO, "52035891");
+    c.step(
+        "2 回目の契約で A ヨミになった。前の契約の「送った」は数えない",
+        t,
+        &[("J10", "ops", "2027-07-05")],
+    )
+    .await;
+    c.record(id, "order_sent", "", "2027-07-01").await;
+    c.step("2 回目の申込書を送った", "2027-07-01T15:00", &[])
+        .await;
+    let t = "2027-07-02T10:00";
+    let start = ("contract_start_date", "2027-07-05");
+    c.set(id, t, &[start, ("contract_expiration_date", "2028-01-04")]);
+    c.set(id, t, &[("consultant", "201")]);
+    c.stage(id, t, NOU, "52016153");
+    let next = "2027-07-05";
+    c.step(
+        "2 回目の契約の担当が決まった。前の契約の予定日は数えない",
+        t,
+        &[("J17b", "cs1", next), ("J18", "fs1", next)],
+    )
+    .await;
 }
 
 /// 続きの契約: CS が次の契約の取引を A ヨミに担当つきで作るところから始まる (D167)
@@ -2045,14 +2106,17 @@ async fn next_contract(c: &mut Chain) {
             ("contract_expiration_date", "2028-05-16"),
         ],
     );
+    // 前の契約は継続のヨミのまま満了 14 日前を過ぎているので、継続済へ移すまで「続け方を決める」が出る (D174・D180)
+    let decide = ("J24b", "cs1", "2027-11-16");
     c.step(
         "次の契約の取引を A ヨミに作った",
         t,
-        &[("J10", "ops", "2027-11-10")],
+        &[("J10", "ops", "2027-11-10"), decide],
     )
     .await;
     c.record(NEXT_DEAL, "order_sent", "", "2027-11-08").await;
-    c.step("申込書を送った", "2027-11-09T10:00", &[]).await;
+    c.step("申込書を送った", "2027-11-09T10:00", &[decide])
+        .await;
     let t = "2027-11-10T10:00";
     c.deal(
         KEI_DEAL,

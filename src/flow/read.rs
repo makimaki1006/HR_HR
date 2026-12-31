@@ -687,8 +687,39 @@ async fn search_page(
         .await
 }
 
+/// 取引の今のステージと担当を読み直す (返らなかった取引は今の値のまま)。取引が無ければ読まない
+pub async fn refresh_stage(
+    client: &HubSpotClient,
+    records: &mut [FlowRecord],
+    stats: &mut ReadStats,
+) -> Result<(), HubSpotError> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    stats.other_calls += ids.len().div_ceil(100) as u32;
+    let props = ["pipeline", "dealstage", "hubspot_owner_id"];
+    let now: HashMap<String, crate::hubspot::HubSpotRecord> = client
+        .batch_read("deals", &ids, &props)
+        .await?
+        .into_iter()
+        .map(|d| (d.id.clone(), d))
+        .collect();
+    for r in records {
+        let Some(d) = now.get(&r.id) else { continue };
+        let v = |k: &str| d.properties.get(k).cloned().flatten().unwrap_or_default();
+        r.pipeline = v("pipeline");
+        r.stage = v("dealstage");
+        r.props
+            .insert("hubspot_owner_id".into(), v("hubspot_owner_id"));
+    }
+    Ok(())
+}
+
 /// 1 周の中で、同じ形の検索をする決まりどうしの読み取りを 1 回にまとめる入れ物。
-/// 同じ検索 (J17b と J18) のほか、いるステージだけが違う検索 (J08c・J08d・J09b) も、ステージを合わせて 1 回で読み、
+/// 同じ検索 (J17b と J18) のほか、いるステージだけが違う検索 (J08c・J08d) も、ステージを合わせて 1 回で読み、
 /// 決まりごとに自分のステージの分だけを使う。変更の履歴も 1 回だけ読む。周回ごとに作り、終わったら捨てる
 #[derive(Default)]
 pub struct SharedReads {

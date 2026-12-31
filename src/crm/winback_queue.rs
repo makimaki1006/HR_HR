@@ -6,7 +6,8 @@
 //!   同じ会社の契約が続いている (納品管理の続いているステージ)。解約のあとに同じ会社の取引ができている。
 //!   電話番号がどこにも無い。
 //!   同じ会社の取引を確かめられなかった取引も、架電禁止が無いと言えないので出さない (件数は返す)。
-//! - 並び: 契約の満了日の新しい順。
+//! - 並び: 契約の満了日の新しい順。解約のあとに会社へ電話した記録 (`hs_last_logged_call_date`) がある取引は、
+//!   一覧の下に回す (D173): 電話していない分を最後まで出したあと、もう一度先頭から読んで電話した分だけを出す。
 //! - 見られる人: CRM の利用者のうち、管理者とテスターだけ (D10)。
 //! - HubSpot (読み取りだけ): 1 ページ 25 件につき Search 1 回・関連 4 回・取引と担当者と会社の batch read 3 回から。
 //!   60 秒覚える。保存はしない (ADR-006)。
@@ -36,6 +37,8 @@ const REASON_PROP: &str = "kaiyaku";
 pub struct CallQueueWinback {
     /// 解約済に入った日 (JST、`YYYY-MM-DD`)
     pub churned_on: Option<String>,
+    /// 解約のあとに会社へ最後に電話した日 (JST、`YYYY-MM-DD`)。電話していなければ None
+    pub called_on: Option<String>,
     /// かける前に確かめること
     pub notices: Vec<String>,
 }
@@ -54,6 +57,8 @@ pub struct WinbackSummary {
     /// 同じ会社の取引を確かめられなかった
     pub unread: u32,
     pub no_phone: u32,
+    /// 解約のあとに電話したので、一覧の下に回した
+    pub called: u32,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -61,8 +66,22 @@ pub struct WinbackListResponse {
     pub items: Vec<CallQueueItem>,
     /// 続きがあるときの、次の `after`
     pub next_after: Option<u32>,
+    /// 次の `mark`
+    pub next_mark: Option<WinbackMark>,
     pub partial: CallQueuePartial,
     pub generated_at: String,
+}
+
+/// 一覧のどこまで来たか (続きを読むときに `mark` で渡す)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WinbackMark {
+    /// 電話していない分。ここまでに、下に回した取引は無い
+    Fresh,
+    /// 電話していない分。ここまでに、下に回した取引がある
+    Held,
+    /// 下に回した分
+    Called,
 }
 
 /// 決まりの表から取った、対象のステージと日数
@@ -356,11 +375,18 @@ impl CompanyDeals {
     }
 }
 
+/// 取引の会社 (一覧に出す 1 社)
+fn pick_company<'a>(rel: &'a Related, deal: &str) -> Option<&'a HubSpotRecord> {
+    let r = pick(rel.company_refs.get(deal)?, &["主", "Primary"])?;
+    rel.companies.get(&r.id)
+}
+
 async fn read_page(
     client: &HubSpotClient,
     queue: &CallQueueState,
     cfg: &FlowConfig,
     after: u32,
+    mark: WinbackMark,
     now: DateTime<Utc>,
 ) -> Result<WinbackListResponse, Response> {
     let fail = |e: HubSpotError| -> Response {
@@ -404,6 +430,14 @@ async fn read_page(
             let entered = nz(d, "dealstage")
                 .and_then(|s| nz(d, &entered_prop(&s)))
                 .and_then(|v| parse_hubspot_time(&v));
+            // 会社を読めなかった取引は、電話していない分として出す
+            let called = pick_company(&rel, &d.id)
+                .and_then(|c| nz(c, LAST_CALL_PROP))
+                .and_then(|v| parse_hubspot_time(&v))
+                .filter(|t| entered.is_some_and(|e| *t > e));
+            if mark == WinbackMark::Called && called.is_none() {
+                continue;
+            }
             let notices = match judge(
                 d,
                 entered.map(|t| t.timestamp_millis()),
@@ -439,7 +473,12 @@ async fn read_page(
             ) else {
                 continue;
             };
+            if mark != WinbackMark::Called && called.is_some() {
+                excluded.called += 1;
+                continue;
+            }
             item.winback = Some(CallQueueWinback {
+                called_on: called.map(|t| t.format("%Y-%m-%d").to_string()),
                 churned_on: entered.map(|t| t.format("%Y-%m-%d").to_string()),
                 notices,
             });
@@ -448,12 +487,31 @@ async fn read_page(
         partial.missing_contacts = items.iter().filter(|i| i.contact.is_none()).count() as u32;
         partial.missing_companies = items.iter().filter(|i| i.company.is_none()).count() as u32;
     }
+    let more = page
+        .next_after
+        .filter(|n| n + u64::from(PAGE) <= SEARCH_WINDOW)
+        .and_then(|n| u32::try_from(n).ok());
+    let mark = match mark {
+        WinbackMark::Fresh if excluded.called > 0 => WinbackMark::Held,
+        m => m,
+    };
+    let next = match (more, mark) {
+        (Some(n), m) => Some((n, m)),
+        // 電話していない分を出し終えたら、先頭に戻って下に回した分を出す
+        (None, WinbackMark::Held) => Some((0, WinbackMark::Called)),
+        (None, _) => None,
+    };
+    if mark == WinbackMark::Called {
+        // 外した件数は 1 回目に数えてある
+        excluded = WinbackSummary {
+            days: excluded.days,
+            ..WinbackSummary::default()
+        };
+    }
     Ok(WinbackListResponse {
         items,
-        next_after: page
-            .next_after
-            .filter(|n| n + u64::from(PAGE) <= SEARCH_WINDOW)
-            .and_then(|n| u32::try_from(n).ok()),
+        next_after: next.map(|(n, _)| n),
+        next_mark: next.map(|(_, m)| m),
         partial: CallQueuePartial {
             winback: Some(excluded),
             ..partial
@@ -462,10 +520,10 @@ async fn read_page(
     })
 }
 
-/// `after` (0 から) と `fresh=1` だけを受ける
-fn parse_query(raw: &str) -> Result<(u32, bool), &'static str> {
+/// `after` (0 から)・`mark`・`fresh=1` だけを受ける
+fn parse_query(raw: &str) -> Result<(u32, WinbackMark, bool), &'static str> {
     let url = reqwest::Url::parse(&format!("http://x/?{raw}")).map_err(|_| "query")?;
-    let (mut after, mut fresh) = (0, false);
+    let (mut after, mut mark, mut fresh) = (0, WinbackMark::Fresh, false);
     for (k, v) in url.query_pairs() {
         match k.as_ref() {
             "after" => {
@@ -475,11 +533,19 @@ fn parse_query(raw: &str) -> Result<(u32, bool), &'static str> {
                     .filter(|n: &u32| u64::from(*n) + u64::from(PAGE) <= SEARCH_WINDOW)
                     .ok_or("after")?;
             }
+            "mark" => {
+                mark = match v.as_ref() {
+                    "fresh" => WinbackMark::Fresh,
+                    "held" => WinbackMark::Held,
+                    "called" => WinbackMark::Called,
+                    _ => return Err("mark"),
+                }
+            }
             "fresh" if v == "1" => fresh = true,
             _ => return Err("query"),
         }
     }
-    Ok((after, fresh))
+    Ok((after, mark, fresh))
 }
 
 pub(in crate::crm) async fn get_winback_list(
@@ -500,7 +566,7 @@ pub(in crate::crm) async fn get_winback_list(
     {
         return error_json(StatusCode::FORBIDDEN, "winback_not_allowed");
     }
-    let (after, fresh) = match parse_query(raw.as_deref().unwrap_or("")) {
+    let (after, mark, fresh) = match parse_query(raw.as_deref().unwrap_or("")) {
         Ok(v) => v,
         Err(name) => return bad_param(name),
     };
@@ -508,7 +574,7 @@ pub(in crate::crm) async fn get_winback_list(
         return error_json(StatusCode::SERVICE_UNAVAILABLE, "not_configured");
     };
     let now = ctx.queue.now();
-    let key = (jst_today_ms(now), after);
+    let key = (jst_today_ms(now), after, mark);
     if !fresh {
         if let Some(page) = ctx.queue.winback.get(&key) {
             cache_hit("call_queue_winback");
@@ -523,7 +589,7 @@ pub(in crate::crm) async fn get_winback_list(
     let run = async {
         let settings = FlowState::global().settings(state.audit.as_ref()).await;
         let cfg = FlowState::effective(&settings);
-        read_page(&client, &ctx.queue, &cfg, after, now).await
+        read_page(&client, &ctx.queue, &cfg, after, mark, now).await
     };
     match tokio::time::timeout(CRM_REQUEST_DEADLINE, run).await {
         Err(_) => timeout_response(),

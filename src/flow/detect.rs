@@ -242,7 +242,8 @@ pub struct DetectCtx<'a> {
     pub portal_id: &'a str,
     /// 「済み」を押した key。この行は作らない
     pub done: &'a HashSet<String>,
-    /// 「済み」を押した key。日を決め直した行の期限を決めるのに使う (行は隠さない。`done` を空で渡す周回でも要る。D171)
+    /// 「済み」を押した key。日を決め直した行の期限 (D171) と、元の行が済みの取引だけに出す決まり (D170) に使う。
+    /// 行は隠さない。周回は「済み」の行も作るので、`done` は空で、こちらだけを渡す
     pub marked: &'a HashSet<String>,
     /// 決まりに `lookback_days` が無いときの範囲
     pub default_lookback_days: u32,
@@ -328,6 +329,9 @@ fn short_hash(s: &str) -> String {
 // 判定
 // ---------------------------------------------------------------------------
 
+/// 案件管理で扱う納品管理のパイプライン (`job_copy_live::listing_pipelines` と同じ)
+const DELIVERY_PIPELINES: [&str; 2] = ["21596025", "743961896"];
+
 /// 1 件の記録が決まりの「今いる所」に合うか (ステージ・パイプライン・時刻によらない条件)
 fn in_scope(rule: &ResolvedRule, r: &FlowRecord, owners: &HashMap<String, OwnerInfo>) -> bool {
     let here = (r.pipeline.clone(), r.stage.clone());
@@ -338,6 +342,15 @@ fn in_scope(rule: &ResolvedRule, r: &FlowRecord, owners: &HashMap<String, OwnerI
         return false;
     }
     if !rule.rule.pipelines.is_empty() && !rule.rule.pipelines.contains(&r.pipeline) {
+        return false;
+    }
+    // 納品管理の取引のうち、紹介料の取引と、名前でオプションと分かる取引は、案件管理と同じ判定で外す (D155)。
+    // 計算から受け取る決まり (`source`) は、受け取る前に同じ判定で外している
+    if rule.rule.object == ObjectKind::Deal
+        && rule.rule.source.is_none()
+        && DELIVERY_PIPELINES.contains(&r.pipeline.as_str())
+        && crate::handlers::cs_dashboard::is_excluded_deal(&r.title, &r.stage)
+    {
         return false;
     }
     // 公開中の求人があり、これから公開する求人が残っていない取引には出さない (D133。読めなければ印が無いので出る)
@@ -391,6 +404,7 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         | Condition::NotSameDay { .. }
         | Condition::SpanLongerThan { .. }
         | Condition::DaysPassedSince { .. }
+        | Condition::WaitUnlessStage { .. }
         | Condition::UnrecordedSinceGoLive { .. }
         | Condition::ContractNotCancelled { .. }
         | Condition::NoNextContract { .. }
@@ -483,7 +497,9 @@ fn time_conditions_hold(
             (Some(s), Some(e)) if e >= s => (e - s).num_days() > i64::from(*days),
             _ => true,
         },
-        Condition::DaysPassedSince { .. } => held_until(rule, r).is_none_or(|h| h <= today),
+        Condition::DaysPassedSince { .. } | Condition::WaitUnlessStage { .. } => {
+            held_until(rule, r, ctx.cal).is_none_or(|h| h <= today)
+        }
         Condition::UnrecordedSinceGoLive {
             property,
             stage_ids,
@@ -609,6 +625,32 @@ pub const WINBACK: &str = "flow_winback";
 pub const WINBACK_CHECKED_AT: &str = "flow_winback_checked_at";
 /// 「再契約の先」の一覧と同じ、かける前に確かめること (担当者ブロックの疑い・会社が付いていない など)。周回が入れ、行に添える
 pub const WINBACK_NOTES: &str = "flow_winback_notes";
+/// [`super::rules::Rule::mtg_held`] の決まりで、始まりの日以降に MTG の記録がある取引に、周回が入れる最後の MTG の日 (YYYY-MM-DD)
+pub const MTG_HELD: &str = "flow_mtg_held";
+
+/// MTG の記録 (取引 → 最後の MTG の日) から、`mtg_held` の決まりの取引に [`MTG_HELD`] を入れる (D154)。
+/// 記録が無い・始まりの日より前の記録だけの取引には入れない
+pub(crate) fn mark_mtg_held(
+    rule: &ResolvedRule,
+    records: &mut [FlowRecord],
+    last: &HashMap<String, NaiveDate>,
+) {
+    let Some(spec) = &rule.rule.mtg_held else {
+        return;
+    };
+    for r in records.iter_mut() {
+        r.props.remove(MTG_HELD);
+        let since = read_date(&spec.since, r).map(|t| t.date_naive());
+        // 今のステージに入った日が元のとき (定期 MTG) は、その日より後の記録だけを数える。
+        // 同じ日の MTG は、そのステージに移すきっかけになった MTG のため (D181)
+        let after = matches!(spec.since, DateSource::CurrentStageEntered);
+        if let (Some(since), Some(day)) = (since, last.get(&r.id)) {
+            if *day > since || (!after && *day == since) {
+                r.props.insert(MTG_HELD.into(), day.to_string());
+            }
+        }
+    }
+}
 
 /// [`MANY_COMPANY_DEALS`] の取引の行に添える注意
 pub const MANY_COMPANY_DEALS_NOTE: &str =
@@ -656,7 +698,7 @@ fn is_date_only(v: &str) -> bool {
 }
 
 /// 今のステージに入った日時
-fn current_stage_entered(r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
+pub(super) fn current_stage_entered(r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
     r.prop(super::rules::CURRENT_STAGE_ENTERED)
         .and_then(parse_hubspot_time)
 }
@@ -695,6 +737,21 @@ pub fn start_with(
             Some(midnight(d))
         }
         RuleKind::Calendar => None,
+    }
+}
+
+/// 記録 1 件の行の key
+fn row_key(rule_id: &str, r: &FlowRecord, start: DateTime<FixedOffset>) -> String {
+    format!("{rule_id}:{}:{}{}", r.id, start.timestamp(), r.key_suffix)
+}
+
+/// `after_done` の決まりの元の行が「済み」になっている記録だけにする。残った取引の今のステージを
+/// 読み直してから判定するので、周回が [`detect`] の前に呼ぶ。印は判定と同じ [`DetectCtx::marked`] を見る
+pub(super) fn keep_after_done(rule: &ResolvedRule, records: &mut Vec<FlowRecord>, ctx: &DetectCtx) {
+    if let Some(other) = &rule.rule.after_done {
+        records.retain(|r| {
+            start_with(rule, r, ctx.cal).is_some_and(|s| ctx.marked.contains(&row_key(other, r, s)))
+        });
     }
 }
 
@@ -759,7 +816,8 @@ fn due_of(
         .and_then(|p| r?.prop(p))
         .and_then(parse_hubspot_time)
     {
-        return d.date_naive();
+        // 期限の日が出す日より前なら、出す日を期限にする (満了日を過ぎてから出る契約など。D180)
+        return d.date_naive().max(visible);
     }
     if rule.rule.due.month_end {
         ctx.cal.month_end_from(visible)
@@ -895,7 +953,7 @@ pub fn carry_split_day(
 /// `days_passed_since` の条件の日 (その日付の n 日後) の一番遅い日。この日より前には出さない (D139)。
 /// `unless_after` の日付より後の日付 (契約開始が満了より後などの入力の誤り) は、待たない。
 /// `start_when_set` の項目に値が入った日もここに入る (D169)
-fn held_until(rule: &ResolvedRule, r: &FlowRecord) -> Option<NaiveDate> {
+fn held_until(rule: &ResolvedRule, r: &FlowRecord, cal: &BusinessCalendar) -> Option<NaiveDate> {
     rule.rule
         .conditions
         .iter()
@@ -914,6 +972,16 @@ fn held_until(rule: &ResolvedRule, r: &FlowRecord) -> Option<NaiveDate> {
                     return None;
                 }
                 Some(d + Duration::days(i64::from(*days)))
+            }
+            Condition::WaitUnlessStage {
+                property,
+                business_days,
+                stage_ids,
+            } => {
+                if stage_ids.contains(&r.stage) {
+                    return None;
+                }
+                Some(cal.add(day_of(r, property)?, *business_days))
             }
             _ => None,
         })
@@ -973,7 +1041,11 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         app_url: Some(super::links::app_url(rule, &b.key, &b.object_id)),
         key: b.key,
         junction: rule.rule.id.clone(),
-        junction_label: rule.rule.label.clone(),
+        // MTG の記録があってステージが前のままの行は、種類の名前でも分ける (朝の知らせは名前で束ねる。D181)
+        junction_label: match (&rule.rule.mtg_held, one.and_then(|r| r.prop(MTG_HELD))) {
+            (Some(_), Some(_)) => format!("{}（済み・ステージを進める）", rule.rule.label),
+            _ => rule.rule.label.clone(),
+        },
         step_from: rule.rule.step_from.clone(),
         action: row_action(rule, one),
         assignee_email: email,
@@ -1012,7 +1084,14 @@ fn row_action(rule: &ResolvedRule, r: Option<&FlowRecord>) -> String {
             r.is_some_and(|r| s.is_short(day_of(r, &s.property), day_of(r, &s.other)) == Some(true))
         })
         .map(|s| s.action.as_str());
-    let mut base = live.or(short).unwrap_or(&rule.rule.action).to_string();
+    // MTG の記録があるのにステージが前のまま (D154)
+    let held = (rule.rule.mtg_held.as_ref())
+        .zip(r.and_then(|r| r.prop(MTG_HELD)))
+        .map(|(m, day)| format!("{}（{day} の MTG の記録があります）", m.action));
+    let mut base = match held {
+        Some(h) => h,
+        None => live.or(short).unwrap_or(&rule.rule.action).to_string(),
+    };
     // 「再契約の先」の一覧と同じ、かける前に確かめること (D150)
     if let Some(notes) = r.and_then(|r| r.prop(WINBACK_NOTES)) {
         base = format!("{base}（{notes}）");
@@ -1099,7 +1178,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         // 「この日付から n 日たつまで出さない」決まり (D139) は、その日を始まりにする。
         // 期限と「前から残っているもの」の判定も、元の始まりとその日の遅い方から決める (key は元の始まりのまま)
         let key_start = start;
-        let start = match held_until(rule, r) {
+        let start = match held_until(rule, r, ctx.cal) {
             Some(h) if h > start_day => midnight(h),
             _ => start,
         };
@@ -1150,13 +1229,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             }
             continue;
         }
-        let key = format!(
-            "{}:{}:{}{}",
-            rule.rule.id,
-            r.id,
-            key_start.timestamp(),
-            r.key_suffix
-        );
+        let key = row_key(&rule.rule.id, r, key_start);
         let done_day = rule
             .rule
             .done_per_date

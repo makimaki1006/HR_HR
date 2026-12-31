@@ -448,7 +448,8 @@ async fn 同じ検索をする決まりは1周に1回だけ読む() {
     assert_eq!(rows, ["J17b", "J18"]);
 }
 
-/// ステージだけが違う検索 (J08c・J08d・J09b) は、起動した直後の周回では 1 回にまとめ、行は決まりごとに分ける
+/// ステージだけが違う検索 (J08c・J08d) は、起動した直後の周回では 1 回にまとめ、行は決まりごとに分ける。
+/// J09b は架電禁止・ブロックの理由の条件があるので、まとめずに読む
 #[tokio::test]
 async fn ステージだけが違う検索は1回にまとめて_自分のステージの分だけを使う() {
     let deal = |id: &str, pipeline: &str, stage: &str| {
@@ -478,7 +479,7 @@ async fn ステージだけが違う検索は1回にまとめて_自分のステ
     .await;
     flow.run_cycle(&client, None, at("2026-12-21T10:00:00+09:00"), "1234")
         .await;
-    assert_eq!(searches(&st), 1);
+    assert_eq!(searches(&st), 2);
     let mut rows: Vec<(String, Option<u32>)> = (flow.snapshot().tasks.iter())
         .map(|t| (t.junction.clone(), t.count))
         .collect();
@@ -921,12 +922,28 @@ async fn j11は架電禁止と契約が続いている会社を担当ごとに�
         "{:?}",
         m.items[2]
     );
-    // 周回の答えが無く、その場の確かめも失敗したら、「当てはまる取引は無い」とせず確かめられなかったと知らせる
+    assert_eq!(m.unverified, 0);
+    // 1 件だけ周回の答えが無く、その場の確かめも失敗した: 確かめられた分は並べ、残りは件数だけ返す
+    // (確かめていない会社は並べない)
     st.lock().unwrap().fail_links = Some("companies".into());
-    let e = super::members::read(&client, &cfg, &pipelines, key, "1234", t0, None)
-        .await
-        .unwrap_err();
-    assert!(e.contains("確かめられなかった"), "{e}");
+    let mut prev = (*flow.rule_records("J11").unwrap()).clone();
+    for r in prev.iter_mut().filter(|r| r.id == "61") {
+        r.props.remove(super::detect::WINBACK);
+        r.props.remove(super::detect::WINBACK_CHECKED_AT);
+    }
+    let m = super::members::read(
+        &client,
+        &cfg,
+        &pipelines,
+        key,
+        "1234",
+        t0,
+        Some(Arc::new(prev)),
+    )
+    .await
+    .unwrap();
+    let ids: Vec<&str> = m.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!((m.total, ids, m.unverified), (2, vec!["62", "68"], 1));
 }
 
 /// D152: 1 周の上限を超えた確かめの続きは、検索を読み直さず、覚えている記録で確かめる (Search は増えない)
@@ -2355,7 +2372,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 51);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 52);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(

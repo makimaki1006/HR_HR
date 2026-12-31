@@ -855,9 +855,9 @@ mod tests {
         FlowTask {
             key: "J25:2001:2026-09-30T10:00:00+09:00".into(),
             junction: "J25".into(),
-            junction_label: "解約から 3 か月で FS に戻す".into(),
+            junction_label: "解約から 3 か月、再契約の先".into(),
             step_from: "解約した".into(),
-            action: "FS の架電リストに戻す（担当を決める）".into(),
+            action: "再契約の先の一覧を見て、かける人を決める".into(),
             assignee_email: Some("head@example.com".into()),
             assignee_name: Some("事業部長".into()),
             assignee_missing: false,
@@ -874,7 +874,7 @@ mod tests {
             meeting_on: None,
             can_mark_done: true,
             hubspot_url: "https://app.hubspot.com/contacts/1/record/0-3/2001/".into(),
-            app_url: Some("/app/job-copy?deal=2001".into()),
+            app_url: Some(LIST_URL.into()),
         }
     }
 

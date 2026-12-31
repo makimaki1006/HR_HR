@@ -766,6 +766,7 @@ pub(crate) async fn sync_first_mtg_date(
     deal_id: &str,
     at: &str,
     who: &records::Who,
+    previous: impl Fn(&records::FlowRecordValue) -> bool,
 ) -> Result<(), SaveError> {
     let at = at.trim();
     let Some(day) = records::date_time(at).map(|t| t.format("%Y-%m-%d").to_string()) else {
@@ -776,7 +777,12 @@ pub(crate) async fn sync_first_mtg_date(
         let now = records::of_deal(audit, deal_id)
             .await
             .map_err(SaveError::Unavailable)?;
-        let value = |kind: &str| now.iter().find(|r| r.kind == kind).map(|r| &r.value);
+        // 前の契約で入れた予定日は直さない (直すと、今の契約の案内を送った印になってしまう。D171)
+        let value = |kind: &str| {
+            (now.iter().filter(|r| !previous(r)))
+                .find(|r| r.kind == kind)
+                .map(|r| &r.value)
+        };
         if value(records::FIRST_MTG_AT).is_none_or(|v| v != at) {
             return Ok(());
         }
@@ -843,7 +849,10 @@ async fn put_record(
     match saved {
         Ok(()) => {
             let synced = if kind == records::FIRST_MTG_AT {
-                sync_first_mtg_date(&audit, &deal_id, &body.value, &who).await
+                sync_first_mtg_date(&audit, &deal_id, &body.value, &who, |r| {
+                    ctx.flow.is_previous_contract(r)
+                })
+                .await
             } else {
                 Ok(())
             };
