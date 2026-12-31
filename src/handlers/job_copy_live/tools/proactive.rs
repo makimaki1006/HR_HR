@@ -592,12 +592,24 @@ pub(super) fn layout(base: &Base) -> Layout {
     }
 }
 
+/// 案件管理の母集団から外れる取引のうち、ステージがオプションでないもの (紹介料・名前だけのオプション。D155)
+fn excluded_by_name(d: &Deal) -> bool {
+    let (name, stage) = (
+        d.name.as_deref().unwrap_or(""),
+        d.stage.as_deref().unwrap_or(""),
+    );
+    crate::handlers::cs_dashboard::is_excluded_deal(name, stage) && !is_option(d)
+}
+
 /// 比べる対象の案件: 契約中の納品管理。
-fn candidates(base: &Base) -> Vec<&Deal> {
+pub(super) fn candidates(base: &Base) -> Vec<&Deal> {
     base.index
         .deals
         .iter()
         .filter(|d| Base::active(d) && is_delivery(d.pipeline.as_deref()))
+        // 紹介料の取引と、名前だけでオプションと分かる取引は、案件管理と同じ判定で外す (D155)。
+        // ステージがオプションの契約は、満了日の扱いが違うので今までどおり残す (ADR-049)
+        .filter(|d| !excluded_by_name(d))
         .collect()
 }
 

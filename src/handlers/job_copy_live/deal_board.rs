@@ -76,6 +76,19 @@ impl MeetingData {
             unlinked_mtg,
         }
     }
+    /// 取引ごとの最後の MTG の日 (録画・開催の記録だけ。案件管理の「最後の MTG」と同じ取り方)。
+    /// 見張り役 (D154) が使う。見ている人の印は付けない (付けると、だれも見ていない夜もシートを読み続けるため)。
+    /// シートを一度も読めていなければ `None`
+    pub(super) async fn recorded_dates() -> Option<HashMap<String, NaiveDate>> {
+        let state = crate::handlers::call_quality::routes::cq_state().ok()?;
+        let today = super::owner_todo::today(chrono::Utc::now());
+        let last = Self::from_store(&state.store, today).await.last?;
+        Some(
+            last.iter()
+                .filter_map(|(id, (rec, _))| Some((id.clone(), (*rec)?)))
+                .collect(),
+        )
+    }
     /// 案件一覧・要対応で使う接触。MTG の集計対象（リクロジ_納品管理）だけ記録から決める。
     fn contact(&self, work: &WorkDeal) -> super::todo_signals::Contact {
         use super::todo_signals::Contact;

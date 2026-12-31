@@ -16,4 +16,8 @@ truncated: boolean,
 /**
  * 始まりの古いものから 50 件まで
  */
-items: Array<FlowMember>, };
+items: Array<FlowMember>, 
+/**
+ * 架電禁止の会社でないかを確かめられなかった取引の数 (並べず、`total` にも入れない。D152)
+ */
+unverified: number, };

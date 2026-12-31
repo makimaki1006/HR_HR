@@ -270,6 +270,14 @@ pub enum Condition {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unless_after: Option<String>,
     },
+    /// `stage_ids` にいない取引は、日付の項目の `business_days` 営業日後まで出さない (始まり・期限もその日から)。
+    /// `stage_ids` にいる取引はいつも成り立つ。日付が空・読めなければ成り立つ。
+    /// 例: 継続のヨミの契約は満了 14 日前から、ほかの契約は満了日の翌営業日から「続け方を決める」を出す (D153・D174)
+    WaitUnlessStage {
+        property: String,
+        business_days: u32,
+        stage_ids: Vec<String>,
+    },
     /// 始まりの日 (日本時間) に作られたメモが取引にある。読み取り側が、始まりの日が今日の取引だけ調べて渡す
     /// (調べられなかったら読み取りごと失敗にし、次の周回でやり直す)。例: 商談の日に商談メモが付いた
     NoteOnStartDay,
@@ -305,6 +313,7 @@ impl Condition {
             | Condition::NotAfterStart { property }
             | Condition::SpanLongerThan { property, .. }
             | Condition::DaysPassedSince { property, .. }
+            | Condition::WaitUnlessStage { property, .. }
             | Condition::OwnerInTeam { property, .. } => Some(property),
             Condition::NoNewerCompanyDeal
             | Condition::ContractNotCancelled { .. }
@@ -451,6 +460,8 @@ pub enum Aggregate {
     /// 配る前の預かり: `holding.from` の担当ごとの件数が `holding.threshold` 以上の人を 1 行ずつ出す
     /// (HubSpot は読まない)。その人の分は `from` の決まりから外す
     Holding,
+    /// 担当で分けず、全部で 1 行 (記録は普通に読む)。役割の人が件数だけを見る決まり用
+    Total,
     /// 取り込み名ごと (`hs_object_source_detail_1`。末尾の「 (31-40)」は外す)
     ImportName,
 }
@@ -649,7 +660,8 @@ pub struct Rule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_when_recorded: Option<String>,
     /// 同じ取引にこの決まり (ID) の「やること」が出ていれば、この決まりの行は出さない。
-    /// 例: 商談の日に商談メモが付いたら (J08b)、同じ取引の前日の確認 (J07) は消す
+    /// 例: 商談の日に商談メモが付いたら (J08b)、同じ取引の前日の確認 (J07) は消す。
+    /// 挙げた決まりの行だけが「前から残っているもの」のときは譲らない (どちらも前からのものなら譲る)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub yield_to: Vec<String>,
     /// 取引に結び付いた求人の公開の状態で、行の形を変える (D133。取引の決まりだけ)。
@@ -659,6 +671,10 @@ pub struct Rule {
     /// 短い契約の取引での行の形 (D139)。始まりと終わりの日付が分からない取引は今の形のまま出す
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_contract: Option<ShortContractSpec>,
+    /// MTG の記録 (録画・開催) で、MTG が済んだかを見る (D154)。記録があってステージが前のままなら、行の文を変える。
+    /// 記録を読めないときは今の形のまま出す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtg_held: Option<MtgHeldSpec>,
     /// 案件管理・CRM のページ (`/app/` で始める。`{id}` を取引・応募の ID に置き換える)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_url: Option<String>,
@@ -666,6 +682,10 @@ pub struct Rule {
     /// 前から残っているものに畳まずに出し、期限は動かし始める日に直して見せる (D116)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_if_on_or_after_go_live: Option<String>,
+    /// 「済み」をこの日付の項目 (商談日など) ごとに覚える。日を決め直したら、済みにした後でももう一度出す (D171)。
+    /// もう一度出した行の期限は、新しい日の前の営業日 (仮) と元の期限の遅い方
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_per_date: Option<String>,
     /// `keep_if_on_or_after_go_live` で出すときの期限を、動かし始める日と「その日付の n 営業日前」の遅い方にする (D117)。
     /// 無ければ動かし始める日
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -741,6 +761,16 @@ pub struct ShortContractSpec {
     /// この日数以下なら短い契約
     pub days: u32,
     /// 短い契約なら、やることをこの文にする
+    pub action: String,
+}
+
+/// MTG が済んだかを記録で見る決まり ([`Rule::mtg_held`])
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MtgHeldSpec {
+    /// この日以降の MTG の記録があれば済んだとみなす (契約開始日・今のステージに入った日など)
+    pub since: DateSource,
+    /// 済んでいたときの行の文
     pub action: String,
 }
 
@@ -1099,6 +1129,12 @@ impl Rule {
             props.push(x);
         }
         props.extend(self.due.property.as_deref());
+        props.extend(self.done_per_date.as_deref());
+        if self.done_per_date.is_some() && !self.can_mark_done {
+            e.push(p(
+                "done_per_date は「済み」を押せる決まりにだけ書けます".into()
+            ));
+        }
         match &self.date {
             Some(DateSource::Property { property }) => props.push(property),
             Some(DateSource::NextAction {
@@ -1470,6 +1506,7 @@ impl ResolvedRule {
         }
         out.extend(self.rule.due.property.clone());
         out.extend(self.rule.keep_if_on_or_after_go_live.clone());
+        out.extend(self.rule.done_per_date.clone());
         for c in &self.rule.conditions {
             out.extend(c.properties().into_iter().map(String::from));
         }
@@ -1479,6 +1516,15 @@ impl ResolvedRule {
         if let Some(sc) = &self.rule.short_contract {
             out.insert(sc.property.clone());
             out.insert(sc.other.clone());
+        }
+        match self.rule.mtg_held.as_ref().map(|m| &m.since) {
+            Some(DateSource::Property { property }) => {
+                out.insert(property.clone());
+            }
+            Some(DateSource::CurrentStageEntered) => {
+                out.insert(CURRENT_STAGE_ENTERED.into());
+            }
+            _ => {}
         }
         match &self.rule.date {
             Some(DateSource::Property { property }) => {

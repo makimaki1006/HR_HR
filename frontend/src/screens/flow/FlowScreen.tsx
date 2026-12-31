@@ -620,6 +620,12 @@ function Carried({
   );
 }
 
+/** 入っていない案件と、決まりの違い（D156・D157）。いつも出す。 */
+export const SCOPE_NOTES = [
+  "請負の案件は入っていません（契約の後の行は、リクロジ_納品管理の案件だけです）。",
+  "担当者ブロックの会社は、新規の架電一覧では次回日が来ればかけます。前の客へのかけ直し（失注から戻す・解約から戻す・再契約の先）では外しています。",
+];
+
 /** 注意書きの場所（件数の行から飛ぶ先）。 */
 const NOTES_ID = "flow-notes";
 
@@ -1020,6 +1026,11 @@ export function FlowScreen() {
         <p className="flow-lead">
           期限切れと今日の分が先、そのあとは工程の順です。開いただけでは何も送りません。
         </p>
+        <ul className="flow-scope-notes">
+          {SCOPE_NOTES.map((note) => (
+            <li key={note}>{note}</li>
+          ))}
+        </ul>
         <a href="/app/flow?records=">案件の記録を開く</a>
         <a href={withBack("/app/job-copy?view=weekly")}>今週の見直しを開く</a>
         <button type="button" className="jc-button" onClick={retry}>

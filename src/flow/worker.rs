@@ -424,37 +424,8 @@ impl FlowState {
         }
     }
 
-    /// 決まり `rule_id` の行を済みにした取引と、その印。今の契約のもの (最後の成約・納品管理より後に締結) だけ。
-    /// いくつもあれば、この商談のものだと確かめられたもの、次に締結の新しいもの
-    fn done_marks(
-        &self,
-        rule_id: &str,
-        closed: &HashMap<String, Closed>,
-    ) -> HashMap<String, super::detect::DoneMark> {
-        let mut out: HashMap<String, super::detect::DoneMark> = HashMap::new();
-        let Ok(done) = self.done.read() else {
-            return out;
-        };
-        for (deal, m) in done
-            .iter()
-            .filter_map(|(key, at)| super::detect::parse_mark(rule_id, key, *at))
-        {
-            let last = closed.get(&deal).and_then(|c| c.closed);
-            if last.is_some_and(|c| m.start < c) {
-                continue;
-            }
-            let old = out.entry(deal).or_insert(m);
-            if (old.sure, old.start) < (m.sure, m.start) {
-                *old = m;
-            }
-        }
-        out
-    }
-
-    fn done_set(&self) -> HashSet<String> {
-        (self.done.read())
-            .map(|d| d.keys().cloned().collect())
-            .unwrap_or_default()
+    fn done_set(&self) -> HashMap<String, DateTime<FixedOffset>> {
+        self.done.read().map(|d| d.clone()).unwrap_or_default()
     }
 
     /// 議事の約束の元を取り直す回か。真を返したら、始めたものとして数える。
@@ -932,6 +903,7 @@ impl FlowState {
         }
 
         // 決まりごとに読み直す
+        let mut mtg_dates: Option<Option<HashMap<String, chrono::NaiveDate>>> = None;
         if let Some(p) = &pipelines {
             let every_of = |rule: &ResolvedRule| {
                 rule.rule
@@ -1015,6 +987,17 @@ impl FlowState {
                         // 求人の公開の状態を読めなかった取引は、前に読めた状態を使う (D133)
                         if rule.rule.live_listing.is_some() {
                             carry_listing_states(&mut r.records, prev);
+                        }
+                        // MTG が済んだかを、MTG の記録で見る (D154。読めなければ今の形のまま)
+                        if rule.rule.mtg_held.is_some() {
+                            if mtg_dates.is_none() {
+                                mtg_dates = Some(
+                                    crate::handlers::job_copy_live::recorded_mtg_dates().await,
+                                );
+                            }
+                            if let Some(Some(last)) = &mtg_dates {
+                                super::detect::mark_mtg_held(rule, &mut r.records, last);
+                            }
                         }
                         // 「再契約の先」の一覧と同じ決まりで外す (D150)。前の答えを 24 時間使い、1 周の上限まで確かめる
                         let wb = if rule.rule.conditions.contains(&Condition::WinbackClear) {
@@ -1281,12 +1264,13 @@ impl FlowState {
                 .map(|v| v.deal_id.clone());
             let mut with: HashSet<String> = sent.collect();
             let mut now_in: HashMap<String, Option<DateTime<FixedOffset>>> = HashMap::new();
+            let done = self.done_set();
             for rule in rules.iter().filter(|r| r.follows_contract_close()) {
                 for other in [&rule.rule.after_done, &rule.rule.unless_rule]
                     .into_iter()
                     .flatten()
                 {
-                    with.extend(self.done_marks(other, &HashMap::new()).into_keys());
+                    with.extend(super::detect::done_marks(&done, other, |_| None).into_keys());
                 }
                 for r in (inner.records.get(&rule.rule.id).iter()).flat_map(|r| r.records.iter()) {
                     now_in.insert(r.id.clone(), super::detect::current_stage_entered(r));
@@ -1485,6 +1469,7 @@ impl FlowState {
         // 「済み」の行もここでは作り、一覧に残しておく。出すときに外す ([`FlowState::response`])。
         // 「済み」を戻したときに、次の周回を待たずに行が戻る
         let no_done = HashSet::new();
+        let done = self.done_set();
         let empty = Arc::new(Vec::new());
         let ctx = DetectCtx {
             now,
@@ -1495,26 +1480,28 @@ impl FlowState {
             fallback_email: &fallback_email(&cfg),
             portal_id,
             done: &no_done,
+            marked: &done,
             default_lookback_days: cfg.lookback_days,
             go_live: cfg.go_live_date,
         };
         let mut tasks = Vec::new();
         let mut deal_owners: HashMap<String, String> = HashMap::new();
         let mut entered: HashMap<String, records::ContractFrom> = HashMap::new();
+        let closed_at = |deal: &str| inner.closed.get(deal).and_then(|c| c.closed);
         for rule in &rules {
             let rec = inner.records.get(&rule.rule.id);
             let mut records = rec
                 .map(|r| r.records.clone())
                 .unwrap_or_else(|| empty.clone());
             for r in Arc::make_mut(&mut records).iter_mut() {
-                if let Some(at) = inner.closed.get(&r.id).and_then(|c| c.closed) {
+                if let Some(at) = closed_at(&r.id) {
                     r.props
                         .insert(super::detect::CONTRACT_CLOSED_AT.into(), at.to_rfc3339());
                 }
             }
             // 元の行が「済み」の取引だけに出す決まり (D170)
             if let Some(other) = &rule.rule.after_done {
-                let marks = self.done_marks(other, &inner.closed);
+                let marks = super::detect::done_marks(ctx.marked, other, closed_at);
                 super::detect::keep_after_done(Arc::make_mut(&mut records), &marks);
             }
             // ほかの決まりに記録がある取引には出さない決まり (予定日の分かる取引は J22d だけに出す)。
@@ -1528,7 +1515,7 @@ impl FlowState {
                     .map(|r| r.id.as_str())
                     .collect();
                 // 計算は最近の締結しか読まない。済みにした分は、その後も出さないままにする (D182)
-                let marks = self.done_marks(id, &inner.closed);
+                let marks = super::detect::done_marks(ctx.marked, id, closed_at);
                 Arc::make_mut(&mut records).retain(|r| {
                     !there.contains(r.id.as_str()) && !marks.get(&r.id).is_some_and(|m| m.sure)
                 });
@@ -1762,10 +1749,9 @@ impl FlowState {
             super::detect::apply_holding(rule, &mut tasks, &ctx);
         }
         // 済みにした行には、ほかの決まりは譲らない
-        let done = self.done_set();
         let (hidden, mut tasks): (Vec<FlowTask>, Vec<FlowTask>) =
-            tasks.into_iter().partition(|t| done.contains(&t.key));
-        apply_yield_to(&rules, &mut tasks);
+            tasks.into_iter().partition(|t| done.contains_key(&t.key));
+        apply_yield_to(&rules, cfg.go_live_date, &mut tasks);
         tasks.extend(hidden);
         sort_tasks(&mut tasks);
         // 定義・担当者を読めて、記録を読む決まり全部を一度は読もうとしたか (担当ごとの件数は数え終わりを待たない)。
@@ -2243,19 +2229,33 @@ pub(crate) fn carry_listing_states(records: &mut [FlowRecord], prev: Option<&[Fl
     }
 }
 
-/// 同じ取引に `yield_to` の決まりの「やること」が出ていれば、その決まりの行を外す (例: J08b が出たら J07 を消す)
-pub(crate) fn apply_yield_to(rules: &[ResolvedRule], tasks: &mut Vec<FlowTask>) {
+/// 同じ取引に `yield_to` の決まりの「やること」が出ていれば、その決まりの行を外す (例: J08b が出たら J07 を消す)。
+/// 相手が「前から残っているもの」にたたまれる行なら、ふつうの行は譲らない (新しい仕事が見えなくなるため)。
+/// どちらも前からのものなら譲る (同じ取引を 2 件と数えないため)
+pub(crate) fn apply_yield_to(
+    rules: &[ResolvedRule],
+    go_live: Option<chrono::NaiveDate>,
+    tasks: &mut Vec<FlowTask>,
+) {
     for rule in rules.iter().filter(|r| !r.rule.yield_to.is_empty()) {
-        let shown: HashSet<(FlowObjectType, String)> = tasks
+        // 取引ごとに、相手の行がどれも「前から残っているもの」か
+        let mut shown: HashMap<(FlowObjectType, String), bool> = HashMap::new();
+        for t in tasks
             .iter()
             .filter(|t| rule.rule.yield_to.contains(&t.junction) && !t.object_id.is_empty())
-            .map(|t| (t.object_type, t.object_id.clone()))
-            .collect();
+        {
+            let old = is_carried(t, go_live);
+            *(shown.entry((t.object_type, t.object_id.clone()))).or_insert(true) &= old;
+        }
         if shown.is_empty() {
             continue;
         }
         tasks.retain(|t| {
-            t.junction != rule.rule.id || !shown.contains(&(t.object_type, t.object_id.clone()))
+            t.junction != rule.rule.id
+                || match shown.get(&(t.object_type, t.object_id.clone())) {
+                    None => true,
+                    Some(partner_old) => *partner_old && !is_carried(t, go_live),
+                }
         });
     }
 }
@@ -2329,6 +2329,8 @@ pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
                 | Condition::Renewal { renewal: false, .. }
                 // 範囲より前に始まった行は、契約開始から何か月もたっているので必ず成り立つ (D139)
                 | Condition::DaysPassedSince { .. }
+                // 範囲より前 (満了から 1 年より前) に始まった行は、待つ日を過ぎているので必ず成り立つ
+                | Condition::WaitUnlessStage { .. }
         )
     })
 }

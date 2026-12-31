@@ -240,8 +240,11 @@ pub struct DetectCtx<'a> {
     pub owners: &'a HashMap<String, OwnerInfo>,
     pub fallback_email: &'a str,
     pub portal_id: &'a str,
-    /// 「済み」を押した key
+    /// 「済み」を押した key。この行は作らない
     pub done: &'a HashSet<String>,
+    /// 「済み」を押した key と、押した時刻。日を決め直した行の期限 (D171) と、元の行が済みの取引だけに出す決まり (D170) に使う。
+    /// 行は隠さない。周回は「済み」の行も作るので、`done` は空で、こちらだけを渡す
+    pub marked: &'a HashMap<String, DateTime<FixedOffset>>,
     /// 決まりに `lookback_days` が無いときの範囲
     pub default_lookback_days: u32,
     /// 動かし始める日。これより前に始まっていた「やること」は `carried_over` にする
@@ -326,6 +329,9 @@ fn short_hash(s: &str) -> String {
 // 判定
 // ---------------------------------------------------------------------------
 
+/// 案件管理で扱う納品管理のパイプライン (`job_copy_live::listing_pipelines` と同じ)
+const DELIVERY_PIPELINES: [&str; 2] = ["21596025", "743961896"];
+
 /// 1 件の記録が決まりの「今いる所」に合うか (ステージ・パイプライン・時刻によらない条件)
 fn in_scope(rule: &ResolvedRule, r: &FlowRecord, owners: &HashMap<String, OwnerInfo>) -> bool {
     let here = (r.pipeline.clone(), r.stage.clone());
@@ -336,6 +342,15 @@ fn in_scope(rule: &ResolvedRule, r: &FlowRecord, owners: &HashMap<String, OwnerI
         return false;
     }
     if !rule.rule.pipelines.is_empty() && !rule.rule.pipelines.contains(&r.pipeline) {
+        return false;
+    }
+    // 納品管理の取引のうち、紹介料の取引と、名前でオプションと分かる取引は、案件管理と同じ判定で外す (D155)。
+    // 計算から受け取る決まり (`source`) は、受け取る前に同じ判定で外している
+    if rule.rule.object == ObjectKind::Deal
+        && rule.rule.source.is_none()
+        && DELIVERY_PIPELINES.contains(&r.pipeline.as_str())
+        && crate::handlers::cs_dashboard::is_excluded_deal(&r.title, &r.stage)
+    {
         return false;
     }
     // 公開中の求人があり、これから公開する求人が残っていない取引には出さない (D133。読めなければ印が無いので出る)
@@ -389,6 +404,7 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         | Condition::NotSameDay { .. }
         | Condition::SpanLongerThan { .. }
         | Condition::DaysPassedSince { .. }
+        | Condition::WaitUnlessStage { .. }
         | Condition::UnrecordedSinceGoLive { .. }
         | Condition::ContractNotCancelled { .. }
         | Condition::NoNextContract { .. }
@@ -481,7 +497,9 @@ fn time_conditions_hold(
             (Some(s), Some(e)) if e >= s => (e - s).num_days() > i64::from(*days),
             _ => true,
         },
-        Condition::DaysPassedSince { .. } => held_until(rule, r).is_none_or(|h| h <= today),
+        Condition::DaysPassedSince { .. } | Condition::WaitUnlessStage { .. } => {
+            held_until(rule, r, ctx.cal).is_none_or(|h| h <= today)
+        }
         Condition::UnrecordedSinceGoLive {
             property,
             stage_ids,
@@ -607,6 +625,32 @@ pub const WINBACK: &str = "flow_winback";
 pub const WINBACK_CHECKED_AT: &str = "flow_winback_checked_at";
 /// 「再契約の先」の一覧と同じ、かける前に確かめること (担当者ブロックの疑い・会社が付いていない など)。周回が入れ、行に添える
 pub const WINBACK_NOTES: &str = "flow_winback_notes";
+/// [`super::rules::Rule::mtg_held`] の決まりで、始まりの日以降に MTG の記録がある取引に、周回が入れる最後の MTG の日 (YYYY-MM-DD)
+pub const MTG_HELD: &str = "flow_mtg_held";
+
+/// MTG の記録 (取引 → 最後の MTG の日) から、`mtg_held` の決まりの取引に [`MTG_HELD`] を入れる (D154)。
+/// 記録が無い・始まりの日より前の記録だけの取引には入れない
+pub(crate) fn mark_mtg_held(
+    rule: &ResolvedRule,
+    records: &mut [FlowRecord],
+    last: &HashMap<String, NaiveDate>,
+) {
+    let Some(spec) = &rule.rule.mtg_held else {
+        return;
+    };
+    for r in records.iter_mut() {
+        r.props.remove(MTG_HELD);
+        let since = read_date(&spec.since, r).map(|t| t.date_naive());
+        // 今のステージに入った日が元のとき (定期 MTG) は、その日より後の記録だけを数える。
+        // 同じ日の MTG は、そのステージに移すきっかけになった MTG のため (D181)
+        let after = matches!(spec.since, DateSource::CurrentStageEntered);
+        if let (Some(since), Some(day)) = (since, last.get(&r.id)) {
+            if *day > since || (!after && *day == since) {
+                r.props.insert(MTG_HELD.into(), day.to_string());
+            }
+        }
+    }
+}
 
 /// [`MANY_COMPANY_DEALS`] の取引の行に添える注意
 pub const MANY_COMPANY_DEALS_NOTE: &str =
@@ -710,20 +754,36 @@ pub(super) struct DoneMark {
     pub done_at: DateTime<FixedOffset>,
 }
 
-/// 「済み」の印のうち、決まり `rule_id` の行の (取引, 印)
-pub(super) fn parse_mark(
+/// 決まり `rule_id` の行を済みにした取引と、その印。今の契約のもの (締結が `closed_at` より後) だけ。
+/// いくつもあれば、この商談のものだと確かめられたもの、次に締結の新しいもの。
+/// `marked` は判定と同じ [`DetectCtx::marked`]
+pub(super) fn done_marks(
+    marked: &HashMap<String, DateTime<FixedOffset>>,
     rule_id: &str,
-    key: &str,
-    done_at: DateTime<FixedOffset>,
-) -> Option<(String, DoneMark)> {
-    let mut parts = key.strip_prefix(rule_id)?.strip_prefix(':')?.splitn(3, ':');
-    let (deal, ts) = (parts.next()?, parts.next()?.parse::<i64>().ok()?);
-    let mark = DoneMark {
-        sure: parts.next().is_some_and(|s| s.starts_with("doc:")),
-        start: DateTime::from_timestamp(ts, 0)?.with_timezone(&jst()),
-        done_at,
-    };
-    Some((deal.to_string(), mark))
+    closed_at: impl Fn(&str) -> Option<DateTime<FixedOffset>>,
+) -> HashMap<String, DoneMark> {
+    let mut out: HashMap<String, DoneMark> = HashMap::new();
+    for (key, done_at) in marked {
+        let parsed = || {
+            let mut parts = key.strip_prefix(rule_id)?.strip_prefix(':')?.splitn(3, ':');
+            let (deal, ts) = (parts.next()?, parts.next()?.parse::<i64>().ok()?);
+            let mark = DoneMark {
+                sure: parts.next().is_some_and(|s| s.starts_with("doc:")),
+                start: DateTime::from_timestamp(ts, 0)?.with_timezone(&jst()),
+                done_at: *done_at,
+            };
+            Some((deal, mark))
+        };
+        let Some((deal, m)) = parsed() else { continue };
+        if closed_at(deal).is_some_and(|c| m.start < c) {
+            continue;
+        }
+        let old = out.entry(deal.to_string()).or_insert(m);
+        if (old.sure, old.start) < (m.sure, m.start) {
+            *old = m;
+        }
+    }
+    out
 }
 
 /// 元の行が「済み」の取引だけを残し (D170)、期限を元の行の始まりと済みにした日の遅い方から数える (D182)
@@ -809,7 +869,8 @@ fn due_of(
         .and_then(|p| r?.prop(p))
         .and_then(parse_hubspot_time)
     {
-        return d.date_naive();
+        // 期限の日が出す日より前なら、出す日を期限にする (満了日を過ぎてから出る契約など。D180)
+        return d.date_naive().max(visible);
     }
     if rule.rule.due.month_end {
         ctx.cal.month_end_from(visible)
@@ -894,6 +955,12 @@ fn object_type(o: ObjectKind) -> FlowObjectType {
     }
 }
 
+/// 「済み」を日付ごとに覚える決まり (`done_per_date`) の、key の末尾の日付の前に付ける印
+const DONE_ON: &str = ":on:";
+
+/// 全部で 1 行の集計 ([`Aggregate::Total`]) の key で、担当者 ID の代わりに入れる文字
+pub const TOTAL_KEY: &str = "all";
+
 /// 動かし始める前から残っていた集計の行の key の末尾
 pub const CARRIED_SUFFIX: &str = ":before";
 
@@ -939,7 +1006,7 @@ pub fn carry_split_day(
 /// `days_passed_since` の条件の日 (その日付の n 日後) の一番遅い日。この日より前には出さない (D139)。
 /// `unless_after` の日付より後の日付 (契約開始が満了より後などの入力の誤り) は、待たない。
 /// `start_when_set` の項目に値が入った日もここに入る (D169)
-fn held_until(rule: &ResolvedRule, r: &FlowRecord) -> Option<NaiveDate> {
+fn held_until(rule: &ResolvedRule, r: &FlowRecord, cal: &BusinessCalendar) -> Option<NaiveDate> {
     rule.rule
         .conditions
         .iter()
@@ -958,6 +1025,16 @@ fn held_until(rule: &ResolvedRule, r: &FlowRecord) -> Option<NaiveDate> {
                     return None;
                 }
                 Some(d + Duration::days(i64::from(*days)))
+            }
+            Condition::WaitUnlessStage {
+                property,
+                business_days,
+                stage_ids,
+            } => {
+                if stage_ids.contains(&r.stage) {
+                    return None;
+                }
+                Some(cal.add(day_of(r, property)?, *business_days))
             }
             _ => None,
         })
@@ -1017,7 +1094,11 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         app_url: Some(super::links::app_url(rule, &b.key, &b.object_id)),
         key: b.key,
         junction: rule.rule.id.clone(),
-        junction_label: rule.rule.label.clone(),
+        // MTG の記録があってステージが前のままの行は、種類の名前でも分ける (朝の知らせは名前で束ねる。D181)
+        junction_label: match (&rule.rule.mtg_held, one.and_then(|r| r.prop(MTG_HELD))) {
+            (Some(_), Some(_)) => format!("{}（済み・ステージを進める）", rule.rule.label),
+            _ => rule.rule.label.clone(),
+        },
         step_from: rule.rule.step_from.clone(),
         action: row_action(rule, one),
         assignee_email: email,
@@ -1056,7 +1137,14 @@ fn row_action(rule: &ResolvedRule, r: Option<&FlowRecord>) -> String {
             r.is_some_and(|r| s.is_short(day_of(r, &s.property), day_of(r, &s.other)) == Some(true))
         })
         .map(|s| s.action.as_str());
-    let mut base = live.or(short).unwrap_or(&rule.rule.action).to_string();
+    // MTG の記録があるのにステージが前のまま (D154)
+    let held = (rule.rule.mtg_held.as_ref())
+        .zip(r.and_then(|r| r.prop(MTG_HELD)))
+        .map(|(m, day)| format!("{}（{day} の MTG の記録があります）", m.action));
+    let mut base = match held {
+        Some(h) => h,
+        None => live.or(short).unwrap_or(&rule.rule.action).to_string(),
+    };
     // 「再契約の先」の一覧と同じ、かける前に確かめること (D150)
     if let Some(notes) = r.and_then(|r| r.prop(WINBACK_NOTES)) {
         base = format!("{base}（{notes}）");
@@ -1109,6 +1197,14 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         (String, bool),
         (u32, DateTime<FixedOffset>, NaiveDate, &FlowRecord, u32),
     > = BTreeMap::new();
+    // 日付ごとに「済み」を覚える決まり (D171) の、済みにした key (日付を除いた key → 済みにした日付)
+    let mut done_dates: HashMap<&str, Vec<&str>> = HashMap::new();
+    if rule.rule.done_per_date.is_some() {
+        for k in ctx.marked.keys() {
+            let (base, on) = k.split_once(DONE_ON).unwrap_or((k, ""));
+            done_dates.entry(base).or_default().push(on);
+        }
+    }
     let mut seen = HashSet::new();
     for r in records {
         if !seen.insert((r.id.as_str(), r.key_suffix.as_str())) || !in_scope(rule, r, ctx.owners) {
@@ -1135,7 +1231,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         // 「この日付から n 日たつまで出さない」決まり (D139) は、その日を始まりにする。
         // 期限と「前から残っているもの」の判定も、元の始まりとその日の遅い方から決める (key は元の始まりのまま)
         let key_start = start;
-        let start = match held_until(rule, r) {
+        let start = match held_until(rule, r, ctx.cal) {
             Some(h) if h > start_day => midnight(h),
             _ => start,
         };
@@ -1162,6 +1258,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
                     .and_then(|p| r.prop(p))
                     .unwrap_or("")
                     .to_string(),
+                Aggregate::Total => TOTAL_KEY.to_string(),
                 Aggregate::ImportName => import_name(
                     r.prop("hs_object_source"),
                     r.prop("hs_object_source_detail_1"),
@@ -1192,6 +1289,20 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             key_start.timestamp(),
             r.key_suffix
         );
+        let done_day = rule
+            .rule
+            .done_per_date
+            .as_deref()
+            .and_then(|p| day_of(r, p));
+        // 別の日の分を済みにしたことがあるか (今の日の分だけを済みにした行の期限は変えない)
+        let again = done_day.is_some_and(|d| {
+            let d = d.to_string();
+            (done_dates.get(key.as_str())).is_some_and(|days| days.iter().any(|x| *x != d))
+        });
+        let key = match done_day {
+            Some(d) => format!("{key}{DONE_ON}{d}"),
+            None => key,
+        };
         if ctx.done.contains(&key) {
             continue;
         }
@@ -1203,7 +1314,15 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             visible,
             count: None,
         };
-        out.tasks.push(make_task(rule, base, Some(r), ctx));
+        let mut t = make_task(rule, base, Some(r), ctx);
+        // 済みにした後で日を決め直した行: 元の期限 (アポの日から数える) のままだと、出たとたんに期限切れになる
+        if let Some(due) = done_day.filter(|_| again).map(|d| ctx.cal.sub(d, 1)) {
+            if t.due_on < due.to_string() {
+                t.due_on = due.to_string();
+                t.overdue_days = ctx.cal.between(due, today);
+            }
+        }
+        out.tasks.push(t);
     }
     // 同じ担当 (取り込み) の前から残っている分の件数 (どちらの行にも添える)
     let mut carried_of: HashMap<String, u32> = HashMap::new();
@@ -1215,6 +1334,10 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
     for ((group, carried), (n, start, visible, sample, noted)) in groups {
         let carried_n = carried_of.get(&group).copied().unwrap_or(0);
         let (key, title) = match rule.rule.aggregate {
+            Some(Aggregate::Total) => (
+                format!("{}:owner:{TOTAL_KEY}", rule.rule.id),
+                "全員の分".to_string(),
+            ),
             Some(Aggregate::Owner | Aggregate::OwnerRows | Aggregate::Holding) => {
                 let name = ctx
                     .owners

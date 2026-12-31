@@ -98,7 +98,7 @@ describe("工程の順", () => {
   });
 
   it("知らない番号は「そのほか」に出る（落とさない）", () => {
-    for (const junction of ["J26", "J27", "J99", "J0", "J1", "j06", "J06 ", " J06", "", "J15c", "X01"]) {
+    for (const junction of ["J26", "J27", "J99", "J0", "J1", "j06", "J06 ", " J06", "", "J15z", "X01"]) {
       expect(stageOf(junction), junction).toBe("other");
     }
   });
