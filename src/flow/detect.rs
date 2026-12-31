@@ -638,8 +638,11 @@ pub(crate) fn mark_mtg_held(
     for r in records.iter_mut() {
         r.props.remove(MTG_HELD);
         let since = read_date(&spec.since, r).map(|t| t.date_naive());
+        // 今のステージに入った日が元のとき (定期 MTG) は、その日より後の記録だけを数える。
+        // 同じ日の MTG は、そのステージに移すきっかけになった MTG のため (D181)
+        let after = matches!(spec.since, DateSource::CurrentStageEntered);
         if let (Some(since), Some(day)) = (since, last.get(&r.id)) {
-            if *day >= since {
+            if *day > since || (!after && *day == since) {
                 r.props.insert(MTG_HELD.into(), day.to_string());
             }
         }
@@ -795,7 +798,8 @@ fn due_of(
         .and_then(|p| r?.prop(p))
         .and_then(parse_hubspot_time)
     {
-        return d.date_naive();
+        // 期限の日が出す日より前なら、出す日を期限にする (満了日を過ぎてから出る契約など。D180)
+        return d.date_naive().max(visible);
     }
     if rule.rule.due.month_end {
         ctx.cal.month_end_from(visible)
@@ -1013,7 +1017,11 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         app_url: Some(super::links::app_url(rule, &b.key, &b.object_id)),
         key: b.key,
         junction: rule.rule.id.clone(),
-        junction_label: rule.rule.label.clone(),
+        // MTG の記録があってステージが前のままの行は、種類の名前でも分ける (朝の知らせは名前で束ねる。D181)
+        junction_label: match (&rule.rule.mtg_held, one.and_then(|r| r.prop(MTG_HELD))) {
+            (Some(_), Some(_)) => format!("{}（済み・ステージを進める）", rule.rule.label),
+            _ => rule.rule.label.clone(),
+        },
         step_from: rule.rule.step_from.clone(),
         action: row_action(rule, one),
         assignee_email: email,

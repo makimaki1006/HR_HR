@@ -1204,6 +1204,17 @@ fn mtgの記録があってステージが前のままなら_ステージを進�
     assert!(t.action.starts_with("MTG は済んでいます"), "{}", t.action);
     let t = run.one("J22", &[mark("J22", regular(), "2026-11-01")]);
     assert_eq!(t.action, "次の定期 MTG を行う");
+    // 今のステージに入った日 (11/11) の MTG は、そのステージに移すきっかけの MTG なので数えない。翌日からは数える (D181)
+    let t = run.one("J22", &[mark("J22", regular(), "2026-11-11")]);
+    assert_eq!(t.action, "次の定期 MTG を行う");
+    assert_eq!(t.junction_label, "定期 MTG");
+    let t = run.one("J22", &[mark("J22", regular(), "2026-11-12")]);
+    assert!(t.action.starts_with("MTG は済んでいます"), "{}", t.action);
+    // 種類の名前でも分ける (朝の知らせは名前で束ねる)
+    assert_eq!(t.junction_label, "定期 MTG（済み・ステージを進める）");
+    // 契約開始日が元の初回 MTG は、開始日の当日の記録も数える
+    let t = run.one("J19", &[mark("J19", first(), "2026-12-11")]);
+    assert!(t.action.starts_with("MTG は済んでいます"), "{}", t.action);
     // 記録を読めなければ今の形のまま
     let t = run.one("J22", &[regular()]);
     assert_eq!(t.action, "次の定期 MTG を行う");
@@ -2589,9 +2600,9 @@ fn 取引の多い会社は別の契約を見分けず_行に注意を添える(
 #[test]
 fn j24b_継続のヨミのまま満了しても出る() {
     let run = Run::new();
-    // 継続のヨミのままなら満了 14 日前から出ている (D174)
+    // 継続のヨミのままなら満了 14 日前から出ていて、期限は満了日 (D174・D180)
     let t = run.one("J24b", &[expiring("1216616083", "2026-12-15", "")]);
-    assert_eq!(t.due_on, "2026-12-01");
+    assert_eq!(t.due_on, "2026-12-15");
     assert_eq!(t.assignee_email.as_deref(), Some("cs1@example.com"));
     run.none("J24b", &[expiring("66848546", "2026-12-15", "")]); // 継続済
 }
@@ -2624,6 +2635,8 @@ fn j24b_継続のヨミのままなら満了14日前から出る() {
     // 今日 (12/16) が満了 14 日前
     let t = run.one("J24b", &[expiring("1216616083", "2026-12-30", "")]);
     assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
+    // 期限は満了日 (満了の前に期限切れにならない。D180)
+    assert_eq!((t.due_on.as_str(), t.overdue_days), ("2026-12-30", 0));
     assert_eq!(t.assignee_email.as_deref(), Some("cs1@example.com"));
     run.none("J24b", &[expiring("1216616083", "2026-12-31", "")]);
     run.one("J24b", &[expiring("1216616083", "2026-12-16", "")]);
@@ -2657,6 +2670,32 @@ fn 紹介料と名前だけのオプションの取引は納品管理の決ま�
             r
         }],
     );
+}
+
+/// D180: 動かし始めの週に満了するヨミの契約は、14 日前に出し始めても期限が満了日なので畳まれず、満了前に期限切れにならない
+#[test]
+fn j24bのヨミの契約は動かし始めの週に満了しても畳まれない() {
+    let mut run = Run::new();
+    run.cfg.go_live_date = NaiveDate::from_ymd_opt(2027, 1, 4);
+    for exp in ["2027-01-08", "2027-01-11"] {
+        let out = run.at(
+            "J24b",
+            "2027-01-05T09:00:00+09:00",
+            &[expiring("1216616083", exp, "")],
+        );
+        assert_eq!(out.tasks.len(), 1, "{exp}: {:?}", out.tasks);
+        let t = &out.tasks[0];
+        assert_eq!(t.due_on, exp);
+        assert_eq!(t.overdue_days, 0, "{exp}");
+        assert!(!super::worker::is_carried(t, run.cfg.go_live_date), "{exp}");
+    }
+    // 満了 1/25 の契約は、満了前の 1/20 に期限切れにならない
+    let out = run.at(
+        "J24b",
+        "2027-01-20T09:00:00+09:00",
+        &[expiring("1216616083", "2027-01-25", "")],
+    );
+    assert_eq!(out.tasks[0].overdue_days, 0);
 }
 
 /// 一貫性の点検 11 番: 実施できなかった商談 (J09b) は、架電一覧と同じく架電禁止の理由・ブロックの理由のある取引を数えない。

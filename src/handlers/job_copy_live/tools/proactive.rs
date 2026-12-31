@@ -592,7 +592,6 @@ pub(super) fn layout(base: &Base) -> Layout {
     }
 }
 
-/// 比べる対象の案件: 契約中の納品管理。
 /// 案件管理の母集団から外れる取引のうち、ステージがオプションでないもの (紹介料・名前だけのオプション。D155)
 fn excluded_by_name(d: &Deal) -> bool {
     let (name, stage) = (
@@ -602,6 +601,7 @@ fn excluded_by_name(d: &Deal) -> bool {
     crate::handlers::cs_dashboard::is_excluded_deal(name, stage) && !is_option(d)
 }
 
+/// 比べる対象の案件: 契約中の納品管理。
 pub(super) fn candidates(base: &Base) -> Vec<&Deal> {
     base.index
         .deals
