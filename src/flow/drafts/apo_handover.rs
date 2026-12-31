@@ -39,6 +39,7 @@ use super::switch::{FlowSwitch, FlowSwitchMode, Switch};
 use super::*;
 use crate::flow::actions::FlowActionState;
 use crate::flow::detect::{jst, parse_hubspot_time};
+use crate::flow::rules::CURRENT_STAGE_ENTERED;
 use crate::flow::zoom_meeting::{self, MeetingCreator, MeetingError, MeetingRequest};
 use crate::hubspot::deep_link::{hubspot_portal_id, record_url};
 use crate::hubspot::types::RecordType;
@@ -97,9 +98,12 @@ const DEAL_PROPS: &[&str] = &[
     "pipeline",
     "hs_v2_date_entered_1095457875",
     "hs_v2_date_entered_52035886",
+    CURRENT_STAGE_ENTERED,
 ];
 /// BPO のパイプライン
 const BPO_PIPELINE: &str = "753186575";
+/// リクロジエージェントのパイプライン (アポ確定の取引に J07 が出る。D197)
+const AGENT_PIPELINE: &str = "681393283";
 /// BPO のチーム。担当がこのチームの人なら、まだ FS に渡っていない (決まりの表の J06 と同じ)
 const BPO_TEAM: &str = "BPO_リクロジ";
 /// 担当者の一覧を読むページ数の上限 (1 ページ 100 人)
@@ -760,10 +764,11 @@ impl Drafter for ApoHandover {
             let is_bpo = prop("pipeline").as_deref() == Some(BPO_PIPELINE);
 
             // 案内メールにもう会議の URL があるか (アポ日確定に入った後に送ったメールだけ)
-            let entered = prop(if is_bpo {
-                "hs_v2_date_entered_1095457875"
-            } else {
-                "hs_v2_date_entered_52035886"
+            let entered = prop(match prop("pipeline").as_deref() {
+                Some(BPO_PIPELINE) => "hs_v2_date_entered_1095457875",
+                // ステージごとの日時の項目が HubSpot に無い。行 (J07) が出るのはアポ確定にいる間だけ
+                Some(AGENT_PIPELINE) => CURRENT_STAGE_ENTERED,
+                _ => "hs_v2_date_entered_52035886",
             })
             .and_then(|s| parse_hubspot_time(&s));
             let domains = &ctx.state.config.allowed_domains;

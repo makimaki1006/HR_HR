@@ -1,6 +1,6 @@
-//! 6-6 通しの試験で見つかった切れ目の行 (J08c・J09b・J09c・J13c・J19c・J24b・J24c) に添える短い説明。
+//! 6-6 通しの試験で見つかった切れ目の行 (J08c・J08e・J09b・J09c・J13c・J14c・J19c・J24b・J24c) に添える短い説明。
 //!
-//! 何を見て、何をすれば行が消えるかを出す。担当ごとに 1 行にまとめた決まり (J08c・J09b) では、
+//! 何を見て、何をすれば行が消えるかを出す。担当ごとに 1 行にまとめた決まり (J08c・J08e・J09b・J14c) では、
 //! 数えた取引の一覧も出す。読むだけで、HubSpot に書かない・送らない。AI は呼ばない。
 
 use std::collections::{HashMap, HashSet};
@@ -10,10 +10,10 @@ use chrono::DateTime;
 use super::cs_facts::jp_day;
 use super::meeting_followup::meeting_note::prop;
 use super::*;
-use crate::flow::detect::{detect, parse_hubspot_time, DetectCtx, CARRIED_SUFFIX};
+use crate::flow::detect::{detect, parse_hubspot_time, DetectCtx, CARRIED_SUFFIX, WINBACK_NOTES};
 use crate::flow::read::{read_pipelines, read_rule, ReadStats};
 use crate::flow::rules::{resolve, Condition, Pipelines, ResolvedRule};
-use crate::flow::worker::{is_carried, FlowState};
+use crate::flow::worker::{apply_winback, is_carried, FlowState};
 use crate::flow::FlowObjectType;
 
 pub static DRAFTER: GapNotes = GapNotes;
@@ -39,14 +39,19 @@ const NOTES: &[(&str, &str, &str)] = &[
         "FS次回アクション日に今日以降の日を入れる、または商談のステージを進める・失注にすると、一覧から外れます。予定が空のものは、架電やメモを残すと 14 日のあいだ外れます。",
     ),
     (
+        "J08e",
+        "FS次回アクション日・再架電日・次回架電日の一番新しい日と、最後の活動の日を見ます。今のステージに入る前の古い日は、予定とみなしていません。",
+        "再架電日か FS次回アクション日に今日以降の日を入れる、または次のステージへ進める・失注にすると、一覧から外れます。予定が空のものは、架電やメモを残すと 14 日のあいだ外れます。",
+    ),
+    (
         "J08d",
         "FS次回アクション日・再架電日・次回架電日の一番新しい日と、キャンセルのステージに入った日を見ます。どれも空のものも入っています。",
         "FS次回アクション日に今日以降の日を入れる、または日を取り直してアポ日確定などへ移すと、一覧から外れます。",
     ),
     (
         "J09b",
-        "次回架電日と、「商談未実施処理」に入った日を見ます。次回架電日が空のものも入っています。",
-        "次回架電日に今日以降の日を入れる、または日を取り直してアポ日確定などへ移すと、一覧から外れます。",
+        "次回架電日・再架電日・FS次回アクション日の一番新しい日と、「商談未実施処理」（リクロジエージェントは「アポ再調整」）に入った日を見ます。どれも空のものも入っています。",
+        "次回架電日か再架電日に今日以降の日を入れる、または日を取り直してアポ日確定・アポ確定へ移すと、一覧から外れます。",
     ),
     (
         "J09c",
@@ -57,6 +62,11 @@ const NOTES: &[(&str, &str, &str)] = &[
         "J13c",
         "返ってきた申込書の確かめ（業務管理部）が「済み」になり、商談が A ヨミのままの取引です。",
         "申込書がこの商談のものだと確かめて「成約」へ移すと消えます。違う申込書だったときは、業務管理部が「申込書が返ってきた」の「済み」を戻すか、「申込書が返った日」を取り消すと消えます。",
+    ),
+    (
+        "J14c",
+        "契約締結のままの取引の、FS次回アクション日・再架電日・次回架電日の一番新しい日と、最後の活動の日を見ます。契約締結に入る前の古い日は、予定とみなしていません。",
+        "再架電日か FS次回アクション日に今日以降の日を入れると、一覧から外れます。予定が空のものは、架電やメモを残すと 30 日のあいだ外れます。",
     ),
     (
         "J19c",
@@ -84,7 +94,7 @@ impl Drafter for GapNotes {
     }
     fn junctions(&self) -> &'static [&'static str] {
         &[
-            "J08c", "J08d", "J09b", "J09c", "J13c", "J19c", "J24b", "J24c",
+            "J08c", "J08e", "J08d", "J09b", "J09c", "J13c", "J14c", "J19c", "J24b", "J24c",
         ]
     }
     fn build<'a>(
@@ -110,9 +120,8 @@ impl Drafter for GapNotes {
                         Some(p) => p,
                         None => read_pipelines(ctx.hubspot()?, &mut ReadStats::default()).await?,
                     };
-                    let (rows, truncated) =
-                        rows_of(ctx, &task.junction, owner, carried, &pipelines).await?;
-                    list_rows(&mut d, &rows, truncated);
+                    let rows = rows_of(ctx, &task.junction, owner, carried, &pipelines).await?;
+                    list_rows(&mut d, &rows);
                 }
                 None if task.object_type == FlowObjectType::Deal && !task.object_id.is_empty() => {
                     let fields: &[(&str, &str)] = match task.junction.as_str() {
@@ -175,6 +184,17 @@ fn per_deal(rule: &ResolvedRule, owner: &str) -> ResolvedRule {
     one
 }
 
+/// 行に数えた取引
+#[derive(Default)]
+struct Rows {
+    tasks: Vec<FlowTask>,
+    truncated: bool,
+    /// 取引ごとの、かける前に確かめること (D202)
+    notes: HashMap<String, String>,
+    /// 架電禁止の会社でないかを確かめられなかった件数
+    unverified: usize,
+}
+
 /// この担当の行に数えた取引を、周回と同じ決まりで読み直す
 async fn rows_of(
     ctx: &DraftCtx,
@@ -182,7 +202,7 @@ async fn rows_of(
     owner: &str,
     carried: bool,
     pipelines: &Pipelines,
-) -> Result<(Vec<FlowTask>, bool), DraftError> {
+) -> Result<Rows, DraftError> {
     let (cfg, cal) = ctx.flow_rules().await;
     let (rules, _) = resolve(&cfg, pipelines);
     let rule = rules
@@ -190,16 +210,42 @@ async fn rows_of(
         .find(|r| r.rule.id == junction)
         .ok_or_else(|| DraftError("決まりの表にこの行がありません".into()))?;
     let one = per_deal(rule, owner);
-    let read = read_rule(
+    let today = ctx.now.date_naive();
+    let mut stats = ReadStats::default();
+    let mut read = read_rule(
         ctx.hubspot()?,
         &one,
         pipelines,
-        ctx.now.date_naive(),
+        today,
         &cal,
         cfg.lookback_days,
-        &mut ReadStats::default(),
+        &mut stats,
     )
     .await?;
+    // 架電禁止の会社は、周回と同じ答えで外す (答えの無い取引だけを確かめる)
+    let mut unverified = 0;
+    if one.rule.checks_no_call() {
+        let n = read.records.len();
+        let prev = FlowState::global().rule_records(junction);
+        let c = apply_winback(
+            ctx.hubspot()?,
+            &one,
+            &mut read.records,
+            prev.as_deref().map(Vec::as_slice),
+            ctx.now,
+            today,
+            &cal,
+            &cfg.no_call_stages,
+            cfg.lookback_days,
+            n,
+            &mut stats,
+        )
+        .await;
+        unverified = c.unread + c.pending;
+    }
+    let notes = (read.records.iter())
+        .filter_map(|r| Some((r.id.clone(), r.prop(WINBACK_NOTES)?.to_string())))
+        .collect();
     let dctx = DetectCtx {
         now: ctx.now,
         cal: &cal,
@@ -213,19 +259,31 @@ async fn rows_of(
         default_lookback_days: cfg.lookback_days,
         go_live: cfg.go_live_date,
     };
-    let mut rows = detect(&one, &read.records, &dctx).tasks;
-    rows.retain(|t| is_carried(t, cfg.go_live_date) == carried);
-    rows.sort_by(|a, b| a.started_at.cmp(&b.started_at));
-    Ok((rows, read.truncated))
+    let mut tasks = detect(&one, &read.records, &dctx).tasks;
+    tasks.retain(|t| is_carried(t, cfg.go_live_date) == carried);
+    tasks.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+    Ok(Rows {
+        tasks,
+        truncated: read.truncated,
+        notes,
+        unverified,
+    })
 }
 
-fn list_rows(d: &mut FlowDraft, rows: &[FlowTask], truncated: bool) {
+fn list_rows(d: &mut FlowDraft, read: &Rows) {
+    let rows = &read.tasks;
     d.title = format!("{}（{} 件）", d.title, rows.len());
-    if rows.is_empty() {
+    if rows.is_empty() && read.unverified == 0 {
         d.warnings
             .push("いま当てはまる取引はありません。次の読み直しで、この行は消えます".into());
     }
-    if truncated {
+    if read.unverified > 0 {
+        d.warnings.push(format!(
+            "架電禁止の会社でないかを確かめ中の取引が {} 件あります（並べていません）",
+            read.unverified
+        ));
+    }
+    if read.truncated {
         d.warnings
             .push("件数が多く、途中までしか読めていません".into());
     }
@@ -243,7 +301,10 @@ fn list_rows(d: &mut FlowDraft, rows: &[FlowTask], truncated: bool) {
                 .map(|s| format!("（{} から）", jp_day(s.date_naive())))
                 .unwrap_or_default();
             FlowDraftSource {
-                label: format!("{}{since}", t.title),
+                label: match read.notes.get(&t.object_id) {
+                    Some(n) => format!("{}{since}（{n}）", t.title),
+                    None => format!("{}{since}", t.title),
+                },
                 url: Some(t.hubspot_url.clone()).filter(|u| u.starts_with("https://")),
                 audience: FlowAudience::All,
                 ..Default::default()

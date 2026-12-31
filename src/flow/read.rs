@@ -806,18 +806,18 @@ impl SharedReads {
     }
 }
 
-/// 検索の組を全部読む (記録, 途中で打ち切ったか)
+/// 検索の組を全部読む (記録, 途中で打ち切ったか)。検索は `pages_left` 回まで
 async fn read_plan(
     client: &HubSpotClient,
     rule: &ResolvedRule,
     p: &RulePlan,
     props: &[String],
+    mut pages_left: u32,
     stats: &mut ReadStats,
 ) -> Result<(Vec<Value>, bool), HubSpotError> {
     let object = rule.rule.object.api_name();
     let mut raw = Vec::new();
     let mut truncated = false;
-    let mut pages_left = MAX_PAGES_PER_RULE;
     for sp in &p.searches {
         truncated |= read_search(
             client,
@@ -884,7 +884,7 @@ pub async fn read_rule_shared(
     // (1 つのステージの読めなさを、ほかの決まりに広げない)
     if let Some(s) = shared.reads.get_mut(&key).filter(|s| s.raw.is_none()) {
         let props: Vec<String> = s.props.iter().cloned().collect();
-        match read_plan(client, rule, &s.plan, &props, stats).await {
+        match read_plan(client, rule, &s.plan, &props, MAX_PAGES_PER_RULE, stats).await {
             Ok((raw, false)) => s.raw = Some(raw),
             Ok((_, true)) | Err(_) => {
                 shared.reads.remove(&key);
@@ -896,7 +896,15 @@ pub async fn read_rule_shared(
     let raw = match merged {
         Some(raw) => raw,
         None => {
-            let (raw, truncated) = read_plan(client, rule, &p, &rule.properties(), stats).await?;
+            let (raw, truncated) = read_plan(
+                client,
+                rule,
+                &p,
+                &rule.properties(),
+                MAX_PAGES_PER_RULE,
+                stats,
+            )
+            .await?;
             out.truncated = truncated;
             own = raw;
             &own
@@ -1162,7 +1170,9 @@ pub async fn count_out_of_range(
     Ok(Some(n))
 }
 
-/// 範囲より前の記録 (`count_old` の決まり。条件を見るのは判定)
+/// 範囲より前の記録 (`count_old` の決まり。条件を見るのは判定) と、途中で打ち切ったか。
+/// 検索は `budget` 回まで (件数が多いと期間を割って何度も読むので、1 周の枠の残りを渡す)
+#[allow(clippy::too_many_arguments)]
 pub async fn read_out_of_range(
     client: &HubSpotClient,
     rule: &ResolvedRule,
@@ -1170,18 +1180,21 @@ pub async fn read_out_of_range(
     today: NaiveDate,
     cal: &BusinessCalendar,
     default_lookback: u32,
+    budget: u32,
     stats: &mut ReadStats,
-) -> Result<Vec<FlowRecord>, HubSpotError> {
+) -> Result<(Vec<FlowRecord>, bool), HubSpotError> {
     let Some(p) = plan(rule, pipelines, today, cal, default_lookback, true) else {
-        return Ok(vec![]);
+        return Ok((vec![], false));
     };
-    let (raw, _) = read_plan(client, rule, &p, &rule.properties(), stats).await?;
+    let budget = budget.min(MAX_PAGES_PER_RULE);
+    let (raw, truncated) = read_plan(client, rule, &p, &rule.properties(), budget, stats).await?;
     let mut seen = BTreeSet::new();
-    Ok(raw
+    let records = raw
         .iter()
         .filter_map(|r| record_of(rule, r))
         .filter(|r| seen.insert(r.id.clone()))
-        .collect())
+        .collect();
+    Ok((records, truncated))
 }
 
 /// 担当者 1 人の件数を Search の total で数える (記録は 1 件だけ読む)。

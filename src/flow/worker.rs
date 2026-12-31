@@ -177,6 +177,8 @@ struct Inner {
     range: HashMap<String, (u64, DateTime<FixedOffset>)>,
     /// 範囲より前の記録 (`count_old` の決まり。決まりID → (記録, 読んだ時刻))。判定が件数だけを数える
     old: HashMap<String, (Vec<FlowRecord>, DateTime<FixedOffset>)>,
+    /// `old` のうち、1 周の枠を超えて途中までしか読めなかった決まり
+    old_cut: HashSet<String>,
     /// 最後に読めた HR_HR 側の記録
     own_records: Option<Vec<FlowRecordValue>>,
     /// 「まだ入っていない」と入れた請求のうち期日を過ぎたもの (最後に読めた行と注意。J16e、[`super::hand::unpaid`])
@@ -823,6 +825,16 @@ impl FlowState {
                 "「{label}」: 保存した決まりの表に「再契約の先」の決まりで外す新しい条件が無いので、架電禁止・契約が続いている会社も出しています（決まりの表に条件を足して保存し直すと直ります）"
             ));
         }
+        for label in settings
+            .config
+            .iter()
+            .filter(|c| !c.is_outdated())
+            .flat_map(FlowConfig::rules_without_no_call_clear)
+        {
+            problems.push(format!(
+                "「{label}」: 保存した決まりの表に架電禁止の会社を外す新しい条件が無いので、架電禁止の会社も出しています（決まりの表に条件を足して保存し直すと直ります）"
+            ));
+        }
         if settings.roles_unreadable {
             problems.push(
                 "確かめた役割（担当の対応表）が読めないので、決まりの表の役割を使っています"
@@ -998,10 +1010,7 @@ impl FlowState {
                     let left = (inner.records.get(&rule.rule.id))
                         .filter(|o| o.winback.pending + o.winback.unread > 0)
                         .map(|o| o.records.clone());
-                    if let (true, Some(old)) = (
-                        rule.rule.conditions.contains(&Condition::WinbackClear),
-                        left,
-                    ) {
+                    if let (true, Some(old)) = (rule.rule.checks_no_call(), left) {
                         let mut recs = (*old).clone();
                         let mut s = ReadStats::default();
                         let wb = apply_winback(
@@ -1013,6 +1022,7 @@ impl FlowState {
                             today,
                             &cal,
                             &cfg.no_call_stages,
+                            cfg.lookback_days,
                             WINBACK_CHECKS_PER_CYCLE,
                             &mut s,
                         )
@@ -1061,7 +1071,7 @@ impl FlowState {
                             }
                         }
                         // 「再契約の先」の一覧と同じ決まりで外す (D150)。前の答えを 24 時間使い、1 周の上限まで確かめる
-                        let wb = if rule.rule.conditions.contains(&Condition::WinbackClear) {
+                        let wb = if rule.rule.checks_no_call() {
                             apply_winback(
                                 client,
                                 rule,
@@ -1071,6 +1081,7 @@ impl FlowState {
                                 today,
                                 &cal,
                                 &cfg.no_call_stages,
+                                cfg.lookback_days,
                                 WINBACK_CHECKS_PER_CYCLE,
                                 &mut s,
                             )
@@ -1163,15 +1174,23 @@ impl FlowState {
                 if range_used + need > RANGE_SEARCH_BUDGET {
                     break;
                 }
-                range_used += need;
+                let left = RANGE_SEARCH_BUDGET - range_used;
                 let mut s = ReadStats::default();
                 let days = cfg.lookback_days;
                 // 条件も見て数える決まりは、記録を読んでおき、件数は判定で数える
                 let counted = if rule.rule.count_old {
-                    read::read_out_of_range(client, rule, p, today, &cal, days, &mut s)
+                    read::read_out_of_range(client, rule, p, today, &cal, days, left, &mut s)
                         .await
-                        .map(|r| {
-                            inner.old.insert(rule.rule.id.clone(), (r, now));
+                        .map(|(r, cut)| {
+                            // ほかの決まりが枠を使った残りで足りなければ、次の周回で読み直す
+                            if !cut || range_used == 0 {
+                                inner.old.insert(rule.rule.id.clone(), (r, now));
+                                if cut {
+                                    inner.old_cut.insert(rule.rule.id.clone());
+                                } else {
+                                    inner.old_cut.remove(&rule.rule.id);
+                                }
+                            }
                             None
                         })
                 } else {
@@ -1194,6 +1213,7 @@ impl FlowState {
                         }
                     }
                 }
+                range_used += s.searches;
                 s.range_searches = s.searches;
                 stats.add(s);
             }
@@ -1848,6 +1868,16 @@ impl FlowState {
                 continue;
             }
             let mut out = detect(rule, &records, &ctx);
+            // 始めるかを決めていない決まりは、行を出さず件数だけを知らせる (D203)
+            if rule.rule.count_only {
+                let n: u32 = out.tasks.drain(..).map(|t| t.count.unwrap_or(1)).sum();
+                if n > 0 {
+                    problems.push(format!(
+                        "「{}」: 当てはまる取引が {n} 件あります（この行は始めていないので、やることには出していません）",
+                        rule.rule.label
+                    ));
+                }
+            }
             // 担当ごとの件数は 1 日 1 回なので、いつ数えた件数かを添える
             if rule.rule.aggregate == Some(Aggregate::Owner) {
                 if let Some(counts) = inner.owner_counts.get(&rule.rule.id) {
@@ -1912,6 +1942,12 @@ impl FlowState {
                     rule.rule.label,
                     rule.rule.lookback_days.unwrap_or(cfg.lookback_days),
                     out.out_of_range
+                ));
+            }
+            if rule.rule.count_old && inner.old_cut.contains(&rule.rule.id) {
+                problems.push(format!(
+                    "「{}」: 古い取引は件数が多く、{CUT_SHORT}",
+                    rule.rule.label
                 ));
             }
         }
@@ -2236,7 +2272,11 @@ pub(crate) fn carry_company_checks(
     (before - records.len(), carried)
 }
 
-/// 「再契約の先」の決まり (D150) で外した・確かめられなかった件数
+/// 同じ会社のほかの取引だけに架電禁止が付いている取引に添える文 (D202)
+pub const COMPANY_NO_CALL_NOTE: &str =
+    "同じ会社の別の取引に架電禁止の印があります。かける前に確かめる";
+
+/// 「再契約の先」の決まり (D150) と架電禁止の決まり (D202) で外した・確かめられなかった件数
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct WinbackCounts {
     /// 架電禁止・担当者ブロック・着信拒否の会社
@@ -2249,13 +2289,20 @@ pub(crate) struct WinbackCounts {
     pub unread: usize,
     /// 1 周の上限で、まだ確かめていない
     pub pending: usize,
+    /// 架電禁止だけを見る決まり (D202)
+    pub no_call_only: bool,
 }
 
 impl WinbackCounts {
     /// やることの一覧に出す注意
     pub(crate) fn lines(&self, label: &str) -> Vec<String> {
         let mut out = Vec::new();
-        if self.blocked + self.contracted + self.newer > 0 {
+        if self.no_call_only && self.blocked > 0 {
+            out.push(format!(
+                "「{label}」: 架電禁止・ブロックの理由か「架電禁止先」の印がある {} 件を出していません（かけないでください）",
+                self.blocked
+            ));
+        } else if self.blocked + self.contracted + self.newer > 0 {
             let newer = if self.newer > 0 {
                 format!("、あとから同じ会社の取引ができた会社 {} 件", self.newer)
             } else {
@@ -2274,7 +2321,7 @@ impl WinbackCounts {
         }
         if self.pending > 0 {
             out.push(format!(
-                "「{label}」: 架電禁止の会社でないかを、{NOT_VERIFIED}が {} 件あります（やることには出していません。1 周 {WINBACK_CHECKS_PER_CYCLE} 件ずつ確かめます）",
+                "「{label}」: 架電禁止の会社でないかを、{NOT_VERIFIED}が {} 件あります（確かめ中なので、やることには出していません。1 周 {WINBACK_CHECKS_PER_CYCLE} 件ずつ確かめます）",
                 self.pending
             ));
         }
@@ -2282,7 +2329,7 @@ impl WinbackCounts {
     }
 }
 
-/// 「再契約の先」の決まり ([`Condition::WinbackClear`]) の答えを、出す日になった取引に入れる (D150)。
+/// 「再契約の先」の決まり ([`Condition::WinbackClear`]) と、架電禁止だけを見る決まり ([`Condition::NoCallClear`]。D202) の答えを、出す日になった取引に入れる (D150)。
 /// - その取引そのものの架電禁止理由・ブロック理由・架電禁止先の印・架電禁止のステージは、毎周、今読んだ値で見て、
 ///   付いていればすぐ外す (前の答えがあっても。HubSpot の読み取りは増えない)
 /// - 前の周回の答えは、確かめてから [`WINBACK_CARRY_LIMIT`] までで、解約に入った時刻が同じときだけ使う
@@ -2300,6 +2347,7 @@ pub(crate) async fn apply_winback(
     today: chrono::NaiveDate,
     cal: &BusinessCalendar,
     no_call: &[super::rules::NoCallStage],
+    lookback: u32,
     budget: usize,
     stats: &mut ReadStats,
 ) -> WinbackCounts {
@@ -2323,6 +2371,12 @@ pub(crate) async fn apply_winback(
             archived: false,
         }
     };
+    // 架電禁止だけを見る決まり (D202) と、同じ会社だけに付いているときに添えて出すか
+    let note = (rule.rule.conditions.iter()).find_map(|c| match c {
+        Condition::NoCallClear { company_note } => Some(*company_note),
+        _ => None,
+    });
+    let cutoff = rule.cutoff(today, lookback);
     // (始まり, 位置): 答えの無い取引と、確かめ直す取引 (確かめた時刻)
     let mut need: Vec<(chrono::NaiveDate, usize)> = Vec::new();
     let mut refresh: Vec<(DateTime<FixedOffset>, usize)> = Vec::new();
@@ -2343,10 +2397,18 @@ pub(crate) async fn apply_winback(
         if super::detect::fails_before_winback(rule, r, start, today, cal) {
             continue;
         }
+        let blocked =
+            crate::flow::drafts::winback::blocked_reason(&as_hubspot(r).properties, no_call)
+                .is_some();
+        // 今のステージの取引を全部読む決まりの、範囲より前の取引は、行に出さず件数だけなので会社までは確かめない
+        if note.is_some() && start.date_naive() < cutoff {
+            if !blocked {
+                r.props.insert(WINBACK.into(), "show".into());
+            }
+            continue;
+        }
         // その取引そのものに架電禁止が付いていれば、前の答えによらずすぐ外す
-        if crate::flow::drafts::winback::blocked_reason(&as_hubspot(r).properties, no_call)
-            .is_some()
-        {
+        if blocked {
             r.props.insert(WINBACK.into(), "blocked".into());
             continue;
         }
@@ -2401,7 +2463,8 @@ pub(crate) async fn apply_winback(
             })
             .collect();
         stats.other_calls += 3;
-        let answers = crate::crm::call_queue::check_winback(client, &list, no_call).await;
+        let answers =
+            crate::crm::call_queue::check_winback(client, &list, no_call, note.is_none()).await;
         if let Err(e) = &answers {
             tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 再契約の先の決まりで確かめられませんでした");
         }
@@ -2432,7 +2495,15 @@ pub(crate) async fn apply_winback(
                     }
                     "show"
                 }
-                Some(WinbackVerdict::Blocked) => "blocked",
+                // 本部一括・リスト被りは「かけるな」ではないので、どの決まりでも添えて出す (D204)
+                Some(WinbackVerdict::Blocked | WinbackVerdict::CompanySoft)
+                    if note == Some(true) || answer == Some(&WinbackVerdict::CompanySoft) =>
+                {
+                    r.props
+                        .insert(WINBACK_NOTES.into(), COMPANY_NO_CALL_NOTE.into());
+                    "show"
+                }
+                Some(WinbackVerdict::Blocked | WinbackVerdict::CompanySoft) => "blocked",
                 Some(WinbackVerdict::Contracted) => "contracted",
                 Some(WinbackVerdict::NewerDeal) => "newer",
                 Some(WinbackVerdict::Unread) | None => "unread",
@@ -2448,7 +2519,10 @@ pub(crate) async fn apply_winback(
     for (_, i) in later {
         records[*i].props.insert(WINBACK.into(), "pending".into());
     }
-    let mut c = WinbackCounts::default();
+    let mut c = WinbackCounts {
+        no_call_only: note.is_some(),
+        ..Default::default()
+    };
     for r in records.iter() {
         match r.prop(WINBACK) {
             Some("blocked") => c.blocked += 1,
