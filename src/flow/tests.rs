@@ -285,7 +285,7 @@ fn entered(_stage: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn 既定の決まりの表は形の検査を通り45行ある() {
+fn 既定の決まりの表は形の検査を通り47行ある() {
     let cfg = FlowConfig::default_rules();
     cfg.validate().unwrap();
     let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
@@ -293,10 +293,10 @@ fn 既定の決まりの表は形の検査を通り45行ある() {
         ids,
         [
             "J01", "J01b", "J03", "J03c", "J04", "J05b", "J06", "J06b", "J06c", "J07", "J08",
-            "J08b", "J08c", "J09", "J09b", "J10", "J10c", "J13", "J11", "J14b", "J15", "J15b",
-            "J16", "J16b", "J16c", "J16d", "J16e", "J17", "J17b", "J18", "J19", "J19b", "J20b",
-            "J20", "J21", "J21b", "J22", "J22b", "J22c", "J22d", "J23", "J24", "J24b", "J24c",
-            "J25"
+            "J08b", "J08c", "J09", "J09b", "J09c", "J10", "J10c", "J13", "J11", "J14b", "J15",
+            "J15b", "J16", "J16b", "J16c", "J16d", "J16e", "J17", "J17b", "J18", "J19", "J19b",
+            "J19c", "J20b", "J20", "J21", "J21b", "J22", "J22b", "J22c", "J22d", "J23", "J24",
+            "J24b", "J24c", "J25"
         ]
     );
     // 役割は空 (誰が SV かを推測で埋めない)、fallback も空 (社員のアドレスを公開リポジトリに書かない)
@@ -327,7 +327,7 @@ fn 前に保存された表に架電禁止のステージが無ければ既定�
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 45);
+    assert_eq!(rules.len(), 47);
     assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
@@ -345,7 +345,7 @@ fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに�
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 44);
+    assert_eq!(rules.len(), 46);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
     // 番号 (J16) は出さず、やることの名前で書く
@@ -1009,13 +1009,17 @@ fn j10_aヨミに入ったら業務管理部に2営業日で出る() {
 #[test]
 fn j11_商談済リードから90日で担当に出て架電で消える() {
     let run = Run::new();
+    // 「再契約の先」の決まりで出してよいと答えた取引 (D152)
     let lost = |last: &str, owner: &str| {
-        staged(
-            "60",
-            "62583420",
-            "155012224",
-            "2026-09-10T01:00:00Z",
-            &[("bpo_20", last), ("hubspot_owner_id", owner)],
+        winback(
+            staged(
+                "60",
+                "62583420",
+                "155012224",
+                "2026-09-10T01:00:00Z",
+                &[("bpo_20", last), ("hubspot_owner_id", owner)],
+            ),
+            "show",
         )
     };
     let t = run.one("J11", &[lost("", "102")]);
@@ -1116,8 +1120,17 @@ fn j17_j18_cs担当の割り振りと引き継ぎ() {
     run.none("J17", &[deal("201", "2026-12-21")]);
     let t = run.one("J18", &[deal("201", "2026-12-21")]);
     assert_eq!(t.assignee_email.as_deref(), Some("fs1@example.com"));
-    // 期限は契約開始日
-    assert_eq!(t.due_on, "2026-12-21");
+    // 期限は、ステージに入った日 (担当が決まった日が分かればその日) から 1 営業日 (D169)
+    assert_eq!(t.due_on, "2026-12-16");
+    let mut late = deal("201", "2026-12-21");
+    late.props.insert(
+        super::detect::VALUE_SET_AT.into(),
+        "2026-12-16T09:00:00+09:00".into(),
+    );
+    for id in ["J17b", "J18"] {
+        let t = run.one(id, std::slice::from_ref(&late));
+        assert_eq!(t.due_on, "2026-12-17", "{id}");
+    }
     assert!(t.can_mark_done);
     // 契約開始日が空なら、出てから 1 営業日
     let t2 = run.one("J18", &[deal("201", "")]);
@@ -1299,6 +1312,48 @@ fn j25_解約から90日で事業部長に出て新しい取引か済みで消�
 fn winback(mut r: FlowRecord, v: &str) -> FlowRecord {
     r.props.insert(super::detect::WINBACK.into(), v.into());
     r
+}
+
+/// D152: J11 も「再契約の先」の一覧と同じ決まりで外す。担当ごとの件数は、外した後の取引だけで数える
+#[test]
+fn j11は再契約の先の決まりで外してから担当ごとに数える() {
+    let run = Run::new();
+    let lost = |id: &str, v: &str| {
+        winback(
+            staged(
+                id,
+                "62583420",
+                "155012224",
+                "2026-09-10T01:00:00Z",
+                &[("hubspot_owner_id", "102")],
+            ),
+            v,
+        )
+    };
+    let out = run.run(
+        "J11",
+        &[
+            lost("81", "show"),
+            lost("82", "show"),
+            lost("83", "blocked"),
+            lost("84", "contracted"),
+            lost("85", "unread"),
+            lost("86", "pending"),
+            lost("87", "newer"),
+        ],
+    );
+    assert_eq!(out.tasks.len(), 1, "{:?}", out.tasks);
+    assert_eq!(out.tasks[0].count, Some(2));
+    // 答えの無い取引も数えない
+    let mut bare = lost("88", "show");
+    bare.props.remove(super::detect::WINBACK);
+    run.none("J11", &[bare]);
+    // 決まりの表の J11 に条件がある
+    assert!(run
+        .rule("J11")
+        .rule
+        .conditions
+        .contains(&super::rules::Condition::WinbackClear));
 }
 
 /// D150: J25 は「再契約の先」の一覧と同じ決まりで出してよいと答えた取引だけ出す。
@@ -1520,12 +1575,15 @@ fn j04_新規営業の架電日が入っていれば数えない() {
 fn j11_始まりの日にした架電でも消える() {
     let run = Run::new();
     let lost = |prop: &str, last: &str| {
-        staged(
-            "61",
-            "62583420",
-            "155012224",
-            "2026-09-10T01:00:00Z",
-            &[(prop, last), ("hubspot_owner_id", "102")],
+        winback(
+            staged(
+                "61",
+                "62583420",
+                "155012224",
+                "2026-09-10T01:00:00Z",
+                &[(prop, last), ("hubspot_owner_id", "102")],
+            ),
+            "show",
         )
     };
     // 始まりは 2026-12-09。その日の架電 (日付型) で消える
@@ -1541,33 +1599,24 @@ fn j11_ターゲット外は外し_新しい商談実施済リードも見る_�
     let run = Run::new();
     run.none(
         "J11",
-        &[staged(
-            "62",
-            "62583420",
-            "155012220",
-            "2026-09-10T01:00:00Z",
-            &[],
+        &[winback(
+            staged("62", "62583420", "155012220", "2026-09-10T01:00:00Z", &[]),
+            "show",
         )],
     );
     run.one(
         "J11",
-        &[staged(
-            "63",
-            "913508269",
-            "1387986832",
-            "2026-09-10T01:00:00Z",
-            &[],
+        &[winback(
+            staged("63", "913508269", "1387986832", "2026-09-10T01:00:00Z", &[]),
+            "show",
         )],
     );
     // 再アプローチの必要なしは外す
     run.none(
         "J11",
-        &[staged(
-            "66",
-            "913508269",
-            "1388087372",
-            "2026-09-10T01:00:00Z",
-            &[],
+        &[winback(
+            staged("66", "913508269", "1388087372", "2026-09-10T01:00:00Z", &[]),
+            "show",
         )],
     );
     // 今のステージに入った日は 1 つの項目で読む (ステージごとの項目は無いステージがあるので読まない)
@@ -1626,12 +1675,9 @@ fn 範囲の外は今日の時点で消える記録を数えない() {
     // 架電していなければ数える
     let out = run.run(
         "J11",
-        &[staged(
-            "65",
-            "62583420",
-            "155012224",
-            "2023-01-10T01:00:00Z",
-            &[],
+        &[winback(
+            staged("65", "62583420", "155012224", "2023-01-10T01:00:00Z", &[]),
+            "show",
         )],
     );
     assert_eq!(out.out_of_range, 1);
@@ -1774,12 +1820,15 @@ fn 確かめた役割の形の検査() {
 fn 退職した人は担当にせず次の決め方へ_最後はfallback() {
     let mut run = Run::new();
     run.owners.get_mut("102").unwrap().active = false;
-    let lost = staged(
-        "67",
-        "62583420",
-        "155012224",
-        "2026-09-10T01:00:00Z",
-        &[("hubspot_owner_id", "102")],
+    let lost = winback(
+        staged(
+            "67",
+            "62583420",
+            "155012224",
+            "2026-09-10T01:00:00Z",
+            &[("hubspot_owner_id", "102")],
+        ),
+        "show",
     );
     // J11 は担当 → 事業部長
     let t = run.one("J11", &[lost.clone()]);
@@ -2217,7 +2266,131 @@ fn other_deal(
         stage: stage.into(),
         created_ms,
         contract_start: NaiveDate::parse_from_str(start, "%Y-%m-%d").ok(),
+        contract_end: None,
     }
+}
+
+/// D167: 続きの契約には新しいお客様向けの 4 行 (J17b・J18・J19・J19b) を出さず、J19c だけを出す
+#[test]
+fn 続きの契約は1行だけにし_新しい契約と再契約は今までどおり出す() {
+    let run = Run::new();
+    let deal = |others: Option<Vec<super::detect::CompanyDeal>>| {
+        let mut r = staged(
+            "70",
+            NOU,
+            "52016153",
+            "2026-12-08T01:00:00Z",
+            &[
+                ("consultant", "201"),
+                ("contract_start_date", "2026-12-10"),
+                ("hubspot_owner_id", "101"),
+            ],
+        );
+        r.company_deals = others.map(std::sync::Arc::new);
+        r
+    };
+    let shown = |r: &FlowRecord| -> Vec<&str> {
+        let mut out: Vec<&str> = ["J17b", "J18", "J19", "J19c"]
+            .into_iter()
+            .filter(|id| {
+                // J18 は契約開始日の 3 営業日後まで、J19 はその日から。どちらかの日に出るかを見る
+                ["2026-12-11T10:00:00+09:00", "2026-12-16T10:00:00+09:00"]
+                    .iter()
+                    .any(|t| !run.at(id, t, std::slice::from_ref(r)).tasks.is_empty())
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let new = ["J17b", "J18", "J19"];
+    let prior = |stage: &str, start: &str, end: &str| {
+        let mut d = other_deal(NOU, stage, 1, start);
+        d.contract_end = NaiveDate::parse_from_str(end, "%Y-%m-%d").ok();
+        d
+    };
+    let with = |d: Vec<super::detect::CompanyDeal>| deal(Some(d));
+    // 続き (D178): 解約済でない前の契約 (継続済・運用中) が、ちょうど前の日に満了
+    let mine = || prior("66848546", "2026-06-10", "2026-12-09");
+    let other_site_ended = prior("52016159", "2026-08-01", "2026-11-30");
+    let other_site_running = prior("52016156", "2026-08-01", "2027-01-31");
+    for others in [
+        vec![mine()],
+        vec![prior("52016156", "2026-06-10", "2026-12-09")],
+        // 別の拠点の新しい契約が解約になっていても・運用中でも、自分の前の契約で見る
+        vec![mine(), other_site_ended.clone()],
+        vec![other_site_running.clone(), mine()],
+    ] {
+        assert_eq!(shown(&with(others.clone())), ["J19c"], "{others:?}");
+    }
+    let t = run.one("J19c", &[with(vec![mine()])]);
+    assert_eq!(t.assignee_email.as_deref(), Some("cs1@example.com"));
+    assert_eq!(t.due_on, "2026-12-11");
+    assert!(t.can_mark_done);
+    // 初回 MTG の予定日の記録が入っていても、続きの契約に J19b は出さない
+    let mut r = with(vec![mine()]);
+    r.props
+        .insert("record:first_mtg_date".into(), "2026-12-14".into());
+    run.none("J19b", &[r.clone()]);
+    r.company_deals = Some(Default::default());
+    run.one("J19b", &[r]);
+    // 新しい契約: 前の契約が無い・オプション・後から始まる・別のパイプライン
+    let mut later = prior("52016156", "2026-12-20", "");
+    later.id = "9".into();
+    for others in [
+        vec![],
+        vec![prior("1049738304", "2026-06-10", "")],
+        vec![later],
+        vec![other_deal(SHO, "52017683", 1, "2026-06-10")],
+        // 解約の後の再契約。前の日に満了していても、解約なら続きではない
+        vec![prior("52016159", "2026-06-10", "2026-12-09")],
+        vec![
+            prior("66848546", "2025-06-10", "2025-12-09"),
+            prior("52016159", "2025-12-10", "2026-09-30"),
+        ],
+        // 別の拠点の契約が、近い日に満了しているだけ (前後の 1 日違い・25 日後・運用中)
+        vec![prior("52016156", "2026-06-10", "2026-12-08")],
+        vec![prior("52016156", "2026-06-10", "2026-12-10")],
+        vec![prior("52016156", "2026-07-05", "2027-01-04")],
+        vec![other_site_running, other_site_ended],
+        // 満了日が空
+        vec![prior("66848546", "2026-06-10", "")],
+    ] {
+        assert_eq!(shown(&with(others.clone())), new, "{others:?}");
+    }
+    // 調べられない・取引の多い会社は、新しい契約の行を落とさない
+    assert_eq!(shown(&deal(None)), new);
+    let mut many = with(vec![mine()]);
+    many.props
+        .insert(super::detect::MANY_COMPANY_DEALS.into(), "yes".into());
+    assert_eq!(shown(&many), new);
+}
+
+/// D166: 「商談実施処理」のまま 2 営業日動かない BPO の取引。2026-12-01 より前に入った分は件数だけ
+#[test]
+fn j09c_商談実施処理のまま2営業日で担当に出し_古い分は件数だけ() {
+    let mut run = Run::new();
+    run.go_live = NaiveDate::from_ymd_opt(2027, 1, 4);
+    let deal = |at: &str| staged("41", BPO, "1325086466", at, &[("hubspot_owner_id", "101")]);
+    let first = deal("2026-11-30T15:00:00Z"); // 日本時間の 12/1 0:00
+    let now = "2027-01-05T10:00:00+09:00";
+    let out = run.at("J09c", now, std::slice::from_ref(&first));
+    let t = &out.tasks[0];
+    assert_eq!(t.assignee_email.as_deref(), Some("fs1@example.com"));
+    // 動かし始める前に入った分も畳まず、期限は動かし始める日
+    assert_eq!(t.due_on, "2027-01-04");
+    let old = run.at("J09c", now, &[deal("2026-11-30T14:59:59Z")]);
+    assert!(old.tasks.is_empty());
+    assert_eq!(old.out_of_range, 1);
+    // 1/5 に入った取引は、1/7 から
+    let new = [deal("2027-01-05T01:00:00Z")];
+    let at = |t: &str| run.at("J09c", t, &new).tasks;
+    assert!(at("2027-01-06T10:00:00+09:00").is_empty());
+    assert_eq!(at("2027-01-07T10:00:00+09:00")[0].due_on, "2027-01-07");
+    // 決まりの日付は、範囲の 90 日より前にはならない
+    let rule = run.rule("J09c");
+    let day = |s: &str| s.parse::<NaiveDate>().unwrap();
+    assert_eq!(rule.cutoff(day("2027-01-05"), 90), day("2026-12-01"));
+    assert_eq!(rule.cutoff(day("2027-04-01"), 90), day("2027-01-01"));
 }
 
 /// D110: 計上がキャンセルになった契約は、担当決め・案内・引き継ぎ・初回 MTG を出さない

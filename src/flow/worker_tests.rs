@@ -709,6 +709,199 @@ async fn j25は1周の上限を超えた分を出さず_次の周回で確かめ
     assert!(!p.iter().any(|p| p.contains(NOT_VERIFIED)), "{p:?}");
 }
 
+fn lost_deal(id: &str, owner: &str, extra: Value) -> Value {
+    let mut p = json!({
+        "dealname": format!("架空取引{id}"), "pipeline": "62583420", "dealstage": "155012224",
+        "hubspot_owner_id": owner, "hs_v2_date_entered_current_stage": "2026-09-10T01:00:00Z"
+    });
+    if let (Some(p), Value::Object(e)) = (p.as_object_mut(), extra) {
+        p.extend(e);
+    }
+    json!({"id": id, "properties": p})
+}
+
+/// D152: J11 (失注から 90 日で架電に戻す) も「再契約の先」の一覧と同じ決まりで、担当ごとに数える前に外す。
+/// その取引の架電禁止・同じ会社のほかの取引の架電禁止・契約が続いている会社は数えない
+#[tokio::test]
+async fn j11は架電禁止と契約が続いている会社を担当ごとに数える前に外す() {
+    let mut many_deals: Vec<i64> = vec![68];
+    many_deals.extend(2000..2099);
+    assert_eq!(many_deals.len(), super::detect::COMPANY_DEALS_LIMIT);
+    let (client, st) = start_fake(Fake {
+        results: vec![
+            ("62583420".into(), lost_deal("61", "101", json!({}))),
+            ("62583420".into(), lost_deal("62", "101", json!({}))),
+            // その取引に架電禁止の理由
+            (
+                "62583420".into(),
+                lost_deal("63", "101", json!({"bpo_3": "架空の理由"})),
+            ),
+            // 同じ会社のほかの取引に架電禁止の理由
+            ("62583420".into(), lost_deal("64", "101", json!({}))),
+            // 同じ会社に契約中の取引
+            ("62583420".into(), lost_deal("65", "101", json!({}))),
+            // 失注より後に同じ会社の取引ができた
+            ("62583420".into(), lost_deal("66", "101", json!({}))),
+            // 失注のあとに架電した (会社を確かめる前に外す)
+            (
+                "62583420".into(),
+                lost_deal("67", "101", json!({"bpo_20": "2026-12-10"})),
+            ),
+            // 取引の多い会社 (契約中・新しい取引では外さず、注意を添える。D147)
+            ("62583420".into(), lost_deal("68", "101", json!({}))),
+        ],
+        links: vec![
+            link("deals", "companies", "64", &[904]),
+            link("companies", "deals", "904", &[64, 74]),
+            link("deals", "companies", "65", &[905]),
+            link("companies", "deals", "905", &[65, 75]),
+            link("deals", "companies", "66", &[906]),
+            link("companies", "deals", "906", &[66, 76]),
+            link("deals", "companies", "67", &[907]),
+            link("companies", "deals", "907", &[67]),
+            link("deals", "companies", "68", &[908]),
+            link("companies", "deals", "908", &many_deals),
+        ],
+        objects: vec![
+            (
+                ("deals".into(), "74".into()),
+                json!({"createdate": "2025-01-01T00:00:00Z", "bpo_4": "架空の理由"}),
+            ),
+            (
+                ("deals".into(), "75".into()),
+                json!({"createdate": "2025-01-01T00:00:00Z", "pipeline": "21596025", "dealstage": "52016155"}),
+            ),
+            (
+                ("deals".into(), "76".into()),
+                json!({"createdate": "2026-11-01T00:00:00Z"}),
+            ),
+        ]
+        .into_iter()
+        .chain((2000..2099).map(|i| {
+            (
+                ("deals".into(), i.to_string()),
+                json!({"createdate": "2026-11-01T00:00:00Z", "pipeline": "21596025", "dealstage": "52016155"}),
+            )
+        }))
+        .collect(),
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J11").await;
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    let r = flow.response(t0, |_| true);
+    let rows: Vec<_> = r.tasks.iter().filter(|t| t.junction == "J11").collect();
+    assert_eq!(rows.len(), 1, "{:?} {:?}", rows, r.problems);
+    // 出るのは 61・62 (会社が付いていない) と 68 (取引の多い会社)。どれも注意つき
+    assert_eq!(rows[0].count, Some(3), "{:?}", r.problems);
+    assert!(
+        rows[0]
+            .action
+            .contains("うち 3 件は、かける前に確かめることがあります"),
+        "{}",
+        rows[0].action
+    );
+    assert!(
+        r.problems.iter().any(
+            |p| p.contains("架電禁止・担当者ブロック・着信拒否の会社 2 件")
+                && p.contains("契約が続いている会社 1 件")
+                && p.contains("あとから同じ会社の取引ができた会社 1 件")
+        ),
+        "{:?}",
+        r.problems
+    );
+    // 失注のあとに架電した取引は、会社を確かめない
+    let asked: Vec<String> = (st.lock().unwrap().requests.iter())
+        .filter(|(_, p, _)| p.contains("/associations/") && p.contains("companies"))
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert!(asked.iter().any(|b| b.contains("\"61\"")), "{asked:?}");
+    assert!(!asked.iter().any(|b| b.contains("\"67\"")), "{asked:?}");
+    // 行を開いた一覧も、周回と同じ答えで外す
+    let cfg = FlowState::effective(&flow.settings(None).await);
+    let pipelines = flow.pipelines().await.unwrap();
+    let key = &rows[0].key;
+    let m = super::members::read(
+        &client,
+        &cfg,
+        &pipelines,
+        key,
+        "1234",
+        t0,
+        flow.rule_records("J11"),
+    )
+    .await
+    .unwrap();
+    let ids: Vec<&str> = m.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!((m.total, ids), (3, vec!["61", "62", "68"]));
+    assert!(
+        m.items[0].note.contains("取引に会社が付いていない"),
+        "{:?}",
+        m.items[0]
+    );
+    assert!(
+        m.items[2]
+            .note
+            .contains(super::detect::MANY_COMPANY_DEALS_NOTE),
+        "{:?}",
+        m.items[2]
+    );
+    // 周回の答えが無く、その場の確かめも失敗したら、「当てはまる取引は無い」とせず確かめられなかったと知らせる
+    st.lock().unwrap().fail_links = Some("companies".into());
+    let e = super::members::read(&client, &cfg, &pipelines, key, "1234", t0, None)
+        .await
+        .unwrap_err();
+    assert!(e.contains("確かめられなかった"), "{e}");
+}
+
+/// D152: 1 周の上限を超えた確かめの続きは、検索を読み直さず、覚えている記録で確かめる (Search は増えない)
+#[tokio::test]
+async fn j11の確かめの続きは検索を読み直さない() {
+    use super::worker::{NOT_VERIFIED, WINBACK_CHECKS_PER_CYCLE};
+    let n = WINBACK_CHECKS_PER_CYCLE + 3;
+    let ids: Vec<String> = (0..n).map(|i| (7000 + i).to_string()).collect();
+    let (client, st) = start_fake(Fake {
+        results: ids
+            .iter()
+            .map(|id| ("62583420".to_string(), lost_deal(id, "101", json!({}))))
+            .collect(),
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J11").await;
+    let count = |t: chrono::DateTime<chrono::FixedOffset>| {
+        let r = flow.response(t, |_| true);
+        let c: u32 = (r.tasks.iter().filter(|t| t.junction == "J11"))
+            .filter_map(|t| t.count)
+            .sum();
+        (c, r.problems)
+    };
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    let (c, p) = count(t0);
+    assert_eq!(c as usize, WINBACK_CHECKS_PER_CYCLE);
+    assert!(
+        p.iter()
+            .any(|p| p.contains(NOT_VERIFIED) && p.contains("3 件")),
+        "{p:?}"
+    );
+    st.lock().unwrap().requests.clear();
+    let t1 = t0 + chrono::Duration::minutes(15);
+    flow.run_cycle(&client, None, t1, "1234").await;
+    let (c, p) = count(t1);
+    assert_eq!(c as usize, n, "{p:?}");
+    assert!(!p.iter().any(|p| p.contains(NOT_VERIFIED)), "{p:?}");
+    let sent: Vec<_> = (st.lock().unwrap().requests.iter())
+        .filter(|(_, p, _)| p.ends_with("/search") && p.contains("deals"))
+        .map(|(_, p, b)| (p.clone(), b.clone()))
+        .collect();
+    assert!(
+        !sent.iter().any(|(_, b)| b.contains("62583420")),
+        "続きで J11 の検索を読み直している: {sent:?}"
+    );
+}
+
 /// D136: 同じ会社のほかの取引の一部だけが返らない回は、その取引を外して数え (朝の知らせが拾う言葉で)、
 /// 次の周回で読み直す。前に確かめた結果があれば、それで出し続ける
 #[tokio::test]
@@ -2088,7 +2281,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 45);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 47);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(
