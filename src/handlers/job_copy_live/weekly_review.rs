@@ -25,6 +25,7 @@ use axum::{
     http::{Method, Request as HttpRequest},
     routing::post,
 };
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 use tower::ServiceExt;
 
@@ -449,6 +450,55 @@ pub(super) fn reasons(facts: &Facts, settings: &Settings) -> Vec<Reason> {
     out
 }
 
+/// 用件（理由の種類）。朝の知らせが、「やること」に行がある用件かを用件ごとに見分けるのに使う（D177）。
+/// 並びは、知らせに書く順。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Topic {
+    ApplicationsDrop,
+    ApplicationsFew,
+    Mtg,
+    Contact,
+    Expiry,
+    Renewal,
+    Nps,
+    Other,
+}
+
+impl Topic {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Topic::ApplicationsDrop => "応募の急な減り",
+            Topic::ApplicationsFew => "応募が少ない",
+            Topic::Mtg => "MTG の空き",
+            Topic::Contact => "接触の空き",
+            Topic::Expiry => "満了",
+            Topic::Renewal => "継続の見込み",
+            Topic::Nps => "満足度",
+            Topic::Other => "そのほか",
+        }
+    }
+}
+
+/// 理由がどの用件か。名札は文から見分け、知らない名札は「そのほか」にする（知らせから落とさない）。
+fn topic_of(reason: &Reason) -> Topic {
+    match reason.key.as_str() {
+        "applications_drop" => Topic::ApplicationsDrop,
+        "applications_few" => Topic::ApplicationsFew,
+        "mtg_gap" => Topic::Mtg,
+        "contact_gap" => Topic::Contact,
+        "expired" | "expiry" => Topic::Expiry,
+        "negative_renewal" => Topic::Renewal,
+        _ => match flag_fact(&reason.text) {
+            FlagFact::ContactGap | FlagFact::NoContact => Topic::Contact,
+            FlagFact::Mtg => Topic::Mtg,
+            FlagFact::Expiry => Topic::Expiry,
+            FlagFact::NpsLow => Topic::Nps,
+            FlagFact::Other if reason.text.starts_with("MTG") => Topic::Mtg,
+            FlagFact::Other => Topic::Other,
+        },
+    }
+}
+
 /// 並べ替える前の 1 案件。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Candidate {
@@ -767,7 +817,8 @@ async fn compute(
 /// 理由のある案件（全員分）。朝の知らせが月曜に件数だけを出すのに使う（2-1）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Flagged {
-    pub(super) deal_ids: Vec<String>,
+    /// 取引 → 載っている用件（1 つ以上）。
+    pub(super) deals: BTreeMap<String, BTreeSet<Topic>>,
     /// まだ読めていなくて、数に入っていない理由（「応募の減り方」など）。
     pub(super) missing: Vec<&'static str>,
 }
@@ -790,11 +841,11 @@ pub(super) async fn flagged(service: &JobReadService) -> Result<Flagged, ReadErr
         missing.push("応募の減り方");
     }
     Ok(Flagged {
-        deal_ids: got
+        deals: got
             .groups
             .into_iter()
             .flat_map(|g| g.rows)
-            .map(|r| r.deal_id)
+            .map(|r| (r.deal_id, r.reasons.iter().map(topic_of).collect()))
             .collect(),
         missing,
     })
@@ -1022,6 +1073,49 @@ mod tests {
     }
 
     /// 仮の点数で、既存の値から理由が並ぶ（数字は既存の値のまま）。
+    /// 理由と名札が、朝の知らせの用件に分かれる。知らない名札は「そのほか」に残す（落とさない）。
+    #[test]
+    fn reasons_are_sorted_into_topics() {
+        let topics = |facts: Facts| -> Vec<Topic> {
+            reasons(&facts, &Settings::default())
+                .iter()
+                .map(topic_of)
+                .collect()
+        };
+        let flags = |f: &[&str]| f.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            topics(Facts {
+                mtg_known: true,
+                mtg_days: Some(45),
+                days_since_contact: Some(40),
+                days_left: Some(20),
+                ..Default::default()
+            }),
+            [Topic::Mtg, Topic::Contact, Topic::Expiry]
+        );
+        assert_eq!(
+            topics(Facts {
+                flags: flags(&[
+                    "接触の記録が無い",
+                    "MTGの記録が見つからない",
+                    "満了90日前でMTGが30日以上空いている",
+                    "満了まで60日以内",
+                    "満足度が4以下",
+                    "知らない名札",
+                ]),
+                ..Default::default()
+            }),
+            [
+                Topic::Contact,
+                Topic::Mtg,
+                Topic::Mtg,
+                Topic::Expiry,
+                Topic::Nps,
+                Topic::Other
+            ]
+        );
+    }
+
     #[test]
     fn reasons_come_from_existing_values() {
         let settings = Settings::default();

@@ -379,6 +379,19 @@ impl FlowState {
         self.done.read().is_ok_and(|d| d.contains(key))
     }
 
+    /// 決まり `junction` の行を済みにした取引か (行の番号は「決まり:取引:始まり」)
+    pub(crate) fn is_done_for(&self, junction: &str, object_id: &str) -> bool {
+        let head = format!("{junction}:{object_id}:");
+        self.done
+            .read()
+            .is_ok_and(|d| d.iter().any(|k| k.starts_with(&head)))
+    }
+
+    /// 「済み」の印を監査 DB から読み終えたか (読み終えるまでは、済みにした行が残って見えることがある)
+    pub(crate) fn marks_ready(&self) -> bool {
+        self.marks_loaded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn mark_done_local(&self, key: &str) {
         if let Ok(mut d) = self.done.write() {
             d.insert(key.to_string());
