@@ -1883,9 +1883,18 @@ fn app(flow: Arc<FlowState>) -> Router {
 }
 
 fn app_with(flow: Arc<FlowState>, hubspot: Option<Arc<HubSpotClient>>) -> Router {
+    app_with_audit(flow, hubspot, None)
+}
+
+fn app_with_audit(
+    flow: Arc<FlowState>,
+    hubspot: Option<Arc<HubSpotClient>>,
+    audit: Option<crate::audit::AuditDb>,
+) -> Router {
     let mut state = crate::handlers::admin::contract_tests::test_state(None);
     let st = Arc::get_mut(&mut state).unwrap();
     st.hubspot = hubspot;
+    st.audit = audit;
     st.config.consulting_testers =
         crate::auth::consulting_testers::ConsultingTesters::from_list(TESTER);
     st.config.allowed_domains = vec!["example.com".into()];
@@ -2254,14 +2263,17 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
         &app,
         "POST",
         &format!("/api/flow/tasks/{j10}/done"),
-        Some(&tester),
+        Some(&admin),
         true,
         "",
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    let (s, _) = call(&app, "POST", &uri, Some(&tester), true, "").await;
+    let (s, _) = call(&app, "POST", &uri, Some(&admin), true, "").await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    // 担当でない人が口を直接叩いても、行があることも知らせない
+    let (s, _) = call(&app, "POST", &uri, Some(&tester), true, "").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 
     // 決まりの表: 管理者だけ
     let (s, _) = call(&app, "GET", "/api/flow/rules", Some(&tester), false, "").await;
@@ -2269,7 +2281,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 45);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 47);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(
@@ -2334,6 +2346,181 @@ fn v_key(flow: &FlowState, junction: &str) -> String {
         .unwrap_or_else(|| panic!("{junction}"))
         .key
         .clone()
+}
+
+/// J01 (役割「管理」) の行を、`email` に出す。`fallback` なら役割を空にして代わりの宛先に出す
+async fn flow_j01_to(email: &str, fallback: bool) -> Arc<FlowState> {
+    let flow = flow_with_config().await;
+    let mut cfg = config();
+    if fallback {
+        cfg.roles.remove("管理");
+        cfg.fallback_email = email.into();
+    } else {
+        cfg.roles.insert("管理".into(), email.into());
+    }
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    flow
+}
+
+/// 管理者がほかの人の行を済みにしたら、担当の一覧にもだれが済みにしたかと一緒に出て、担当も戻せる。
+/// 代わりの宛先に出した行は、その宛先の人が担当と同じに扱われる
+#[tokio::test(flavor = "multi_thread")]
+async fn 管理者が済みにした行は担当にも見えて戻せる() {
+    for fallback in [false, true] {
+        let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+        let flow = flow_j01_to(TESTER, fallback).await;
+        let (client, _) = start_fake(Fake::default()).await;
+        let app = app_with_audit(flow.clone(), None, Some(audit.clone()));
+        let tester = login(&app, TESTER).await;
+        let admin = login(&app, ADMIN).await;
+        // 起動の直後は、ほかの人が済みにした分が分からないことを伝える
+        let (_, v) = call(&app, "GET", "/api/flow/done", Some(&tester), false, "").await;
+        assert_eq!(v["others_unread"], true, "{v}");
+        flow.run_cycle(&client, Some(&audit), at(NOW), "1234").await;
+        let key = v_key(&flow, "J01");
+        let (done, undo) = (
+            format!("/api/flow/tasks/{key}/done"),
+            format!("/api/flow/tasks/{key}/undo"),
+        );
+        // 担当 (代わりの宛先の人) は自分で押せる。戻してから、管理者が押す
+        for (uri, who) in [(&done, &tester), (&undo, &tester), (&done, &admin)] {
+            let (s, v) = call(&app, "POST", uri, Some(who), true, "").await;
+            assert_eq!(s, StatusCode::OK, "{fallback} {uri} {v}");
+        }
+        let (_, v) = call(&app, "GET", "/api/flow/done", Some(&tester), false, "").await;
+        assert_eq!(v["items"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["items"][0]["key"], key.as_str());
+        assert_eq!(v["items"][0]["marked_by"], ADMIN);
+        assert_eq!(v["items"][0]["assignee"], "");
+        assert_eq!(v["others_unread"], false);
+        // 管理者の一覧には、だれの行かを添える
+        let (_, v) = call(&app, "GET", "/api/flow/done", Some(&admin), false, "").await;
+        assert_eq!(v["items"][0]["marked_by"], "");
+        assert_ne!(v["items"][0]["assignee"], "", "{v}");
+        // 担当が戻すと行が戻り、済みにした人と戻した人の両方が残る
+        let (s, v) = call(&app, "POST", &undo, Some(&tester), true, "").await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(!flow.is_done(&key));
+        let (_, v) = call(&app, "GET", "/api/flow/done", Some(&admin), false, "").await;
+        assert_eq!(v["items"], json!([]));
+        let kept: i64 = conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM flow_task_marks WHERE key LIKE ?1 AND marked_by = ?2",
+                [format!("undone|%|{TESTER}|{key}"), ADMIN.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 1);
+    }
+}
+
+/// 済みにした行を戻す: 次の周回を待たずに行が戻り、だれが・いつ戻したかが印と同じ表に残る
+#[tokio::test(flavor = "multi_thread")]
+async fn 済みは自分の分だけ戻せて行がすぐ戻る() {
+    let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let flow = flow_j01_to(TESTER, false).await;
+    let (client, _) = start_fake(Fake::default()).await;
+    flow.run_cycle(&client, Some(&audit), at(NOW), "1234").await;
+    let app = app_with_audit(flow.clone(), None, Some(audit.clone()));
+    let tester = login(&app, TESTER).await;
+    let admin = login(&app, ADMIN).await;
+    let key = v_key(&flow, "J01");
+    let (done, undo) = (
+        format!("/api/flow/tasks/{key}/done"),
+        format!("/api/flow/tasks/{key}/undo"),
+    );
+    let shown = || {
+        let r = flow.response(at(NOW), |_| true);
+        r.tasks.iter().chain(&r.carried).any(|t| t.key == key)
+    };
+    assert_eq!(
+        call(&app, "POST", &done, Some(&tester), true, "").await.0,
+        StatusCode::OK
+    );
+    assert!(!shown());
+    // 済みにした後の周回をはさんでも、一覧から戻せる
+    let later = at("2026-12-16T10:15:00+09:00");
+    flow.run_cycle(&client, Some(&audit), later, "1234").await;
+    assert!(!shown());
+    let (s, v) = call(&app, "GET", "/api/flow/done", Some(&tester), false, "").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["items"][0]["key"], key.as_str());
+    assert_eq!(v["items"][0]["listed"], true);
+    // ほかの人が自分の行を済みにした分は、管理者にも見せず、戻させない。CSRF の印が無い要求も断る
+    let (_, v) = call(&app, "GET", "/api/flow/done", Some(&admin), false, "").await;
+    assert_eq!(v["items"], json!([]));
+    let (s, v) = call(&app, "POST", &undo, Some(&admin), true, "").await;
+    assert_eq!(
+        (s, &v["error"]),
+        (StatusCode::FORBIDDEN, &json!("not_yours"))
+    );
+    let (s, _) = call(&app, "POST", &undo, Some(&tester), false, "").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(!shown());
+
+    // 戻すと、行がすぐ戻る。2 回押しても同じ
+    for _ in 0..2 {
+        let (s, v) = call(&app, "POST", &undo, Some(&tester), true, "").await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(shown() && !flow.is_done(&key));
+    }
+    let (_, v) = call(&app, "GET", "/api/flow/done", Some(&tester), false, "").await;
+    assert_eq!(v["items"], json!([]));
+    let rows: Vec<(String, String)> = {
+        let c = conn.lock().unwrap();
+        let mut q = c
+            .prepare("SELECT key, marked_by FROM flow_task_marks")
+            .unwrap();
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].0.starts_with("undone|20"), "{rows:?}");
+    assert!(rows[0].0.ends_with(&format!("|{TESTER}|{key}")), "{rows:?}");
+    assert_eq!(rows[0].1, TESTER);
+    // 再起動して印を読み直しても、戻したまま
+    let again = flow_with_config().await;
+    assert!(again.load_marks(&audit).await && !again.is_done(&key));
+    // もう一度済みにできる
+    assert_eq!(
+        call(&app, "POST", &done, Some(&tester), true, "").await.0,
+        StatusCode::OK
+    );
+    assert!(!shown());
+}
+
+/// 今の一覧の対象に無い済みは、番号から分かることだけを出す。印を読み終える前は戻さない
+#[tokio::test(flavor = "multi_thread")]
+async fn 対象から外れた済みも一覧に出し_印を読む前は戻さない() {
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let flow = flow_with_config().await;
+    for key in ["J23:41:1796000000", "J20c:42:2026-12-01:abc"] {
+        let audit = audit.clone();
+        tokio::task::spawn_blocking(move || super::worker::save_mark(&audit, key, TESTER))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let app = app_with_audit(flow, None, Some(audit));
+    let tester = login(&app, TESTER).await;
+    let (_, v) = call(&app, "GET", "/api/flow/done", Some(&tester), false, "").await;
+    let items = v["items"].as_array().unwrap();
+    let mut titles: Vec<&str> = items.iter().map(|i| i["title"].as_str().unwrap()).collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["取引 41", "取引 42"]);
+    assert!(items
+        .iter()
+        .all(|i| i["listed"] == false && i["junction_label"] != ""));
+    let uri = "/api/flow/tasks/J23:41:1796000000/undo";
+    let (s, _) = call(&app, "POST", uri, Some(&tester), true, "").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]

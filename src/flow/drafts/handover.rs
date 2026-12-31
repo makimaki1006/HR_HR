@@ -1,6 +1,7 @@
 //! 2-7 引き継ぎの 4 行の下書き。
 //!
-//! CS の担当が決まったら (J18)、FS が CS に渡す引き継ぎを商談メモから先に作る。FS は直して Slack に貼るだけにする。
+//! CS の担当が決まったら (J18)、FS が CS に渡す引き継ぎを商談メモから先に作る。
+//! 同じ 4 行を CS の行 (J17b・J19・J19b) でも見せるので、FS が Slack に貼らなくても届く (D169)。
 //! 4 行 = 求人の中身・プランと金額・契約開始日・困りごと。これに「約束したこと」を添える。
 //! プラン・金額・契約開始日・契約期間は **取引の値** を使う。商談メモの「提案内容」に違う数字・日付が
 //! 書かれていれば両方を warnings に並べる (どちらが正しいかは決めない)。
@@ -75,7 +76,9 @@ impl Drafter for Handover {
         "引き継ぎの 4 行"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        &["J18"]
+        // J17b・J19・J19b: コンサル担当の行でもそのまま読めるようにする (D169)。
+        // 商談メモの中身なので、見せるのは今までどおり担当と管理者だけ (`audience` は既定のまま)
+        &["J17b", "J18", "J19", "J19b"]
     }
     fn settings(&self) -> Vec<&'static SettingSpec> {
         vec![&TEMPLATE]
@@ -400,6 +403,20 @@ mod tests {
             deal("900", props),
             owner("201", "担当", "コンサル1"),
         ]
+    }
+
+    /// D169: コンサル担当の行にも同じ 4 行を出し、見せる範囲は担当と管理者だけのまま
+    #[tokio::test]
+    async fn cs_の行でも同じ四行を担当だけに出す() {
+        assert_eq!(DRAFTER.junctions(), ["J17b", "J18", "J19", "J19b"]);
+        let (fs, _) = build_with(routes(&note_html(&[]), deal_props(&[]))).await;
+        let (hs, _) = spawn(routes(&note_html(&[]), deal_props(&[]))).await;
+        let mut t = task();
+        t.junction = "J17b".into();
+        let ctx = DraftCtx::for_test(Some(hs), None);
+        let cs = DRAFTER.build(&t, &ctx).await.expect("下書き");
+        assert_eq!(cs[0].body_text, fs[0].body_text);
+        assert_eq!(cs[0].audience, FlowAudience::Owner);
     }
 
     #[tokio::test]

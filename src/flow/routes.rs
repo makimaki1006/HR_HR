@@ -3,7 +3,9 @@
 //! - `GET /api/flow/tasks?owner=me|all|<担当者ID>&junction=<J..>`: 今の「やること」(テスターと管理者だけ)
 //!   全員分・ほかの人の分は管理者だけ。管理者でなければ、だれを指しても自分の分だけを返す
 //! - `GET /api/flow/tasks/{key}/members`: 件数だけの行に入っている取引 (その行の担当と管理者だけ)
-//! - `POST /api/flow/tasks/{key}/done`: 「済み」(CSRF・`X-Requested-With`。暦の決まりと、決まりで許した行だけ)
+//! - `POST /api/flow/tasks/{key}/done`: 「済み」(その行の担当と管理者だけ。CSRF・`X-Requested-With`。暦の決まりと、決まりで許した行だけ)
+//! - `GET /api/flow/done`: 自分が最近「済み」にしたものと、自分が担当の行をほかの人が「済み」にしたもの
+//! - `POST /api/flow/tasks/{key}/undo`: 「済み」を戻す (済みにした本人と、その行の担当だけ。CSRF・`X-Requested-With`)。だれが・いつ戻したかは印と同じ表に残す
 //! - `GET /api/flow/rules`・`PUT /api/flow/rules`: 決まりの表と役割の対応 (管理者だけ。保存の前に形とステージ名を確かめる)
 //! - `GET /api/flow/watch`: 土台の止まりの見張りの表 (管理者だけ。2-14)
 //! - `POST /api/flow/heartbeat`: GAS の心拍 (鍵つき。ログインの外。2-14)
@@ -24,8 +26,11 @@ use tower_sessions::Session;
 use super::detect::{jst, BusinessCalendar};
 use super::read::search_limit_problems;
 use super::rules::{resolve, split_role_key, Assignee, FlowConfig, Pipelines, ResolvedRule};
-use super::worker::{save_mark, save_settings, unconfirmed_units, FlowState};
-use super::FlowTask;
+use super::worker::{
+    recent_marks, save_mark, save_settings, unconfirmed_units, undo_mark, FlowState, Mark,
+    Snapshot, Undo,
+};
+use super::{FlowDoneItem, FlowDoneList, FlowTask};
 use crate::crm::rbac::{self, CrmAccess};
 use crate::handlers::job_copy_live::deal_access;
 use crate::AppState;
@@ -53,6 +58,8 @@ pub(crate) fn router_with(access: CrmAccess, flow: Arc<FlowState>) -> Router<Arc
         .route("/api/flow/tasks", routing::get(tasks))
         .route("/api/flow/tasks/{key}/members", routing::get(members))
         .route("/api/flow/tasks/{key}/done", routing::post(done))
+        .route("/api/flow/tasks/{key}/undo", routing::post(undo))
+        .route("/api/flow/done", routing::get(done_list))
         .route("/api/flow/rules", routing::get(get_rules).put(put_rules))
         .layer(Extension(Arc::new(Ctx { access, flow })))
 }
@@ -179,7 +186,9 @@ async fn tasks(
         body.problems.extend(unconfirmed_units(&settings));
     } else {
         let snap = ctx.flow.snapshot();
-        let mine: Vec<&FlowTask> = snap.tasks.iter().filter(|t| is_mine(t, &w.email)).collect();
+        let mine: Vec<&FlowTask> = (snap.tasks.iter())
+            .filter(|t| is_mine(t, &w.email) && !ctx.flow.is_done(&t.key))
+            .collect();
         let cfg = FlowState::effective(&settings);
         let consultant = deal_access::is_consultant(&w.email).await;
         // 出す行が 0 件のとき (前から残っているもの・「済み」の行だけのとき) は、行が無い人と同じに、
@@ -193,6 +202,7 @@ async fn tasks(
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
+/// その行の担当か (担当が決まらず代わりの宛先に出した行は、その宛先の人)
 fn is_mine(t: &FlowTask, email: &str) -> bool {
     t.assignee_email
         .as_deref()
@@ -345,7 +355,10 @@ async fn done(
         );
     }
     let snap = ctx.flow.snapshot();
-    let Some(task) = snap.tasks.iter().find(|t| t.key == key) else {
+    // ほかの人の行は、あることも知らせない
+    let Some(task) =
+        (snap.tasks.iter()).find(|t| t.key == key && (w.admin || is_mine(t, &w.email)))
+    else {
         return err(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -376,6 +389,186 @@ async fn done(
         );
     }
     ctx.flow.mark_done_local(&key);
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "ok": true })),
+    )
+        .into_response()
+}
+
+/// 「済み」を戻せる一覧に出す日数と件数 (仮)
+const DONE_DAYS: u32 = 30;
+const DONE_MAX: usize = 50;
+
+/// `GET /api/flow/done`: 自分が最近「済み」にしたものと、自分が担当の行をほかの人が「済み」にしたもの。
+/// どちらでもない分は、管理者にも出さない
+async fn done_list(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+) -> Response {
+    let w = match who(&session, &state, &ctx).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let failed = || {
+        err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unreadable",
+            "いまは済みにした分を読めません",
+        )
+    };
+    let Some(audit) = state.audit.clone() else {
+        return failed();
+    };
+    let since = chrono::Utc::now() - chrono::Duration::days(DONE_DAYS.into());
+    let snap = ctx.flow.snapshot();
+    let mine: Vec<String> = (snap.tasks.iter())
+        .filter(|t| is_mine(t, &w.email) && ctx.flow.is_done(&t.key))
+        .map(|t| t.key.clone())
+        .collect();
+    let by = w.email.clone();
+    let read =
+        tokio::task::spawn_blocking(move || recent_marks(&audit, &by, &mine, since, DONE_MAX + 1))
+            .await;
+    let Ok(Ok(mut marks)) = read else {
+        return failed();
+    };
+    let more = marks.len() > DONE_MAX;
+    marks.truncate(DONE_MAX);
+    let cfg = FlowState::effective(&ctx.flow.settings(state.audit.as_ref()).await);
+    let items = marks
+        .into_iter()
+        .map(|m| done_item(&cfg, &snap, m, &w.email))
+        .collect();
+    let body = FlowDoneList {
+        days: DONE_DAYS,
+        items,
+        more,
+        others_unread: ctx.flow.enabled && snap.as_of.is_none(),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+/// 済みの 1 件。今の一覧の対象に無いものは、番号から分かることだけを書く
+fn done_item(cfg: &FlowConfig, snap: &Snapshot, mark: Mark, viewer: &str) -> FlowDoneItem {
+    let Mark { key, by, at } = mark;
+    let marked_by = if by.eq_ignore_ascii_case(viewer) {
+        String::new()
+    } else {
+        let owner = (snap.owners.iter())
+            .flat_map(|(_, o)| o.values())
+            .find(|o| o.email.eq_ignore_ascii_case(&by) && !o.name.is_empty());
+        owner.map(|o| o.name.clone()).unwrap_or(by)
+    };
+    if let Some(t) = snap.tasks.iter().find(|t| t.key == key) {
+        let assignee = if is_mine(t, viewer) {
+            None
+        } else {
+            t.assignee_name.clone().or_else(|| t.assignee_email.clone())
+        };
+        return FlowDoneItem {
+            key,
+            marked_at: at,
+            marked_by,
+            assignee: assignee.unwrap_or_default(),
+            junction_label: t.junction_label.clone(),
+            action: t.action.clone(),
+            title: t.title.clone(),
+            due_on: t.due_on.clone(),
+            hubspot_url: t.hubspot_url.clone(),
+            listed: true,
+        };
+    }
+    let mut parts = key.splitn(3, ':');
+    let (junction, id) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let rest = parts.next().unwrap_or("").to_string();
+    let rule = cfg.rules.iter().find(|r| r.id == junction);
+    let label = match rule {
+        Some(r) => r.label.clone(),
+        None if junction == super::external::JUNCTION => super::external::LABEL.to_string(),
+        None => String::new(),
+    };
+    let number = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+    let applicant = rule.is_some_and(|r| r.object == super::rules::ObjectKind::Applicant);
+    let (title, hubspot_url) = match (number, applicant) {
+        (true, true) => (format!("応募 {id}"), String::new()),
+        (true, false) => (
+            format!("取引 {id}"),
+            crate::hubspot::deep_link::record_url(
+                &crate::hubspot::deep_link::hubspot_portal_id(),
+                crate::hubspot::RecordType::Deal,
+                id,
+            ),
+        ),
+        // 暦の決まり: 残りは「ユニット:日付」か日付
+        (false, _) => (rest.replace(':', " "), String::new()),
+    };
+    FlowDoneItem {
+        key,
+        marked_at: at,
+        marked_by,
+        junction_label: label,
+        title,
+        hubspot_url,
+        ..Default::default()
+    }
+}
+
+/// `POST /api/flow/tasks/{key}/undo`: 「済み」を戻す (済みにした本人と、その行の担当だけ)。HubSpot には書かない
+async fn undo(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Path(key): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    if !csrf_ok(&request) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "csrf",
+            "書き込みの確認に失敗しました",
+        );
+    }
+    let w = match who(&session, &state, &ctx).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    if !ctx.flow.enabled {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "disabled",
+            "流れの見張り役は止めてあります",
+        );
+    }
+    // 起動の直後に戻すと、読んでいる途中の古い印がまた付くことがある
+    let (Some(audit), true) = (state.audit.clone(), ctx.flow.marks_ready()) else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "audit_unavailable",
+            "いまは「済み」を戻せません。少し待ってからもう一度押してください",
+        );
+    };
+    let mine = (ctx.flow.snapshot().tasks.iter()).any(|t| t.key == key && is_mine(t, &w.email));
+    let (k, by) = (key.clone(), w.email.clone());
+    match tokio::task::spawn_blocking(move || undo_mark(&audit, &k, &by, mine)).await {
+        Ok(Ok(Undo::Undone)) => {}
+        Ok(Ok(Undo::NotYours)) => {
+            return err(
+                StatusCode::FORBIDDEN,
+                "not_yours",
+                "ほかの人が済みにしたものは戻せません",
+            )
+        }
+        _ => {
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "undo_failed",
+                "戻せたか確かめられませんでした。もう一度押してください",
+            )
+        }
+    }
+    ctx.flow.unmark_done_local(&key);
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({ "ok": true })),

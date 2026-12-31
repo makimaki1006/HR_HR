@@ -16,7 +16,7 @@ use super::detect::{
 };
 use super::rules::{
     Aggregate, Condition, DateSource, ObjectKind, ObjectProperties, PipelineDef, Pipelines,
-    ResolvedRule, RuleKind, CONTRACT_START, CURRENT_STAGE_ENTERED,
+    ResolvedRule, RuleKind, CONTRACT_END, CONTRACT_START, CURRENT_STAGE_ENTERED,
 };
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
@@ -351,8 +351,7 @@ pub fn plan(
         return None;
     }
     let o = rule.rule.object;
-    let lookback = rule.rule.lookback_days.unwrap_or(default_lookback) as i64;
-    let cutoff = today - Duration::days(lookback);
+    let cutoff = rule.cutoff(today, default_lookback);
     let base = base_filters(rule);
     let stage_in = |base: &mut Vec<Value>| {
         if !rule.stages.is_empty() {
@@ -688,6 +687,52 @@ async fn search_page(
         .await
 }
 
+/// 1 周の中で、同じ条件の検索 (例: J17b・J18・J19c) と変更の履歴を 1 回だけ読むための入れ物
+#[derive(Debug, Default)]
+pub struct SharedReads {
+    /// 2 つ以上の決まりが使う検索 → 読む項目の和
+    props: HashMap<String, BTreeSet<String>>,
+    /// 検索 → (読んだ記録, 打ち切ったか)
+    rows: HashMap<String, (Vec<Value>, bool)>,
+    /// (項目, 取引ID) → 今の値が入った日時
+    set_at: HashMap<(String, String), Option<String>>,
+}
+
+impl SharedReads {
+    /// この周回で読む決まりから、同じ条件の検索を見つける
+    pub fn new<'a>(
+        rules: impl Iterator<Item = &'a ResolvedRule>,
+        pipelines: &Pipelines,
+        today: NaiveDate,
+        cal: &BusinessCalendar,
+        default_lookback: u32,
+    ) -> Self {
+        let mut props: HashMap<String, (u32, BTreeSet<String>)> = HashMap::new();
+        for rule in rules {
+            if let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) {
+                let e = props.entry(plan_key(rule, &p)).or_default();
+                e.0 += 1;
+                e.1.extend(rule.properties());
+            }
+        }
+        Self {
+            props: (props.into_iter())
+                .filter(|(_, (n, _))| *n > 1)
+                .map(|(k, (_, p))| (k, p))
+                .collect(),
+            ..Default::default()
+        }
+    }
+}
+
+/// 送る検索の中身 (読む項目を除く)
+fn plan_key(rule: &ResolvedRule, p: &RulePlan) -> String {
+    let searches: Vec<Value> = (p.searches.iter())
+        .map(|sp| body(sp, p.lo_ms, p.hi_ms, &[], PAGE, None))
+        .collect();
+    json!([rule.rule.object.api_name(), searches]).to_string()
+}
+
 /// 決まり 1 行の記録を読む
 #[allow(clippy::too_many_arguments)]
 pub async fn read_rule(
@@ -699,6 +744,32 @@ pub async fn read_rule(
     default_lookback: u32,
     stats: &mut ReadStats,
 ) -> Result<RuleRead, HubSpotError> {
+    let mut one = SharedReads::default();
+    read_rule_shared(
+        client,
+        rule,
+        pipelines,
+        today,
+        cal,
+        default_lookback,
+        &mut one,
+        stats,
+    )
+    .await
+}
+
+/// [`read_rule`] と同じ。同じ条件の検索は `shared` の結果を使う
+#[allow(clippy::too_many_arguments)]
+pub async fn read_rule_shared(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    pipelines: &Pipelines,
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+    default_lookback: u32,
+    shared: &mut SharedReads,
+    stats: &mut ReadStats,
+) -> Result<RuleRead, HubSpotError> {
     let mut out = RuleRead::default();
     if rule.rule.kind == RuleKind::Calendar {
         return Ok(out);
@@ -706,27 +777,41 @@ pub async fn read_rule(
     let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
         return Ok(out);
     };
-    let props = rule.properties();
-    let mut raw = Vec::new();
-    let mut pages_left = MAX_PAGES_PER_RULE;
-    let object = rule.rule.object.api_name();
-    for sp in &p.searches {
-        if read_search(
-            client,
-            object,
-            sp,
-            p.lo_ms,
-            p.hi_ms,
-            &props,
-            stats,
-            &mut pages_left,
-            &mut raw,
-        )
-        .await?
-        {
-            out.truncated = true;
+    let key = plan_key(rule, &p);
+    let mut own = Vec::new();
+    if !shared.rows.contains_key(&key) {
+        let union = shared.props.get(&key);
+        let props = union.map_or_else(|| rule.properties(), |u| u.iter().cloned().collect());
+        let mut pages_left = MAX_PAGES_PER_RULE;
+        let object = rule.rule.object.api_name();
+        for sp in &p.searches {
+            if read_search(
+                client,
+                object,
+                sp,
+                p.lo_ms,
+                p.hi_ms,
+                &props,
+                stats,
+                &mut pages_left,
+                &mut own,
+            )
+            .await?
+            {
+                out.truncated = true;
+            }
+        }
+        if union.is_some() {
+            (shared.rows).insert(key.clone(), (std::mem::take(&mut own), out.truncated));
         }
     }
+    let raw = match shared.rows.get(&key) {
+        Some((rows, truncated)) => {
+            out.truncated = *truncated;
+            rows
+        }
+        None => &own,
+    };
     let mut seen = BTreeSet::new();
     out.records = raw
         .iter()
@@ -754,6 +839,10 @@ pub async fn read_rule(
         // 確かめられなければ読み取りごと失敗にする (前に読めた結果を残し、次の周回でやり直す)。
         // 確かめないまま「計上の取引が無い」にすると、間違った行が出る
         mark_booking_deals(client, &mut out.records, stats).await?;
+    }
+    if let Some(p) = &rule.rule.start_when_set {
+        // 読めなければ読み取りごと失敗にする (周回ごとに期限が変わって見えないように、前に読めた結果を残す)
+        mark_value_set_at(client, p, &mut out.records, &mut shared.set_at, stats).await?;
     }
     if rule.rule.live_listing.is_some() && !out.records.is_empty() {
         // 読めなくても失敗にしない (印を入れず、今の形のまま出す。D133)
@@ -841,6 +930,56 @@ async fn mark_notes_on_start_day(
         );
     }
     Ok(())
+}
+
+/// 取引の項目に今の値が入った日時を記録に入れる (`start_when_set`)。変更の履歴つきのまとめ読み 1 回 (50 件ごと)。
+/// 値が空の取引は読まない。履歴が返らなかった取引には入れない (始まりのまま数える)
+async fn mark_value_set_at(
+    client: &HubSpotClient,
+    property: &str,
+    records: &mut [FlowRecord],
+    read: &mut HashMap<(String, String), Option<String>>,
+    stats: &mut ReadStats,
+) -> Result<(), HubSpotError> {
+    let key = |id: &str| (property.to_string(), id.to_string());
+    let ids: Vec<String> = (records.iter())
+        .filter(|r| r.prop(property).is_some() && !read.contains_key(&key(&r.id)))
+        .map(|r| r.id.clone())
+        .collect();
+    if !ids.is_empty() {
+        stats.other_calls += ids.len().div_ceil(50) as u32;
+        let rows = client
+            .batch_read_with_history("deals", &ids, &[property], &[property])
+            .await?;
+        read.extend(ids.iter().map(|id| (key(id), None)));
+        for v in &rows {
+            read.insert(key(&text(v, "id")), value_set_at(v, property));
+        }
+    }
+    for r in records.iter_mut() {
+        if let Some(Some(t)) = read.get(&key(&r.id)) {
+            r.props
+                .insert(super::detect::VALUE_SET_AT.into(), t.clone());
+        }
+    }
+    Ok(())
+}
+
+/// 履歴 (新しい順) から、今の値が入った日時。同じ値の書き直しは、最初に入った時刻を使う
+fn value_set_at(row: &Value, property: &str) -> Option<String> {
+    let mut list: Vec<(chrono::DateTime<chrono::FixedOffset>, &str)> = row
+        .pointer(&format!("/propertiesWithHistory/{property}"))?
+        .as_array()?
+        .iter()
+        .filter_map(|h| {
+            let at = parse_hubspot_time(h["timestamp"].as_str()?)?;
+            Some((at, h["value"].as_str().unwrap_or("").trim()))
+        })
+        .collect();
+    list.sort_by_key(|x| std::cmp::Reverse(x.0));
+    let now = list.first()?.1;
+    let same = list.iter().take_while(|(_, v)| *v == now);
+    same.last().map(|(at, _)| at.to_rfc3339())
 }
 
 /// 取引に関連する取引に、計上のパイプラインの取引があるかを記録に入れる ([`Condition::NoBookingDeal`])。
@@ -1203,7 +1342,13 @@ pub async fn company_deals(
     let mut read: HashMap<String, CompanyDeal> = HashMap::new();
     if !others.is_empty() {
         stats.other_calls += others.len().div_ceil(100) as u32;
-        let props = ["pipeline", "dealstage", "createdate", CONTRACT_START];
+        let props = [
+            "pipeline",
+            "dealstage",
+            "createdate",
+            CONTRACT_START,
+            CONTRACT_END,
+        ];
         for r in client.batch_read("deals", &others, &props).await? {
             let get = |k: &str| {
                 r.properties
@@ -1221,6 +1366,7 @@ pub async fn company_deals(
                     .map(|t| t.timestamp_millis())
                     .unwrap_or(0),
                 contract_start: parse_hubspot_time(&get(CONTRACT_START)).map(|t| t.date_naive()),
+                contract_end: parse_hubspot_time(&get(CONTRACT_END)).map(|t| t.date_naive()),
             };
             read.insert(r.id, deal);
         }
@@ -1315,4 +1461,28 @@ pub async fn complete_listing_records(
         .filter(|d| linked.get(d).is_some_and(|l| !l.is_empty()))
         .filter(|d| missing(d).iter().all(|l| ended.contains(l)))
         .collect())
+}
+
+#[cfg(test)]
+mod value_set_tests {
+    use super::*;
+
+    #[test]
+    fn 今の値が最初に入った日時を読み_同じ値の書き直しでは動かない() {
+        let row = |h: Value| json!({"id": "1", "propertiesWithHistory": {"consultant": h}});
+        let h = |v: &str, t: &str| json!({"value": v, "timestamp": t});
+        let at = |list: Value| value_set_at(&row(list), "consultant");
+        let day = |d: &str| parse_hubspot_time(d).map(|t| t.to_rfc3339());
+        assert_eq!(
+            at(json!([
+                h("201", "2026-12-18T01:00:00Z"),
+                h("201", "2026-12-16T01:00:00Z"),
+                h("", "2026-12-15T01:00:00Z"),
+                h("201", "2026-12-01T01:00:00Z"),
+            ])),
+            day("2026-12-16T01:00:00Z")
+        );
+        assert_eq!(at(json!([])), None);
+        assert_eq!(value_set_at(&json!({"id": "1"}), "consultant"), None);
+    }
 }

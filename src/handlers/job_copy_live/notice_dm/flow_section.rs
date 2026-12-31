@@ -714,6 +714,23 @@ fn renewal_rows(tasks: &[FlowTask], role: Role, email: &str) -> HashSet<String> 
         .collect()
 }
 
+/// 今週の見直しの 1 行。担当から省くのは、今の一覧に自分の行がある満了と、この欄に名前を出した応募の減りだけ。
+/// 済みにしただけの満了は省かない (材料をそろえる行を済みにしても、継続はまだ決まっていない)。
+fn weekly_line_for(
+    weekly: Option<&Flagged>,
+    who: &Audience,
+    tasks: &[FlowTask],
+    email: &str,
+    quiet: &HashSet<String>,
+) -> Option<String> {
+    let renewal = renewal_rows(tasks, who.role, email);
+    weekly_line(weekly, who, |deal, topic| match topic {
+        Topic::Expiry => renewal.contains(deal),
+        Topic::ApplicationsDrop => quiet.contains(deal),
+        _ => false,
+    })
+}
+
 /// 欄を作って返す。欄を出さないときは `None`。
 /// `weekly` は今週の見直しの件数 (週の最初の営業日だけ `Some`。中が `None` なら読めなかった)。
 /// `in_mtg` は、同じ 1 通の「今日の MTG」の欄に出るもの。
@@ -763,17 +780,13 @@ pub(super) fn read(
     };
     let (mut lines, quiet) = lines_and_quiet(&input);
     if let Some(weekly) = weekly {
-        let renewal = renewal_rows(&response.tasks, who.role, email);
-        lines.extend(weekly_line(weekly.as_ref(), who, |deal, topic| {
-            match topic {
-                // 済みにした満了も、また知らせない
-                Topic::Expiry => {
-                    renewal.contains(deal) || RENEWAL.iter().any(|j| flow.is_done_for(j, deal))
-                }
-                Topic::ApplicationsDrop => quiet.contains(deal),
-                _ => false,
-            }
-        }));
+        lines.extend(weekly_line_for(
+            weekly.as_ref(),
+            who,
+            &response.tasks,
+            email,
+            &quiet,
+        ));
     }
     Some(Section {
         read: section(lines, about(&input)),
@@ -1535,15 +1548,39 @@ mod tests {
         assert_eq!(weekly_line(Some(&weekly), &me, |_, _| true), None);
     }
 
-    /// 済みにした満了の行は、番号の頭 (決まりと取引) で見分ける。
+    /// J23 を済みにしただけの満了は、担当の今週の見直しに残す (J24 の行が一覧に無ければ、ほかのどこにも出ないため)。
     #[test]
-    fn a_done_row_is_found_by_rule_and_deal() {
+    fn an_expiry_with_only_a_done_mark_stays_in_the_weekly_line() {
         let flow = FlowState::new(true);
+        let mut t = task(
+            "J23",
+            "満了 90 日前の継続の情報",
+            "架空の会社",
+            "2026-12-28",
+            2,
+            Some(ME),
+            AssigneeSource::DealField,
+        );
+        (t.key, t.object_id) = ("J23:11:1796000000".into(), "11".into());
+        flow.set_tasks_for_test(vec![t]);
+        let weekly = Flagged {
+            deals: [("11".to_string(), [Topic::Expiry].into())].into(),
+            missing: vec![],
+        };
+        let me = Audience {
+            role: Role::Cs,
+            only: Some(["11".to_string()].into()),
+        };
+        let line = || {
+            let tasks = flow
+                .response(Utc::now().with_timezone(&jst()), |_| true)
+                .tasks;
+            weekly_line_for(Some(&weekly), &me, &tasks, ME, &HashSet::new())
+        };
+        assert_eq!(line(), None, "自分の行がある間は省く");
         flow.mark_done_local("J23:11:1796000000");
-        assert!(flow.is_done_for("J23", "11"));
-        assert!(!flow.is_done_for("J23", "1"));
-        assert!(!flow.is_done_for("J2", "11"));
-        assert!(!flow.is_done_for("J24", "11"));
+        let shown = line().expect("済みにした後は残す");
+        assert!(shown.contains("理由のある案件 1 件（満了 1）　"), "{shown}");
     }
 
     /// `n` 件。担当は `email`、期限は 12/22 (6 日超過) か今日。
