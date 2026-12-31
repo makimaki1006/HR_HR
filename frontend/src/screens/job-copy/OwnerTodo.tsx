@@ -13,13 +13,14 @@ import { publishOwnerNames } from './ownerNames';
 import { CardOpenCue, CloseListButton, CountChip, GoLink } from './Pressable';
 import { jobsHref } from './ConsultantRisk';
 import { ContractCountMark } from './ContractCountMark';
+import { useConsultingTester, useNavAdmin } from '../../shell/consultingTester';
 
 export interface TodoRow { id: string; name: string | null; company_id: string | null; company: string | null; stage: string | null; content: string | null; due: string; consultant: string | null; actionyotei?: string | null; actionnaiyou?: string | null; reasons?: TodoReason[]; /** 初回契約（売上回数が 1。案件一覧・案件の詳細と同じ判定） */ first_contract?: boolean; /** 契約の回数（売上回数）と再契約か（契約種別） */ contract_count?: number | null; recontract?: boolean }
 export type ActionBucket = 'overdue' | 'today' | 'week' | 'later';
 export interface WorkReady { status: 'ready'; hubspot_portal_id?: string; sheet_as_of?: string | null; todos_status?: 'preparing' | 'failed'; refreshing?: boolean; facts_built_at?: string | null; facts_stale?: boolean; owner: string; owner_field: string; notice: string | null; owners: { id: string; name: string; archived: boolean }[]; actions: Record<ActionBucket, TodoRow[]>; expirations: TodoRow[]; signals?: TodoRow[]; refresh_failed: boolean }
 export type Work = WorkReady | { status: 'preparing' | 'failed' };
 /** URL にある担当選択だけを API へ渡す。画面内の移動・戻るでも維持する。 */
-/** やることの「求人一覧」の行き先。担当・カードのクエリを保ち、案件は外して会社だけを指す。 */
+/** 次のアクションの予定の「求人一覧」の行き先。担当・カードのクエリを保ち、案件は外して会社だけを指す。 */
 function companyHref(search: string, company: string) {
   const q = new URLSearchParams(search);
   for (const k of ['view', 'risk_deal', 'deal', 'listing', 'job', 'from']) q.delete(k);
@@ -131,10 +132,10 @@ export function OwnerScopeBanner({ work }: { work: OwnerWork }) {
     <button type="button" className="jc-button" onClick={() => { changeOwner('me'); }}>自分の担当分に戻す</button></p>;
 }
 export const signalCards = [
-  ['expiration', '満了間近', '今日から60日後まで'],
-  ['expired', '満了後も稼働', '満了日が今日より前で、終了していないステージ（ステージはHubSpotで直す）'],
+  ['expiration', '満了 60 日以内', '今日から60日後まで'],
+  ['expired', '満了日を過ぎた契約', '満了日が今日より前で、終了していないステージ（ステージはHubSpotで直す）'],
   ['contact', '接触が空いている', '最後の接触から31日以上（MTGか60秒を超える電話。メールは数えない）'],
-  ['stalled', '応募が止まっている', '掲載中の求人があり、直近14日の応募が0件'],
+  ['stalled', '14 日応募なし', '掲載中の求人があり、直近14日の応募が0件'],
   ['first_contract', '初回の応募が少ない', '開始30日で5件未満、または60日で10件未満'],
   ['nps', '満足度が低い', '定期の満足度が4以下'],
   ['target', '採用目標の半分未満', '開始30日を過ぎ、採用目標の半分未満'],
@@ -161,10 +162,16 @@ export function cardToneClass(count: number, tone: 'urgent' | 'warn' | 'plain'):
   if (count === 0) return 'jh-zero';
   return tone === 'urgent' ? 'jh-alert' : tone === 'warn' ? 'jh-warn' : 'jh-plain';
 }
+/** 工程ごとの仕事を並べる「やること」（ナビの画面）への道。開ける人（テスターと管理者）にだけ出す。 */
+function FlowLink() {
+  const tester = useConsultingTester();
+  const admin = useNavAdmin();
+  return tester || admin ? <p className="jh-note">工程ごとの仕事と期限は、別の画面「やること」にあります。 <a href="/app/flow">やることを開く</a></p> : null;
+}
 export function OwnerTodo({ work, onOpenCompany, onOpenDeal, onSaved, onShowList }: { onShowList?: (() => void) | undefined; onSaved?: (() => void) | undefined; work: WorkReady; onOpenCompany: (company: { id: string; name: string }) => void; onOpenDeal: (deal: ChangedDeal) => void }) {
   const query = new URLSearchParams(useJobCopySearch());
   const reveal = useRevealOnMount();
-  if (work.todos_status) return <section className="jh-todo" aria-labelledby="jh-todo-title"><h2 id="jh-todo-title">やること</h2><ReportFreshness builtAt={work.facts_built_at} stale={work.facts_stale} refreshing={work.refreshing} /><p role={work.todos_status === 'failed' ? 'alert' : 'status'}>{work.todos_status === 'failed' ? 'やることを読み込めませんでした。再読み込みしてください。' : 'やることを集計しています…'}</p></section>;
+  if (work.todos_status) return <section className="jh-todo" aria-labelledby="jh-todo-title"><h2 id="jh-todo-title">次のアクションの予定</h2><FlowLink /><ReportFreshness builtAt={work.facts_built_at} stale={work.facts_stale} refreshing={work.refreshing} /><p role={work.todos_status === 'failed' ? 'alert' : 'status'}>{work.todos_status === 'failed' ? '次のアクションの予定を読み込めませんでした。再読み込みしてください。' : '次のアクションの予定を集計しています…'}</p></section>;
   const open = query.get('card');
   const groups = [...signalCards.map(([key, label, rule]) => ({ key, label, rule, tone: 'warn' as const, items: (work.signals ?? []).filter(row => row.reasons?.some(r => r.kind === key)) })), ...planCards.map(([key, label, rule, tone]) => ({ key, label, rule, tone, items: work.actions[key] })), { key: 'later', label: 'それ以降の予定', rule: '8日後以降の予定', tone: 'plain' as const, items: work.actions.later }];
   const selected = groups.find(group => `todo_${group.key}` === open);
@@ -189,7 +196,7 @@ export function OwnerTodo({ work, onOpenCompany, onOpenDeal, onSaved, onShowList
       {items.length ? <><p className="jh-note">{start + 1}〜{start + items.length}件 ／ 全{selected.items.length}件</p><div className="jh-scroll"><table className="jh-todo-table"><thead><tr><th scope="col">案件・会社</th><th scope="col">ステージ</th><th scope="col">タグ</th><th scope="col">次の予定</th><th scope="col">コンサル担当</th><th scope="col">次の予定を入れる</th></tr></thead><tbody>{items.map(row => <tr key={row.id}><th scope="row" className="jh-todo-deal">{/^\d+$/.test(work.hubspot_portal_id ?? '') ? <a className="jc-go jh-todo-name" href={`https://app.hubspot.com/contacts/${work.hubspot_portal_id ?? ''}/record/0-3/${row.id}`} target="_blank" rel="noreferrer" aria-label={`${row.name ?? '案件名なし'}（HubSpotで開く）`}>{row.name ?? '案件名なし'}<span aria-hidden="true"> ↗</span></a> : <span className="jh-todo-name">{row.name ?? '案件名なし'}</span>}<ContractCountMark count={row.contract_count} recontract={row.recontract} /><small className="jh-todo-company">{row.company ?? '会社名なし'}</small><span className="jh-todo-links"><a className="jc-go" href={jobsHref(query.toString(), row.id)} onClick={e => { if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return; e.preventDefault(); onOpenDeal(row); }}>案件詳細</a>{row.company_id && <a className="jc-go" href={companyHref(query.toString(), row.company_id)} onClick={e => { if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return; e.preventDefault(); onOpenCompany({ id: row.company_id ?? '', name: row.company ?? '会社名なし' }); }}>求人一覧</a>}</span></th><td>{row.stage ?? 'ステージ不明'}</td><td><ReasonChips reasons={row.reasons ?? []} /></td><td><time>{formatDateJst(row.actionyotei ?? (selected.key === 'expiration' || signalCards.some(c => c[0] === selected.key) ? null : row.due), '予定なし')}</time><OverdueBadge due={row.actionyotei ?? (selected.key === 'expiration' || signalCards.some(c => c[0] === selected.key) ? null : row.due)} /><br />{row.content ?? '内容未登録'}</td><td>{row.consultant ?? '担当未登録'}</td><td><NextTodoButton compact dealId={row.id} hasPlan={!!row.actionyotei || planCards.some(c => c[0] === selected.key) || selected.key === 'later'} onSaved={onSaved} /></td></tr>)}</tbody></table></div></> : <p className="jh-note">該当する案件はありません。</p>}
       {pages > 1 && <nav className="jh-todo-pages" aria-label={`${selected.label}のページ`}><button type="button" className="jc-button" disabled={page === 1} onClick={() => { changePage(page - 1); }}>前の20件</button><span>{page} / {pages}ページ</span><button type="button" className="jc-button" disabled={page === pages} onClick={() => { changePage(page + 1); }}>次の20件</button></nav>}
     </section>;
-  return <section className="jh-todo" aria-labelledby="jh-todo-title"><h2 id="jh-todo-title">やること</h2><ReportFreshness builtAt={work.facts_built_at} stale={work.facts_stale} refreshing={work.refreshing} />
+  return <section className="jh-todo" aria-labelledby="jh-todo-title"><h2 id="jh-todo-title">次のアクションの予定</h2><FlowLink /><ReportFreshness builtAt={work.facts_built_at} stale={work.facts_stale} refreshing={work.refreshing} />
     {work.refresh_failed && <p role="status">最新の情報を読み込めなかったため、前回取得した情報を表示しています。</p>}
     <div><div className="jh-section-head"><h3>予定 <small>担当者が入れた次の予定</small></h3></div><div className="jh-cards jh-todo-cards">{planGroups.map(group => card(group))}</div>
       <CountLine label="ほかの予定" items={[{ key: 'later', label: 'それ以降の予定', count: work.actions.later.length, pressedKey: 'todo_later' }]} openKey={open} onToggle={toggle} />

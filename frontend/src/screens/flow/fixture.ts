@@ -111,7 +111,7 @@ export function buildFixtureResponse(today: string = todayJst()): FlowTasksRespo
     carried_count: null,
     can_mark_done: false,
     hubspot_url: "https://app.hubspot.com/contacts/0/record/0-421/900006",
-    app_url: "/app/crm?view=applicant",
+    app_url: "/app/crm?crmMode=applicants&applicant=900006",
   };
 
   const tasks: FlowTask[] = [

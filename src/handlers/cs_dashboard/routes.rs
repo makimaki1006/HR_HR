@@ -3300,7 +3300,7 @@ pub(super) struct ActView {
 pub(super) const ACT_VIEWS: [ActView; 7] = [
     ActView {
         key: "top",
-        label: "最優先（満了が近く、接触も空いている）",
+        label: "最優先（満了まで60日以内で、接触も空いている）",
         rule: "注意「満了まで60日以内」と、接触の注意（「接触の記録が無い」か「接触が30日を超えて空いている」）の\
 両方がつき、金額が50万円以上の案件",
         old: Some("成果とリスクの「最優先（2軸とも赤）」"),
@@ -3338,7 +3338,7 @@ pub(super) const ACT_VIEWS: [ActView; 7] = [
     // 件数は元の画面と同じ（滞留は stage_stay.rs の定義そのまま。NPS は名札「満足度が4以下」と同じ集合）
     ActView {
         key: "stay_esc",
-        label: "満了後も稼働中",
+        label: "満了日を過ぎた契約",
         rule: "満了日を過ぎたのに、まだ稼働中のステージにいる案件。滞留日数が45日未満でも入れます",
         old: None,
     },
@@ -3346,7 +3346,7 @@ pub(super) const ACT_VIEWS: [ActView; 7] = [
         key: "stay_long",
         label: "同じステージに45日超",
         rule: "同じ稼働中のステージに45日を超えて止まっている案件（45日ちょうどは含めません）。\
-入った日は、いまのステージに変わった最後の日（日本時間）です。満了後も稼働中の案件は「満了後も稼働中」に入れ、こちらには入れません",
+入った日は、いまのステージに変わった最後の日（日本時間）です。満了日を過ぎた契約は「満了日を過ぎた契約」に入れ、こちらには入れません",
         old: None,
     },
     ActView {
@@ -3365,7 +3365,7 @@ pub(super) struct ActFacts<'a> {
     pub days_since_contact: Option<i64>,
     pub band: super::MtgBand,
     pub mtg_risk: Option<&'a str>,
-    /// 「滞留した案件」画面の滞留（満了後も稼働中は含めない）／満了後も稼働中
+    /// 「滞留した案件」画面の滞留（満了日を過ぎた契約は含めない）／満了日を過ぎた契約
     pub stay_long: bool,
     pub stay_esc: bool,
 }

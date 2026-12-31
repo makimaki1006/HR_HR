@@ -72,6 +72,6 @@ meeting_on?: string, can_mark_done: boolean,
  */
 hubspot_url: string, 
 /**
- * 案件管理・CRM の該当ページ
+ * 行の仕事をする画面 (案件管理・CRM の取引か一覧)。無ければ「やること」でその行を開いた形 (`links::app_url`)
  */
 app_url: string | null, };

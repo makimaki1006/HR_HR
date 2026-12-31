@@ -14,7 +14,7 @@ const route = (patch: Partial<TalkRoute> = {}): TalkRoute => ({ view: 'talk', fr
 describe('トークの振り返り: 人ごとの表', () => {
   it('アポ率は小数2桁、印のセルだけ目立たせる', () => {
     const { unmount } = render(<TalkSummaryTable data={summary} onOpen={() => undefined} />);
-    // 数字のタブ: 名前・チーム・発信数・架電数・アポ・アポ率・接触数・接触率・日程切り本数・日程切り率・1接触あたり
+    // 数字のタブ: 名前・チーム・発信数・架電数・アポ・アポ率・担当者と話せた電話・担当者と話せた割合・日程切り本数・日程切り率・話せた電話1本あたり
     const jiro = Array.from(rowOf('サンプル 二郎').querySelectorAll('td'));
     expect(jiro).toHaveLength(11);
     expect(jiro[3]?.textContent).toBe('310');
@@ -168,8 +168,8 @@ describe('トークの振り返り: 人ごとの表', () => {
     render(<TalkSummaryTable data={summary} onOpen={() => undefined} />);
     const heads = screen.getAllByRole('columnheader').map(h => h.textContent);
     const at = heads.findIndex(t => t.startsWith('アポ率'));
-    expect(heads.slice(at + 1, at + 6)).toEqual(['接触数', '接触率', '日程切り本数', '日程切り率', '1接触あたりの日程切り回数']);
-    // 数字のタブは 1接触あたりで終わる (判定数・9 項目はトークのタブ)
+    expect(heads.slice(at + 1, at + 6)).toEqual(['担当者と話せた電話', '担当者と話せた割合', '日程切り本数', '日程切り率', '話せた電話1本あたりの日程切り回数']);
+    // 数字のタブは 話せた電話1本あたりで終わる (判定数・9 項目はトークのタブ)
     expect(heads).toHaveLength(at + 6);
     // 二郎: 発信 713 本、接触 190 (26.6%)、日程切り 90 本 (12.6%)、合計 120 回 ÷ 接触 190 = 0.6、判定待ちなし
     const jiro = Array.from(rowOf('サンプル 二郎').querySelectorAll('td')).map(td => td.textContent);
@@ -183,31 +183,31 @@ describe('トークの振り返り: 人ごとの表', () => {
     expect(last.slice(6, 11)).toEqual(['480接触の判定待ち 6 本', '27.1%', '205', '11.6%', '0.6']);
     // 説明の1行
     const rule = screen.getByTestId('talk-contact-rule').textContent;
-    expect(rule).toContain('接触率 ＝ 接触数 ÷ 発信数');
+    expect(rule).toContain('担当者と話せた割合 ＝ 担当者と話せた電話 ÷ 発信数');
     expect(rule).toContain('日程切り率 ＝ 日程切り本数 ÷ 発信数');
-    expect(rule).toContain('接触した電話で日時を出した回数の合計 ÷ 接触数');
-    expect(rule).toContain('接触率・日程切り率の分母からも外します');
+    expect(rule).toContain('担当者と話せた電話で日時を出した回数の合計 ÷ 担当者と話せた電話');
+    expect(rule).toContain('担当者と話せた割合・日程切り率の分母からも外します');
   });
 
   it('接触・日程切りの見出しで並べ替え、値の無い人は向きによらず最後に置く', () => {
     const names = () => within(screen.getByTestId('talk-table')).getAllByTestId('talk-row').map(r => r.querySelector('td')?.textContent);
     const { unmount } = render(<TalkSummaryTable data={summary} onOpen={() => undefined} />);
-    fireEvent.click(screen.getByRole('button', { name: /^接触率/ }));
+    fireEvent.click(screen.getByRole('button', { name: /^担当者と話せた割合/ }));
     expect(names()).toEqual(['架空 花子', 'ダミー 三郎', 'サンプル 二郎', '架空 四郎']);
-    fireEvent.click(screen.getByRole('button', { name: /^接触率/ }));
-    expect(screen.getByRole('columnheader', { name: /接触率/ }).getAttribute('aria-sort')).toBe('ascending');
+    fireEvent.click(screen.getByRole('button', { name: /^担当者と話せた割合/ }));
+    expect(screen.getByRole('columnheader', { name: /担当者と話せた割合/ }).getAttribute('aria-sort')).toBe('ascending');
     expect(names()).toEqual(['架空 四郎', 'サンプル 二郎', 'ダミー 三郎', '架空 花子']);
     fireEvent.click(screen.getByRole('button', { name: /^日程切り本数/ }));
     expect(names()).toEqual(['サンプル 二郎', '架空 花子', 'ダミー 三郎', '架空 四郎']);
-    fireEvent.click(screen.getByRole('button', { name: /^1接触あたりの日程切り回数/ }));
+    fireEvent.click(screen.getByRole('button', { name: /^話せた電話1本あたりの日程切り回数/ }));
     expect(names()).toEqual(['ダミー 三郎', '架空 花子', 'サンプル 二郎', '架空 四郎']);
     unmount();
     // 読めなかった人 (null) は降順でも昇順でも最後
     const gap = { ...summary, people: summary.people.map(p => (p.name === '架空 花子' ? { ...p, contacts: null, contact_rate_pct: null, contact_pending: 0 } : p)) };
     render(<TalkSummaryTable data={gap} onOpen={() => undefined} />);
-    fireEvent.click(screen.getByRole('button', { name: /^接触数/ }));
+    fireEvent.click(screen.getByRole('button', { name: /^担当者と話せた電話/ }));
     expect(names()).toEqual(['サンプル 二郎', 'ダミー 三郎', '架空 四郎', '架空 花子']);
-    fireEvent.click(screen.getByRole('button', { name: /^接触数/ }));
+    fireEvent.click(screen.getByRole('button', { name: /^担当者と話せた電話/ }));
     expect(names()).toEqual(['架空 四郎', 'ダミー 三郎', 'サンプル 二郎', '架空 花子']);
     expect(Array.from(rowOf('架空 花子').querySelectorAll('td')).slice(6, 8).map(td => td.textContent)).toEqual(['—', '-']);
   });

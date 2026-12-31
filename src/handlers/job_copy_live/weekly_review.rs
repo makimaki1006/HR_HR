@@ -664,29 +664,6 @@ pub(super) fn few_of(response: &ProactiveResponse) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// テスターか管理者だけを通す（案件管理と同じ認可を通したあとに呼ぶ）。
-async fn require_tester_or_admin(state: &AppState, session: &Session) -> Result<(), ReadError> {
-    if crate::auth::consulting_testers::require(session, state)
-        .await
-        .is_ok()
-    {
-        return Ok(());
-    }
-    let email: String = session
-        .get(SESSION_USER_KEY)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    if crate::handlers::nav::is_admin(&state.config, &email) {
-        return Ok(());
-    }
-    Err(ReadError(
-        crate::auth::consulting_testers::NotTester::STATUS,
-        crate::auth::consulting_testers::NotTester::CODE,
-    ))
-}
-
 pub(super) fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/job-copy/weekly-review", get(read))

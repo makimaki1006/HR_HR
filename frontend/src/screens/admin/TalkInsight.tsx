@@ -232,7 +232,7 @@ function InsightBody({ target, vsMembers, from, to, days, calls, show = 'all', p
 /** 比べる相手より低いところ (割合の差が大きい順に 3 つ) */
 function WeakPoints({ target, me, vs, period }: { target: InsightTarget; me: TalkPersonRow; vs: TalkPersonRow; period: TalkSummaryResponse }) {
   const rows: { label: string; a: number | null; b: number | null; n: number }[] = [
-    { label: '接触率', a: me.contact_rate_pct, b: vs.contact_rate_pct, n: me.outbound ?? 0 },
+    { label: '担当者と話せた割合', a: me.contact_rate_pct, b: vs.contact_rate_pct, n: me.outbound ?? 0 },
     { label: '日程切り率', a: me.date_proposal_rate_pct, b: vs.date_proposal_rate_pct, n: me.outbound ?? 0 },
     ...period.checks.filter(c => !isHearing(c)).map(c => {
       const mi = me.items.find(i => i.id === c.id);
@@ -268,7 +268,7 @@ function GroupKpis({ target, me, vs, n, vsN, peers }: { target: InsightTarget; m
   return (
     <div className="w8-kpis talk-viz-kpis">
       <Kpi title={one ? `発信数（${target.vsLabel ?? ''}は1人平均）` : '発信数（1人平均）'} me={one ? me.outbound : perHead(me.outbound, n)} team={vs === null ? null : perHead(vs.outbound, vsN)} teamLabel={target.vsLabel} unit="本" others={others(r => r.outbound)} />
-      <Kpi title="接触率（接触 ÷ 発信）" me={me.contact_rate_pct} team={vs?.contact_rate_pct ?? null} teamLabel={target.vsLabel} unit="%" others={others(r => r.contact_rate_pct)} />
+      <Kpi title="担当者と話せた割合（発信のうち）" me={me.contact_rate_pct} team={vs?.contact_rate_pct ?? null} teamLabel={target.vsLabel} unit="%" others={others(r => r.contact_rate_pct)} />
       <Kpi title="日程切り率（日程を出した ÷ 発信）" me={me.date_proposal_rate_pct} team={vs?.date_proposal_rate_pct ?? null} teamLabel={target.vsLabel} unit="%" others={others(r => r.date_proposal_rate_pct)} />
       <Kpi title={`アポ率（アポ ${String(me.appointments)} 件 ÷ 架電）`} me={me.appointment_rate_pct} team={vs?.appointment_rate_pct ?? null} teamLabel={target.vsLabel} unit="%" digits={2} others={others(r => r.appointment_rate_pct)} />
     </div>
@@ -312,7 +312,7 @@ function legendBelow(n: number, perRow = 4): { legend: object; bottom: number } 
 function DailyRates({ target, days, daily, vsMembers, peers }: { target: InsightTarget; days: string[]; daily: (TalkSummaryResponse | null)[]; vsMembers: string[]; peers: Peer[] }) {
   const [metric, setMetric] = useState<'contact' | 'date'>('contact');
   const get = (r: TalkPersonRow | null) => round1(r === null ? null : metric === 'contact' ? r.contact_rate_pct : r.date_proposal_rate_pct);
-  const mLabel = metric === 'contact' ? '接触率' : '日程切り率';
+  const mLabel = metric === 'contact' ? '担当者と話せた割合' : '日程切り率';
   const rows = days.map((d, i) => { const s = daily[i] ?? null; return { d, p: subjectRow(s, target), t: s === null || target.vsLabel === null ? null : target.vs(s) }; });
   const below = rows.filter(r => get(r.p) !== null && get(r.t) !== null && (get(r.p) ?? 0) < (get(r.t) ?? 0)).length;
   const shown = rows.filter(r => get(r.p) !== null).length;
@@ -351,9 +351,9 @@ function DailyRates({ target, days, daily, vsMembers, peers }: { target: Insight
     series,
   };
   return (
-    <Section title={vsL === null ? '日ごとの接触率・日程切り率' : `日ごとの接触率・日程切り率（${vsL}と比べて）`} says={shown === 0 ? '発信した日がありません。' : vsL === null ? `発信した日は ${String(shown)} 日。` : `発信した ${String(shown)} 日のうち、${mLabel}が${vsL}より低かった日は ${String(below)} 日。線が${mLabel}、棒がアポ（右の目盛り）。`}>
+    <Section title={vsL === null ? '日ごとの担当者と話せた割合・日程切り率' : `日ごとの担当者と話せた割合・日程切り率（${vsL}と比べて）`} says={shown === 0 ? '発信した日がありません。' : vsL === null ? `発信した日は ${String(shown)} 日。` : `発信した ${String(shown)} 日のうち、${mLabel}が${vsL}より低かった日は ${String(below)} 日。線が${mLabel}、棒がアポ（右の目盛り）。`}>
       <div className="talk-tabs talk-metric-switch" role="tablist" aria-label="線の指標">
-        <button type="button" role="tab" aria-selected={metric === 'contact'} className={metric === 'contact' ? 'talk-tab is-active' : 'talk-tab'} onClick={() => { setMetric('contact'); }}>接触率</button>
+        <button type="button" role="tab" aria-selected={metric === 'contact'} className={metric === 'contact' ? 'talk-tab is-active' : 'talk-tab'} onClick={() => { setMetric('contact'); }}>担当者と話せた割合</button>
         <button type="button" role="tab" aria-selected={metric === 'date'} className={metric === 'date' ? 'talk-tab is-active' : 'talk-tab'} onClick={() => { setMetric('date'); }}>日程切り率</button>
       </div>
       <EChart testId="talk-viz-daily-rates" option={option} height={300 + lb.bottom - 24} />
@@ -511,7 +511,7 @@ function Duration({ calls }: { calls: TalkCallsResponse }) {
 
 export function TalkTeamScatter({ data, onOpen }: { data: TalkSummaryResponse; onOpen: (ownerId: string) => void }) {
   // アポを数えている途中はアポ率が低く出るので描かない (数え終わると集計の読み直しで出る)
-  if (data.counting_days.length > 0) return <p className="w8-subtle" data-testid="talk-scatter-counting">接触率とアポ率の散らばりは、アポを数え終わってから出します。</p>;
+  if (data.counting_days.length > 0) return <p className="w8-subtle" data-testid="talk-scatter-counting">担当者と話せた割合とアポ率の散らばりは、アポを数え終わってから出します。</p>;
   const people = data.people.filter(p => p.owner_id !== null && (p.outbound ?? 0) >= 50 && p.contact_rate_pct !== null && p.appointment_rate_pct !== null);
   if (people.length < 3) return null;
   const teams = [...new Set(people.map(p => p.team ?? 'チームなし'))];
@@ -521,11 +521,11 @@ export function TalkTeamScatter({ data, onOpen }: { data: TalkSummaryResponse; o
   const option = {
     tooltip: {
       trigger: 'item' as const, backgroundColor: '#0f172a', borderColor: '#475569', textStyle: { color: '#e2e8f0' },
-      formatter: (p: { data: { name: string; value: number[] } }) => `${p.data.name}<br/>接触率 ${String(p.data.value[0]?.toFixed(1))}%<br/>アポ率 ${String(p.data.value[1]?.toFixed(2))}%<br/>発信 ${String(p.data.value[2])} 本`,
+      formatter: (p: { data: { name: string; value: number[] } }) => `${p.data.name}<br/>担当者と話せた割合 ${String(p.data.value[0]?.toFixed(1))}%<br/>アポ率 ${String(p.data.value[1]?.toFixed(2))}%<br/>発信 ${String(p.data.value[2])} 本`,
     },
     legend: LEGEND,
     grid: { left: 50, right: 24, top: 56, bottom: 40 },
-    xAxis: { type: 'value', name: '接触率', nameLocation: 'middle', nameGap: 26, nameTextStyle: { color: C.sub }, ...AXIS, axisLabel: { ...AXIS.axisLabel, formatter: '{value}%' } },
+    xAxis: { type: 'value', name: '担当者と話せた割合', nameLocation: 'middle', nameGap: 26, nameTextStyle: { color: C.sub }, ...AXIS, axisLabel: { ...AXIS.axisLabel, formatter: '{value}%' } },
     yAxis: { type: 'value', name: 'アポ率', nameTextStyle: { color: C.sub }, ...AXIS, axisLabel: { ...AXIS.axisLabel, formatter: '{value}%' } },
     series: teams.map((tm, i) => ({
       name: tm,
@@ -536,7 +536,7 @@ export function TalkTeamScatter({ data, onOpen }: { data: TalkSummaryResponse; o
       markLine: i === 0 ? {
         silent: true, symbol: 'none', lineStyle: { color: C.team, type: 'dashed' }, label: { color: C.sub, formatter: '{b}', position: 'insideEndTop' },
         data: [
-          ...(t.contact_rate_pct === null ? [] : [{ name: '全体の接触率', xAxis: t.contact_rate_pct }]),
+          ...(t.contact_rate_pct === null ? [] : [{ name: '全体の担当者と話せた割合', xAxis: t.contact_rate_pct }]),
           ...(t.appointment_rate_pct === null ? [] : [{ name: '全体のアポ率', yAxis: t.appointment_rate_pct }]),
         ],
       } : undefined,
@@ -545,10 +545,10 @@ export function TalkTeamScatter({ data, onOpen }: { data: TalkSummaryResponse; o
   const highContactLowApo = people.filter(p => (p.contact_rate_pct ?? 0) >= (t.contact_rate_pct ?? 0) && (p.appointment_rate_pct ?? 0) < (t.appointment_rate_pct ?? 0)).length;
   return (
     <details className="talk-more talk-viz-team" open>
-      <summary>グラフで見る（接触率 × アポ率）</summary>
+      <summary>グラフで見る（担当者と話せた割合 × アポ率）</summary>
       <Section
-        title="接触率とアポ率の散らばり"
-        says={`発信 50 本以上の ${String(people.length)} 人。点が大きいほど発信が多い人。右下（接触率は全体以上なのにアポ率が全体未満）の人が ${String(highContactLowApo)} 人います。点を押すとその人の集計が開きます。`}
+        title="担当者と話せた割合とアポ率の散らばり"
+        says={`発信 50 本以上の ${String(people.length)} 人。点が大きいほど発信が多い人。右下（担当者と話せた割合は全体以上なのにアポ率が全体未満）の人が ${String(highContactLowApo)} 人います。点を押すとその人の集計が開きます。`}
       >
         <EChart
           testId="talk-viz-scatter"

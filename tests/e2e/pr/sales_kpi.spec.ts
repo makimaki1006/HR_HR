@@ -128,7 +128,7 @@ test.describe('営業KPI (React) /app/sales-kpi', () => {
 
     // いま手を打てること (件数は API の配列の長さと一致する)
     const act = new Map(await cards(page, 'cards2'));
-    expect(act.get('⑦ ステージが止まっている')).toBe(`${api.stale.length}件`);
+    expect(act.get('⑦ 商談日を過ぎてアポ日確定のまま')).toBe(`${api.stale.length}件`);
     expect(api.stale.length).toBe(k.stale);
     expect(act.get('③ 今週の商談')).toBe(`${api.week_deals.length}件`);
     expect(act.get('③ 来週の商談')).toBe(`${api.next_week_deals.length}件`);

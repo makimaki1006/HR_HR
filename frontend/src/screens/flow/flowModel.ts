@@ -3,6 +3,7 @@
 // 工程の順は「つなぎ目の番号」（J01〜J25 と J15b）から決める。番号ごとにどの工程へ入れるかは
 // 1-1 の決まりの表と同じ番号で割り当てた。表に無い番号（J26・J27 など）や、こちらが知らない
 // 番号は最後の「そのほか」に出す。行は落とさない。期限切れと今日の分は、工程によらず一番上にまとめる。
+import { withBack } from "../../shared/backToFlow";
 import type { FlowTask } from "../../generated/FlowTask";
 import type { FlowTasksResponse } from "../../generated/FlowTasksResponse";
 
@@ -244,17 +245,58 @@ export function hasMembers(task: FlowTask): boolean {
 
 const CRM_TOP = "/app/crm";
 
-/** 取引を画面で開く URL。決まりの表の URL が CRM の入口だけなら、その取引を開いた形にする。 */
-export function dealAppUrl(appUrl: string | null, dealId: string): string {
-  return appUrl === null || appUrl === CRM_TOP
-    ? `${CRM_TOP}?deal=${encodeURIComponent(dealId)}`
-    : appUrl;
+/** 取引 1 件を CRM で開く URL。 */
+export function dealAppUrl(dealId: string): string {
+  return `${CRM_TOP}?deal=${encodeURIComponent(dealId)}`;
 }
 
-/** 行の「開く」の行き先。取引が 1 件に決まる行は、その取引を開く。 */
-export function taskAppUrl(task: FlowTask): string | null {
-  const one = task.object_type === "deal" && /^\d{1,20}$/.test(task.object_id);
-  return one && task.app_url === CRM_TOP ? dealAppUrl(task.app_url, task.object_id) : task.app_url;
+/** 行の「開く」の 1 つ。label は行き先の画面の名前 */
+export interface TaskLink {
+  href: string;
+  label: string;
+}
+
+/** 行き先の画面の名前（同じ画面は、どの行からも同じ言葉にする）。 */
+function linkLabel(url: string): string {
+  const [path = "", query = ""] = url.split("?");
+  const q = new URLSearchParams(query);
+  if (path === "/app/job-copy") return "案件管理で開く";
+  if (path !== CRM_TOP) return "画面を開く";
+  if (q.get("list") === "winback") return "再契約の先の一覧を開く";
+  if (q.get("crmMode") === "applicants") return "CRM の応募で開く";
+  return q.has("deal") ? "CRM で開く" : "CRM の架電一覧で開く";
+}
+
+/**
+ * 行の「開く」の行き先。URL はサーバー（links.rs）が行の形から決める。朝の知らせも同じ URL を使う。
+ * 「やること」でこの行を開く URL は、この画面の中では要らないので出さない。
+ */
+export function taskLinks(task: FlowTask, isAdmin: boolean): TaskLink[] {
+  const links: TaskLink[] = [];
+  // 配る前のリストは、管理者ならリストの受け取りで配る案を作れる（画面を開けるのは管理者だけ）
+  if (task.junction === "J03" && isAdmin) {
+    links.push({ href: "/app/list-intake", label: "リストの受け取りを開く" });
+  }
+  if (task.app_url !== null && !/^\/app\/flow(?:\?|$)/.test(task.app_url)) {
+    links.push({ href: task.app_url, label: linkLabel(task.app_url) });
+  }
+  if (task.junction === "J21b") {
+    links.push({ href: "/app/job-copy?view=applicants", label: "応募の報告の一覧を開く" });
+  }
+  return links.map((link) => ({ ...link, href: withBack(link.href) }));
+}
+
+/**
+ * 件数だけの行から開く架電一覧が、行の件数と合わない理由。一覧を開く行でなければ null。
+ * 一覧には日数の条件が付かない。架電一覧の表に無いステージの取引は、開いても出ない（D176）。
+ */
+export function listNote(task: FlowTask): string | null {
+  if (!hasMembers(task) || !task.app_url?.startsWith(`${CRM_TOP}?`)) return null;
+  const more =
+    "この一覧には、まだ日数がたっていないなど、対象でない取引も入ります。対象の取引だけを見るときは「取引を並べる」を押してください。";
+  return task.junction === "J04" || task.junction === "J03"
+    ? `${more}リクロジエージェントの新しい「未済」は、対象に入っていても架電一覧には出ません。`
+    : more;
 }
 
 /** 担当 1 人（管理者の「全員」を人で絞る欄）。 */
