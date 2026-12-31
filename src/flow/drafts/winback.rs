@@ -107,6 +107,19 @@ pub(crate) fn blocked_reason(
         })
 }
 
+/// 付いている印が、「かけるな」ではないブロックの理由だけなら、その理由
+/// (別の拠点でまとめて話す・リストの重なり。D204)
+pub(crate) fn soft_block_reason(
+    props: &BTreeMap<String, Option<String>>,
+    no_call: &[NoCallStage],
+) -> Option<&'static str> {
+    let v = props.get("bpo_4")?.as_deref()?.trim();
+    let soft = ["本部一括", "リスト被り"].into_iter().find(|x| *x == v)?;
+    let mut rest = props.clone();
+    rest.remove("bpo_4");
+    blocked_reason(&rest, no_call).is_none().then_some(soft)
+}
+
 /// 担当者ブロックの疑いのステージにいるか
 pub(crate) fn is_suspect(r: &HubSpotRecord) -> bool {
     let (pipeline, stage) = (text_prop(r, "pipeline"), text_prop(r, "dealstage"));

@@ -157,9 +157,9 @@ pub async fn read(
         .await
         .map_err(failed)?
     };
-    // 「再契約の先」の決まりで外す決まり (J11・J25。D152) は、周回と同じ答えで外す。
+    // 「再契約の先」の決まりで外す決まり (J11・J25。D152) と、架電禁止の会社を外す決まり (D202) は、周回と同じ答えで外す。
     // 周回の答えを使い、答えの無い取引だけを確かめる (この人の分だけなので、全部を確かめる)
-    if one.rule.conditions.contains(&Condition::WinbackClear) {
+    if one.rule.checks_no_call() {
         let n = read.records.len();
         let wb = super::worker::apply_winback(
             client,
@@ -170,6 +170,7 @@ pub async fn read(
             now.date_naive(),
             &cal,
             &cfg.no_call_stages,
+            cfg.lookback_days,
             n,
             &mut stats,
         )
@@ -233,10 +234,15 @@ async fn search_orphans(
     let Some(property) = rule.rule.aggregate_owner_property().map(str::to_string) else {
         return Ok(FlowMembersResponse::default());
     };
+    // 退職した人の分も担当が空の分も、始まりの下限なしで (件数と同じ)
+    let since = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap_or_default();
+    let whole_days = (now.date_naive() - since).num_days().max(0) as u32;
     let mut parts: Vec<ResolvedRule> = Vec::new();
     for chunk in retired.chunks(100) {
         let mut one = rule.clone();
         one.rule.aggregate = None;
+        one.rule.lookback_days = Some(whole_days);
+        one.rule.rows_since = None;
         one.rule
             .conditions
             .retain(|c| !matches!(c, Condition::NotEmpty { property: p } if *p == property));
@@ -246,11 +252,10 @@ async fn search_orphans(
         });
         parts.push(one);
     }
-    // 担当が空の取引は、担当が付いたことが無いことがあるので作成日から、始まりの下限なしで (件数と同じ)
+    // 担当が空の取引は、担当が付いたことが無いことがあるので作成日から
     if let Some(mut one) = per_deal(rule, NO_OWNER) {
         one.rule.start_property = Some(rule.rule.object.created_property().to_string());
-        let since = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap_or_default();
-        one.rule.lookback_days = Some((now.date_naive() - since).num_days().max(0) as u32);
+        one.rule.lookback_days = Some(whole_days);
         one.rule.rows_since = None;
         parts.push(one);
     }
@@ -391,7 +396,7 @@ mod tests {
         let (d, y) = cfg.holiday_set();
         let cal = BusinessCalendar::new(d, y);
         let today = NaiveDate::from_ymd_opt(2027, 1, 6).unwrap();
-        for id in ["J04", "J11", "J08c", "J08d", "J09b"] {
+        for id in ["J04", "J11", "J08c", "J08e", "J08d", "J09b", "J14c"] {
             let rule = rules.iter().find(|r| r.rule.id == id).unwrap();
             let one = per_deal(rule, "101").unwrap();
             assert!(one.rule.aggregate.is_none());

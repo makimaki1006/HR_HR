@@ -9,9 +9,9 @@
 //!
 //! | 債権のステージ | 出す行 |
 //! |---|---|
-//! | 未入金 | すぐに、業務管理部と CS へ 1 件ずつ (J16e) |
+//! | 未入金 | 業務管理部にはすぐ、CS には 3 営業日後から、1 件ずつ (J16e)。月末にまとめて入り、すぐ着金済みへ移るものも多いため (D206) |
 //! | 着金待ち・口振着金待ちのまま期日を過ぎた | 3 営業日後から、業務管理部へ件数で 1 行 (J16f)。まだ未入金と決まっていないので CS には出さない |
-//! | 請求の前のまま期日を過ぎた・期日が空 | 経理の「入金の確かめと未入金」(J16d) の下書き |
+//! | 請求の前のまま期日を過ぎた・期日が空 | 経理の「入金の確かめと未入金」(J16d) の下書き (請求の前で期日が空の分は件数だけ) |
 //! | 着金済み・回収不能・返金・キャンセル・請求無し | 出さない |
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -40,6 +40,8 @@ const MAX_PAGES: usize = 10;
 const READ_EVERY: chrono::Duration = chrono::Duration::minutes(60);
 /// 読めないとき、前に読めた分を出し続ける時間 (仮)。過ぎたら、シートと人の印の行に戻す
 const KEEP: chrono::Duration = chrono::Duration::hours(24);
+/// 「未入金」に入ってから、CS に知らせるまでの営業日 (D206)
+const CS_AFTER: u32 = 3;
 
 /// 債権が今どこにいるか
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -56,16 +58,16 @@ pub(crate) enum Kind {
     Other,
 }
 
-/// ステージの ID → 種類
+/// ステージの ID → (種類, 表示名)
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct Stages(HashMap<String, Kind>);
+pub(crate) struct Stages(HashMap<String, (Kind, String)>);
 
 impl Stages {
     /// 要るステージ (着金待ち・未入金・着金済み) のどれかが 1 つに決まらなければ None (読み違えたまま出さない)
     pub(crate) fn of(p: &Pipelines) -> Option<Self> {
         let d = p.deals.iter().find(|d| d.id == PIPELINE)?;
-        let mut m: HashMap<String, Kind> = (d.stages.iter())
-            .map(|(id, _)| (id.clone(), Kind::Other))
+        let mut m: HashMap<String, (Kind, String)> = (d.stages.iter())
+            .map(|(id, label)| (id.clone(), (Kind::Other, label.trim().to_string())))
             .collect();
         for (name, kind, must) in [
             ("請求書日付入力", Kind::Before, false),
@@ -78,7 +80,7 @@ impl Stages {
         ] {
             match stage_id(&d.stages, name) {
                 Some(id) => {
-                    m.insert(id, kind);
+                    m.entry(id).and_modify(|x| x.0 = kind);
                 }
                 None if must => return None,
                 None => {}
@@ -89,14 +91,14 @@ impl Stages {
 
     fn ids(&self, kinds: &[Kind]) -> Vec<String> {
         let ids: BTreeSet<&String> = (self.0.iter())
-            .filter(|(_, k)| kinds.contains(k))
+            .filter(|(_, (k, _))| kinds.contains(k))
             .map(|(id, _)| id)
             .collect();
         ids.into_iter().cloned().collect()
     }
 
     fn kind(&self, stage: &str) -> Kind {
-        self.0.get(stage).copied().unwrap_or(Kind::Other)
+        self.0.get(stage).map_or(Kind::Other, |(k, _)| *k)
     }
 }
 
@@ -119,6 +121,8 @@ pub(crate) struct Receivable {
     pub(crate) promised_on: Option<NaiveDate>,
     /// 「未入金」に入った日 (「未入金」にいるときだけ)
     pub(crate) unpaid_on: Option<NaiveDate>,
+    /// 入金日①〜⑫のどれかが入っているか
+    dated: bool,
     consultant: String,
 }
 
@@ -235,6 +239,7 @@ fn parse(id: &str, get: impl Fn(&str) -> Option<String>, stages: &Stages) -> Opt
         unpaid_on: (kind == Kind::Unpaid)
             .then(|| day(&format!("hs_v2_date_entered_{stage}")))
             .flatten(),
+        dated: names("nyuukin").any(|k| day(&k).is_some()),
         consultant: text("consultant").unwrap_or_default(),
     })
 }
@@ -349,6 +354,26 @@ pub(crate) async fn before_billing(
     Ok((out, cut))
 }
 
+/// 請求の前のステージのままで、入金日がどれも入っていない債権の数。上限で読み切れなければ true
+pub(crate) async fn before_undated(
+    client: &HubSpotClient,
+    stages: &Stages,
+) -> Result<(usize, bool), HubSpotError> {
+    let ids = stages.ids(&[Kind::Before]);
+    if ids.is_empty() {
+        return Ok((0, false));
+    }
+    // 条件は 1 まとまり 6 つまでなので、5 回分だけ検索で絞り、残りの回は読んでから見る
+    let mut filters = vec![json!({"propertyName": "dealstage", "operator": "IN", "values": ids})];
+    filters.extend(
+        (names("nyuukin").take(5))
+            .map(|p| json!({"propertyName": p, "operator": "NOT_HAS_PROPERTY"})),
+    );
+    let groups = vec![json!({ "filters": filters })];
+    let (list, cut) = search(client, stages, groups, &mut ReadStats::default()).await?;
+    Ok((list.iter().filter(|r| !r.dated).count(), cut))
+}
+
 /// 番号の分かっている取引のうち、債権のもの
 pub(crate) async fn by_ids(
     client: &HubSpotClient,
@@ -365,8 +390,17 @@ pub(crate) async fn by_ids(
         .collect())
 }
 
-/// 計上の取引 → その債権 (ID, 種類)
-pub(crate) type OfBooking = HashMap<String, Vec<(String, Kind)>>;
+/// 計上の取引に付いた債権 1 件
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Linked {
+    pub(crate) id: String,
+    pub(crate) kind: Kind,
+    /// 今のステージの名前 (人に見せる)
+    pub(crate) stage: String,
+}
+
+/// 計上の取引 → その債権
+pub(crate) type OfBooking = HashMap<String, Vec<Linked>>;
 
 /// 計上の取引 `ids` の債権の全部。債権の無い取引は空の一覧
 pub(crate) async fn of_bookings(
@@ -387,21 +421,19 @@ pub(crate) async fn of_bookings(
     Ok(linked
         .into_iter()
         .map(|(id, to)| {
-            let of = (to.into_iter())
-                .filter_map(|t| kinds.get(&t).copied().map(|k| (t, k)))
-                .collect();
+            let of = (to.iter()).filter_map(|t| kinds.get(t).cloned()).collect();
             (id, of)
         })
         .collect())
 }
 
-/// 取引 → 債権ならその種類
+/// 取引 → 債権ならその中身
 async fn kinds(
     client: &HubSpotClient,
     stages: &Stages,
     ids: &[String],
     stats: &mut ReadStats,
-) -> Result<HashMap<String, Kind>, HubSpotError> {
+) -> Result<HashMap<String, Linked>, HubSpotError> {
     stats.other_calls += ids.len().div_ceil(100) as u32;
     let rows = client
         .batch_read("deals", ids, &["pipeline", "dealstage"])
@@ -410,7 +442,17 @@ async fn kinds(
         .into_iter()
         .filter_map(|r| {
             let v = |k: &str| r.properties.get(k).cloned().flatten().unwrap_or_default();
-            (v("pipeline") == PIPELINE).then(|| (r.id, stages.kind(&v("dealstage"))))
+            if v("pipeline") != PIPELINE {
+                return None;
+            }
+            let stage = v("dealstage");
+            let label = stages.0.get(&stage).map(|(_, l)| l.clone());
+            let of = Linked {
+                id: r.id.clone(),
+                kind: stages.kind(&stage),
+                stage: label.unwrap_or_else(|| "名前の分からないステージ".into()),
+            };
+            Some((r.id, of))
         })
         .collect())
 }
@@ -456,13 +498,17 @@ pub(crate) async fn with_any(
     }
 }
 
-/// 経理の印と、HubSpot の債権の食い違い (人に見せる文)。食い違わなければ None
-pub(crate) fn conflict(mark: &str, of: &[(String, Kind)]) -> Option<&'static str> {
-    let any = |k: Kind| of.iter().any(|(_, x)| *x == k);
+/// 経理の印と、HubSpot の債権の食い違い (人に見せる文)。食い違わなければ None。
+/// 「まだ入っていない」の請求は、未入金か着金待ちの債権が 1 件も無ければ食い違い
+/// (着金済み・回収不能・返金済・キャンセル・請求無し・請求の前。どの行にも出なくなるため)
+pub(crate) fn conflict(mark: &str, of: &[Linked]) -> Option<String> {
+    let any = |k: Kind| of.iter().any(|x| x.kind == k);
+    let said = |s: &str| Some(format!("HubSpot の債権管理は「{s}」"));
     match mark {
-        PAID if any(Kind::Unpaid) => Some("HubSpot の債権管理は「未入金」"),
-        NOT_PAID if any(Kind::Paid) && !any(Kind::Unpaid) && !any(Kind::Waiting) => {
-            Some("HubSpot の債権管理は「着金済み」")
+        PAID if any(Kind::Unpaid) => said("未入金"),
+        NOT_PAID if !of.is_empty() && !any(Kind::Unpaid) && !any(Kind::Waiting) => {
+            let stages: BTreeSet<&str> = of.iter().map(|x| x.stage.as_str()).collect();
+            said(&stages.into_iter().collect::<Vec<_>>().join("」「"))
         }
         _ => None,
     }
@@ -578,7 +624,7 @@ pub(crate) struct Around<'a> {
     pub(crate) marked: &'a OfBooking,
 }
 
-/// 「未入金」の債権の行 (業務管理部と CS に 1 つずつ) と、注意。
+/// 「未入金」の債権の行 (業務管理部にはすぐ、CS には [`CS_AFTER`] 営業日後から) と、注意。
 /// 「着金待ち」のままでも、経理が計上の取引に「まだ入っていない」と入れてあり、期日を過ぎた分は出す
 pub(crate) fn unpaid_rows(read: &Read, a: &Around) -> (Vec<FlowRecord>, Vec<String>) {
     // 経理が「確かめた」とした計上の取引の債権
@@ -586,7 +632,7 @@ pub(crate) fn unpaid_rows(read: &Read, a: &Around) -> (Vec<FlowRecord>, Vec<Stri
         (a.own.iter())
             .filter(|v| v.kind == PAYMENT_CHECK && v.value == value)
             .flat_map(|v| a.marked.get(&v.deal_id).into_iter().flatten())
-            .map(|(id, _)| id.as_str())
+            .map(|x| x.id.as_str())
             .collect()
     };
     let (paid, not_paid) = (of_mark(PAID), of_mark(NOT_PAID));
@@ -597,7 +643,7 @@ pub(crate) fn unpaid_rows(read: &Read, a: &Around) -> (Vec<FlowRecord>, Vec<Stri
     };
     let (mut rows, mut no_cs) = (Vec::new(), 0);
     for r in &read.open {
-        let (clash, start) = match (r.kind, late(r)) {
+        let (clash, start, cs_start) = match (r.kind, late(r)) {
             (Kind::Unpaid, _) => {
                 // 「未入金」に入ったらすぐ出す。行は始まりの翌営業日から出て、その日が期限なので、入った日の前の営業日から始める
                 let entered = r.unpaid_on.unwrap_or(a.today).min(a.today);
@@ -606,10 +652,12 @@ pub(crate) fn unpaid_rows(read: &Read, a: &Around) -> (Vec<FlowRecord>, Vec<Stri
                 } else {
                     ""
                 };
-                (clash, a.cal.sub(entered, 1))
+                let cs_day = a.cal.add(entered, CS_AFTER);
+                (clash, a.cal.sub(entered, 1), a.cal.sub(cs_day, 1))
             }
             (Kind::Waiting, Some(due)) => (
                 "（HubSpot は「着金待ち」のまま、経理の印は「まだ入っていない」）",
+                due,
                 due,
             ),
             _ => continue,
@@ -618,7 +666,13 @@ pub(crate) fn unpaid_rows(read: &Read, a: &Around) -> (Vec<FlowRecord>, Vec<Stri
         let cs = Some(r.consultant.as_str())
             .filter(|c| (a.owners.get(*c)).is_some_and(|o| o.active && !o.email.trim().is_empty()));
         no_cs += usize::from(cs.is_none());
-        rows.extend(overdue_rows_with(&r.id, &head, start, a.today, cs));
+        rows.extend(overdue_rows_with(
+            &r.id,
+            &head,
+            start,
+            a.today,
+            cs.map(|cs| (cs, cs_start)),
+        ));
     }
     let mut notes = Vec::new();
     if no_cs > 0 {
@@ -632,7 +686,7 @@ pub(crate) fn unpaid_rows(read: &Read, a: &Around) -> (Vec<FlowRecord>, Vec<Stri
         .count();
     if odd > 0 {
         notes.push(format!(
-            "経理の印は「まだ入っていない」でも、HubSpot の債権管理では「着金済み」の請求が {odd} 件あります（「入金の確かめと未入金」の下書きに並べています）"
+            "経理の印は「まだ入っていない」でも、HubSpot の債権管理では未入金にも着金待ちにもなっていない請求が {odd} 件あります（「入金の確かめと未入金」の一覧の先頭に並べています）"
         ));
     }
     (rows, notes)
@@ -640,15 +694,16 @@ pub(crate) fn unpaid_rows(read: &Read, a: &Around) -> (Vec<FlowRecord>, Vec<Stri
 
 /// 「着金待ち」のまま期日を過ぎた債権 (業務管理部の件数の 1 行と、その中身)。
 /// 何営業日後から出すかは決まりの表。始まりは、休みを直した後の期日。
-/// `in_sheet` は、経理のシートの照らしで入金が見つからなかった請求
+/// `in_sheet` は、経理のシートの照らしで入金が見つからなかった請求。`shown` は、1 件ずつの行 (J16e) にもう出した債権
 pub(crate) fn waiting_rows(
     read: &Read,
     in_sheet: &HashSet<&str>,
+    shown: &HashSet<String>,
     a: &Around,
 ) -> (Vec<FlowRecord>, Vec<String>) {
     let mut rows = Vec::new();
     let mut undated = 0;
-    for r in read.open.iter().filter(|r| r.kind == Kind::Waiting) {
+    for r in (read.open.iter()).filter(|r| r.kind == Kind::Waiting && !shown.contains(&r.id)) {
         let Some(due) = r.due_on else {
             undated += 1;
             continue;

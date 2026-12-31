@@ -448,8 +448,7 @@ async fn 同じ検索をする決まりは1周に1回だけ読む() {
     assert_eq!(rows, ["J17b", "J18"]);
 }
 
-/// ステージだけが違う検索 (J08c・J08d) は、起動した直後の周回では 1 回にまとめ、行は決まりごとに分ける。
-/// J09b は架電禁止・ブロックの理由の条件があるので、まとめずに読む
+/// ステージだけが違う検索 (J08c・J08d・J09b) は、起動した直後の周回では 1 回にまとめ、行は決まりごとに分ける
 #[tokio::test]
 async fn ステージだけが違う検索は1回にまとめて_自分のステージの分だけを使う() {
     let deal = |id: &str, pipeline: &str, stage: &str| {
@@ -479,13 +478,176 @@ async fn ステージだけが違う検索は1回にまとめて_自分のステ
     .await;
     flow.run_cycle(&client, None, at("2026-12-21T10:00:00+09:00"), "1234")
         .await;
-    assert_eq!(searches(&st), 2);
+    assert_eq!(searches(&st), 1);
     let mut rows: Vec<(String, Option<u32>)> = (flow.snapshot().tasks.iter())
         .map(|t| (t.junction.clone(), t.count))
         .collect();
     rows.sort();
     let want = ["J08c", "J08d", "J09b"].map(|j| (j.to_string(), Some(1)));
     assert_eq!(rows, want);
+}
+
+/// D202: 日の取り直し (J08d・J09b) は、その取引か同じ会社の取引に架電禁止・ブロックの理由・架電禁止先の印があれば
+/// 出さず、件数だけを知らせる。契約が続いている会社は外さない。止まっている商談 (J08c) は、同じ会社の別の取引だけに
+/// あるときは出して、かける前に確かめるよう添える。確かめられない間は、どれも出さない
+#[tokio::test]
+async fn かけ直す行は架電禁止の会社を出さず件数だけを知らせ_止まっている商談は同じ会社の印を添える()
+{
+    for (rule, pipeline, stage) in [
+        ("J08d", "21724969", "1422048803"),
+        ("J09b", "753186575", "1330563334"),
+        ("J08c", "21724969", "52035889"),
+    ] {
+        let deal = |id: &str, extra: Value| {
+            let mut p = json!({
+                "dealname": format!("架空取引{id}"), "pipeline": pipeline, "dealstage": stage,
+                "hs_v2_date_entered_current_stage": "2026-11-20T03:00:00Z", "hubspot_owner_id": "101"
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            (stage.to_string(), json!({"id": id, "properties": p}))
+        };
+        let other = |id: &str, props: Value| (("deals".to_string(), id.to_string()), props);
+        let (client, st) = start_fake(Fake {
+            results: vec![
+                deal("1", json!({})),
+                // その取引に印
+                deal("2", json!({"forbidden_destination_of_call": "はい"})),
+                // 同じ会社の別の取引に、印・ブロックの理由
+                deal("3", json!({})),
+                deal("4", json!({})),
+                // 同じ会社に契約中の取引
+                deal("5", json!({})),
+                // 同じ会社の別の取引の理由が、本部一括だけ (D204)・本部一括と印
+                deal("6", json!({})),
+                deal("7", json!({})),
+                // その取引が本部一括
+                deal("8", json!({"bpo_4": "本部一括"})),
+            ],
+            links: vec![
+                link("deals", "companies", "1", &[901]),
+                link("companies", "deals", "901", &[1]),
+                link("deals", "companies", "3", &[903]),
+                link("companies", "deals", "903", &[3, 13]),
+                link("deals", "companies", "4", &[904]),
+                link("companies", "deals", "904", &[4, 14]),
+                link("deals", "companies", "5", &[905]),
+                link("companies", "deals", "905", &[5, 15]),
+                link("deals", "companies", "6", &[906]),
+                link("companies", "deals", "906", &[6, 16, 26]),
+                link("deals", "companies", "7", &[907]),
+                link("companies", "deals", "907", &[7, 17, 27]),
+            ],
+            objects: vec![
+                other("16", json!({"bpo_4": "本部一括"})),
+                other("26", json!({"bpo_4": "リスト被り"})),
+                other("17", json!({"bpo_4": "本部一括"})),
+                other(
+                    "27",
+                    json!({"bpo_4": "リスト被り", "forbidden_destination_of_call": "はい"}),
+                ),
+                other("13", json!({"forbidden_destination_of_call": "はい"})),
+                other("14", json!({"bpo_4": "架空の理由"})),
+                other(
+                    "15",
+                    json!({"pipeline": "21596025", "dealstage": "52016155"}),
+                ),
+            ],
+            fail_links: Some("companies".into()),
+            ..Default::default()
+        })
+        .await;
+        let flow = only(rule).await;
+        let t0 = at("2026-12-21T10:00:00+09:00");
+        flow.run_cycle(&client, None, t0, "1234").await;
+        let r = flow.response(t0, |_| true);
+        assert!(r.tasks.is_empty(), "{rule}: {:?}", r.tasks);
+        assert!(
+            r.problems
+                .iter()
+                .any(|p| p.contains("確かめられなかった取引が 6 件")),
+            "{rule}: {:?}",
+            r.problems
+        );
+        // 読めるようになったら、次の周回で続きを確かめる
+        st.lock().unwrap().fail_links = None;
+        let t1 = t0 + chrono::Duration::minutes(15);
+        flow.run_cycle(&client, None, t1, "1234").await;
+        let r = flow.response(t1, |_| true);
+        let note = rule == "J08c";
+        assert_eq!(r.tasks.len(), 1, "{rule}: {:?}", r.problems);
+        assert_eq!(r.tasks[0].count, Some(if note { 6 } else { 3 }), "{rule}");
+        let noted = format!("うち {} 件は、かける前に", if note { 4 } else { 1 });
+        assert!(r.tasks[0].action.contains(&noted), "{rule}");
+        let hidden = format!("印がある {} 件を出していません", if note { 2 } else { 5 });
+        assert!(
+            r.problems.iter().any(|p| p.contains(&hidden)),
+            "{rule}: {:?}",
+            r.problems
+        );
+        // 行を開いた一覧も同じ
+        let pipelines = flow.pipelines().await.unwrap();
+        let m = super::members::read(
+            &client,
+            &config(),
+            &pipelines,
+            &r.tasks[0].key,
+            "1234",
+            t1,
+            flow.rule_records(rule),
+            &[],
+        )
+        .await
+        .unwrap();
+        let notes: std::collections::BTreeMap<&str, &str> = (m.items.iter())
+            .map(|i| (i.id.as_str(), i.note.as_str()))
+            .collect();
+        let same = super::worker::COMPANY_NO_CALL_NOTE;
+        let soft = "同じ会社の別の取引が「リスト被り」「本部一括」です。かける前に確かめる";
+        let want = if note {
+            std::collections::BTreeMap::from([
+                ("1", ""),
+                ("3", same),
+                ("4", same),
+                ("5", ""),
+                ("6", soft),
+                ("7", same),
+            ])
+        } else {
+            std::collections::BTreeMap::from([("1", ""), ("5", ""), ("6", soft)])
+        };
+        assert_eq!(notes, want, "{rule}");
+    }
+}
+
+/// D203: 始めていない決まり (J14c) は行を出さず、当てはまる件数だけを知らせる
+#[tokio::test]
+async fn 始めていない決まりは件数だけを知らせる() {
+    let deal = |id: &str, owner: &str| {
+        let p = json!({
+            "dealname": format!("架空取引{id}"), "pipeline": "681393283", "dealstage": "4766236380",
+            "hs_v2_date_entered_current_stage": "2026-11-02T03:00:00Z", "hubspot_owner_id": owner
+        });
+        ("4766236380".to_string(), json!({"id": id, "properties": p}))
+    };
+    let (client, _st) = start_fake(Fake {
+        results: vec![deal("1", "101"), deal("2", "101"), deal("3", "102")],
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J14c").await;
+    let t0 = at("2026-12-21T10:00:00+09:00");
+    flow.run_cycle(&client, None, t0, "1234").await;
+    let r = flow.response(t0, |_| true);
+    assert!(r.tasks.is_empty(), "{:?}", r.tasks);
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("当てはまる取引が 3 件あります")),
+        "{:?}",
+        r.problems
+    );
 }
 
 async fn only(rule: &str) -> Arc<FlowState> {
@@ -1464,6 +1626,20 @@ async fn 範囲より前の件数は普段とは別の枠で数え_429ならそ�
         (1..=RANGE_SEARCH_BUDGET).contains(&s.range_searches),
         "{s:?}"
     );
+    // 記録を読んで数える決まりは、枠で止めたら「途中まで」と出す
+    let r = flow.response(at(NOW), |_| true);
+    let cut = |p: &String| p.contains("古い取引は件数が多く") && p.contains("途中まで");
+    let label = "今回の商談日を入れる（リクロジエージェント）";
+    // 次の周回からは、ほかの決まりが枠を使い終わっているので、枠の全部で読む
+    let mut told = r.problems.iter().any(|p| cut(p));
+    for i in 1..8 {
+        let t = at(NOW) + chrono::Duration::minutes(15 * i);
+        let s = flow.run_cycle(&client, None, t, "1234").await;
+        assert!(s.range_searches <= RANGE_SEARCH_BUDGET, "{s:?}");
+        let r = flow.response(t, |_| true);
+        told |= r.problems.iter().any(|p| cut(p) && p.contains(label));
+    }
+    assert!(told);
     // 429: 数え始めた 1 回目で止め、残りの決まりは次の周回に回す
     let (client, st2) = start_fake(Fake {
         rate_limited: Some("\"limit\":1}".into()),
@@ -1780,13 +1956,13 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
             "hubspot_owner_assigneddate"
         };
         assert_eq!(b["sorts"][0]["propertyName"], time);
-        // 担当が空の分は、作成日が古い取引も数える (下限は 2000 年。退職した人の分は 90 日のまま)
+        // 退職した人の分も担当が空の分も、古い取引を数える (下限は 2000 年)
         let lo: i64 = (b["filterGroups"][0]["filters"].as_array().unwrap().iter())
             .find(|f| f["operator"] == "GTE")
             .and_then(|f| f["value"].as_str()?.parse().ok())
             .unwrap();
         let year_ago = at("2025-12-16T00:00:00+09:00").timestamp_millis();
-        assert_eq!(lo < year_ago, empty, "{b}");
+        assert!(lo < year_ago, "{b}");
         for g in b["filterGroups"].as_array().unwrap() {
             let filters = g["filters"].as_array().unwrap();
             assert!(filters.len() <= 6, "{filters:?}");
@@ -1858,6 +2034,15 @@ async fn 退職と空の行を開くと退職した人の分も並ぶ() {
     let ops: Vec<String> = bodies.iter().map(owner_op).collect();
     assert_eq!(ops, ["IN", "NOT_HAS_PROPERTY"], "{bodies:?}");
     assert!(bodies[0].to_string().contains("hubspot_owner_assigneddate"));
+    // どちらも、数えたときと同じく古い取引まで並べる (下限は 2000 年)
+    let year_ago = at("2025-12-16T00:00:00+09:00").timestamp_millis();
+    for b in &bodies {
+        let lo: i64 = (b["filterGroups"][0]["filters"].as_array().unwrap().iter())
+            .find(|f| f["operator"] == "GTE")
+            .and_then(|f| f["value"].as_str()?.parse().ok())
+            .unwrap();
+        assert!(lo < year_ago, "{b}");
+    }
 }
 
 #[tokio::test]
@@ -2577,7 +2762,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 53);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 56);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(
@@ -2603,6 +2788,20 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(v["error"], "unknown_stages");
+    // 足した側のステージが無いだけなら断らない (この試験は監査 DB が無いので、保存の手前で止まる。D203)
+    let mut cfg = FlowConfig::default_rules();
+    let j08 = cfg.rules.iter_mut().find(|r| r.id == "J08").unwrap();
+    j08.stages.iter_mut().find(|s| s.optional).unwrap().stage_id = "1".into();
+    let (_, v) = call(
+        &app,
+        "PUT",
+        "/api/flow/rules",
+        Some(&admin),
+        true,
+        &serde_json::to_string(&cfg).unwrap(),
+    )
+    .await;
+    assert_eq!(v["error"], "audit_unavailable", "{v}");
     // 検索の条件が多すぎる → 400 (担当を名指しする分も数える)
     let mut cfg = FlowConfig::default_rules();
     let j04 = cfg.rules.iter_mut().find(|r| r.id == "J04").unwrap();

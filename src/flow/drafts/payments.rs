@@ -416,12 +416,12 @@ impl Hub {
         (marks.values().filter(|m| m.value == records::PAID))
             .flat_map(|m| {
                 let of = self.marked.get(&m.deal_id).into_iter().flatten();
-                std::iter::once(m.deal_id.clone()).chain(of.map(|(id, _)| id.clone()))
+                std::iter::once(m.deal_id.clone()).chain(of.map(|x| x.id.clone()))
             })
             .collect()
     }
 
-    fn conflict(&self, id: &str, mark: &str) -> Option<&'static str> {
+    fn conflict(&self, id: &str, mark: &str) -> Option<String> {
         receivables::conflict(mark, self.marked.get(id)?)
     }
 }
@@ -438,11 +438,18 @@ async fn stuck_draft(ctx: &DraftCtx, hub: &Hub) -> Result<Option<FlowDraft>, Dra
     let (open, more) =
         (receivables::open(hs, &hub.stages, &mut Default::default()).await).map_err(failed)?;
     let undated: Vec<Receivable> = open.into_iter().filter(|r| r.due_on.is_none()).collect();
-    Ok(stuck(&late, &undated, cut || more))
+    let (blank, rest) = (receivables::before_undated(hs, &hub.stages).await).map_err(failed)?;
+    Ok(stuck(&late, &undated, blank, cut || more || rest))
 }
 
-fn stuck(late: &[Receivable], undated: &[Receivable], cut: bool) -> Option<FlowDraft> {
-    if late.is_empty() && undated.is_empty() {
+/// `blank` は、請求の前のステージで入金日がどれも空の債権の数 (請求の時期が先のものもあるので、件数だけ)
+fn stuck(
+    late: &[Receivable],
+    undated: &[Receivable],
+    blank: usize,
+    cut: bool,
+) -> Option<FlowDraft> {
+    if late.is_empty() && undated.is_empty() && blank == 0 {
         return None;
     }
     let mut body = String::from(
@@ -469,13 +476,18 @@ fn stuck(late: &[Receivable], undated: &[Receivable], cut: bool) -> Option<FlowD
             body.push_str(&format!("（ほかに {} 件）\n", list.len() - MAX_ROWS));
         }
     }
+    if blank > 0 {
+        body.push_str(&format!(
+            "\n請求書日付入力・発行・発送のままで、入金日が入っていない請求が {blank} 件あります（請求の時期がまだ先のものも入っています）。\n"
+        ));
+    }
     Some(FlowDraft {
         id: "stuck".into(),
         kind: FlowDraftKind::Checklist,
-        title: format!(
-            "債権管理で止まっている請求（{} 件）",
-            late.len() + undated.len()
-        ),
+        title: match late.len() + undated.len() {
+            0 => "債権管理で入金日が入っていない請求".into(),
+            n => format!("債権管理で止まっている請求（{n} 件）"),
+        },
         body_text: Some(body.trim_end().to_string()),
         warnings: (cut.then(|| "請求が多く、読み取りの上限までしか読めていません".to_string()))
             .into_iter()
@@ -537,7 +549,7 @@ async fn marks_draft(
     for r in &mut rows {
         if let Some(said) = clash(&r.deal_id) {
             r.conflict = true;
-            r.sheet = Some(said.into());
+            r.sheet = Some(said);
         }
     }
     rows.sort_by_key(|r| !r.conflict);

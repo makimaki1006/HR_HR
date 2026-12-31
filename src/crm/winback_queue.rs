@@ -12,11 +12,13 @@
 //! - HubSpot (読み取りだけ): 1 ページ 25 件につき Search 1 回・関連 4 回・取引と担当者と会社の batch read 3 回から。
 //!   60 秒覚える。保存はしない (ADR-006)。
 
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::flow::detect::parse_hubspot_time;
 use crate::flow::drafts::winback::{
-    blocked_reason, is_contracted, is_suspect, MANY_COMPANY_DEALS, MANY_COMPANY_DEALS_NOTE,
-    MAX_MANY_COMPANY_DEALS, MAX_OTHER_DEALS, OTHER_PROPS,
+    blocked_reason, is_contracted, is_suspect, soft_block_reason, MANY_COMPANY_DEALS,
+    MANY_COMPANY_DEALS_NOTE, MAX_MANY_COMPANY_DEALS, MAX_OTHER_DEALS, OTHER_PROPS,
 };
 use crate::flow::rules::{self, FlowConfig, NoCallStage, PipelineDef, Pipelines};
 use crate::flow::worker::FlowState;
@@ -176,6 +178,9 @@ pub enum WinbackVerdict {
     Show(Vec<String>),
     /// その取引か同じ会社の取引が、架電禁止・担当者ブロック・着信拒否
     Blocked,
+    /// 同じ会社のほかの取引にあるブロックの理由が、本部一括・リスト被りだけ (架電禁止だけを見るとき。D204)。
+    /// 中身は、理由の名前を書いた文と、ほかの確かめること
+    CompanySoft(Vec<String>),
     /// 同じ会社の契約が続いている
     Contracted,
     /// 解約のあとに同じ会社の取引ができている
@@ -185,11 +190,13 @@ pub enum WinbackVerdict {
 }
 
 /// 取引ごとに、この一覧と同じ決まり ([`judge`]) で外すかを答える (D150)。`entered` は解約済に入った時刻 (ミリ秒)。
-/// 同じ会社の取引の読み方も一覧と同じ ([`read_company_deals`])。読み取りに失敗したら全部を答えずにエラーを返す
+/// 同じ会社の取引の読み方も一覧と同じ ([`read_company_deals`])。読み取りに失敗したら全部を答えずにエラーを返す。
+/// `contracts` が偽なら、契約が続いている・新しい取引があることでは外さず、架電禁止だけを見る (D202)
 pub async fn check_winback(
     client: &HubSpotClient,
     deals: &[(HubSpotRecord, Option<i64>)],
     no_call: &[NoCallStage],
+    contracts: bool,
 ) -> Result<HashMap<String, WinbackVerdict>, HubSpotError> {
     if deals.is_empty() {
         return Ok(HashMap::new());
@@ -199,9 +206,15 @@ pub async fn check_winback(
     Ok(deals
         .iter()
         .map(|(d, entered)| {
-            let v = match judge(d, *entered, &company_deals.others(&d.id), no_call) {
+            let others = company_deals.others(&d.id);
+            let v = match if contracts {
+                judge(d, *entered, &others, no_call)
+            } else {
+                judge_no_call(d, &others, no_call)
+            } {
                 Verdict::Show(n) => WinbackVerdict::Show(n),
                 Verdict::Blocked => WinbackVerdict::Blocked,
+                Verdict::CompanySoft(n) => WinbackVerdict::CompanySoft(n),
                 Verdict::Contracted => WinbackVerdict::Contracted,
                 Verdict::NewerDeal => WinbackVerdict::NewerDeal,
                 Verdict::Unread => WinbackVerdict::Unread,
@@ -214,6 +227,7 @@ pub async fn check_winback(
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Blocked,
+    CompanySoft(Vec<String>),
     Contracted,
     NewerDeal,
     Unread,
@@ -229,6 +243,53 @@ struct Others<'a> {
     many: bool,
 }
 
+/// 架電禁止だけを見る。その取引か同じ会社のほかの取引に付いていれば `Blocked` (同じ会社のほかの取引の
+/// 本部一括・リスト被りだけなら `CompanySoft`)
+fn judge_no_call(deal: &HubSpotRecord, others: &Others<'_>, no_call: &[NoCallStage]) -> Verdict {
+    if blocked_reason(&deal.properties, no_call).is_some() {
+        return Verdict::Blocked;
+    }
+    let Some(rows) = &others.deals else {
+        return Verdict::Unread;
+    };
+    let mut soft: BTreeSet<&str> = BTreeSet::new();
+    for r in rows {
+        if blocked_reason(&r.properties, no_call).is_none() {
+            continue;
+        }
+        match soft_block_reason(&r.properties, no_call) {
+            Some(reason) => soft.insert(reason),
+            None => return Verdict::Blocked,
+        };
+    }
+    let mut notices = Vec::new();
+    if rows.iter().any(|r| is_suspect(r)) {
+        notices.push(
+            "同じ会社に、担当者ブロックの疑いの取引があります。かける前に確かめてください".into(),
+        );
+    }
+    if others.no_company {
+        notices.push(
+            "取引に会社が付いていないので、同じ会社の取引が架電禁止でないかは確かめていません"
+                .into(),
+        );
+    }
+    if others.cut {
+        notices.push(format!(
+            "同じ会社の取引が多すぎて {MAX_OTHER_DEALS} 件までしか確かめていません"
+        ));
+    }
+    if !soft.is_empty() {
+        let names: String = soft.iter().map(|x| format!("「{x}」")).collect();
+        notices.insert(
+            0,
+            format!("同じ会社の別の取引が{names}です。かける前に確かめる"),
+        );
+        return Verdict::CompanySoft(notices);
+    }
+    Verdict::Show(notices)
+}
+
 /// 1 件を出すか。`entered` は解約済に入った時刻 (ミリ秒)
 fn judge(
     deal: &HubSpotRecord,
@@ -236,18 +297,13 @@ fn judge(
     others: &Others<'_>,
     no_call: &[NoCallStage],
 ) -> Verdict {
-    if blocked_reason(&deal.properties, no_call).is_some() {
-        return Verdict::Blocked;
-    }
-    let Some(rows) = &others.deals else {
-        return Verdict::Unread;
+    let cautions = match judge_no_call(deal, others, no_call) {
+        Verdict::Show(n) => n,
+        // 再契約の先では、本部一括・リスト被りの会社も外す
+        Verdict::CompanySoft(_) => return Verdict::Blocked,
+        v => return v,
     };
-    if rows
-        .iter()
-        .any(|r| blocked_reason(&r.properties, no_call).is_some())
-    {
-        return Verdict::Blocked;
-    }
+    let rows = others.deals.as_deref().unwrap_or(&[]);
     let mut notices = Vec::new();
     if others.many {
         // 取引の多い会社では、契約中・新しい取引の見分けを使わず、注意を添えて出す (D147)
@@ -267,22 +323,7 @@ fn judge(
             }
         }
     }
-    if rows.iter().any(|r| is_suspect(r)) {
-        notices.push(
-            "同じ会社に、担当者ブロックの疑いの取引があります。かける前に確かめてください".into(),
-        );
-    }
-    if others.no_company {
-        notices.push(
-            "取引に会社が付いていないので、同じ会社の取引が架電禁止でないかは確かめていません"
-                .into(),
-        );
-    }
-    if others.cut {
-        notices.push(format!(
-            "同じ会社の取引が多すぎて {MAX_OTHER_DEALS} 件までしか確かめていません"
-        ));
-    }
+    notices.extend(cautions);
     Verdict::Show(notices)
 }
 
@@ -445,7 +486,7 @@ async fn read_page(
                 &cfg.no_call_stages,
             ) {
                 Verdict::Show(n) => n,
-                Verdict::Blocked => {
+                Verdict::Blocked | Verdict::CompanySoft(_) => {
                     excluded.blocked += 1;
                     continue;
                 }

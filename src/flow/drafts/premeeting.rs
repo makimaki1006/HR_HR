@@ -41,9 +41,13 @@ use crate::deal_note::link::parse_jikan;
 use crate::flow::actions::FlowActionState;
 use crate::flow::detect::{jst, parse_hubspot_time};
 use crate::flow::maekaku::{self, CallMeta, ContentSource, JudgeMemory, JudgedCall, Status};
+use crate::flow::rules::CURRENT_STAGE_ENTERED;
 use crate::handlers::sales_kpi::ST_APO;
 use crate::hubspot::consultant_webhook::owner_display_name;
 use crate::hubspot::{HubSpotClient, HubSpotRecord};
+
+/// リクロジエージェントの「アポ確定」(D197)。前日の知らせは新規営業のアポと同じに作る
+const AGENT_APO: &str = "4766327533";
 
 pub static DRAFTER: Premeeting = Premeeting {
     judge: None,
@@ -754,6 +758,7 @@ impl Drafter for Premeeting {
                 maekaku::DATE_PROPS[1],
                 entered_prop.as_str(),
                 sales_entered_prop.as_str(),
+                CURRENT_STAGE_ENTERED,
                 TIME_PROP,
                 APO_OWNER_PROP,
             ];
@@ -769,7 +774,8 @@ impl Drafter for Premeeting {
 
             // 前確の判定は BPO のアポ日確定の取引だけ (HSA と同じ)。前日の知らせは新規営業のアポにも作る
             let is_bpo = text_of(props, "dealstage") == maekaku::APPO_STAGE;
-            if !is_bpo && text_of(props, "dealstage") != ST_APO {
+            let is_agent = text_of(props, "dealstage") == AGENT_APO;
+            if !is_bpo && !is_agent && text_of(props, "dealstage") != ST_APO {
                 return Ok(vec![FlowDraft {
                     id: "check".into(),
                     kind: FlowDraftKind::Checklist,
@@ -811,6 +817,9 @@ impl Drafter for Premeeting {
 
             let entered = if is_bpo {
                 maekaku::entered_at(props)
+            } else if is_agent {
+                // ステージごとの日時の項目が HubSpot に無いので、今のステージに入った日時を使う
+                parse_hubspot_time(&text_of(props, CURRENT_STAGE_ENTERED))
             } else {
                 parse_hubspot_time(&text_of(props, &sales_entered_prop))
             };
@@ -1707,6 +1716,25 @@ mod tests {
             .unwrap()
             .iter()
             .any(|(_, p)| p.contains("calls")));
+    }
+
+    /// リクロジエージェントのアポ確定 (D197)。ステージごとの日時の項目が無いので、今のステージに入った日時で見る
+    #[tokio::test]
+    async fn リクロジエージェントのアポも前日の知らせを作る() {
+        let mut w = sales_world();
+        let p = &mut w.deal["properties"];
+        p["pipeline"] = json!("681393283");
+        p["dealstage"] = json!(AGENT_APO);
+        p[format!("hs_v2_date_entered_{ST_APO}")] = Value::Null;
+        p[CURRENT_STAGE_ENTERED] = json!("2026-12-14T01:00:00.000Z");
+        let drafts = build_with(w).await;
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].id, "mail");
+        let body = drafts[0].body_text.as_ref().unwrap();
+        assert!(
+            body.contains("https://example.zoom.us/j/1234567890"),
+            "{body}"
+        );
     }
 
     #[tokio::test]

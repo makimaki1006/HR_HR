@@ -25,7 +25,9 @@ use tower_sessions::Session;
 
 use super::detect::{jst, BusinessCalendar};
 use super::read::search_limit_problems;
-use super::rules::{resolve, split_role_key, Assignee, FlowConfig, Pipelines, ResolvedRule};
+use super::rules::{
+    resolve, split_role_key, Assignee, FlowConfig, Pipelines, ResolvedRule, STAGE_DROPPED,
+};
 use super::worker::{
     recent_marks, save_mark, save_settings, unconfirmed_units, undo_mark, FlowState, Mark,
     Snapshot, Undo,
@@ -752,7 +754,11 @@ async fn put_rules(
             "HubSpot のパイプライン定義をまだ読めていないので、保存できません。何も保存されていません",
         );
     };
+    // 足した側のステージが HubSpot から消えただけなら、残りで動くので保存できる (D203)。外した分は応答で知らせる
     let (rules, problems) = resolve(&cfg, &pipelines);
+    let (dropped, problems): (Vec<String>, Vec<String>) = problems
+        .into_iter()
+        .partition(|p| p.contains(STAGE_DROPPED));
     if !problems.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -787,7 +793,7 @@ async fn put_rules(
             ctx.flow.set_settings(s).await;
             (
                 [(header::CACHE_CONTROL, "no-store")],
-                Json(json!({ "ok": true })),
+                Json(json!({ "ok": true, "problems": dropped })),
             )
                 .into_response()
         }

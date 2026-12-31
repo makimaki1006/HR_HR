@@ -69,7 +69,9 @@ use tower_sessions::Session;
 use ts_rs::TS;
 
 use super::assoc_labels::resolve_labels;
-use super::call_queue::{contact_name, deal_in_queue, jst_today_ms, nz, pick, DEAL_PROPERTIES};
+use super::call_queue::{
+    contact_name, deal_in_queue, jst_today_ms, nz, pick, prohibited_of, DEAL_PROPERTIES,
+};
 use super::property_catalog::parse_selected;
 use super::rbac;
 use super::routes::{
@@ -1220,7 +1222,7 @@ fn deal_view(
         next_call_time: nz(deal, "bpo_14"),
         last_call_date: nz(deal, "bpo_20"),
         stop: WorkspaceStop {
-            prohibited_reason: nz(deal, "bpo_3"),
+            prohibited_reason: prohibited_of(deal),
             block_reason: nz(deal, "bpo_4"),
             unreachable_check: nz(deal, "bpo_10"),
         },

@@ -75,10 +75,32 @@ fn 回収不能や請求無しは入金待ちにも未入金にも数えない()
 
 #[test]
 fn 印との食い違いは言い切れるときだけ() {
-    let of = |k: &[Kind]| -> Vec<(String, Kind)> { k.iter().map(|k| ("1".into(), *k)).collect() };
-    assert!(conflict(PAID, &of(&[Kind::Paid, Kind::Unpaid])).is_some());
-    assert!(conflict(PAID, &of(&[Kind::Paid, Kind::Waiting])).is_none());
-    assert!(conflict(NOT_PAID, &of(&[Kind::Paid, Kind::Other])).is_some());
-    assert!(conflict(NOT_PAID, &of(&[Kind::Paid, Kind::Waiting])).is_none());
-    assert!(conflict("", &of(&[Kind::Unpaid])).is_none());
+    let of = |k: &[(Kind, &str)]| -> Vec<Linked> {
+        (k.iter())
+            .map(|(kind, stage)| Linked {
+                id: "1".into(),
+                kind: *kind,
+                stage: stage.to_string(),
+            })
+            .collect()
+    };
+    let paid = (Kind::Paid, "着金済み");
+    let waiting = (Kind::Waiting, "着金待ち");
+    let unpaid = (Kind::Unpaid, "未入金");
+    let said = |s: &str| Some(format!("HubSpot の債権管理は「{s}」"));
+    assert_eq!(conflict(PAID, &of(&[paid, unpaid])), said("未入金"));
+    assert_eq!(conflict(PAID, &of(&[paid, waiting])), None);
+    assert_eq!(conflict(NOT_PAID, &of(&[paid, waiting])), None);
+    assert_eq!(conflict(NOT_PAID, &[]), None);
+    assert_eq!(conflict("", &of(&[unpaid])), None);
+    // どの行にも出なくなるステージは、名前を出して食い違いにする
+    for stage in ["回収不能", "返金済", "キャンセル発生", "一括請求_請求無し"]
+    {
+        assert_eq!(
+            conflict(NOT_PAID, &of(&[(Kind::Other, stage)])),
+            said(stage)
+        );
+    }
+    let before = (Kind::Before, "請求書日付入力");
+    assert_eq!(conflict(NOT_PAID, &of(&[before])), said("請求書日付入力"));
 }
