@@ -2,7 +2,7 @@
 // 話している途中の文字を interim に出し、話し終わり (認識の確定、または無音が続いた時点) で onCommit に渡す。
 // お客さん役が返事をしている間 (paused) は、聞き取った文字を捨てる。
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 interface RecResult {
   readonly isFinal: boolean;
@@ -87,7 +87,8 @@ export function useSpeechInput(opts: { onCommit: (text: string) => void; paused:
     setPrevPaused(opts.paused);
     if (opts.paused) setInterim('');
   }
-  useEffect(() => {
+  // 画面に出るのと同時に切り替える (useEffect だと少し遅れ、練習が始まった直後の声を捨てることがある)
+  useLayoutEffect(() => {
     pausedRef.current = opts.paused;
     if (opts.paused) {
       clearTimer();
