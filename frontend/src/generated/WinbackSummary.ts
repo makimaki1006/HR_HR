@@ -23,4 +23,8 @@ newer_deal: number,
 /**
  * 同じ会社の取引を確かめられなかった
  */
-unread: number, no_phone: number, };
+unread: number, no_phone: number, 
+/**
+ * 解約のあとに電話したので、一覧の下に回した
+ */
+called: number, };

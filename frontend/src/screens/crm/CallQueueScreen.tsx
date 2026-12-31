@@ -291,7 +291,8 @@ const QueueRow = memo(function QueueRow({ item, ownerName, selected, focusable, 
         <span>担当 {item.owner_id ? <span title={ownerName ? undefined : `HubSpot の所有者 ID: ${item.owner_id}`}>{ownerName ?? '担当あり'}</span> : 'なし'}</span>
       </span>
       {item.winback && <span className="cq-row-extra" data-testid="queue-row-winback">
-        解約 <span className="cq-row-extra-v">{ymd(item.winback.churned_on) ?? '日付なし'}</span></span>}
+        解約 <span className="cq-row-extra-v">{ymd(item.winback.churned_on) ?? '日付なし'}</span>
+        {item.winback.called_on && <> <span className="cq-sep" aria-hidden="true">·</span> 解約後の電話 <span className="cq-row-extra-v">{ymd(item.winback.called_on)}</span></>}</span>}
       {item.winback?.notices.map(n => <span key={n} className="cq-row-notice">⚠ {n}</span>)}
       {extra.length > 0 && <span className="cq-row-extra" title={extraLine(extra)} data-testid="queue-row-extra">
         {extra.map((x, i) => <span key={x.label}>{i > 0 && <span className="cq-sep" aria-hidden="true"> · </span>}{x.label} <span className="cq-row-extra-v">{x.text}</span></span>)}

@@ -4149,6 +4149,80 @@ async fn 点順はテスターと管理者だけ_点が無ければ503_点があ
 // 再契約の先の一覧 (`winback_queue.rs`、D98)
 // ---------------------------------------------------------------------------
 
+/// D173: 解約のあとに会社へ電話した取引は、電話していない分を最後まで出したあとに出す
+#[tokio::test(flavor = "multi_thread")]
+async fn 再契約の先は解約の後に電話した会社を一覧の下に回す() {
+    const CS: &str = "21596025";
+    const ENDED: &str = "52016159";
+    let entered = format!("hs_v2_date_entered_{ENDED}");
+    let ended = |id: &str| {
+        Deal::new(id, ENDED)
+            .p("pipeline", CS)
+            .p(&entered, "2026-06-01T01:00:00Z")
+    };
+    let first = || Page::new(vec![ended("1"), ended("2")]).next("25");
+    let last = || Page::new(vec![ended("3")]);
+    let mut f = FakeHs::new().pages(vec![first(), last(), first(), last()]);
+    let stage = |id: &str, label: &str| json!({"id": id, "label": label, "displayOrder": 0});
+    f.extra_pipelines = vec![
+        json!({"id": CS, "label": "納品管理", "displayOrder": 1, "stages": [
+            stage("90598807", "解約済（充足）"),
+            stage(ENDED, "解約済(成果不足)"),
+            stage("52016158", "解約済(会社方針・その他)"),
+        ]}),
+    ];
+    for (n, call) in [
+        (1u64, "2026-08-01T01:00:00Z"),
+        (2, "2026-05-01T01:00:00Z"),
+        (3, ""),
+    ] {
+        let (deal, company) = (n.to_string(), format!("60{n}"));
+        f.link(&deal, "contacts", &[(700 + n, None)]);
+        f.contact(&format!("70{n}"), &[("lastname", "架空")]);
+        f.link(&deal, "companies", &[(600 + n, None)]);
+        f.company(
+            &company,
+            &[("name", "架空会社"), ("hs_last_logged_call_date", call)],
+        );
+        f.assocs.insert(
+            ("companies".into(), "deals".into(), company),
+            vec![(n, None)],
+        );
+    }
+    let e = env(f).await;
+    let mut seen = Vec::new();
+    let mut path = "/winback".to_string();
+    loop {
+        let (s, v) = e.admin_get(&path).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let row = |i: &Value| {
+            (
+                i["deal_id"].as_str().unwrap().to_string(),
+                i["winback"]["called_on"].as_str().map(String::from),
+            )
+        };
+        let rows: Vec<_> = v["items"].as_array().unwrap().iter().map(row).collect();
+        seen.push((rows, v["partial"]["winback"]["called"].as_u64().unwrap()));
+        let Some(after) = v["next_after"].as_u64() else {
+            break;
+        };
+        let mark = v["next_mark"].as_str().unwrap();
+        path = format!("/winback?after={after}&mark={mark}");
+    }
+    let no = |id: &str| (id.to_string(), None);
+    assert_eq!(
+        seen,
+        [
+            (vec![no("2")], 1),
+            (vec![no("3")], 0),
+            (vec![("1".to_string(), Some("2026-08-01".to_string()))], 0),
+            (vec![], 0),
+        ]
+    );
+    let (s, _) = e.admin_get("/winback?mark=x").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
 /// D147: 取引が 100 件以上付いた会社では、契約中・新しい取引があるだけでは外さず、注意を添えて出す。
 /// 架電禁止で外すのは残す
 #[tokio::test(flavor = "multi_thread")]
@@ -4205,7 +4279,7 @@ async fn 再契約の先は取引の多い会社では契約中と新しい取�
     assert_eq!(ids, ["1"]);
     assert_eq!(
         v["partial"]["winback"],
-        json!({"days": 90, "blocked": 1, "contracted": 0, "newer_deal": 0, "unread": 0, "no_phone": 0})
+        json!({"days": 90, "blocked": 1, "contracted": 0, "newer_deal": 0, "unread": 0, "no_phone": 0, "called": 0})
     );
     assert_eq!(
         v["items"][0]["winback"]["notices"],
@@ -4270,7 +4344,7 @@ async fn 再契約の先は取引の多い会社の取引を全部読み_後ろ�
     assert_eq!(ids, ["2"]);
     assert_eq!(
         v["partial"]["winback"],
-        json!({"days": 90, "blocked": 1, "contracted": 0, "newer_deal": 0, "unread": 1, "no_phone": 0})
+        json!({"days": 90, "blocked": 1, "contracted": 0, "newer_deal": 0, "unread": 1, "no_phone": 0, "called": 0})
     );
     // 全部読んだので「100 件までしか確かめていません」は出ない
     assert_eq!(
@@ -4345,13 +4419,13 @@ async fn 再契約の先は架電禁止と新しい取引のある会社を外�
     assert_eq!(ids, ["1", "5"]);
     assert_eq!(
         v["partial"]["winback"],
-        json!({"days": 90, "blocked": 2, "contracted": 1, "newer_deal": 1, "unread": 1, "no_phone": 0})
+        json!({"days": 90, "blocked": 2, "contracted": 1, "newer_deal": 1, "unread": 1, "no_phone": 0, "called": 0})
     );
     assert_eq!(v["next_after"].as_u64(), Some(25));
     let first = &v["items"][0];
     assert_eq!(
         first["winback"],
-        json!({"churned_on": "2026-06-01", "notices": []})
+        json!({"churned_on": "2026-06-01", "called_on": null, "notices": []})
     );
     assert_eq!(first["extra"][0]["value"], "架空の理由");
     assert!(v["items"][1]["winback"]["notices"][0]
