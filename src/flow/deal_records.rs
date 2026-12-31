@@ -42,6 +42,26 @@ pub struct FlowDealRecords {
     pub problems: Vec<String>,
 }
 
+impl FlowDealRecords {
+    /// 1 つの種類だけにする (担当ではないが、その記録だけは入れられる人に見せる分)
+    pub fn only(self, kind: &str) -> Self {
+        let keep = |k: &str| k == kind;
+        Self {
+            deal_id: self.deal_id,
+            deal_name: self.deal_name,
+            hubspot_url: self.hubspot_url,
+            kinds: self.kinds.into_iter().filter(|k| keep(&k.kind)).collect(),
+            records: (self.records.into_iter())
+                .filter(|r| keep(&r.kind))
+                .collect(),
+            history: (self.history.into_iter())
+                .filter(|c| keep(&c.kind))
+                .collect(),
+            ..Default::default()
+        }
+    }
+}
+
 /// 記録の種類 1 つ。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FlowRecordKind {
@@ -216,6 +236,7 @@ pub async fn load(
     deal_id: &str,
     deal_name: String,
     now: DateTime<Utc>,
+    previous: impl Fn(&FlowRecordValue) -> bool,
 ) -> Result<FlowDealRecords, String> {
     let (values, made) = tokio::join!(
         records::of_deal(audit, deal_id),
@@ -230,7 +251,10 @@ pub async fn load(
     };
     let mut problems = Vec::new();
     let at = find(FIRST_MTG_AT);
-    if let (Some(at), Some(day)) = (at, find(records::FIRST_MTG_DATE)) {
+    // 前の契約で入れた予定日とは比べない (言われたとおり直すと、今の契約の案内を送った印になる。D171)
+    let old = |kind: &str| values.iter().any(|r| r.kind == kind && previous(r));
+    let same_contract = !old(FIRST_MTG_AT) && !old(records::FIRST_MTG_DATE);
+    if let (Some(at), Some(day), true) = (at, find(records::FIRST_MTG_DATE), same_contract) {
         if !at.starts_with(day) {
             problems.push("初回 MTG の日時と予定日の日が違います。どちらかを直してください".into());
         }

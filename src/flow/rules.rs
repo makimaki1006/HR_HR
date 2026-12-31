@@ -460,6 +460,8 @@ pub enum Aggregate {
     /// 配る前の預かり: `holding.from` の担当ごとの件数が `holding.threshold` 以上の人を 1 行ずつ出す
     /// (HubSpot は読まない)。その人の分は `from` の決まりから外す
     Holding,
+    /// 担当で分けず、全部で 1 行 (記録は普通に読む)。役割の人が件数だけを見る決まり用
+    Total,
     /// 取り込み名ごと (`hs_object_source_detail_1`。末尾の「 (31-40)」は外す)
     ImportName,
 }
@@ -592,7 +594,8 @@ pub struct Rule {
     /// (予定日の分かる取引の J22d と、分からない取引の J22 を重ねない)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unless_rule: Option<String>,
-    /// この決まり (同じ `source`) の行が「済み」になった取引だけに出す (D170)。取引が `stages` から動いていれば出さない
+    /// 計算から受け取る (`source` のある) この決まりの行が「済み」になった取引だけに出す (D170)。
+    /// 元の計算から消えても、取引が `stages` を出るまで残す (D182)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_done: Option<String>,
     /// 今いるステージ (どれか)。`in_stage` では始まりの印、`date_offset` では「ここから出たら消える」
@@ -657,7 +660,8 @@ pub struct Rule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_when_recorded: Option<String>,
     /// 同じ取引にこの決まり (ID) の「やること」が出ていれば、この決まりの行は出さない。
-    /// 例: 商談の日に商談メモが付いたら (J08b)、同じ取引の前日の確認 (J07) は消す
+    /// 例: 商談の日に商談メモが付いたら (J08b)、同じ取引の前日の確認 (J07) は消す。
+    /// 挙げた決まりの行だけが「前から残っているもの」のときは譲らない (どちらも前からのものなら譲る)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub yield_to: Vec<String>,
     /// 取引に結び付いた求人の公開の状態で、行の形を変える (D133。取引の決まりだけ)。
@@ -678,6 +682,10 @@ pub struct Rule {
     /// 前から残っているものに畳まずに出し、期限は動かし始める日に直して見せる (D116)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_if_on_or_after_go_live: Option<String>,
+    /// 「済み」をこの日付の項目 (商談日など) ごとに覚える。日を決め直したら、済みにした後でももう一度出す (D171)。
+    /// もう一度出した行の期限は、新しい日の前の営業日 (仮) と元の期限の遅い方
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_per_date: Option<String>,
     /// `keep_if_on_or_after_go_live` で出すときの期限を、動かし始める日と「その日付の n 営業日前」の遅い方にする (D117)。
     /// 無ければ動かし始める日
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -976,11 +984,15 @@ impl FlowConfig {
             }
             if let Some(other) = &r.after_done {
                 let ok = (self.rules.iter()).any(|x| {
-                    x.id == *other && x.id != r.id && x.can_mark_done && x.source == r.source
+                    x.id == *other && x.id != r.id && x.can_mark_done && x.source.is_some()
                 });
-                if !ok || r.source.is_none() || r.stages.is_empty() {
+                let plain = r.kind == RuleKind::InStage
+                    && r.object == ObjectKind::Deal
+                    && r.source.is_none()
+                    && r.aggregate.is_none();
+                if !ok || !plain || r.stages.is_empty() {
                     e.push(format!(
-                        "{}: after_done「{other}」は、同じ source で「済み」を押せるほかの決まりにし、stages も書いてください",
+                        "{}: after_done「{other}」は、計算から受け取る (source のある)「済み」を押せるほかの決まりにし、取引の in_stage で stages も書いてください",
                         r.id
                     ));
                 }
@@ -1117,6 +1129,12 @@ impl Rule {
             props.push(x);
         }
         props.extend(self.due.property.as_deref());
+        props.extend(self.done_per_date.as_deref());
+        if self.done_per_date.is_some() && !self.can_mark_done {
+            e.push(p(
+                "done_per_date は「済み」を押せる決まりにだけ書けます".into()
+            ));
+        }
         match &self.date {
             Some(DateSource::Property { property }) => props.push(property),
             Some(DateSource::NextAction {
@@ -1488,6 +1506,7 @@ impl ResolvedRule {
         }
         out.extend(self.rule.due.property.clone());
         out.extend(self.rule.keep_if_on_or_after_go_live.clone());
+        out.extend(self.rule.done_per_date.clone());
         for c in &self.rule.conditions {
             out.extend(c.properties().into_iter().map(String::from));
         }
@@ -1533,6 +1552,21 @@ impl ResolvedRule {
         }
         out.retain(|p| !super::records::is_record_property(p));
         out.into_iter().collect()
+    }
+
+    /// 前の契約のものかを、成約・納品管理へ入った日時で見分けるものを使うか (「申込書を送った」・J13 の印。D182)
+    pub fn follows_contract_close(&self) -> bool {
+        let at_close = |p: &str| {
+            p.strip_prefix(super::records::PREFIX)
+                .is_some_and(super::records::renews_at_close)
+        };
+        self.rule.after_done.is_some()
+            || self
+                .rule
+                .hide_when_recorded
+                .as_deref()
+                .is_some_and(at_close)
+            || self.uses_property(at_close)
     }
 
     /// HR_HR 側の記録 (`record:...`) を日付の元・条件・期限のどれかに使うか

@@ -497,6 +497,15 @@ pub struct FlowDraftField {
     pub source: String,
 }
 
+/// `PUT /api/flow/payment-marks` の応答。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct FlowPaymentMarksSaved {
+    /// 印が入った取引
+    pub saved: Vec<String>,
+    /// ほかの人が先に変えていたので、変えなかった取引
+    pub changed: Vec<String>,
+}
+
 /// 請求 1 つ (計上の取引 1 件) と、経理が入れた入金の印。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
 pub struct FlowPaymentRow {

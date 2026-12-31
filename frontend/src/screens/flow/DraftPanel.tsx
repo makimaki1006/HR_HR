@@ -7,10 +7,11 @@ import type { FlowActResponse } from "../../generated/FlowActResponse";
 import type { FlowDraft } from "../../generated/FlowDraft";
 import type { FlowDraftGroup } from "../../generated/FlowDraftGroup";
 import type { FlowDraftResponse } from "../../generated/FlowDraftResponse";
+import type { FlowPaymentMarksSaved } from "../../generated/FlowPaymentMarksSaved";
 import type { FlowSettleRequest } from "../../generated/FlowSettleRequest";
 import type { FlowTask } from "../../generated/FlowTask";
 import { formatDateTimeJst } from "../job-copy/format";
-import { DraftCard, hasContent, OWNER_ONLY, type DraftViewProps } from "./draftParts";
+import { DraftCard, hasContent, OWNER_ONLY, type DraftViewProps, type PaymentMark } from "./draftParts";
 import "./drafts.css";
 import { draftTops, draftViews } from "./drafts";
 
@@ -133,6 +134,23 @@ function Panel({ task }: { task: FlowTask }) {
     return res.ok;
   }
 
+  /** 入金の印をまとめて入れる。ほかの人が先に変えていた請求は、変えずに件数を知らせる。 */
+  async function savePaymentMarks(marks: PaymentMark[]): Promise<FlowPaymentMarksSaved | null> {
+    setBusy(true);
+    setNotice(null);
+    const res = await apiPut<FlowPaymentMarksSaved>("/api/flow/payment-marks", { marks });
+    if (!res.ok) {
+      setNotice(errorText(res.error, "印を残せたか確かめられませんでした。一覧の今の印を確かめてください。"));
+    } else if (res.data.changed.length > 0) {
+      setNotice(
+        `${String(res.data.changed.length)} 件は、見ていた後でほかの人が印を変えたので、変えていません。`,
+      );
+    }
+    apply(await fetchDraft(true));
+    setBusy(false);
+    return res.ok ? res.data : null;
+  }
+
   const shown = (data?.groups ?? []).filter(hasContent);
   const propsOf = (group: FlowDraftGroup, response: FlowDraftResponse): DraftViewProps => ({
     task,
@@ -142,6 +160,7 @@ function Panel({ task }: { task: FlowTask }) {
     act: (draft, choice) => act(group.drafter, draft, choice),
     saveRecord,
     saveDealRecord: putRecord,
+    savePaymentMarks,
     reload,
     settle: (draftId, done, result) => settle(group.drafter, draftId, done, result),
   });

@@ -10,7 +10,11 @@ fn a_yomi(day: &str) -> FlowRecord {
         title: "架空商事".into(),
         pipeline: SHODAN.into(),
         stage: records::A_YOMI.into(),
-        props: [(format!("{PREFIX}{ORDER_RETURNED}"), day.to_string())].into(),
+        props: [
+            (format!("{PREFIX}{ORDER_RETURNED}"), day.to_string()),
+            ("order_signed_at".to_string(), day.to_string()),
+        ]
+        .into(),
         ..Default::default()
     }
 }
@@ -42,26 +46,27 @@ fn 人が入れた日とcloudsignの両方があっても1行で_確かめた分
     let doc = ":doc:abc";
     // (CloudSign で読めた時刻, 済みの行, 行の始まりと末尾)
     let cases: [(Option<&str>, Option<String>, (&str, &str)); 6] = [
-        (None, None, (hand, "")),
+        (None, None, (hand, BY_HAND)),
         (Some(same), None, (same, doc)),
         (
             Some(same),
-            Some(key(hand, "")),
-            ("2027-05-06T00:00:00+09:00", ""),
+            Some(key(hand, BY_HAND)),
+            ("2027-05-06T00:00:00+09:00", BY_HAND),
         ),
         (None, Some(key(same, doc)), (same, doc)),
         // 返った日より後に締結された申込書は、別の書類なので確かめ直す
-        (Some(later), Some(key(hand, "")), (later, doc)),
+        (Some(later), Some(key(hand, BY_HAND)), (later, doc)),
         // 前の契約で確かめた分は使わない
         (
             None,
             Some(key("2026-10-01T09:00:00+09:00", doc)),
-            (hand, ""),
+            (hand, BY_HAND),
         ),
     ];
     for (signed, done, want) in cases {
         let fed: Vec<_> = signed.into_iter().map(|at| read(at, doc)).collect();
-        let done: HashSet<String> = done.into_iter().collect();
+        let at = parse_hubspot_time("2027-05-10T12:00:00+09:00").unwrap();
+        let done: HashMap<_, _> = done.into_iter().map(|k| (k, at)).collect();
         let got = merge_returned("J13", &fed, vec![a_yomi(hand)], &done);
         assert_eq!(got.len(), 1, "{signed:?} {done:?}");
         let r = &got[0];
@@ -75,7 +80,7 @@ fn 人が入れた日とcloudsignの両方があっても1行で_確かめた分
     }
     // 印の無い取引は、読めたまま
     let fed = [read(same, doc)];
-    assert_eq!(merge_returned("J13", &fed, vec![], &HashSet::new()), fed);
+    assert_eq!(merge_returned("J13", &fed, vec![], &HashMap::new()), fed);
 }
 
 fn mark(deal: &str, value: &str) -> FlowRecordValue {

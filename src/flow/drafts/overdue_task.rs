@@ -9,7 +9,7 @@
 //! - 額を見せるのは、4-4 と同じく確かめた担当と管理者だけ (`access` の `COMPANY_WIDE` と同じ扱い)
 //!
 //! 経理の印 (D185、[`records::PAYMENT_CHECK`]) も並べ、シートの照らしと違えば両方を書く。
-//! 印だけでは催促の案を作らない (案を出す条件はシートの照らしのまま)。期日は仮なので、どの行にもそう書く。
+//! 印だけでは催促の案を作らない。「確かめた」の請求には、シートの照らしにかかわらず出さない (D188)。期日は仮なので、どの行にもそう書く。
 //!
 //! ## やらないこと
 //! シート・HubSpot に書かない。顧客に送らない。AI を呼ばない。
@@ -68,7 +68,7 @@ impl Drafter for OverdueTask {
                     "業務管理部と CS のどちら向けの行か分からないため、作っていません".into(),
                 ));
             };
-            let found = match payments::sheet() {
+            let mut found = match payments::sheet() {
                 Err(e) => Err(e.0),
                 Ok(sheet) => match payments::checked(ctx, &sheet).await {
                     Ok((m, _)) => Ok(m.notices.into_iter().find(|n| n.deal_id == task.object_id)),
@@ -76,6 +76,12 @@ impl Drafter for OverdueTask {
                 },
             };
             let mark = (ctx.records.iter()).find(|r| r.kind == records::PAYMENT_CHECK);
+            if let Ok(Some(n)) = &mut found {
+                let paid = (mark.iter().filter(|m| m.value == records::PAID))
+                    .map(|m| m.deal_id.clone())
+                    .collect();
+                payments::hold_paid(std::slice::from_mut(n), (!ctx.unread).then_some(&paid));
+            }
             Ok(with_mark(assemble(task, to, &found), to, &found, mark))
         })
     }

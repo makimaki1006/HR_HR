@@ -1596,6 +1596,7 @@ mod tests {
             AssigneeSource::DealField,
         );
         (t.key, t.object_id) = ("J23:11:1796000000".into(), "11".into());
+        t.can_mark_done = true;
         flow.set_tasks_for_test(vec![t]);
         let weekly = Flagged {
             deals: [("11".to_string(), [Topic::Expiry].into())].into(),

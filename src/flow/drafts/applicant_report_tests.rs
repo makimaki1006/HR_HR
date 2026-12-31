@@ -54,6 +54,7 @@ fn tasks(now: &str, d: &UnreportedDeal) -> Vec<FlowTask> {
         fallback_email: "",
         portal_id: "1234",
         done: &Default::default(),
+        marked: &Default::default(),
         default_lookback_days: 90,
         go_live: None,
     };

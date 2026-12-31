@@ -12,11 +12,12 @@ use crate::db::sheets_client::SheetsClient;
 use crate::flow::detect::BusinessCalendar;
 use crate::flow::hand;
 use crate::flow::order::billing::{
-    overdue_notices, yen_text, BillingSettings, OverdueAction, OverdueNotice,
+    effective_due_on, overdue_notices, yen_text, BillingSettings, OverdueAction, OverdueNotice,
 };
 use crate::flow::order::payments::{match_deposits, MatchReport, MatchSettings, Verdict};
 use crate::flow::order::{settings as order_settings, source};
 use crate::flow::records::{self, FlowRecordValue};
+use std::collections::BTreeSet;
 
 pub static DRAFTER: Payments = Payments;
 /// 催促の文面を並べる数の上限 (仮)
@@ -91,6 +92,23 @@ fn work(
         data,
         rep,
         notices,
+    }
+}
+
+/// 経理が入金を「確かめた」とした請求には、シートの照らしにかかわらず催促の案を出さない。
+/// 「入金を確かめる」に回す (D188)。`paid` は確かめた請求の取引 ID (印を読めなければ None = どれにも出さない)
+pub(super) fn hold_paid(notices: &mut [OverdueNotice], paid: Option<&BTreeSet<String>>) {
+    for n in notices.iter_mut().filter(|n| n.reminder_text.is_some()) {
+        let why = match paid {
+            None => "経理が付けた入金の印を読めなかったので、すでに確かめてあるかもしれません",
+            Some(p) if p.contains(&n.deal_id) => {
+                "経理が入金を「確かめた」と印を付けています（シートの照らしと食い違っています）"
+            }
+            Some(_) => continue,
+        };
+        n.action = OverdueAction::CheckDeposits;
+        n.reminder_text = None;
+        n.hold_reasons.push(why.into());
     }
 }
 
@@ -254,11 +272,23 @@ fn drafts(m: &Matched, dropped: usize) -> Vec<FlowDraft> {
 /// 一覧に出す計上の月の範囲の上限 (仮)
 const MAX_MONTHS: u32 = 12;
 
-/// 一覧に出すのは、いつ計上した分からか (仮)。期日 (翌月末) が動かし始める日より後になる分から。長くても [`MAX_MONTHS`]
-fn list_from(go_live: Option<chrono::NaiveDate>, today: chrono::NaiveDate) -> chrono::NaiveDate {
-    let oldest = source::month_range(today, MAX_MONTHS - 1).0;
+/// 一覧に出すのは、いつ計上した分からか (D188)。休みを直した後の期日が、動かし始める日以降になる月から。
+/// 長くても [`MAX_MONTHS`]。それより前の分は、今までのやり方で見る
+fn list_from(
+    go_live: Option<chrono::NaiveDate>,
+    today: chrono::NaiveDate,
+    cal: &BusinessCalendar,
+    settings: &BillingSettings,
+) -> chrono::NaiveDate {
     let from = go_live.unwrap_or(today).min(today);
-    source::month_range(from, 1).0.max(oldest)
+    (0..MAX_MONTHS)
+        .rev()
+        .map(|n| source::month_range(today, n).0)
+        .find(|m| {
+            let due = source::due_on(*m, settings);
+            effective_due_on(due, cal, settings.due_on_holiday) >= from
+        })
+        .unwrap_or(source::month_range(today, 0).0)
 }
 
 /// 計上の取引と印を並べる。印の無いもの・「まだ」を先に、期日の古い順
@@ -325,26 +355,30 @@ fn rows(
     out
 }
 
+type Marks = BTreeMap<String, FlowRecordValue>;
+
+/// 請求ごとの入金の印の全部 (取引 ID → 印)
+async fn read_marks(ctx: &DraftCtx) -> Result<Marks, DraftError> {
+    let unread = || DraftError("HR_HR の記録を読めないため、入金の印を出せません".into());
+    let audit = ctx.audit.as_ref().ok_or_else(unread)?;
+    let list = records::of_kind(audit, records::PAYMENT_CHECK).await;
+    let list = list.map_err(|_| unread())?.into_iter();
+    Ok(list.map(|m| (m.deal_id.clone(), m)).collect())
+}
+
 /// 請求ごとの印の下書き。`sheet` は照らせたときの結果、`why` は照らせなかった理由
-async fn marks(
+async fn marks_draft(
     ctx: &DraftCtx,
+    marks: &Marks,
     sheet: Option<&Matched>,
     why: Option<String>,
 ) -> Result<FlowDraft, DraftError> {
-    let audit = (ctx.audit.as_ref())
-        .ok_or_else(|| DraftError("HR_HR の記録を読めないため、入金の印を出せません".into()))?;
-    let marks: BTreeMap<String, FlowRecordValue> = records::of_kind(audit, records::PAYMENT_CHECK)
-        .await
-        .map_err(|_| DraftError("HR_HR の記録を読めないため、入金の印を出せません".into()))?
-        .into_iter()
-        .map(|m| (m.deal_id.clone(), m))
-        .collect();
     let hs = ctx.hubspot()?;
     let stages = super::accounting_file::stage_ids(hs, &["計上済み", "MF計上済み"]).await?;
     let (cfg, cal) = ctx.flow_rules().await;
     let (settings, today) = (order_settings::billing(ctx), ctx.now.date_naive());
-    let from = list_from(cfg.go_live_date, today);
-    let mut list = source::booked_between(hs, &stages[0], &stages[1], (from, today)).await?;
+    let from = list_from(cfg.go_live_date, today, &cal, &settings);
+    let mut list = source::booked_newest(hs, &stages[0], &stages[1], (from, today)).await?;
     // 「まだ」と入れた請求は、範囲より前でも出し続ける
     let had: std::collections::HashSet<&str> =
         list.deals.iter().map(|d| d.deal_id.as_str()).collect();
@@ -354,17 +388,18 @@ async fn marks(
         .collect();
     let older = source::booked_by_ids(hs, &stages[0], &stages[1], &older).await?;
     list.deals.extend(older.into_iter().map(|(d, _)| d));
-    let rows = rows(&list.deals, &marks, sheet, today, &cal, &settings);
+    let rows = rows(&list.deals, marks, sheet, today, &cal, &settings);
     let count = |v: &str| rows.iter().filter(|r| r.mark == v).count();
     let mut warnings: Vec<String> = why.into_iter().collect();
     warnings.push(DUE_NOTE.into());
     if list.truncated {
-        warnings.push("取引が多く、読み取りの上限までしか並べていません".into());
+        warnings
+            .push("取引が多く、新しく計上した分から読み取りの上限までしか並べていません".into());
     }
     let clash = rows.iter().filter(|r| r.conflict).count();
     if clash > 0 {
         warnings.push(format!(
-            "シートの照らしと印が食い違う請求が {clash} 件あります（一覧の先頭）。シートの照らしのとおりに扱っています"
+            "シートの照らしと印が食い違う請求が {clash} 件あります（一覧の先頭）。「確かめた」の請求には催促の案を出していません"
         ));
     }
     Ok(FlowDraft {
@@ -377,7 +412,7 @@ async fn marks(
             count(records::PAID)
         ),
         body_text: Some(format!(
-            "{} から後に計上した取引です。口座で入金を見て、1 件ずつ印を付けてください（HR_HR の記録。HubSpot・シートには書きません）。\n「まだ入っていない」で支払期日を過ぎた分は、業務管理部と CS の「やること」に出ます。印の無い分は、未入金とは扱いません。",
+            "{} から後に計上した取引です。口座で入金を見て、印を付けてください。選んでまとめて「確かめた」にもできます（HR_HR の記録。HubSpot・シートには書きません）。\n「まだ入っていない」で支払期日を過ぎた分は、業務管理部と CS の「やること」に出ます。印の無い分は、未入金とは扱いません。",
             from.format("%Y-%m-%d")
         )),
         payments: Some(rows),
@@ -493,17 +528,28 @@ impl Drafter for Payments {
                 Ok(sheet) => checked(ctx, &sheet).await,
                 Err(e) => Err(e),
             };
+            let marks = read_marks(ctx).await;
             match read {
-                Ok((m, dropped)) => {
+                Ok((mut m, dropped)) => {
+                    let paid = marks.as_ref().ok().map(|marks| {
+                        (marks.values().filter(|r| r.value == records::PAID))
+                            .map(|r| r.deal_id.clone())
+                            .collect()
+                    });
+                    hold_paid(&mut m.notices, paid.as_ref());
                     let mut out = drafts(&m, dropped);
-                    match marks(ctx, Some(&m), None).await {
+                    let top = match &marks {
+                        Ok(marks) => marks_draft(ctx, marks, Some(&m), None).await,
+                        Err(e) => Err(DraftError(e.0.clone())),
+                    };
+                    match top {
                         Ok(d) => out.insert(0, d),
                         Err(e) => out[0].warnings.push(e.0),
                     }
                     Ok(out)
                 }
                 // シートで照らせなくても、請求ごとの印は入れられる
-                Err(e) => Ok(vec![marks(ctx, None, Some(e.0)).await?]),
+                Err(e) => Ok(vec![marks_draft(ctx, &marks?, None, Some(e.0)).await?]),
             }
         })
     }

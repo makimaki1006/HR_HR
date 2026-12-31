@@ -2,7 +2,7 @@
 //!
 //! | 決まり | 印 ([`records`]) | 鍵・シートで読めたとき |
 //! |---|---|---|
-//! | J13・J13c 申込書が返ってきた | [`records::ORDER_RETURNED`] (商談の取引) | 読めた方の行にする。1 つの取引に 1 行 |
+//! | J13 申込書が返ってきた | [`records::ORDER_RETURNED`] (商談の取引) | 読めた方の行にする。1 つの取引に 1 行 |
 //! | J16e 入金の期日を過ぎた | [`records::PAYMENT_CHECK`] (計上の取引) | シートの照らしの行にする。印と違えば両方を題に書く |
 //!
 //! - 周回ごとに作る (朝の計算は待たない)。HubSpot・シートには書かない
@@ -13,7 +13,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
 
-use super::detect::{jst, BusinessCalendar, FlowRecord, UNSURE};
+use super::detect::{
+    parse_hubspot_time, split_key, BusinessCalendar, FlowRecord, BY_HAND, CONTRACT_CLOSED_AT,
+    UNSURE,
+};
 use super::order::billing::{effective_due_on, BillingSettings};
 use super::order::source;
 use super::read::ReadStats;
@@ -51,23 +54,48 @@ pub(super) fn takes_marks(source: Option<RecordSource>) -> bool {
 // ---------------------------------------------------------------------------
 
 /// 「申込書が返った日」が入った、今 A ヨミにいる取引。`read` は A ヨミの取引を読む決まり (J10・J10c) の記録。
-/// 前の契約で入れた印かは、ほかの記録と同じ決まりで見る ([`records::attach`])
+/// 前の契約で入れた印かは、「申込書を送った日」と同じ決まりで見る ([`records::attach`])。
+/// `closed` は、取引が最後に成約・納品管理へ入った日時。
+///
+/// 行の始まりは返った日。間違えて成約へ移して戻した日のうちに入れ直したときは、入れた時刻にする
+/// (返った日の 0 時のままだと、前に済みにした行と同じものになり、どの行も出ない)
 pub(super) fn returned<'a>(
     own: &[FlowRecordValue],
     read: impl Iterator<Item = &'a FlowRecord>,
+    closed: &HashMap<String, DateTime<FixedOffset>>,
 ) -> Vec<FlowRecord> {
-    let marked: HashSet<&str> = (own.iter())
+    let marked: HashMap<&str, &FlowRecordValue> = (own.iter())
         .filter(|v| v.kind == ORDER_RETURNED)
-        .map(|v| v.deal_id.as_str())
+        .map(|v| (v.deal_id.as_str(), v))
         .collect();
     let mut seen = HashSet::new();
     let mut out: Vec<FlowRecord> = read
         .filter(|r| r.pipeline == SHODAN && r.stage == records::A_YOMI)
-        .filter(|r| marked.contains(r.id.as_str()) && seen.insert(r.id.as_str()))
+        .filter(|r| marked.contains_key(r.id.as_str()) && seen.insert(r.id.as_str()))
         .cloned()
         .collect();
+    for r in &mut out {
+        if let Some(c) = closed.get(&r.id) {
+            r.props.insert(CONTRACT_CLOSED_AT.into(), c.to_rfc3339());
+        }
+    }
     records::attach(&mut out, own, &HashSet::new());
-    out.retain(|r| returned_on(r).is_some());
+    out.retain_mut(|r| {
+        let Some(v) = marked.get(r.id.as_str()) else {
+            return false;
+        };
+        if returned_on(r).is_none() {
+            return false;
+        }
+        let day = parse_hubspot_time(&v.value);
+        let reentered = closed
+            .get(&r.id)
+            .is_some_and(|c| day.is_some_and(|d| d < *c));
+        let start = if reentered { &v.at } else { &v.value };
+        let property = RecordSource::OrderReturned.start_property();
+        r.props.insert(property.into(), start.clone());
+        true
+    });
     out
 }
 
@@ -81,26 +109,28 @@ fn returned_on(r: &FlowRecord) -> Option<NaiveDate> {
 /// - 返った日より後 (同じ日も) の申込書をもう確かめてあれば (「済み」)、その行のままにする
 ///   (鍵が入って読めるようになった・読む範囲の 14 日を過ぎた、だけで確かめ直しにしない)。
 ///   返った日より後に締結された申込書は、別の書類なので確かめ直してもらう
+///
+/// `marked` は「済み」の印 (判定と同じ [`super::detect::DetectCtx::marked`])
 pub(super) fn merge_returned(
     rule_id: &str,
     fed: &[FlowRecord],
     hand: Vec<FlowRecord>,
-    done: &HashSet<String>,
+    marked: &HashMap<String, DateTime<FixedOffset>>,
 ) -> Vec<FlowRecord> {
     let start = RecordSource::OrderReturned.start_property();
-    let marked: HashSet<String> = hand.iter().map(|r| r.id.clone()).collect();
+    let by_hand: HashSet<String> = hand.iter().map(|r| r.id.clone()).collect();
     let mut out: Vec<FlowRecord> = (fed.iter())
-        .filter(|r| !marked.contains(&r.id))
+        .filter(|r| !by_hand.contains(&r.id))
         .cloned()
         .collect();
     for mut r in hand {
         let Some(day) = returned_on(&r) else {
             continue;
         };
-        let signed = |f: &FlowRecord| f.prop(start).and_then(super::detect::parse_hubspot_time);
+        let signed = |f: &FlowRecord| f.prop(start).and_then(parse_hubspot_time);
         let read = (fed.iter().filter(|f| f.id == r.id)).max_by_key(|f| signed(f));
         let newer = read.is_some_and(|f| signed(f).is_some_and(|s| s.date_naive() > day));
-        let checked = (!newer).then(|| checked_since(rule_id, &r.id, day, done));
+        let checked = (!newer).then(|| checked_since(rule_id, &r, day, marked));
         r.title = match read {
             Some(f) => f.title.clone(),
             None => format!(
@@ -111,11 +141,21 @@ pub(super) fn merge_returned(
         };
         let (at, suffix) = match (checked.flatten(), read) {
             (Some((at, suffix)), _) => (at.to_rfc3339(), suffix),
-            (None, Some(f)) => (
-                f.prop(start).unwrap_or_default().to_string(),
-                f.key_suffix.clone(),
+            (None, Some(f)) => {
+                // この商談のものだと、人の記録で分かる (返った日より後の別の書類は、分からないまま)
+                let suffix = match f.key_suffix.as_str() {
+                    "" if !newer => BY_HAND,
+                    s => s,
+                };
+                (
+                    f.prop(start).unwrap_or_default().to_string(),
+                    suffix.to_string(),
+                )
+            }
+            (None, None) => (
+                r.prop(start).unwrap_or_default().to_string(),
+                BY_HAND.to_string(),
             ),
-            (None, None) => (day.to_string(), String::new()),
         };
         r.props.insert(start.into(), at);
         r.props.remove(UNSURE);
@@ -125,22 +165,21 @@ pub(super) fn merge_returned(
     out
 }
 
-/// `day` から後の始まりで「済み」になっている行の (始まり, key の末尾)。一番新しいもの
+/// `day` から後の始まりで「済み」になっている行の (始まり, key の末尾)。一番新しいもの。
+/// 最後の成約・納品管理より前のものは、前の契約の分なので見ない ([`super::detect::done_marks`] と同じ)
 fn checked_since(
     rule_id: &str,
-    deal: &str,
+    r: &FlowRecord,
     day: NaiveDate,
-    done: &HashSet<String>,
+    marked: &HashMap<String, DateTime<FixedOffset>>,
 ) -> Option<(DateTime<FixedOffset>, String)> {
-    let head = format!("{rule_id}:{deal}:");
-    done.iter()
-        .filter_map(|k| {
-            let rest = k.strip_prefix(&head)?;
-            let end = rest.find(':').unwrap_or(rest.len());
-            let at = DateTime::from_timestamp(rest[..end].parse().ok()?, 0)?;
-            Some((at.with_timezone(&jst()), rest[end..].to_string()))
+    let closed = r.prop(CONTRACT_CLOSED_AT).and_then(parse_hubspot_time);
+    (marked.keys())
+        .filter_map(|k| split_key(rule_id, k))
+        .filter(|(deal, at, _)| {
+            *deal == r.id && at.date_naive() >= day && closed.is_none_or(|c| *at >= c)
         })
-        .filter(|(at, _)| at.date_naive() >= day)
+        .map(|(_, at, suffix)| (at, suffix.to_string()))
         .max()
 }
 

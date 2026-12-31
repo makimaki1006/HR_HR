@@ -413,6 +413,81 @@ fn link(from: &str, to: &str, id: &str, tos: &[i64]) -> ((String, String, String
     ((from.into(), to.into(), id.into()), tos.to_vec())
 }
 
+/// 同じ検索をする決まり (J17b・J18) は 1 周に 1 回だけ読む。項目は両方の分を読み、判定は別々にする
+#[tokio::test]
+async fn 同じ検索をする決まりは1周に1回だけ読む() {
+    let deal = json!({"id": "60", "properties": {
+        "dealname": "架空取引60", "pipeline": "21596025", "dealstage": "52016153",
+        "hs_v2_date_entered_current_stage": "2026-12-15T03:00:00Z",
+        "hubspot_owner_id": "101", "consultant": "201", "contract_start_date": "2026-12-20"
+    }});
+    let (client, st) = start_fake(Fake {
+        results: vec![("52016153".into(), deal)],
+        ..Default::default()
+    })
+    .await;
+    let flow = Arc::new(FlowState::new(true));
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = r.id == "J17b" || r.id == "J18";
+    }
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    // J17b は初回 MTG の予定日の記録も見るので、監査 DB を渡す
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let s = flow.run_cycle(&client, Some(&audit), at(NOW), "1234").await;
+    assert_eq!(s.searches as usize, searches(&st));
+    assert_eq!(s.searches - s.range_searches, 1);
+    let mut rows: Vec<String> = (flow.snapshot().tasks.iter())
+        .map(|t| t.junction.clone())
+        .collect();
+    rows.sort();
+    assert_eq!(rows, ["J17b", "J18"]);
+}
+
+/// ステージだけが違う検索 (J08c・J08d) は、起動した直後の周回では 1 回にまとめ、行は決まりごとに分ける。
+/// J09b は架電禁止・ブロックの理由の条件があるので、まとめずに読む
+#[tokio::test]
+async fn ステージだけが違う検索は1回にまとめて_自分のステージの分だけを使う() {
+    let deal = |id: &str, pipeline: &str, stage: &str| {
+        json!({"id": id, "properties": {
+            "dealname": format!("架空取引{id}"), "pipeline": pipeline, "dealstage": stage,
+            "hs_v2_date_entered_current_stage": "2026-11-20T03:00:00Z", "hubspot_owner_id": "101"
+        }})
+    };
+    let (client, st) = start_fake(Fake {
+        results: vec![
+            ("52035889".into(), deal("60", "21724969", "52035889")),
+            ("1422048803".into(), deal("61", "21724969", "1422048803")),
+            ("1330563334".into(), deal("62", "753186575", "1330563334")),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let flow = Arc::new(FlowState::new(true));
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = ["J08c", "J08d", "J09b"].contains(&r.id.as_str());
+    }
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    flow.run_cycle(&client, None, at("2026-12-21T10:00:00+09:00"), "1234")
+        .await;
+    assert_eq!(searches(&st), 2);
+    let mut rows: Vec<(String, Option<u32>)> = (flow.snapshot().tasks.iter())
+        .map(|t| (t.junction.clone(), t.count))
+        .collect();
+    rows.sort();
+    let want = ["J08c", "J08d", "J09b"].map(|j| (j.to_string(), Some(1)));
+    assert_eq!(rows, want);
+}
+
 async fn only(rule: &str) -> Arc<FlowState> {
     let flow = Arc::new(FlowState::new(true));
     let mut cfg = config();
@@ -1482,6 +1557,30 @@ async fn hr_hrの中の計算から受け取る決まりは渡された記録で
         .any(|(_, _, b)| b.contains("unreported_since")));
 }
 
+/// D182: 申込書の計算ができないこと・計算の注意は、商談の担当に出す「成約へ移す」の名前でも出す
+#[tokio::test]
+async fn 申込書の計算の注意は成約へ移すの担当にも見える() {
+    use super::rules::RecordSource::OrderReturned;
+    let (client, _st) = start_fake(Fake::default()).await;
+    let flow = flow_with_config().await;
+    let told = |label: &str, why: &str| {
+        (flow.response(at(NOW), |_| true).problems.iter())
+            .any(|p| p.starts_with(&format!("「{label}」")) && p.contains(why))
+    };
+    for (fed, why) in [
+        (Err("読めません".to_string()), "読めません"),
+        (
+            Ok((vec![], vec!["一部だけです".to_string()])),
+            "一部だけです",
+        ),
+    ] {
+        flow.feed(OrderReturned, fed);
+        flow.run_cycle(&client, None, at(NOW), "1234").await;
+        assert!(told("申込書が返ってきた", why), "{why}");
+        assert!(told("成約へ移す", why), "{why}");
+    }
+}
+
 #[tokio::test]
 async fn 担当ごとの件数は周回のあとに全員をまとめて数え_次の周回で出す() {
     let owner_deal = json!({"id": "70", "properties": {
@@ -2101,7 +2200,9 @@ async fn 注意書きは本人の仕事の種類の分だけ返す() {
     assert!(mine.contains(cs) && !mine.contains(head), "{mine}");
 
     // コンサルの行を持つ人
-    flow.set_tasks_for_test(vec![count_row("J22:9:1", "J22", TESTER)]);
+    let mut row = count_row("J22:9:1", "J22", TESTER);
+    row.can_mark_done = true;
+    flow.set_tasks_for_test(vec![row]);
     let mine = problems(TESTER).await;
     assert!(mine.contains(cs), "{mine}");
     assert!(!mine.contains(sales) && !mine.contains(head), "{mine}");
@@ -2297,7 +2398,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 48);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 52);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(
