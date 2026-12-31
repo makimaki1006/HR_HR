@@ -2686,7 +2686,11 @@ fn j24bのヨミの契約は動かし始めの週に満了しても畳まれな�
         assert_eq!(out.tasks.len(), 1, "{exp}: {:?}", out.tasks);
         let t = &out.tasks[0];
         // 1/11 は祝日なので、期限は次の営業日 (D183)
-        let due = if exp == "2027-01-11" { "2027-01-12" } else { exp };
+        let due = if exp == "2027-01-11" {
+            "2027-01-12"
+        } else {
+            exp
+        };
         assert_eq!(t.due_on, due);
         assert_eq!(t.overdue_days, 0, "{exp}");
         assert!(!super::worker::is_carried(t, run.cfg.go_live_date), "{exp}");
