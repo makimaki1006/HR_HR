@@ -53,6 +53,8 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J03: "list", // 取り込み → FS と BPO に配る
   J03c: "list", // 配った → 同じ会社が FS と BPO の両方にある
   J04: "call", // 配った → 架電を始める
+  J04c: "call", // 再架電日を入れた → 再架電日が来たら架電する
+  J04d: "call", // 日程確保・SV依頼・番号検索 → 次回架電日を入れる
   J05: "call", // 架電 → アポ日確定
   J05b: "call", // 毎週: ユニット長の 1on1 の材料
   J11: "call", // 失注 → 期間を空けて架電に戻る

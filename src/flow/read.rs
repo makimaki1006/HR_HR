@@ -1274,10 +1274,12 @@ pub async fn count_orphans(
     // 退職した人の分も、担当が空の分も、始まりの下限を外す (古いリストを配ったまま辞めた人の分も数える)
     let mut whole = p.clone();
     whole.lo_ms = NaiveDate::from_ymd_opt(2000, 1, 1).map_or(0, day_start_ms);
-    // 退職した人の分 (100 人ずつまとめて数え、足す)
+    // 退職した人の分 (100 人ずつまとめて数え、足す)。見る範囲より前に始まった分を別の重みにしておき、
+    // 「範囲より前から止まっている取引」の件数から引く (同じ取引を二重に数えない)。行は 1 つにまとまる
+    let old_split = Some(rule.cutoff(today, default_lookback));
     let mut sum = (Count::default(), Count::default(), None);
     for chunk in retired.chunks(IN_VALUES) {
-        let (all, fresh, sp) = count_by(client, rule, &whole, split, stats, |s, g| {
+        let (all, fresh, sp) = count_by(client, rule, &whole, old_split, stats, |s, g| {
             replace(s, g, f_values(owner_property, "IN", chunk.to_vec()), None)
         })
         .await?;

@@ -1,7 +1,7 @@
 import { CrmModeSwitch } from './CrmModeSwitch';
 import { FailedWritesBadge } from './FailedWritesBadge';
 import { WINBACK_RESULT_NOTE, WINBACK_UNREAD_EMPTY, winbackExcludedNotes, winbackFetch, winbackNote } from './winbackList';
-import { RECALL_EMPTY, RECALL_RECENT_DAYS, RECALL_SECTION_LABELS, recallFetch, recallHeadAt, recallNote, recallNotes, recallOld, recallSummaryOf, recallUrl } from './recallList';
+import { RECALL_EMPTY, RECALL_RECENT_DAYS, RECALL_SECTION_LABELS, recallCalledOnly, recallFetch, recallHeadAt, recallNote, recallNotes, recallOld, recallSummaryOf, recallUrl } from './recallList';
 import './applicants.css';
 import { QueueToolbar } from './QueueToolbar';
 import { QueuePipelinePicker } from './QueuePipelinePicker';
@@ -297,7 +297,7 @@ const QueueRow = memo(function QueueRow({ item, ownerName, selected, focusable, 
       {item.winback?.notices.map(n => <span key={n} className="cq-row-notice">⚠ {n}</span>)}
       {item.recall && <span className="cq-row-extra" data-testid="queue-row-recall">
         再架電 <span className="cq-row-extra-v">{ymd(item.recall.recall_on) ?? '日付なし'}{item.recall.recall_time && ` ${item.recall.recall_time}時`}</span>
-        {item.recall.called_on && <> <span className="cq-sep" aria-hidden="true">·</span> 再架電日のあとの電話 <span className="cq-row-extra-v">{ymd(item.recall.called_on)}</span></>}</span>}
+        {item.recall.called_on && <> <span className="cq-sep" aria-hidden="true">·</span> 再架電日以降の連絡 <span className="cq-row-extra-v">{ymd(item.recall.called_on)}</span></>}</span>}
       {item.recall?.notices.map(n => <span key={n} className="cq-row-notice">⚠ {n}</span>)}
       {extra.length > 0 && <span className="cq-row-extra" title={extraLine(extra)} data-testid="queue-row-extra">
         {extra.map((x, i) => <span key={x.label}>{i > 0 && <span className="cq-sep" aria-hidden="true"> · </span>}{x.label} <span className="cq-row-extra-v">{x.text}</span></span>)}
@@ -325,7 +325,8 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   const [mode, setMode] = useState<QueueMode>(() => winback || recall ? 'live' : parseMode(search));
   const [filters, setFilters] = useState<QueueFilters>(() => winback ? DEFAULT_FILTERS : recall ? { ...DEFAULT_FILTERS, owner: parseFilters(search).owner } : parseFilters(search));
   const [recallOlder] = useState(() => recallOld(search));
-  const recallFetcher = useMemo(() => recall ? recallFetch(recallOlder) : undefined, [recall, recallOlder]);
+  const [recallCalled] = useState(() => recallCalledOnly(search));
+  const recallFetcher = useMemo(() => recall ? recallFetch(recallOlder, recallCalled) : undefined, [recall, recallOlder, recallCalled]);
   const [breakdownOpen, setBreakdownOpen] = useState(false);
   const [initialQueue] = useState(() => queueQuery(search));
   const [initialQueueKey] = useState(() => filtersKey(filters));
@@ -1022,6 +1023,11 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
         <p>{recallNote(recallOlder)}{' '}
           {recallOlder ? <a href={recallUrl(false, filters.owner)}>{RECALL_RECENT_DAYS} 日以内に戻す</a>
             : recallSummary?.older != null && recallSummary.older > 0 && <a href={recallUrl(true, filters.owner)} data-testid="recall-older">{RECALL_RECENT_DAYS} 日より前の再架電日（{recallSummary.older.toLocaleString('ja-JP')} 件。かけた分を含む）を見る</a>}</p>
+        {/* かけた分は、まだかけていない分を読み終えてから出るので、件数と、その分だけを開く入口を上に出す */}
+        <p data-testid="recall-called">{recallCalled
+          ? <a href={recallUrl(recallOlder, filters.owner)}>{RECALL_SECTION_LABELS.open}分から見る</a>
+          : (recallSummary?.called ?? 0) > 0 && <a href={recallUrl(recallOlder, filters.owner, true)} data-testid="recall-called-link">
+            {RECALL_SECTION_LABELS.called}の取引だけを見る（ここまで読んだ分で {(recallSummary?.called ?? 0).toLocaleString('ja-JP')} 件）</a>}</p>
       </div>
       : <QueueToolbar summary={toolbarSummary} keepOpen={panelOpen || sortOpen} onClose={closeToolbar}>
     <form ref={filterBarRef} className="cq-filters" aria-label="絞り込みと並び替え" onSubmit={e => { e.preventDefault(); update({ q: qDraft }); }}>

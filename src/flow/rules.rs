@@ -215,6 +215,8 @@ pub enum Condition {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         business_days: Option<u32>,
     },
+    /// 日付の項目が今日より前 (空は成り立つ)。例: 先の予定 (再架電日など) が今日以降に入っていれば出さない (D198)
+    DatePassed { property: String },
     /// 日時の項目が始まりより後でない (空は成り立つ)。例: 始まりより後に架電したら消える
     NotAfterStart { property: String },
     /// 同じ会社に、始まりの元の日 (解約) より後に作られた取引が無い。読み取り側が調べて渡す
@@ -310,6 +312,7 @@ impl Condition {
             | Condition::NotSameDay { property, .. }
             | Condition::UnrecordedSinceGoLive { property, .. }
             | Condition::DateNotPassed { property, .. }
+            | Condition::DatePassed { property }
             | Condition::NotAfterStart { property }
             | Condition::SpanLongerThan { property, .. }
             | Condition::DaysPassedSince { property, .. }

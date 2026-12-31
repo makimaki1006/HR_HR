@@ -252,6 +252,153 @@
    "app_url": "/app/crm"
   },
   {
+   "id": "J04c",
+   "note": "D195・D200（仮）。リクロジ受注管理_アポ前の、架電一覧で次回日を見て出すステージで、再架電日が今日以前の取引を担当ごとに数える（アポ前に残る次回架電日は BPO にいたときの値なので見ない）。架電の画面の「再架電日が来た」の並びと同じ取引を数え、行はその並びを開く。並びは、まだかけていない分と、再架電日のあとに電話した（日付が古いままの）分に分けて出すが、件数は両方を合わせた数（電話した記録は担当者への通話まで読むので、件数では分けない）。担当 1 人の件数の検索は条件が 6 個ちょうどで、架電禁止先の印は足せないので、その取引も数える。J04 と同じく、1 日 1 回、周回の外で数える。退職・空の担当の分は数えない",
+   "label": "再架電日が来た取引に架電する",
+   "step_from": "再架電日を入れた",
+   "action": "再架電日が来た取引に架電する。もうかけた取引は、次の再架電日を入れ直す（両方を合わせた件数です。架電禁止先の印の取引も数えています）",
+   "kind": "in_stage",
+   "stages": [
+    {
+     "pipeline": "default",
+     "stage_id": "presentationscheduled"
+    },
+    {
+     "pipeline": "default",
+     "stage_id": "decisionmakerboughtin"
+    },
+    {
+     "pipeline": "default",
+     "stage_id": "closedwon"
+    },
+    {
+     "pipeline": "default",
+     "stage_id": "122445644"
+    },
+    {
+     "pipeline": "default",
+     "stage_id": "122445645"
+    },
+    {
+     "pipeline": "default",
+     "stage_id": "1435377571"
+    },
+    {
+     "pipeline": "default",
+     "stage_id": "1435377572"
+    },
+    {
+     "pipeline": "default",
+     "stage_id": "1435440973"
+    },
+    {
+     "pipeline": "default",
+     "stage_id": "1435376679"
+    },
+    {
+     "pipeline": "default",
+     "stage_id": "1332175104"
+    },
+    {
+     "pipeline": "default",
+     "stage_id": "1366400580"
+    },
+    {
+     "pipeline": "default",
+     "stage_id": "qualifiedtobuy"
+    },
+    {
+     "pipeline": "default",
+     "stage_id": "1387263026"
+    },
+    {
+     "pipeline": "default",
+     "stage_id": "1430705153"
+    }
+   ],
+   "start_property": "risuto_saikadennbi",
+   "conditions": [
+    {
+     "op": "not_empty",
+     "property": "hubspot_owner_id"
+    },
+    {
+     "op": "empty",
+     "property": "bpo_3"
+    },
+    {
+     "op": "empty",
+     "property": "bpo_4"
+    }
+   ],
+   "aggregate": "owner",
+   "due": {
+    "business_days": 1
+   },
+   "assignee": [
+    {
+     "owner_property": "hubspot_owner_id"
+    },
+    {
+     "role": "事業部長"
+    }
+   ],
+   "lookback_days": 3650,
+   "read_daily_at": "07:00",
+   "app_url": "/app/crm?list=recall"
+  },
+  {
+   "id": "J04d",
+   "note": "D195・D205（仮）。BPO の「日程確保」「SV依頼案件」「番号検索依頼中」で、次回架電日が空の取引を担当ごとに数える。次回架電日が空だと架電一覧に出ない。架電一覧のステージの表には足さない。担当 1 人の件数の検索は条件が 6 個ちょうどで、ブロックの理由は足せないので、その取引も数える。J04 と同じく、1 日 1 回、周回の外で数える。担当が退職・空なら、確かめた SV に出す（D193）",
+   "label": "次回架電日を入れる",
+   "step_from": "日程確保・SV依頼・番号検索に移った",
+   "action": "次回架電日が空なので、次にかける日を入れる（ブロックの理由のある取引も数えています）",
+   "kind": "in_stage",
+   "stages": [
+    {
+     "pipeline": "753186575",
+     "stage_id": "1319310149"
+    },
+    {
+     "pipeline": "753186575",
+     "stage_id": "1448079987"
+    },
+    {
+     "pipeline": "753186575",
+     "stage_id": "1274330477"
+    }
+   ],
+   "conditions": [
+    {
+     "op": "not_empty",
+     "property": "hubspot_owner_id"
+    },
+    {
+     "op": "empty",
+     "property": "bpo_13"
+    },
+    {
+     "op": "empty",
+     "property": "bpo_3"
+    }
+   ],
+   "aggregate": "owner",
+   "due": {
+    "business_days": 1
+   },
+   "assignee": [
+    {
+     "owner_property": "hubspot_owner_id"
+    },
+    {
+     "instead": "SV"
+    }
+   ],
+   "lookback_days": 3650,
+   "read_daily_at": "07:00",
+   "app_url": "/app/crm"
+  },
+  {
    "id": "J05b",
    "note": "ユニット長の 1on1 の前に、1 人 1 枚の材料を出す。曜日は calendar で変える。仮",
    "label": "1on1 の材料",
@@ -941,7 +1088,7 @@
   },
   {
    "id": "J11",
-   "note": "R4（仮）。商談済リード・新　商談実施済リードの今のステージに入った日 + 90 日。最終架電日（bpo_20・risuto_kadennbi）のどちらかがその日以降なら消える。T_ターゲット外案件・再アプローチの必要なしは外す。60 分おき。D85: 担当ごとに 1 行にまとめる（仮）。D152（仮）: J25 と同じく「再契約の先」の一覧の決まりで、架電禁止・担当者ブロック・着信拒否の会社（同じ会社のほかの取引を含む）と契約が続いている会社を、担当ごとに数える前に外す。答えは 24 時間使い、1 周 50 件ずつ確かめる（確かめの続きは検索を読み直さない）。まだ確かめていない・確かめられなかった取引も数えない",
+   "note": "R4（仮）。商談済リード・新　商談実施済リードの今のステージに入った日 + 90 日。最終架電日（bpo_20・risuto_kadennbi）のどちらかがその日以降なら消える。T_ターゲット外案件・再アプローチの必要なしは外す。60 分おき。D85: 担当ごとに 1 行にまとめる（仮）。D152（仮）: J25 と同じく「再契約の先」の一覧の決まりで、架電禁止・担当者ブロック・着信拒否の会社（同じ会社のほかの取引を含む）と契約が続いている会社を、担当ごとに数える前に外す。答えは 24 時間使い、1 周 50 件ずつ確かめる（確かめの続きは検索を読み直さない）。まだ確かめていない・確かめられなかった取引も数えない。D198（仮）: 先の予定（再架電日・次回架電日・FS次回アクション日）のどれかが今日以降に入っていれば出さない",
    "label": "失注から期間を空けて架電に戻す",
    "step_from": "商談済リードに移った",
    "action": "期間を空けて架電する",
@@ -968,6 +1115,18 @@
     },
     {
      "op": "winback_clear"
+    },
+    {
+     "op": "date_passed",
+     "property": "risuto_saikadennbi"
+    },
+    {
+     "op": "date_passed",
+     "property": "bpo_13"
+    },
+    {
+     "op": "date_passed",
+     "property": "date_of_next_action"
     }
    ],
    "due": {

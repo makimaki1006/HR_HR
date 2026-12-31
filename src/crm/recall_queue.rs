@@ -8,11 +8,13 @@
 //!   電話した記録は、取引の架電日 (`risuto_kadennbi`)・最終架電日 (`bpo_20`)・最終コンタクト (`notes_last_contacted`) と、
 //!   取引の担当者 (コンタクト) の発信の通話 (通話の記録が無いコンタクトは、コンタクトの最終コンタクト)。
 //!   つながったかどうかは見ない。当日の発信は、再架電日を書いた時刻を読まないので「かけた」にする。
-//!   コンタクトを読めなかった取引は、まだかけていない分として黙って出さず「かけたかを確かめられていません」と添える。
+//!   担当者・通話を一部でも読めなかった取引は、まだかけていない分として黙って出さず「かけたかを確かめられていません」と添える。
+//!   取引の最終コンタクト・担当者の最終コンタクトはメール・MTG も含むので、行には「連絡の記録があります」と出す。
 //! - 並び: 再架電日の新しい順。まだかけていない分を出し終えたら、先頭から読み直して、かけた分だけを出す
 //!   (「再契約の先」の一覧と同じ進め方。`mark`)。30 日より前の再架電日は別に読む (`old=1`。画面は折りたたむ)。
 //! - 担当: 架電一覧と同じ (`owner` 未指定は、管理者 = 全員分、それ以外 = 自分)。
-//! - HubSpot (読み取りだけ): 1 ページ 25 件につき Search 1 回・関連 2 回・担当者と会社の batch read 2 回、
+//! - HubSpot (読み取りだけ): 1 ページ 25 件につき Search 1 回・関連 3 回 (担当者の関連は、一部でも読めなければ失敗とみなす
+//!   読み方でもう 1 回)・担当者と会社の batch read 2 回、
 //!   コンタクトの最終コンタクトの batch read 1 回。最終コンタクトが再架電日以降のコンタクトだけ、
 //!   通話の関連 1 回と通話の batch read (100 件ごと)。1 ページ目だけ、30 日より前の件数を数える Search 1 回。60 秒覚える。
 
@@ -48,7 +50,7 @@ pub struct CallQueueRecall {
     pub recall_time: Option<String>,
     /// 再架電日の当日以降に電話したか
     pub status: RecallStatus,
-    /// 再架電日の当日以降に最後に電話した日 (JST、`YYYY-MM-DD`)
+    /// 再架電日の当日以降に、最後に連絡の記録がある日 (JST、`YYYY-MM-DD`。メール・MTG・着信のこともある)
     pub called_on: Option<String>,
     /// かける前に確かめること
     pub notices: Vec<String>,
@@ -182,7 +184,8 @@ struct ContactCalls {
 
 /// `need`: (コンタクト ID, そのコンタクトの取引の一番古い再架電日)。最終コンタクトが一番古い再架電日より前なら、
 /// その後に記録した通話は無いので通話を読まない (最終コンタクトは、記録した通話でも動く)。
-/// 読めなかったコンタクトは `day` に入れず、失敗を返す (読めた分は使う)
+/// 読めなかったコンタクト (返ってこなかった・通話の一部が返ってこなかった) は `day` に入れず
+/// (取引は「確かめられていません」になる)、失敗を返す (読めた分は使う)
 async fn read_contact_calls(
     client: &HubSpotClient,
     need: &HashMap<String, NaiveDate>,
@@ -204,15 +207,16 @@ async fn read_contact_calls(
             nz(c, LAST_CONTACTED).and_then(|v| jst_day(&v)),
         );
     }
-    // 返ってこなかったコンタクト (消された・読めない) は、電話の記録が無いものとする
+    // 返ってこなかったコンタクトは、電話したかを確かめられないので入れない
     let mut check: Vec<String> = Vec::new();
     for id in &ids {
         let since = need[id];
-        match last.get(id).copied().flatten() {
-            Some(d) if d >= since => check.push(id.clone()),
-            _ => {
+        match last.get(id) {
+            Some(Some(d)) if *d >= since => check.push(id.clone()),
+            Some(_) => {
                 out.day.insert(id.clone(), None);
             }
+            None => {}
         }
     }
     if check.is_empty() {
@@ -253,6 +257,10 @@ async fn read_contact_calls(
     }
     for id in check {
         let calls = calls_of.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+        // 通話の一部が返ってこなければ、確かめられないので入れない
+        if calls.iter().any(|c| !call_day.contains_key(c)) {
+            continue;
+        }
         let day = if calls.is_empty() {
             // 通話の記録が無いコンタクトは、最終コンタクトの日 (メール・MTG も含む。D200)
             last.get(&id).copied().flatten()
@@ -357,34 +365,58 @@ async fn read_page(
     let mut partial = CallQueuePartial::default();
     let mut items = Vec::new();
     let ids: Vec<String> = deals.iter().map(|d| d.id.clone()).collect();
-    let (rel, older, defs) = if ids.is_empty() {
+    // 電話したかを見る担当者は、一部でも読めなかったら失敗とみなす読み方で読む (行に出す担当者は今の一覧と同じ読み方)
+    let strict = async {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        client
+            .batch_association_ids_complete("deals", "contacts", &ids)
+            .await
+    };
+    let (rel, older, defs, strict) = if ids.is_empty() {
         let (older, defs) = tokio::join!(count_old, queue.pipeline_defs(client));
-        (Related::default(), older, defs)
+        (Related::default(), older, defs, Ok(HashMap::new()))
     } else {
         let mut failed = Vec::new();
-        let (rel, older, defs) = tokio::join!(
+        let (rel, older, defs, strict) = tokio::join!(
             load_related(client, &ids, &mut failed),
             count_old,
-            queue.pipeline_defs(client)
+            queue.pipeline_defs(client),
+            strict
         );
         partial.failed = failed;
-        (rel, older, defs)
+        (rel, older, defs, strict)
+    };
+    let strict: Option<HashMap<String, Vec<String>>> = match strict {
+        Ok(m) => Some(m),
+        Err(e) => {
+            tracing::warn!(
+                error_kind = e.error_kind(),
+                "recall list: contact associations unavailable"
+            );
+            if !partial.failed.iter().any(|f| f == "associations") {
+                partial.failed.push("associations".into());
+            }
+            None
+        }
     };
     summary.older = older;
     let labels = defs.map(|d| stage_label_map(&d)).unwrap_or_default();
     if !deals.is_empty() {
         let recall_of = |d: &HubSpotRecord| nz(d, RECALL_PROP).and_then(|v| date_of(&v));
         // コンタクトごとに、その取引の一番古い再架電日 (それより前の最終コンタクトなら通話を読まない)
-        let contacts_of = |d: &HubSpotRecord| -> Vec<String> {
-            rel.contact_refs
-                .get(&d.id)
-                .map(|v| {
-                    v.iter()
-                        .take(MAX_CONTACTS_PER_DEAL)
-                        .map(|r| r.id.clone())
-                        .collect()
-                })
+        let all_contacts = |d: &HubSpotRecord| -> Vec<String> {
+            strict
+                .as_ref()
+                .and_then(|m| m.get(&d.id))
+                .cloned()
                 .unwrap_or_default()
+        };
+        let contacts_of = |d: &HubSpotRecord| -> Vec<String> {
+            let mut v = all_contacts(d);
+            v.truncate(MAX_CONTACTS_PER_DEAL);
+            v
         };
         let mut need: HashMap<String, NaiveDate> = HashMap::new();
         for d in &deals {
@@ -397,7 +429,8 @@ async fn read_page(
                 need.entry(c).and_modify(|x| *x = (*x).min(r)).or_insert(r);
             }
         }
-        let calls = if rel.contacts_known {
+        let known = strict.is_some();
+        let calls = if known {
             let (c, err) = read_contact_calls(client, &need).await;
             if let Some(e) = err {
                 tracing::warn!(
@@ -415,14 +448,10 @@ async fn read_page(
         let portal = hubspot_portal_id();
         for d in &deals {
             let recall = recall_of(d);
-            let contacts = if rel.contacts_known {
-                contacts_of(d)
-            } else {
-                Vec::new()
-            };
+            let contacts = if known { contacts_of(d) } else { Vec::new() };
             let (status, called) = match called_day(d, recall, &contacts, calls.as_ref()) {
                 Ok(Some(day)) => (RecallStatus::Called, Some(day)),
-                Ok(None) if rel.contacts_known => (RecallStatus::NotCalled, None),
+                Ok(None) if known => (RecallStatus::NotCalled, None),
                 Ok(None) | Err(()) => (RecallStatus::Unverified, None),
             };
             let show = match mark {
@@ -443,7 +472,7 @@ async fn read_page(
             let mut notices = Vec::new();
             match status {
                 RecallStatus::Called => notices.push(format!(
-                    "再架電日のあと（{}）に電話しています。次の日付を入れ直してください",
+                    "再架電日の当日以降（{}）に連絡の記録があります。次の日付を入れ直してください",
                     called
                         .map(|d| d.format("%m/%d").to_string())
                         .unwrap_or_default()
@@ -454,7 +483,7 @@ async fn read_page(
                 }
                 RecallStatus::NotCalled => {}
             }
-            if contacts.len() < rel.contact_refs.get(&d.id).map_or(0, Vec::len) {
+            if contacts.len() < all_contacts(d).len() {
                 notices.push(format!(
                     "担当者が多いので、{MAX_CONTACTS_PER_DEAL} 人までの電話を見ています"
                 ));

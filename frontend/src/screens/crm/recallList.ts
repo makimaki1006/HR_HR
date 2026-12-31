@@ -19,11 +19,16 @@ export function recallList(search: string): boolean {
 export function recallOld(search: string): boolean {
   return new URLSearchParams(search).get('old') === '1';
 }
-/** 30 日以内と、それより前の切り替えの URL。担当は残す */
-export function recallUrl(old: boolean, owner: string): string {
+/** 「かけたが、日付が古いまま」の分だけを開いているか */
+export function recallCalledOnly(search: string): boolean {
+  return new URLSearchParams(search).get('part') === 'called';
+}
+/** 30 日以内と、それより前の切り替えの URL。担当は残す。`called` はかけた分だけを開く */
+export function recallUrl(old: boolean, owner: string, called = false): string {
   const p = new URLSearchParams({ list: 'recall' });
   if (old) p.set('old', '1');
   if (owner) p.set('owner', owner);
+  if (called) p.set('part', 'called');
   return `?${p.toString()}`;
 }
 
@@ -33,14 +38,15 @@ export function recallNote(old: boolean): string {
 }
 export const RECALL_EMPTY = '再架電日が来た取引はありません';
 
-/** 一覧の部品をそのまま使えるように、架電一覧の応答の形に直す */
-export function recallFetch(old: boolean): QueueFetch {
+/** 一覧の部品をそのまま使えるように、架電一覧の応答の形に直す。`calledOnly` はかけた分の先頭から読む */
+export function recallFetch(old: boolean, calledOnly = false): QueueFetch {
   return async (filters, cursor, signal, fresh = false) => {
     const q = new URLSearchParams();
     if (old) q.set('old', '1');
     if (filters.owner) q.set('owner', filters.owner);
-    if (cursor !== null) {
-      const [after = '0', mark] = cursor.split(':');
+    const at = cursor ?? (calledOnly ? '0:called' : null);
+    if (at !== null) {
+      const [after = '0', mark] = at.split(':');
       q.set('after', after);
       if (mark) q.set('mark', mark);
     }

@@ -40,9 +40,11 @@ pub const COMPANY_CARRY_LIMIT: Duration = Duration::from_secs(24 * 3600);
 /// 「再契約の先」の一覧と同じ決まりの答え (D150) を、前の周回から使ってよい長さ (仮)。
 /// 過ぎたら確かめ直す (架電禁止が後から付いた会社は、そのときに行が消える)
 pub const WINBACK_CARRY_LIMIT: Duration = Duration::from_secs(24 * 3600);
-/// 1 周に「再契約の先」の決まりで確かめる取引の上限 (仮。D150)。残りは「まだ確かめられていない」に数え、行は出さない。
-/// 確かめる 1 回は、関連 2 回と、同じ会社のほかの取引のまとめ読み (100 件ずつ。取引の多い会社は全部) から
-pub const WINBACK_CHECKS_PER_CYCLE: usize = 50;
+/// 1 周に「再契約の先」の決まりで確かめる取引の上限 (仮。D150)。残りは「確かめ中」に数え、行は出さない。
+/// 確かめる 1 回は、関連 2 回と、同じ会社のほかの取引のまとめ読み (100 件ずつ。取引の多い会社は全部) から。
+/// 答えはプロセスの中だけに持つので、デプロイのたびに確かめ直す。起動から 2 周 (約 30 分) で出そろうよう、
+/// 50 件から増やした (D198。Search は増えない)
+pub const WINBACK_CHECKS_PER_CYCLE: usize = 400;
 /// 1 周の枠が余ったとき、確かめてからこの長さを過ぎた答えを確かめ直す (仮。[`WINBACK_CARRY_LIMIT`] の数時間前から少しずつ)
 pub const WINBACK_REFRESH_AFTER: Duration = Duration::from_secs(20 * 3600);
 /// 範囲より前の件数を数え直す間隔
@@ -129,6 +131,8 @@ struct RuleRecords {
     problems: Vec<String>,
     /// 「再契約の先」の決まりで外した・確かめられなかった件数 (D150・D152)。確かめの続きで入れ替えるので、注意の文とは分けて持つ
     winback: WinbackCounts,
+    /// 前に読んだときの Search の回数 (次に読む周回の見込みに使う。D198 の 6)
+    searches: u32,
 }
 
 /// HR_HR の中の計算から受け取った記録 (読めなければ、人に見せる理由)
@@ -259,6 +263,9 @@ pub const CUT_SHORT: &str = "読み取りの上限で途中までしか数えて
 pub const NOT_COUNTED: &str = "まだ数えていません";
 /// 同じ会社の取引を確かめられず、やることから外した取引がある (朝の知らせが拾う)
 pub const NOT_VERIFIED: &str = "まだ確かめられていない取引";
+/// 急がない読み取りを次の周回に回した、まだ一度も読んでいない決まりの注意 (D198 の 6)
+pub const DEFERRED_NOTE: &str =
+    "まだ読んでいません（起動した直後と、検索の多い周回では、急がない読み取りを次の周回に回します）";
 /// 同じ会社の取引の一部が返らず、前に全部を確かめた結果 (24 時間まで) で出している取引の件数の文
 pub const CARRIED_NOTE: &str =
     "同じ会社の取引の一部を読めず、前に確かめた結果（24 時間まで）で判定している取引が";
@@ -991,7 +998,42 @@ impl FlowState {
             let mut shared =
                 read::SharedReads::new(due_now.iter().copied(), p, today, &cal, cfg.lookback_days);
             let due_ids: HashSet<&str> = due_now.iter().map(|r| r.rule.id.as_str()).collect();
-            for rule in rules.iter().filter(|r| reads_records(r)) {
+            // 1 周の Search を目安の上限 (CYCLE_SEARCH_BUDGET) に収める (D198 の 6)。
+            // 周回ごとに読む決まりを先に読み、間隔の長い決まり (急がない読み取り) は後に回す。
+            // 間隔の長い決まりは、まだ一度も読んでいない決まりが周回ごとの決まりにあるとき (起動した直後) と、
+            // 前に読んだときの回数を足すと上限を超えるときは、次の周回に回す
+            let slow = |r: &ResolvedRule| {
+                r.rule.daily_read_time().is_some()
+                    || r.rule
+                        .refresh_minutes
+                        .is_some_and(|m| m > cfg.cadence_minutes)
+            };
+            let warming = due_now
+                .iter()
+                .any(|r| !slow(r) && !inner.records.contains_key(&r.rule.id));
+            let mut order: Vec<&ResolvedRule> = rules.iter().filter(|r| reads_records(r)).collect();
+            order.sort_by_key(|r| due_ids.contains(r.rule.id.as_str()) && slow(r));
+            let mut used = 0u32;
+            for rule in order {
+                if due_ids.contains(rule.rule.id.as_str()) && slow(rule) {
+                    let est = inner.records.get(&rule.rule.id).map_or_else(
+                        || {
+                            read::plan(rule, p, today, &cal, cfg.lookback_days, false)
+                                .map_or(1, |x| x.searches.len() as u32)
+                        },
+                        |r| r.searches.max(1),
+                    );
+                    if warming || (used > 0 && used + est > CYCLE_SEARCH_BUDGET) {
+                        tracing::info!(rule = %rule.rule.id, used, est, warming, "flow: 急がない読み取りを次の周回に回します");
+                        if !inner.records.contains_key(&rule.rule.id) {
+                            // 「0 件」と読ませないよう、まだ読んでいないと書く (as_of は出す)
+                            inner.attempted.insert(rule.rule.id.clone());
+                            problems.push(format!("「{}」: {DEFERRED_NOTE}", rule.rule.label));
+                        }
+                        continue;
+                    }
+                }
+                let before = stats.searches - stats.range_searches;
                 if !due_ids.contains(rule.rule.id.as_str()) {
                     // 架電禁止の会社でないかの確かめが残っている決まりは、検索を読み直さず、
                     // 覚えている記録で続きを確かめる (D152。HubSpot の Search は増えない)
@@ -1115,6 +1157,7 @@ impl FlowState {
                                 truncated: r.truncated,
                                 problems: r.problems,
                                 winback: wb,
+                                searches: s.searches,
                             },
                         );
                     }
@@ -1134,6 +1177,7 @@ impl FlowState {
                     }
                 }
                 stats.add(s);
+                used += (stats.searches - stats.range_searches).saturating_sub(before);
             }
             // 範囲より前の件数 (決まりごとに 6 時間おき。1 周に数えるのは RANGE_PER_CYCLE まで)
             if dirty {
@@ -1232,6 +1276,7 @@ impl FlowState {
                                 })
                                 .collect(),
                             winback: WinbackCounts::default(),
+                            searches: 0,
                         },
                     );
                 }
@@ -1676,6 +1721,7 @@ impl FlowState {
                         truncated: false,
                         problems: rp,
                         winback: WinbackCounts::default(),
+                        searches: 0,
                     },
                 );
             }
@@ -1931,7 +1977,18 @@ impl FlowState {
                 ));
                 continue;
             }
-            if let Some((n, at)) = inner.range.get(&rule.rule.id).filter(|(n, _)| *n > 0) {
+            // 退職した人の名前のままの取引は、付け直しの行で古い分も数えているので引く (D193)
+            let retired_old = retired_before_cutoff(
+                rule,
+                inner.owner_counts.get(&rule.rule.id),
+                rule.cutoff(today, cfg.lookback_days),
+            );
+            if let Some((n, at)) = inner
+                .range
+                .get(&rule.rule.id)
+                .map(|(n, at)| (n.saturating_sub(retired_old), at))
+                .filter(|(n, _)| *n > 0)
+            {
                 let days = rule.rule.lookback_days.unwrap_or(cfg.lookback_days);
                 problems.push(format!(
                     "「{}」: {days} 日より前から止まっている取引が全社で {n} 件あります（やることには出していません。{}時点、目安）",
@@ -2274,7 +2331,7 @@ impl WinbackCounts {
         }
         if self.pending > 0 {
             out.push(format!(
-                "「{label}」: 架電禁止の会社でないかを、{NOT_VERIFIED}が {} 件あります（やることには出していません。1 周 {WINBACK_CHECKS_PER_CYCLE} 件ずつ確かめます）",
+                "「{label}」: 架電禁止の会社でないかを確かめ中の取引が {} 件あります（{NOT_VERIFIED}なので、やることには出していません。1 周 {WINBACK_CHECKS_PER_CYCLE} 件ずつ確かめます）",
                 self.pending
             ));
         }
@@ -2520,6 +2577,30 @@ pub(crate) fn daily_read_due(
     let now = now.with_timezone(&jst()).naive_local();
     let mark = now.date().and_time(at);
     now >= mark && last.with_timezone(&jst()).naive_local() < mark
+}
+
+/// 退職した人の名前のままの取引 (D193) のうち、見る範囲より前に始まった分の件数。
+/// 付け直しの行に入っているので、「範囲より前から止まっている取引」の件数から引く
+fn retired_before_cutoff(
+    rule: &ResolvedRule,
+    counts: Option<&OwnerCounts>,
+    cutoff: chrono::NaiveDate,
+) -> u64 {
+    let Some((recs, _)) = counts.and_then(|c| c.get(ORPHANS)) else {
+        return 0;
+    };
+    let Some(start) = rule.rule.start_property.as_deref() else {
+        return 0;
+    };
+    recs.iter()
+        .filter(|r| r.prop(read::ORPHAN_KIND) == Some(read::ORPHAN_RETIRED))
+        .filter(|r| {
+            r.prop(start)
+                .and_then(super::detect::parse_hubspot_time)
+                .is_some_and(|t| t.date_naive() < cutoff)
+        })
+        .map(|r| u64::from(r.weight.unwrap_or(1)))
+        .sum()
 }
 
 /// `old_as_count` の決まりの、1 件ずつ出さない分の件数の文 (D131)。

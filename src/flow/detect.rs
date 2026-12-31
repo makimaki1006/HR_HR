@@ -406,6 +406,7 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         Condition::NoneOf { conditions } => !conditions.iter().any(|c| scope_holds(c, r, owners)),
         // 時刻による条件は始まりが決まってから見る
         Condition::DateNotPassed { .. }
+        | Condition::DatePassed { .. }
         | Condition::NotAfterStart { .. }
         | Condition::NotSameDay { .. }
         | Condition::SpanLongerThan { .. }
@@ -450,6 +451,10 @@ pub(crate) fn fails_before_winback(
                 Some(n) => today >= cal.add(d.date_naive(), *n),
                 None => d.date_naive() < today,
             }),
+        Condition::DatePassed { property } => r
+            .prop(property)
+            .and_then(parse_hubspot_time)
+            .is_some_and(|d| d.date_naive() >= today),
         _ => false,
     })
 }
@@ -474,6 +479,10 @@ fn time_conditions_hold(
                 Some(n) => today < ctx.cal.add(d.date_naive(), *n),
                 None => d.date_naive() >= today,
             }),
+        Condition::DatePassed { property } => r
+            .prop(property)
+            .and_then(parse_hubspot_time)
+            .is_none_or(|d| d.date_naive() < today),
         // 日付型の項目 (YYYY-MM-DD) は日で比べ、始まりの日にした架電でも消える
         Condition::NotAfterStart { property } => {
             r.prop(property)
