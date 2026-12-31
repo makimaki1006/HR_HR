@@ -649,7 +649,7 @@ mod tests {
         FlowTask {
             key: "J08:900:2026-12-09T10:00:00+09:00".into(),
             junction: "J08".into(),
-            junction_label: "新規営業の商談の結果を入れる".into(),
+            junction_label: "商談の結果を入れる".into(),
             step_from: "商談があった".into(),
             action: "商談の結果を入れる".into(),
             assignee_email: Some("fs1@example.com".into()),

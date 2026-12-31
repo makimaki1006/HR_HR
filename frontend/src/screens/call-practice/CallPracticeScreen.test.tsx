@@ -6,7 +6,7 @@ import type { PracticeApi } from './api';
 import { PracticeError } from './api';
 import { CallPracticeScreen } from './CallPracticeScreen';
 import { createFixtureApi, FIXTURE_ACCEPT, FIXTURE_OBJECTION, FIXTURE_OPENING, FIXTURE_REPLIES } from './fixtureApi';
-import { DENIED_MESSAGE, UNSUPPORTED_MESSAGE } from './useSpeechInput';
+import { DENIED_MESSAGE, FINAL_WAIT_MS, INTERIM_WAIT_MS, UNSUPPORTED_MESSAGE } from './useSpeechInput';
 
 interface Item {
   t: string;
@@ -47,6 +47,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   delete (window as unknown as { SpeechRecognition?: unknown }).SpeechRecognition;
   window.history.replaceState(null, '', '/');
@@ -130,28 +131,40 @@ describe('/app/call-practice', () => {
     };
     render(<CallPracticeScreen api={api} />);
     await startPractice();
+    // 話し終わりの待ちは時計を手で進める (実際の時間に頼らない)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     act(() => {
       FakeRecognition.last?.emit([{ t: 'ひとつめの質問です', final: true }]);
     });
-    await waitFor(() => {
-      expect(calls).toEqual(['ひとつめの質問です']);
-    }, { timeout: 4000 });
+    act(() => {
+      vi.advanceTimersByTime(FINAL_WAIT_MS - 1);
+    });
+    expect(calls).toEqual([]);
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(calls).toEqual(['ひとつめの質問です']);
     // 返事の途中で差し込んだ認識結果は捨てられる
     act(() => {
       FakeRecognition.last?.emit([{ t: '返事の途中で話した言葉', final: true }]);
     });
-    await new Promise((r) => setTimeout(r, 1200));
-    expect(calls).toEqual(['ひとつめの質問です']);
     act(() => {
+      vi.advanceTimersByTime(FINAL_WAIT_MS + INTERIM_WAIT_MS);
+    });
+    expect(calls).toEqual(['ひとつめの質問です']);
+    await act(async () => {
       release?.({
         rep_turn: { n: 2, speaker: 'rep', text: 'ひとつめの質問です' },
         customer_turn: { n: 3, speaker: 'customer', text: 'はい' },
         ended: false,
         date_agreed: true,
       });
+      await Promise.resolve();
     });
-    await waitFor(() => {
-      expect(screen.getByTestId('turn-3').textContent).toContain('はい');
+    expect(screen.getByTestId('turn-3').textContent).toContain('はい');
+    // 返事が終わった後にも、捨てた言葉は送られない
+    act(() => {
+      vi.advanceTimersByTime(FINAL_WAIT_MS + INTERIM_WAIT_MS);
     });
     expect(screen.queryByText('返事の途中で話した言葉')).toBeNull();
     expect(calls).toHaveLength(1);

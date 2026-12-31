@@ -189,6 +189,9 @@ pub struct StageRef {
     pub stage: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stage_id: String,
+    /// 後から足したステージ。HubSpot に見つからなければ、決まりごと止めずにこのステージだけを外して知らせる (D203)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
 }
 
 /// 条件。全部が成り立つ間だけ「やること」が出る (崩れたら消える)。
@@ -199,6 +202,8 @@ pub enum Condition {
     Empty { property: String },
     /// 項目が空でない
     NotEmpty { property: String },
+    /// 日付の項目が空か、今のステージに入った日より前 (前の商談の日が残っているだけ)
+    EmptyOrBeforeStage { property: String },
     /// 項目がこの値
     Eq { property: String, value: String },
     /// 項目がこのどれか
@@ -290,6 +295,13 @@ pub enum Condition {
     /// 同じ会社の契約が続いておらず、解約のあとに同じ会社の取引ができていない (D150)。周回が同じ関数で調べて渡す。
     /// まだ確かめていない・確かめられなかった取引は出さない (件数を `problems` に出す)
     WinbackClear,
+    /// 架電禁止・ブロックの理由、架電禁止先の印、架電禁止のステージが、この取引にも、同じ会社のほかの取引にも無い (D202)。
+    /// `company_note` が真なら、同じ会社のほかの取引だけに付いているときは外さず、かける前に確かめるよう添える。
+    /// 確かめ方は [`Condition::WinbackClear`] と同じ関数。まだ確かめていない・確かめられなかった取引は出さない
+    NoCallClear {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        company_note: bool,
+    },
     /// 担当者を選ぶ項目の人が、HubSpot のこのチームのどれかにいる
     OwnerInTeam {
         property: String,
@@ -306,6 +318,7 @@ impl Condition {
         match self {
             Condition::Empty { property }
             | Condition::NotEmpty { property }
+            | Condition::EmptyOrBeforeStage { property }
             | Condition::Eq { property, .. }
             | Condition::In { property, .. }
             | Condition::SameAs { property, .. }
@@ -325,6 +338,7 @@ impl Condition {
             | Condition::NoBookingDeal
             | Condition::NoteOnStartDay
             | Condition::WinbackClear
+            | Condition::NoCallClear { .. }
             | Condition::AnyOf { .. }
             | Condition::NoneOf { .. } => None,
         }
@@ -342,7 +356,7 @@ impl Condition {
                 ..
             } => out.push(other),
             // 一覧と同じ判定に、この取引の架電禁止の項目と解約に入った時刻を使う
-            Condition::WinbackClear => out.extend([
+            Condition::WinbackClear | Condition::NoCallClear { .. } => out.extend([
                 "bpo_3",
                 "bpo_4",
                 "forbidden_destination_of_call",
@@ -489,6 +503,8 @@ pub enum RecordSource {
     OrderReturned,
     /// 入金の期日を過ぎた請求 (業務管理部と CS で 1 つずつ)。始まりは、期日
     OverduePayments,
+    /// 「着金待ち」のまま支払期日を過ぎた債権 (件数で 1 つ。[`super::receivables`])。始まりは、期日
+    WaitingReceivables,
     /// FS と BPO の両方に配られた会社 (件数で 1 つ)。始まりは、数えた日
     DuplicateCompanies,
 }
@@ -506,6 +522,7 @@ impl RecordSource {
             Self::NextMtg => "mtg_prepare_on",
             Self::OrderReturned => "order_signed_at",
             Self::OverduePayments => "payment_due_on",
+            Self::WaitingReceivables => "receivable_due_on",
             Self::DuplicateCompanies => "counted_on",
         }
     }
@@ -590,6 +607,9 @@ pub struct Rule {
     pub action: String,
     #[serde(default = "d_true")]
     pub enabled: bool,
+    /// 行は出さず、当てはまる件数だけを知らせる (始めるかを決めるまで。D203)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub count_only: bool,
     pub kind: RuleKind,
     #[serde(default)]
     pub object: ObjectKind,
@@ -742,6 +762,12 @@ impl Rule {
         }
     }
 
+    /// 同じ会社の取引に架電禁止が無いかを確かめてから出す決まりか
+    pub fn checks_no_call(&self) -> bool {
+        (self.conditions.iter())
+            .any(|c| matches!(c, Condition::WinbackClear | Condition::NoCallClear { .. }))
+    }
+
     /// 集計の担当ごとに分ける項目
     pub fn aggregate_owner_property(&self) -> Option<&str> {
         self.assignee.iter().find_map(|a| match a {
@@ -876,6 +902,20 @@ impl FlowConfig {
                         .rules
                         .iter()
                         .any(|d| d.id == r.id && d.conditions.contains(&Condition::WinbackClear))
+            })
+            .map(|r| r.label.as_str())
+            .collect()
+    }
+
+    /// 保存された表に、後から既定に足した架電禁止の条件 (`no_call_clear`。D202) が無い決まりの見出し
+    pub fn rules_without_no_call_clear(&self) -> Vec<&str> {
+        let default = Self::default_rules();
+        let has =
+            |r: &Rule| (r.conditions.iter()).any(|c| matches!(c, Condition::NoCallClear { .. }));
+        self.rules
+            .iter()
+            .filter(|r| {
+                r.enabled && !has(r) && default.rules.iter().any(|d| d.id == r.id && has(d))
             })
             .map(|r| r.label.as_str())
             .collect()
@@ -1430,7 +1470,9 @@ impl Rule {
             if self.kind != RuleKind::InStage
                 || self.object != ObjectKind::Deal
                 || self.start_property.as_deref() != Some(start)
-                || self.aggregate.is_some()
+                || (self.aggregate.is_some()
+                    && !(source == RecordSource::WaitingReceivables
+                        && self.aggregate == Some(Aggregate::Total)))
             {
                 e.push(p(format!(
                     "source を使う決まりは、取引の in_stage で、start_property を {start} にしてください"
@@ -1735,6 +1777,9 @@ impl ResolvedRule {
 
 /// 決まりを止めたときの `problems` の文の決まった部分 (朝の知らせが、数に入っていない決まりを見分けるのに使う)
 pub const NAME_MISMATCH: &str = "設定の名前が HubSpot と合わないため止めています";
+/// 足した側のステージだけを外したときの文 (決まりは動いている。D203)
+pub const STAGE_DROPPED: &str =
+    "HubSpot に見つからないステージだけを外し、ほかのステージで動かしています";
 pub const NO_PROPERTY: &str = "項目が無いため判定できません";
 
 /// 決まりのステージを ID に直す。見つからない決まりは止め (返す一覧に入れない)、理由を `problems` に足す。
@@ -1745,11 +1790,13 @@ pub fn resolve(cfg: &FlowConfig, pipelines: &Pipelines) -> (Vec<ResolvedRule>, V
     for rule in cfg.rules.iter().filter(|r| r.enabled) {
         let defs = pipelines.of(rule.object);
         let mut miss = Vec::new();
+        let mut dropped = Vec::new();
         let mut map = |refs: &[StageRef]| -> BTreeSet<(String, String)> {
             let mut set = BTreeSet::new();
             for r in refs {
+                let lost = if r.optional { &mut dropped } else { &mut miss };
                 let Some(p) = defs.iter().find(|p| p.id == r.pipeline) else {
-                    miss.push(format!("パイプライン「{}」", r.pipeline));
+                    lost.push(format!("パイプライン「{}」", r.pipeline));
                     continue;
                 };
                 let found = if !r.stage_id.is_empty() {
@@ -1761,7 +1808,7 @@ pub fn resolve(cfg: &FlowConfig, pipelines: &Pipelines) -> (Vec<ResolvedRule>, V
                     Some((id, _)) => {
                         set.insert((p.id.clone(), id.clone()));
                     }
-                    None => miss.push(format!(
+                    None => lost.push(format!(
                         "ステージ「{}」（{}）",
                         if r.stage_id.is_empty() {
                             &r.stage
@@ -1780,6 +1827,17 @@ pub fn resolve(cfg: &FlowConfig, pipelines: &Pipelines) -> (Vec<ResolvedRule>, V
             if !defs.iter().any(|p| &p.id == pid) {
                 miss.push(format!("パイプライン「{pid}」"));
             }
+        }
+        // 1 つも残らなければ、全部のステージの取引を読んでしまうので止める
+        if stages.is_empty() && !rule.stages.is_empty() {
+            miss.append(&mut dropped);
+        }
+        if !dropped.is_empty() {
+            problems.push(format!(
+                "「{}」: {STAGE_DROPPED}: {}",
+                rule.label,
+                dropped.join("、")
+            ));
         }
         if miss.is_empty() {
             let entered_stages = if rule.date_source() != Some(DateSource::CurrentStageEntered) {

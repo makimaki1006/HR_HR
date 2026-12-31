@@ -25,7 +25,9 @@ use tower_sessions::Session;
 
 use super::detect::{jst, BusinessCalendar};
 use super::read::search_limit_problems;
-use super::rules::{resolve, split_role_key, Assignee, FlowConfig, Pipelines, ResolvedRule};
+use super::rules::{
+    resolve, split_role_key, Assignee, FlowConfig, Pipelines, ResolvedRule, STAGE_DROPPED,
+};
 use super::worker::{
     recent_marks, save_mark, save_settings, unconfirmed_units, undo_mark, FlowState, Mark,
     Snapshot, Undo,
@@ -304,6 +306,19 @@ async fn members(
     let snap = ctx.flow.snapshot();
     // ほかの人の行は、あることも知らせない
     let shown = |t: &&FlowTask| t.key == key && (w.admin || is_mine(t, &w.email));
+    // 額が並ぶ一覧は、確かめた担当と管理者だけ
+    if let Some(t) = snap.tasks.iter().find(shown) {
+        if !w.admin
+            && super::drafts::access::shows_money(t)
+            && !super::drafts::access::confirmed_only(t, &w.email)
+        {
+            return err(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "請求の額が並ぶ一覧なので、確かめた担当と管理者だけが見られます",
+            );
+        }
+    }
     if !ctx.flow.enabled || !snap.tasks.iter().any(|t| shown(&t)) {
         return err(
             StatusCode::NOT_FOUND,
@@ -739,7 +754,11 @@ async fn put_rules(
             "HubSpot のパイプライン定義をまだ読めていないので、保存できません。何も保存されていません",
         );
     };
+    // 足した側のステージが HubSpot から消えただけなら、残りで動くので保存できる (D203)。外した分は応答で知らせる
     let (rules, problems) = resolve(&cfg, &pipelines);
+    let (dropped, problems): (Vec<String>, Vec<String>) = problems
+        .into_iter()
+        .partition(|p| p.contains(STAGE_DROPPED));
     if !problems.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -774,7 +793,7 @@ async fn put_rules(
             ctx.flow.set_settings(s).await;
             (
                 [(header::CACHE_CONTROL, "no-store")],
-                Json(json!({ "ok": true })),
+                Json(json!({ "ok": true, "problems": dropped })),
             )
                 .into_response()
         }

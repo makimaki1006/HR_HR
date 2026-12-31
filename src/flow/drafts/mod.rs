@@ -37,7 +37,7 @@ use crate::audit::AuditDb;
 use crate::hubspot::{HubSpotClient, HubSpotError};
 use crate::AppState;
 
-mod access;
+pub(super) mod access;
 pub mod build;
 pub mod routes;
 pub mod settings;

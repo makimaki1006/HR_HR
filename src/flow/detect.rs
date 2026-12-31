@@ -390,6 +390,8 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
     match c {
         Condition::Empty { property } => r.prop(property).is_none(),
         Condition::NotEmpty { property } => r.prop(property).is_some(),
+        Condition::EmptyOrBeforeStage { property } => day_of(r, property)
+            .is_none_or(|d| current_stage_entered(r).is_some_and(|e| d < e.date_naive())),
         Condition::Eq { property, value } => r.prop(property) == Some(value.trim()),
         Condition::In { property, values } => r
             .prop(property)
@@ -419,6 +421,7 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         | Condition::NoNewerCompanyDeal
         | Condition::NoBookingDeal
         | Condition::WinbackClear
+        | Condition::NoCallClear { .. }
         | Condition::NoteOnStartDay => true,
     }
 }
@@ -542,7 +545,7 @@ fn time_conditions_hold(
             is.unwrap_or(false) == *renewal
         }
         Condition::NoBookingDeal => r.prop(BOOKING_DEAL) == Some("no"),
-        Condition::WinbackClear => r.prop(WINBACK) == Some("show"),
+        Condition::WinbackClear | Condition::NoCallClear { .. } => r.prop(WINBACK) == Some("show"),
         Condition::NoteOnStartDay => r.prop(NOTE_ON_START_DAY) == Some("yes"),
         _ => true,
     })

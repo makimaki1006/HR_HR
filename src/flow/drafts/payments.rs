@@ -2,6 +2,7 @@
 //!
 //! 経理の入金突合のシートを読むだけ (シートにも顧客にも書かない・送らない)。催促の文面は、
 //! **入金が無いと言い切れる請求にだけ**出し、それ以外は「入金を確かめる」に並べる。
+//! 入金が済んだかの正は、HubSpot の債権管理 (D196)。印の一覧には、債権管理に無い請求と、印が債権管理と食い違う請求だけを出す。
 //! シートが無くても、計上の取引ごとに「確かめた」「まだ入っていない」の印を入れられる (D185。HR_HR の記録)。
 
 use super::overdue_task::DUE_NOTE;
@@ -16,8 +17,9 @@ use crate::flow::order::billing::{
 };
 use crate::flow::order::payments::{match_deposits, MatchReport, MatchSettings, Verdict};
 use crate::flow::order::{settings as order_settings, source};
+use crate::flow::receivables::{self, By, OfBooking, Receivable, Stages};
 use crate::flow::records::{self, FlowRecordValue};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub static DRAFTER: Payments = Payments;
 /// 催促の文面を並べる数の上限 (仮)
@@ -136,6 +138,34 @@ fn confirm(
         }
     }
     before - notices.len()
+}
+
+/// お客様から聞いた約束日が先の請求には、催促の案を出さない。約束日を読めないときも出さない
+fn hold_promised(
+    notices: &mut [OverdueNotice],
+    read: Option<&[Receivable]>,
+    today: chrono::NaiveDate,
+) {
+    for n in notices.iter_mut().filter(|n| n.reminder_text.is_some()) {
+        let why = match read {
+            None => {
+                "HubSpot の入金予定日（約束日）を読めなかったので、待つ約束があるかもしれません"
+                    .into()
+            }
+            Some(list) => {
+                let of = list.iter().find(|r| r.id == n.deal_id);
+                match of.and_then(|r| r.waits_until(today)) {
+                    Some(d) => {
+                        format!("お客様から聞いた入金予定日が {d} なので、その日まで待ちます")
+                    }
+                    None => continue,
+                }
+            }
+        };
+        n.action = OverdueAction::CheckDeposits;
+        n.reminder_text = None;
+        n.hold_reasons.push(why);
+    }
 }
 
 fn dropped_note(n: usize) -> String {
@@ -357,10 +387,117 @@ fn rows(
     out
 }
 
-type Marks = BTreeMap<String, FlowRecordValue>;
+pub(super) type Marks = BTreeMap<String, FlowRecordValue>;
+
+/// HubSpot の債権管理で分かったこと
+struct Hub {
+    stages: Stages,
+    /// 印のある計上の取引の債権
+    marked: OfBooking,
+}
+
+impl Hub {
+    async fn read(ctx: &DraftCtx, marks: &Marks) -> Result<Self, DraftError> {
+        const UNREAD: &str = "HubSpot の債権管理を読めませんでした";
+        let hs = ctx.hubspot()?;
+        let failed = |_| DraftError(UNREAD.into());
+        let stages = (receivables::stages(hs).await.map_err(failed)?)
+            .ok_or_else(|| DraftError(UNREAD.into()))?;
+        let ids: Vec<String> = marks.keys().cloned().collect();
+        let marked = receivables::of_bookings(hs, &stages, &ids, &mut Default::default()).await;
+        Ok(Self {
+            stages,
+            marked: marked.map_err(failed)?,
+        })
+    }
+
+    /// 経理が「確かめた」とした請求の取引 ID (計上の取引と、その債権)
+    fn paid(&self, marks: &Marks) -> BTreeSet<String> {
+        (marks.values().filter(|m| m.value == records::PAID))
+            .flat_map(|m| {
+                let of = self.marked.get(&m.deal_id).into_iter().flatten();
+                std::iter::once(m.deal_id.clone()).chain(of.map(|x| x.id.clone()))
+            })
+            .collect()
+    }
+
+    fn conflict(&self, id: &str, mark: &str) -> Option<String> {
+        receivables::conflict(mark, self.marked.get(id)?)
+    }
+}
+
+/// 債権管理のうち、「やること」の行に出ない所で止まっている請求。未入金とは言わない
+async fn stuck_draft(ctx: &DraftCtx, hub: &Hub) -> Result<Option<FlowDraft>, DraftError> {
+    let hs = ctx.hubspot()?;
+    let failed = |_| {
+        DraftError("HubSpot の債権管理で、請求の前のまま期日を過ぎた分を読めませんでした".into())
+    };
+    let until = ctx.now.date_naive() - chrono::Duration::days(1);
+    let (late, cut) =
+        (receivables::before_billing(hs, &hub.stages, By::Due, until).await).map_err(failed)?;
+    let (open, more) =
+        (receivables::open(hs, &hub.stages, &mut Default::default()).await).map_err(failed)?;
+    let undated: Vec<Receivable> = open.into_iter().filter(|r| r.due_on.is_none()).collect();
+    let (blank, rest) = (receivables::before_undated(hs, &hub.stages).await).map_err(failed)?;
+    Ok(stuck(&late, &undated, blank, cut || more || rest))
+}
+
+/// `blank` は、請求の前のステージで入金日がどれも空の債権の数 (請求の時期が先のものもあるので、件数だけ)
+fn stuck(
+    late: &[Receivable],
+    undated: &[Receivable],
+    blank: usize,
+    cut: bool,
+) -> Option<FlowDraft> {
+    if late.is_empty() && undated.is_empty() && blank == 0 {
+        return None;
+    }
+    let mut body = String::from(
+        "HubSpot の債権管理のステージか入金日を直す請求です。入金があったかは、まだ分かりません。\n",
+    );
+    for (head, list) in [
+        (
+            "請求書日付入力・発行・発送のまま、期日を過ぎた請求（請求書を送ったかと入金を確かめて、ステージを動かす）",
+            late,
+        ),
+        (
+            "着金待ち・未入金なのに、入金日が入っていない請求（入金日を入れる）",
+            undated,
+        ),
+    ] {
+        if list.is_empty() {
+            continue;
+        }
+        body.push_str(&format!("\n{head} {} 件:\n", list.len()));
+        for r in list.iter().take(MAX_ROWS) {
+            body.push_str(&format!("・{}\n", r.line()));
+        }
+        if list.len() > MAX_ROWS {
+            body.push_str(&format!("（ほかに {} 件）\n", list.len() - MAX_ROWS));
+        }
+    }
+    if blank > 0 {
+        body.push_str(&format!(
+            "\n請求書日付入力・発行・発送のままで、入金日が入っていない請求が {blank} 件あります（請求の時期がまだ先のものも入っています）。\n"
+        ));
+    }
+    Some(FlowDraft {
+        id: "stuck".into(),
+        kind: FlowDraftKind::Checklist,
+        title: match late.len() + undated.len() {
+            0 => "債権管理で入金日が入っていない請求".into(),
+            n => format!("債権管理で止まっている請求（{n} 件）"),
+        },
+        body_text: Some(body.trim_end().to_string()),
+        warnings: (cut.then(|| "請求が多く、読み取りの上限までしか読めていません".to_string()))
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    })
+}
 
 /// 請求ごとの入金の印の全部 (取引 ID → 印)
-async fn read_marks(ctx: &DraftCtx) -> Result<Marks, DraftError> {
+pub(super) async fn read_marks(ctx: &DraftCtx) -> Result<Marks, DraftError> {
     let unread = || DraftError("HR_HR の記録を読めないため、入金の印を出せません".into());
     let audit = ctx.audit.as_ref().ok_or_else(unread)?;
     let list = records::of_kind(audit, records::PAYMENT_CHECK).await;
@@ -373,6 +510,7 @@ async fn marks_draft(
     ctx: &DraftCtx,
     marks: &Marks,
     sheet: Option<&Matched>,
+    hub: Option<&Hub>,
     why: Option<String>,
 ) -> Result<FlowDraft, DraftError> {
     let hs = ctx.hubspot()?;
@@ -390,9 +528,39 @@ async fn marks_draft(
         .collect();
     let older = source::booked_by_ids(hs, &stages[0], &stages[1], &older).await?;
     list.deals.extend(older.into_iter().map(|(d, _)| d));
-    let rows = rows(&list.deals, marks, sheet, today, &cal, &settings);
+    // 債権管理にある請求は HubSpot で見るので並べない。印が食い違う請求だけは残す (D196)
+    let in_hub: Option<HashSet<String>> = match hub {
+        Some(hub) => {
+            let ids: Vec<String> = list.deals.iter().map(|d| d.deal_id.clone()).collect();
+            receivables::with_any(hs, &hub.stages, &ids).await.ok()
+        }
+        None => None,
+    };
+    let clash = |d: &str| {
+        let mark = marks.get(d).map_or("", |m| m.value.as_str());
+        hub.and_then(|h| h.conflict(d, mark))
+    };
+    let all = list.deals.len();
+    if let Some(there) = &in_hub {
+        (list.deals).retain(|d| !there.contains(&d.deal_id) || clash(&d.deal_id).is_some());
+    }
+    let left_out = all - list.deals.len();
+    let mut rows = rows(&list.deals, marks, sheet, today, &cal, &settings);
+    for r in &mut rows {
+        if let Some(said) = clash(&r.deal_id) {
+            r.conflict = true;
+            r.sheet = Some(said);
+        }
+    }
+    rows.sort_by_key(|r| !r.conflict);
     let count = |v: &str| rows.iter().filter(|r| r.mark == v).count();
     let mut warnings: Vec<String> = why.into_iter().collect();
+    if in_hub.is_none() {
+        warnings.push(
+            "HubSpot の債権管理を読めなかったので、債権管理にある請求も並べています。印を付ける前に、HubSpot のステージを見てください"
+                .into(),
+        );
+    }
     warnings.push(DUE_NOTE.into());
     if list.truncated {
         warnings
@@ -401,7 +569,7 @@ async fn marks_draft(
     let clash = rows.iter().filter(|r| r.conflict).count();
     if clash > 0 {
         warnings.push(format!(
-            "シートの照らしと印が食い違う請求が {clash} 件あります（一覧の先頭）。「確かめた」の請求には催促の案を出していません"
+            "印が、HubSpot の債権管理かシートの照らしと食い違う請求が {clash} 件あります（一覧の先頭）。「確かめた」の請求には催促の案を出していません"
         ));
     }
     Ok(FlowDraft {
@@ -414,8 +582,12 @@ async fn marks_draft(
             count(records::PAID)
         ),
         body_text: Some(format!(
-            "{} から後に計上した取引です。口座で入金を見て、印を付けてください。選んでまとめて「確かめた」にもできます（HR_HR の記録。HubSpot・シートには書きません）。\n「まだ入っていない」で支払期日を過ぎた分は、業務管理部と CS の「やること」に出ます。印の無い分は、未入金とは扱いません。",
-            from.format("%Y-%m-%d")
+            "{} から後に計上した取引のうち、{}口座で入金を見て、印を付けてください。選んでまとめて「確かめた」にもできます（HR_HR の記録。HubSpot・シートには書きません）。\n「まだ入っていない」で支払期日を過ぎた分は、業務管理部と CS の「やること」に出ます。印の無い分は、未入金とは扱いません。",
+            from.format("%Y-%m-%d"),
+            match in_hub.is_some() {
+                true => format!("HubSpot の債権管理に請求が無いものと、印が債権管理と食い違うものです（債権管理にある {left_out} 件は、HubSpot のステージで見るので並べていません）。"),
+                false => "読めた分です。".into(),
+            }
         )),
         payments: Some(rows),
         warnings,
@@ -450,6 +622,20 @@ pub(super) async fn checked(
         Err(_) => None,
     };
     let dropped = confirm(&mut m.notices, stages.as_ref());
+    let ids: Vec<String> = (m.notices.iter())
+        .filter(|n| n.reminder_text.is_some())
+        .map(|n| n.deal_id.clone())
+        .collect();
+    if !ids.is_empty() {
+        let read = match ctx.hubspot() {
+            Ok(hs) => match receivables::stages(hs).await {
+                Ok(Some(s)) => receivables::by_ids(hs, &s, &ids).await.ok(),
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        hold_promised(&mut m.notices, read.as_deref(), today);
+    }
     Ok((m, dropped))
 }
 
@@ -531,28 +717,41 @@ impl Drafter for Payments {
                 Err(e) => Err(e),
             };
             let marks = read_marks(ctx).await;
-            match read {
+            let hub = match &marks {
+                Ok(m) => Hub::read(ctx, m).await,
+                Err(e) => Err(DraftError(e.0.clone())),
+            };
+            let more = match &hub {
+                Ok(h) => stuck_draft(ctx, h).await,
+                Err(_) => Ok(None),
+            };
+            let hub = hub.ok();
+            let mut out: Vec<FlowDraft> = match read {
                 Ok((mut m, dropped)) => {
-                    let paid = marks.as_ref().ok().map(|marks| {
-                        (marks.values().filter(|r| r.value == records::PAID))
-                            .map(|r| r.deal_id.clone())
-                            .collect()
-                    });
+                    // 印か債権を読めなければ、どの請求にも催促の案を出さない
+                    let paid = (marks.as_ref().ok().zip(hub.as_ref())).map(|(m, h)| h.paid(m));
                     hold_paid(&mut m.notices, paid.as_ref());
                     let mut out = drafts(&m, dropped);
                     let top = match &marks {
-                        Ok(marks) => marks_draft(ctx, marks, Some(&m), None).await,
+                        Ok(marks) => marks_draft(ctx, marks, Some(&m), hub.as_ref(), None).await,
                         Err(e) => Err(DraftError(e.0.clone())),
                     };
                     match top {
                         Ok(d) => out.insert(0, d),
                         Err(e) => out[0].warnings.push(e.0),
                     }
-                    Ok(out)
+                    out
                 }
                 // シートで照らせなくても、請求ごとの印は入れられる
-                Err(e) => Ok(vec![marks_draft(ctx, &marks?, None, Some(e.0)).await?]),
+                Err(e) => {
+                    vec![marks_draft(ctx, &marks?, None, hub.as_ref(), Some(e.0)).await?]
+                }
+            };
+            match more {
+                Ok(d) => out.extend(d),
+                Err(e) => out[0].warnings.push(e.0),
             }
+            Ok(out)
         })
     }
 }

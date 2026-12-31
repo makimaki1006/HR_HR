@@ -1,7 +1,7 @@
 // 営業KPI (React 版、W2)。旧画面 /sales-kpi と同じ JSON (`GET /api/sales-kpi/data`) を
 // 1 本読んで描く。状態 (絞り込み・開いている一覧・期間・タブ) はここで持ち、
 // 見た目は SalesKpiView に渡す。Shell 非依存 (ヘッダー・戻るリンクも画面の中)。
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiAbortedError, NO_TIMEOUT, apiGet } from '../../api/client';
 import {
   CLOSED_CARD_PANEL,
@@ -161,6 +161,21 @@ export function SalesKpiScreen() {
     });
   }, []);
 
+  // 開いた一覧が描けてから、そこまで送る。画面を閉じたら取り消す
+  const scrollTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const scrollSoon = useCallback((id: string) => {
+    clearTimeout(scrollTimer.current);
+    scrollTimer.current = setTimeout(() => {
+      document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 50);
+  }, []);
+  useEffect(
+    () => () => {
+      clearTimeout(scrollTimer.current);
+    },
+    [],
+  );
+
   const actions: UiActions = useMemo(
     () => ({
       setTeam: (team) => {
@@ -191,9 +206,7 @@ export function SalesKpiScreen() {
         setCard((c) => ({ ...c, openCard: null }));
         setDayKey(null);
         setWeekOpen(false);
-        setTimeout(() => {
-          document.getElementById('panel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        }, 50);
+        scrollSoon('panel');
       },
       closePanel: () => {
         setOpenKey(null);
@@ -204,9 +217,7 @@ export function SalesKpiScreen() {
         setOpenKey(null);
         setDayKey(null);
         setWeekOpen(false);
-        setTimeout(() => {
-          document.getElementById('panel1')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        }, 50);
+        scrollSoon('panel1');
       },
       closeCard: () => {
         setCard((c) => ({ ...c, openCard: null }));
@@ -242,7 +253,7 @@ export function SalesKpiScreen() {
       },
       toggleTheme,
     }),
-    [updateHidden],
+    [updateHidden, scrollSoon],
   );
 
   if (state.status !== 'ok') {

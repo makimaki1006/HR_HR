@@ -135,20 +135,31 @@ pub async fn read(
     }
     let mut stats = ReadStats::default();
     let mut unverified = 0;
-    let mut read = read_rule(
-        client,
-        &one,
-        pipelines,
-        now.date_naive(),
-        &cal,
-        cfg.lookback_days,
-        &mut stats,
-    )
-    .await
-    .map_err(failed)?;
-    // 「再契約の先」の決まりで外す決まり (J11・J25。D152) は、周回と同じ答えで外す。
+    let mut read = if rule.rule.source.is_some() {
+        // HubSpot の検索の決まりでない行は、数えたときの記録をそのまま並べる
+        let records = prev
+            .as_deref()
+            .ok_or("いま数え直しています。少し待ってから、もう一度開いてください")?;
+        super::read::RuleRead {
+            records: records.clone(),
+            ..Default::default()
+        }
+    } else {
+        read_rule(
+            client,
+            &one,
+            pipelines,
+            now.date_naive(),
+            &cal,
+            cfg.lookback_days,
+            &mut stats,
+        )
+        .await
+        .map_err(failed)?
+    };
+    // 「再契約の先」の決まりで外す決まり (J11・J25。D152) と、架電禁止の会社を外す決まり (D202) は、周回と同じ答えで外す。
     // 周回の答えを使い、答えの無い取引だけを確かめる (この人の分だけなので、全部を確かめる)
-    if one.rule.conditions.contains(&Condition::WinbackClear) {
+    if one.rule.checks_no_call() {
         let n = read.records.len();
         let wb = super::worker::apply_winback(
             client,
@@ -159,6 +170,7 @@ pub async fn read(
             now.date_naive(),
             &cal,
             &cfg.no_call_stages,
+            cfg.lookback_days,
             n,
             &mut stats,
         )
@@ -384,7 +396,7 @@ mod tests {
         let (d, y) = cfg.holiday_set();
         let cal = BusinessCalendar::new(d, y);
         let today = NaiveDate::from_ymd_opt(2027, 1, 6).unwrap();
-        for id in ["J04", "J11", "J08c", "J08d", "J09b"] {
+        for id in ["J04", "J11", "J08c", "J08e", "J08d", "J09b", "J14c"] {
             let rule = rules.iter().find(|r| r.rule.id == id).unwrap();
             let one = per_deal(rule, "101").unwrap();
             assert!(one.rule.aggregate.is_none());
