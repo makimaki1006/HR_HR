@@ -1540,7 +1540,8 @@ pub(crate) async fn promises(
                 .assignment
                 .consultant
                 .as_deref()?;
-            let o = owners.iter().find(|o| o.id == id)?;
+            // 退職した人は担当にしない (見張り役が、確かめたマネージャーか代わりの宛先に出す。D193)
+            let o = owners.iter().find(|o| o.id == id && !o.is_archived())?;
             Some((d.id.clone(), (o.email().to_string(), o.name.clone())))
         })
         .collect();

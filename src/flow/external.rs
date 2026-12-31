@@ -124,7 +124,12 @@ pub struct ExternalCtx<'a> {
     pub portal_id: &'a str,
     /// 担当が決まらないときの宛先（空なら担当なしで出す）
     pub fallback_email: &'a str,
+    /// コンサル担当が退職した・空のときに代わりに出す、確かめたマネージャーのメール (D193。確かめていなければ空)
+    pub instead_email: &'a str,
 }
+
+/// コンサル担当が退職した・空のときに代わりに出す役割 (D193)
+pub const INSTEAD_ROLE: &str = "マネージャー";
 
 pub(crate) fn short_hash(s: &str) -> String {
     let h = Sha256::digest(s.as_bytes());
@@ -209,12 +214,24 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
     // 期限と、決まった日のどちらかが読めなければ出さない（推測で埋めない）。
     let due = NaiveDate::parse_from_str(p.due.as_deref()?, "%Y-%m-%d").ok()?;
     let said_on = NaiveDate::parse_from_str(&p.said_on, "%Y-%m-%d").ok()?;
+    let instead = ctx.instead_email.trim();
+    let substitute = p
+        .assignee
+        .as_ref()
+        .is_none_or(|(email, _)| email.trim().is_empty())
+        && !instead.is_empty();
     let (email, name, missing, source) = match &p.assignee {
         Some((email, name)) if !email.trim().is_empty() => (
             Some(email.clone()),
             Some(name.clone()),
             false,
             AssigneeSource::DealField,
+        ),
+        _ if substitute => (
+            Some(instead.to_string()),
+            Some(INSTEAD_ROLE.to_string()),
+            false,
+            AssigneeSource::Instead,
         ),
         _ => {
             let fb = ctx.fallback_email.trim();
@@ -240,14 +257,23 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
     Some(FlowTask {
         key: p.key(),
         junction: JUNCTION.to_string(),
-        junction_label: ctx.junction_label.to_string(),
+        junction_label: if substitute {
+            format!("{}{}", ctx.junction_label, super::detect::INSTEAD_LABEL)
+        } else {
+            ctx.junction_label.to_string()
+        },
         step_from: p.origin(),
-        action: format!("約束したことを期限までにする（中身は下書きの欄{recorded}{as_of}）"),
+        // 担当が退職・空のため代わりに受けた行は、担当を付け直してもらうだけ (D194。約束の中身は見せない)
+        action: if substitute {
+            super::detect::INSTEAD_ACTION.to_string()
+        } else {
+            format!("約束したことを期限までにする（中身は下書きの欄{recorded}{as_of}）")
+        },
         assignee_email: email,
         assignee_name: name,
         assignee_missing: missing,
         assignee_source: source,
-        has_draft: super::drafts::has_draft(JUNCTION),
+        has_draft: !substitute && super::drafts::has_draft(JUNCTION),
         object_type: FlowObjectType::Deal,
         object_id: p.deal_id.clone(),
         title: p.deal_name.clone(),
@@ -257,14 +283,18 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
         count: None,
         carried_count: None,
         meeting_on: None,
-        // 「済み」は人が押す
-        can_mark_done: true,
+        // 「済み」は人が押す (代わりに受けた人は、担当を付け直すまで押さない。D194)
+        can_mark_done: !substitute,
         hubspot_url: crate::hubspot::deep_link::record_url(
             ctx.portal_id,
             crate::hubspot::RecordType::Deal,
             &p.deal_id,
         ),
-        app_url: Some(format!("/app/job-copy?deal={}", p.deal_id)),
+        app_url: Some(if substitute {
+            super::links::row_url(&p.key())
+        } else {
+            format!("/app/job-copy?deal={}", p.deal_id)
+        }),
     })
 }
 
@@ -323,6 +353,7 @@ mod tests {
             junction_label: "議事の約束",
             portal_id: "0",
             fallback_email: "",
+            instead_email: "",
         }
     }
 
@@ -434,6 +465,45 @@ mod tests {
         );
         assert_eq!(tasks.len(), 1);
         assert!(tasks[0].action.contains("記録あり"), "{}", tasks[0].action);
+        assert!(tasks[0].can_mark_done);
+    }
+
+    /// D193: コンサル担当が退職・空なら、確かめたマネージャーに出し、文の頭にそう書く
+    #[test]
+    fn 担当が退職空なら確かめたマネージャーに出す() {
+        let cal = BusinessCalendar::default();
+        let mut c = ctx(&cal);
+        c.fallback_email = "synthetic-fallback@example.test";
+        c.instead_email = "synthetic-manager@example.test";
+        let tasks = tasks_from(&[row(Over::default())], &c);
+        assert_eq!(
+            tasks[0].assignee_email.as_deref(),
+            Some("synthetic-manager@example.test")
+        );
+        assert!(!tasks[0].assignee_missing);
+        assert_eq!(
+            tasks[0].action,
+            "担当が退職・空です。HubSpot で担当を付け直してください"
+        );
+        assert_eq!(tasks[0].assignee_source, AssigneeSource::Instead);
+        assert!(!tasks[0].has_draft && !tasks[0].can_mark_done);
+        // 開くのはこの行。HubSpot へは「HubSpot で開く」の 1 つだけ
+        assert!(
+            (tasks[0].app_url.as_deref()).is_some_and(|u| u.starts_with("/app/flow?task=")),
+            "{:?}",
+            tasks[0].app_url
+        );
+        assert_eq!(tasks[0].junction_label, "議事の約束（担当の付け直し）");
+
+        // 担当がいれば、その人に出し、文はそのまま
+        let mut p = row(Over::default());
+        p.assignee = Some(("synthetic@example.test".into(), "合成担当".into()));
+        let tasks = tasks_from(&[p], &c);
+        assert_eq!(
+            tasks[0].assignee_email.as_deref(),
+            Some("synthetic@example.test")
+        );
+        assert!(!tasks[0].action.contains("担当が退職・空"));
         assert!(tasks[0].can_mark_done);
     }
 

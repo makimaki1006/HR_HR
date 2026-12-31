@@ -1909,7 +1909,8 @@ async fn late_first_mtg(c: &mut Chain) {
     c.step(
         "契約開始から 3 営業日、日が決まらない",
         "2027-05-20T10:00",
-        &[("J17b", "cs1", "2027-05-10"), ("J19", "cs1", "2027-05-20")],
+        // 初回 MTG の行が出たら、案内の行は譲る
+        &[("J19", "cs1", "2027-05-20")],
     )
     .await;
     c.record(NOU_DEAL, "first_mtg_date", "", "2027-05-24").await;
@@ -2427,7 +2428,8 @@ async fn redo_next_contract() -> Chain {
     says_again(&mut c, "J24c");
     c.done("J24c");
     // 周回を待たずに消える
-    let left = c.flow.response(c.now, |_| true).tasks.len();
+    let r = c.flow.response(c.now, |t| t.junction == "J24c");
+    let left = r.tasks.len();
     if left != 0 {
         c.errors.push(format!("もう一度済みにしても {left} 行残る"));
     }

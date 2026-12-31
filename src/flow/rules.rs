@@ -447,6 +447,9 @@ pub enum Assignee {
     OwnerProperty(String),
     /// 役割 (`roles` の表でメールに直す)
     Role(String),
+    /// 上の担当の項目の人が退職した・空のときだけ使う役割 (D193)。確かめた役割の人だけに出し、
+    /// 行に「担当が退職・空のため」と書く。役割が確かめられていなければ使わず、次の決め方 (最後は fallback) へ進む
+    Instead(String),
 }
 
 /// 集計の決まり (1 件ずつでなく、まとめて 1 件の「やること」にする)
@@ -740,7 +743,7 @@ impl Rule {
     pub fn aggregate_owner_property(&self) -> Option<&str> {
         self.assignee.iter().find_map(|a| match a {
             Assignee::OwnerProperty(p) => Some(p.as_str()),
-            Assignee::Role(_) => None,
+            Assignee::Role(_) | Assignee::Instead(_) => None,
         })
     }
 }
@@ -1223,12 +1226,26 @@ impl Rule {
             }
             _ => {}
         }
+        let mut owner_seen = false;
         for a in &self.assignee {
             match a {
-                Assignee::OwnerProperty(x) => props.push(x),
+                Assignee::OwnerProperty(x) => {
+                    owner_seen = true;
+                    props.push(x)
+                }
                 Assignee::Role(r) => {
                     if !KNOWN_ROLES.contains(&r.as_str()) {
                         e.push(p(format!("役割「{r}」は決まった名前ではありません")));
+                    }
+                }
+                Assignee::Instead(r) => {
+                    if !KNOWN_ROLES.contains(&r.as_str()) || r == UNIT_LEAD {
+                        e.push(p(format!("役割「{r}」は決まった名前ではありません")));
+                    }
+                    if !owner_seen {
+                        e.push(p(
+                            "instead は担当の項目 (owner_property) の後に書いてください".into(),
+                        ));
                     }
                 }
             }

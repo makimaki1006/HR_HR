@@ -48,9 +48,12 @@ fn same(a: Option<&str>, email: &str) -> bool {
     !email.trim().is_empty() && a.is_some_and(|a| a.trim().eq_ignore_ascii_case(email.trim()))
 }
 
-/// 「やること」の担当か。役割の候補 (まだ確かめていない人) は担当とみなさない
+/// 「やること」の担当か。役割の候補 (まだ確かめていない人) と、担当が退職・空のため代わりに受けた人 (D194) は担当とみなさない
 fn assignee_is(task: &FlowTask, email: &str) -> bool {
-    task.assignee_source != AssigneeSource::Candidate && same(task.assignee_email.as_deref(), email)
+    !matches!(
+        task.assignee_source,
+        AssigneeSource::Candidate | AssigneeSource::Instead
+    ) && same(task.assignee_email.as_deref(), email)
 }
 
 /// 担当か管理者か (担当だけの下書きを見られる・押せる)

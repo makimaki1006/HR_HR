@@ -155,6 +155,7 @@ mod tests {
                 junction_label: "議事の約束",
                 portal_id: "0",
                 fallback_email: "",
+                instead_email: "",
             },
         );
         let d = draft_of(std::slice::from_ref(&p), true, &tasks[0]);
