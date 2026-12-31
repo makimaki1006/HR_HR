@@ -43,6 +43,13 @@ export function Members({ task }: { task: FlowTask }) {
 
   if (error !== "") return <p role="alert">{error}</p>;
   if (data === null) return <p role="status">取引を読んでいます…</p>;
+  if (data.items.length === 0 && data.unverified > 0) {
+    return (
+      <p role="status">
+        架電禁止の会社でないかを確かめられなかった取引が {data.unverified} 件あります（並べていません）。少し待ってから、もう一度開いてください。
+      </p>
+    );
+  }
   if (data.items.length === 0) {
     return data.truncated ? (
       <p>途中までしか読めていません。読めた分には、当てはまる取引がありませんでした。</p>
@@ -57,6 +64,11 @@ export function Members({ task }: { task: FlowTask }) {
         いま {data.total} 件{data.truncated && "以上（途中まで読みました）"}
         {rest > 0 && `。古いものから ${String(data.items.length)} 件を並べています（残り ${String(rest)} 件）`}
       </p>
+      {data.unverified > 0 && (
+        <p className="flow-members-count" role="status">
+          架電禁止の会社でないかを確かめられなかった取引が {data.unverified} 件あります（並べていません）。少し待ってから、もう一度開いてください。
+        </p>
+      )}
       <ul className="flow-members">
         {data.items.map((item) => (
           <li key={item.id}>
