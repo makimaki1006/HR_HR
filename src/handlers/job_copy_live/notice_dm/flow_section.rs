@@ -12,8 +12,9 @@
 //!   `FLOW_ENABLED` が無いときは欄そのものを出さない (今の文面を 1 字も変えない)。
 //! - 数えるのは応答の `tasks` だけ。動かし始める日より前から残っているもの (`carried`) は入れず、
 //!   オーナーにだけ件数を 1 行で書く (分けるのは見張り役の側。日は決まりの表の `go_live_date`)。
-//! - 週の最初の営業日だけ、今週の見直しで理由のある案件の件数を添える (画面と同じ計算)。マネージャーとオーナーだけ
-//!   (担当には、満了などの行が 1 件ずつ出るため。D159)。
+//! - 週の最初の営業日だけ、今週の見直しで理由のある案件の件数を添える (画面と同じ計算)。
+//!   担当には、同じ用件の行が「やること」にある分 (満了など) だけを省き、接触の空き・MTG の空きなど
+//!   行の無い用件は残す (D159・D177)。
 //! - 今日 MTG がある案件の約束と準備は「今日の MTG」の欄に出るので、ここには並べない (D159)。オーナーの件数は変えない。
 //! - 取引名は今の知らせと同じ範囲 (60 字まで・Slack の飾りを効かない形)。応募者の名前は出さない
 //!   (1-1 の `title` が「応募」と番号だけ)。
@@ -27,7 +28,7 @@ use crate::flow::worker::{
     FlowState, CARRIED_NOTE, CUT_SHORT, NEVER_JUDGED, NOT_COUNTED, NOT_VERIFIED,
 };
 use crate::flow::{AssigneeSource, FlowTask};
-use crate::handlers::job_copy_live::weekly_review::Flagged;
+use crate::handlers::job_copy_live::weekly_review::{Flagged, Topic};
 use chrono::{DateTime, NaiveDate, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -52,6 +53,8 @@ const PROMISE: &str = crate::flow::external::JUNCTION;
 const PREPARE: &str = "J22d";
 /// 応募の減りの行。名前を出した案件は「応募が急に減った案件」に並べない。
 const QUIET: [&str; 2] = ["J22b", "J22c"];
+/// 契約の満了の行。
+const RENEWAL: [&str; 3] = ["J23", "J24", "J24b"];
 /// 1 通に出す行数の上限 (仮)。
 const MAX_ROWS: usize = 30;
 /// 多い種類・期限切れの多い人を、上から何行出すか (D142)。
@@ -117,22 +120,42 @@ pub(super) fn wants_weekly(day: NaiveDate, cal: &BusinessCalendar) -> bool {
     cal.is_first_of_week(day) && on()
 }
 
-/// 週の最初の営業日に添える 1 行。`only` があれば、その取引だけを数える。担当 (`cs`) には出さない。
-fn weekly_line(weekly: Option<&Flagged>, who: &Audience) -> Option<String> {
-    if who.role == Role::Cs {
-        return None;
-    }
-    let open = link(&format!("{WEEKLY_SCREEN}&owner=all"), "開く");
+/// 週の最初の営業日に添える 1 行。`only` があれば、その取引だけを数える。
+/// 担当 (`cs`) には、`told` (同じ用件が「やること」にある) の用件を省き、残りの用件の内訳を書く (D177)。
+fn weekly_line(
+    weekly: Option<&Flagged>,
+    who: &Audience,
+    told: impl Fn(&str, Topic) -> bool,
+) -> Option<String> {
+    let cs = who.role == Role::Cs;
+    let owner = if cs { "me" } else { "all" };
+    let open = link(&format!("{WEEKLY_SCREEN}&owner={owner}"), "開く");
     let Some(weekly) = weekly else {
         return Some(format!(
             "⚠ 今日は、今週の見直しの件数は読めませんでした。　{open}"
         ));
     };
-    let n = weekly
-        .deal_ids
+    let (mut n, mut left_out) = (0usize, 0usize);
+    let mut kinds: BTreeMap<Topic, usize> = BTreeMap::new();
+    for (id, topics) in weekly
+        .deals
         .iter()
-        .filter(|id| who.only.as_ref().is_none_or(|only| only.contains(*id)))
-        .count();
+        .filter(|(id, _)| who.only.as_ref().is_none_or(|only| only.contains(*id)))
+    {
+        let kept: Vec<Topic> = topics
+            .iter()
+            .copied()
+            .filter(|t| !(cs && told(id, *t)))
+            .collect();
+        if kept.is_empty() {
+            left_out += 1;
+            continue;
+        }
+        n += 1;
+        for t in kept {
+            *kinds.entry(t).or_default() += 1;
+        }
+    }
     let missing = if weekly.missing.is_empty() {
         String::new()
     } else {
@@ -141,8 +164,19 @@ fn weekly_line(weekly: Option<&Flagged>, who: &Audience) -> Option<String> {
     if n == 0 && weekly.missing.is_empty() {
         return None;
     }
+    let mut detail = String::new();
+    if cs && n > 0 {
+        let kinds: Vec<String> = kinds
+            .iter()
+            .map(|(t, n)| format!("{} {n}", t.label()))
+            .collect();
+        detail = format!("（{}）", kinds.join("・"));
+    }
+    if left_out > 0 {
+        detail += &format!("。ほかの {left_out} 件は「やること」にあるため入れていません");
+    }
     Some(format!(
-        "*今週の見直し*: 理由のある案件 {n} 件{missing}　{open}"
+        "*今週の見直し*: 理由のある案件 {n} 件{detail}{missing}　{open}"
     ))
 }
 
@@ -666,6 +700,16 @@ fn in_today_mtg(
     (moved, prep)
 }
 
+/// 満了の行が「やること」にある取引 (期限がまだ先の行も入れる。期限の日にこの欄へ出る)。
+/// 決まりを止めているとき・読めていないときは行が無いので、入らない。
+fn renewal_rows(tasks: &[FlowTask], role: Role, email: &str) -> HashSet<String> {
+    tasks
+        .iter()
+        .filter(|t| RENEWAL.contains(&t.junction.as_str()) && mine(t, role, email))
+        .map(|t| t.object_id.clone())
+        .collect()
+}
+
 /// 欄を作って返す。欄を出さないときは `None`。
 /// `weekly` は今週の見直しの件数 (週の最初の営業日だけ `Some`。中が `None` なら読めなかった)。
 /// `in_mtg` は、同じ 1 通の「今日の MTG」の欄に出るもの。
@@ -715,7 +759,17 @@ pub(super) fn read(
     };
     let (mut lines, quiet) = lines_and_quiet(&input);
     if let Some(weekly) = weekly {
-        lines.extend(weekly_line(weekly.as_ref(), who));
+        let renewal = renewal_rows(&response.tasks, who.role, email);
+        lines.extend(weekly_line(weekly.as_ref(), who, |deal, topic| {
+            match topic {
+                // 済みにした満了も、また知らせない
+                Topic::Expiry => {
+                    renewal.contains(deal) || RENEWAL.iter().any(|j| flow.is_done_for(j, deal))
+                }
+                Topic::ApplicationsDrop => quiet.contains(deal),
+                _ => false,
+            }
+        }));
     }
     Some(Section {
         read: section(lines, about(&input)),
@@ -1357,7 +1411,11 @@ mod tests {
     #[test]
     fn the_weekly_count_is_narrowed_and_failure_is_not_zero() {
         let weekly = Flagged {
-            deal_ids: vec!["11".into(), "12".into()],
+            deals: [
+                ("11".to_string(), [Topic::Expiry].into()),
+                ("12".to_string(), [Topic::Mtg].into()),
+            ]
+            .into(),
             missing: vec![],
         };
         let all = Audience {
@@ -1368,23 +1426,96 @@ mod tests {
             role,
             only: Some([id.to_string()].into()),
         };
-        assert!(weekly_line(Some(&weekly), &all).unwrap().contains(" 2 件"));
-        // 担当には出さない (満了などの行が 1 件ずつ出るため)。読めなかったことも書かない
-        assert_eq!(weekly_line(Some(&weekly), &one("11", Role::Cs)), None);
-        assert_eq!(weekly_line(None, &one("11", Role::Cs)), None);
-        let unit = weekly_line(Some(&weekly), &one("11", Role::Manager)).unwrap();
-        assert!(unit.contains(" 1 件"), "{unit}");
-        assert_eq!(weekly_line(Some(&weekly), &one("99", Role::Manager)), None);
-        assert!(weekly_line(None, &one("99", Role::Manager))
+        // マネージャーとオーナーには、「やること」に行があっても今までどおり全部を数える
+        let told = |_: &str, _: Topic| true;
+        assert!(weekly_line(Some(&weekly), &all, told)
             .unwrap()
-            .contains("読めませんでした"));
+            .contains(" 2 件　"));
+        let unit = weekly_line(Some(&weekly), &one("11", Role::Manager), told).unwrap();
+        assert!(unit.contains(" 1 件　"), "{unit}");
+        for role in [Role::Cs, Role::Manager] {
+            assert_eq!(weekly_line(Some(&weekly), &one("99", role), told), None);
+            assert!(weekly_line(None, &one("99", role), told)
+                .unwrap()
+                .contains("読めませんでした"));
+        }
         let part = Flagged {
             missing: vec!["応募の減り方"],
             ..weekly
         };
-        assert!(weekly_line(Some(&part), &all)
+        assert!(weekly_line(Some(&part), &all, told)
             .unwrap()
             .contains("応募の減り方はまだ入っていません"));
+    }
+
+    /// 担当には、「やること」に行がある用件だけを省く。接触の空き・MTG の空きは残す (D177)。
+    #[test]
+    fn the_weekly_line_keeps_what_the_task_list_does_not_have() {
+        let weekly = Flagged {
+            deals: [
+                ("11".to_string(), [Topic::Expiry].into()),
+                ("12".to_string(), [Topic::Expiry, Topic::Contact].into()),
+                ("13".to_string(), [Topic::Mtg].into()),
+                // 満了だが「やること」に行が無い (オプションの契約など)
+                ("14".to_string(), [Topic::Expiry].into()),
+                ("99".to_string(), [Topic::Mtg].into()),
+            ]
+            .into(),
+            missing: vec![],
+        };
+        let me = Audience {
+            role: Role::Cs,
+            only: Some(["11", "12", "13", "14"].map(String::from).into()),
+        };
+        let row = |junction: &str, deal: &str, email: &str| {
+            let mut t = task(
+                junction,
+                "満了",
+                deal,
+                "2027-01-20",
+                0,
+                Some(email),
+                AssigneeSource::DealField,
+            );
+            t.object_id = deal.into();
+            t
+        };
+        let tasks = [
+            row("J23", "11", ME),
+            row("J24", "12", ME),
+            // ほかの種類の行・ほかの人の行では省かない
+            row("J22", "13", ME),
+            row("J24", "14", OTHER),
+        ];
+        let rows = renewal_rows(&tasks, Role::Cs, ME);
+        let told = |deal: &str, t: Topic| t == Topic::Expiry && rows.contains(deal);
+        let line = weekly_line(Some(&weekly), &me, told).unwrap();
+        assert!(
+            line.contains(
+                "理由のある案件 3 件（MTG の空き 1・接触の空き 1・満了 1）。ほかの 1 件は"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("view=weekly&owner=me|"), "{line}");
+        // 行が 1 つも無い (決まりを止めている・まだ読めていない) ときは全部出す
+        let line = weekly_line(Some(&weekly), &me, |_, _| false).unwrap();
+        assert!(
+            line.contains("理由のある案件 4 件（MTG の空き 1・接触の空き 1・満了 3）　"),
+            "{line}"
+        );
+        // 残る用件が無ければ出さない
+        assert_eq!(weekly_line(Some(&weekly), &me, |_, _| true), None);
+    }
+
+    /// 済みにした満了の行は、番号の頭 (決まりと取引) で見分ける。
+    #[test]
+    fn a_done_row_is_found_by_rule_and_deal() {
+        let flow = FlowState::new(true);
+        flow.mark_done_local("J23:11:1796000000");
+        assert!(flow.is_done_for("J23", "11"));
+        assert!(!flow.is_done_for("J23", "1"));
+        assert!(!flow.is_done_for("J2", "11"));
+        assert!(!flow.is_done_for("J24", "11"));
     }
 
     /// `n` 件。担当は `email`、期限は 12/22 (6 日超過) か今日。
