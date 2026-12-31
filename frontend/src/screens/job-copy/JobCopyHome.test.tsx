@@ -265,7 +265,7 @@ it('集計が続く60秒間は6回、その次の60秒間は2回読み、ホー�
     api.mockResolvedValue({ ok: true, data: { ...response, work: { ...demoOwnerTodo, todos_status: 'preparing', refreshing: true } } });
     renderHome();
     await act(() => Promise.resolve());
-    expect(screen.getByText('やることを集計しています…')).toBeTruthy();
+    expect(screen.getByText('次のアクションの予定を集計しています…')).toBeTruthy();
     expect(within(screen.getByRole('region', { name: '担当者で絞る' })).queryByRole('status')).toBeNull();
     expect(screen.getByText('気になる求人')).toBeTruthy();
     expect(screen.getByLabelText('顧客名で探す')).toBeTruthy();
@@ -319,7 +319,7 @@ it('タブが隠れている間はホームと直近7日の変更を取り直さ
 it('担当者を集計している間もカードと顧客の検索欄を表示する', async () => {
   api.mockResolvedValue({ ok: true, data: { ...response, work: { status: 'preparing' } } });
   renderHome();
-  expect(await screen.findByText('担当者とやることを集計しています…')).toBeTruthy();
+  expect(await screen.findByText('担当者と次のアクションの予定を集計しています…')).toBeTruthy();
   expect(screen.getByText('気になる求人')).toBeTruthy();
   expect(screen.getByLabelText('顧客名で探す')).toBeTruthy();
 });

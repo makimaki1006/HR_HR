@@ -39,7 +39,7 @@ test.beforeEach(async ({ page }) => {
 test('サイドバーの表示項目と、非表示画面へのハッシュ遷移', async ({ page }) => {
   await page.goto('/consulting#deal/byowner');
   await expect(page.locator('#owner-tbl')).toContainText('担当サンプル');
-  await expect(page.locator('#cs-side button')).toHaveText(['チームと担当', '今日', '初回契約', '案件一覧', '顧客', '満了日超過の稼働中', '満了と継続', '成果と継続']);
+  await expect(page.locator('#cs-side button')).toHaveText(['チームと担当', '今日', '初回契約', '案件一覧', '顧客', '満了日を過ぎた契約', '満了と継続', '成果と継続']);
   await expect(page.locator('#cs-side')).not.toContainText('担当者ごとの案件');
   await expect(page.locator('#cs-side')).not.toContainText('案件の詳細');
   await page.locator('#owner-tbl a.drill').click();

@@ -119,14 +119,14 @@ function EventItem({ e }: { e: DetailEvent }) {
         ) : null}
         {e.extracted === true ? (
           <>
-            <Pairs rows={[['やること', e.todo], ['顧客の懸念', e.concern]]} />
+            <Pairs rows={[['約束', e.todo], ['顧客の懸念', e.concern]]} />
             <details className="cv2-more">
               <summary>記録の詳細</summary>
               <Pairs rows={[['前向きシグナル', e.positive], ['リスク判定', e.risk ? `${e.risk}${e.risk_reason ? `（${e.risk_reason}）` : ''}` : null], ['次回予定', e.next]]} />
             </details>
           </>
         ) : (
-          <p className="cv2-via"><span className="cv2-tag">未抽出</span> やること・懸念などはまだ抽出していません</p>
+          <p className="cv2-via"><span className="cv2-tag">未抽出</span> 約束・懸念などはまだ抽出していません</p>
         )}
       </>
     );

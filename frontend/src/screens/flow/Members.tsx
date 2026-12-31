@@ -6,7 +6,9 @@ import type { FlowMembersResponse } from "../../generated/FlowMembersResponse";
 import type { FlowTask } from "../../generated/FlowTask";
 import { formatDateJst } from "../job-copy/format";
 import { OutLink } from "../job-copy/Pressable";
+import { withBack } from "../../shared/backToFlow";
 import { dealAppUrl } from "./flowModel";
+import { rememberView } from "./flowView";
 
 const TIMEOUT_MS = 60_000;
 
@@ -63,14 +65,21 @@ export function Members({ task }: { task: FlowTask }) {
               番号 {item.id}
               {item.since !== "" && `・${formatDateJst(item.since, "—")} から`}
             </small>
+            {item.note !== "" && <small className="flow-members-note">かける前に確かめること: {item.note}</small>}
             <span className="flow-links">
               <OutLink
                 href={item.hubspot_url}
                 label="HubSpot で開く"
                 name={`${item.title} を HubSpot で開く`}
               />
-              <a href={dealAppUrl(task.app_url, item.id)} aria-label={`${item.title} を画面で開く`}>
-                該当ページで開く
+              <a
+                href={withBack(dealAppUrl(item.id))}
+                aria-label={`${item.title} を CRM で開く`}
+                onClick={() => {
+                  rememberView({ task: task.key });
+                }}
+              >
+                CRM で開く
               </a>
             </span>
           </li>

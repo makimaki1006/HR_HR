@@ -391,6 +391,38 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
     }
 }
 
+/// 「再契約の先」の決まりで確かめる前に、ほかの条件ですでに外れると分かっている (始まりより後に架電したなど)。
+/// 確かめる取引を減らすために使う (D152)。今の値だけで決まる条件だけを見る
+pub(crate) fn fails_before_winback(
+    rule: &ResolvedRule,
+    r: &FlowRecord,
+    start: DateTime<FixedOffset>,
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+) -> bool {
+    rule.rule.conditions.iter().any(|c| match c {
+        Condition::NotAfterStart { property } => {
+            r.prop(property)
+                .is_some_and(|v| match (is_date_only(v), parse_hubspot_time(v)) {
+                    (_, None) => false,
+                    (true, Some(d)) => d.date_naive() >= start.date_naive(),
+                    (false, Some(d)) => d > start,
+                })
+        }
+        Condition::DateNotPassed {
+            property,
+            business_days,
+        } => r
+            .prop(property)
+            .and_then(parse_hubspot_time)
+            .is_some_and(|d| match business_days {
+                Some(n) => today >= cal.add(d.date_naive(), *n),
+                None => d.date_naive() < today,
+            }),
+        _ => false,
+    })
+}
+
 /// 始まりが決まってから見る条件
 fn time_conditions_hold(
     rule: &ResolvedRule,
@@ -762,15 +794,6 @@ fn hubspot_url(object: ObjectKind, id: &str, portal: &str) -> String {
     }
 }
 
-fn app_url(rule: &ResolvedRule, id: &str) -> Option<String> {
-    let t = rule.rule.app_url.as_deref()?;
-    if t.contains("{id}") {
-        (!id.is_empty()).then(|| t.replace("{id}", id))
-    } else {
-        Some(t.to_string())
-    }
-}
-
 fn object_type(o: ObjectKind) -> FlowObjectType {
     match o {
         ObjectKind::Deal => FlowObjectType::Deal,
@@ -899,6 +922,7 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
     };
     let carried = kept.is_none() && is_carried(b.start, due, ctx);
     FlowTask {
+        app_url: Some(super::links::app_url(rule, &b.key, &b.object_id)),
         key: b.key,
         junction: rule.rule.id.clone(),
         junction_label: rule.rule.label.clone(),
@@ -911,7 +935,6 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         has_draft: super::drafts::has_draft(&rule.rule.id),
         object_type: object_type(rule.rule.object),
         hubspot_url: hubspot_url(rule.rule.object, &b.object_id, ctx.portal_id),
-        app_url: app_url(rule, &b.object_id),
         object_id: b.object_id,
         title: b.title,
         started_at: iso(b.start),
@@ -993,7 +1016,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
     #[allow(clippy::type_complexity)]
     let mut groups: BTreeMap<
         (String, bool),
-        (u32, DateTime<FixedOffset>, NaiveDate, &FlowRecord),
+        (u32, DateTime<FixedOffset>, NaiveDate, &FlowRecord, u32),
     > = BTreeMap::new();
     // 日付ごとに「済み」を覚える決まり (D171) の、済みにした key から日付を除いたもの
     let done_base: HashSet<&str> = match rule.rule.done_per_date {
@@ -1064,8 +1087,12 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             let carried = is_carried(start, due_of(rule, None, visible, ctx), ctx);
             let e = groups
                 .entry((group, carried))
-                .or_insert((0, start, visible, r));
+                .or_insert((0, start, visible, r, 0));
             e.0 += r.weight.unwrap_or(1);
+            // かける前に確かめることのある取引 (「再契約の先」の一覧と同じ注意。D150・D152)
+            if r.prop(WINBACK_NOTES).is_some_and(|n| !n.trim().is_empty()) {
+                e.4 += r.weight.unwrap_or(1);
+            }
             if start < e.1 {
                 e.1 = start;
             }
@@ -1119,7 +1146,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             *carried_of.entry(group.clone()).or_default() += n;
         }
     }
-    for ((group, carried), (n, start, visible, sample)) in groups {
+    for ((group, carried), (n, start, visible, sample, noted)) in groups {
         let carried_n = carried_of.get(&group).copied().unwrap_or(0);
         let (key, title) = match rule.rule.aggregate {
             Some(Aggregate::Owner | Aggregate::OwnerRows | Aggregate::Holding) => {
@@ -1168,6 +1195,12 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         };
         let mut t = make_task(rule, base, Some(sample), ctx);
         t.carried_count = Some(carried_n);
+        if noted > 0 {
+            t.action = format!(
+                "{}（うち {noted} 件は、かける前に確かめることがあります。行を開くと理由が出ます）",
+                t.action
+            );
+        }
         out.tasks.push(t);
     }
     out
@@ -1353,6 +1386,8 @@ pub fn apply_holding(rule: &ResolvedRule, tasks: &mut Vec<FlowTask>, ctx: &Detec
                 };
                 let mut h = make_task(rule, base, None, ctx);
                 h.carried_count = t.carried_count;
+                // 預かっている人の、配る前の取引の一覧 (件数をもらう行と同じ)
+                h.app_url = t.app_url.clone();
                 moved.push(h);
             }
             false

@@ -7,4 +7,8 @@ export type FlowMember = { id: string, title: string,
 /**
  * 始まりの日 (YYYY-MM-DD、JST)
  */
-since: string, hubspot_url: string, };
+since: string, hubspot_url: string, 
+/**
+ * かける前に確かめること (「再契約の先」の一覧と同じ注意。無ければ空。D150・D152)
+ */
+note: string, };

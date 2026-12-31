@@ -78,9 +78,9 @@ export function interactionsFromDetail(detail: RawDetail | undefined): DealInter
     if (event.kind === 'zoom_mtg') return [{ ...base, kind: 'mtg', text: 'Zoom の開催記録', details: [], ai: false, transcript: null, line: 'Zoom の開催記録' }];
     if (event.kind === 'mtg') {
       const subject = event.subject?.trim() ?? '';
-      if (event.extracted !== true) return [{ ...base, kind: 'mtg', text: subject ? `${subject}（やること等はまだ抽出していません）` : 'やること等はまだ抽出していません', details: [], ai: false, transcript: null, line: subject !== '' ? subject : '録画あり' }];
-      const details = pairs([['やること', event.todo], ['顧客の懸念', event.concern], ['前向きな点', event.positive], ['リスク', event.risk ? `${event.risk}${event.risk_reason ? `（${event.risk_reason}）` : ''}` : null], ['次回予定', event.next]]);
-      return [{ ...base, kind: 'mtg', text: subject, details, ai: true, transcript: null, line: [subject, event.todo ? `やること：${firstLine(event.todo, 40)}` : ''].filter(Boolean).join('・') }];
+      if (event.extracted !== true) return [{ ...base, kind: 'mtg', text: subject ? `${subject}（約束などはまだ抽出していません）` : '約束などはまだ抽出していません', details: [], ai: false, transcript: null, line: subject !== '' ? subject : '録画あり' }];
+      const details = pairs([['約束', event.todo], ['顧客の懸念', event.concern], ['前向きな点', event.positive], ['リスク', event.risk ? `${event.risk}${event.risk_reason ? `（${event.risk_reason}）` : ''}` : null], ['次回予定', event.next]]);
+      return [{ ...base, kind: 'mtg', text: subject, details, ai: true, transcript: null, line: [subject, event.todo ? `約束：${firstLine(event.todo, 40)}` : ''].filter(Boolean).join('・') }];
     }
     return [];
   });

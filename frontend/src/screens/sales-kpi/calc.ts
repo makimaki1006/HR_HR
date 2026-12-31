@@ -898,7 +898,7 @@ export function actionView(d: SalesKpiData, scope: Scope): ActionView {
   const cards: (CardSpec & { key: OpenKey })[] = [
     {
       key: 'stale',
-      lab: '⑦ ステージが止まっている',
+      lab: '⑦ 商談日を過ぎてアポ日確定のまま',
       val: stale.length,
       unit: '件',
       tone: stale.length ? 'alert' : 'ok',
@@ -914,7 +914,7 @@ export function actionView(d: SalesKpiData, scope: Scope): ActionView {
     },
     {
       key: 'cyomi',
-      lab: '⑨ Cヨミで止まっている',
+      lab: '⑨ Cヨミのまま30日',
       val: cys.length,
       unit: '件',
       tone: cys.length ? 'warn' : 'ok',
@@ -951,7 +951,7 @@ export function panelConf(d: SalesKpiData, av: ActionView, key: OpenKey): PanelC
   switch (key) {
     case 'stale':
       return {
-        title: 'ステージが止まっている取引',
+        title: '商談日を過ぎてアポ日確定のままの取引',
         rows: av.stale,
         opt: { stale: true },
         desc: '商談の日が過ぎたのに、ステージが「アポ日確定」のままです。商談したなら次のステージへ、しなかったならキャンセルに動かしてください。',

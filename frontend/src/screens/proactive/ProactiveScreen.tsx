@@ -11,6 +11,7 @@ import type { ProactiveExpired } from "../../generated/ProactiveExpired";
 import type { ProactiveItem } from "../../generated/ProactiveItem";
 import type { ProactiveResponse } from "../../generated/ProactiveResponse";
 import type { ProactiveWeek } from "../../generated/ProactiveWeek";
+import { BackToFlow } from "../../shared/backToFlow";
 import { runWhenDue } from "../../shared/preparingRetry";
 import { num, Out, stamp } from "../ask/parts";
 
@@ -147,7 +148,7 @@ function Detail({ item }: { item: ProactiveItem }) {
       </section>
       <section className="pro-block">
         <h4>
-          最後の連絡（年末年始などの案内と、応募のお知らせは除く）と次の予定
+          最後の連絡（メールを含む。年末年始などの案内と、応募のお知らせは除く）と次の予定
         </h4>
         <p>
           {item.contact}
@@ -371,7 +372,7 @@ function Ready({ data }: { data: ProactiveResponse }) {
           手を打ってから 3 週たった・打っていない案件（{num(open.length)}件）
         </h2>
         <p className="pro-note">
-          会社名を押すと、週ごとの数・どの求人で減ったか・最後の連絡が開きます。「前の
+          会社名を押すと、週ごとの数・どの求人で減ったか・最後の連絡（メールを含む）が開きます。「前の
           8
           週」の期間は行ごとに違います（減る前の週と比べ続けている案件があるため）。
         </p>
@@ -396,7 +397,7 @@ function Ready({ data }: { data: ProactiveResponse }) {
       </section>
 
       <section className="pro-section">
-        <h2>満了が近い案件（{num(expiring.length)}件。30 日以内）</h2>
+        <h2>満了 30 日以内の案件（{num(expiring.length)}件）</h2>
         {expiring.length === 0 ? (
           <p className="pro-empty">いまはありません。</p>
         ) : (
@@ -420,7 +421,7 @@ function Ready({ data }: { data: ProactiveResponse }) {
 
       <details className="pro-fold pro-section">
         <summary>
-          HubSpot の満了日が過ぎたままの契約中の案件（{num(expired.length)}
+          満了日を過ぎた契約（{num(expired.length)}
           件。うち応募が急に減った {num(expiredDropped)}件）
         </summary>
         <p className="pro-note">
@@ -504,6 +505,7 @@ export function ProactiveScreen() {
     <main className="ask-page">
       <div className="ask-sheet pro-sheet">
         <p className="ask-nav">
+          <BackToFlow />
           <a href="/app/job-copy">案件管理へ</a>
         </p>
         <h1>応募が急に減った案件（試し）</h1>

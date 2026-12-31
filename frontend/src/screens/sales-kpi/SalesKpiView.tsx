@@ -1160,7 +1160,7 @@ function SnapSection({ data, ui, actions, hid }: { data: SalesKpiData; ui: UiSta
                     取ったアポ<span className="sm">当月の累計</span>
                   </th>
                   <th className="n" rowSpan={2}>
-                    止まっている<span className="sm">記録した時点</span>
+                    アポ日確定のまま<span className="sm">記録した時点</span>
                   </th>
                   <th className="n" rowSpan={2}>
                     架電リスト母数<span className="sm">記録した時点</span>
@@ -1782,7 +1782,7 @@ export function SalesKpiView({ data, ui, actions, directExhausted }: SalesKpiVie
           <br />
           ⑧ 決定者以上の割合は、判定できる材料が足りないためまだ出せません（事前アンケートの回収が必要です）。
           <br />
-          「ステージが止まっている」は商談予定日を過ぎてもステージが「アポ日確定」のままのもの（直近{data.stale_days}日ぶん）。ステージが止まっているだけで、商談をしたかどうかは分かりません。
+          「商談日を過ぎてアポ日確定のまま」は商談予定日を過ぎてもステージが「アポ日確定」のままのもの（直近{data.stale_days}日ぶん）。ステージが動いていないだけで、商談をしたかどうかは分かりません。
           <br />
           架電数は Zoom のログで「つながった通話」を数えたものです。相手が出る前に切った発信・失敗した発信は「発信した回数」にだけ入ります。
           <br />

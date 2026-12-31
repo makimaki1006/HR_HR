@@ -8,10 +8,10 @@ import { fixtureTodayFetch } from './useTodayMetrics';
 afterEach(() => { cleanup(); vi.useRealTimers(); window.localStorage.clear(); });
 
 describe('今日の成績の帯', () => {
-  it('値・平均・時点を出し、順位は出さない。既定は架電数・接触件数・日程設定件数・アポ', async () => {
+  it('値・平均・時点を出し、順位は出さない。既定は架電数・接触（入力）・日程設定件数・アポ', async () => {
     render(<TodayMetrics fixture />);
     expect((await screen.findByTestId('metric-outbound')).textContent).toBe('架電数52（チーム平均 47.5）着信 3');
-    expect(screen.getByTestId('metric-contacts').textContent).toBe('接触件数14（チーム平均 11.3）');
+    expect(screen.getByTestId('metric-contacts').textContent).toBe('接触（入力）14（チーム平均 11.3）');
     expect(screen.getByTestId('metric-scheduled').textContent).toBe('日程設定件数9（チーム平均 6.8）');
     expect(screen.getByTestId('metric-appointments').textContent).toBe('アポ2（チーム平均 1.1）');
     expect(screen.queryByTestId('metric-duration')).toBeNull();

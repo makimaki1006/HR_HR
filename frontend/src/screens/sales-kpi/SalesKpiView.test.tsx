@@ -184,14 +184,14 @@ describe('いま手を打てること', () => {
     expect(html).toContain('class="c alert" data-card="stale"');
     expect(html).toContain('class="c warn" data-card="anq"');
     expect(html).toContain('class="c warn" data-card="cyomi"');
-    expect(html).toContain('<button type="button" class="c alert" data-card="stale"><div class="lab">⑦ ステージが止まっている</div><div class="v">9<small>件</small></div><div class="hint">商談日が過ぎたのに動いていない</div><div class="open">一覧を見る ▾</div></button>');
+    expect(html).toContain('<button type="button" class="c alert" data-card="stale"><div class="lab">⑦ 商談日を過ぎてアポ日確定のまま</div><div class="v">9<small>件</small></div><div class="hint">商談日が過ぎたのに動いていない</div><div class="open">一覧を見る ▾</div></button>');
     expect(html).toContain('<div class="lab">③ 今週の商談</div><div class="v">260<small>件</small></div><div class="hint">うち 206件 は日が過ぎました</div>');
     expect(html).toContain('<div class="lab">③ 来週の商談</div><div class="v">213<small>件</small></div><div class="hint">9/7〜9/13 の予定</div>');
     expect(html).toContain('<div class="panel hide" id="panel"></div>');
   });
   it('⑦ を開く: 見出し (9件)、日付と「N日前」、stale 色', () => {
     const html = render({ openKey: 'stale' });
-    expect(html).toContain('<b>ステージが止まっている取引（9件）</b>');
+    expect(html).toContain('<b>商談日を過ぎてアポ日確定のままの取引（9件）</b>');
     expect(html).toContain('<div class="open">閉じる ▲</div>');
     // DealRow.url (HubSpot の取引ページ。#45 でサーバが付ける) がそのまま href になる
     expect(html).toContain(
@@ -222,7 +222,7 @@ describe('いま手を打てること', () => {
   });
   it('個人で ⑦ が 0 件のとき「該当はありません。」', () => {
     const html = render({ openKey: 'stale' }, { person: '615075002' });
-    expect(html).toContain('<b>ステージが止まっている取引（0件）</b>');
+    expect(html).toContain('<b>商談日を過ぎてアポ日確定のままの取引（0件）</b>');
     expect(html).toContain('<div class="empty"><b>該当はありません。</b></div>');
   });
 });

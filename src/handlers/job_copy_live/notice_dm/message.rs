@@ -683,13 +683,13 @@ pub(super) fn drops(r: &ProactiveResponse, shared: &HashSet<String>) -> BTreeMap
         .flat_map(|o| &o.items)
         .map(|i| (i, ""))
         .chain(r.acted.iter().map(|i| (i, "手を打った後")))
-        .chain(r.expiring.iter().map(|i| (i, "満了が近い")))
+        .chain(r.expiring.iter().map(|i| (i, "満了 30 日以内")))
         .chain(r.long.iter().map(|i| (i, "減ってから 12 週を過ぎた")))
         .chain(
             r.expired
                 .iter()
                 .filter_map(|e| e.item.as_ref())
-                .map(|i| (i, "HubSpot の満了日が過ぎたまま")),
+                .map(|i| (i, "満了日を過ぎた契約")),
         )
         .collect();
     // 短い名前は、いま急に減っている案件の全部で見て決める。
@@ -730,7 +730,7 @@ pub(super) fn drops(r: &ProactiveResponse, shared: &HashSet<String>) -> BTreeMap
     out
 }
 
-// ───────── 今日の MTG の前に確かめること ─────────
+// ───────── 今日の MTG ─────────
 
 /// 今日の MTG の並べ方。
 pub(super) struct Meetings {
