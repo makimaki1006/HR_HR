@@ -233,10 +233,15 @@ async fn search_orphans(
     let Some(property) = rule.rule.aggregate_owner_property().map(str::to_string) else {
         return Ok(FlowMembersResponse::default());
     };
+    // 退職した人の分も担当が空の分も、始まりの下限なしで (件数と同じ)
+    let since = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap_or_default();
+    let whole_days = (now.date_naive() - since).num_days().max(0) as u32;
     let mut parts: Vec<ResolvedRule> = Vec::new();
     for chunk in retired.chunks(100) {
         let mut one = rule.clone();
         one.rule.aggregate = None;
+        one.rule.lookback_days = Some(whole_days);
+        one.rule.rows_since = None;
         one.rule
             .conditions
             .retain(|c| !matches!(c, Condition::NotEmpty { property: p } if *p == property));
@@ -246,11 +251,10 @@ async fn search_orphans(
         });
         parts.push(one);
     }
-    // 担当が空の取引は、担当が付いたことが無いことがあるので作成日から、始まりの下限なしで (件数と同じ)
+    // 担当が空の取引は、担当が付いたことが無いことがあるので作成日から
     if let Some(mut one) = per_deal(rule, NO_OWNER) {
         one.rule.start_property = Some(rule.rule.object.created_property().to_string());
-        let since = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap_or_default();
-        one.rule.lookback_days = Some((now.date_naive() - since).num_days().max(0) as u32);
+        one.rule.lookback_days = Some(whole_days);
         one.rule.rows_since = None;
         parts.push(one);
     }

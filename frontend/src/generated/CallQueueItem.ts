@@ -2,6 +2,7 @@
 import type { CallQueueCompany } from "./CallQueueCompany";
 import type { CallQueueContact } from "./CallQueueContact";
 import type { CallQueueDeepLinks } from "./CallQueueDeepLinks";
+import type { CallQueueRecall } from "./CallQueueRecall";
 import type { CallQueueStop } from "./CallQueueStop";
 import type { CallQueueWinback } from "./CallQueueWinback";
 import type { ContactScore } from "./ContactScore";
@@ -33,4 +34,8 @@ contact_score?: ContactScore,
 /**
  * 「再契約の先」の一覧のときだけ付く (`winback_queue.rs`)
  */
-winback?: CallQueueWinback, };
+winback?: CallQueueWinback, 
+/**
+ * 「再架電日が来た」の並びのときだけ付く (`recall_queue.rs`)
+ */
+recall?: CallQueueRecall, };
