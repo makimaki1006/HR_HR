@@ -1943,7 +1943,10 @@ fn 担当が退職空の営業の行は確かめた事業部長に出す() {
             "担当が退職・空です。HubSpot で担当を付け直してください"
         );
         assert!(!t.has_draft && !t.can_mark_done);
-        assert_eq!(t.app_url.as_deref(), Some(t.hubspot_url.as_str()));
+        // 開くのはこの行 (HubSpot へは「HubSpot で開く」の 1 つだけ)。朝の知らせで付け直しの行と分かる名前
+        assert_eq!(t.app_url, Some(super::links::row_url(&t.key)));
+        assert!(t.hubspot_url.contains("hubspot.com"));
+        assert_eq!(t.junction_label, "商談の前日の確認（担当の付け直し）");
     }
     // 担当者の一覧をまだ一度も読めていない (空) 間は、今いる担当も退職に見えるので、代わりの役割を使わない
     let owners = std::mem::take(&mut run.owners);
@@ -2044,9 +2047,36 @@ fn 退職した人と担当が空の未架電は事業部長に件数の1行() {
         t.app_url.as_deref(),
         Some("/app/flow?task=J04%3Aowner%3Anone")
     );
+    assert_eq!(t.junction_label, "配ったリストに架電する（担当の付け直し）");
     // 今いる人の行はそのまま
     assert!(tasks.iter().any(|t| t.key == "J04:owner:301"));
     assert!(!tasks.iter().any(|t| t.junction == "J03"));
+}
+
+/// D193: 担当が空の取引は、作成日が 1 年前でも数え (見る範囲の下限なし)、「前から残っているもの」に畳まない
+#[test]
+fn 担当が空の古い未架電も数えて普通の行に出す() {
+    use super::read::{ORPHAN_EMPTY, ORPHAN_KIND};
+    let mut run = Run::new();
+    run.go_live = NaiveDate::from_ymd_opt(2026, 12, 21);
+    let mut r = unworked("5", "", "2025-12-01T01:00:00Z", "");
+    r.props.remove("hubspot_owner_id");
+    r.props.insert(ORPHAN_KIND.into(), ORPHAN_EMPTY.into());
+    r.weight = Some(4);
+    let out = run.run("J04", &[r.clone()]);
+    let t = out
+        .tasks
+        .iter()
+        .find(|t| t.key == "J04:owner:none")
+        .expect("前から残っているものに畳まない");
+    assert_eq!(t.count, Some(4));
+    assert!(!super::worker::is_carried(t, run.go_live));
+    assert_eq!(out.out_of_range, 0);
+    // ふつうの担当の取引なら、90 日より前は数えない (今までどおり)
+    let old = unworked("6", "301", "2025-12-01T01:00:00Z", "");
+    let out = run.run("J04", &[old]);
+    assert!(out.tasks.is_empty());
+    assert_eq!(out.out_of_range, 1);
 }
 
 #[test]

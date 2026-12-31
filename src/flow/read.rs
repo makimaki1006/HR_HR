@@ -1208,7 +1208,7 @@ pub async fn count_orphans(
     default_lookback: u32,
     owner_property: &str,
     retired: &[String],
-    split: Option<NaiveDate>,
+    _split: Option<NaiveDate>,
     stats: &mut ReadStats,
 ) -> Result<Vec<FlowRecord>, HubSpotError> {
     let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
@@ -1247,6 +1247,8 @@ pub async fn count_orphans(
             })
             .collect()
     };
+    // 退職・空の行は「前から残っているもの」に分けないので、境目で分けて数えない
+    let split = None;
     // 退職した人の分 (100 人ずつまとめて数え、足す)
     let mut sum = (Count::default(), Count::default(), None);
     for chunk in retired.chunks(IN_VALUES) {
@@ -1259,7 +1261,10 @@ pub async fn count_orphans(
         sum.2 = sp;
     }
     out.extend(mark(weighed(sum.0, sum.1, sum.2), ORPHAN_RETIRED));
-    let (all, fresh, sp) = count_by(client, rule, &p, split, stats, |s, g| {
+    // 担当が空の取引は、どれも古いことが多い (リストを取り込んだまま配っていない) ので、始まりの下限を外す
+    let mut whole = p.clone();
+    whole.lo_ms = NaiveDate::from_ymd_opt(2000, 1, 1).map_or(0, day_start_ms);
+    let (all, fresh, sp) = count_by(client, rule, &whole, split, stats, |s, g| {
         replace(s, g, f_has(owner_property, false), Some(created))
     })
     .await?;

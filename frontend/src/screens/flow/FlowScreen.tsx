@@ -284,7 +284,10 @@ function Row({
             </a>
           ))}
           {note !== null && <small className="flow-list-note">{note}</small>}
-          {task.object_type === "deal" && parseDealId(task.object_id) !== null && (
+          {/* 担当が退職・空のため代わりに受けた行は、記録を開けない（担当と管理者だけ。D194） */}
+          {task.object_type === "deal" &&
+            task.assignee_source !== "instead" &&
+            parseDealId(task.object_id) !== null && (
             <a
               href={dealRecordsUrl(task.object_id)}
               aria-label={`${task.title} の記録を開く`}

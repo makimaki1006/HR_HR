@@ -994,6 +994,8 @@ fn assignee_of(
 
 /// 担当が退職・空のため、役割の人に代わりに出した行のやること (D193・D194)
 pub const INSTEAD_ACTION: &str = "担当が退職・空です。HubSpot で担当を付け直してください";
+/// 代わりに受けた行の種類の名前の後ろに付ける文字 (D193)
+pub const INSTEAD_LABEL: &str = "（担当の付け直し）";
 
 fn hubspot_url(object: ObjectKind, id: &str, portal: &str) -> String {
     if id.is_empty() {
@@ -1151,16 +1153,18 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         _ => due,
     };
     let carried = kept.is_none() && is_carried(b.start, due, ctx);
-    let hubspot = hubspot_url(rule.rule.object, &b.object_id, ctx.portal_id);
     FlowTask {
+        // 代わりに受けた行は、その行を開く (HubSpot へは「HubSpot で開く」1 つ。朝の知らせの「開く」も、この行に行く)
         app_url: Some(match &instead {
-            Some(_) if !b.object_id.is_empty() => hubspot.clone(),
-            _ => super::links::app_url(rule, &b.key, &b.object_id),
+            Some(_) => super::links::row_url(&b.key),
+            None => super::links::app_url(rule, &b.key, &b.object_id),
         }),
         key: b.key,
         junction: rule.rule.id.clone(),
         // MTG の記録があってステージが前のままの行は、種類の名前でも分ける (朝の知らせは名前で束ねる。D181)
+        // 担当が退職・空のため代わりに受けた行も、種類の名前で分ける (朝の知らせで付け直しの行と分かるように)
         junction_label: match (&rule.rule.mtg_held, one.and_then(|r| r.prop(MTG_HELD))) {
+            _ if instead.is_some() => format!("{}{INSTEAD_LABEL}", rule.rule.label),
             (Some(_), Some(_)) => format!("{}（済み・ステージを進める）", rule.rule.label),
             _ => rule.rule.label.clone(),
         },
@@ -1177,7 +1181,7 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         assignee_source: source,
         has_draft: instead.is_none() && super::drafts::has_draft(&rule.rule.id),
         object_type: object_type(rule.rule.object),
-        hubspot_url: hubspot,
+        hubspot_url: hubspot_url(rule.rule.object, &b.object_id, ctx.portal_id),
         object_id: b.object_id,
         title: b.title,
         started_at: iso(b.start),
@@ -1299,7 +1303,9 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             continue;
         };
         let start_day = start.date_naive();
-        if start_day < cutoff {
+        // 退職した人の名前のまま・担当が空の取引 (D193) は、範囲より前からの分も数えてある (担当が空の分は下限なし)
+        let orphan = r.prop(super::read::ORPHAN_KIND).is_some();
+        if start_day < cutoff && !orphan {
             // 今日の時点で消える記録 (過ぎた商談など) は、止まっているとは数えない
             if time_conditions_hold(rule, r, start, ctx) {
                 out.out_of_range += 1;
@@ -1329,6 +1335,12 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             continue;
         }
         if let Some(agg) = rule.rule.aggregate {
+            // 退職・空の取引の行は、古い分も「前から残っているもの」に畳まず、事業部長の普通の件数の行にする (D193)。
+            // 動かし始める日より前に始まった分は、動かし始める日に始まったものとして期限を決める
+            let (start, visible) = match ctx.go_live.filter(|g| orphan && start.date_naive() < *g) {
+                Some(g) => (midnight(g), visible.max(g)),
+                None => (start, visible),
+            };
             let group = match agg {
                 Aggregate::Owner | Aggregate::OwnerRows | Aggregate::Holding => rule
                     .rule
@@ -1486,6 +1498,9 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
                 n.saturating_sub(retired),
             );
             t.app_url = Some(super::links::row_url(&t.key));
+            if !t.junction_label.ends_with(INSTEAD_LABEL) {
+                t.junction_label = format!("{}{INSTEAD_LABEL}", t.junction_label);
+            }
             t.has_draft = false;
             t.can_mark_done = false;
         }

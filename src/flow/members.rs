@@ -214,7 +214,7 @@ async fn search_orphans(
     pipelines: &Pipelines,
     cfg: &FlowConfig,
     cal: &BusinessCalendar,
-    carried: bool,
+    _carried: bool,
     portal_id: &str,
     now: DateTime<FixedOffset>,
     retired: &[String],
@@ -235,14 +235,20 @@ async fn search_orphans(
         });
         parts.push(one);
     }
-    // 担当が空の取引は、担当が付いたことが無いことがあるので、作成日から (件数と同じ)
+    // 担当が空の取引は、担当が付いたことが無いことがあるので作成日から、始まりの下限なしで (件数と同じ)
     if let Some(mut one) = per_deal(rule, NO_OWNER) {
         one.rule.start_property = Some(rule.rule.object.created_property().to_string());
+        let since = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap_or_default();
+        one.rule.lookback_days = Some((now.date_naive() - since).num_days().max(0) as u32);
+        one.rule.rows_since = None;
         parts.push(one);
     }
+    // 退職・空の行は「前から残っているもの」に分けない (件数と同じ)
+    let mut whole = cfg.clone();
+    whole.go_live_date = None;
     let mut out = FlowMembersResponse::default();
     for one in &parts {
-        let r = search(client, one, pipelines, cfg, cal, carried, portal_id, now).await?;
+        let r = search(client, one, pipelines, &whole, cal, false, portal_id, now).await?;
         out.total += r.total;
         out.truncated |= r.truncated;
         out.items.extend(r.items);

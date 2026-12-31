@@ -257,7 +257,11 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
     Some(FlowTask {
         key: p.key(),
         junction: JUNCTION.to_string(),
-        junction_label: ctx.junction_label.to_string(),
+        junction_label: if substitute {
+            format!("{}{}", ctx.junction_label, super::detect::INSTEAD_LABEL)
+        } else {
+            ctx.junction_label.to_string()
+        },
         step_from: p.origin(),
         // 担当が退職・空のため代わりに受けた行は、担当を付け直してもらうだけ (D194。約束の中身は見せない)
         action: if substitute {
@@ -287,11 +291,7 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
             &p.deal_id,
         ),
         app_url: Some(if substitute {
-            crate::hubspot::deep_link::record_url(
-                ctx.portal_id,
-                crate::hubspot::RecordType::Deal,
-                &p.deal_id,
-            )
+            super::links::row_url(&p.key())
         } else {
             format!("/app/job-copy?deal={}", p.deal_id)
         }),
@@ -487,11 +487,14 @@ mod tests {
         );
         assert_eq!(tasks[0].assignee_source, AssigneeSource::Instead);
         assert!(!tasks[0].has_draft && !tasks[0].can_mark_done);
+        // 開くのはこの行。HubSpot へは「HubSpot で開く」の 1 つだけ
         assert!(
-            (tasks[0].app_url.as_deref()).is_some_and(|u| u.contains("hubspot.com")),
+            (tasks[0].app_url.as_deref()).is_some_and(|u| u.starts_with("/app/flow?task=")),
             "{:?}",
             tasks[0].app_url
         );
+        assert_eq!(tasks[0].junction_label, "議事の約束（担当の付け直し）");
+
         // 担当がいれば、その人に出し、文はそのまま
         let mut p = row(Over::default());
         p.assignee = Some(("synthetic@example.test".into(), "合成担当".into()));
