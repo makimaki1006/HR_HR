@@ -591,7 +591,7 @@ describe("API を読む", () => {
     expect(reads.at(-1)).toContain("owner=me");
   });
 
-  it("件数の行には、開く一覧が件数と合わない理由を書く。J04 は一覧に出ない分も書く", async () => {
+  it("件数の行には、開く一覧が件数と合わない理由を書く。一覧に出ない分は J03 だけに足す（J04 は行の文にある）", async () => {
     setUrl("");
     const list = (junction: string): FlowTask => ({
       ...row(1, junction, "2099-01-01"),
@@ -601,12 +601,12 @@ describe("API を読む", () => {
       app_url: "/app/crm?owner=101",
     });
     installFetch(() =>
-      jsonResponse({ ...buildEmptyResponse(), tasks: [list("J04"), list("J11"), row(7, "J07", "2099-01-01")] }),
+      jsonResponse({ ...buildEmptyResponse(), tasks: [list("J03"), list("J04"), list("J08d"), row(7, "J07", "2099-01-01")] }),
     );
     render(<FlowScreen />);
     const notes = await screen.findAllByText(/対象でない取引も入ります。.*「取引を並べる」/);
-    expect(notes).toHaveLength(2);
-    expect(screen.getAllByText(/新しい「未済」は、対象に入っていても架電一覧には出ません/)).toHaveLength(1);
+    expect(notes).toHaveLength(3);
+    expect(notes.map((note) => note.textContent.includes("新しい「未済」"))).toEqual([true, false, false]);
   });
 
   it("今週の見直しへ行ける", async () => {
