@@ -131,6 +131,7 @@ function Panel({ task }: { task: FlowTask }) {
     busy,
     act: (draft, choice) => act(group.drafter, draft, choice),
     saveRecord,
+    reload,
     settle: (draftId, done, result) => settle(group.drafter, draftId, done, result),
   });
   return (
