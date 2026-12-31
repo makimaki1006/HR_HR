@@ -680,6 +680,7 @@ async fn may_record(
             .tasks
             .iter()
             .filter(|t| super::build::is_deal(t) && t.object_id == deal_id)
+            .filter(|t| !ctx.flow.is_done(&t.key))
         {
             if access::is_owner(state, &ctx.flow, t, v).await {
                 allowed = true;

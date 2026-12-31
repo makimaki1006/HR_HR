@@ -250,6 +250,7 @@ pub struct Snapshot {
     /// この周回で読めなかったもの (前の結果を出している)
     pub failed: bool,
     pub problems: Vec<String>,
+    /// 「済み」にした行も入っている (出すときは [`FlowState::is_done`] で外す)
     pub tasks: Vec<FlowTask>,
     pub cadence_minutes: u32,
     /// 周回 1 回の HubSpot の呼び出し
@@ -379,14 +380,6 @@ impl FlowState {
         self.done.read().is_ok_and(|d| d.contains(key))
     }
 
-    /// 決まり `junction` の行を済みにした取引か (行の番号は「決まり:取引:始まり」)
-    pub(crate) fn is_done_for(&self, junction: &str, object_id: &str) -> bool {
-        let head = format!("{junction}:{object_id}:");
-        self.done
-            .read()
-            .is_ok_and(|d| d.iter().any(|k| k.starts_with(&head)))
-    }
-
     /// 「済み」の印を監査 DB から読み終えたか (読み終えるまでは、済みにした行が残って見えることがある)
     pub(crate) fn marks_ready(&self) -> bool {
         self.marks_loaded.load(std::sync::atomic::Ordering::Relaxed)
@@ -395,6 +388,13 @@ impl FlowState {
     pub fn mark_done_local(&self, key: &str) {
         if let Ok(mut d) = self.done.write() {
             d.insert(key.to_string());
+        }
+    }
+
+    /// 「済み」を戻した印を手元からも外す (監査 DB を直したあとに呼ぶ)
+    pub fn unmark_done_local(&self, key: &str) {
+        if let Ok(mut d) = self.done.write() {
+            d.remove(key);
         }
     }
 
@@ -1350,7 +1350,9 @@ impl FlowState {
         }
 
         // 判定 (全部の決まりを、最後に読めた記録で)
-        let done = self.done_set();
+        // 「済み」の行もここでは作り、一覧に残しておく。出すときに外す ([`FlowState::response`])。
+        // 「済み」を戻したときに、次の周回を待たずに行が戻る
+        let no_done = HashSet::new();
         let empty = Arc::new(Vec::new());
         let ctx = DetectCtx {
             now,
@@ -1360,7 +1362,7 @@ impl FlowState {
             owners: &owners,
             fallback_email: &fallback_email(&cfg),
             portal_id,
-            done: &done,
+            done: &no_done,
             default_lookback_days: cfg.lookback_days,
             go_live: cfg.go_live_date,
         };
@@ -1598,7 +1600,12 @@ impl FlowState {
         {
             super::detect::apply_holding(rule, &mut tasks, &ctx);
         }
+        // 済みにした行には、ほかの決まりは譲らない
+        let done = self.done_set();
+        let (hidden, mut tasks): (Vec<FlowTask>, Vec<FlowTask>) =
+            tasks.into_iter().partition(|t| done.contains(&t.key));
         apply_yield_to(&rules, cfg.go_live_date, &mut tasks);
+        tasks.extend(hidden);
         sort_tasks(&mut tasks);
         // 定義・担当者を読めて、記録を読む決まり全部を一度は読もうとしたか (担当ごとの件数は数え終わりを待たない)。
         // 読めなかった決まりは problems に出し、ほかの決まりの結果と as_of は出す
@@ -2291,6 +2298,61 @@ pub fn save_mark(audit: &AuditDb, key: &str, by: &str) -> Result<(), String> {
         "INSERT OR IGNORE INTO flow_task_marks (key, marked_by, marked_at) VALUES (?1, ?2, ?3)",
         &[&key, &by, &at],
     )
+}
+
+/// 「済み」を戻した印の頭。戻した印は、同じ表の同じ行の key を
+/// 「undone|戻した時刻|戻した人|元の key」に書き換えて残す (済みにした人と時刻はそのまま)
+const UNDONE: &str = "undone|";
+
+/// 「済み」を戻した結果
+#[derive(Debug, PartialEq, Eq)]
+pub enum Undo {
+    Undone,
+    /// ほかの人が済みにした印なので、戻していない
+    NotYours,
+}
+
+/// 自分の「済み」の印を戻す (1 文で書き換える)。印がもう無ければ、戻し終えたものとして扱う
+pub fn undo_mark(audit: &AuditDb, key: &str, by: &str) -> Result<Undo, String> {
+    let at = chrono::Utc::now().to_rfc3339();
+    let undone = format!("{UNDONE}{at}|{by}|{key}");
+    audit.turso().execute(
+        "UPDATE flow_task_marks SET key = ?1 WHERE key = ?2 AND lower(marked_by) = lower(?3)",
+        &[&undone, &key, &by],
+    )?;
+    let left = audit
+        .turso()
+        .query("SELECT key FROM flow_task_marks WHERE key = ?1", &[&key])?;
+    Ok(if left.is_empty() {
+        Undo::Undone
+    } else {
+        Undo::NotYours
+    })
+}
+
+/// その人が済みにした最近の印 (key, 済みにした時刻)。新しい順に `limit` 件まで
+pub fn recent_marks(
+    audit: &AuditDb,
+    by: &str,
+    since: DateTime<chrono::Utc>,
+    limit: usize,
+) -> Result<Vec<(String, String)>, String> {
+    let since = since.to_rfc3339();
+    let rows = audit.turso().query(
+        &format!(
+            "SELECT key, marked_at FROM flow_task_marks
+             WHERE marked_at >= ?1 AND lower(marked_by) = lower(?2) AND substr(key, 1, 7) <> '{UNDONE}'
+             ORDER BY marked_at DESC, key LIMIT {limit}"
+        ),
+        &[&since, &by],
+    )?;
+    let text = |r: &HashMap<String, serde_json::Value>, k: &str| {
+        r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
+    };
+    Ok(rows
+        .iter()
+        .map(|r| (text(r, "key"), text(r, "marked_at")))
+        .collect())
 }
 
 /// 起動時に周回を始める (`FLOW_ENABLED` が無ければ何もしない。HubSpot も読まない)
