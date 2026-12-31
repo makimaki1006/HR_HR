@@ -24,7 +24,8 @@ pub fn jst() -> FixedOffset {
 // 営業日
 // ---------------------------------------------------------------------------
 
-/// 営業日の暦 (土日 + 設定の休み)。
+/// 営業日の暦 (土日 + 設定の休み)。休みの表はこの 1 つだけで、「やること」・朝の知らせ・トークの途中経過が
+/// 同じものを使う (D158。[`super::worker::FlowState::calendar`])。空なら土日だけ。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BusinessCalendar {
     pub days: BTreeSet<NaiveDate>,
@@ -38,7 +39,7 @@ impl BusinessCalendar {
     }
 
     pub fn is_business_day(&self, d: NaiveDate) -> bool {
-        crate::crm::talk_review::progress::is_business_day(d)
+        !matches!(d.weekday(), Weekday::Sat | Weekday::Sun)
             && !self.days.contains(&d)
             && !self.yearly.contains(&(d.month(), d.day()))
     }
@@ -77,6 +78,12 @@ impl BusinessCalendar {
             }
         }
         x
+    }
+
+    /// その日が、その週の最初の営業日か (月曜が休みなら、次の営業日)
+    pub fn is_first_of_week(&self, d: NaiveDate) -> bool {
+        let monday = d - Duration::days(d.weekday().num_days_from_monday() as i64);
+        self.on_or_after(monday) == d
     }
 
     /// `from` より後で `to` までの営業日の数 (`to <= from` なら 0)

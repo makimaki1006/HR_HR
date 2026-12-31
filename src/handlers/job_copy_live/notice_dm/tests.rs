@@ -1,5 +1,5 @@
 //! 本物の Slack・Turso・シートにはつながない (偽の送り先と、手元の SQLite)。会社名・担当の名前は架空。
-use super::logins::{self, airwork, airwork_outcome, bruru, id, Accounts, Media, Outcome, State};
+use super::logins::{self, airwork_outcome, id, Accounts, Media, Outcome, State};
 use super::*;
 use crate::audit::fake_turso::{start_sqlite_audit, SharedConn};
 use crate::handlers::job_copy_live::listings::tools::{mtg_reminder::*, proactive::*};
@@ -11,6 +11,23 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 const OWNER_MAIL: &str = "owner@example.com";
+
+/// 休みの表が空 (土日だけ休み) の暦で呼ぶ。
+fn weekends() -> BusinessCalendar {
+    BusinessCalendar::default()
+}
+fn phase(now: DateTime<Utc>, at: NaiveTime) -> (NaiveDate, Phase) {
+    super::phase(now, at, &weekends())
+}
+fn bruru(rows: &[Vec<String>], accounts: Option<&Accounts>, day: NaiveDate) -> State {
+    logins::bruru(rows, accounts, day, &weekends())
+}
+fn airwork(rows: &[Vec<String>], accounts: Option<&Accounts>, day: NaiveDate) -> State {
+    logins::airwork(rows, accounts, day, &weekends())
+}
+fn read_mtg(a: &ReminderAnswer, day: NaiveDate, shared: &HashSet<String>) -> Read {
+    super::read_mtg(a, day, shared, &HashSet::new(), &weekends())
+}
 
 fn d(s: &str) -> NaiveDate {
     s.parse().unwrap()
@@ -129,6 +146,7 @@ fn listed(ids: &[&str]) -> Vec<(Kind, Read)> {
                         message::Listed {
                             line: format!("• 案件{i}"),
                             earlier: vec![],
+                            told: false,
                         },
                     )
                 })
@@ -1319,7 +1337,7 @@ async fn missing_weekdays_count_only_while_switched_on() {
     let failed = |day: &'static str| {
         let (audit, w) = (audit.clone(), &w);
         async move {
-            store::before(&audit, d(day), OWNER_MAIL, |x| w.end(x))
+            store::before(&audit, d(day), OWNER_MAIL, &weekends(), |x| w.end(x))
                 .await
                 .unwrap()
                 .failed
@@ -2126,6 +2144,7 @@ fn collected() -> Collected {
             &[],
         )),
         units_later: false,
+        cal: weekends(),
         watch: Read::Plain(Vec::new()),
     }
 }
@@ -2135,7 +2154,7 @@ fn collected() -> Collected {
 fn the_flow_section_comes_after_the_watch_section() {
     let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
     let kinds = |role: Role| {
-        let mut reads = collected().reads(day, now, &Audience { role, only: None });
+        let mut reads = collected().reads(day, now, &Audience { role, only: None }, None);
         add_flow(&mut reads, (Kind::Flow, Read::Plain(Vec::new())));
         reads.into_iter().map(|(k, _)| k).collect::<Vec<_>>()
     };
@@ -2190,12 +2209,13 @@ fn without_recipients_nothing_changes() {
             &Audience {
                 role: Role::Owner,
                 only: None
-            }
+            },
+            None
         ),
         owner_want
     );
     let kinds: Vec<Kind> = got
-        .reads(day, now, &got.who(Role::Manager, MGR).unwrap())
+        .reads(day, now, &got.who(Role::Manager, MGR).unwrap(), None)
         .iter()
         .map(|(k, _)| *k)
         .collect();
@@ -2222,6 +2242,7 @@ async fn owner_message_is_identical_with_and_without_the_new_path() {
             role: Role::Owner,
             only: None,
         },
+        None,
     );
     assert_eq!(
         worker(&audit1, &api1, staff_all())
@@ -2357,7 +2378,7 @@ fn each_recipient_gets_only_their_own_deals_and_no_logins() {
     let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
     let before = store::Before::default();
     let text = |who: Audience| {
-        compose(who.role, &got.reads(day, now, &who), &before)
+        compose(who.role, &got.reads(day, now, &who, None), &before)
             .0
             .unwrap_or_default()
     };
@@ -2445,7 +2466,7 @@ fn a_manager_without_a_readable_unit_gets_only_their_own_deals() {
     got.units = None;
     assert_eq!(deals(&got, MGR), ["12"]);
     let who = got.who(Role::Manager, MGR).unwrap();
-    let mut reads = got.reads(day, now, &who);
+    let mut reads = got.reads(day, now, &who, None);
     own_deals_only(&mut reads);
     let text = compose(Role::Manager, &reads, &store::Before::default())
         .0
@@ -2719,7 +2740,7 @@ fn a_nameless_zoom_gap_stays_for_the_consultant() {
     let who = got.who(Role::Cs, CS_A).unwrap();
     let text = compose(
         Role::Cs,
-        &got.reads(day, now, &who),
+        &got.reads(day, now, &who, None),
         &store::Before::default(),
     )
     .0
@@ -2745,7 +2766,7 @@ fn a_nameless_zoom_gap_stays_for_the_consultant() {
     let who = none.who(Role::Cs, CS_A).unwrap();
     let text = compose(
         Role::Cs,
-        &none.reads(day, now, &who),
+        &none.reads(day, now, &who, None),
         &store::Before::default(),
     )
     .0
@@ -2824,7 +2845,7 @@ fn an_unused_duplicate_owner_does_not_block_the_recipient() {
     let who = got.who(Role::Cs, CS_A).unwrap();
     let text = compose(
         Role::Cs,
-        &got.reads(d(DAY), jst("2026-12-25T08:45"), &who),
+        &got.reads(d(DAY), jst("2026-12-25T08:45"), &who, None),
         &store::Before::default(),
     )
     .0
@@ -2847,7 +2868,7 @@ fn consultant_links_open_their_own_page() {
     let who = got.who(Role::Cs, CS_A).unwrap();
     let text = compose(
         Role::Cs,
-        &got.reads(d(DAY), jst("2026-12-25T08:45"), &who),
+        &got.reads(d(DAY), jst("2026-12-25T08:45"), &who, None),
         &store::Before::default(),
     )
     .0
@@ -3726,4 +3747,196 @@ fn minutes_and_stale_deploy_are_not_told_every_morning() {
     assert!(told("2026-12-31", "2026-12", 1_700, Some("bbbbbbbb")).contains("本番の版"));
     assert_eq!(told("2027-01-04", "2027-01", 10, Some("bbbbbbbb")), "");
     assert!(told("2027-01-05", "2027-01", 1_401, None).contains("2027-01 の実行時間が 1401 分"));
+}
+
+// ───────── 休みの表 (D158) と、同じ用件を 1 通に 1 回 (D159) ─────────
+
+/// 決まりの表の休み (12/29〜1/3 と 1/11 など)。
+fn holidays() -> BusinessCalendar {
+    let (days, yearly) = crate::flow::rules::FlowConfig::default_rules().holiday_set();
+    BusinessCalendar::new(days, yearly)
+}
+
+/// 祝日・年末年始は、送る時刻になっても何もしない。行も作らない。
+#[tokio::test]
+async fn holidays_are_not_sent_and_leave_no_row() {
+    let (audit, conn) = start_sqlite_audit().await;
+    let (api, sent) = slack(vec![accepted()]).await;
+    let mut w = worker(&audit, &api, me());
+    w.switched = true;
+    let service = JobReadService::for_test("http://127.0.0.1:1".into());
+    for day in ["2026-12-31", "2027-01-11"] {
+        let now = jst(&format!("{day}T08:45"));
+        assert_eq!(
+            phase(now, w.cfg.time).1,
+            Phase::Send { last_call: false },
+            "平日"
+        );
+        w.tick(&service, now).await;
+        assert_eq!(w.done, Some(d(day)), "その日はもう見ない");
+    }
+    assert!(sent.lock().unwrap().is_empty() && statuses(&conn).is_empty());
+    let p = |t: &str| super::phase(jst(t), w.cfg.time, &holidays()).1;
+    assert_eq!(p("2027-01-04T08:45"), Phase::Send { last_call: false });
+    assert_eq!(p("2027-01-11T12:00"), Phase::Idle, "過ぎた日にも数えない");
+}
+
+/// 行の無い祝日・年末年始を「届かなかった日」に数えない。営業日の抜けは数える。
+#[tokio::test]
+async fn holidays_are_not_counted_as_undelivered() {
+    let (audit, _) = start_sqlite_audit().await;
+    let mut w = worker(&audit, "http://127.0.0.1:1", me());
+    store::switch(&audit, Some(OWNER_MAIL), jst("2026-12-28T08:00"))
+        .await
+        .unwrap();
+    w.cal = holidays();
+    let before = store::before(&audit, d("2027-01-12"), OWNER_MAIL, &w.cal, |x| w.end(x))
+        .await
+        .unwrap();
+    let want = [
+        "2026-12-28",
+        "2027-01-04",
+        "2027-01-05",
+        "2027-01-06",
+        "2027-01-07",
+        "2027-01-08",
+    ];
+    assert_eq!(before.failed, want.map(d));
+    // 管理者の口の日数も同じ
+    w.report(d("2027-01-04"), jst("2027-01-04T08:00")).await;
+    assert_eq!(shown(w.task), ("retrying".into(), 1));
+}
+
+/// 週 1 の見直しの行を出すのは週の最初の営業日。
+#[test]
+fn the_weekly_day_is_the_first_business_day() {
+    let cal = holidays();
+    let first = |day: &str| cal.is_first_of_week(d(day));
+    assert!(first("2027-01-04") && first("2027-01-18"));
+    assert!(
+        !first("2027-01-11") && first("2027-01-12"),
+        "成人の日の翌日"
+    );
+    assert!(!first("2027-01-13") && !first("2027-01-09"));
+    assert!(!first("2026-12-31") && !first("2027-01-01"));
+}
+
+/// 前の営業日の取得が新しければ、祝日を挟んでも「古い」としない。
+#[test]
+fn a_gap_over_holidays_is_not_old() {
+    let mut a = collected().mtg.unwrap();
+    a.data_day = Some(d("2026-12-28"));
+    let text = |cal: &BusinessCalendar| {
+        let none = HashSet::new();
+        let read = super::read_mtg(&a, d("2027-01-04"), &none, &none, cal);
+        compose(Role::Owner, &[(Kind::Mtg, read)], &store::Before::default()).0
+    };
+    assert!(text(&weekends()).is_some_and(|t| t.contains("12/28")));
+    assert!(!text(&holidays()).unwrap_or_default().contains("12/28"));
+}
+
+/// 「今日の MTG」の件数に入る約束・準備だけを、「やること」から外す材料にする。済みにした約束は件数から減る。
+#[test]
+fn todays_mtg_owns_its_promises_and_done_ones_are_gone() {
+    let mut items = vec![
+        item("写真を送る", Who::Ours, true),
+        item("原稿を直す", Who::Ours, false),
+        item("写真を送る", Who::Customer, false),
+        item("日程を決める", Who::Both, false),
+    ];
+    for (i, mark) in items.iter_mut().zip(["m1", "m2", "m1", "m3"]) {
+        i.mark = mark.into();
+    }
+    let zoom = [SourceKind::Zoom];
+    let mut a = ReminderAnswer {
+        cards: vec![
+            deal_card("11", "甲", "甲", DAY, Some("10:00"), &zoom, items),
+            deal_card("12", "乙", "乙", DAY, Some("11:00"), &zoom, vec![]),
+            deal_card(
+                "13",
+                "丙",
+                "丙",
+                "2026-12-28",
+                None,
+                &zoom,
+                vec![item("別の日", Who::Ours, false)],
+            ),
+        ],
+        data_day: Some(d(DAY)),
+        ..Default::default()
+    };
+    let key = |mark: &str| format!("J20c:11:2026-12-11:{mark}");
+    let set = |v: &[String]| v.iter().cloned().collect::<HashSet<_>>();
+    let today = message::in_mtg(&a, d(DAY));
+    assert_eq!(today.deals, set(&["11".into(), "12".into()]));
+    assert_eq!(today.promises, set(&[key("m1"), key("m2")]));
+
+    // 済みにすると、弊社の分だけ印が付く (同じ文のお客様の約束には効かない)
+    mark_done(&mut a.cards, |k| k == key("m1"));
+    let done: Vec<bool> = (a.cards[0].items.iter())
+        .map(|i| i.state == ItemState::Done)
+        .collect();
+    assert_eq!(done, [true, false, false, false]);
+    assert!(!a.cards[0].items[0].overdue);
+    assert_eq!(message::in_mtg(&a, d(DAY)).promises, set(&[key("m2")]));
+
+    let prep = set(&["12".into()]);
+    let read = super::read_mtg(&a, d(DAY), &HashSet::new(), &prep, &weekends());
+    let text = compose(Role::Cs, &[(Kind::Mtg, read)], &store::Before::default())
+        .0
+        .unwrap();
+    assert!(
+        text.contains("弊社の作業 2 件\n") && !text.contains("期限を過ぎた"),
+        "{text}"
+    );
+    assert_eq!(text.matches("定期 MTG の準備が").count(), 1, "{text}");
+    assert!(text.contains("乙"), "弊社の作業が無くても並べる: {text}");
+    assert!(!text.contains("残っている作業は見つかりません"), "{text}");
+    hide_promises(&mut a.cards[0]);
+    assert_eq!(a.cards[0].hidden_items, Some(3), "済みは件数から外す");
+}
+
+/// 「やること」に名前の出た案件は「応募が急に減った案件」に並べず、次の日に「新しい」とも出さない。
+#[test]
+fn a_quiet_deal_told_in_the_flow_section_is_not_repeated() {
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let got = collected();
+    let who = Audience {
+        role: Role::Manager,
+        only: None,
+    };
+    let ids: Vec<String> = match got
+        .reads(day, now, &who, None)
+        .into_iter()
+        .find(|r| r.0 == Kind::Drops)
+    {
+        Some((_, Read::Listed { now, .. })) => now.into_keys().collect(),
+        other => panic!("{other:?}"),
+    };
+    assert!(ids.len() >= 2, "{ids:?}");
+    let flow = flow_section::Section {
+        read: Read::Plain(vec![]),
+        prep: HashSet::new(),
+        quiet: [ids[0].clone()].into(),
+    };
+    let empty: BTreeMap<String, String> =
+        [(message::READ.to_string(), "2026-12-24".to_string())].into();
+    let mut before = store::Before::default();
+    before.seen.insert(Kind::Drops.key().into(), empty);
+    let text = |flow: Option<&flow_section::Section>, before: &store::Before| {
+        let reads: Vec<_> = (got.reads(day, now, &who, flow).into_iter())
+            .filter(|r| r.0 == Kind::Drops)
+            .collect();
+        compose(Role::Manager, &reads, before)
+    };
+    let link = |id: &str| format!("/app/job-copy?deal={id}|");
+    let (first, seen) = text(Some(&flow), &before);
+    let first = first.unwrap();
+    assert!(
+        !first.contains(&link(&ids[0])) && first.contains(&link(&ids[1])),
+        "{first}"
+    );
+    before.seen = seen;
+    let next = text(None, &before).0.unwrap_or_default();
+    assert!(!next.contains(&link(&ids[0])), "{next}");
 }

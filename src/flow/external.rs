@@ -82,6 +82,11 @@ pub struct ExternalPromise {
     pub as_of: Option<String>,
 }
 
+/// 約束の番号。「やること」の「済み」の印はこの番号で残るので、「今日の MTG」も同じ番号で印を見る (D159)
+pub(crate) fn promise_key(deal_id: &str, said_on: &str, mark: &str) -> String {
+    format!("{JUNCTION}:{deal_id}:{said_on}:{mark}")
+}
+
 impl ExternalPromise {
     fn source(&self) -> &'static str {
         if self.from_minutes {
@@ -98,7 +103,7 @@ impl ExternalPromise {
 
     /// 「やること」の番号。同じ約束は同じ番号になる（取引・決まった日・印で決まる）
     pub fn key(&self) -> String {
-        format!("{JUNCTION}:{}:{}:{}", self.deal_id, self.said_on, self.mark)
+        promise_key(&self.deal_id, &self.said_on, &self.mark)
     }
 
     /// 「やること」に出すか: 弊社の分で、期限があり、古くなく、予定だけの文でないもの

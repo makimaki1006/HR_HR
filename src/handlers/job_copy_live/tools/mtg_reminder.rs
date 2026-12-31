@@ -126,6 +126,8 @@ pub(crate) enum ItemState {
     Recorded,
     /// 記録からは分からない。確かめてください。
     Check,
+    /// 人が「やること」で「済み」にした。
+    Done,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
@@ -212,7 +214,7 @@ pub(crate) struct DealCard {
     pub(crate) minutes_note: String,
     /// 決まったこと（担当と管理者でない人には空。[`hide_promises`]）。
     pub(crate) items: Vec<Item>,
-    /// 決まったことを外したときの件数（担当と管理者でない人だけ。予定を書いただけの文は数えない）。
+    /// 決まったことを外したときの件数（担当と管理者でない人だけ。予定を書いただけの文と、「済み」にしたものは数えない）。
     pub(crate) hidden_items: Option<usize>,
     /// 最後の MTG（無ければ直近 30 日）からのメール（件名だけ）。
     pub(crate) mails: Vec<MailRef>,
@@ -2764,11 +2766,31 @@ pub(crate) fn hide_mail_subjects(card: &mut DealCard) {
     }
 }
 
+/// 約束の番号。「やること」の「議事の約束」の行と同じ（D159）。
+pub(crate) fn key_of(card: &DealCard, item: &Item) -> String {
+    crate::flow::external::promise_key(&card.deal_id, &item.said_on, &item.mark)
+}
+
+/// 「やること」で「済み」にした約束に、印を付ける。「やること」に出るのは弊社の分だけなので、弊社の分だけを見る。
+pub(crate) fn mark_done(cards: &mut [DealCard], is_done: impl Fn(&str) -> bool) {
+    for card in cards {
+        for i in 0..card.items.len() {
+            let item = &card.items[i];
+            if item.who == Who::Ours && !item.event && is_done(&key_of(card, item)) {
+                card.items[i].state = ItemState::Done;
+                card.items[i].overdue = false;
+            }
+        }
+    }
+}
+
 /// 決まったこと（議事の約束の文・発言の引用・電話の要約の「次にやること」と、その根拠）を外し、件数だけを残す。
 /// 中身は、その案件の担当と管理者だけに返す（D146。「やること」の約束の行と同じ形）。
 /// 予定の出どころに入れた、議事の「次回の予定」の原文も外す（自由に書かれた議事の一部で、用件や人が入りうる）。
 pub(crate) fn hide_promises(card: &mut DealCard) {
-    let n = card.items.iter().filter(|i| !i.event).count();
+    let n = (card.items.iter())
+        .filter(|i| !i.event && i.state != ItemState::Done)
+        .count();
     card.items.clear();
     card.hidden_items = Some(n);
     for source in card.upcoming.iter_mut().flat_map(|u| &mut u.sources) {
@@ -3050,6 +3072,17 @@ async fn answer(
         .await
         .map_err(|_| ToolError::Cannot("取引の記録を組み立てられませんでした".into()))?;
     answer.owners = choices;
+    let flow = crate::flow::worker::FlowState::global();
+    mark_done(&mut answer.cards, |key| flow.is_done(key));
+    if flow.enabled && !flow.marks_ready() {
+        answer.gaps.push(Gap {
+            what: "「やること」で済みにした印".into(),
+            plans: false,
+        });
+        answer.notes.push(
+            "「やること」で済みにした印をまだ読めていません。済みにした約束が残って見えることがあります".into(),
+        );
+    }
     Ok(answer)
 }
 

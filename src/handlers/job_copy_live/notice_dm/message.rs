@@ -5,7 +5,9 @@ use crate::crm::talk_review::slack_bot;
 use crate::handlers::job_copy_live::listings::{
     company_key,
     tools::{
-        mtg_reminder::{DealCard, Item, ItemState, ReminderAnswer, SourceKind, Upcoming, Who},
+        mtg_reminder::{
+            key_of, DealCard, Item, ItemState, ReminderAnswer, SourceKind, Upcoming, Who,
+        },
         proactive::{ProactiveItem, ProactiveResponse},
     },
 };
@@ -28,7 +30,7 @@ const BLOCK_CHARS: usize = 2_800;
 const FORGET_DAYS: i64 = 14;
 const CHECK_PATH: &str = "/app/listing-check";
 /// 記録 (`seen`) の中で、その種類を最後に読めた日の鍵 (案件の番号は数字だけなので重ならない)。
-const READ: &str = "@read";
+pub(super) const READ: &str = "@read";
 /// 記録 (`seen`) の `{媒体}@down` の中で、全社で止まったと知らせた日の鍵。
 const DOWN: &str = "@down";
 /// 週 1 回だけ並べる項目の間 (日)。
@@ -265,12 +267,13 @@ pub(super) fn compose(
                 let new: Vec<String> = now
                     .iter()
                     .filter(|(id, item)| {
-                        !std::iter::once(id.as_str())
-                            .chain(item.earlier.iter().map(String::as_str))
-                            .any(|k| {
-                                last.and_then(|l| l.get(k))
-                                    .is_some_and(|at| recent(at, read))
-                            })
+                        !item.told
+                            && !std::iter::once(id.as_str())
+                                .chain(item.earlier.iter().map(String::as_str))
+                                .any(|k| {
+                                    last.and_then(|l| l.get(k))
+                                        .is_some_and(|at| recent(at, read))
+                                })
                     })
                     .map(|(_, item)| item.line.clone())
                     .collect();
@@ -673,6 +676,8 @@ pub(super) struct Listed {
     pub(super) line: String,
     /// 同じ求人に付いている、終わった契約の番号 (契約が切り替わっただけかを見分ける)。
     pub(super) earlier: Vec<String>,
+    /// 同じ 1 通の「やること」に、応募の減りとして名前が出ている (ここには並べず、知らせたものとして覚える)。
+    pub(super) told: bool,
 }
 
 /// 急に減った案件すべて (番号 → 1 行と前の契約の番号)。画面のどの欄にあっても入れる。
@@ -724,6 +729,7 @@ pub(super) fn drops(r: &ProactiveResponse, shared: &HashSet<String>) -> BTreeMap
                     escape(&since),
                 ),
                 earlier: i.earlier.clone(),
+                told: false,
             },
         );
     }
@@ -742,13 +748,11 @@ pub(super) struct Meetings {
     pub(super) all: usize,
 }
 
-/// 今日の MTG。弊社の作業が残る会社だけを並べる
-/// (期限を過ぎた作業がある会社が先。その中は時刻の順、時刻の分からないものは最後)。
-pub(super) fn meetings(a: &ReminderAnswer, day: NaiveDate, shared: &HashSet<String>) -> Meetings {
+/// その日に MTG がある案件。
+/// メールからの推定だけで時刻が無いものは、予定として確かめられないので外す (並べず、件数にも入れない)。
+fn cards_on(a: &ReminderAnswer, day: NaiveDate) -> Vec<(&DealCard, &Upcoming)> {
     let day = day.to_string();
-    // メールからの推定だけで時刻が無いものは、予定として確かめられないので外す (並べず、件数にも入れない)。
-    let cards: Vec<(&DealCard, &Upcoming)> = a
-        .cards
+    a.cards
         .iter()
         .filter_map(|c| {
             let up = c.upcoming.iter().find(|u| u.date == day)?;
@@ -756,7 +760,42 @@ pub(super) fn meetings(a: &ReminderAnswer, day: NaiveDate, shared: &HashSet<Stri
                 && up.sources.iter().map(|s| s.kind).min() == Some(SourceKind::Mail);
             (!guess_only).then_some((c, up))
         })
-        .collect();
+        .collect()
+}
+
+/// 「今日の MTG」の欄に出るもの (同じ 1 通の「やること」には並べない。D159)。
+#[derive(Default)]
+pub(super) struct InMtg {
+    /// 今日 MTG がある案件。
+    pub(super) deals: HashSet<String>,
+    /// 「弊社の作業」の件数に入っている約束の番号 (「やること」の番号と同じ)。
+    pub(super) promises: HashSet<String>,
+}
+
+pub(super) fn in_mtg(a: &ReminderAnswer, day: NaiveDate) -> InMtg {
+    let mut out = InMtg::default();
+    for (c, _) in cards_on(a, day) {
+        out.deals.insert(c.deal_id.clone());
+        out.promises.extend(
+            ours_items(c)
+                .into_iter()
+                .filter(|i| i.who == Who::Ours)
+                .map(|i| key_of(c, i)),
+        );
+    }
+    out
+}
+
+/// 今日の MTG。弊社の作業が残る会社だけを並べる
+/// (期限を過ぎた作業がある会社が先。その中は時刻の順、時刻の分からないものは最後)。
+/// `prep` は、「定期 MTG の準備」がまだ済みになっていない案件 (「やること」の行をここにまとめる)。
+pub(super) fn meetings(
+    a: &ReminderAnswer,
+    day: NaiveDate,
+    shared: &HashSet<String>,
+    prep: &HashSet<String>,
+) -> Meetings {
+    let cards = cards_on(a, day);
     // 短い名前は、並べる会社だけでなく、推定を除いた当日の全部で見て決める。
     let rows: Vec<(&str, &str)> = cards
         .iter()
@@ -767,7 +806,8 @@ pub(super) fn meetings(a: &ReminderAnswer, day: NaiveDate, shared: &HashSet<Stri
     let mut left = 0;
     for ((c, up), label) in cards.iter().zip(labels) {
         let ours = ours_items(c);
-        if ours.is_empty() {
+        let prep = prep.contains(&c.deal_id);
+        if ours.is_empty() && !prep {
             left += 1;
             continue;
         }
@@ -791,7 +831,7 @@ pub(super) fn meetings(a: &ReminderAnswer, day: NaiveDate, shared: &HashSet<Stri
             escape(&c.owner_name),
             link(&path, "確かめる")
         )];
-        lines.extend(todo(c).into_iter().map(|l| format!("　　{l}")));
+        lines.extend(todo(c, prep).into_iter().map(|l| format!("　　{l}")));
         out.push((
             ours.iter().any(|i| i.overdue),
             up.time.as_deref(),
@@ -839,12 +879,15 @@ fn ours_items(c: &DealCard) -> Vec<&Item> {
 }
 
 /// 1 件の確かめること (2 行まで)。約束の文は載せず、件数だけ (名前・連絡先が入りうるため)。
-fn todo(c: &DealCard) -> Vec<String> {
+fn todo(c: &DealCard, prep: bool) -> Vec<String> {
     let open = open_items(c);
     let ours = ours_items(c);
     let customer = open.iter().filter(|i| i.who == Who::Customer).count();
     let unknown = open.len() - ours.len() - customer;
     let mut lines = Vec::new();
+    if prep {
+        lines.push("定期 MTG の準備が、まだ「済み」になっていません".to_string());
+    }
     if !ours.is_empty() {
         let late = ours.iter().filter(|i| i.overdue).count();
         let late = if late > 0 {
@@ -867,7 +910,7 @@ fn todo(c: &DealCard) -> Vec<String> {
     if c.unsummarized_count > 0 {
         rest.push(format!("要約の無い電話 {} 本", c.unsummarized_count));
     }
-    if open.is_empty() {
+    if open.is_empty() && !prep {
         rest.insert(0, "記録からは、残っている作業は見つかりません".into());
     }
     if !rest.is_empty() {

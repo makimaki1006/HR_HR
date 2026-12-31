@@ -371,6 +371,11 @@ impl FlowState {
         self.done.read().is_ok_and(|d| d.contains(key))
     }
 
+    /// 「済み」の印を監査 DB から読み終えたか (読み終えるまでは、済みにした行が残って見えることがある)
+    pub(crate) fn marks_ready(&self) -> bool {
+        self.marks_loaded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn mark_done_local(&self, key: &str) {
         if let Ok(mut d) = self.done.write() {
             d.insert(key.to_string());

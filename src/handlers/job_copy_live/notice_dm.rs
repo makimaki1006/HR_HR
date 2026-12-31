@@ -1,7 +1,7 @@
 //! 決まった時刻に、知らせを 1 通にまとめて Slack の DM で届ける (ADR-050)。既定は止まっている。
 //!
 //! 流れ:
-//! 1. 平日の決めた時刻 (`NOTICE_DM_TIME`、既定 8:45 日本時間。仮の値) に、画面と同じ計算を呼ぶ。計算は作り直さない。
+//! 1. 営業日の決めた時刻 (`NOTICE_DM_TIME`、既定 8:45 日本時間。仮の値) に、画面と同じ計算を呼ぶ。計算は作り直さない。
 //!    時間のかかる計算は 30 分前から始めておく。間に合わなければ 15 分だけ待ち、読めなかったと書いて送る。
 //! 2. 監査 DB の `notice_dm_sends` に今日の行を取る。取れた人だけが送るので、再起動しても同じ日に 2 通送らない。
 //! 3. 送る。届いたか分からないときは送り直さず `unknown` と残す。
@@ -9,6 +9,9 @@
 //!
 //! 決まり:
 //! - 宛先は `NOTICE_DM_OWNER_EMAIL` の 1 人が基本。この人が `CONSULTING_TESTER_EMAILS` (画面を見られる人の一覧) に無ければ送らない。
+//! - 土日・祝日・年末年始は送らず、「届かなかった日」にも数えない。休みは「やること」と同じ表で決める (D158)。
+//! - 同じ用件は 1 通に 1 回だけ出す (D159)。今日 MTG がある案件の約束と準備は「今日の MTG」、応募の減りは
+//!   「やること」に名前の出ている案件なら「やること」だけ、週 1 の見直しの件数はマネージャーとオーナーだけ。
 //! - 知らせることが無い日は送らない。元の数字が古い・読めないときは「読めませんでした」と書き、0 件とは書かない。
 //! - 電話・メール・MTG の本文と引用、メールの件名、応募者のこと、ID・パスワードは載せない。約束は件数だけ。
 //! - ログに宛先・会社名・文面を出さない。
@@ -39,10 +42,10 @@ use super::JobReadService;
 use crate::audit::AuditDb;
 use crate::auth::consulting_testers::ConsultingTesters;
 use crate::crm::talk_review::{
-    progress::{is_business_day, prev_business_day},
     slack::app_url_from,
     slack_bot::{self, SheetSource},
 };
+use crate::flow::{detect::BusinessCalendar, worker::FlowState};
 use chrono::{DateTime, Duration as Span, NaiveDate, NaiveTime, Utc};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -298,18 +301,38 @@ struct Collected {
     units: Option<crate::flow::units::Units>,
     /// 所属をまだ読めていないが、後の回で読めるかもしれない (マネージャーには、読めてから送る)。
     units_later: bool,
+    /// 営業日の暦。
+    cal: BusinessCalendar,
 }
 impl Collected {
     /// その宛先に出す読み取り結果。ログインの知らせは、オーナー以外の宛先には渡さない
     /// ([`Kind::for_role`] と重ねて守る)。
-    fn reads(&self, day: NaiveDate, now: DateTime<Utc>, who: &Audience) -> Vec<(Kind, Read)> {
+    /// `flow` は、同じ 1 通に入れる「やること」の欄 (同じ用件を 2 回出さないために見る)。
+    fn reads(
+        &self,
+        day: NaiveDate,
+        now: DateTime<Utc>,
+        who: &Audience,
+        flow: Option<&flow_section::Section>,
+    ) -> Vec<(Kind, Read)> {
+        let none = HashSet::new();
+        let (prep, named) = flow.map_or((&none, &none), |f| (&f.prep, &f.quiet));
         let drops = match &self.drops {
-            Ok(r) => read_drops(&drops_for(r, who.only.as_ref()), day, now, &self.shared),
+            Ok(r) => told_by_flow(
+                read_drops(&drops_for(r, who.only.as_ref()), day, now, &self.shared),
+                named,
+            ),
             Err(read) => read.clone(),
         };
         let mtg = match &self.mtg {
             Ok(a) => {
-                let read = read_mtg(&mtg_for(a, who.only.as_ref()), day, &self.shared);
+                let read = read_mtg(
+                    &mtg_for(a, who.only.as_ref()),
+                    day,
+                    &self.shared,
+                    prep,
+                    &self.cal,
+                );
                 // 担当の画面は、ログインした自分の担当だけを開く。
                 if who.role == Role::Cs {
                     own_links(read)
@@ -335,17 +358,19 @@ impl Collected {
         who: &Audience,
         email: &str,
     ) -> Vec<(Kind, Read)> {
-        let mut out = self.reads(day, now, who);
-        if let Some(flow) = flow_section::read(
+        let flow = flow_section::read(
             day,
             now,
             who,
             email,
             self.weekly.as_ref(),
             self.units.as_ref(),
-        ) {
+            &self.in_mtg(day, who),
+        );
+        let mut out = self.reads(day, now, who, flow.as_ref());
+        if let Some(flow) = flow {
             // 所属を読めなかったことは、「やること」の欄に書いてある
-            add_flow(&mut out, flow);
+            add_flow(&mut out, (Kind::Flow, flow.read));
         } else if who.role == Role::Manager && self.units.is_none() {
             own_deals_only(&mut out);
         }
@@ -357,6 +382,17 @@ impl Collected {
                 .collect();
         }
         out
+    }
+
+    /// 「今日の MTG」の欄に出るもの (「やること」の欄から外す)。オーナーの「やること」は件数だけで、
+    /// 画面と同じ数え方なので外さない (D142)。
+    fn in_mtg(&self, day: NaiveDate, who: &Audience) -> message::InMtg {
+        match &self.mtg {
+            Ok(a) if who.role != Role::Owner => {
+                message::in_mtg(&mtg_for(a, who.only.as_ref()), day)
+            }
+            _ => message::InMtg::default(),
+        }
     }
 
     /// その宛先が見る担当の ID (`,` 区切り)。画面の `owner=` に渡す。案件を持つ人がいなければ `me`。
@@ -625,6 +661,19 @@ fn scoped_links(read: Read, scope: &str) -> Read {
     }
 }
 
+/// 同じ 1 通の「やること」に名前が出ている案件は、「応募が急に減った案件」に並べない (知らせたことにはする)。
+fn told_by_flow(read: Read, named: &HashSet<String>) -> Read {
+    match read {
+        Read::Listed { mut now, path } => {
+            for (deal, item) in &mut now {
+                item.told = named.contains(deal);
+            }
+            Read::Listed { now, path }
+        }
+        other => other,
+    }
+}
+
 /// 「やること」の欄を足す。先頭か、「止まっているもの」(2-14、止まっている日だけ文面に出る) の次。
 fn add_flow(reads: &mut Vec<(Kind, Read)>, flow: (Kind, Read)) {
     let at = usize::from(reads.first().is_some_and(|(k, _)| *k == Kind::Watch));
@@ -812,7 +861,7 @@ pub(super) fn start_worker(service: &Arc<JobReadService>, testers: &ConsultingTe
     // 読み取りは、画面の操作の後ろに並ぶ。
     let mut reader = JobReadService::clone(service);
     reader.hs = service.hs.background();
-    tracing::info!(time = %cfg.time, "知らせの DM: 平日に送ります");
+    tracing::info!(time = %cfg.time, "知らせの DM: 営業日に送ります");
     let mut worker = Worker::new(cfg, audit, sheet);
     tokio::spawn(async move {
         loop {
@@ -882,10 +931,10 @@ enum Phase {
     Missed,
 }
 /// 日本時間の今日と、今どうするか。
-fn phase(now: DateTime<Utc>, at: NaiveTime) -> (NaiveDate, Phase) {
+fn phase(now: DateTime<Utc>, at: NaiveTime, cal: &BusinessCalendar) -> (NaiveDate, Phase) {
     let jst = (now + Span::hours(9)).naive_utc();
     let day = jst.date();
-    if !is_business_day(day) {
+    if !cal.is_business_day(day) {
         return (day, Phase::Idle);
     }
     let min = (jst - day.and_time(at)).num_seconds().div_euclid(60);
@@ -931,6 +980,8 @@ struct Worker {
     /// 並んで走る試験どうしで書き換え合わないよう、試験では Worker ごとに変える。
     task: &'static str,
     task_recipients: &'static str,
+    /// 営業日の暦 (使う回に読み直す。試験では土日だけ)。
+    cal: BusinessCalendar,
 }
 
 impl Worker {
@@ -956,11 +1007,22 @@ impl Worker {
             per_recipient: PER_RECIPIENT,
             task: TASK,
             task_recipients: TASK_RECIPIENTS,
+            cal: BusinessCalendar::default(),
         }
     }
 
     async fn tick(&mut self, service: &JobReadService, now: DateTime<Utc>) {
-        let (day, phase) = phase(now, self.cfg.time);
+        let (day, weekday) = phase(now, self.cfg.time, &BusinessCalendar::default());
+        let busy = weekday != Phase::Idle && self.done != Some(day);
+        // 休みの表は、使う回だけ読む (監査 DB の SELECT。FlowState が 60 秒覚える)。
+        if !self.switched || busy {
+            self.cal = FlowState::global().calendar(Some(&self.audit)).await;
+        }
+        if busy && !self.cal.is_business_day(day) {
+            // 祝日・年末年始は送らない。その日はもう見ない。
+            self.done = Some(day);
+        }
+        let (_, phase) = phase(now, self.cfg.time, &self.cal);
         if matches!(phase, Phase::Send { .. }) {
             self.in_window = Some(day);
         }
@@ -1024,7 +1086,9 @@ impl Worker {
                         got
                     }
                     None => {
-                        match collect(service, &self.audit, day, now, last_call, narrow).await {
+                        match collect(service, &self.audit, day, now, last_call, narrow, &self.cal)
+                            .await
+                        {
                             Some(got) => got,
                             None => return,
                         }
@@ -1148,7 +1212,11 @@ impl Worker {
 
     /// `until` より前で、最後に届いた後の届いていない日数を、管理者の口に出す。
     async fn report(&self, until: NaiveDate, now: DateTime<Utc>) {
-        let b = match store::before(&self.audit, until, &self.cfg.owner, |d| self.end(d)).await {
+        let b = match store::before(&self.audit, until, &self.cfg.owner, &self.cal, |d| {
+            self.end(d)
+        })
+        .await
+        {
             Ok(b) => b,
             Err(e) => {
                 tracing::warn!(error = %e, "知らせの DM: 送った記録を読めませんでした");
@@ -1370,7 +1438,8 @@ impl Worker {
             let reads = got.reads_for(day, now, &who, &r.email);
             if self.cfg.dry_run {
                 // 試しのときは、宛先には送らない。届くものだけを、オーナーに知らせる。
-                let last = store::before(&self.audit, day, &r.email, |d| self.end(d)).await?;
+                let last =
+                    store::before(&self.audit, day, &r.email, &self.cal, |d| self.end(d)).await?;
                 let would = message::compose(day, r.role, &reads, &last, &self.cfg.app_url)
                     .text
                     .is_some();
@@ -1618,7 +1687,7 @@ impl Worker {
         to: &str,
         reads: &[(Kind, Read)],
     ) -> Result<Prepared, String> {
-        let last = store::before(&self.audit, day, to, |d| self.end(d)).await?;
+        let last = store::before(&self.audit, day, to, &self.cal, |d| self.end(d)).await?;
         let mut composed = message::compose(day, role, reads, &last, &self.cfg.app_url);
         if role == Role::Owner {
             composed.seen.remove(ROSTER);
@@ -1766,6 +1835,7 @@ async fn collect(
     now: DateTime<Utc>,
     last_call: bool,
     narrow: bool,
+    cal: &BusinessCalendar,
 ) -> Option<Collected> {
     // 待つことの多い方を先に見る。同じ会社の別の契約を見分けるための一覧も、同時に読む。
     let (drops, shared) = tokio::join!(
@@ -1799,7 +1869,7 @@ async fn collect(
         days: Some(1),
     };
     let ((logins, retry), mtg) = tokio::join!(
-        logins::read(service, day),
+        logins::read(service, day, cal),
         tokio::time::timeout(MTG_TIMEOUT, mtg_reminder::run(service, &query, "")),
     );
     if retry && !last_call {
@@ -1814,9 +1884,9 @@ async fn collect(
             (None, mtg_why(&e, no_sheet))
         }
     };
-    let mtg = raw_mtg
-        .as_ref()
-        .map_or(Read::Wait, |a| read_mtg(a, day, &shared));
+    let mtg = raw_mtg.as_ref().map_or(Read::Wait, |a| {
+        read_mtg(a, day, &shared, &HashSet::new(), cal)
+    });
     let mtg = settle(mtg, Kind::Mtg, why, last_call)?;
     let mtg = match raw_mtg {
         Some(answer) => Ok(answer),
@@ -1829,9 +1899,9 @@ async fn collect(
     } else {
         (None, None)
     };
-    // 週 1 の見直しの件数。月曜で「やること」の欄を出すときだけ読む (ほかの日は計算しない)。
+    // 週 1 の見直しの件数。週の最初の営業日で「やること」の欄を出すときだけ読む (ほかの日は計算しない)。
     // MTG の計算が読んだシートの控えを使うので、ふだんは読み直しが無い。読めなくても知らせは止めない。
-    let weekly = if flow_section::wants_weekly(day) {
+    let weekly = if flow_section::wants_weekly(day, cal) {
         let read = tokio::time::timeout(WEEKLY_TIMEOUT, weekly_review::flagged(service)).await;
         if !matches!(read, Ok(Ok(_))) {
             tracing::warn!("知らせの DM: 週 1 の見直しの件数を読めませんでした");
@@ -1868,6 +1938,7 @@ async fn collect(
         weekly,
         units: None,
         units_later: false,
+        cal: cal.clone(),
         watch,
     })
 }
@@ -1972,11 +2043,18 @@ fn read_drops(
 }
 
 /// 「MTG の前に確かめること」の画面の結果から、今日の分だけ。
-fn read_mtg(a: &mtg_reminder::ReminderAnswer, day: NaiveDate, shared: &HashSet<String>) -> Read {
-    let meetings = message::meetings(a, day, shared);
+/// `prep` は、「定期 MTG の準備」がまだ済みになっていない案件。
+fn read_mtg(
+    a: &mtg_reminder::ReminderAnswer,
+    day: NaiveDate,
+    shared: &HashSet<String>,
+    prep: &HashSet<String>,
+    cal: &BusinessCalendar,
+) -> Read {
+    let meetings = message::meetings(a, day, shared, prep);
     // 夜の更新は平日の分だけなので、前の営業日より古ければ「古いまま」とする。
     let old = match a.data_day {
-        Some(d) if d >= prev_business_day(day) => None,
+        Some(d) if d >= cal.sub(day, 1) => None,
         Some(d) => Some(format!(
             "コンサルKPI のシート（{} の記録のままです）",
             message::md(d)
