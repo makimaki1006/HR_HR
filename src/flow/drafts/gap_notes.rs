@@ -190,7 +190,6 @@ async fn rows_of(
         ctx.now.date_naive(),
         &cal,
         cfg.lookback_days,
-        &mut crate::flow::read::SharedReads::default(),
         &mut ReadStats::default(),
     )
     .await?;
@@ -203,6 +202,7 @@ async fn rows_of(
         fallback_email: "",
         portal_id: &crate::hubspot::deep_link::hubspot_portal_id(),
         done: &HashSet::new(),
+        marked: &HashSet::new(),
         default_lookback_days: cfg.lookback_days,
         go_live: cfg.go_live_date,
     };

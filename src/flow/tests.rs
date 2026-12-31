@@ -260,6 +260,7 @@ impl Run {
             fallback_email: "fallback@example.com",
             portal_id: "1234",
             done: &self.done,
+            marked: &self.done,
             default_lookback_days: self.cfg.lookback_days,
             go_live: self.go_live,
         };
@@ -2768,8 +2769,11 @@ fn 前から残っている継続mtgには定期mtgを譲らない() {
     // 動かし始める日が 1/4: J24 はたたまれるので、J22 を残す
     run.go_live = NaiveDate::from_ymd_opt(2027, 1, 4);
     assert_eq!(left(&run), ["J22", "J24"]);
-    // J24 がふつうの行で出ているときだけ譲る
+    // J24 がふつうの行で出ていれば譲る
     run.go_live = NaiveDate::from_ymd_opt(2026, 12, 1);
+    assert_eq!(left(&run), ["J24"]);
+    // どちらも前からのものなら譲る (同じ契約を 2 件と数えない)
+    run.go_live = NaiveDate::from_ymd_opt(2027, 1, 8);
     assert_eq!(left(&run), ["J24"]);
 }
 

@@ -1365,6 +1365,7 @@ impl FlowState {
         // 「済み」の行もここでは作り、一覧に残しておく。出すときに外す ([`FlowState::response`])。
         // 「済み」を戻したときに、次の周回を待たずに行が戻る
         let no_done = HashSet::new();
+        let done = self.done_set();
         let empty = Arc::new(Vec::new());
         let ctx = DetectCtx {
             now,
@@ -1375,6 +1376,7 @@ impl FlowState {
             fallback_email: &fallback_email(&cfg),
             portal_id,
             done: &no_done,
+            marked: &done,
             default_lookback_days: cfg.lookback_days,
             go_live: cfg.go_live_date,
         };
@@ -1618,7 +1620,6 @@ impl FlowState {
             super::detect::apply_holding(rule, &mut tasks, &ctx);
         }
         // 済みにした行には、ほかの決まりは譲らない
-        let done = self.done_set();
         let (hidden, mut tasks): (Vec<FlowTask>, Vec<FlowTask>) =
             tasks.into_iter().partition(|t| done.contains(&t.key));
         apply_yield_to(&rules, cfg.go_live_date, &mut tasks);
@@ -2099,24 +2100,32 @@ pub(crate) fn carry_listing_states(records: &mut [FlowRecord], prev: Option<&[Fl
 }
 
 /// 同じ取引に `yield_to` の決まりの「やること」が出ていれば、その決まりの行を外す (例: J08b が出たら J07 を消す)。
-/// 「前から残っているもの」にたたまれる行には譲らない (たたまれた行だけが残り、新しい仕事が見えなくなるため)
+/// 相手が「前から残っているもの」にたたまれる行なら、ふつうの行は譲らない (新しい仕事が見えなくなるため)。
+/// どちらも前からのものなら譲る (同じ取引を 2 件と数えないため)
 pub(crate) fn apply_yield_to(
     rules: &[ResolvedRule],
     go_live: Option<chrono::NaiveDate>,
     tasks: &mut Vec<FlowTask>,
 ) {
     for rule in rules.iter().filter(|r| !r.rule.yield_to.is_empty()) {
-        let shown: HashSet<(FlowObjectType, String)> = tasks
+        // 取引ごとに、相手の行がどれも「前から残っているもの」か
+        let mut shown: HashMap<(FlowObjectType, String), bool> = HashMap::new();
+        for t in tasks
             .iter()
             .filter(|t| rule.rule.yield_to.contains(&t.junction) && !t.object_id.is_empty())
-            .filter(|t| !is_carried(t, go_live))
-            .map(|t| (t.object_type, t.object_id.clone()))
-            .collect();
+        {
+            let old = is_carried(t, go_live);
+            *(shown.entry((t.object_type, t.object_id.clone()))).or_insert(true) &= old;
+        }
         if shown.is_empty() {
             continue;
         }
         tasks.retain(|t| {
-            t.junction != rule.rule.id || !shown.contains(&(t.object_type, t.object_id.clone()))
+            t.junction != rule.rule.id
+                || match shown.get(&(t.object_type, t.object_id.clone())) {
+                    None => true,
+                    Some(partner_old) => *partner_old && !is_carried(t, go_live),
+                }
         });
     }
 }

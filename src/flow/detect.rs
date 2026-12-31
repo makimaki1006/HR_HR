@@ -240,8 +240,10 @@ pub struct DetectCtx<'a> {
     pub owners: &'a HashMap<String, OwnerInfo>,
     pub fallback_email: &'a str,
     pub portal_id: &'a str,
-    /// 「済み」を押した key
+    /// 「済み」を押した key。この行は作らない
     pub done: &'a HashSet<String>,
+    /// 「済み」を押した key。日を決め直した行の期限を決めるのに使う (行は隠さない。`done` を空で渡す周回でも要る。D171)
+    pub marked: &'a HashSet<String>,
     /// 決まりに `lookback_days` が無いときの範囲
     pub default_lookback_days: u32,
     /// 動かし始める日。これより前に始まっていた「やること」は `carried_over` にする
@@ -1063,13 +1065,14 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         (String, bool),
         (u32, DateTime<FixedOffset>, NaiveDate, &FlowRecord, u32),
     > = BTreeMap::new();
-    // 日付ごとに「済み」を覚える決まり (D171) の、済みにした key から日付を除いたもの
-    let done_base: HashSet<&str> = match rule.rule.done_per_date {
-        Some(_) => (ctx.done.iter())
-            .map(|k| k.split_once(DONE_ON).map_or(k.as_str(), |(base, _)| base))
-            .collect(),
-        None => HashSet::new(),
-    };
+    // 日付ごとに「済み」を覚える決まり (D171) の、済みにした key (日付を除いた key → 済みにした日付)
+    let mut done_dates: HashMap<&str, Vec<&str>> = HashMap::new();
+    if rule.rule.done_per_date.is_some() {
+        for k in ctx.marked {
+            let (base, on) = k.split_once(DONE_ON).unwrap_or((k, ""));
+            done_dates.entry(base).or_default().push(on);
+        }
+    }
     let mut seen = HashSet::new();
     for r in records {
         if !seen.insert((r.id.as_str(), r.key_suffix.as_str())) || !in_scope(rule, r, ctx.owners) {
@@ -1154,12 +1157,16 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             key_start.timestamp(),
             r.key_suffix
         );
-        let again = done_base.contains(key.as_str());
         let done_day = rule
             .rule
             .done_per_date
             .as_deref()
             .and_then(|p| day_of(r, p));
+        // 別の日の分を済みにしたことがあるか (今の日の分だけを済みにした行の期限は変えない)
+        let again = done_day.is_some_and(|d| {
+            let d = d.to_string();
+            (done_dates.get(key.as_str())).is_some_and(|days| days.iter().any(|x| *x != d))
+        });
         let key = match done_day {
             Some(d) => format!("{key}{DONE_ON}{d}"),
             None => key,
