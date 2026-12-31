@@ -222,6 +222,14 @@ describe("API を読む", () => {
   });
 
 
+  it("請負の案件が入っていないことと、担当者ブロックの扱いの違いをいつも書く（D156・D157）", async () => {
+    setUrl("");
+    installFetch(() => jsonResponse(buildEmptyResponse()));
+    render(<FlowScreen />);
+    expect(await screen.findByText(/請負の案件は入っていません/)).toBeTruthy();
+    expect(screen.getByText(/担当者ブロックの会社は、新規の架電一覧では次回日が来ればかけます/)).toBeTruthy();
+  });
+
   it("行数が多いときは、一番上のまとまりだけ開く", async () => {
     setUrl("");
     const base: FlowTasksResponse = buildFixtureResponse();
@@ -517,13 +525,41 @@ describe("API を読む", () => {
     const task = { ...row(1, "J11", "2099-01-01"), key: "J11:owner:101", object_id: "", count: 3 };
     installFetch((url) =>
       url.endsWith("/members")
-        ? jsonResponse({ total: 0, truncated, items: [] })
+        ? jsonResponse({ total: 0, truncated, unverified: 0, items: [] })
         : jsonResponse({ ...buildEmptyResponse(), tasks: [task] }),
     );
     render(<FlowScreen />);
     fireEvent.click(await screen.findByRole("button", { name: /の取引を並べる/ }));
     expect(await screen.findByText(text)).toBeTruthy();
     if (truncated) expect(screen.queryByText(/取引はありません/)).toBeNull();
+  });
+
+  it("J11 の件数の行は架電一覧へ進ませず、確かめられなかった取引は件数だけ出す（D152）", async () => {
+    setUrl("");
+    const task = {
+      ...row(1, "J11", "2099-01-01"),
+      key: "J11:owner:101",
+      object_id: "",
+      count: 3,
+      // サーバーは、架電一覧でなくこの行を開いた形を返す
+      app_url: "/app/flow?task=J11%3Aowner%3A101",
+    };
+    installFetch((url) =>
+      url.endsWith("/members")
+        ? jsonResponse({
+            total: 1,
+            truncated: false,
+            unverified: 2,
+            items: [{ id: "71", title: "合成案件 71", since: "", hubspot_url: "", note: "" }],
+          })
+        : jsonResponse({ ...buildEmptyResponse(), tasks: [task] }),
+    );
+    render(<FlowScreen />);
+    fireEvent.click(await screen.findByRole("button", { name: /の取引を並べる/ }));
+    expect(await screen.findByText("合成案件 71")).toBeTruthy();
+    expect(screen.getByText(/確かめられなかった取引が 2 件あります（並べていません）/)).toBeTruthy();
+    expect(screen.queryByRole("link", { name: /架電一覧/ })).toBeNull();
+    expect(screen.queryByText(/対象の取引だけを見るときは/)).toBeNull();
   });
 
   it("件数だけの行の中を読めなければ、理由を出す", async () => {
@@ -546,7 +582,12 @@ describe("API を読む", () => {
     ];
     installFetch((url) =>
       url.endsWith("/members")
-        ? jsonResponse({ total: 1, truncated: false, items: [{ id: "71", title: "合成案件 71", since: "", hubspot_url: "" }] })
+        ? jsonResponse({
+            total: 1,
+            truncated: false,
+            unverified: 0,
+            items: [{ id: "71", title: "合成案件 71", since: "", hubspot_url: "", note: "" }],
+          })
         : jsonResponse({ ...buildEmptyResponse(), tasks }),
     );
     setUrl("?task=J11%3Aowner%3A101");

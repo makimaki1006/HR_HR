@@ -425,11 +425,13 @@ fn owner_lines(input: &Input) -> Vec<String> {
 fn kinds<'a>(tasks: &[&'a FlowTask]) -> Vec<(String, Vec<&'a FlowTask>)> {
     let mut order: Vec<String> = Vec::new();
     let mut map: BTreeMap<String, Vec<&'a FlowTask>> = BTreeMap::new();
+    // 同じつなぎ目でも種類の名前が違う行 (MTG が済んでいる行など。D181) は分ける
     for t in tasks {
-        if !map.contains_key(&t.junction) {
-            order.push(t.junction.clone());
+        let key = format!("{}\u{0}{}", t.junction, t.junction_label);
+        if !map.contains_key(&key) {
+            order.push(key.clone());
         }
-        map.entry(t.junction.clone()).or_default().push(*t);
+        map.entry(key).or_default().push(*t);
     }
     order
         .into_iter()
@@ -1002,6 +1004,38 @@ mod tests {
         // 「やること」自身を開く行には付けない
         t.app_url = Some("/app/flow?task=J01%3Acal".into());
         assert!(row(&t, DAY).contains("</app/flow?task=J01%3Acal|開く>"));
+    }
+
+    /// D181: MTG の記録があってステージが前のままの行は、同じつなぎ目でも別の見出しにする
+    #[test]
+    fn mtgが済んでいる行は別の見出しにする() {
+        let tasks = vec![
+            task(
+                "J19",
+                "初回 MTG",
+                "架空の運輸",
+                DAY,
+                0,
+                Some(ME),
+                AssigneeSource::Confirmed,
+            ),
+            task(
+                "J19",
+                "初回 MTG（済み・ステージを進める）",
+                "架空の倉庫",
+                DAY,
+                0,
+                Some(ME),
+                AssigneeSource::Confirmed,
+            ),
+        ];
+        let out = lines(&input(&tasks, Role::Cs, ME));
+        assert!(out.iter().any(|l| l == "初回 MTG（1 件）"), "{out:?}");
+        assert!(
+            out.iter()
+                .any(|l| l == "初回 MTG（済み・ステージを進める）（1 件）"),
+            "{out:?}"
+        );
     }
 
     #[test]

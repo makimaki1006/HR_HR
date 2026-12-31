@@ -847,12 +847,28 @@ async fn j11は架電禁止と契約が続いている会社を担当ごとに�
         "{:?}",
         m.items[2]
     );
-    // 周回の答えが無く、その場の確かめも失敗したら、「当てはまる取引は無い」とせず確かめられなかったと知らせる
+    assert_eq!(m.unverified, 0);
+    // 1 件だけ周回の答えが無く、その場の確かめも失敗した: 確かめられた分は並べ、残りは件数だけ返す
+    // (確かめていない会社は並べない)
     st.lock().unwrap().fail_links = Some("companies".into());
-    let e = super::members::read(&client, &cfg, &pipelines, key, "1234", t0, None)
-        .await
-        .unwrap_err();
-    assert!(e.contains("確かめられなかった"), "{e}");
+    let mut prev = (*flow.rule_records("J11").unwrap()).clone();
+    for r in prev.iter_mut().filter(|r| r.id == "61") {
+        r.props.remove(super::detect::WINBACK);
+        r.props.remove(super::detect::WINBACK_CHECKED_AT);
+    }
+    let m = super::members::read(
+        &client,
+        &cfg,
+        &pipelines,
+        key,
+        "1234",
+        t0,
+        Some(Arc::new(prev)),
+    )
+    .await
+    .unwrap();
+    let ids: Vec<&str> = m.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!((m.total, ids, m.unverified), (2, vec!["62", "68"], 1));
 }
 
 /// D152: 1 周の上限を超えた確かめの続きは、検索を読み直さず、覚えている記録で確かめる (Search は増えない)
