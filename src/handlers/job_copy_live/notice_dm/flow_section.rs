@@ -22,7 +22,7 @@ use super::message::{escape, link, md, InMtg};
 use super::{Audience, Read, Role};
 use crate::audit::AuditDb;
 use crate::flow::detect::{jst, BusinessCalendar};
-use crate::flow::rules::{NAME_MISMATCH, NO_PROPERTY};
+use crate::flow::rules::{NAME_MISMATCH, NO_PROPERTY, STAGE_DROPPED};
 use crate::flow::units::{self, Units};
 use crate::flow::worker::{
     FlowState, CARRIED_NOTE, CUT_SHORT, NEVER_JUDGED, NOT_COUNTED, NOT_VERIFIED,
@@ -593,6 +593,12 @@ fn lines_and_quiet(input: &Input) -> (Vec<String>, HashSet<String>) {
         format!("⚠ 担当ごとの件数をまだ数えている途中で、上の件数に入っていないもの: {names}")
     });
     if owner {
+        // 決まりは動いているので件数の不足には数えず、直す人にだけ知らせる (D203)
+        if let Some(names) = labels(&[STAGE_DROPPED]) {
+            notes.push(format!(
+                "⚠ HubSpot に見つからないステージを外して動かしているもの（決まりの表を確かめてください）: {names}"
+            ));
+        }
         out.extend(owner_lines(input));
         out.extend(notes);
         out.extend(counting);
@@ -1358,6 +1364,29 @@ mod tests {
         assert!(out[2].ends_with(": 別のつなぎ目"));
         assert!(out[4].starts_with("⚠ 担当ごとの件数をまだ数えている途中"));
         assert!(out[4].ends_with(": 数える前のつなぎ目"), "{}", out[4]);
+    }
+
+    /// 足した側のステージだけを外して動いている決まりは、オーナーにだけ 1 行で知らせる (D203)。
+    /// 始めていない決まりの件数 (J14c) は載せない
+    #[test]
+    fn dropped_stages_are_told_only_to_the_owner() {
+        let problems = vec![
+            format!("「架空のつなぎ目」: {STAGE_DROPPED}: ステージ「1」（架空）"),
+            "「始めていないつなぎ目」: 当てはまる取引が 3 件あります（この行は始めていないので、やることには出していません）"
+                .to_string(),
+        ];
+        let told = |role| {
+            lines(&Input {
+                problems: &problems,
+                ..input(&[], role, ME)
+            })
+        };
+        let out = told(Role::Owner);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].contains("ステージを外して"), "{out:?}");
+        assert!(out[0].ends_with(": 架空のつなぎ目"), "{out:?}");
+        let out = told(Role::Cs);
+        assert!(!out.iter().any(|l| l.contains("架空")), "{out:?}");
     }
 
     /// 同じ会社の取引を確かめられず外した取引がある回は、「前に読めた内容」とは書かず、抜けていることを書く

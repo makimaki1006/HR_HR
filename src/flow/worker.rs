@@ -2614,15 +2614,17 @@ pub(crate) async fn apply_winback(
                     }
                     "show"
                 }
-                // 本部一括・リスト被りは「かけるな」ではないので、どの決まりでも添えて出す (D204)
-                Some(WinbackVerdict::Blocked | WinbackVerdict::CompanySoft)
-                    if note == Some(true) || answer == Some(&WinbackVerdict::CompanySoft) =>
-                {
+                // 本部一括・リスト被りは「かけるな」ではないので、どの決まりでも理由を添えて出す (D204)
+                Some(WinbackVerdict::CompanySoft(notes)) => {
+                    r.props.insert(WINBACK_NOTES.into(), notes.join("／"));
+                    "show"
+                }
+                Some(WinbackVerdict::Blocked) if note == Some(true) => {
                     r.props
                         .insert(WINBACK_NOTES.into(), COMPANY_NO_CALL_NOTE.into());
                     "show"
                 }
-                Some(WinbackVerdict::Blocked | WinbackVerdict::CompanySoft) => "blocked",
+                Some(WinbackVerdict::Blocked) => "blocked",
                 Some(WinbackVerdict::Contracted) => "contracted",
                 Some(WinbackVerdict::NewerDeal) => "newer",
                 Some(WinbackVerdict::Unread) | None => "unread",
