@@ -448,6 +448,45 @@ async fn 同じ検索をする決まりは1周に1回だけ読む() {
     assert_eq!(rows, ["J17b", "J18"]);
 }
 
+/// ステージだけが違う検索 (J08c・J08d・J09b) は、起動した直後の周回では 1 回にまとめ、行は決まりごとに分ける
+#[tokio::test]
+async fn ステージだけが違う検索は1回にまとめて_自分のステージの分だけを使う() {
+    let deal = |id: &str, pipeline: &str, stage: &str| {
+        json!({"id": id, "properties": {
+            "dealname": format!("架空取引{id}"), "pipeline": pipeline, "dealstage": stage,
+            "hs_v2_date_entered_current_stage": "2026-11-20T03:00:00Z", "hubspot_owner_id": "101"
+        }})
+    };
+    let (client, st) = start_fake(Fake {
+        results: vec![
+            ("52035889".into(), deal("60", "21724969", "52035889")),
+            ("1422048803".into(), deal("61", "21724969", "1422048803")),
+            ("1330563334".into(), deal("62", "753186575", "1330563334")),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let flow = Arc::new(FlowState::new(true));
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = ["J08c", "J08d", "J09b"].contains(&r.id.as_str());
+    }
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    flow.run_cycle(&client, None, at("2026-12-21T10:00:00+09:00"), "1234")
+        .await;
+    assert_eq!(searches(&st), 1);
+    let mut rows: Vec<(String, Option<u32>)> = (flow.snapshot().tasks.iter())
+        .map(|t| (t.junction.clone(), t.count))
+        .collect();
+    rows.sort();
+    let want = ["J08c", "J08d", "J09b"].map(|j| (j.to_string(), Some(1)));
+    assert_eq!(rows, want);
+}
+
 async fn only(rule: &str) -> Arc<FlowState> {
     let flow = Arc::new(FlowState::new(true));
     let mut cfg = config();
@@ -2313,7 +2352,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 48);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 51);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(

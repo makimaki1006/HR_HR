@@ -44,6 +44,7 @@ pub(super) fn pipelines() -> Pipelines {
                     ("1095457875", "アポ日確定"),
                     ("1325086466", "商談実施処理"),
                     ("1330563334", "商談未実施処理"),
+                    ("1095457877", "案件差戻"),
                 ],
             ),
             pipe(
@@ -71,6 +72,8 @@ pub(super) fn pipelines() -> Pipelines {
                     ("52035890", "Bヨミ"),
                     ("52035891", "Aヨミ：90％（契約手続き中）"),
                     ("52017683", "成約"),
+                    ("1422048803", "先方都合キャンセル"),
+                    ("1422048804", "当社都合キャンセル"),
                 ],
             ),
             pipe(
@@ -98,6 +101,7 @@ pub(super) fn pipelines() -> Pipelines {
                 "商談管理_計上",
                 &[
                     ("53282375", "1次チェック待ち"),
+                    ("53282376", "計上待ち"),
                     ("53292313", "キャンセル発生"),
                     ("53282380", "キャンセル計上済"),
                     ("900001", "計上済み"),
@@ -285,18 +289,18 @@ fn entered(_stage: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn 既定の決まりの表は形の検査を通り48行ある() {
+fn 既定の決まりの表は形の検査を通り51行ある() {
     let cfg = FlowConfig::default_rules();
     cfg.validate().unwrap();
     let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
         ids,
         [
-            "J01", "J01b", "J03", "J03c", "J04", "J05b", "J06", "J06b", "J06c", "J07", "J07b",
-            "J08", "J08b", "J08c", "J09", "J09b", "J09c", "J10", "J10c", "J13", "J11", "J14b",
-            "J15", "J15b", "J16", "J16b", "J16c", "J16d", "J16e", "J17", "J17b", "J18", "J19",
-            "J19b", "J19c", "J20b", "J20", "J21", "J21b", "J22", "J22b", "J22c", "J22d", "J23",
-            "J24", "J24b", "J24c", "J25"
+            "J01", "J01b", "J03", "J03c", "J04", "J05b", "J06", "J06b", "J06c", "J06d", "J07",
+            "J07b", "J08", "J08b", "J08c", "J08d", "J09", "J09b", "J09c", "J10", "J10c", "J13",
+            "J11", "J14b", "J15", "J15b", "J15c", "J16", "J16b", "J16c", "J16d", "J16e", "J17",
+            "J17b", "J18", "J19", "J19b", "J19c", "J20b", "J20", "J21", "J21b", "J22", "J22b",
+            "J22c", "J22d", "J23", "J24", "J24b", "J24c", "J25"
         ]
     );
     // 役割は空 (誰が SV かを推測で埋めない)、fallback も空 (社員のアドレスを公開リポジトリに書かない)
@@ -327,7 +331,7 @@ fn 前に保存された表に架電禁止のステージが無ければ既定�
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 48);
+    assert_eq!(rules.len(), 51);
     assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
@@ -345,7 +349,7 @@ fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに�
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 47);
+    assert_eq!(rules.len(), 50);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
     // 番号 (J16) は出さず、やることの名前で書く
@@ -2234,6 +2238,43 @@ fn j08c_止まっている商談を担当ごとに月曜から出す() {
         t.tasks[0].assignee_email.as_deref(),
         Some("fs1@example.com")
     );
+}
+
+/// D168・D175: 新規営業のキャンセルは担当ごと、BPO の案件差戻は SV に全部で 1 行の件数で、月曜から出す
+#[test]
+fn キャンセルは担当ごと_差戻は全部で1行の件数にする() {
+    let run = Run::new();
+    let monday = "2026-12-21T10:00:00+09:00";
+    let old = "2026-12-01T01:00:00Z";
+    let off = |id: &str, stage: &str, next: &str| {
+        let owner = ("hubspot_owner_id", "101");
+        staged(id, SHO, stage, old, &[owner, ("date_of_next_action", next)])
+    };
+    let recs = [
+        off("1", "1422048803", "2026-12-15"),
+        off("2", "1422048804", ""),
+        off("3", "1422048803", "2026-12-25"), // まだ先
+        off("4", "1422048803", "2026-11-01"), // キャンセルになる前の日
+    ];
+    let t = run.at("J08d", monday, &recs).tasks;
+    assert_eq!(t.len(), 1);
+    assert_eq!((t[0].key.as_str(), t[0].count), ("J08d:owner:101", Some(3)));
+    assert_eq!(t[0].assignee_email.as_deref(), Some("fs1@example.com"));
+    let back = |id: &str, owner: &str| {
+        staged(
+            id,
+            BPO,
+            "1095457877",
+            "2026-12-16T01:00:00Z",
+            &[("hubspot_owner_id", owner)],
+        )
+    };
+    let recs = [back("1", "101"), back("2", "301"), back("3", "")];
+    run.none("J06d", &recs); // 水曜の今日は待つ
+    let t = run.at("J06d", monday, &recs).tasks;
+    assert_eq!(t.len(), 1);
+    assert_eq!((t[0].key.as_str(), t[0].count), ("J06d:owner:all", Some(3)));
+    assert_eq!(t[0].assignee_email.as_deref(), Some("sv@example.com"));
 }
 
 /// D109: 商談未実施処理。次回架電日が過ぎた翌営業日から。空のものはステージに入った翌営業日から

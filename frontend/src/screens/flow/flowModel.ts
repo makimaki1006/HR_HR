@@ -59,11 +59,13 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J06: "apo", // BPO のアポ → FS に渡す
   J06b: "apo", // FS に渡った BPO のアポ → 会議と案内を用意する
   J06c: "apo", // 新規営業が自分で取ったアポ → 会議と案内を送る
+  J06d: "apo", // BPO の案件差戻 → 件数を SV が見る
   J07b: "apo", // 商談予定日が空のアポ → 商談日を入れる
   J07: "apo", // アポ日確定 → 商談の前日の確認
   J08: "meeting", // 商談の翌営業日、まだアポ日確定のまま
   J08b: "meeting", // 商談の日にメモが付いた → フォローを送る
   J08c: "meeting", // ヨミの商談が止まっている（毎週月曜から）
+  J08d: "meeting", // 商談のキャンセル → 日を取り直す（毎週月曜から）
   J09: "meeting", // 商談日が来た → BPO の取引を実施処理・未実施処理へ
   J09b: "meeting", // 商談が実施できなかった → 取り直すか、次回架電日を入れる
   J09c: "meeting", // 済んだ商談が商談実施処理のまま → 結果を入れる
@@ -74,6 +76,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J14: "order", // 成約 → 計上の取引・納品管理へ
   J14b: "order", // 成約から 1 営業日 → 計上の取引が無い
   J15: "order", // 計上: 1 次チェック待ち
+  J15c: "order", // 計上: 計上待ち
   J15b: "order", // 計上: キャンセルになった（計上と承認の記録）
   J16: "order", // 計上済 → 請求・入金
   J16b: "order", // 月末 → 会計ソフトのファイル

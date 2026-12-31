@@ -687,50 +687,119 @@ async fn search_page(
         .await
 }
 
-/// 1 周の中で、同じ条件の検索 (例: J17b・J18・J19c) と変更の履歴を 1 回だけ読むための入れ物
-#[derive(Debug, Default)]
+/// 1 周の中で、同じ形の検索をする決まりどうしの読み取りを 1 回にまとめる入れ物。
+/// 同じ検索 (J17b と J18) のほか、いるステージだけが違う検索 (J08c・J08d・J09b) も、ステージを合わせて 1 回で読み、
+/// 決まりごとに自分のステージの分だけを使う。変更の履歴も 1 回だけ読む。周回ごとに作り、終わったら捨てる
+#[derive(Default)]
 pub struct SharedReads {
-    /// 2 つ以上の決まりが使う検索 → 読む項目の和
-    props: HashMap<String, BTreeSet<String>>,
-    /// 検索 → (読んだ記録, 打ち切ったか)
-    rows: HashMap<String, (Vec<Value>, bool)>,
+    /// 検索の形 (ステージを除く) → 2 つ以上の決まりが使う検索
+    reads: HashMap<String, SharedRead>,
     /// (項目, 取引ID) → 今の値が入った日時
     set_at: HashMap<(String, String), Option<String>>,
 }
 
+struct SharedRead {
+    /// ステージを合わせた検索
+    plan: RulePlan,
+    /// この検索を使う決まりの数と、その項目の全部
+    users: u32,
+    props: BTreeSet<String>,
+    /// 読めた記録
+    raw: Option<Vec<Value>>,
+}
+
+/// ステージの IN だけが違う検索なら、そのステージの一覧 (今のステージに入った日で窓を切る、まとまり 1 つの検索)
+fn stage_values<'a>(rule: &ResolvedRule, p: &'a mut RulePlan) -> Option<&'a mut Vec<Value>> {
+    let [sp] = p.searches.as_mut_slice() else {
+        return None;
+    };
+    let [g] = sp.groups.as_mut_slice() else {
+        return None;
+    };
+    let [f] = g.extra.as_mut_slice() else {
+        return None;
+    };
+    (!rule.stages.is_empty() && f["propertyName"] == rule.rule.object.stage_property())
+        .then(|| f["values"].as_array_mut())?
+}
+
 impl SharedReads {
-    /// この周回で読む決まりから、同じ条件の検索を見つける
+    /// `rules` は、この周回で読む決まりだけ
     pub fn new<'a>(
-        rules: impl Iterator<Item = &'a ResolvedRule>,
+        rules: impl IntoIterator<Item = &'a ResolvedRule>,
         pipelines: &Pipelines,
         today: NaiveDate,
         cal: &BusinessCalendar,
         default_lookback: u32,
     ) -> Self {
-        let mut props: HashMap<String, (u32, BTreeSet<String>)> = HashMap::new();
+        let mut out: HashMap<String, SharedRead> = HashMap::new();
         for rule in rules {
-            if let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) {
-                let e = props.entry(plan_key(rule, &p)).or_default();
-                e.0 += 1;
-                e.1.extend(rule.properties());
+            let Some(mut p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
+                continue;
+            };
+            let u = out
+                .entry(Self::key(rule, &p))
+                .or_insert_with(|| SharedRead {
+                    plan: p.clone(),
+                    users: 0,
+                    props: BTreeSet::new(),
+                    raw: None,
+                });
+            u.users += 1;
+            u.props.extend(rule.properties());
+            if let (Some(own), Some(all)) =
+                (stage_values(rule, &mut p), stage_values(rule, &mut u.plan))
+            {
+                for v in own.drain(..) {
+                    if !all.contains(&v) {
+                        all.push(v);
+                    }
+                }
             }
         }
+        out.retain(|_, u| u.users > 1);
         Self {
-            props: (props.into_iter())
-                .filter(|(_, (n, _))| *n > 1)
-                .map(|(k, (_, p))| (k, p))
-                .collect(),
+            reads: out,
             ..Default::default()
         }
     }
+
+    fn key(rule: &ResolvedRule, p: &RulePlan) -> String {
+        let mut p = p.clone();
+        if let Some(v) = stage_values(rule, &mut p) {
+            v.clear();
+        }
+        format!("{} {p:?}", rule.rule.object.api_name())
+    }
 }
 
-/// 送る検索の中身 (読む項目を除く)
-fn plan_key(rule: &ResolvedRule, p: &RulePlan) -> String {
-    let searches: Vec<Value> = (p.searches.iter())
-        .map(|sp| body(sp, p.lo_ms, p.hi_ms, &[], PAGE, None))
-        .collect();
-    json!([rule.rule.object.api_name(), searches]).to_string()
+/// 検索の組を全部読む (記録, 途中で打ち切ったか)
+async fn read_plan(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    p: &RulePlan,
+    props: &[String],
+    stats: &mut ReadStats,
+) -> Result<(Vec<Value>, bool), HubSpotError> {
+    let object = rule.rule.object.api_name();
+    let mut raw = Vec::new();
+    let mut truncated = false;
+    let mut pages_left = MAX_PAGES_PER_RULE;
+    for sp in &p.searches {
+        truncated |= read_search(
+            client,
+            object,
+            sp,
+            p.lo_ms,
+            p.hi_ms,
+            props,
+            stats,
+            &mut pages_left,
+            &mut raw,
+        )
+        .await?;
+    }
+    Ok((raw, truncated))
 }
 
 /// 決まり 1 行の記録を読む
@@ -777,45 +846,39 @@ pub async fn read_rule_shared(
     let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
         return Ok(out);
     };
-    let key = plan_key(rule, &p);
-    let mut own = Vec::new();
-    if !shared.rows.contains_key(&key) {
-        let union = shared.props.get(&key);
-        let props = union.map_or_else(|| rule.properties(), |u| u.iter().cloned().collect());
-        let mut pages_left = MAX_PAGES_PER_RULE;
-        let object = rule.rule.object.api_name();
-        for sp in &p.searches {
-            if read_search(
-                client,
-                object,
-                sp,
-                p.lo_ms,
-                p.hi_ms,
-                &props,
-                stats,
-                &mut pages_left,
-                &mut own,
-            )
-            .await?
-            {
-                out.truncated = true;
+    let key = SharedReads::key(rule, &p);
+    // まとめた検索が失敗した・多すぎて打ち切ったら、その周回は決まりごとに読む
+    // (1 つのステージの読めなさを、ほかの決まりに広げない)
+    if let Some(s) = shared.reads.get_mut(&key).filter(|s| s.raw.is_none()) {
+        let props: Vec<String> = s.props.iter().cloned().collect();
+        match read_plan(client, rule, &s.plan, &props, stats).await {
+            Ok((raw, false)) => s.raw = Some(raw),
+            Ok((_, true)) | Err(_) => {
+                shared.reads.remove(&key);
             }
         }
-        if union.is_some() {
-            (shared.rows).insert(key.clone(), (std::mem::take(&mut own), out.truncated));
-        }
     }
-    let raw = match shared.rows.get(&key) {
-        Some((rows, truncated)) => {
-            out.truncated = *truncated;
-            rows
+    let merged = shared.reads.get(&key).and_then(|s| s.raw.as_ref());
+    let own;
+    let raw = match merged {
+        Some(raw) => raw,
+        None => {
+            let (raw, truncated) = read_plan(client, rule, &p, &rule.properties(), stats).await?;
+            out.truncated = truncated;
+            own = raw;
+            &own
         }
-        None => &own,
     };
     let mut seen = BTreeSet::new();
     out.records = raw
         .iter()
         .filter_map(|r| record_of(rule, r))
+        // まとめて読んだときは、ほかの決まりのステージの分も入っている
+        .filter(|r| {
+            merged.is_none()
+                || rule.stages.is_empty()
+                || rule.stages.contains(&(r.pipeline.clone(), r.stage.clone()))
+        })
         .filter(|r| seen.insert(r.id.clone()))
         .collect();
     if rule
