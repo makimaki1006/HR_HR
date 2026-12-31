@@ -242,7 +242,8 @@ pub struct DetectCtx<'a> {
     pub portal_id: &'a str,
     /// 「済み」を押した key。この行は作らない
     pub done: &'a HashSet<String>,
-    /// 「済み」を押した key。日を決め直した行の期限を決めるのに使う (行は隠さない。`done` を空で渡す周回でも要る。D171)
+    /// 「済み」を押した key。日を決め直した行の期限 (D171) と、元の行が済みの取引だけに出す決まり (D170) に使う。
+    /// 行は隠さない。周回は「済み」の行も作るので、`done` は空で、こちらだけを渡す
     pub marked: &'a HashSet<String>,
     /// 決まりに `lookback_days` が無いときの範囲
     pub default_lookback_days: u32,
@@ -656,7 +657,7 @@ fn is_date_only(v: &str) -> bool {
 }
 
 /// 今のステージに入った日時
-fn current_stage_entered(r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
+pub(super) fn current_stage_entered(r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
     r.prop(super::rules::CURRENT_STAGE_ENTERED)
         .and_then(parse_hubspot_time)
 }
@@ -695,6 +696,21 @@ pub fn start_with(
             Some(midnight(d))
         }
         RuleKind::Calendar => None,
+    }
+}
+
+/// 記録 1 件の行の key
+fn row_key(rule_id: &str, r: &FlowRecord, start: DateTime<FixedOffset>) -> String {
+    format!("{rule_id}:{}:{}{}", r.id, start.timestamp(), r.key_suffix)
+}
+
+/// `after_done` の決まりの元の行が「済み」になっている記録だけにする。残った取引の今のステージを
+/// 読み直してから判定するので、周回が [`detect`] の前に呼ぶ。印は判定と同じ [`DetectCtx::marked`] を見る
+pub(super) fn keep_after_done(rule: &ResolvedRule, records: &mut Vec<FlowRecord>, ctx: &DetectCtx) {
+    if let Some(other) = &rule.rule.after_done {
+        records.retain(|r| {
+            start_with(rule, r, ctx.cal).is_some_and(|s| ctx.marked.contains(&row_key(other, r, s)))
+        });
     }
 }
 
@@ -1146,13 +1162,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             }
             continue;
         }
-        let key = format!(
-            "{}:{}:{}{}",
-            rule.rule.id,
-            r.id,
-            key_start.timestamp(),
-            r.key_suffix
-        );
+        let key = row_key(&rule.rule.id, r, key_start);
         let done_day = rule
             .rule
             .done_per_date

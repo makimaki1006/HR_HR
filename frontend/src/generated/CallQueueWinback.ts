@@ -9,6 +9,10 @@ export type CallQueueWinback = {
  */
 churned_on: string | null, 
 /**
+ * 解約のあとに会社へ最後に電話した日 (JST、`YYYY-MM-DD`)。電話していなければ None
+ */
+called_on: string | null, 
+/**
  * かける前に確かめること
  */
 notices: Array<string>, };

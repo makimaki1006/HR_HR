@@ -190,7 +190,12 @@ impl Drafts {
             }
             if is_deal(task) {
                 match records::of_deal(a, &task.object_id).await {
-                    Ok(v) => own = v,
+                    // 前の契約で入れた記録は、無いものとして下書きを作る (D171)
+                    Ok(v) => {
+                        own = (v.into_iter())
+                            .filter(|r| !FlowState::global().is_previous_contract(r))
+                            .collect()
+                    }
                     Err(_) => {
                         unread = true;
                         tracing::warn!("flow: HR_HR 側の記録を読めませんでした");

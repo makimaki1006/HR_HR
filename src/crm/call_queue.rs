@@ -128,7 +128,9 @@ pub(super) const DEAL_PROPERTIES: &[&str] = &[
     "bpo_29",
 ];
 const CONTACT_PROPS: &[&str] = &["firstname", "lastname", "phone", "mobilephone", "jobtitle"];
-const COMPANY_PROPS: &[&str] = &["name", "phone"];
+const COMPANY_PROPS: &[&str] = &["name", "phone", LAST_CALL_PROP];
+/// 会社に最後に電話を記録した日時 (HubSpot が自動で入れる)。再契約の先の一覧で使う
+const LAST_CALL_PROP: &str = "hs_last_logged_call_date";
 
 // ---------------------------------------------------------------------------
 // 状態 (owner / ステージ名のキャッシュ、cursor の署名鍵、時計)
@@ -156,7 +158,7 @@ pub struct CallQueueState {
     /// リストの母数 (2 つのパイプラインの取引。1 時間)
     segments: list_segments::SegmentStore,
     /// 「再契約の先」の一覧の 1 ページ (60 秒)。キーは (今日, after)
-    winback: TtlCache<(i64, u32), Arc<WinbackListResponse>>,
+    winback: TtlCache<(i64, u32, winback_queue::WinbackMark), Arc<WinbackListResponse>>,
 }
 
 impl CallQueueState {
