@@ -52,6 +52,8 @@ it("済みにした行を、画面の中で戻せる。戻せなければ理由�
         const item = {
           key: task.key,
           marked_at: "2026-12-30T01:00:00+00:00",
+          marked_by: "架空 管理者",
+          assignee: "架空 担当",
           junction_label: task.junction_label,
           action: task.action,
           title: task.title,
@@ -59,7 +61,7 @@ it("済みにした行を、画面の中で戻せる。戻せなければ理由�
           hubspot_url: "",
           listed: true,
         };
-        return json({ days: 30, items: done ? [item] : [], more: false });
+        return json({ days: 30, items: done ? [item] : [], more: false, others_unread: true });
       }
       return json({ ...buildEmptyResponse(), tasks: done ? [] : [task] });
     }),
@@ -75,6 +77,10 @@ it("済みにした行を、画面の中で戻せる。戻せなければ理由�
   list.open = true;
   fireEvent(list, new Event("toggle"));
   const undo = await screen.findByRole("button", { name: "合成案件 の済みを戻す" });
+  // だれが済みにしたかと、自分の担当でない行の担当を添える
+  expect(screen.getByText("架空 管理者 さんが済みにしました")).toBeTruthy();
+  expect(screen.getByText("担当: 架空 担当")).toBeTruthy();
+  expect(screen.getByText(/ほかの人が済みにした分は、まだ読めていません/)).toBeTruthy();
   fireEvent.click(undo);
   expect((await screen.findByRole("alert")).textContent).toBe("いまは「済み」を戻せません");
   expect(screen.queryByRole("button", { name: "済み" })).toBeNull();
