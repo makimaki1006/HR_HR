@@ -1,5 +1,6 @@
 // 下書き 1 つの共通の見せ方と、部品ごとの画面（drafts/*.tsx）に渡すもの。
 // 書く値・送る文は、スイッチが OFF でも必ず見せる。
+import type { FlowPaymentMarksSaved } from "../../generated/FlowPaymentMarksSaved";
 import { withBack } from "../../shared/backToFlow";
 import { useState } from "react";
 import type { FlowActionStatus } from "../../generated/FlowActionStatus";
@@ -9,6 +10,13 @@ import type { FlowDraftResponse } from "../../generated/FlowDraftResponse";
 import type { FlowTask } from "../../generated/FlowTask";
 import type { WouldWrite } from "../../generated/WouldWrite";
 import { formatDateTimeJst } from "../job-copy/format";
+
+/** まとめて入れる入金の印 1 つ。base は見ていた値、value が空なら取り消し。 */
+export interface PaymentMark {
+  deal_id: string;
+  value: string;
+  base: string;
+}
 
 export interface DraftViewProps {
   task: FlowTask;
@@ -23,6 +31,10 @@ export interface DraftViewProps {
   settle: (draftId: string, done: boolean, result: string) => Promise<void>;
   /** HR_HR 側の記録を入れる（HubSpot には書かない。担当と管理者だけ）。入ったら true。 */
   saveRecord: (kind: string, value: string, subId?: string) => Promise<boolean>;
+  /** ほかの取引の記録を入れる（入金の印）。base は見ていた値。入ったら true。 */
+  saveDealRecord?: (dealId: string, kind: string, value: string, base: string) => Promise<boolean>;
+  /** 入金の印をまとめて入れる・取り消す。入らなければ null。 */
+  savePaymentMarks?: (marks: PaymentMark[]) => Promise<FlowPaymentMarksSaved | null>;
   /** 下書きを作り直す（部品の中で HR_HR の記録を変えたあと）。 */
   reload?: () => Promise<void>;
 }

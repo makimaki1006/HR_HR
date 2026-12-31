@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use chrono::{Duration, NaiveDate, TimeZone};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, TimeZone};
 use serde_json::{json, Value};
 
 use super::detect::{
@@ -687,36 +687,38 @@ async fn search_page(
         .await
 }
 
-/// 取引の今のステージと担当を読み直す (返らなかった取引は今の値のまま)。取引が無ければ読まない
-pub async fn refresh_stage(
+/// 取引ごとの、最後に成約か納品管理へ入った日時 (無ければ None)。返らなかった取引は入れない。
+/// ステージとパイプラインの変更の履歴つきのまとめ読み 1 回 (50 件ごと)
+pub async fn contract_closed_at(
     client: &HubSpotClient,
-    records: &mut [FlowRecord],
+    ids: &[String],
     stats: &mut ReadStats,
-) -> Result<(), HubSpotError> {
-    if records.is_empty() {
-        return Ok(());
-    }
-    let mut ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
-    ids.sort();
-    ids.dedup();
-    stats.other_calls += ids.len().div_ceil(100) as u32;
-    let props = ["pipeline", "dealstage", "hubspot_owner_id"];
-    let now: HashMap<String, crate::hubspot::HubSpotRecord> = client
-        .batch_read("deals", &ids, &props)
-        .await?
-        .into_iter()
-        .map(|d| (d.id.clone(), d))
-        .collect();
-    for r in records {
-        let Some(d) = now.get(&r.id) else { continue };
-        let v = |k: &str| d.properties.get(k).cloned().flatten().unwrap_or_default();
-        r.pipeline = v("pipeline");
-        r.stage = v("dealstage");
-        r.props
-            .insert("hubspot_owner_id".into(), v("hubspot_owner_id"));
-    }
-    Ok(())
+) -> Result<HashMap<String, Option<DateTime<FixedOffset>>>, HubSpotError> {
+    let props = ["dealstage", "pipeline"];
+    stats.other_calls += ids.len().div_ceil(50) as u32;
+    let rows = client
+        .batch_read_with_history("deals", ids, &props, &props)
+        .await?;
+    let last = |row: &Value, prop: &str, value: &str| {
+        let list = row.pointer(&format!("/propertiesWithHistory/{prop}"))?;
+        (list.as_array()?.iter())
+            .filter(|h| h["value"].as_str() == Some(value))
+            .filter_map(|h| parse_hubspot_time(h["timestamp"].as_str()?))
+            .max()
+    };
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let closed = last(r, "dealstage", CLOSED_WON).max(last(r, "pipeline", DELIVERY));
+            (text(r, "id"), closed)
+        })
+        .collect())
 }
+
+/// リクロジ受注管理_商談の「成約」
+const CLOSED_WON: &str = "52017683";
+/// リクロジ_納品管理
+const DELIVERY: &str = "21596025";
 
 /// 1 周の中で、同じ形の検索をする決まりどうしの読み取りを 1 回にまとめる入れ物。
 /// 同じ検索 (J17b と J18) のほか、いるステージだけが違う検索 (J08c・J08d) も、ステージを合わせて 1 回で読み、

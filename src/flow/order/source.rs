@@ -130,7 +130,7 @@ pub async fn booked_now(hs: &HubSpotClient, stages: &[String]) -> Result<BookedL
     let mut out = BookedList::default();
     for stage in stages {
         let at = entered_prop(stage);
-        search(hs, vec![eq("dealstage", stage)], &[&at], &mut out).await?;
+        search(hs, vec![eq("dealstage", stage)], &[&at], ById, &mut out).await?;
     }
     Ok(out)
 }
@@ -143,12 +143,22 @@ pub async fn entered_done_between(
     mf: &str,
     range: (NaiveDate, NaiveDate),
 ) -> Result<BookedList, HubSpotError> {
+    entered_done(hs, done, mf, range, ById).await
+}
+
+async fn entered_done(
+    hs: &HubSpotClient,
+    done: &str,
+    mf: &str,
+    range: (NaiveDate, NaiveDate),
+    order: Order,
+) -> Result<BookedList, HubSpotError> {
     let (done_at, mf_at) = (entered_prop(done), entered_prop(mf));
     let mut filters =
         vec![json!({"propertyName": "dealstage", "operator": "IN", "values": [done, mf]})];
     filters.extend(between(&done_at, range));
     let mut out = BookedList::default();
-    search(hs, filters, &[&done_at, &mf_at], &mut out).await?;
+    search(hs, filters, &[&done_at, &mf_at], order, &mut out).await?;
     Ok(out)
 }
 
@@ -160,14 +170,38 @@ pub async fn booked_between(
     mf: &str,
     range: (NaiveDate, NaiveDate),
 ) -> Result<BookedList, HubSpotError> {
+    booked(hs, done, mf, range, ById).await
+}
+
+/// [`booked_between`] と同じ。上限で読み切れないときは、新しい計上から残す
+pub async fn booked_newest(
+    hs: &HubSpotClient,
+    done: &str,
+    mf: &str,
+    range: (NaiveDate, NaiveDate),
+) -> Result<BookedList, HubSpotError> {
+    let mut out = booked(hs, done, mf, range, NewestFirst).await?;
+    // 同じ日時の取引がページの境目にあると、2 度返ることがある
+    let mut seen = BTreeSet::new();
+    out.deals.retain(|d| seen.insert(d.deal_id.clone()));
+    Ok(out)
+}
+
+async fn booked(
+    hs: &HubSpotClient,
+    done: &str,
+    mf: &str,
+    range: (NaiveDate, NaiveDate),
+    order: Order,
+) -> Result<BookedList, HubSpotError> {
     let (done_at, mf_at) = (entered_prop(done), entered_prop(mf));
-    let mut out = entered_done_between(hs, done, mf, range).await?;
+    let mut out = entered_done(hs, done, mf, range, order).await?;
     let mut filters = vec![
         eq("dealstage", mf),
         json!({"propertyName": done_at, "operator": "NOT_HAS_PROPERTY"}),
     ];
     filters.extend(between(&mf_at, range));
-    search(hs, filters, &[&done_at, &mf_at], &mut out).await?;
+    search(hs, filters, &[&done_at, &mf_at], order, &mut out).await?;
     Ok(out)
 }
 
@@ -193,13 +227,35 @@ fn eq(property: &str, value: &str) -> Value {
     json!({"propertyName": property, "operator": "EQ", "value": value})
 }
 
+/// 読む順番
+#[derive(Clone, Copy)]
+enum Order {
+    /// 取引の番号の順
+    ById,
+    /// 期間で絞った日付の新しい順
+    NewestFirst,
+}
+use Order::{ById, NewestFirst};
+
 /// 計上のパイプラインの取引を読む。`dates` は計上した日とみなす項目 (先にあるものから、空でない日)
 async fn search(
     hs: &HubSpotClient,
     mut filters: Vec<Value>,
     dates: &[&str],
+    order: Order,
     out: &mut BookedList,
 ) -> Result<(), HubSpotError> {
+    let sort = match order {
+        ById => json!({"propertyName": "hs_object_id", "direction": "ASCENDING"}),
+        NewestFirst => {
+            let by = (dates.iter()).find(|d| {
+                filters
+                    .iter()
+                    .any(|f| f["propertyName"] == **d && f["operator"] == "GTE")
+            });
+            json!({"propertyName": by.unwrap_or(&"hs_object_id"), "direction": "DESCENDING"})
+        }
+    };
     filters.push(eq("pipeline", PIPELINE));
     let mut props: Vec<&str> = DEAL_PROPERTIES.to_vec();
     props.extend(dates);
@@ -212,7 +268,7 @@ async fn search(
         let mut body = json!({
             "filterGroups": [{"filters": filters}],
             "properties": props,
-            "sorts": [{"propertyName": "hs_object_id", "direction": "ASCENDING"}],
+            "sorts": [sort],
             "limit": 200,
         });
         if let Some(a) = &after {
@@ -229,14 +285,7 @@ async fn search(
                 .flatten()
                 .map(|(k, v)| (k.clone(), v.as_str().map(str::to_string)))
                 .collect();
-            out.deals.push(Booked {
-                deal_id: id.to_string(),
-                company: text(&p, "company_name").unwrap_or_default(),
-                plan: text(&p, "contract_plan").unwrap_or_default(),
-                amount: yen(&p, "sales_amount"),
-                entered: dates.iter().find_map(|k| day(&p, k)),
-                stage: text(&p, "dealstage").unwrap_or_default(),
-            });
+            out.deals.push(to_booked(id, &p, dates));
         }
         after = v["paging"]["next"]["after"].as_str().map(str::to_string);
         if after.is_none() {
@@ -244,6 +293,45 @@ async fn search(
         }
     }
     Ok(())
+}
+
+fn to_booked(id: &str, p: &Props, dates: &[&str]) -> Booked {
+    Booked {
+        deal_id: id.to_string(),
+        company: text(p, "company_name").unwrap_or_default(),
+        plan: text(p, "contract_plan").unwrap_or_default(),
+        amount: yen(p, "sales_amount"),
+        entered: dates.iter().find_map(|k| day(p, k)),
+        stage: text(p, "dealstage").unwrap_or_default(),
+    }
+}
+
+/// 番号の分かっている取引のうち、今「計上済み」「MF計上済み」にいるもの (取引, 取引のコンサル担当)。
+/// ほかのステージへ移ったもの (キャンセルなど) は入らない
+pub async fn booked_by_ids(
+    hs: &HubSpotClient,
+    done: &str,
+    mf: &str,
+    ids: &[String],
+) -> Result<Vec<(Booked, String)>, HubSpotError> {
+    let (done_at, mf_at) = (entered_prop(done), entered_prop(mf));
+    let mut props = DEAL_PROPERTIES.to_vec();
+    props.extend(["consultant", &done_at, &mf_at]);
+    Ok(hs
+        .batch_read("deals", ids, &props)
+        .await?
+        .into_iter()
+        .map(|r| {
+            let b = to_booked(&r.id, &r.properties, &[&done_at, &mf_at]);
+            (b, text(&r.properties, "consultant").unwrap_or_default())
+        })
+        .filter(|(b, _)| b.stage == done || b.stage == mf)
+        .collect())
+}
+
+/// 計上の取引の支払期日 (**仮**): 計上した月の月末に請求し、設定の決まり (翌月末) で数える。請求書の下書きと同じ
+pub fn due_on(entered: NaiveDate, settings: &BillingSettings) -> NaiveDate {
+    due_of(month_range(entered, 0).1, settings.due_rule)
 }
 
 /// 取引の今のステージの表示名 (取引 ID → 表示名)。見つからない取引・名前の分からないステージは入らない
@@ -361,6 +449,8 @@ pub struct PaymentData {
     pub receivable_rows: usize,
     /// 突合結果で実行済みなので、未入金から外した請求の数
     pub settled: usize,
+    /// その請求の取引 ID
+    pub settled_ids: BTreeSet<String>,
 }
 
 /// 見出しの名前で値を引く表
@@ -560,6 +650,7 @@ fn payment_data(
         let id = rec.get(r, "取引ID");
         if done_deals.contains(id) {
             out.settled += 1;
+            out.settled_ids.insert(id.to_string());
             continue;
         }
         let (Some(amount), Some(billed), false) = (

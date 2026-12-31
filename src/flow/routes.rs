@@ -187,7 +187,7 @@ async fn tasks(
     } else {
         let snap = ctx.flow.snapshot();
         let mine: Vec<&FlowTask> = (snap.tasks.iter())
-            .filter(|t| is_mine(t, &w.email) && !ctx.flow.is_done(&t.key))
+            .filter(|t| is_mine(t, &w.email) && !ctx.flow.is_hidden(t))
             .collect();
         let cfg = FlowState::effective(&settings);
         let consultant = deal_access::is_consultant(&w.email).await;
@@ -424,7 +424,7 @@ async fn done_list(
     let since = chrono::Utc::now() - chrono::Duration::days(DONE_DAYS.into());
     let snap = ctx.flow.snapshot();
     let mine: Vec<String> = (snap.tasks.iter())
-        .filter(|t| is_mine(t, &w.email) && ctx.flow.is_done(&t.key))
+        .filter(|t| is_mine(t, &w.email) && ctx.flow.is_hidden(t))
         .map(|t| t.key.clone())
         .collect();
     let by = w.email.clone();

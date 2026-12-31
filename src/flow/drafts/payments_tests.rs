@@ -256,6 +256,41 @@ async fn hubspotで着金済みなら外し_読めなければ確かめる側に
     assert!(reminded(&run_with(s(), None).await).is_empty());
 }
 
+/// 経理が「確かめた」とした請求には、シートの照らしにかかわらず催促の文を出さない (D188)
+#[test]
+fn 確かめた請求は催促せず_入金を確かめる側に回す() {
+    let notice = |id: &str| OverdueNotice {
+        deal_id: id.into(),
+        company: "株式会社ハナミチ".into(),
+        invoice_no: None,
+        amount: 70000,
+        paid: 0,
+        remaining: 70000,
+        due_on: "2026-11-30".parse().unwrap(),
+        effective_due_on: "2026-11-30".parse().unwrap(),
+        billing_month: "2026-10".into(),
+        overdue_business_days: 10,
+        action: OverdueAction::Reminder,
+        reminder_text: Some("架空の文".into()),
+        hold_reasons: vec![],
+        warnings: vec![],
+    };
+    let run = |paid: Option<&BTreeSet<String>>| {
+        let mut list = [notice("1"), notice("2")];
+        hold_paid(&mut list, paid);
+        list.map(|n| {
+            (
+                n.action == OverdueAction::Reminder,
+                n.reminder_text.is_some(),
+            )
+        })
+    };
+    let paid = BTreeSet::from(["1".to_string()]);
+    assert_eq!(run(Some(&paid)), [(false, false), (true, true)]);
+    // 印を読めなければ、どれにも出さない
+    assert_eq!(run(None), [(false, false); 2]);
+}
+
 #[tokio::test]
 async fn 見出しが無ければ断る() {
     let mut s = sheet(&[], &[], &[]);

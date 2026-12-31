@@ -2,17 +2,22 @@
 //!
 //! 経理の入金突合のシートを読むだけ (シートにも顧客にも書かない・送らない)。催促の文面は、
 //! **入金が無いと言い切れる請求にだけ**出し、それ以外は「入金を確かめる」に並べる。
+//! シートが無くても、計上の取引ごとに「確かめた」「まだ入っていない」の印を入れられる (D185。HR_HR の記録)。
 
+use super::overdue_task::DUE_NOTE;
 use super::settings::SettingSpec;
 use super::*;
 use crate::crm::talk_review::slack_bot::SheetSource;
 use crate::db::sheets_client::SheetsClient;
 use crate::flow::detect::BusinessCalendar;
+use crate::flow::hand;
 use crate::flow::order::billing::{
-    overdue_notices, yen_text, BillingSettings, OverdueAction, OverdueNotice,
+    effective_due_on, overdue_notices, yen_text, BillingSettings, OverdueAction, OverdueNotice,
 };
 use crate::flow::order::payments::{match_deposits, MatchReport, MatchSettings, Verdict};
 use crate::flow::order::{settings as order_settings, source};
+use crate::flow::records::{self, FlowRecordValue};
+use std::collections::BTreeSet;
 
 pub static DRAFTER: Payments = Payments;
 /// 催促の文面を並べる数の上限 (仮)
@@ -28,6 +33,18 @@ pub(super) struct Matched {
     pub(super) rep: MatchReport,
     pub(super) read_until: Option<chrono::NaiveDate>,
     pub(super) notices: Vec<OverdueNotice>,
+}
+
+impl Matched {
+    /// この請求の入金が合っているか。シートの請求に無ければ None
+    fn settled(&self, deal_id: &str) -> Option<bool> {
+        if self.rep.unpaid.iter().any(|u| u.deal_id == deal_id) {
+            return Some(false);
+        }
+        (self.data.receivables.iter().any(|r| r.deal_id == deal_id)
+            || self.data.settled_ids.contains(deal_id))
+        .then_some(true)
+    }
 }
 
 fn work(
@@ -75,6 +92,23 @@ fn work(
         data,
         rep,
         notices,
+    }
+}
+
+/// 経理が入金を「確かめた」とした請求には、シートの照らしにかかわらず催促の案を出さない。
+/// 「入金を確かめる」に回す (D188)。`paid` は確かめた請求の取引 ID (印を読めなければ None = どれにも出さない)
+pub(super) fn hold_paid(notices: &mut [OverdueNotice], paid: Option<&BTreeSet<String>>) {
+    for n in notices.iter_mut().filter(|n| n.reminder_text.is_some()) {
+        let why = match paid {
+            None => "経理が付けた入金の印を読めなかったので、すでに確かめてあるかもしれません",
+            Some(p) if p.contains(&n.deal_id) => {
+                "経理が入金を「確かめた」と印を付けています（シートの照らしと食い違っています）"
+            }
+            Some(_) => continue,
+        };
+        n.action = OverdueAction::CheckDeposits;
+        n.reminder_text = None;
+        n.hold_reasons.push(why.into());
     }
 }
 
@@ -231,9 +265,162 @@ fn drafts(m: &Matched, dropped: usize) -> Vec<FlowDraft> {
     out
 }
 
-async fn from_sheet(ctx: &DraftCtx, sheet: &dyn SheetSource) -> Result<Vec<FlowDraft>, DraftError> {
-    let (m, dropped) = checked(ctx, sheet).await?;
-    Ok(drafts(&m, dropped))
+// ---------------------------------------------------------------------------
+// 請求ごとの入金の印 (D185)。シートが無くても、経理が 1 件ずつ入れられる
+// ---------------------------------------------------------------------------
+
+/// 一覧に出す計上の月の範囲の上限 (仮)
+const MAX_MONTHS: u32 = 12;
+
+/// 一覧に出すのは、いつ計上した分からか (D188)。休みを直した後の期日が、動かし始める日以降になる月から。
+/// 長くても [`MAX_MONTHS`]。それより前の分は、今までのやり方で見る
+fn list_from(
+    go_live: Option<chrono::NaiveDate>,
+    today: chrono::NaiveDate,
+    cal: &BusinessCalendar,
+    settings: &BillingSettings,
+) -> chrono::NaiveDate {
+    let from = go_live.unwrap_or(today).min(today);
+    (0..MAX_MONTHS)
+        .rev()
+        .map(|n| source::month_range(today, n).0)
+        .find(|m| {
+            let due = source::due_on(*m, settings);
+            effective_due_on(due, cal, settings.due_on_holiday) >= from
+        })
+        .unwrap_or(source::month_range(today, 0).0)
+}
+
+/// 計上の取引と印を並べる。印の無いもの・「まだ」を先に、期日の古い順 (同じ会社の中は計上した日の古い順)
+fn rows(
+    deals: &[source::Booked],
+    marks: &BTreeMap<String, FlowRecordValue>,
+    sheet: Option<&Matched>,
+    today: chrono::NaiveDate,
+    cal: &BusinessCalendar,
+    settings: &BillingSettings,
+) -> Vec<FlowPaymentRow> {
+    let portal = crate::hubspot::deep_link::hubspot_portal_id();
+    let mut out: Vec<FlowPaymentRow> = deals
+        .iter()
+        .map(|d| {
+            let due = d.entered.map(|e| source::due_on(e, settings));
+            let mark = marks.get(&d.deal_id);
+            let value = mark.map_or("", |m| m.value.as_str());
+            // シートの照らし: Some(true) = 入金が合っている、Some(false) = まだ合っていない
+            let settled = sheet.and_then(|m| m.settled(&d.deal_id));
+            FlowPaymentRow {
+                deal_id: d.deal_id.clone(),
+                company: d.company.clone(),
+                plan: d.plan.clone(),
+                amount: d.amount.map(|a| format!("{} 円", yen_text(a))),
+                booked_on: d.entered.map(|e| e.to_string()),
+                due_on: due.map(|e| e.to_string()),
+                overdue: due.is_some_and(|e| hand::is_overdue(e, today, cal, settings)),
+                mark: value.into(),
+                mark_by: mark.map(|m| m.by.clone()).unwrap_or_default(),
+                mark_at: mark.map(|m| m.at.clone()).unwrap_or_default(),
+                sheet: sheet.map(|_| {
+                    match settled {
+                        Some(true) => "入金と合っている",
+                        Some(false) => "入金がまだ合っていない",
+                        None => "シートの請求に無い",
+                    }
+                    .into()
+                }),
+                conflict: match settled {
+                    Some(true) => value == records::NOT_PAID,
+                    Some(false) => value == records::PAID,
+                    None => false,
+                },
+                hubspot_url: crate::hubspot::deep_link::record_url(
+                    &portal,
+                    crate::hubspot::RecordType::Deal,
+                    &d.deal_id,
+                ),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let key = |r: &FlowPaymentRow| {
+            (
+                !r.conflict,
+                r.mark == records::PAID,
+                r.due_on.clone(),
+                r.company.clone(),
+                r.booked_on.clone(),
+                r.deal_id.clone(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    out
+}
+
+type Marks = BTreeMap<String, FlowRecordValue>;
+
+/// 請求ごとの入金の印の全部 (取引 ID → 印)
+async fn read_marks(ctx: &DraftCtx) -> Result<Marks, DraftError> {
+    let unread = || DraftError("HR_HR の記録を読めないため、入金の印を出せません".into());
+    let audit = ctx.audit.as_ref().ok_or_else(unread)?;
+    let list = records::of_kind(audit, records::PAYMENT_CHECK).await;
+    let list = list.map_err(|_| unread())?.into_iter();
+    Ok(list.map(|m| (m.deal_id.clone(), m)).collect())
+}
+
+/// 請求ごとの印の下書き。`sheet` は照らせたときの結果、`why` は照らせなかった理由
+async fn marks_draft(
+    ctx: &DraftCtx,
+    marks: &Marks,
+    sheet: Option<&Matched>,
+    why: Option<String>,
+) -> Result<FlowDraft, DraftError> {
+    let hs = ctx.hubspot()?;
+    let stages = super::accounting_file::stage_ids(hs, &["計上済み", "MF計上済み"]).await?;
+    let (cfg, cal) = ctx.flow_rules().await;
+    let (settings, today) = (order_settings::billing(ctx), ctx.now.date_naive());
+    let from = list_from(cfg.go_live_date, today, &cal, &settings);
+    let mut list = source::booked_newest(hs, &stages[0], &stages[1], (from, today)).await?;
+    // 「まだ」と入れた請求は、範囲より前でも出し続ける
+    let had: std::collections::HashSet<&str> =
+        list.deals.iter().map(|d| d.deal_id.as_str()).collect();
+    let older: Vec<String> = (marks.values())
+        .filter(|m| m.value == records::NOT_PAID && !had.contains(m.deal_id.as_str()))
+        .map(|m| m.deal_id.clone())
+        .collect();
+    let older = source::booked_by_ids(hs, &stages[0], &stages[1], &older).await?;
+    list.deals.extend(older.into_iter().map(|(d, _)| d));
+    let rows = rows(&list.deals, marks, sheet, today, &cal, &settings);
+    let count = |v: &str| rows.iter().filter(|r| r.mark == v).count();
+    let mut warnings: Vec<String> = why.into_iter().collect();
+    warnings.push(DUE_NOTE.into());
+    if list.truncated {
+        warnings
+            .push("取引が多く、新しく計上した分から読み取りの上限までしか並べていません".into());
+    }
+    let clash = rows.iter().filter(|r| r.conflict).count();
+    if clash > 0 {
+        warnings.push(format!(
+            "シートの照らしと印が食い違う請求が {clash} 件あります（一覧の先頭）。「確かめた」の請求には催促の案を出していません"
+        ));
+    }
+    Ok(FlowDraft {
+        id: "marks".into(),
+        kind: FlowDraftKind::Checklist,
+        title: format!(
+            "請求ごとの入金の印（印なし {} 件・まだ入っていない {} 件・確かめた {} 件）",
+            count(""),
+            count(records::NOT_PAID),
+            count(records::PAID)
+        ),
+        body_text: Some(format!(
+            "{} から後に計上した取引です。口座で入金を見て、印を付けてください。選んでまとめて「確かめた」にもできます（HR_HR の記録。HubSpot・シートには書きません）。\n「まだ入っていない」で支払期日を過ぎた分は、業務管理部と CS の「やること」に出ます。印の無い分は、未入金とは扱いません。",
+            from.format("%Y-%m-%d")
+        )),
+        payments: Some(rows),
+        warnings,
+        ..Default::default()
+    })
 }
 
 /// シートを読んで照らし、催促の案を出す請求は HubSpot の今のステージで確かめる (D68・D93)。
@@ -339,8 +526,33 @@ impl Drafter for Payments {
         ctx: &'a DraftCtx,
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
-            let sheet = sheet()?;
-            from_sheet(ctx, &sheet).await
+            let read = match sheet() {
+                Ok(sheet) => checked(ctx, &sheet).await,
+                Err(e) => Err(e),
+            };
+            let marks = read_marks(ctx).await;
+            match read {
+                Ok((mut m, dropped)) => {
+                    let paid = marks.as_ref().ok().map(|marks| {
+                        (marks.values().filter(|r| r.value == records::PAID))
+                            .map(|r| r.deal_id.clone())
+                            .collect()
+                    });
+                    hold_paid(&mut m.notices, paid.as_ref());
+                    let mut out = drafts(&m, dropped);
+                    let top = match &marks {
+                        Ok(marks) => marks_draft(ctx, marks, Some(&m), None).await,
+                        Err(e) => Err(DraftError(e.0.clone())),
+                    };
+                    match top {
+                        Ok(d) => out.insert(0, d),
+                        Err(e) => out[0].warnings.push(e.0),
+                    }
+                    Ok(out)
+                }
+                // シートで照らせなくても、請求ごとの印は入れられる
+                Err(e) => Ok(vec![marks_draft(ctx, &marks?, None, Some(e.0)).await?]),
+            }
         })
     }
 }

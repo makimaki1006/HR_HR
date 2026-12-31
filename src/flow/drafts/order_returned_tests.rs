@@ -158,7 +158,7 @@ async fn cloudsignの鍵が無ければ読めないと出す() {
     assert_eq!(ids(&d), ["check", "todo"]);
     assert_eq!(d[0].title, "申込書を読めていません");
     assert!(
-        d[0].warnings[0].contains("CloudSign を読む鍵がまだ入っていない"),
+        d[0].warnings[0].contains("鍵が無いので照らしていません。人が確かめてください"),
         "{:?}",
         d[0].warnings
     );

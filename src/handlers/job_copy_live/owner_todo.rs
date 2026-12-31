@@ -40,7 +40,7 @@ pub(super) const DEAL_PROPERTIES: &[&str] = &[
     "customer_sheet_url",
 ];
 /// HubSpot の closed / probability は業務上の終了と異なるため参照しない。
-pub(super) const ENDED_STAGES: [&str; 6] = [
+pub(crate) const ENDED_STAGES: [&str; 6] = [
     "1016664339",
     "90598807",
     "52016159",

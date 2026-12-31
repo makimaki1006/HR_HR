@@ -83,6 +83,7 @@ pub(crate) fn router_with(
             "/api/flow/records/{deal_id}/{kind}",
             routing::put(put_record),
         )
+        .route("/api/flow/payment-marks", routing::put(put_payment_marks))
         .route("/api/flow/draft-settings", routing::get(get_settings))
         .route("/api/flow/draft-settings/{key}", routing::put(put_setting))
         .merge(indeed_routes::router())
@@ -185,7 +186,7 @@ fn task_of(ctx: &Ctx, key: &str) -> Result<FlowTask, Response> {
         .snapshot()
         .tasks
         .into_iter()
-        .find(|t| t.key == key && !ctx.flow.is_done(key))
+        .find(|t| t.key == key && !ctx.flow.is_hidden(t))
         .ok_or_else(|| {
             err(
                 StatusCode::NOT_FOUND,
@@ -634,8 +635,22 @@ struct RecordBody {
     base: Option<String>,
 }
 
-/// 記録を見てよいか・入れてよいか。よければ取引の名前。取引が HubSpot にあり、見ている人が担当 (取引の担当・コンサル担当・この取引の「やること」の担当)
-/// か管理者で、求人ごとの記録なら、その求人がこの取引に結び付いているとき
+/// 入金の確かめの行。請求ごとの印 ([`records::PAYMENT_CHECK`]) はここから入れる
+const PAYMENT_ROW: &str = "J16d";
+
+/// 記録を見てよい・入れてよい範囲
+struct MayRecord {
+    deal_name: String,
+    /// この種類だけ。None なら全部
+    only: Option<&'static str>,
+}
+
+/// 「申込書が返った日」を、いつでも入れられる役割 (D189)
+const RETURNED_ROLE: &str = "業務管理部";
+
+/// 記録を見てよいか・入れてよいか。取引が HubSpot にあり、見ている人が担当 (取引の担当・コンサル担当・この取引の「やること」の担当)
+/// か管理者で、求人ごとの記録なら、その求人がこの取引に結び付いているとき。
+/// 担当でなくても、確かめた [`RETURNED_ROLE`] の人は「申込書が返った日」だけを見て入れられる
 #[allow(clippy::result_large_err)]
 async fn may_record(
     state: &Arc<AppState>,
@@ -643,18 +658,8 @@ async fn may_record(
     v: &Viewer,
     deal_id: &str,
     sub_id: &str,
-) -> Result<String, Response> {
-    let unreadable = |e: &HubSpotError| {
-        tracing::warn!(
-            error_kind = e.error_kind(),
-            "flow: 記録の前の確認で HubSpot を読めませんでした"
-        );
-        err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "hubspot_unavailable",
-            "HubSpot で取引を確かめられませんでした。何も変わっていません。少し待ってからやり直してください",
-        )
-    };
+) -> Result<MayRecord, Response> {
+    let unreadable = deal_unreadable;
     let Some(client) = state.crm_hubspot() else {
         return Err(unreadable(&HubSpotError::NotConfigured));
     };
@@ -685,7 +690,7 @@ async fn may_record(
             .tasks
             .iter()
             .filter(|t| super::build::is_deal(t) && t.object_id == deal_id)
-            .filter(|t| !ctx.flow.is_done(&t.key))
+            .filter(|t| !ctx.flow.is_hidden(t))
         {
             if access::is_owner(state, &ctx.flow, t, v).await {
                 allowed = true;
@@ -696,8 +701,13 @@ async fn may_record(
     if !allowed {
         allowed = access::consultant_of(state, deal_id, &v.email).await;
     }
+    let mut only = None;
     if !allowed {
-        return Err(owner_only());
+        let audit = state.audit.as_ref();
+        if !ctx.flow.has_role_now(audit, RETURNED_ROLE, &v.email).await {
+            return Err(owner_only());
+        }
+        only = Some(records::ORDER_RETURNED);
     }
     if !sub_id.is_empty() {
         let linked = client
@@ -716,7 +726,132 @@ async fn may_record(
         }
     }
     let name = deal.properties.get("dealname").cloned().flatten();
-    Ok(name.unwrap_or_default())
+    Ok(MayRecord {
+        deal_name: name.unwrap_or_default(),
+        only,
+    })
+}
+
+fn deal_unreadable(e: &HubSpotError) -> Response {
+    tracing::warn!(
+        error_kind = e.error_kind(),
+        "flow: 記録の前の確認で HubSpot を読めませんでした"
+    );
+    err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "hubspot_unavailable",
+        "HubSpot で取引を確かめられませんでした。何も変わっていません。少し待ってからやり直してください",
+    )
+}
+
+/// 入金の印を入れてよいか。行は取引に付かないので、入金の確かめの行 ([`PAYMENT_ROW`]) の担当と管理者だけ
+/// (取引の担当 (営業) は入れられない。D179・D185)。取引は計上のパイプラインのものだけ
+#[allow(clippy::result_large_err)]
+async fn may_mark_payment(
+    state: &Arc<AppState>,
+    ctx: &Ctx,
+    v: &Viewer,
+    deal_ids: &[String],
+) -> Result<(), Response> {
+    let mut allowed = v.admin;
+    for t in &ctx.flow.snapshot().tasks {
+        if !allowed && t.junction == PAYMENT_ROW {
+            allowed = access::is_owner(state, &ctx.flow, t, v).await;
+        }
+    }
+    if !allowed {
+        return Err(owner_only());
+    }
+    let Some(client) = state.crm_hubspot() else {
+        return Err(deal_unreadable(&HubSpotError::NotConfigured));
+    };
+    let found = client.batch_read("deals", deal_ids, &["pipeline"]).await;
+    let found = found.map_err(|e| deal_unreadable(&e))?;
+    let booked: std::collections::HashSet<&str> = (found.iter())
+        .filter(|d| {
+            let pipeline = d.properties.get("pipeline").and_then(Option::as_deref);
+            pipeline == Some(crate::flow::order::source::PIPELINE)
+        })
+        .map(|d| d.id.as_str())
+        .collect();
+    if deal_ids.iter().all(|id| booked.contains(id.as_str())) {
+        return Ok(());
+    }
+    Err(err(
+        StatusCode::BAD_REQUEST,
+        "invalid",
+        "計上の取引ではないものがあるので、入金の印を入れられません。何も変わっていません",
+    ))
+}
+
+/// 1 回にまとめて入れられる入金の印の数 (仮)
+const MAX_MARKS: usize = 200;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaymentMarksBody {
+    marks: Vec<records::PaymentMark>,
+}
+
+/// 入金の印をまとめて入れる・取り消す (D188)。見ていた値と違う請求には書かず、番号を返す
+async fn put_payment_marks(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    request: axum::extract::Request,
+) -> Response {
+    if let Err(r) = csrf(&request) {
+        return r;
+    }
+    let v = match who(&session, &state, &ctx, false).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let PaymentMarksBody { marks } = match read_json(request).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let invalid = |m: &str| err(StatusCode::BAD_REQUEST, "invalid", m);
+    let ids: Vec<String> = marks.iter().map(|m| m.deal_id.clone()).collect();
+    let unique: std::collections::HashSet<&String> = ids.iter().collect();
+    if ids.is_empty() || ids.len() > MAX_MARKS || unique.len() != ids.len() {
+        return invalid(&format!(
+            "まとめて入れられるのは、別々の請求 {MAX_MARKS} 件までです。何も変わっていません"
+        ));
+    }
+    for m in &marks {
+        if let Err(SaveError::Invalid(m)) =
+            records::validate(&m.deal_id, records::PAYMENT_CHECK, "", &m.value)
+        {
+            return invalid(&m);
+        }
+    }
+    let unavailable = || {
+        err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "save_failed",
+            "印を残せたか確かめられませんでした。一覧を開き直して、今の印を確かめてください",
+        )
+    };
+    if let Err(r) = may_mark_payment(&state, &ctx, &v, &ids).await {
+        return r;
+    }
+    let Some(audit) = state.audit.clone() else {
+        return unavailable();
+    };
+    let who = records::Who::of(&session, &v.email).await;
+    let saved = match records::save_payment_marks(&audit, marks, &who).await {
+        Ok(s) => s,
+        Err(SaveError::Invalid(m)) => return invalid(&m),
+        Err(_) => return unavailable(),
+    };
+    let tasks = ctx.flow.snapshot().tasks;
+    let touched = (tasks.iter())
+        .filter(|t| t.junction == PAYMENT_ROW || saved.contains(&t.object_id))
+        .map(|t| &t.key);
+    ctx.drafts.forget(touched).await;
+    let changed = ids.into_iter().filter(|id| !saved.contains(id)).collect();
+    ok(super::FlowPaymentMarksSaved { saved, changed })
 }
 
 async fn get_records(
@@ -736,8 +871,8 @@ async fn get_records(
             "取引の番号が正しくありません",
         );
     }
-    let name = match may_record(&state, &ctx, &v, &deal_id, "").await {
-        Ok(n) => n,
+    let may = match may_record(&state, &ctx, &v, &deal_id, "").await {
+        Ok(m) => m,
         Err(r) => return r,
     };
     let body = match state.audit.as_ref() {
@@ -746,15 +881,19 @@ async fn get_records(
                 a,
                 state.crm_hubspot().as_deref(),
                 &deal_id,
-                name,
+                may.deal_name,
                 Utc::now(),
+                |r| ctx.flow.is_previous_contract(r),
             )
             .await
         }
         None => Err("audit".into()),
     };
     match body {
-        Ok(b) => ok(b),
+        Ok(b) => ok(match may.only {
+            Some(kind) => b.only(kind),
+            None => b,
+        }),
         Err(_) => err(
             StatusCode::SERVICE_UNAVAILABLE,
             "records_unavailable",
@@ -837,11 +976,27 @@ async fn put_record(
     {
         return err(StatusCode::BAD_REQUEST, "invalid", &m);
     }
-    if let Err(r) = may_record(&state, &ctx, &v, &deal_id, &body.sub_id).await {
+    let allowed = if kind == records::PAYMENT_CHECK {
+        may_mark_payment(&state, &ctx, &v, std::slice::from_ref(&deal_id)).await
+    } else {
+        let r = may_record(&state, &ctx, &v, &deal_id, &body.sub_id).await;
+        r.and_then(|m| match m.only {
+            Some(k) if k != kind => Err(owner_only()),
+            _ => Ok(()),
+        })
+    };
+    if let Err(r) = allowed {
         return r;
     }
     let who = records::Who::of(&session, &v.email).await;
-    let saved = records::save(
+    // 前の契約で入れた記録は画面に出していないので、残っていても入れ直せるようにする
+    let previous = match records::of_deal(&audit, &deal_id).await {
+        Ok(own) => (own.into_iter())
+            .find(|r| r.kind == kind && r.sub_id == body.sub_id && ctx.flow.is_previous_contract(r))
+            .map(|r| r.at),
+        Err(_) => return unavailable(),
+    };
+    let saved = records::save_over(
         &audit,
         &deal_id,
         &kind,
@@ -849,6 +1004,7 @@ async fn put_record(
         &body.value,
         body.base.as_deref(),
         &who,
+        previous.as_deref(),
     )
     .await;
     match saved {
@@ -867,7 +1023,10 @@ async fn put_record(
                 .forget(
                     tasks
                         .iter()
-                        .filter(|t| t.object_id == deal_id)
+                        .filter(|t| {
+                            t.object_id == deal_id
+                                || kind == records::PAYMENT_CHECK && t.junction == PAYMENT_ROW
+                        })
                         .map(|t| &t.key),
                 )
                 .await;

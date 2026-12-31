@@ -251,6 +251,7 @@ impl Run {
         })
     }
     fn with_ctx<T>(&self, now: &str, f: impl FnOnce(&DetectCtx) -> T) -> T {
+        let marked = self.done.iter().map(|k| (k.clone(), at(now))).collect();
         let ctx = DetectCtx {
             now: at(now),
             cal: &self.cal,
@@ -260,7 +261,7 @@ impl Run {
             fallback_email: "fallback@example.com",
             portal_id: "1234",
             done: &self.done,
-            marked: &self.done,
+            marked: &marked,
             default_lookback_days: self.cfg.lookback_days,
             go_live: self.go_live,
         };

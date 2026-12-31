@@ -3,4 +3,4 @@
 /**
  * 入力の形。
  */
-export type FlowRecordInput = "date" | "date_time" | "approval";
+export type FlowRecordInput = "date" | "date_time" | "approval" | "payment";

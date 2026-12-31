@@ -457,6 +457,10 @@ pub struct FlowDraft {
     /// 宛先と件名 (表示とコピーだけ。HR_HR からは送らない)
     pub mail: Option<FlowMail>,
     pub fields: Vec<FlowDraftField>,
+    /// 請求ごとの入金の印 (入金の確かめの部品だけ。ほかは欄ごと省く)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub payments: Option<Vec<FlowPaymentRow>>,
     /// 根拠
     pub sources: Vec<FlowDraftSource>,
     /// 担当でない人に見せていない根拠の数 (共通の口が入れる。部品は 0 のままでよい)
@@ -491,6 +495,40 @@ pub struct FlowDraftField {
     pub proposed: Option<String>,
     /// どこから取った値か (人に見せる文)
     pub source: String,
+}
+
+/// `PUT /api/flow/payment-marks` の応答。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct FlowPaymentMarksSaved {
+    /// 印が入った取引
+    pub saved: Vec<String>,
+    /// ほかの人が先に変えていたので、変えなかった取引
+    pub changed: Vec<String>,
+}
+
+/// 請求 1 つ (計上の取引 1 件) と、経理が入れた入金の印。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct FlowPaymentRow {
+    pub deal_id: String,
+    pub company: String,
+    pub plan: String,
+    /// 売上額 (表示の形。読めなければ null)
+    pub amount: Option<String>,
+    /// 計上した日 (YYYY-MM-DD)
+    pub booked_on: Option<String>,
+    /// 支払期日 (YYYY-MM-DD)。仮: 計上した月の翌月末
+    pub due_on: Option<String>,
+    /// 期日を過ぎている
+    pub overdue: bool,
+    /// 印 (`paid` 確かめた / `not_paid` まだ入っていない。無ければ空)
+    pub mark: String,
+    pub mark_by: String,
+    pub mark_at: String,
+    /// 経理のシートの照らしの結果 (人に見せる文)。シートを読めなければ null
+    pub sheet: Option<String>,
+    /// シートの照らしと印が食い違っている
+    pub conflict: bool,
+    pub hubspot_url: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]

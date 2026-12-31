@@ -170,7 +170,7 @@ pub async fn read(
         fallback_email: "",
         portal_id,
         done: &HashSet::new(),
-        marked: &HashSet::new(),
+        marked: &Default::default(),
         default_lookback_days: cfg.lookback_days,
         go_live: cfg.go_live_date,
     };

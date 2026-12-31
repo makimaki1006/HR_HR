@@ -4,8 +4,8 @@
 //! |---|---|---|
 //! | J22b 掲載中 0 件・J22c 7 日応募なし | 案件管理の手元の控え (`tools::flow_feed`) | 周回ごと (HubSpot は読まない) |
 //! | J22d 定期 MTG の 2 営業日前 | MTG の前の知らせと同じ予定 (`tools::mtg_reminder`) | 営業日の朝 1 回 |
-//! | J13 申込書が返ってきた | CloudSign の締結済みの書類 (中身も読む) と、A ヨミの取引 | 営業日の朝 1 回 |
-//! | J16e 入金の期日を過ぎた | 経理の入金のシート (4-4 と同じ照らし) | 営業日の朝 1 回 |
+//! | J13 申込書が返ってきた | CloudSign の締結済みの書類 (中身も読む) と、A ヨミの取引。人の印の分は `hand` | 営業日の朝 1 回 |
+//! | J16e 入金の期日を過ぎた | 経理の入金のシート (4-4 と同じ照らし)。人の印の分は `hand` | 営業日の朝 1 回 |
 //! | J03c 二重に配られた会社 | HubSpot の担当が付いた取引と、その会社の取引 | 営業日の朝 1 回 |
 //!
 //! - 朝 1 回のものは周回と別のタスクで計算し、周回を待たせない。結果はプロセス内に持ち、周回ごとに渡し直す
@@ -693,12 +693,6 @@ async fn twins(hs: &HubSpotClient, hits: &[OrderHit<'_>]) -> Result<BTreeSet<Str
 // J16e: 入金の期日を過ぎた
 // ---------------------------------------------------------------------------
 
-/// J16e の CS の担当を入れる項目 (業務管理部の行では空にし、役割に出す)
-const CS_OWNER: &str = "cs_owner";
-/// 業務管理部が連絡する日 (確かめた日)。動かし始める日より前の期日でも、業務管理部の行は畳まない (D126)。
-/// CS の行には入れない (畳む)
-const CHASE_ON: &str = "chase_on";
-
 /// 期日を過ぎて、D68・D93 の条件がそろった請求 (催促の案を出せるもの) だけ。取引ごとに業務管理部と CS の 2 つ
 async fn overdue(state: &Arc<AppState>) -> Fed {
     let hs = hubspot(state)?;
@@ -773,38 +767,11 @@ fn overdue_records(
     let mut records = Vec::new();
     let mut no_cs = 0;
     for n in &due.ready {
-        let on = n.due_on;
-        let mut add = |suffix: &str, title: String, more: (&str, String)| {
-            let mut r = record(
-                &n.deal_id,
-                title,
-                ("", ""),
-                &[
-                    (
-                        RecordSource::OverduePayments.start_property(),
-                        on.to_string(),
-                    ),
-                    more,
-                ],
-            );
-            r.key_suffix = suffix.into();
-            records.push(r);
-        };
-        // 額は題に入れない (CS の行にも出るため)
-        let head = format!("{}（入金の期日 {}）", n.company, on.format("%m/%d"));
-        add(
-            ":to:ops",
-            format!("{head} 入金の確かめと連絡"),
-            (CHASE_ON, today.to_string()),
-        );
-        match consultants.get(&n.deal_id) {
-            Some(cs) => add(
-                ":to:cs",
-                format!("{head} CS への知らせ"),
-                (CS_OWNER, cs.clone()),
-            ),
-            None => no_cs += 1,
-        }
+        let cs = consultants.get(&n.deal_id).map(String::as_str);
+        no_cs += usize::from(cs.is_none());
+        records.extend(super::hand::overdue_rows(
+            &n.deal_id, &n.company, n.due_on, today, cs,
+        ));
     }
     let mut notes = due.warnings.clone();
     if due.held > 0 {

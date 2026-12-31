@@ -82,6 +82,20 @@ pub fn billing(ctx: &DraftCtx) -> BillingSettings {
     }
 }
 
+/// 今の請求の設定 (下書きの外から使う)。読めなければ既定
+pub async fn billing_now(audit: Option<&crate::audit::AuditDb>) -> BillingSettings {
+    let stored = match audit {
+        Some(a) => (crate::flow::drafts::settings::load(a).await).unwrap_or_default(),
+        None => Default::default(),
+    };
+    let now =
+        |spec: &SettingSpec| crate::flow::drafts::settings::effective(spec, stored.get(spec.key));
+    BillingSettings {
+        money: serde_json::from_value(now(&MONEY)).unwrap_or_default(),
+        ..serde_json::from_value(now(&BILLING)).unwrap_or_default()
+    }
+}
+
 /// 1 次チェックの設定。税率は [`MONEY`] の既定の税区分に合わせる (請求書・会計ソフトと食い違わないように)
 pub fn first_check(ctx: &DraftCtx) -> FirstCheckConfig {
     with_rate(read(ctx, &FIRST_CHECK), &read(ctx, &MONEY))

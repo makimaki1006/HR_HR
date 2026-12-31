@@ -209,7 +209,7 @@ async fn rows_of(
         fallback_email: "",
         portal_id: &crate::hubspot::deep_link::hubspot_portal_id(),
         done: &HashSet::new(),
-        marked: &HashSet::new(),
+        marked: &Default::default(),
         default_lookback_days: cfg.lookback_days,
         go_live: cfg.go_live_date,
     };

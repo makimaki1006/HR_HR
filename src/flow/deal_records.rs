@@ -42,6 +42,26 @@ pub struct FlowDealRecords {
     pub problems: Vec<String>,
 }
 
+impl FlowDealRecords {
+    /// 1 つの種類だけにする (担当ではないが、その記録だけは入れられる人に見せる分)
+    pub fn only(self, kind: &str) -> Self {
+        let keep = |k: &str| k == kind;
+        Self {
+            deal_id: self.deal_id,
+            deal_name: self.deal_name,
+            hubspot_url: self.hubspot_url,
+            kinds: self.kinds.into_iter().filter(|k| keep(&k.kind)).collect(),
+            records: (self.records.into_iter())
+                .filter(|r| keep(&r.kind))
+                .collect(),
+            history: (self.history.into_iter())
+                .filter(|c| keep(&c.kind))
+                .collect(),
+            ..Default::default()
+        }
+    }
+}
+
 /// 記録の種類 1 つ。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FlowRecordKind {
@@ -60,6 +80,8 @@ pub enum FlowRecordInput {
     DateTime,
     /// 承認した人・日・理由
     Approval,
+    /// 入金を確かめたか (計上の取引だけ。入れるのは入金の確かめの行から)
+    Payment,
 }
 
 /// 直した跡 1 つ。
@@ -95,6 +117,8 @@ fn view_of(k: &records::RecordKind) -> FlowRecordKind {
         records::FIRST_MTG_DATE => ("初回 MTG の予定日", FlowRecordInput::Date),
         records::MEETING_CONFIRMED => ("前日の確認をした商談の日", FlowRecordInput::Date),
         records::ORDER_SENT => ("申込書を送った日", FlowRecordInput::Date),
+        records::ORDER_RETURNED => ("申込書が返った日", FlowRecordInput::Date),
+        records::PAYMENT_CHECK => ("入金の印", FlowRecordInput::Payment),
         records::PREPUBLISH_OK => ("掲載前の確認をした日", FlowRecordInput::Date),
         CANCEL_APPROVAL => ("キャンセルの承認", FlowRecordInput::Approval),
         other => (other, FlowRecordInput::Date),
@@ -212,6 +236,7 @@ pub async fn load(
     deal_id: &str,
     deal_name: String,
     now: DateTime<Utc>,
+    previous: impl Fn(&FlowRecordValue) -> bool,
 ) -> Result<FlowDealRecords, String> {
     let (values, made) = tokio::join!(
         records::of_deal(audit, deal_id),
@@ -226,7 +251,10 @@ pub async fn load(
     };
     let mut problems = Vec::new();
     let at = find(FIRST_MTG_AT);
-    if let (Some(at), Some(day)) = (at, find(records::FIRST_MTG_DATE)) {
+    // 前の契約で入れた予定日とは比べない (言われたとおり直すと、今の契約の案内を送った印になる。D171)
+    let old = |kind: &str| values.iter().any(|r| r.kind == kind && previous(r));
+    let same_contract = !old(FIRST_MTG_AT) && !old(records::FIRST_MTG_DATE);
+    if let (Some(at), Some(day), true) = (at, find(records::FIRST_MTG_DATE), same_contract) {
         if !at.starts_with(day) {
             problems.push("初回 MTG の日時と予定日の日が違います。どちらかを直してください".into());
         }

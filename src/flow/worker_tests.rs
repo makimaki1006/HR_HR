@@ -1557,6 +1557,30 @@ async fn hr_hrの中の計算から受け取る決まりは渡された記録で
         .any(|(_, _, b)| b.contains("unreported_since")));
 }
 
+/// D182: 申込書の計算ができないこと・計算の注意は、商談の担当に出す「成約へ移す」の名前でも出す
+#[tokio::test]
+async fn 申込書の計算の注意は成約へ移すの担当にも見える() {
+    use super::rules::RecordSource::OrderReturned;
+    let (client, _st) = start_fake(Fake::default()).await;
+    let flow = flow_with_config().await;
+    let told = |label: &str, why: &str| {
+        (flow.response(at(NOW), |_| true).problems.iter())
+            .any(|p| p.starts_with(&format!("「{label}」")) && p.contains(why))
+    };
+    for (fed, why) in [
+        (Err("読めません".to_string()), "読めません"),
+        (
+            Ok((vec![], vec!["一部だけです".to_string()])),
+            "一部だけです",
+        ),
+    ] {
+        flow.feed(OrderReturned, fed);
+        flow.run_cycle(&client, None, at(NOW), "1234").await;
+        assert!(told("申込書が返ってきた", why), "{why}");
+        assert!(told("成約へ移す", why), "{why}");
+    }
+}
+
 #[tokio::test]
 async fn 担当ごとの件数は周回のあとに全員をまとめて数え_次の周回で出す() {
     let owner_deal = json!({"id": "70", "properties": {
@@ -2176,7 +2200,9 @@ async fn 注意書きは本人の仕事の種類の分だけ返す() {
     assert!(mine.contains(cs) && !mine.contains(head), "{mine}");
 
     // コンサルの行を持つ人
-    flow.set_tasks_for_test(vec![count_row("J22:9:1", "J22", TESTER)]);
+    let mut row = count_row("J22:9:1", "J22", TESTER);
+    row.can_mark_done = true;
+    flow.set_tasks_for_test(vec![row]);
     let mine = problems(TESTER).await;
     assert!(mine.contains(cs), "{mine}");
     assert!(!mine.contains(sales) && !mine.contains(head), "{mine}");

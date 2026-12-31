@@ -248,7 +248,7 @@ fn assemble(input: &Input) -> Vec<FlowDraft> {
     ));
     steps.push("3. 書類の状態を見ます。".to_string());
     steps.push("・相手がまだ確認していない: 上の文で顧客に確かめます（送るのは人）".to_string());
-    steps.push("・締結している: 業務管理部に、返った申込書の確かめを頼みます".to_string());
+    steps.push("・締結している: 下の「申込書が返った日」を入れます。業務管理部に、返った申込書の確かめの行が出ます".to_string());
     steps.push("・取り消し・差し戻し・見つからない: 申込書を送り直し、申込書の準備の画面で送った日を入れ直します".to_string());
     let check = FlowDraft {
         id: "cloudsign".into(),

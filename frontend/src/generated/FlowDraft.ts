@@ -6,6 +6,7 @@ import type { FlowDraftFile } from "./FlowDraftFile";
 import type { FlowDraftKind } from "./FlowDraftKind";
 import type { FlowDraftSource } from "./FlowDraftSource";
 import type { FlowMail } from "./FlowMail";
+import type { FlowPaymentRow } from "./FlowPaymentRow";
 import type { FlowSwitch } from "./FlowSwitch";
 import type { WouldSend } from "./WouldSend";
 import type { WouldWrite } from "./WouldWrite";
@@ -30,6 +31,10 @@ body_text: string | null,
  * 宛先と件名 (表示とコピーだけ。HR_HR からは送らない)
  */
 mail: FlowMail | null, fields: Array<FlowDraftField>, 
+/**
+ * 請求ごとの入金の印 (入金の確かめの部品だけ。ほかは欄ごと省く)
+ */
+payments?: Array<FlowPaymentRow>, 
 /**
  * 根拠
  */

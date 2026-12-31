@@ -679,6 +679,8 @@ struct Chain {
     watch_calendar: bool,
     /// HR_HR の中の計算から受け取る記録 (計算そのものは部品の試験で見る)
     fed: HashMap<RecordSource, Vec<FlowRecord>>,
+    /// CloudSign の鍵・経理の入金のシートがあるか。無ければ、本番と同じく「読めない」を渡す
+    key: bool,
     seen: BTreeSet<String>,
     /// 部品 → 中身のある下書きができたか (できなければ、最後に出した理由)
     made: BTreeMap<&'static str, Result<(), String>>,
@@ -719,6 +721,7 @@ impl Chain {
                 .collect(),
             watch_calendar: false,
             fed: HashMap::new(),
+            key: false,
             seen: BTreeSet::new(),
             made: BTreeMap::new(),
             errors: vec![],
@@ -790,6 +793,23 @@ impl Chain {
             .unwrap_or_else(|_| panic!("{kind} を残せない"));
     }
 
+    /// 記録を、話の中の時刻で入れる ([`records::save`] は実際の今日より先の日を断り、入れた時刻も実際の今になるため)。
+    /// 空の値なら取り消し
+    async fn record_at(&self, deal: &str, kind: &str, value: &str, now: &str) {
+        let k = records::kind(kind).unwrap_or_else(|| panic!("{kind} という記録は無い"));
+        let row: [String; 4] = [deal.into(), k.kind.into(), value.into(), utc(now)];
+        crate::crm::talk_review::store::blocking(&self.audit, move |t| {
+            t.execute(
+                "INSERT INTO flow_records (deal_id, kind, sub_id, value, by_email, at) \
+                 VALUES (?1, ?2, '', ?3, 'ops@example.com', ?4) \
+                 ON CONFLICT(deal_id, kind, sub_id) DO UPDATE SET value = excluded.value, at = excluded.at",
+                &[&row[0], &row[1], &row[2], &row[3]],
+            )
+        })
+        .await
+        .expect("記録を入れる");
+    }
+
     /// 中の計算から受け取る記録を足す
     fn feed(&mut self, source: RecordSource, start: &str, mut rec: FlowRecord) {
         rec.props
@@ -826,7 +846,13 @@ impl Chain {
         for i in 0..=1 {
             for source in table().rules.iter().filter_map(|r| r.source) {
                 let records = self.fed.get(&source).cloned().unwrap_or_default();
-                self.flow.feed(source, Ok((records, vec![])));
+                let read = self.key || !super::hand::takes_marks(Some(source));
+                let fed = if read {
+                    Ok((records, vec![]))
+                } else {
+                    Err("鍵がありません".into())
+                };
+                self.flow.feed(source, fed);
             }
             let t = now + chrono::Duration::minutes(15 * i);
             self.flow
@@ -836,7 +862,15 @@ impl Chain {
         }
         let r = self.flow.response(now, |_| true);
         let place = format!("[{}] {what} ({})", self.name, now.format("%Y-%m-%d"));
-        for p in &r.problems {
+        // 鍵・シートが無いことは、人の印の分だけを出していると書く
+        let no_key = |p: &&String| {
+            let notes = [
+                "鍵がありません（人が印を入れた分だけを出しています）",
+                "鍵がありません（新しく返ってきた申込書の分は、まだ出ていないことがあります）",
+            ];
+            !self.key && notes.iter().any(|n| p.ends_with(n))
+        };
+        for p in r.problems.iter().filter(|p| !no_key(p)) {
             self.errors.push(format!("{place}: 読めなかった {p}"));
         }
         if r.unread_rules > 0 {
@@ -1233,36 +1267,24 @@ async fn won(c: &mut Chain) {
         &[("J10c", "fs1", "2027-05-06")],
     )
     .await;
-    let signed = |key_suffix: &str, props: &[(&str, &str)]| FlowRecord {
-        id: FS_DEAL.into(),
-        title: "架空商事".into(),
-        pipeline: SHO.into(),
-        stage: "52035891".into(),
-        key_suffix: key_suffix.into(),
-        props: (props.iter())
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect(),
-        ..Default::default()
-    };
-    let at = "2027-05-06T11:00:00+09:00";
-    let unsure = signed("", &[(crate::flow::detect::UNSURE, "yes")]);
-    c.feed(RecordSource::OrderReturned, at, unsure);
+    // CloudSign の鍵は無い。返った日を人が入れると、業務管理部へ渡る (D184)
+    let t = "2027-05-06T13:00";
+    c.record_at(FS_DEAL, "order_returned", "2027-05-06", t)
+        .await;
+    let j13 = ("J13", "ops", "2027-05-07");
+    c.step("申込書が返った日を入れた", t, &[j13]).await;
+    c.record_at(FS_DEAL, "order_returned", "", "2027-05-06T14:00")
+        .await;
     c.step(
-        "同じ会社の申込書が締結されたが、この商談のものか分からない",
-        "2027-05-06T13:00",
-        &[("J10c", "fs1", "2027-05-06"), ("J13", "ops", "2027-05-07")],
+        "間違いだったので取り消した",
+        "2027-05-06T14:00",
+        &[("J10c", "fs1", "2027-05-06")],
     )
     .await;
-    c.fed.clear();
-    // この商談の書類だと確かめられたら、返事を待つ行は消える (D127)
-    let sure = signed(":doc:abc123", &[]);
-    c.feed(RecordSource::OrderReturned, at, sure);
-    c.step(
-        "この商談の申込書が返ってきた",
-        "2027-05-06T15:00",
-        &[("J13", "ops", "2027-05-07")],
-    )
-    .await;
+    let t = "2027-05-06T15:00";
+    c.record_at(FS_DEAL, "order_returned", "2027-05-06", t)
+        .await;
+    c.step("入れ直した", t, &[j13]).await;
     c.done("J13");
     c.step(
         "業務管理部が申込書を確かめた (D170)",
@@ -1277,11 +1299,11 @@ async fn won(c: &mut Chain) {
     c.step(
         "確かめ直すために「済み」を戻した",
         "2027-05-06T17:30",
-        &[("J13", "ops", "2027-05-07")],
+        &[j13],
     )
     .await;
     c.done("J13");
-    // 申込書の計算は翌朝まで変わらないが、成約へ移せば「成約へ移す」はすぐ消える
+    // 成約へ移せば「成約へ移す」はすぐ消える
     let t = "2027-05-07T10:00";
     c.stage(FS_DEAL, t, SHO, "52017683");
     c.deal(
@@ -1316,7 +1338,56 @@ async fn won(c: &mut Chain) {
         ],
     )
     .await;
+}
+
+/// 分かれ道: CloudSign の鍵がある。読めた方を正にし、人が入れた日があっても同じ取引に 2 行出さない (D184)
+async fn cloudsign_key(c: &mut Chain) {
+    c.key = true;
+    let t = "2027-05-06T10:00";
+    let owner = ("hubspot_owner_id", "101");
+    c.deal(FS_DEAL, "2027-04-28T10:00", SHO, "52035891", &[owner]);
+    c.record(FS_DEAL, "order_sent", "", "2027-04-28").await;
+    let wait = ("J10c", "fs1", "2027-05-06");
+    c.step("送って 2 営業日", t, &[wait]).await;
+    let signed = |key_suffix: &str, props: &[(&str, &str)]| FlowRecord {
+        id: FS_DEAL.into(),
+        title: "架空商事".into(),
+        pipeline: SHO.into(),
+        stage: "52035891".into(),
+        key_suffix: key_suffix.into(),
+        props: ([("hubspot_owner_id", "101")].iter().chain(props))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        ..Default::default()
+    };
+    let at = "2027-05-06T11:00:00+09:00";
+    let j13 = ("J13", "ops", "2027-05-07");
+    let unsure = signed("", &[(crate::flow::detect::UNSURE, "yes")]);
+    c.feed(RecordSource::OrderReturned, at, unsure);
+    c.step(
+        "同じ会社の申込書が締結されたが、この商談のものか分からない",
+        "2027-05-06T13:00",
+        &[wait, j13],
+    )
+    .await;
+    // 人が「返った」と入れれば、返事を待つ行は消え、申込書の行は 1 つのまま
+    let t = "2027-05-06T14:00";
+    c.record_at(FS_DEAL, "order_returned", "2027-05-06", t)
+        .await;
+    c.step("返った日を入れた", t, &[j13]).await;
     c.fed.clear();
+    // この商談の書類だと確かめられたら、返事を待つ行は消える (D127)
+    c.feed(RecordSource::OrderReturned, at, signed(":doc:abc123", &[]));
+    c.step("この商談の申込書だと読めた", "2027-05-06T15:00", &[j13])
+        .await;
+    c.done("J13");
+    let next = ("J13c", "fs1", "2027-05-10");
+    c.step("業務管理部が確かめた", "2027-05-06T17:00", &[next])
+        .await;
+    // CloudSign を見る 14 日を過ぎても、確かめ直しにならない
+    c.fed.clear();
+    c.step("読む範囲から外れた", "2027-05-21T10:00", &[next])
+        .await;
 }
 
 /// 計上 → 引き継ぎ → 初回 MTG → 掲載前の確認 → 掲載 (6/1)
@@ -1445,6 +1516,21 @@ async fn applicant(c: &mut Chain) {
     .await;
     c.fed.clear();
     c.step("顧客に報告した", "2027-06-14T10:00", &[]).await;
+}
+
+/// 入金: 経理が請求ごとに印を付ける。期日 (6/30) を過ぎた「まだ」だけが業務管理部と CS に出る
+async fn payment(c: &mut Chain) {
+    c.record(KEI_DEAL, "payment_check", "", "not_paid").await;
+    c.step("まだ入金が無い (期日前)", "2027-06-29T10:00", &[])
+        .await;
+    c.step(
+        "期日を過ぎた",
+        "2027-07-01T10:00",
+        &[("J16e", "cs1", "2027-07-01"), ("J16e", "ops", "2027-07-01")],
+    )
+    .await;
+    c.record(KEI_DEAL, "payment_check", "", "paid").await;
+    c.step("入金を確かめた", "2027-07-02T10:00", &[]).await;
 }
 
 /// 定期 MTG → 90 日前 → 60 日前 → 解約 → 再契約の先
@@ -1833,36 +1919,80 @@ async fn late_first_mtg(c: &mut Chain) {
     .await;
 }
 
-/// 分かれ道: 入金が無い。期日を過ぎたら業務管理部と CS に 1 行ずつ (J16e)。その前は、暦の行 (J16b 会計ソフト・J16c 請求書・J16d 入金の確かめ) で全部まとめて見る
+/// 分かれ道: 入金が無い。シートが無くても、経理が「まだ入っていない」と入れ、期日 (仮: 翌月末) を過ぎたら
+/// 業務管理部と CS に 1 行ずつ (J16e、D185)。印の無い分は未入金と決めつけず、暦の行 (J16d) で経理が見る
 async fn unpaid(c: &mut Chain) {
     c.deal(
         KEI_DEAL,
         "2027-05-10T10:00",
         KEI,
         "900002",
-        &[("hubspot_owner_id", "101")],
+        &[("hubspot_owner_id", "101"), ("company_name", "架空商事")],
     );
-    c.step("MF計上済みから 2 か月", "2027-07-09T10:00", &[])
+    // CS は、同じ会社の続いている契約の担当
+    c.deal(
+        NOU_DEAL,
+        "2027-06-25T10:00",
+        NOU,
+        "121846961",
+        &[
+            ("consultant", "201"),
+            ("contract_start_date", "2027-05-17"),
+            ("contract_expiration_date", "2027-11-16"),
+        ],
+    );
+    c.step("期日を過ぎても、印が無い", "2027-07-01T10:00", &[])
         .await;
-    for (suffix, cs) in [(":to:ops", ""), (":to:cs", "201")] {
-        let rec = FlowRecord {
-            id: KEI_DEAL.into(),
-            title: "架空商事".into(),
-            key_suffix: suffix.into(),
-            props: [("cs_owner".to_string(), cs.to_string())].into(),
-            ..Default::default()
-        };
-        c.feed(RecordSource::OverduePayments, "2027-07-09", rec);
+    c.record(KEI_DEAL, "payment_check", "", "not_paid").await;
+    c.step("「まだ」と入れたが、期日の当日", "2027-06-30T10:00", &[])
+        .await;
+    let rows = [("J16e", "cs1", "2027-07-01"), ("J16e", "ops", "2027-07-01")];
+    c.step("期日の翌営業日", "2027-07-01T15:00", &rows).await;
+    let titles: Vec<String> = (c.flow.snapshot().tasks.into_iter())
+        .filter(|t| t.junction == "J16e")
+        .map(|t| t.title)
+        .collect();
+    if !titles.iter().all(|t| t.contains("期日は仮です")) {
+        c.errors
+            .push(format!("期日が仮だと書いていない {titles:?}"));
     }
-    c.step("入金の期日の当日", "2027-07-09T15:00", &[]).await;
-    c.step(
-        "入金の期日を過ぎた",
-        "2027-07-12T10:00",
-        &[("J16e", "cs1", "2027-07-12"), ("J16e", "ops", "2027-07-12")],
-    )
-    .await;
-    c.fed.clear();
-    c.step("入金された", "2027-07-13T10:00", &[]).await;
+    c.record(KEI_DEAL, "payment_check", "", "paid").await;
+    c.step("入金を確かめた", "2027-07-02T10:00", &[]).await;
+    c.record(KEI_DEAL, "payment_check", "", "not_paid").await;
+    c.step("印を直した", "2027-07-02T11:00", &rows).await;
+    c.record(KEI_DEAL, "payment_check", "", "").await;
+    c.step("印を取り消した", "2027-07-02T12:00", &[]).await;
+}
+
+/// 入金の一覧は、休みを直した後の期日が動かし始める日 (1/4) 以降になる 11 月の計上分から並ぶ。
+/// 10 月までの分は並べない (D188)
+#[tokio::test]
+async fn 入金の一覧は11月の計上分から並ぶ() {
+    let mut c = Chain::new("入金の一覧").await;
+    for (id, day) in [
+        ("3001", "2026-10-31T10:00"),
+        ("3002", "2026-11-01T10:00"),
+        ("3003", "2026-11-30T10:00"),
+        ("3004", "2026-12-25T10:00"),
+    ] {
+        c.deal(id, day, KEI, "900001", &[("company_name", "架空商事")]);
+    }
+    let mut ctx = DraftCtx::for_test(Some(c.client.clone()), Some(c.audit.clone()));
+    ctx.now = at("2027-01-05T10:00:00+09:00");
+    c.step("", "2027-01-05T10:00", &[]).await;
+    // 下書きは行の中身を使わないので、どの行でもよい
+    let task = c.flow.snapshot().tasks.remove(0);
+    let d = drafts::for_junction("J16d").next().unwrap();
+    let list = d
+        .build(&task, &ctx)
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.0));
+    let rows = list[0].payments.as_ref().unwrap();
+    let got: Vec<_> = (rows.iter())
+        .map(|r| (r.deal_id.as_str(), r.overdue))
+        .collect();
+    // 11 月分の期日 12/31 は休みで 1/4 と数え、1/5 に期日を過ぎる
+    assert_eq!(got, [("3002", true), ("3003", true), ("3004", false)]);
 }
 
 /// 分かれ道: 掲載したが応募が無い・掲載中の求人が 0 件になった
@@ -2043,6 +2173,8 @@ async fn one_deal(c: &mut Chain) {
     // 記録を入れて行を消し、解約の後に同じ取引で 2 回目の契約に進む (D171)
     c.done("J18");
     c.record(id, "order_sent", "", "2027-05-06").await;
+    c.record_at(id, "order_returned", "2027-05-06", "2027-05-06T15:00")
+        .await;
     c.record(id, "first_mtg_date", "", "2027-05-20").await;
     let t = "2027-05-14T10:00";
     c.step("案内を送り、初回 MTG の日を入れた", t, &[]).await;
@@ -2055,13 +2187,17 @@ async fn one_deal(c: &mut Chain) {
     c.set(id, t, &[("consultant", "")]);
     c.stage(id, t, SHO, "52035891");
     c.step(
-        "2 回目の契約で A ヨミになった。前の契約の「送った」は数えない",
+        "2 回目の契約で A ヨミになった。前の契約の「送った」「返った」は数えない",
         t,
         &[("J10", "ops", "2027-07-05")],
     )
     .await;
     c.record(id, "order_sent", "", "2027-07-01").await;
     c.step("2 回目の申込書を送った", "2027-07-01T15:00", &[])
+        .await;
+    let t = "2027-07-02T09:00";
+    c.record_at(id, "order_returned", "2027-07-02", t).await;
+    c.step("2 回目の申込書が返った", t, &[("J13", "ops", "2027-07-05")])
         .await;
     let t = "2027-07-02T10:00";
     let start = ("contract_start_date", "2027-07-05");
@@ -2117,6 +2253,18 @@ async fn next_contract(c: &mut Chain) {
     c.record(NEXT_DEAL, "order_sent", "", "2027-11-08").await;
     c.step("申込書を送った", "2027-11-09T10:00", &[decide])
         .await;
+    let t = "2027-11-09T15:00";
+    c.record_at(NEXT_DEAL, "order_returned", "2027-11-09", t)
+        .await;
+    c.step("申込書が返った", t, &[decide, ("J13", "ops", "2027-11-10")])
+        .await;
+    c.done("J13");
+    c.step(
+        "申込書を確かめた",
+        "2027-11-09T17:00",
+        &[decide, ("J13c", "cs1", "2027-11-11")],
+    )
+    .await;
     let t = "2027-11-10T10:00";
     c.deal(
         KEI_DEAL,
@@ -2137,9 +2285,212 @@ async fn next_contract(c: &mut Chain) {
         .await;
 }
 
+/// 申込書の行の続き (D182): ヨミの行き来・遅い確かめ・締結から日がたった後・同じ取引の 2 回目の契約
+async fn order_followup(c: &mut Chain) {
+    c.key = true;
+    let t = "2027-04-01T10:00";
+    let owner = [("hubspot_owner_id", "101")];
+    c.deal(FS_DEAL, t, SHO, "52035891", &owner);
+    c.record(FS_DEAL, "order_sent", "", "2027-04-01").await;
+    // B ヨミへ下がり、送ってから 14 日を過ぎて A ヨミに戻った。「申込書を作って送る」には戻らない
+    c.stage(FS_DEAL, "2027-04-12T10:00", SHO, "52035890");
+    let t = "2027-05-10T10:00";
+    c.stage(FS_DEAL, t, SHO, "52035891");
+    let wait = [("J10c", "fs1", "2027-04-05")];
+    c.step("A ヨミに戻った", t, &wait).await;
+    // 「済み」は押せない。前の版で付いた印があっても、返るまで出し続ける (D189)
+    let tasks = c.flow.snapshot().tasks;
+    let row = tasks.iter().find(|t| t.junction == "J10c").expect("J10c");
+    if row.can_mark_done {
+        c.errors.push("J10c の「済み」が押せる".into());
+    }
+    done_at(c, "J10c", "2027-05-10T10:30");
+    c.step("前に付いた済みの印がある", "2027-05-10T11:00", &wait)
+        .await;
+    let rec = FlowRecord {
+        id: FS_DEAL.into(),
+        title: "架空商事".into(),
+        pipeline: SHO.into(),
+        stage: "52035891".into(),
+        key_suffix: ":doc:abc123".into(),
+        ..Default::default()
+    };
+    c.feed(
+        RecordSource::OrderReturned,
+        "2027-05-12T11:00:00+09:00",
+        rec,
+    );
+    let t = "2027-05-20T10:00";
+    c.step("申込書が返ってきた", t, &[("J13", "ops", "2027-05-13")])
+        .await;
+    // 締結の 6 営業日後に済みにした。期限は済みにした日から数える
+    let tasks = c.flow.snapshot().tasks;
+    let row = tasks.iter().find(|t| t.junction == "J13").expect("J13");
+    c.flow
+        .mark_done_at(&row.key, at("2027-05-20T14:00:00+09:00"));
+    let wait = [("J13c", "fs1", "2027-05-24")];
+    c.step("遅れて確かめた", "2027-05-20T15:00", &wait).await;
+    // 締結から 14 日を過ぎ、朝の計算から消えた
+    c.fed.clear();
+    c.step("計算から消えた後", "2027-05-31T10:00", &wait).await;
+    // 成約になり、同じ取引で 2 回目の契約が始まった。前の「送った」と締結は使わない
+    c.stage(FS_DEAL, "2027-06-01T10:00", SHO, "52017683");
+    let t = "2027-07-01T10:00";
+    c.stage(FS_DEAL, t, SHO, "52035891");
+    // J14b は、この話で計上の取引を作っていないため
+    let want = [("J10", "ops", "2027-07-05"), ("J14b", "ops", "2027-06-02")];
+    c.step("2 回目の契約", t, &want).await;
+}
+
+/// A ヨミの取引で締結された申込書の記録
+fn signed_order(doc: Option<&str>) -> FlowRecord {
+    let unsure = (crate::flow::detect::UNSURE.to_string(), "yes".to_string());
+    FlowRecord {
+        id: FS_DEAL.into(),
+        title: "架空商事".into(),
+        pipeline: SHO.into(),
+        stage: "52035891".into(),
+        key_suffix: doc.map(|d| format!(":doc:{d}")).unwrap_or_default(),
+        props: doc.is_none().then_some(unsure).into_iter().collect(),
+        ..Default::default()
+    }
+}
+
+/// 出ている行を、決めた時刻に「済み」にして、その番号を返す
+fn done_at(c: &Chain, junction: &str, time: &str) -> String {
+    let tasks = c.flow.snapshot().tasks;
+    let row = (tasks.iter().find(|t| t.junction == junction))
+        .unwrap_or_else(|| panic!("{junction} が無い ({time})"));
+    c.flow
+        .mark_done_at(&row.key, at(&format!("{time}:00+09:00")));
+    row.key.clone()
+}
+
+/// CloudSign の鍵が無く、人が「返った日」を入れて済みにした後、間違えて成約へ移して戻した。
+/// 前の返った日は使わず「申込書を作って送る」から出る。その日のうちに同じ日付で入れ直しても、行が消えない (D184)
+async fn wrong_close_by_hand(c: &mut Chain) {
+    let owner = [("hubspot_owner_id", "101")];
+    let day = "2027-05-13";
+    c.deal(FS_DEAL, "2027-05-06T10:00", SHO, "52035891", &owner);
+    c.record_at(FS_DEAL, "order_sent", "2027-05-06", "2027-05-06T11:00")
+        .await;
+    c.record_at(FS_DEAL, "order_returned", day, "2027-05-13T10:00")
+        .await;
+    let j13 = [("J13", "ops", "2027-05-14")];
+    c.step("返った日を入れた", "2027-05-13T10:00", &j13).await;
+    done_at(c, "J13", "2027-05-13T11:00");
+    let j13c = [("J13c", "fs1", "2027-05-17")];
+    c.step("確かめた", "2027-05-13T12:00", &j13c).await;
+    // 済みにした後で返った日を取り消せば、「成約へ移す」も消える
+    c.record_at(FS_DEAL, "order_returned", "", "2027-05-13T12:10")
+        .await;
+    let wait = [("J10c", "fs1", "2027-05-10")];
+    c.step("返った日を取り消した", "2027-05-13T12:10", &wait)
+        .await;
+    c.record_at(FS_DEAL, "order_returned", day, "2027-05-13T12:20")
+        .await;
+    c.step("取り消しは間違いだった", "2027-05-13T12:20", &j13c)
+        .await;
+    c.stage(FS_DEAL, "2027-05-13T13:00", SHO, "52017683");
+    c.stage(FS_DEAL, "2027-05-13T14:00", SHO, "52035891");
+    let j10 = [("J10", "ops", "2027-05-17")];
+    c.step("成約から戻した", "2027-05-13T15:00", &j10).await;
+    // 同じ日付で入れ直す。前に済みにした行と同じものにならない
+    c.record_at(FS_DEAL, "order_returned", day, "2027-05-13T16:00")
+        .await;
+    c.step("返った日を入れ直した", "2027-05-13T16:00", &j13)
+        .await;
+    done_at(c, "J13", "2027-05-13T17:00");
+    c.step("もう一度確かめた", "2027-05-13T17:30", &j13c).await;
+    // 鍵が入って同じ申込書を読めるようになっても、確かめ直しにならない
+    c.key = true;
+    let signed = "2027-05-13T16:30:00+09:00";
+    c.feed(
+        RecordSource::OrderReturned,
+        signed,
+        signed_order(Some("abc123")),
+    );
+    c.step("CloudSign でも読めた", "2027-05-13T18:00", &j13c)
+        .await;
+    // J14b は、この話で計上の取引を作っていないため
+    let rows = [("J13c", "fs1", "2027-05-17"), ("J14b", "ops", "2027-05-14")];
+    c.step("14 日を過ぎても残る", "2027-05-31T10:00", &rows)
+        .await;
+}
+
+/// 間違えて成約へ移し、A ヨミへ戻した (D182)。前の締結は使わず、すぐ「申込書を作って送る」から出る
+async fn wrong_close(c: &mut Chain) {
+    c.key = true;
+    let owner = [("hubspot_owner_id", "101")];
+    c.deal(FS_DEAL, "2027-05-06T10:00", SHO, "52035891", &owner);
+    c.record(FS_DEAL, "order_sent", "", "2027-05-06").await;
+    let signed = "2027-05-12T11:00:00+09:00";
+    c.feed(
+        RecordSource::OrderReturned,
+        signed,
+        signed_order(Some("abc123")),
+    );
+    let row = [("J13", "ops", "2027-05-13")];
+    c.step("申込書が返ってきた", "2027-05-13T10:00", &row).await;
+    done_at(c, "J13", "2027-05-13T11:00");
+    let row = [("J13c", "fs1", "2027-05-17")];
+    c.step("確かめた", "2027-05-13T12:00", &row).await;
+    c.stage(FS_DEAL, "2027-05-13T13:00", SHO, "52017683");
+    c.stage(FS_DEAL, "2027-05-13T14:00", SHO, "52035891");
+    // 計算にはまだ前の締結が残っている
+    let row = [("J10", "ops", "2027-05-17")];
+    c.step("成約から戻した", "2027-05-13T15:00", &row).await;
+    // 送った日を入れ直せば、返事を待つ行に移る。J14b は、この話で計上の取引を作っていないため
+    c.record(FS_DEAL, "order_sent", "", "2027-05-14").await;
+    let rows = [("J10c", "fs1", "2027-05-18"), ("J14b", "ops", "2027-05-14")];
+    c.step("送った日を入れ直した", "2027-05-18T10:00", &rows)
+        .await;
+}
+
+/// 違う申込書で「成約へ移す」を済みにした後に、本物の申込書が返る (D182)
+async fn second_order(c: &mut Chain) {
+    c.key = true;
+    let owner = [("hubspot_owner_id", "101")];
+    c.deal(FS_DEAL, "2027-05-06T10:00", SHO, "52035891", &owner);
+    c.record(FS_DEAL, "order_sent", "", "2027-05-06").await;
+    let signed = "2027-05-12T11:00:00+09:00";
+    c.feed(RecordSource::OrderReturned, signed, signed_order(None));
+    let wait = ("J10c", "fs1", "2027-05-10");
+    let rows = [wait, ("J13", "ops", "2027-05-13")];
+    c.step("この商談のものか分からない", "2027-05-13T10:00", &rows)
+        .await;
+    done_at(c, "J13", "2027-05-13T11:00");
+    let rows = [wait, ("J13c", "fs1", "2027-05-17")];
+    c.step("確かめた", "2027-05-13T12:00", &rows).await;
+    done_at(c, "J13c", "2027-05-13T13:00");
+    c.step("違う契約のものだった", "2027-05-13T14:00", &[wait])
+        .await;
+    // 本物が返った
+    c.fed.clear();
+    let signed = "2027-05-18T11:00:00+09:00";
+    c.feed(
+        RecordSource::OrderReturned,
+        signed,
+        signed_order(Some("def456")),
+    );
+    let row = [("J13", "ops", "2027-05-19")];
+    c.step("本物が返ってきた", "2027-05-19T10:00", &row).await;
+    let first = done_at(c, "J13", "2027-05-19T11:00");
+    let row = [("J13c", "fs1", "2027-05-21")];
+    c.step("本物を確かめた", "2027-05-19T12:00", &row).await;
+    // 同じ申込書で J13 を戻して押し直しても、済みにした「成約へ移す」は出直さない
+    done_at(c, "J13c", "2027-05-19T13:00");
+    c.flow.unmark_done_local(&first);
+    let row = [("J13", "ops", "2027-05-19")];
+    c.step("済みを戻した", "2027-05-19T14:00", &row).await;
+    done_at(c, "J13", "2027-05-19T15:00");
+    c.step("押し直した", "2027-05-19T16:00", &[]).await;
+}
+
 /// 動かし始める日 (2027-01-04) をまたぐ取引。12/29〜1/3 は休み。
 /// 始まりも期限も前のものだけを畳み (D108)、商談がこれからのアポは畳まない (D116)
 async fn go_live(c: &mut Chain) {
+    c.key = true;
     let owner = ("hubspot_owner_id", "101");
     c.deal(KEI_DEAL, "2026-12-15T10:00", KEI, "53282375", &[owner]);
     c.deal("1013", "2026-12-28T10:00", KEI, "53282375", &[owner]);
@@ -2277,6 +2628,7 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
         won(&mut c).await;
         to_listing(&mut c).await;
         applicant(&mut c).await;
+        payment(&mut c).await;
         renewal(&mut c).await;
         c
     };
@@ -2289,7 +2641,7 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
             }
         };
     }
-    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q) = futures::join!(
+    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v) = futures::join!(
         main(true),
         main(false),
         branch!("未実施", not_held),
@@ -2307,8 +2659,15 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
         branch!("暦", calendar_rows),
         branch!("同じ取引が動く", one_deal),
         branch!("続きの契約", next_contract),
+        branch!("申込書の続き", order_followup),
+        branch!("成約から戻す", wrong_close),
+        branch!("申込書が 2 通", second_order),
+        branch!("CloudSign の鍵がある", cloudsign_key),
+        branch!("返った日を入れて成約から戻す", wrong_close_by_hand),
     );
-    for c in [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q] {
+    for c in [
+        a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v,
+    ] {
         c.end(&mut seen, &mut made, &mut errors);
     }
 

@@ -6,7 +6,7 @@ import type { FlowDraftGroup } from '../../../generated/FlowDraftGroup';
 import type { FlowDraftResponse } from '../../../generated/FlowDraftResponse';
 import type { FlowRecordValue } from '../../../generated/FlowRecordValue';
 import type { FlowTask } from '../../../generated/FlowTask';
-import OrderSent from './OrderSent';
+import OrderSent, { OrderReturned } from './OrderSent';
 
 const task: FlowTask = {
   key: 'J10:9001:2026-12-14', junction: 'J10', junction_label: '申込書を作って送る', step_from: 'A ヨミになった',
@@ -63,4 +63,18 @@ it('いまの記録を人と時刻つきで出し、取り消せる', async () =
 it('担当でない人には記録の欄を出さない', () => {
   render(<OrderSent task={task} group={group} response={response([record], false)} busy={false} act={act()} settle={settle()} saveRecord={saveRecord()} />);
   expect(screen.queryByLabelText('送った日')).toBeNull();
+});
+
+it('返った日を入れて取り消せる。申込書が返ってきた行には、返った日の欄だけを出す', async () => {
+  const save = saveRecord().mockResolvedValue(true);
+  const props = { task, group, busy: false, act: act(), settle: settle(), saveRecord: save };
+  const { unmount } = render(<OrderSent {...props} response={response([record])} />);
+  fireEvent.change(screen.getByLabelText('返った日'), { target: { value: '2026-12-14' } });
+  fireEvent.click(screen.getByRole('button', { name: '返った日を記録する' }));
+  await waitFor(() => { expect(save).toHaveBeenCalledWith('order_returned', '2026-12-14'); });
+  unmount();
+  render(<OrderReturned {...props} response={response([record, { ...record, kind: 'order_returned' }])} />);
+  expect(screen.queryByLabelText('送った日')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '返った日の記録を取り消す' }));
+  await waitFor(() => { expect(save).toHaveBeenCalledWith('order_returned', ''); });
 });

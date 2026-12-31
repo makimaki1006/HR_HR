@@ -107,6 +107,7 @@ struct Hs {
     memo: Option<String>,
     /// 商談の日時 (会議の下書きの名前に入る)
     meeting: Option<String>,
+    pipeline: Option<String>,
     reads: usize,
 }
 
@@ -132,13 +133,22 @@ async fn hs_get(State(hs): State<Arc<Mutex<Hs>>>, req: Request<Body>) -> Respons
         ]}]}))
         .into_response();
     }
+    if path.ends_with("/objects/deals/batch/read") {
+        let pipeline = hs.lock().unwrap().pipeline.clone();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(req.into_body(), 1 << 20).await.unwrap()).unwrap();
+        let rows: Vec<Value> = (body["inputs"].as_array().unwrap().iter())
+            .map(|i| json!({"id": i["id"], "properties": {"pipeline": pipeline}}))
+            .collect();
+        return Json(json!({ "results": rows })).into_response();
+    }
     assert_eq!(req.method(), "GET", "HubSpot に直接書かない");
     if !path.ends_with(DEAL) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let mut h = hs.lock().unwrap();
     h.reads += 1;
-    Json(json!({"id": DEAL, "properties": {"bpo_16": h.memo, "scheduled_business_meeting_date": h.meeting}})).into_response()
+    Json(json!({"id": DEAL, "properties": {"bpo_16": h.memo, "scheduled_business_meeting_date": h.meeting, "pipeline": h.pipeline}})).into_response()
 }
 
 async fn hubspot(hs: Arc<Mutex<Hs>>) -> Arc<HubSpotClient> {
@@ -1026,6 +1036,20 @@ async fn 先に直した人の予定日の合わせは_後の人の日時を戻�
         .await
         .unwrap();
     assert_eq!(day().await, "2099-12-23");
+    // 案件の記録でも、日が違うと言うのは同じ契約の記録どうしだけ (D182)
+    let differs = |old: bool| {
+        let (audit, now) = (&audit, chrono::Utc::now());
+        async move {
+            let r = super::deal_records::load(audit, None, DEAL, String::new(), now, |r| {
+                old && r.kind == "first_mtg_date"
+            })
+            .await
+            .unwrap();
+            r.problems.iter().any(|p| p.contains("日が違います"))
+        }
+    };
+    assert!(differs(false).await);
+    assert!(!differs(true).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1117,7 +1141,7 @@ fn 記録を日付の元にした決まりが始まり_記録とステージで�
         fallback_email: "fallback@example.com",
         portal_id: "1234",
         done: &done,
-        marked: &done,
+        marked: &Default::default(),
         default_lookback_days: cfg.lookback_days,
         go_live: cfg.go_live_date,
     };
@@ -1742,6 +1766,192 @@ async fn 記録は担当だけが実在する取引と求人に入れられ_同�
         .await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(e.draft(&t, true).await["records"][0]["value"], "2026-12-16");
+}
+
+/// 入金の印を入れられるのは、入金の確かめの行 (J16d) の確かめた担当と管理者だけ。計上の取引にだけ入れられる (D179・D185)
+#[tokio::test(flavor = "multi_thread")]
+async fn 入金の印は入金の確かめの行の担当と管理者だけが入れて取り消せる() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    // 経理は TESTER。TESTER2 は取引の担当 (営業)
+    let mut acct = task("");
+    acct.junction = "J16d".into();
+    acct.key = "J16d:cal:2026-12-14".into();
+    let mut row = task(DEAL);
+    row.junction = "J16".into();
+    row.assignee_email = Some(TESTER2.into());
+    e.flow.set_tasks_for_test(vec![acct, row]);
+    e.flow.set_deal_owner_for_test(KEY, TESTER2);
+    let uri = format!("/api/flow/records/{DEAL}/payment_check");
+    let put = |c: String, v: &str, base: &str| {
+        let body = json!({"value": v, "base": base});
+        let (e, uri) = (&e, &uri);
+        async move { e.send("PUT", uri, Some(&c), true, body).await }
+    };
+    let (owner, me, admin) = (
+        e.login(TESTER2).await,
+        e.login(TESTER).await,
+        e.login(ADMIN).await,
+    );
+    // 計上の取引でなければ断る
+    let (s, _) = put(me.clone(), "paid", "").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    e.hs.lock().unwrap().pipeline = Some("22417753".into());
+    let (s, r) = put(owner, "paid", "").await;
+    assert_eq!(
+        (s, &r["code"]),
+        (StatusCode::FORBIDDEN, &json!("owner_only"))
+    );
+    let (s, _) = put(me.clone(), "maybe", "").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, r) = put(me.clone(), "not_paid", "").await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    // ほかの人が先に変えていたら書かない
+    let (s, _) = put(admin.clone(), "paid", "").await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = put(admin, "", "not_paid").await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+/// まとめて印を入れ、まとめて元の印に戻す。ほかの人が先に変えた請求は変えず、番号を返す (D188)
+#[tokio::test(flavor = "multi_thread")]
+async fn 入金の印はまとめて入れて元の印に戻せる() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    let mut acct = task("");
+    acct.junction = "J16d".into();
+    acct.key = "J16d:cal:2026-12-14".into();
+    e.flow.set_tasks_for_test(vec![acct]);
+    e.hs.lock().unwrap().pipeline = Some("22417753".into());
+    let me = e.login(TESTER).await;
+    let put = |c: String, marks: Vec<(&str, &str, &str)>| {
+        let marks: Vec<Value> = (marks.iter())
+            .map(|(id, value, base)| json!({"deal_id": id, "value": value, "base": base}))
+            .collect();
+        let e = &e;
+        async move {
+            let body = json!({ "marks": marks });
+            e.send("PUT", "/api/flow/payment-marks", Some(&c), true, body)
+                .await
+        }
+    };
+    let now = || async {
+        let all = records::of_kind(&e.audit, records::PAYMENT_CHECK).await;
+        let mut all: Vec<(String, String)> = (all.unwrap().into_iter())
+            .map(|r| (r.deal_id, r.value))
+            .collect();
+        all.sort();
+        all
+    };
+    let pairs = |l: &[(&str, &str)]| -> Vec<(String, String)> {
+        l.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    };
+    let other = e.login(TESTER2).await;
+    let (s, _) = put(other, vec![("1", "paid", "")]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = put(me.clone(), vec![("1", "paid", ""), ("1", "paid", "")]).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, r) = put(me.clone(), vec![("2", "not_paid", "")]).await;
+    assert_eq!((s, &r["saved"]), (StatusCode::OK, &json!(["2"])));
+    // 3 は、見ていた後でほかの人が「まだ」にした
+    put(me.clone(), vec![("3", "not_paid", "")]).await;
+    let marks = vec![
+        ("1", "paid", ""),
+        ("2", "paid", "not_paid"),
+        ("3", "paid", ""),
+    ];
+    let (s, r) = put(me.clone(), marks).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r, json!({"saved": ["1", "2"], "changed": ["3"]}));
+    assert_eq!(
+        now().await,
+        pairs(&[("1", "paid"), ("2", "paid"), ("3", "not_paid")])
+    );
+    // 元の印に戻す
+    let (_, r) = put(me, vec![("1", "", "paid"), ("2", "not_paid", "paid")]).await;
+    assert_eq!(r["saved"], json!(["1", "2"]));
+    assert_eq!(now().await, pairs(&[("2", "not_paid"), ("3", "not_paid")]));
+    // 変えた分だけ跡が残る
+    let n: i64 = (e.conn.lock().unwrap())
+        .query_row(
+            "SELECT COUNT(*) FROM activity_logs WHERE event_type = 'flow_record'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 6);
+}
+
+/// 業務管理部の役割の人は、担当の行が無くても「申込書が返った日」だけを入れられる (D189)
+#[tokio::test(flavor = "multi_thread")]
+async fn 業務管理部はいつでも申込書が返った日だけを入れられる() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    let ops = e.login(BYSTANDER).await;
+    let uri = |kind: &str| format!("/api/flow/records/{DEAL}{kind}");
+    let day = || json!({"value": "2026-12-10", "base": ""});
+    let put = |kind: &'static str| {
+        let (e, ops) = (&e, &ops);
+        async move { e.send("PUT", &uri(kind), Some(ops), true, day()).await.0 }
+    };
+    assert_eq!(put("/order_returned").await, StatusCode::FORBIDDEN);
+    (e.conn.lock().unwrap())
+        .execute(
+            "INSERT INTO flow_settings VALUES ('roles', ?1, 'x', 'x')",
+            [json!({ "業務管理部": BYSTANDER }).to_string()],
+        )
+        .unwrap();
+    assert_eq!(put("/order_returned").await, StatusCode::OK);
+    assert_eq!(put("/order_sent").await, StatusCode::FORBIDDEN);
+    // 開いて見えるのも、その記録だけ
+    let t = e.login(TESTER).await;
+    let (s, _) = e
+        .send("PUT", &uri("/order_sent"), Some(&t), true, day())
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, r) = e
+        .send("GET", &uri(""), Some(&ops), false, Value::Null)
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    for list in ["kinds", "records", "history"] {
+        let kinds: Vec<&Value> = (r[list].as_array().unwrap().iter())
+            .map(|x| &x["kind"])
+            .collect();
+        assert_eq!(kinds, [&json!("order_returned")], "{list}");
+    }
+}
+
+/// 前の契約の記録は画面に出ないので、同じ日付でも違う日付でも入れ直せる。先に入れ直した人がいれば知らせる
+#[tokio::test(flavor = "multi_thread")]
+async fn 前の契約の記録があっても_同じ日付で入れ直せる() {
+    let (audit, conn) = start_sqlite_audit().await;
+    let who = Who::default();
+    let day = "2026-12-10";
+    records::save(&audit, DEAL, "order_returned", "", day, None, &who)
+        .await
+        .unwrap();
+    let old = "2026-12-10T01:00:00Z";
+    conn.lock()
+        .unwrap()
+        .execute("UPDATE flow_records SET at = ?1", [old])
+        .unwrap();
+    let save = |previous: Option<&'static str>, value: &'static str| {
+        let (audit, who) = (&audit, &who);
+        async move {
+            let kind = "order_returned";
+            records::save_over(audit, DEAL, kind, "", value, Some(""), who, previous).await
+        }
+    };
+    save(Some(old), day).await.unwrap();
+    let now = records::of_deal(&audit, DEAL).await.unwrap();
+    assert!(now[0].value == day && now[0].at != old, "{now:?}");
+    // もう入れ直されている
+    assert!(matches!(
+        save(Some(old), "2026-12-11").await,
+        Err(SaveError::Conflict)
+    ));
 }
 
 // ---------------------------------------------------------------------------

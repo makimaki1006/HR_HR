@@ -23,6 +23,7 @@ pub mod detect;
 pub mod drafts;
 pub mod external;
 pub mod feeds;
+pub(crate) mod hand;
 pub mod heartbeat;
 pub mod indeed;
 pub mod links;

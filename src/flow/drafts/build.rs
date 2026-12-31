@@ -337,7 +337,7 @@ impl Drafts {
             .snapshot()
             .tasks
             .into_iter()
-            .filter(|t| for_junction(&t.junction).any(|d| d.prebuild()) && !flow.is_done(&t.key))
+            .filter(|t| for_junction(&t.junction).any(|d| d.prebuild()) && !flow.is_hidden(t))
             .collect();
         {
             // 一覧から消えた「やること」の分は捨てる
