@@ -1909,6 +1909,135 @@ fn 退職した人は担当にせず次の決め方へ_最後はfallback() {
     assert!(t.assignee_missing);
 }
 
+/// D193: 取引の担当だけで決まる行は、担当が退職・空なら確かめた事業部長に出し、行の文にそう書く。
+/// 事業部長が確かめられていなければ (候補のまま・空)、今までどおり代わりの宛先 (fallback)
+#[test]
+fn 担当が退職空の営業の行は確かめた事業部長に出す() {
+    use super::detect::INSTEAD_NOTE;
+    let mut run = Run::new();
+    run.owners.get_mut("102").unwrap().active = false;
+    let apo = |owner: &str| {
+        let mut r = meeting("24", SHO, "52035886", "2026-12-17T05:00:00Z");
+        r.props.insert("hubspot_owner_id".into(), owner.into());
+        r
+    };
+    // 今いる担当: その人に出し、文はそのまま
+    let t = run.one("J07", &[apo("101")]);
+    assert_eq!(t.assignee_email.as_deref(), Some("fs1@example.com"));
+    assert!(!t.action.contains(INSTEAD_NOTE), "{}", t.action);
+    // 退職した担当・空の担当: 事業部長に出し、文の頭に理由を書く
+    for owner in ["102", ""] {
+        let t = run.one("J07", &[apo(owner)]);
+        assert_eq!(
+            t.assignee_email.as_deref(),
+            Some("head@example.com"),
+            "{owner}"
+        );
+        assert!(!t.assignee_missing);
+        assert!(
+            t.action
+                .starts_with("担当が退職・空のため、事業部長に出しています。"),
+            "{}",
+            t.action
+        );
+    }
+    // 事業部長が候補のままなら、候補の人には出さず fallback (今の代わりの宛先)
+    run.cfg.roles.insert("事業部長".into(), String::new());
+    run.cfg
+        .role_candidates
+        .insert("事業部長".into(), "maybe@example.com".into());
+    let t = run.one("J07", &[apo("102")]);
+    assert_eq!(t.assignee_email.as_deref(), Some("fallback@example.com"));
+    assert!(t.assignee_missing);
+    assert!(!t.action.contains(INSTEAD_NOTE), "{}", t.action);
+}
+
+/// D193: コンサル担当だけで決まる行は、担当が退職・空なら確かめたマネージャーに出す
+#[test]
+fn コンサル担当が退職空の行は確かめたマネージャーに出す() {
+    let mut run = Run::new();
+    run.owners.get_mut("201").unwrap().active = false;
+    // 満了日を過ぎた契約 (J24b) と、定期 MTG (J22)
+    let t = run.one("J24b", &[expiring("52016156", "2026-12-15", "")]);
+    assert_eq!(t.assignee_email.as_deref(), Some("manager@example.com"));
+    assert!(
+        t.action
+            .starts_with("担当が退職・空のため、マネージャーに出しています。"),
+        "{}",
+        t.action
+    );
+    let mut r = staged("26", NOU, "52016156", "2026-11-01T01:00:00Z", &[]);
+    r.props.insert("consultant".into(), String::new());
+    let t = run.one("J22", &[r]);
+    assert_eq!(t.assignee_email.as_deref(), Some("manager@example.com"));
+    // 決まりの表で、取引の担当・コンサル担当だけで決まる行には全部、代わりの役割がある
+    use super::rules::Assignee;
+    for r in &run.cfg.rules {
+        let owner = r.assignee.iter().find_map(|a| match a {
+            Assignee::OwnerProperty(p) => Some(p.as_str()),
+            _ => None,
+        });
+        let roles: Vec<&Assignee> = r
+            .assignee
+            .iter()
+            .filter(|a| !matches!(a, Assignee::OwnerProperty(_)))
+            .collect();
+        let want = match owner {
+            Some("hubspot_owner_id")
+                if roles.is_empty() || matches!(roles[..], [Assignee::Instead(_)]) =>
+            {
+                Some("事業部長")
+            }
+            Some("consultant")
+                if roles.is_empty() || matches!(roles[..], [Assignee::Instead(_)]) =>
+            {
+                Some("マネージャー")
+            }
+            _ => None,
+        };
+        if let Some(role) = want {
+            assert_eq!(roles, [&Assignee::Instead(role.into())], "{}", r.id);
+        }
+    }
+}
+
+/// D193: 退職した人の名前のまま・担当が空の未架電の取引は、J04 と同じ条件で数えた件数を事業部長に 1 行で出す。
+/// 人の名前は出さず、預かり (J03) にもしない
+#[test]
+fn 退職した人と担当が空の未架電は事業部長に件数の1行() {
+    use super::read::{ORPHAN_EMPTY, ORPHAN_KIND, ORPHAN_RETIRED};
+    let run = Run::new();
+    let orphan = |id: &str, kind: &str, n: u32| {
+        let mut r = unworked(id, "", "2026-12-07T01:00:00Z", "");
+        r.props.remove("hubspot_owner_id");
+        r.props.insert(ORPHAN_KIND.into(), kind.into());
+        r.weight = Some(n);
+        r
+    };
+    let recs = [
+        unworked("1", "301", "2026-12-07T01:00:00Z", ""),
+        orphan("2", ORPHAN_RETIRED, 3),
+        orphan("3", ORPHAN_EMPTY, 2),
+    ];
+    let mut tasks = run.run("J04", &recs).tasks;
+    run.holding(NOW, &mut tasks);
+    let t = tasks
+        .iter()
+        .find(|t| t.key == "J04:owner:none")
+        .expect("退職・空の行");
+    assert_eq!(t.count, Some(5));
+    assert_eq!(t.title, "退職した人の名前のまま・担当が空の取引");
+    assert_eq!(t.assignee_email.as_deref(), Some("head@example.com"));
+    assert!(
+        t.action.starts_with("担当が退職・空のため、事業部長に出しています。担当を付け直す（退職した人の名前のまま 3 件・担当が空 2 件。"),
+        "{}",
+        t.action
+    );
+    // 今いる人の行はそのまま
+    assert!(tasks.iter().any(|t| t.key == "J04:owner:301"));
+    assert!(!tasks.iter().any(|t| t.junction == "J03"));
+}
+
 #[test]
 fn 月の最後の営業日の3営業日前に出る() {
     let run = Run::new();

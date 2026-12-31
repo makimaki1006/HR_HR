@@ -124,7 +124,12 @@ pub struct ExternalCtx<'a> {
     pub portal_id: &'a str,
     /// 担当が決まらないときの宛先（空なら担当なしで出す）
     pub fallback_email: &'a str,
+    /// コンサル担当が退職した・空のときに代わりに出す、確かめたマネージャーのメール (D193。確かめていなければ空)
+    pub instead_email: &'a str,
 }
+
+/// コンサル担当が退職した・空のときに代わりに出す役割 (D193)
+pub const INSTEAD_ROLE: &str = "マネージャー";
 
 pub(crate) fn short_hash(s: &str) -> String {
     let h = Sha256::digest(s.as_bytes());
@@ -209,12 +214,24 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
     // 期限と、決まった日のどちらかが読めなければ出さない（推測で埋めない）。
     let due = NaiveDate::parse_from_str(p.due.as_deref()?, "%Y-%m-%d").ok()?;
     let said_on = NaiveDate::parse_from_str(&p.said_on, "%Y-%m-%d").ok()?;
+    let instead = ctx.instead_email.trim();
+    let substitute = p
+        .assignee
+        .as_ref()
+        .is_none_or(|(email, _)| email.trim().is_empty())
+        && !instead.is_empty();
     let (email, name, missing, source) = match &p.assignee {
         Some((email, name)) if !email.trim().is_empty() => (
             Some(email.clone()),
             Some(name.clone()),
             false,
             AssigneeSource::DealField,
+        ),
+        _ if substitute => (
+            Some(instead.to_string()),
+            Some(INSTEAD_ROLE.to_string()),
+            false,
+            AssigneeSource::Confirmed,
         ),
         _ => {
             let fb = ctx.fallback_email.trim();
@@ -242,7 +259,17 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
         junction: JUNCTION.to_string(),
         junction_label: ctx.junction_label.to_string(),
         step_from: p.origin(),
-        action: format!("約束したことを期限までにする（中身は下書きの欄{recorded}{as_of}）"),
+        action: format!(
+            "{}約束したことを期限までにする（中身は下書きの欄{recorded}{as_of}）",
+            if substitute {
+                format!(
+                    "{}{INSTEAD_ROLE}に出しています。",
+                    super::detect::INSTEAD_NOTE
+                )
+            } else {
+                String::new()
+            }
+        ),
         assignee_email: email,
         assignee_name: name,
         assignee_missing: missing,
@@ -323,6 +350,7 @@ mod tests {
             junction_label: "議事の約束",
             portal_id: "0",
             fallback_email: "",
+            instead_email: "",
         }
     }
 

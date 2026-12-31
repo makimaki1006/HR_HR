@@ -1628,8 +1628,9 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
         "{:?}",
         r.problems
     );
-    // 全員を 1 回で数え、次の周回で出る
-    assert_eq!(flow.count_owners(&client, t).await.searches, 2);
+    // 全員を 1 回で数え、次の周回で出る (担当者 2 人と、退職した人の名前のまま・担当が空の取引の分。
+    // 偽物に退職した人はいないので、担当が空の分の 1 回だけ。D193)
+    assert_eq!(flow.count_owners(&client, t).await.searches, 3);
     t += chrono::Duration::minutes(15);
     flow.run_cycle(&client, None, t, "1234").await;
     let r = flow.response(t, |x| x.junction == "J04");
@@ -1645,7 +1646,7 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
     assert_eq!(flow.count_owners(&client, t).await.searches, 0);
     for (next, searches) in [
         ("2026-12-17T06:50:00+09:00", 0),
-        ("2026-12-17T07:05:00+09:00", 2),
+        ("2026-12-17T07:05:00+09:00", 3),
     ] {
         flow.run_cycle(&client, None, at(next), "1234").await;
         assert_eq!(
@@ -1679,6 +1680,91 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
     // 件数が 0 の担当者 (201) の行は出さない
     let r = flow.response(t, |x| x.junction == "J04");
     assert_eq!(r.tasks.len(), 1);
+}
+
+/// D193: 退職した人の名前のまま・担当が空の未架電の取引を、J04 と同じ条件で数える。
+/// 担当の「空でない」を「退職した人のどれか (100 人ずつ)」と「空」に置き換えるだけなので、条件の数は担当 1 人の数え方と同じ
+#[tokio::test]
+async fn 退職した人と担当が空の取引をj04と同じ条件で数える() {
+    let deal = json!({"id": "71", "properties": {
+        "dealname": "架空取引71", "pipeline": "753186575", "dealstage": "1095387442",
+        "hubspot_owner_id": "401", "hubspot_owner_assigneddate": "2026-12-01T01:00:00Z"
+    }});
+    let (client, st) = start_fake(Fake {
+        results: vec![("hubspot_owner_assigneddate".into(), deal)],
+        // 先に当たったものを使う: 401 を含む回は 3 件、ほかの退職した人の回は 0 件、担当が空の回は 2 件
+        totals: vec![
+            ("\"401\"".into(), 3),
+            ("\"300\"".into(), 0),
+            ("NOT_HAS_PROPERTY".into(), 2),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let cfg = config();
+    let (rules, _) = resolve(&cfg, &real_like());
+    let j04 = rules.iter().find(|r| r.rule.id == "J04").unwrap();
+    let (d, y) = cfg.holiday_set();
+    let cal = super::detect::BusinessCalendar::new(d, y);
+    let mut stats = super::read::ReadStats::default();
+    // 退職した人が 101 人 (100 人ずつなので 2 回に分かれる)
+    let mut retired: Vec<String> = (300..400).map(|i| i.to_string()).collect();
+    retired.push("401".into());
+    let recs = super::read::count_orphans(
+        &client,
+        j04,
+        &real_like(),
+        at(NOW).date_naive(),
+        &cal,
+        cfg.lookback_days,
+        "hubspot_owner_id",
+        &retired,
+        None,
+        &mut stats,
+    )
+    .await
+    .unwrap();
+    // 退職した人の分 (100 人の分は 0 件、401 の分は 3 件) と、担当が空の分 (2 件)
+    let kinds: Vec<(Option<&str>, Option<u32>, Option<&str>)> = recs
+        .iter()
+        .map(|r| {
+            (
+                r.prop(super::read::ORPHAN_KIND),
+                r.weight,
+                r.prop("hubspot_owner_id"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (Some(super::read::ORPHAN_RETIRED), Some(3), None),
+            (Some(super::read::ORPHAN_EMPTY), Some(2), None)
+        ]
+    );
+    let bodies: Vec<Value> = (st.lock().unwrap().requests.iter())
+        .filter(|(_, p, _)| p.ends_with("/search"))
+        .map(|(_, _, b)| serde_json::from_str(b).unwrap())
+        .collect();
+    assert_eq!(bodies.len() as u32, stats.searches);
+    assert_eq!(bodies.len(), 3, "100 人ずつ 2 回 + 担当が空 1 回");
+    for b in &bodies {
+        for g in b["filterGroups"].as_array().unwrap() {
+            let filters = g["filters"].as_array().unwrap();
+            assert!(filters.len() <= 6, "{filters:?}");
+            let owner: Vec<&Value> = filters
+                .iter()
+                .filter(|f| f["propertyName"] == "hubspot_owner_id")
+                .collect();
+            assert_eq!(owner.len(), 1, "{filters:?}");
+            assert_ne!(owner[0]["operator"], "HAS_PROPERTY");
+            if owner[0]["operator"] == "IN" {
+                assert!(owner[0]["values"].as_array().unwrap().len() <= 100);
+            } else {
+                assert_eq!(owner[0]["operator"], "NOT_HAS_PROPERTY");
+            }
+        }
+    }
 }
 
 #[tokio::test]

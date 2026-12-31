@@ -225,9 +225,15 @@ struct OwnerJob {
     today: chrono::NaiveDate,
     lookback: u32,
     split: Option<chrono::NaiveDate>,
-    /// 数える担当者 (まだ数えていない人が先)
+    /// 数える担当者 (まだ数えていない人が先)。[`ORPHANS`] は退職した人の名前のまま・担当が空の取引 (D193)
     todo: Vec<String>,
+    /// 退職した担当者 ([`ORPHANS`] を数えるときに使う)
+    retired: Vec<String>,
 }
+
+/// 担当ごとの件数 (J04) で、退職した人の名前のまま・担当が空の取引をまとめて数える分の鍵 (D193)。
+/// 行の key の担当者 ID の代わりにも入る (担当が空の行と同じ)
+const ORPHANS: &str = "none";
 
 impl Snapshot {
     /// 2 周回分より古い (まだ一度も回っていないときも)
@@ -1525,10 +1531,24 @@ impl FlowState {
                     .map(|(id, _)| id.clone())
                     .collect();
                 active.sort();
+                let mut retired: Vec<String> = owners
+                    .iter()
+                    .filter(|(_, o)| !o.active)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                retired.sort();
+                // 担当が退職・空のときの宛先がある決まりは、その取引もまとめて数える (D193)
+                let orphans = rule
+                    .rule
+                    .assignee
+                    .iter()
+                    .any(|a| matches!(a, super::rules::Assignee::Instead(_)));
                 let mut counts = inner.owner_counts.remove(&rule.rule.id).unwrap_or_default();
-                counts.retain(|id, _| active.contains(id));
+                counts.retain(|id, _| active.contains(id) || (orphans && id == ORPHANS));
+                let orphan_key = ORPHANS.to_string();
                 let mut todo: Vec<(Option<DateTime<FixedOffset>>, String)> = active
                     .iter()
+                    .chain(orphans.then_some(&orphan_key))
                     .map(|id| (counts.get(id).map(|(_, at)| *at), id.clone()))
                     .filter(|(at, _)| {
                         at.is_none_or(|at| match rule.rule.daily_read_time() {
@@ -1552,6 +1572,7 @@ impl FlowState {
                         lookback: cfg.lookback_days,
                         split: super::detect::carry_split_day(rule, cfg.go_live_date, &cal),
                         todo: todo.into_iter().map(|(_, id)| id).collect(),
+                        retired,
                     });
                 }
                 let mut rp = Vec::new();
@@ -1864,6 +1885,11 @@ impl FlowState {
                     junction_label: external::LABEL,
                     portal_id,
                     fallback_email: &fallback_email(&cfg),
+                    instead_email: cfg
+                        .roles
+                        .get(external::INSTEAD_ROLE)
+                        .map(String::as_str)
+                        .unwrap_or(""),
                 },
             ));
             if let Some(why) = &p.problem {
@@ -1971,19 +1997,35 @@ impl FlowState {
                     break;
                 }
                 let mut s = ReadStats::default();
-                let r = read::count_for_owner(
-                    client,
-                    &job.rule,
-                    &job.pipelines,
-                    job.today,
-                    &job.cal,
-                    job.lookback,
-                    &job.property,
-                    &id,
-                    job.split,
-                    &mut s,
-                )
-                .await;
+                let r = if id == ORPHANS {
+                    read::count_orphans(
+                        client,
+                        &job.rule,
+                        &job.pipelines,
+                        job.today,
+                        &job.cal,
+                        job.lookback,
+                        &job.property,
+                        &job.retired,
+                        job.split,
+                        &mut s,
+                    )
+                    .await
+                } else {
+                    read::count_for_owner(
+                        client,
+                        &job.rule,
+                        &job.pipelines,
+                        job.today,
+                        &job.cal,
+                        job.lookback,
+                        &job.property,
+                        &id,
+                        job.split,
+                        &mut s,
+                    )
+                    .await
+                };
                 stats.add(s);
                 match r {
                     Ok(r) => counted.push((id, (r, now))),

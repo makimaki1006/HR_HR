@@ -110,6 +110,10 @@ impl Owner {
     pub(super) fn email(&self) -> &str {
         &self.email
     }
+    /// 退職者 (HubSpot で archived)
+    pub(super) fn is_archived(&self) -> bool {
+        self.archived
+    }
     pub(super) fn is_email(&self, email: &str) -> bool {
         !self.email.is_empty() && self.email.eq_ignore_ascii_case(email.trim())
     }

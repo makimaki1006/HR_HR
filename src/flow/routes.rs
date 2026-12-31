@@ -238,7 +238,7 @@ pub(super) fn concerns(
             .filter_map(|a| match a {
                 Assignee::OwnerProperty(p) if p == "cs_owner" => Some("consultant".to_string()),
                 Assignee::OwnerProperty(p) => Some(p.clone()),
-                Assignee::Role(_) => None,
+                Assignee::Role(_) | Assignee::Instead(_) => None,
             })
             .collect()
     };
@@ -266,10 +266,9 @@ pub(super) fn concerns(
         .iter()
         .filter(|r| r.label == label)
         .map(|r| {
-            let role = r
-                .assignee
-                .iter()
-                .any(|a| matches!(a, Assignee::Role(role) if has_role(role)));
+            let role = r.assignee.iter().any(
+                |a| matches!(a, Assignee::Role(role) | Assignee::Instead(role) if has_role(role)),
+            );
             (r.id.as_str(), properties(&r.assignee), role)
         })
         .collect();
