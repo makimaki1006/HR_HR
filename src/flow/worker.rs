@@ -1405,7 +1405,7 @@ impl FlowState {
             // 元の行が「済み」の取引だけに出す決まり (D170)。計算は朝 1 回なので、今のステージと担当は読み直す
             if rule.rule.after_done.is_some() {
                 let list = Arc::make_mut(&mut records);
-                super::detect::keep_after_done(rule, list, &cal, &done);
+                super::detect::keep_after_done(rule, list, &cal, &self.done_set());
                 if let Err(e) = read::refresh_stage(client, list, &mut stats).await {
                     tracing::warn!(
                         error_kind = e.error_kind(),

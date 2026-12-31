@@ -701,7 +701,8 @@ fn row_key(rule_id: &str, r: &FlowRecord, start: DateTime<FixedOffset>) -> Strin
     format!("{rule_id}:{}:{}{}", r.id, start.timestamp(), r.key_suffix)
 }
 
-/// `after_done` の決まりの元の行が「済み」になっている記録だけにする
+/// `after_done` の決まりの元の行が「済み」になっている記録だけにする。判定 ([`detect`]) には「済み」の印を渡さないので、
+/// 周回が判定の前に呼ぶ
 pub(super) fn keep_after_done(
     rule: &ResolvedRule,
     records: &mut Vec<FlowRecord>,
@@ -1150,11 +1151,6 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             if visible < e.2 {
                 e.2 = visible;
             }
-            continue;
-        }
-        if (rule.rule.after_done.as_ref())
-            .is_some_and(|other| !ctx.done.contains(&row_key(other, r, key_start)))
-        {
             continue;
         }
         let key = row_key(&rule.rule.id, r, key_start);

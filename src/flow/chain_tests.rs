@@ -1267,6 +1267,17 @@ async fn won(c: &mut Chain) {
         &[("J13c", "fs1", "2027-05-10")],
     )
     .await;
+    // 「済み」を戻せば、元の行だけに戻る
+    let tasks = c.flow.snapshot().tasks;
+    let row = tasks.iter().find(|t| t.junction == "J13").expect("J13");
+    c.flow.unmark_done_local(&row.key);
+    c.step(
+        "確かめ直すために「済み」を戻した",
+        "2027-05-06T17:30",
+        &[("J13", "ops", "2027-05-07")],
+    )
+    .await;
+    c.done("J13");
     // 申込書の計算は翌朝まで変わらないが、成約へ移せば「成約へ移す」はすぐ消える
     let t = "2027-05-07T10:00";
     c.stage(FS_DEAL, t, SHO, "52017683");
