@@ -204,6 +204,17 @@ pub(super) fn overdue_rows(
     cs: Option<&str>,
 ) -> Vec<FlowRecord> {
     let head = overdue_head(company, due_on);
+    overdue_rows_with(deal_id, &head, due_on, today, cs)
+}
+
+/// [`overdue_rows`] の、題の頭 (`head`) と始まり (`start`) を決めて渡す形
+pub(super) fn overdue_rows_with(
+    deal_id: &str,
+    head: &str,
+    start: NaiveDate,
+    today: NaiveDate,
+    cs: Option<&str>,
+) -> Vec<FlowRecord> {
     let row = |suffix: &str, what: &str, more: (&str, String)| FlowRecord {
         id: deal_id.into(),
         title: format!("{head} {what}"),
@@ -211,7 +222,7 @@ pub(super) fn overdue_rows(
         props: [
             (
                 RecordSource::OverduePayments.start_property().to_string(),
-                due_on.to_string(),
+                start.to_string(),
             ),
             (more.0.to_string(), more.1),
         ]

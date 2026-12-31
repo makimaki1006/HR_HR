@@ -1,11 +1,13 @@
 //! 4-4 (前半) 請求書の下書き (J16c、翌月の第 1 営業日)。
 //!
 //! 前の月に「計上済み」に入った取引から作る (今は「MF計上済み」に移っていてもよい)。請求書は送らない・番号は振らない。
+//! 分割払いの 2 回目からも漏れないよう、HubSpot の債権管理で、請求日が前の月までなのに「着金待ち」へ動いていない請求も並べる (D199)。
 
 use super::settings::SettingSpec;
 use super::*;
 use crate::flow::order::billing::{self, yen_text, BillingSettings};
 use crate::flow::order::{settings as order_settings, source};
+use crate::flow::receivables::{self, By, Receivable};
 
 pub static DRAFTER: Billing = Billing;
 const STAGES: [&str; 2] = ["計上済み", "MF計上済み"];
@@ -75,6 +77,59 @@ fn draft(
     })
 }
 
+/// 本文に並べる数の上限 (仮)。全部はファイルに入れる
+const SHOWN: usize = 100;
+
+/// 請求日が `until` までの、まだ「着金待ち」へ動いていない請求
+fn to_send(
+    list: &[Receivable],
+    cut: bool,
+    until: chrono::NaiveDate,
+) -> Result<FlowDraft, DraftError> {
+    let line = |r: &Receivable| {
+        format!(
+            "・請求日 {}　{}",
+            r.billed_on.map_or("（なし）".into(), |d| d.to_string()),
+            r.line()
+        )
+    };
+    let lines: Vec<String> = list.iter().map(line).collect();
+    let mut body = format!(
+        "HubSpot の債権管理で、請求日が {until} までなのに「請求書日付入力」「請求書発行」「請求書発送」のままの請求です（分割払いの 2 回目からも入っています）。\n請求書を送ったら、HubSpot で「着金待ち」へ動かしてください。動かさないと、期日を過ぎても「やること」に出ません。\n"
+    );
+    for l in lines.iter().take(SHOWN) {
+        body.push_str(&format!("\n{l}"));
+    }
+    if lines.is_empty() {
+        body.push_str("\n残っている請求はありません。");
+    }
+    if lines.len() > SHOWN {
+        body.push_str(&format!(
+            "\n（ほかに {} 件。全部はファイルに入れています）",
+            lines.len() - SHOWN
+        ));
+    }
+    Ok(FlowDraft {
+        id: "to-send".into(),
+        kind: FlowDraftKind::Checklist,
+        title: format!("着金待ちへ動かす請求（{} 件）", list.len()),
+        body_text: Some(body),
+        files: if lines.len() > SHOWN {
+            vec![FlowDraftFile::new(
+                format!("着金待ちへ動かす請求_{until}.txt"),
+                FlowFileKind::Txt,
+                lines.join("\n").into_bytes(),
+            )?]
+        } else {
+            vec![]
+        },
+        warnings: (cut.then(|| "請求が多く、読み取りの上限までしか読めていません".to_string()))
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    })
+}
+
 impl Drafter for Billing {
     fn id(&self) -> &'static str {
         "billing"
@@ -98,11 +153,22 @@ impl Drafter for Billing {
             let hs = ctx.hubspot()?;
             let stages = super::accounting_file::stage_ids(hs, &STAGES).await?;
             let list = source::booked_between(hs, &stages[0], &stages[1], (from, to)).await?;
-            Ok(vec![draft(
+            let mut out = vec![draft(
                 &list,
                 &from.format("%Y-%m").to_string(),
                 &order_settings::billing(ctx),
-            )?])
+            )?];
+            let left = match receivables::stages(hs).await {
+                Ok(Some(s)) => (receivables::before_billing(hs, &s, By::Billed, to).await).ok(),
+                _ => None,
+            };
+            match left {
+                Some((list, cut)) => out.push(to_send(&list, cut, to)?),
+                None => out[0].warnings.push(
+                    "HubSpot の債権管理を読めなかったので、「着金待ち」へ動かす請求を並べられません".into(),
+                ),
+            }
+            Ok(out)
         })
     }
 }

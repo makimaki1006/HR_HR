@@ -181,6 +181,8 @@ struct Inner {
     own_records: Option<Vec<FlowRecordValue>>,
     /// 「まだ入っていない」と入れた請求のうち期日を過ぎたもの (最後に読めた行と注意。J16e、[`super::hand::unpaid`])
     unpaid: Option<(Vec<FlowRecord>, Vec<String>)>,
+    /// HubSpot の債権管理 (入金が済んだかの正。D196)
+    receivables: super::receivables::Held,
     /// 求人ごとの記録が、対象の求人の全部にそろっている取引 (最後に読めたもの)
     complete_listings: HashSet<String>,
     /// 同じ会社のほかの取引 (取引ID → 一覧。確かめられなければ None)。キャンセル・次の契約を見る決まりが使う
@@ -1199,6 +1201,41 @@ impl FlowState {
             }
         }
 
+        // 入金が済んだかは、HubSpot の債権管理を正にする (D196)
+        let label_of = |s: RecordSource| {
+            (rules.iter().find(|r| r.rule.source == Some(s))).map(|r| r.rule.label.clone())
+        };
+        let (overdue_label, waiting_label) = (
+            label_of(RecordSource::OverduePayments),
+            label_of(RecordSource::WaitingReceivables),
+        );
+        let mut by_hubspot = false;
+        if overdue_label.is_some() || waiting_label.is_some() {
+            let mut s = ReadStats::default();
+            let got = (inner.receivables)
+                .refresh(client, pipelines.as_ref(), now, dirty, &mut s)
+                .await;
+            stats.add(s);
+            let at = inner.receivables.usable(now).map(|(at, _)| *at);
+            by_hubspot = at.is_some();
+            if let Err((why, unread)) = got {
+                failed |= unread;
+                for (label, rest) in [
+                    (&overdue_label, "経理のシートと人の印の分だけを出しています"),
+                    (&waiting_label, "この決まりのやることは出していません"),
+                ] {
+                    let Some(label) = label else { continue };
+                    let after = match at {
+                        Some(at) => {
+                            format!("{}に読めた内容で出しています", at.format("%m/%d %H:%M"))
+                        }
+                        None => rest.to_string(),
+                    };
+                    problems.push(format!("「{label}」: {why}（{after}）"));
+                }
+            }
+        }
+
         // HR_HR の中の計算から受け取る決まり。読めなかった周回は、前に受け取った分を FED_KEEP まで使う
         let mut fed = self
             .fed
@@ -1209,6 +1246,10 @@ impl FlowState {
             let Some(source) = rule.rule.source else {
                 continue;
             };
+            // 債権管理から作る決まり (下の「入金の行」で入れる)
+            if source == RecordSource::WaitingReceivables {
+                continue;
+            }
             // 「済み」の後に出す決まり (J13c) の担当にも、計算の注意を見せる。注意は決まりの名前で担当を決めるので、名前ごとに書く
             let next: Vec<&str> = (rules.iter())
                 .filter(|r| r.rule.after_done.as_ref() == Some(&rule.rule.id))
@@ -1243,6 +1284,10 @@ impl FlowState {
                     let old = inner.records.get(&rule.rule.id).map(|r| r.at);
                     if old.is_some_and(|at| age(now, at) >= FED_KEEP) {
                         inner.records.remove(&rule.rule.id);
+                    }
+                    // 入金の行は債権管理から出せているので、経理のシートが無いことは知らせない
+                    if source == RecordSource::OverduePayments && by_hubspot {
+                        continue;
                     }
                     let after = match inner.records.get(&rule.rule.id) {
                         Some(r) => {
@@ -1483,6 +1528,78 @@ impl FlowState {
                     _ => {}
                 }
             }
+        }
+
+        // 入金の行 (J16e・J16f) は、債権管理を読めていればそこから作る。シート・印の行は、債権の無い請求の分だけ残す
+        let waiting_id = (rules.iter())
+            .find(|r| r.rule.source == Some(RecordSource::WaitingReceivables))
+            .map(|r| r.rule.id.clone());
+        if let Some((read_at, read)) = inner.receivables.usable(now).cloned() {
+            let own = inner.own_records.clone().unwrap_or_default();
+            let mut s = ReadStats::default();
+            let (marked, known) = (inner.receivables)
+                .marked(client, pipelines.as_ref(), &own, &mut s)
+                .await;
+            stats.add(s);
+            if let (false, Some(label)) = (known, &overdue_label) {
+                failed = true;
+                problems.push(format!(
+                    "「{label}」: 印のある計上の取引に付いた債権を読めませんでした。同じ請求が、印の分と HubSpot の分の 2 行になっていることがあります"
+                ));
+            }
+            let settings = super::order::settings::billing_now(audit).await;
+            let around = super::receivables::Around {
+                today,
+                cal: &cal,
+                settings: &settings,
+                owners: &owners,
+                own: &own,
+                marked: &marked,
+            };
+            let mut in_sheet: HashSet<String> = HashSet::new();
+            for rule in &rules {
+                if rule.rule.source != Some(RecordSource::OverduePayments) {
+                    continue;
+                }
+                let id = &rule.rule.id;
+                in_sheet.extend(
+                    (inner.records.get(id).iter())
+                        .flat_map(|r| r.records.iter())
+                        .map(|r| r.id.clone()),
+                );
+                let (mut list, notes) = super::receivables::unpaid_rows(&read, &around);
+                problems.extend(
+                    notes
+                        .iter()
+                        .map(|n| format!("「{}」: {n}", rule.rule.label)),
+                );
+                // 債権の無い計上の取引に「まだ入っていない」と入れた分
+                let hand = inner.unpaid.as_ref().map(|(rows, _)| rows.clone());
+                list.extend(
+                    (hand.unwrap_or_default().into_iter())
+                        .filter(|r| marked.get(&r.id).is_none_or(Vec::is_empty)),
+                );
+                merged.insert(id.clone(), Arc::new(list));
+            }
+            if let Some(id) = &waiting_id {
+                let in_sheet: HashSet<&str> = in_sheet.iter().map(String::as_str).collect();
+                let (list, notes) = super::receivables::waiting_rows(&read, &in_sheet, &around);
+                let label = waiting_label.clone().unwrap_or_default();
+                inner.records.insert(
+                    id.clone(),
+                    RuleRecords {
+                        at: read_at,
+                        records: Arc::new(list),
+                        truncated: false,
+                        problems: (notes.iter())
+                            .map(|n| format!("「{label}」: {n}"))
+                            .collect(),
+                        winback: WinbackCounts::default(),
+                    },
+                );
+            }
+        } else if let Some(id) = &waiting_id {
+            inner.records.remove(id);
         }
 
         // 同じ会社の取引 (キャンセル・次の契約を見る決まりが、今読んでいる取引の分だけ)。

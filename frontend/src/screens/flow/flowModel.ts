@@ -84,6 +84,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J16c: "order", // 月初 → 請求書の下書き
   J16d: "order", // 毎週 → 入金の確かめと未入金
   J16e: "order", // 請求の期日 → 入金が無い
+  J16f: "order", // 着金待ちのまま期日を過ぎた → 着金したかの確かめ
   J17: "handover", // 成約 → CS の担当を決める
   J17b: "handover", // 担当が決まった → 初回の案内を送る
   J18: "handover", // 担当が決まった → FS から CS へ引き継ぐ

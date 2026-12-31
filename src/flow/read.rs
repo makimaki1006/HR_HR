@@ -58,7 +58,7 @@ impl ReadStats {
 // 定義・担当者
 // ---------------------------------------------------------------------------
 
-fn pipeline_defs(v: &Value) -> Result<Vec<PipelineDef>, HubSpotError> {
+pub(super) fn pipeline_defs(v: &Value) -> Result<Vec<PipelineDef>, HubSpotError> {
     Ok(crate::handlers::crm_metadata::parse_pipelines(v)?
         .into_iter()
         .map(|p| PipelineDef {

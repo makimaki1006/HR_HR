@@ -304,6 +304,19 @@ async fn members(
     let snap = ctx.flow.snapshot();
     // ほかの人の行は、あることも知らせない
     let shown = |t: &&FlowTask| t.key == key && (w.admin || is_mine(t, &w.email));
+    // 額が並ぶ一覧は、確かめた担当と管理者だけ
+    if let Some(t) = snap.tasks.iter().find(shown) {
+        if !w.admin
+            && super::drafts::access::shows_money(t)
+            && !super::drafts::access::confirmed_only(t, &w.email)
+        {
+            return err(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "請求の額が並ぶ一覧なので、確かめた担当と管理者だけが見られます",
+            );
+        }
+    }
     if !ctx.flow.enabled || !snap.tasks.iter().any(|t| shown(&t)) {
         return err(
             StatusCode::NOT_FOUND,
