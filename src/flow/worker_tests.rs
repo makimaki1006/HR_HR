@@ -604,17 +604,18 @@ async fn かけ直す行は架電禁止の会社を出さず件数だけを知�
             .map(|i| (i.id.as_str(), i.note.as_str()))
             .collect();
         let same = super::worker::COMPANY_NO_CALL_NOTE;
+        let soft = "同じ会社の別の取引が「リスト被り」「本部一括」です。かける前に確かめる";
         let want = if note {
             std::collections::BTreeMap::from([
                 ("1", ""),
                 ("3", same),
                 ("4", same),
                 ("5", ""),
-                ("6", same),
+                ("6", soft),
                 ("7", same),
             ])
         } else {
-            std::collections::BTreeMap::from([("1", ""), ("5", ""), ("6", same)])
+            std::collections::BTreeMap::from([("1", ""), ("5", ""), ("6", soft)])
         };
         assert_eq!(notes, want, "{rule}");
     }
@@ -2787,6 +2788,20 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(v["error"], "unknown_stages");
+    // 足した側のステージが無いだけなら断らない (この試験は監査 DB が無いので、保存の手前で止まる。D203)
+    let mut cfg = FlowConfig::default_rules();
+    let j08 = cfg.rules.iter_mut().find(|r| r.id == "J08").unwrap();
+    j08.stages.iter_mut().find(|s| s.optional).unwrap().stage_id = "1".into();
+    let (_, v) = call(
+        &app,
+        "PUT",
+        "/api/flow/rules",
+        Some(&admin),
+        true,
+        &serde_json::to_string(&cfg).unwrap(),
+    )
+    .await;
+    assert_eq!(v["error"], "audit_unavailable", "{v}");
     // 検索の条件が多すぎる → 400 (担当を名指しする分も数える)
     let mut cfg = FlowConfig::default_rules();
     let j04 = cfg.rules.iter_mut().find(|r| r.id == "J04").unwrap();
