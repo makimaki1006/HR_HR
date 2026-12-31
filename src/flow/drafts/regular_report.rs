@@ -105,7 +105,17 @@ impl Drafter for RegularReport {
                 warnings.push(format!("前回の応募: {why}"));
             }
 
-            let fields = fields(&facts, &periods, &now, &before, &perf, today);
+            let mut fields = fields(&facts, &periods, &now, &before, &perf, today);
+            // D151: 下調べと同じ、人が入れた Indeed の一覧 (スイッチが止まっていれば読まない)
+            let (indeed_read, indeed_note) = crate::flow::indeed::read_with_companies(
+                ctx.hubspot.as_deref(),
+                ctx.audit.as_ref(),
+                crate::flow::indeed::SWITCH.mode(),
+                &task.object_id,
+            )
+            .await;
+            warnings.extend(indeed_note);
+            fields.extend(indeed_fields(indeed_read.as_ref()));
             let body = body_text(
                 &facts,
                 &periods,
@@ -385,6 +395,22 @@ fn fields(
         });
     }
     fields
+}
+
+/// 人が入れた Indeed の一覧の欄。止まっていれば何も出さない (今までどおり)。
+fn indeed_fields(
+    read: Option<&Result<Vec<crate::flow::indeed::IndeedSet>, String>>,
+) -> Vec<FlowDraftField> {
+    read.map(crate::flow::indeed::fields)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(label, current, source)| FlowDraftField {
+            label,
+            current: Some(current),
+            proposed: None,
+            source,
+        })
+        .collect()
 }
 
 fn count_text(facts: &DealFacts, property: &str, value: Option<f64>) -> String {
@@ -814,6 +840,17 @@ mod tests {
         assert_eq!(
             usable.iter().map(|(d, _)| *d).collect::<Vec<_>>(),
             [day("2026-12-01")]
+        );
+    }
+
+    #[test]
+    fn indeedの欄はスイッチが止まっていれば出さない() {
+        assert!(indeed_fields(None).is_empty());
+        let f = indeed_fields(Some(&Ok(Vec::new())));
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            f[0].current.as_deref(),
+            Some("まだありません（無くても進められます）")
         );
     }
 
