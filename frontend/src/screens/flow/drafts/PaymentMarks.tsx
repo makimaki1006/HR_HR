@@ -82,7 +82,7 @@ function Rows({
           <th scope="col">計上した日</th>
           <th scope="col">支払期日（仮）</th>
           <th scope="col">売上額</th>
-          {sheet && <th scope="col">シートの照らし</th>}
+          {sheet && <th scope="col">HubSpot・シートの照らし</th>}
           <th scope="col">印</th>
         </tr>
       </thead>

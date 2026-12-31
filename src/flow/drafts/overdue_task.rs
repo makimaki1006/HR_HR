@@ -11,12 +11,16 @@
 //! 経理の印 (D185、[`records::PAYMENT_CHECK`]) も並べ、シートの照らしと違えば両方を書く。
 //! 印だけでは催促の案を作らない。「確かめた」の請求には、シートの照らしにかかわらず出さない (D188)。期日は仮なので、どの行にもそう書く。
 //!
+//! 行が HubSpot の債権管理の取引なら (D196)、請求金額・期日・約束日・今のステージを HubSpot から読んで出す。
+//! 催促の案の条件は変えない (シートで照らせないときは出さない。約束日が先なら出さない)。
+//!
 //! ## やらないこと
 //! シート・HubSpot に書かない。顧客に送らない。AI を呼ばない。
 
 use super::payments;
 use super::*;
 use crate::flow::order::billing::{yen_text, OverdueAction, OverdueNotice};
+use crate::flow::receivables::{self, Kind, Receivable};
 use crate::flow::records::{self, FlowRecordValue};
 use crate::flow::FlowObjectType;
 
@@ -75,16 +79,139 @@ impl Drafter for OverdueTask {
                     Err(e) => Err(e.0),
                 },
             };
-            let mark = (ctx.records.iter()).find(|r| r.kind == records::PAYMENT_CHECK);
+            let hub = of_hubspot(ctx, &task.object_id).await;
+            let own = (ctx.records.iter()).find(|r| r.kind == records::PAYMENT_CHECK);
+            let (receivable, booked_mark, unread) = match hub {
+                Ok(Some((r, m))) => (Some(r), m, false),
+                Ok(None) => (None, None, false),
+                Err(_) => (None, None, true),
+            };
+            let mark = own.or(booked_mark.as_ref());
             if let Ok(Some(n)) = &mut found {
+                // 印は計上の取引に付くので、この取引の番号に読み替える。印か債権を読めなければ、催促の案を出さない
                 let paid = (mark.iter().filter(|m| m.value == records::PAID))
-                    .map(|m| m.deal_id.clone())
+                    .map(|_| task.object_id.clone())
                     .collect();
-                payments::hold_paid(std::slice::from_mut(n), (!ctx.unread).then_some(&paid));
+                let known = !ctx.unread && !unread;
+                payments::hold_paid(std::slice::from_mut(n), known.then_some(&paid));
             }
-            Ok(with_mark(assemble(task, to, &found), to, &found, mark))
+            let out = with_mark(assemble(task, to, &found), to, &found, mark);
+            Ok(match receivable {
+                Some(r) => with_receivable(out, to, &r, mark, ctx.now.date_naive()),
+                None => out,
+            })
         })
     }
+}
+
+/// この取引が債権管理のものなら、今の中身と、計上の取引に付いた入金の印。債権管理のものでなければ None
+async fn of_hubspot(
+    ctx: &DraftCtx,
+    id: &str,
+) -> Result<Option<(Receivable, Option<FlowRecordValue>)>, DraftError> {
+    let failed = |_| DraftError("HubSpot の債権管理を読めませんでした".into());
+    let hs = ctx.hubspot()?;
+    let Some(stages) = receivables::stages(hs).await.map_err(failed)? else {
+        return Ok(None);
+    };
+    let ids = [id.to_string()];
+    let read = (receivables::by_ids(hs, &stages, &ids).await).map_err(failed)?;
+    let Some(r) = read.into_iter().next() else {
+        return Ok(None);
+    };
+    let linked = (hs
+        .batch_association_ids_complete("deals", "deals", &ids)
+        .await)
+        .map_err(failed)?;
+    let mut marks = payments::read_marks(ctx).await?;
+    // 計上の取引が 2 つ以上なら、「確かめた」を先に拾う (催促を止める側)
+    let mut found: Vec<FlowRecordValue> = (linked.into_values().flatten())
+        .filter_map(|b| marks.remove(&b))
+        .collect();
+    found.sort_by_key(|m| m.value != records::PAID);
+    Ok(Some((r, found.into_iter().next())))
+}
+
+/// 債権管理の今の中身を添える。CS には額を出さない
+fn with_receivable(
+    mut out: Vec<FlowDraft>,
+    to: To,
+    r: &Receivable,
+    mark: Option<&FlowRecordValue>,
+    today: chrono::NaiveDate,
+) -> Vec<FlowDraft> {
+    let Some(d) = out.first_mut() else {
+        return out;
+    };
+    if r.due_on.is_some() {
+        // 期日は HubSpot の入金日で、数えた仮の日ではない
+        d.warnings.retain(|w| w != DUE_NOTE);
+    }
+    let promise = match r.promised_on {
+        Some(p) if p >= today => Some(format!(
+            "お客様から聞いた入金予定日は {} です。その日まで待ちます。",
+            day(p)
+        )),
+        Some(p) => Some(format!(
+            "お客様から聞いた入金予定日 {} を過ぎています。",
+            day(p)
+        )),
+        None => None,
+    };
+    let said = |v: &str| mark.is_some_and(|m| m.value == v);
+    if r.kind == Kind::Unpaid && said(records::PAID) {
+        d.warnings.insert(
+            0,
+            "HubSpot の債権管理は「未入金」、経理の印は「確かめた」で、食い違っています。経理に確かめてください".into(),
+        );
+    }
+    let state = match r.kind {
+        // 月末にまとめて「未入金」に入り、数日で着金済みへ移る請求も多いので、CS には言い切らない (D206)
+        Kind::Unpaid if to == To::Cs => "HubSpot の債権管理で「未入金」のステージに入っています。",
+        Kind::Unpaid => "HubSpot の債権管理は「未入金」です。",
+        Kind::Waiting => "HubSpot の債権管理は「着金待ち」のままです。",
+        Kind::Paid => {
+            "HubSpot の債権管理は、いま「着金済み」です。お客様への連絡は要りません。この行は次の読み取りで消えます。"
+        }
+        Kind::Before | Kind::Other => {
+            "HubSpot の債権管理は、いま「未入金」ではありません。HubSpot で今のステージを確かめてください。"
+        }
+    };
+    let head = match &promise {
+        Some(p) => format!("{state}{p}"),
+        None => state.to_string(),
+    };
+    if d.kind != FlowDraftKind::Mail {
+        let mut body = d.body_text.take().unwrap_or_default();
+        if to == To::Cs && r.kind == Kind::Unpaid {
+            // 言い切るのは、経理が「まだ入っていない」と印を付けたときだけ。印を読めないときも残す
+            if said(records::NOT_PAID) {
+                body = body.replace(UNSETTLED, OPS_CONTACTS);
+            } else if !body.contains(UNSETTLED) {
+                body = body.replace(OPS_CONTACTS, &format!("{UNSETTLED}{OPS_CONTACTS}"));
+            }
+        }
+        d.body_text = Some(format!("{head}\n\n{body}"));
+    }
+    if to == To::Cs {
+        return out;
+    }
+    let source = "HubSpot の債権管理";
+    let f = |label: &str, v: String| FlowDraftField {
+        label: label.into(),
+        current: Some(v),
+        proposed: None,
+        source: source.into(),
+    };
+    let none = || "（入っていません）".to_string();
+    d.fields.extend([
+        f("会社（HubSpot）", r.company.clone()),
+        f("請求金額（税込、HubSpot）", r.amount_text()),
+        f("期日（HubSpot）", r.due_on.map_or_else(none, day)),
+        f("入金予定日（約束日）", r.promised_on.map_or_else(none, day)),
+        f("請求書番号", r.invoice_no.clone().unwrap_or_else(none)),
+    ]);
+    out
 }
 
 /// 下書きを組み立てる (純粋)。`found` はこの取引の期日を過ぎた請求 (無ければ None、読めなければ理由)
@@ -248,13 +375,19 @@ fn field(label: &str, v: String) -> FlowDraftField {
     }
 }
 
+/// 未入金と言い切れないときの、CS への文
+const UNSETTLED: &str =
+    "入金があるかどうかを業務管理部が確かめているところで、まだ未入金とは決まっていません。";
+
+const OPS_CONTACTS: &str = "お客様への連絡は業務管理部がします。";
+
 /// CS の行: 額と催促の文を出さない
 fn cs(task: &FlowTask, found: &Result<Option<OverdueNotice>, String>) -> FlowDraft {
     let (company, head) = match found {
         Ok(Some(n)) if n.action == OverdueAction::Reminder && n.reminder_text.is_some() => (
             n.company.clone(),
             format!(
-                "{} の請求は、期日 {} を過ぎても入金が確かめられていません。お客様への連絡は業務管理部がします。",
+                "{} の請求は、期日 {} を過ぎても入金が確かめられていません。{OPS_CONTACTS}",
                 n.company,
                 day(n.due_on)
             ),
@@ -262,7 +395,7 @@ fn cs(task: &FlowTask, found: &Result<Option<OverdueNotice>, String>) -> FlowDra
         Ok(Some(n)) => (
             n.company.clone(),
             format!(
-                "{} の請求の期日 {} を過ぎています。入金があるかどうかを業務管理部が確かめているところで、まだ未入金とは決まっていません。",
+                "{} の請求の期日 {} を過ぎています。{UNSETTLED}",
                 n.company,
                 day(n.due_on)
             ),
@@ -272,7 +405,7 @@ fn cs(task: &FlowTask, found: &Result<Option<OverdueNotice>, String>) -> FlowDra
             let company = task.title.split("（入金の期日").next().unwrap_or_default();
             (
                 company.to_string(),
-                format!("{company} の請求の期日を過ぎたと知らせが出ています。入金があるかどうかを業務管理部が確かめているところで、まだ未入金とは決まっていません。"),
+                format!("{company} の請求の期日を過ぎたと知らせが出ています。{UNSETTLED}"),
             )
         }
     };

@@ -32,6 +32,7 @@ pub mod maekaku;
 pub mod members;
 pub mod order;
 pub mod read;
+pub(crate) mod receivables;
 pub mod records;
 pub mod roles;
 pub mod roles_guess;

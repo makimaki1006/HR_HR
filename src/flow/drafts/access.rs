@@ -27,7 +27,7 @@ pub(super) struct Viewer {
 
 /// 全社の売上・請求・入金が並ぶ決まり。確かめた担当と管理者だけに見せる
 /// (担当が決まらず回った先の人には見せない)
-const COMPANY_WIDE: [&str; 3] = ["J16b", "J16c", "J16d"];
+const COMPANY_WIDE: [&str; 4] = ["J16b", "J16c", "J16d", "J16f"];
 
 /// 営業側の決まりか (枝 `J15b` は元の番号で見る)
 fn sales_side(junction: &str) -> bool {
@@ -56,6 +56,17 @@ fn assignee_is(task: &FlowTask, email: &str) -> bool {
     ) && same(task.assignee_email.as_deref(), email)
 }
 
+/// 請求・入金の額が並ぶ行か
+pub(in crate::flow) fn shows_money(task: &FlowTask) -> bool {
+    COMPANY_WIDE.contains(&task.junction.as_str())
+        || (task.junction == "J16e" && task.key.ends_with(":to:ops"))
+}
+
+/// 確かめた役割の担当か (担当が決まらず回った先の人は入れない)
+pub(in crate::flow) fn confirmed_only(task: &FlowTask, email: &str) -> bool {
+    task.assignee_source == AssigneeSource::Confirmed && assignee_is(task, email)
+}
+
 /// 担当か管理者か (担当だけの下書きを見られる・押せる)
 pub(super) async fn is_owner(
     state: &Arc<AppState>,
@@ -77,10 +88,8 @@ pub(super) async fn is_owner(
     }
     // 入金の期日を過ぎた行 (J16e) の業務管理部向けは請求・入金の額が並ぶので、4-4 と同じ範囲にする。
     // CS 向け (`:to:cs`) は額を出さないので、ほかの営業側の行と同じ
-    if COMPANY_WIDE.contains(&task.junction.as_str())
-        || (task.junction == "J16e" && task.key.ends_with(":to:ops"))
-    {
-        return task.assignee_source == AssigneeSource::Confirmed && assignee_is(task, &v.email);
+    if shows_money(task) {
+        return confirmed_only(task, &v.email);
     }
     assignee_is(task, &v.email) || same(flow.deal_owner_email(&task.key).as_deref(), &v.email)
 }

@@ -500,6 +500,8 @@ pub enum RecordSource {
     OrderReturned,
     /// 入金の期日を過ぎた請求 (業務管理部と CS で 1 つずつ)。始まりは、期日
     OverduePayments,
+    /// 「着金待ち」のまま支払期日を過ぎた債権 (件数で 1 つ。[`super::receivables`])。始まりは、期日
+    WaitingReceivables,
     /// FS と BPO の両方に配られた会社 (件数で 1 つ)。始まりは、数えた日
     DuplicateCompanies,
 }
@@ -517,6 +519,7 @@ impl RecordSource {
             Self::NextMtg => "mtg_prepare_on",
             Self::OrderReturned => "order_signed_at",
             Self::OverduePayments => "payment_due_on",
+            Self::WaitingReceivables => "receivable_due_on",
             Self::DuplicateCompanies => "counted_on",
         }
     }
@@ -1464,7 +1467,9 @@ impl Rule {
             if self.kind != RuleKind::InStage
                 || self.object != ObjectKind::Deal
                 || self.start_property.as_deref() != Some(start)
-                || self.aggregate.is_some()
+                || (self.aggregate.is_some()
+                    && !(source == RecordSource::WaitingReceivables
+                        && self.aggregate == Some(Aggregate::Total)))
             {
                 e.push(p(format!(
                     "source を使う決まりは、取引の in_stage で、start_property を {start} にしてください"

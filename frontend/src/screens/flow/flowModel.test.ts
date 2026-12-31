@@ -87,7 +87,7 @@ describe("工程の順", () => {
     expect(stageOf("J18")).toBe("handover");
     expect(stageOf("J19")).toBe("first");
     expect(stageOf("J20")).toBe("listing");
-    expect(["J16b", "J16c", "J16d"].map(stageOf)).toEqual(["order", "order", "order"]);
+    expect(["J16b", "J16c", "J16d", "J16f"].map(stageOf)).toEqual(["order", "order", "order", "order"]);
     expect(stageOf("J20c")).toBe("operation");
     expect(stageOf("J21")).toBe("applicant");
     expect(stageOf("J21b")).toBe("applicant");

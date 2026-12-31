@@ -204,14 +204,25 @@ pub(super) fn overdue_rows(
     cs: Option<&str>,
 ) -> Vec<FlowRecord> {
     let head = overdue_head(company, due_on);
-    let row = |suffix: &str, what: &str, more: (&str, String)| FlowRecord {
+    overdue_rows_with(deal_id, &head, due_on, today, cs.map(|cs| (cs, due_on)))
+}
+
+/// [`overdue_rows`] の、題の頭 (`head`) と始まり (`start`) を決めて渡す形。`cs` は (担当, CS の行の始まり)
+pub(super) fn overdue_rows_with(
+    deal_id: &str,
+    head: &str,
+    start: NaiveDate,
+    today: NaiveDate,
+    cs: Option<(&str, NaiveDate)>,
+) -> Vec<FlowRecord> {
+    let row = |suffix: &str, what: &str, start: NaiveDate, more: (&str, String)| FlowRecord {
         id: deal_id.into(),
         title: format!("{head} {what}"),
         key_suffix: suffix.into(),
         props: [
             (
                 RecordSource::OverduePayments.start_property().to_string(),
-                due_on.to_string(),
+                start.to_string(),
             ),
             (more.0.to_string(), more.1),
         ]
@@ -221,9 +232,10 @@ pub(super) fn overdue_rows(
     let mut out = vec![row(
         TO_OPS,
         "入金の確かめと連絡",
+        start,
         (CHASE_ON, today.to_string()),
     )];
-    out.extend(cs.map(|cs| row(TO_CS, "CS への知らせ", (CS_OWNER, cs.into()))));
+    out.extend(cs.map(|(cs, on)| row(TO_CS, "CS への知らせ", on, (CS_OWNER, cs.into()))));
     out
 }
 

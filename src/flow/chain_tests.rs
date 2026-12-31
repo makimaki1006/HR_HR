@@ -91,6 +91,10 @@ const NO_DRAFT: &[(&str, &str)] = &[
         "J16",
         "会計ソフトのファイルは、取引ごとでなく月の J16b で出す",
     ),
+    (
+        "J16f",
+        "件数の行を開くと、会社・額・期日が並ぶ。足す材料は無い",
+    ),
     ("J17", "担当を決めるのは人。候補を出す部品は無い"),
 ];
 
@@ -115,7 +119,12 @@ const PROPERTIES: &[(&str, &str)] = &[
          contract_expiration_date company_name contract_plan amount sales_amount contract_period \
          invoice_sending_method invoice_mail_address_1 postcode_invoice mailing_address kaiyaku bpo_3 bpo_4 bpo_23 \
          forbidden_destination_of_call mensetu syoudaku teian customer_sheet_url teiki_mtg_houkoku_data \
-         date_of_next_action name_of_person_in_charge website_url",
+         date_of_next_action name_of_person_in_charge website_url \
+         billing_amount seikyuushobangou planned_deposit_date \
+         nyuukin_1 nyuukin_2 nyuukin_3 nyuukin_4 nyuukin_5 nyuukin_6 \
+         nyuukin_7 nyuukin_8 nyuukin_9 nyuukin_10 nyuukin_11 nyuukin_12 \
+         claim_day_1 claim_day_2 claim_day_3 claim_day_4 claim_day_5 claim_day_6 \
+         claim_day_7 claim_day_8 claim_day_9 claim_day_10 claim_day_11 claim_day_12",
     ),
     (
         "0-421",
@@ -201,6 +210,8 @@ struct World {
     unknown: Vec<String>,
     /// 読むように頼まれた、一覧に無い項目 (本物は黙って落とすので、打ち間違えても値が空になるだけ)
     unlisted: BTreeSet<String>,
+    /// 債権管理の検索だけ失敗させる
+    receivables_down: bool,
 }
 
 fn kind(s: &str) -> String {
@@ -593,6 +604,9 @@ async fn fake(State(st): State<Shared>, req: Request<Body>) -> Response {
     let body = to_bytes(req.into_body(), 1 << 20).await.unwrap();
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let mut w = st.lock().unwrap();
+    if w.receivables_down && path.ends_with("/search") && body.to_string().contains("52019783") {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     if method != "GET" && !path.ends_with("/search") && !path.ends_with("/batch/read") {
         w.writes.push(format!("{method} {path}"));
         return StatusCode::FORBIDDEN.into_response();
@@ -633,6 +647,7 @@ fn defs() -> Pipelines {
             d.stages.push((stage.into(), label.into()));
         }
     }
+    p.deals.push(super::receivables::tests::pipeline());
     p
 }
 
@@ -649,6 +664,7 @@ const BPO: &str = "753186575";
 const SHO: &str = "21724969";
 const KEI: &str = "22417753";
 const NOU: &str = "21596025";
+const SAI: &str = "21755268";
 const AGENT: &str = "681393283";
 const BAITO: &str = "741140824";
 const APP: &str = "t_3c8f8179ebedb62c890f1cf2c73ff9c8";
@@ -659,6 +675,8 @@ const FS_DEAL: &str = "1002";
 const KEI_DEAL: &str = "1003";
 const NOU_DEAL: &str = "1004";
 const NEXT_DEAL: &str = "1005";
+/// 債権管理の取引 (計上の取引の、支払い 1 回分)
+const PAY_DEAL: &str = "1006";
 const COMPANY: &str = "700";
 /// 取引に付いたもう 1 社 (主ではない)。ID が小さく先に返るので、1 件目を使う部品はこちらを拾う
 const OTHER_COMPANY: &str = "600";
@@ -1529,19 +1547,79 @@ async fn applicant(c: &mut Chain) {
     c.step("顧客に報告した", "2027-06-14T10:00", &[]).await;
 }
 
-/// 入金: 経理が請求ごとに印を付ける。期日 (6/30) を過ぎた「まだ」だけが業務管理部と CS に出る
+/// 計上の取引に付いた債権 (支払い 1 回分) を作る
+fn receivable(c: &Chain, id: &str, booked: &str, now: &str, stage: &str, due: &str) {
+    c.deal(
+        id,
+        now,
+        SAI,
+        stage,
+        &[
+            ("dealname", "架空商事 分割①"),
+            ("company_name", "架空商事"),
+            ("consultant", "201"),
+            ("billing_amount", "110000"),
+            ("seikyuushobangou", "A-1"),
+            ("claim_day_1", "2027-05-31"),
+            ("nyuukin_1", due),
+        ],
+    );
+    c.with(|w| w.link(("deals", id), ("deals", booked)));
+}
+
+fn titles(c: &Chain, junction: &str) -> Vec<String> {
+    (c.flow.snapshot().tasks.into_iter())
+        .filter(|t| t.junction == junction)
+        .map(|t| t.title)
+        .collect()
+}
+
+/// 入金: HubSpot の債権管理を正にする (D196・D199)。
+/// 着金待ちのまま期日 (6/22) を過ぎたら 3 営業日後に業務管理部へ件数で 1 行、「未入金」に入ったら業務管理部にはすぐ、
+/// CS には 3 営業日後から (D206)
 async fn payment(c: &mut Chain) {
-    c.record(KEI_DEAL, "payment_check", "", "not_paid").await;
-    c.step("まだ入金が無い (期日前)", "2027-06-29T10:00", &[])
+    receivable(
+        c,
+        PAY_DEAL,
+        KEI_DEAL,
+        "2027-06-15T10:00",
+        "52019783",
+        "2027-06-22",
+    );
+    c.step("着金待ち (期日の 2 営業日後)", "2027-06-24T10:00", &[])
         .await;
-    c.step(
-        "期日を過ぎた",
-        "2027-07-01T10:00",
-        &[("J16e", "cs1", "2027-07-01"), ("J16e", "ops", "2027-07-01")],
-    )
-    .await;
+    let ask = [("J16f", "ops", "2027-06-25")];
+    c.step("着金待ちのまま 3 営業日", "2027-06-25T10:00", &ask)
+        .await;
+    c.stage(PAY_DEAL, "2027-06-25T11:00", SAI, "52019784");
+    let rows = [("J16e", "cs1", "2027-06-30"), ("J16e", "ops", "2027-06-25")];
+    c.step("未入金に入れた", "2027-06-25T12:00", &rows[1..])
+        .await;
+    c.step("2 営業日後", "2027-06-29T10:00", &rows[1..]).await;
+    c.step("CS にも出る日", "2027-06-30T10:00", &rows).await;
+    c.set(
+        PAY_DEAL,
+        "2027-06-30T13:00",
+        &[("planned_deposit_date", "2027-07-08")],
+    );
     c.record(KEI_DEAL, "payment_check", "", "paid").await;
-    c.step("入金を確かめた", "2027-07-02T10:00", &[]).await;
+    c.step("約束日と、食い違う印を入れた", "2027-06-30T14:00", &rows)
+        .await;
+    for t in titles(c, "J16e") {
+        for want in [
+            "架空商事（入金の期日 2027/06/22・約束日 07/08 まで待つ）",
+            "HubSpot は「未入金」、経理の印は「確かめた」",
+        ] {
+            if !t.contains(want) {
+                c.errors.push(format!("題に「{want}」が無い: {t}"));
+            }
+        }
+        if t.contains("仮") || t.contains("110") {
+            c.errors.push(format!("題に「仮」か額がある: {t}"));
+        }
+    }
+    c.stage(PAY_DEAL, "2027-06-30T15:00", SAI, "52019785");
+    c.step("着金した", "2027-06-30T16:00", &[]).await;
 }
 
 /// 定期 MTG → 90 日前 → 60 日前 → 解約 → 再契約の先
@@ -2110,6 +2188,272 @@ async fn 入金の一覧は11月の計上分から並ぶ() {
         .collect();
     // 11 月分の期日 12/31 は休みで 1/4 と数え、1/5 に期日を過ぎる
     assert_eq!(got, [("3002", true), ("3003", true), ("3004", false)]);
+}
+
+async fn draft(c: &Chain, t: &FlowTask, now: &str) -> Vec<FlowDraft> {
+    let mut ctx = DraftCtx::for_test(Some(c.client.clone()), Some(c.audit.clone()));
+    ctx.now = at(&format!("{now}:00+09:00"));
+    if !t.object_id.is_empty() {
+        ctx.records = records::of_deal(&c.audit, &t.object_id).await.unwrap();
+    }
+    let d = drafts::for_junction(&t.junction).next().unwrap();
+    (d.build(t, &ctx).await).unwrap_or_else(|e| panic!("{}", e.0))
+}
+
+/// 印の一覧は、債権管理に無い請求と、印が債権管理と食い違う請求だけ。止まっている請求は会社と額で並べる (D196・D199)
+#[tokio::test]
+async fn 入金の一覧は債権管理に無い請求と食い違う請求だけ() {
+    let mut c = Chain::new("債権管理と入金の一覧").await;
+    for id in ["3001", "3002", "3003", "3004"] {
+        c.deal(id, "2027-05-10T10:00", KEI, "900001", &[]);
+    }
+    let now = "2027-06-01T10:00";
+    receivable(&c, "4001", "3001", now, "52019783", "2027-06-30");
+    receivable(&c, "4002", "3002", now, "52019785", "2027-06-30");
+    receivable(&c, "4003", "3003", now, "52019784", "2027-06-30");
+    // 3004 は債権が無い。ほかに、請求の前のまま期日を過ぎたもの・期日が空のもの
+    receivable(&c, "4005", "3001", now, "52019780", "2027-06-30");
+    receivable(&c, "4006", "3001", now, "52019783", "");
+    receivable(&c, "4007", "3001", now, "52019781", "");
+    c.record("3002", "payment_check", "", "not_paid").await;
+    c.record("3003", "payment_check", "", "paid").await;
+    c.watch_calendar = true;
+    c.step("", "2027-07-05T10:00", &[]).await;
+    let of = |j: &str| {
+        let all = c.flow.snapshot().tasks;
+        all.into_iter().find(|t| t.junction == j).unwrap()
+    };
+    let list = draft(&c, &of("J16d"), "2027-07-05T10:00").await;
+    let mut rows: Vec<_> = (list[0].payments.as_ref().unwrap().iter())
+        .map(|r| (r.deal_id.clone(), r.conflict, r.sheet.clone()))
+        .collect();
+    rows.sort();
+    let said = |s: &str| Some(format!("HubSpot の債権管理は「{s}」"));
+    assert_eq!(
+        rows,
+        [
+            ("3002".into(), true, said("着金済み")),
+            ("3003".into(), true, said("未入金")),
+            ("3004".into(), false, None),
+        ]
+    );
+    let stuck = list
+        .iter()
+        .find(|d| d.id == "stuck")
+        .expect("止まっている請求");
+    let body = stuck.body_text.as_ref().unwrap();
+    assert!(stuck.title.contains("2 件"), "{}", stuck.title);
+    assert!(
+        body.contains("架空商事　110,000 円　期日 2027-06-30"),
+        "{body}"
+    );
+    assert!(body.contains("期日 （入っていません）"), "{body}");
+    assert!(
+        body.contains("入金日が入っていない請求が 1 件あります"),
+        "{body}"
+    );
+
+    // 請求日が前の月までなのに、請求の前のままの分は、請求書の行に並ぶ
+    let list = draft(&c, &of("J16c"), "2027-07-05T10:00").await;
+    let send = list.iter().find(|d| d.id == "to-send").unwrap();
+    assert!(send.title.contains("2 件"), "{}", send.title);
+
+    // 未入金の下書き: 業務管理部には HubSpot の額と期日、CS には額を出さない。シートが無いので催促の案は出さない
+    let rows: Vec<FlowTask> = (c.flow.snapshot().tasks.into_iter())
+        .filter(|t| t.junction == "J16e")
+        .collect();
+    assert_eq!(rows.len(), 2);
+    for t in &rows {
+        let d = draft(&c, t, "2027-07-05T10:00").await;
+        let text = serde_json::to_string(&d).unwrap();
+        assert!(
+            text.contains("「未入金」のステージ") || text.contains("は「未入金」です"),
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("110,000"),
+            t.key.ends_with(":to:ops"),
+            "{text}"
+        );
+        assert!(!text.contains("期日は仮"), "{text}");
+        assert!(d.iter().all(|d| !d.id.starts_with("remind")), "{text}");
+    }
+
+    // 着金待ちの件数の行を開くと、会社・額・期日が並ぶ
+    let t = of("J16f");
+    assert_eq!(t.count, Some(1));
+    let got = super::members::read(
+        &c.client,
+        &table(),
+        &defs(),
+        &t.key,
+        "1234",
+        at("2027-07-05T10:00:00+09:00"),
+        c.flow.rule_records("J16f"),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.total, 1);
+    assert_eq!(got.items[0].id, "4001");
+    assert!(
+        (got.items[0].title).contains("架空商事　110,000 円　期日 2027-06-30"),
+        "{}",
+        got.items[0].title
+    );
+}
+
+/// 経理が「まだ入っていない」と入れた着金待ちは、1 件ずつの行 (J16e) だけに出し、件数の行 (J16f) に重ねない。
+/// 回収不能などの債権しか無い請求の印は、印の一覧の先頭に食い違いとして出す
+#[tokio::test]
+async fn 印のある請求は二重に出さず_消えもしない() {
+    let mut c = Chain::new("印と債権").await;
+    for id in ["3001", "3002", "3003"] {
+        c.deal(id, "2027-05-10T10:00", KEI, "900001", &[]);
+        c.record(id, "payment_check", "", "not_paid").await;
+    }
+    let now = "2027-06-01T10:00";
+    receivable(&c, "4001", "3001", now, "52019783", "2027-06-30");
+    receivable(&c, "4002", "3002", now, "52035896", "2027-06-30");
+    receivable(&c, "4003", "3003", now, "52019780", "2027-08-31");
+    c.watch_calendar = true;
+    c.step("", "2027-07-05T10:00", &[]).await;
+    let all = c.flow.snapshot().tasks;
+    let mine: BTreeSet<&str> = (all.iter())
+        .filter(|t| t.junction == "J16e")
+        .map(|t| t.object_id.as_str())
+        .collect();
+    assert_eq!(mine, BTreeSet::from(["4001"]));
+    assert_eq!(titles(&c, "J16f"), Vec::<String>::new());
+    let t = all.iter().find(|t| t.junction == "J16d").unwrap();
+    let list = draft(&c, t, "2027-07-05T10:00").await;
+    let mut rows: Vec<_> = (list[0].payments.as_ref().unwrap().iter())
+        .map(|r| (r.deal_id.as_str(), r.conflict, r.sheet.clone().unwrap()))
+        .collect();
+    rows.sort();
+    let said = |s: &str| format!("HubSpot の債権管理は「{s}」");
+    assert_eq!(
+        rows,
+        [
+            ("3002", true, said("回収不能")),
+            ("3003", true, said("請求書日付入力"))
+        ]
+    );
+}
+
+/// CS の文は、経理が「まだ入っていない」と入れたときだけ言い切る。計上の取引が 2 つなら「確かめた」を先に見る (D206)
+#[tokio::test]
+async fn csの文は経理の印があるときだけ言い切る() {
+    const UNSETTLED: &str = "まだ未入金とは決まっていません";
+    let mut c = Chain::new("CS の文").await;
+    for id in ["3001", "3002"] {
+        c.deal(id, "2027-05-10T10:00", KEI, "900001", &[]);
+    }
+    let now = "2027-07-01T10:00";
+    receivable(&c, "4001", "3001", now, "52019784", "2027-06-30");
+    c.with(|w| w.link(("deals", "4001"), ("deals", "3002")));
+    c.step("", "2027-07-06T10:00", &[]).await;
+    let row = (c.flow.snapshot().tasks.into_iter())
+        .find(|t| t.key.ends_with(":to:cs"))
+        .unwrap();
+    for (first, second, settled, clash) in [
+        ("", "", false, false),
+        ("not_paid", "", true, false),
+        ("not_paid", "paid", false, true),
+        ("paid", "not_paid", false, true),
+    ] {
+        c.record("3001", "payment_check", "", first).await;
+        c.record("3002", "payment_check", "", second).await;
+        let text = serde_json::to_string(&draft(&c, &row, "2027-07-06T10:00").await).unwrap();
+        assert_eq!(
+            !text.contains(UNSETTLED),
+            settled,
+            "{first}/{second} {text}"
+        );
+        assert_eq!(
+            text.contains("食い違っています"),
+            clash,
+            "{first}/{second} {text}"
+        );
+    }
+}
+
+/// 読めない間は、前に読めた分を時点つきで出す。一度も読めていなければ、未入金と決めつけず何も出さない
+#[tokio::test]
+async fn 債権管理を読めないとき未入金と決めつけない() {
+    for read_before in [true, false] {
+        let mut c = Chain::new("債権管理を読めない").await;
+        c.deal(KEI_DEAL, "2027-05-10T10:00", KEI, "900002", &[]);
+        receivable(
+            &c,
+            PAY_DEAL,
+            KEI_DEAL,
+            "2027-06-25T10:00",
+            "52019784",
+            "2027-06-24",
+        );
+        if read_before {
+            c.step("", "2027-07-01T10:00", &[]).await;
+        }
+        c.with(|w| w.receivables_down = true);
+        c.step("", "2027-07-01T11:00", &[]).await;
+        let n = titles(&c, "J16e").len();
+        assert_eq!(n, if read_before { 2 } else { 0 });
+        let said = c
+            .flow
+            .response(at("2027-07-01T11:00:00+09:00"), |_| true)
+            .problems;
+        let want = if read_before {
+            "07/01 10:00に読めた内容で出しています"
+        } else {
+            "経理のシートと人の印の分だけを出しています"
+        };
+        assert!(said.iter().any(|p| p.contains(want)), "{said:?}");
+    }
+}
+
+/// 経理のシートで未入金と分かった請求も、HubSpot が「着金待ち」なら未入金の行にせず、件数の行に添える
+#[tokio::test]
+async fn シートの未入金は債権管理のステージに合わせる() {
+    let mut c = Chain::new("シートと債権管理").await;
+    c.key = true;
+    c.deal(KEI_DEAL, "2027-05-10T10:00", KEI, "900002", &[]);
+    receivable(
+        &c,
+        PAY_DEAL,
+        KEI_DEAL,
+        "2027-06-01T10:00",
+        "52019783",
+        "2027-06-30",
+    );
+    receivable(
+        &c,
+        "1007",
+        KEI_DEAL,
+        "2027-06-30T09:00",
+        "52019784",
+        "2027-06-30",
+    );
+    for id in [PAY_DEAL, "1007"] {
+        let rec = FlowRecord {
+            id: id.into(),
+            title: "架空商事".into(),
+            key_suffix: ":to:ops".into(),
+            ..Default::default()
+        };
+        c.feed(RecordSource::OverduePayments, "2027-06-30", rec);
+    }
+    c.step("", "2027-07-05T10:00", &[]).await;
+    let mine: Vec<String> = (c.flow.snapshot().tasks.into_iter())
+        .filter(|t| t.junction == "J16e")
+        .map(|t| t.object_id)
+        .collect();
+    assert_eq!(mine, ["1007", "1007"]);
+    let waiting = c.flow.rule_records("J16f").unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert!(waiting[0]
+        .title
+        .contains("経理のシートでも入金が見つからない"));
 }
 
 /// 分かれ道: 掲載したが応募が無い・掲載中の求人が 0 件になった
@@ -2892,25 +3236,29 @@ async fn go_live(c: &mut Chain) {
     // 前の BPO のアポ獲得者が残っている 2 件も、会議と案内を出す (D163)。商談の日を過ぎたら消える
     want.extend([("前:J06c", "fs1", "2026-12-21"); 2]);
     // 前に期日を過ぎた入金: 業務管理部の行は畳まず、期限を動かし始める日にする。CS の行は畳む (D126)
-    for (suffix, prop) in [
-        (":to:ops", ("chase_on", "2027-01-04")),
-        (":to:cs", ("cs_owner", "201")),
-    ] {
-        let rec = FlowRecord {
-            id: KEI_DEAL.into(),
-            title: "架空商事".into(),
-            key_suffix: suffix.into(),
-            props: [(prop.0.to_string(), prop.1.to_string())].into(),
-            ..Default::default()
-        };
-        c.feed(RecordSource::OverduePayments, "2026-12-10", rec);
-    }
+    // 12/31 が期日の着金待ちは、休みを直した 1/4 から 3 営業日後の 1/7 に出る
+    receivable(
+        c,
+        PAY_DEAL,
+        KEI_DEAL,
+        "2026-12-11T10:00",
+        "52019784",
+        "2026-12-10",
+    );
+    receivable(
+        c,
+        "1007",
+        KEI_DEAL,
+        "2026-12-11T10:00",
+        "52019783",
+        "2026-12-31",
+    );
     want.extend([
         ("J16e", "ops", "2027-01-04"),
-        ("前:J16e", "cs1", "2026-12-11"),
+        ("前:J16e", "cs1", "2026-12-16"),
     ]);
     c.step("動かし始める日", "2027-01-04T10:00", &want).await;
-    c.fed.clear();
+    c.stage(PAY_DEAL, "2027-01-05T09:00", SAI, "52019785");
     let mut want = both.to_vec();
     want.extend([
         ("J07", "fs1", "2027-01-05"),
@@ -2918,6 +3266,10 @@ async fn go_live(c: &mut Chain) {
         ("J08", "fs1", "2027-01-06"),
     ]);
     c.step("2 日後", "2027-01-06T10:00", &want).await;
+    want.retain(|w| !["J06b", "J07"].contains(&w.0));
+    want.extend([("J09", "fs1", "2027-01-07"), ("J16f", "ops", "2027-01-07")]);
+    c.step("着金の確かめが出る日", "2027-01-07T10:00", &want)
+        .await;
 }
 
 /// 暦の行。取引が無くても出る。月初の行は、済みにするまで残り、済みにすると翌月まで出ない
