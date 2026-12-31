@@ -725,6 +725,25 @@ fn occurrences_without_readable_time_use_midnight() {
     assert_eq!((rows.len(), without_time), (1, 1));
 }
 
+/// 時刻の読み方を直した後の取り込みでは、同じ行の時刻だけが変わる（行の鍵は日付なので、行は増えない）。
+#[test]
+fn minutes_in_japanese_do_not_change_row_keys() {
+    let rows = |jikan: &str| {
+        let d = deal(
+            &[("2027-01-08", "2027-01-04T00:00:00Z")],
+            &[(jikan, "2027-01-04T00:00:00Z")],
+        );
+        meeting_import::email_invitations(&d).0
+    };
+    let plain = rows("13:00");
+    for jikan in ["13時30分", "13時半", "午後1時30分", "１３時３０分"] {
+        let got = rows(jikan);
+        assert_eq!(got[0].scheduled_at, "2027-01-08T04:30:00Z", "{jikan}");
+        assert_eq!(got[0].source_key, plain[0].source_key);
+        assert_eq!(got[0].occurrence_key, plain[0].occurrence_key);
+    }
+}
+
 #[test]
 fn deal_without_rooms_makes_no_rows_and_counts_no_occurrence() {
     let mut d = deal(&[("2027-01-08", "2027-01-04T00:00:00Z")], &[]);

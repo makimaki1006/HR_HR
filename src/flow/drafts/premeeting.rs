@@ -1910,6 +1910,7 @@ mod tests {
         for (raw, text) in [
             ("", "時刻が入っていません"),
             ("午後のどこか", "が読めません"),
+            ("13時三十分", "が読めません"),
         ] {
             let mut w = world(&[]);
             w.deal["properties"][TIME_PROP] = json!(raw);
@@ -1917,6 +1918,21 @@ mod tests {
             assert!(warned(&drafts[1], text), "{:?}", drafts[1].warnings);
             let body = drafts[1].body_text.as_ref().unwrap();
             assert!(body.contains("日時: 2026年12月16日（水）\n"), "{body}");
+        }
+        for raw in [
+            "13時30分",
+            "13時半",
+            "13時30分〜",
+            "午後1時30分",
+            "１３時３０分",
+        ] {
+            let mut w = world(&[]);
+            w.deal["properties"][TIME_PROP] = json!(raw);
+            let drafts = build_with(w).await;
+            let subject = &drafts[1].mail.as_ref().unwrap().subject;
+            assert!(subject.contains("（水）13:30"), "{raw}: {subject}");
+            let body = drafts[1].body_text.as_ref().unwrap();
+            assert!(body.contains("（水）13:30"), "{raw}: {body}");
         }
         assert!(time_warning("3時", parse_jikan("3時"))
             .unwrap()

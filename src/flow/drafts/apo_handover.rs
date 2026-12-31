@@ -1755,6 +1755,47 @@ mod tests {
         assert_eq!(*fake.calls.lock().unwrap(), 0, "Zoom を呼ばない");
     }
 
+    /// 「13時30分」を 13:00 と読んで作った前の会議は、消さずに「残っています」と知らせ、案内は 13:30 にする
+    #[tokio::test]
+    async fn 分のある時刻は会議と案内の両方に効き_前の会議が残っていると出す() {
+        let mut made = made_before();
+        made.draft_id = "zoom@2026-12-20T13:00".into();
+        for time in [
+            "13時30分",
+            "13時半",
+            "13時30分〜",
+            "午後1時30分",
+            "１３時３０分",
+        ] {
+            let mut fake = base_fake();
+            fake.deal["jikan"] = json!(time);
+            let (hs, _st) = start(fake).await;
+            let mut ctx = ctx_with(hs, &[("fs_assign", json!({"owner_id": "102"}))]);
+            ctx.actions = vec![made.clone()];
+            let drafts = DRAFTER.build(&task(), &ctx).await.unwrap();
+            let zoom = find(&drafts, "zoom");
+            assert_eq!(zoom.id, "zoom@2026-12-20T13:30", "{time}");
+            assert!(zoom.body_text.is_none(), "13:00 の会議の URL は使わない");
+            let mail = drafts.iter().find_map(|d| d.mail.as_ref()).unwrap();
+            assert!(mail.subject.contains("13:30"), "{time}: {}", mail.subject);
+        }
+        // 分が読めなければ、会議の案を作らず、案内にも時刻を入れない
+        let mut fake = base_fake();
+        fake.deal["jikan"] = json!("13時三十分");
+        let (hs, _st) = start(fake).await;
+        let ctx = ctx_with(hs, &[("fs_assign", json!({"owner_id": "102"}))]);
+        let drafts = DRAFTER.build(&task(), &ctx).await.unwrap();
+        let zoom = find(&drafts, "zoom");
+        assert!(zoom.would_send.is_empty());
+        assert!(
+            zoom.warnings
+                .iter()
+                .any(|w| w.contains("時刻が無いか読めない")),
+            "{:?}",
+            zoom.warnings
+        );
+    }
+
     #[tokio::test]
     async fn 時刻が無ければ会議の案を作らない() {
         let mut fake = base_fake();
@@ -1775,6 +1816,11 @@ mod tests {
             ("10:00", "zoom@2026-12-20T10:00", true),
             ("15:00", "zoom@2026-12-20T15:00", false),
             ("１５：００", "zoom@2026-12-20T15:00", false),
+            ("13時30分", "zoom@2026-12-20T13:30", false),
+            ("13時半", "zoom@2026-12-20T13:30", false),
+            ("13時30分〜", "zoom@2026-12-20T13:30", false),
+            ("午後1時30分", "zoom@2026-12-20T13:30", false),
+            ("１３時３０分", "zoom@2026-12-20T13:30", false),
         ] {
             let mut fake = base_fake();
             fake.deal["jikan"] = json!(time);

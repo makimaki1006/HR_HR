@@ -3269,6 +3269,42 @@ fn 受け取りは同じ担当の前日の確認にまとめる() {
     let mut tasks = both(&run, "2026-12-17");
     fold(&run, &mut tasks);
     assert_eq!(rows(&tasks), [row("J07", false)]);
+    // 新規営業のアポの会議と案内 (J06c) も同じ形。添える文は、受け取りでなく会議と案内
+    let sales = |id: &str| OwnerInfo {
+        email: format!("{id}@example.com"),
+        name: format!("担当{id}"),
+        teams: vec!["新規営業".into()],
+        active: true,
+    };
+    run.owners.insert("401".into(), sales("sales1"));
+    let own = |day: &str| {
+        rec(
+            "40",
+            SHO,
+            "52035886",
+            &[
+                ("hubspot_owner_id", "401"),
+                (&entered("52035886"), "2026-12-16T00:30:00Z"),
+                ("scheduled_business_meeting_date", day),
+            ],
+        )
+    };
+    let both = |run: &Run, day: &str| -> Vec<(String, bool)> {
+        let mut tasks: Vec<FlowTask> = ["J06c", "J07"]
+            .iter()
+            .flat_map(|j| run.run(j, &[own(day)]).tasks)
+            .collect();
+        fold(run, &mut tasks);
+        let noted = |t: &FlowTask| t.title.ends_with("（会議と案内の用意もまだです）");
+        (tasks.iter())
+            .map(|t| (t.junction.clone(), noted(t)))
+            .collect()
+    };
+    assert_eq!(both(&run, "2026-12-17"), [row("J07", true)]);
+    assert_eq!(both(&run, "2026-12-25"), [row("J06c", false)]);
+    let key = run.one("J06c", &[own("2026-12-17")]).key;
+    run.done.insert(key);
+    assert_eq!(both(&run, "2026-12-17"), [row("J07", false)]);
     // 表に無い決まり・自分の ID には書けない
     for bad in ["J99", "J06b"] {
         let mut cfg = FlowConfig::default_rules();
