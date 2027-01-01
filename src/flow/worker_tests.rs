@@ -3762,6 +3762,95 @@ async fn 古い応募は件数の1行で残す() {
         .any(|(_, _, b)| b.contains("\"limit\":1}") && b.contains(&end)));
 }
 
+/// 朝の数え直しが時間の上限で切れたら、前に数えた件数のまま行が出ている人数を知らせる。数え終われば消える
+#[tokio::test]
+async fn 数え直しが上限で切れたら前に数えた件数だと知らせる() {
+    let deal = json!({"id": "70", "properties": {
+        "dealname": "架空取引70", "pipeline": "753186575", "dealstage": "1095387442",
+        "hubspot_owner_id": "101", "hubspot_owner_assigneddate": "2026-12-01T01:00:00Z"
+    }});
+    let (client, _) = start_fake(Fake {
+        results: vec![("\"101\"".into(), deal)],
+        totals: vec![("\"101\"".into(), 234)],
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    let note = |r: &super::FlowTasksResponse| -> Vec<String> {
+        (r.problems.iter())
+            .filter(|p| p.contains("前に数えた件数のままです"))
+            .cloned()
+            .collect()
+    };
+    let cycle = |t: &'static str| {
+        let (flow, client) = (flow.clone(), client.clone());
+        async move {
+            flow.run_cycle(&client, None, at(t), "1234").await;
+            flow.response(at(t), |_| true)
+        }
+    };
+    cycle(NOW).await;
+    flow.count_owners(&client, at(NOW)).await;
+    // 次の日の朝。数え直す前は、いつもの順番待ちなので知らせない
+    let morning = "2026-12-17T07:05:00+09:00";
+    assert!(note(&cycle(morning).await).is_empty());
+    let s = flow
+        .count_owners_within(&client, at(morning), Duration::ZERO)
+        .await;
+    assert_eq!(s.searches, 1); // 再架電日のまとめ読みだけ
+    let r = cycle("2026-12-17T07:20:00+09:00").await;
+    let told = note(&r);
+    assert!(
+        told.iter().any(|p| p.contains("配ったリストに架電する")
+            && p.contains("担当者 1 人分は、前に数えた件数のままです")),
+        "{:?}",
+        r.problems
+    );
+    assert!(r
+        .tasks
+        .iter()
+        .any(|t| t.key == "J04:owner:101" && t.count == Some(234)));
+    // 続きを数え終われば消える
+    flow.count_owners(&client, at("2026-12-17T07:20:00+09:00"))
+        .await;
+    assert!(note(&cycle("2026-12-17T07:35:00+09:00").await).is_empty());
+}
+
+/// 前に数えた人とまだ数えていない人が混ざったら、2 つの文に分ける
+#[tokio::test]
+async fn 数え残しは前に数えた人とまだの人を分けて知らせる() {
+    let deal = json!({"id": "70", "properties": {
+        "dealname": "架空取引70", "pipeline": "753186575", "dealstage": "1095387442",
+        "hubspot_owner_id": "101", "hubspot_owner_assigneddate": "2026-12-01T01:00:00Z"
+    }});
+    let (client, _) = start_fake(Fake {
+        results: vec![("\"101\"".into(), deal)],
+        totals: vec![("\"101\"".into(), 234)],
+        // 2 人目で読めなくなる
+        fail: Some("\"201\"".into()),
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    flow.count_owners(&client, at(NOW)).await;
+    let morning = at("2026-12-17T07:05:00+09:00");
+    flow.run_cycle(&client, None, morning, "1234").await;
+    flow.count_owners_within(&client, morning, Duration::ZERO)
+        .await;
+    let later = at("2026-12-17T07:20:00+09:00");
+    flow.run_cycle(&client, None, later, "1234").await;
+    let r = flow.response(later, |_| true);
+    for want in [
+        "担当者 1 人分は、前に数えた件数のままです",
+        "2 人のうち 1 人はまだ数えていません",
+    ] {
+        let found =
+            (r.problems.iter()).any(|p| p.contains("配ったリストに架電する") && p.contains(want));
+        assert!(found, "{want}: {:?}", r.problems);
+    }
+}
+
 /// D273: 最後の動きが半年より前の分は件数に入れず、外した件数を行に書く。開いた一覧も同じ条件で読む
 #[tokio::test]
 async fn 半年より前の不通は数えず_一覧も同じ条件で読む() {

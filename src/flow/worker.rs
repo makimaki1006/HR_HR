@@ -2356,6 +2356,14 @@ impl FlowState {
                     .collect();
                 // まだ数えていない人を先に、次に数えたのが古い人
                 todo.sort();
+                // 前に数えた件数のまま行が出ている分 (0 件の人は行が無いので入れない)
+                let old_counts: Vec<String> = (todo.iter())
+                    .filter(|(_, id)| {
+                        let shown = |r: &FlowRecord| r.weight != Some(0);
+                        counts.get(id).is_some_and(|(r, _)| r.iter().any(shown))
+                    })
+                    .map(|(_, id)| id.clone())
+                    .collect();
                 if todo.is_empty() {
                     // 数える人が残っていなければ、前の失敗も残っていない
                     inner.owner_failed.remove(&rule.rule.id);
@@ -2373,6 +2381,12 @@ impl FlowState {
                     });
                 }
                 let mut rp = Vec::new();
+                // 前の数え直しが時間の上限で切れた: まだ数え直していない分は、前に数えた件数のまま (D273 のレビュー)
+                if inner.owner_left.contains_key(&rule.rule.id)
+                    && !inner.owner_failed.contains(&rule.rule.id)
+                {
+                    rp.extend(old_counts_note(&rule.rule.label, &old_counts));
+                }
                 if inner.owner_failed.contains(&rule.rule.id) {
                     failed = true;
                     rp.push(format!(
@@ -3000,6 +3014,16 @@ impl FlowState {
         client: &HubSpotClient,
         now: DateTime<FixedOffset>,
     ) -> ReadStats {
+        self.count_owners_within(client, now, OWNER_COUNTS_LIMIT)
+            .await
+    }
+
+    pub(super) async fn count_owners_within(
+        &self,
+        client: &HubSpotClient,
+        now: DateTime<FixedOffset>,
+        limit: Duration,
+    ) -> ReadStats {
         let _guard = self.cycle.lock().await;
         let started = Instant::now();
         let mut stats = ReadStats::default();
@@ -3044,7 +3068,7 @@ impl FlowState {
             let mut stopped = false;
             let total = job.todo.len();
             for id in job.todo {
-                if started.elapsed() >= OWNER_COUNTS_LIMIT {
+                if started.elapsed() >= limit {
                     tracing::warn!(rule = %job.rule.rule.id, counted = counted.len(), "flow: 担当ごとの件数を時間の上限で切り上げました");
                     break;
                 }
@@ -3200,6 +3224,28 @@ impl FlowState {
                 .collect(),
         }
     }
+}
+
+/// 数え直しが途中で切れ、前に数えた件数のままの担当があることの知らせ
+fn old_counts_note(label: &str, ids: &[String]) -> Option<String> {
+    let people = ids.iter().filter(|id| *id != ORPHANS).count();
+    let mut who = Vec::new();
+    if people > 0 {
+        who.push(if ids.iter().any(|id| id == super::detect::TOTAL_KEY) {
+            "この行".to_string()
+        } else {
+            format!("担当者 {people} 人分")
+        });
+    }
+    if people < ids.len() {
+        who.push("退職した人・担当が空の分".into());
+    }
+    (!who.is_empty()).then(|| {
+        format!(
+            "「{label}」: {}は、前に数えた件数のままです（数え直しが時間内に終わりませんでした。続きを数え、次の周回で出します）",
+            who.join("と、")
+        )
+    })
 }
 
 /// この決まりの見る範囲より前の分を、別の決まりが数えているか (D198・D236)
