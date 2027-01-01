@@ -7,7 +7,7 @@
 //! | J26d 合意書の返事を確かめる | 送って 5 営業日 (先に満了するなら満了日) | 返った日が入った |
 //! | J26e 計上にキャンセルの取引を作る | 返った日が入った | 計上にキャンセルの取引ができた |
 //! | J26f 返金する | 返金ありで、キャンセル計上済になった | 債権が「返金済」になったか、返金・相殺を入れた |
-//! | J26g 納品管理を閉じる | キャンセル計上済なのに納品管理が続いている | 解約済などへ移したか、「閉じない」と理由を入れた。続きの契約が計上にあれば出さない |
+//! | J26g 納品管理を閉じる | キャンセル計上済なのに納品管理が続いている | 解約済などへ移したか、「閉じない」と理由を入れた。続きの契約が計上にあり、この取引で続いていれば出さない |
 //!
 //! - HubSpot には書かない。始まりと承認は [`records`]、計上・債権・納品管理は HubSpot を読む (Search は使わない)
 //! - 「どの契約のキャンセルか」が 1 つに決まるときだけ、承認を写し、計上ができた・返金済とみなし、閉じる行を出す。
@@ -210,8 +210,11 @@ struct Link {
     before: bool,
     /// キャンセルしたのは次の期間の分だけ (今の契約は満了まで続くので、満了日。閉じるのはその日から)
     runs_until: Option<NaiveDate>,
-    /// キャンセルの後に、続きの契約が計上されている
+    /// キャンセルの後に、続きの契約が計上されていて、この納品管理の取引で続いている
     continued: bool,
+    /// 続きの契約は計上されているが、この納品管理の取引では続いていない・続いていると言い切れない
+    /// (閉じる行に添える文)
+    moved: Option<&'static str>,
     /// 続きとは言い切れないが、申し出の後に同じ会社の計上がある
     other_new: bool,
     /// この契約の債権が「返金済」になった
@@ -248,6 +251,41 @@ fn is_cancel(d: &CompanyDeal) -> bool {
 
 fn is_closed(stage: &str) -> bool {
     ENDED_STAGES.contains(&stage) || stage == ENDED_OPTION
+}
+
+/// 続きの契約が別の納品管理の取引にあるときに、閉じる行に添える文
+const MOVED: &str =
+    "。続きの契約は別の納品管理の取引にあるので、「閉じない」は入れずに、この取引を閉じる";
+/// 続きの契約がどの納品管理の取引にあるかを言い切れないときに添える文
+const MOVED_MAYBE: &str = "。閉じる前に、続きの契約の納品管理があるかを確かめる";
+
+/// 続きの契約の計上 `next` が、申し出の後にできた別の納品管理の取引 `fresh` にあるか。
+/// None = 当てはまる取引が無い (この取引で続いている)。`start` はこの取引の契約開始日
+fn moved_to(
+    next: &CompanyDeal,
+    start: Option<NaiveDate>,
+    fresh: &[&CompanyDeal],
+    deals: &[CompanyDeal],
+) -> Option<&'static str> {
+    let on = next.contract_start?;
+    let begins = |d: &&CompanyDeal, day| d.contract_start == Some(day);
+    let bookings = |day| {
+        (deals.iter())
+            .filter(|d| d.pipeline == BOOKING && !is_cancel(d) && begins(d, day))
+            .count()
+    };
+    let same = fresh.iter().filter(|d| begins(d, on)).count();
+    // 同じ日に始まる計上がほかにもある・この取引も同じ日に始まるなら、どれの分かを言い切らない
+    if same > 0 && same >= bookings(on) && start != Some(on) {
+        return Some(MOVED);
+    }
+    // ほかの計上の分と分かる、期間も当てはまらない取引だけなら、続きの分ではない
+    (fresh.iter())
+        .any(|d| {
+            (d.contract_start)
+                .is_none_or(|s| bookings(s) == 0 || near_to(Some(s), d.contract_end, on).is_some())
+        })
+        .then_some(MOVED_MAYBE)
 }
 
 /// 契約と、同じ会社の取引 (`deals`) を照らす。`many` は取引が多く、別の契約があるかを見ていない会社。
@@ -361,13 +399,24 @@ fn link(
     }
     let ids: Vec<String> = mine.iter().map(|d| d.id.clone()).collect();
     let last = mine.iter().map(|d| since(d)).max();
-    // 続きと言い切れるのは、種別が続きの契約で、別の契約の続きでなく、キャンセルした分そのものでもないとき
-    let continued = newer.iter().any(|n| {
-        let same = mine.iter().any(|c| c.contract_start == n.contract_start);
-        RENEWED.contains(&n.contract_type.as_str())
-            && rivals(n, asked).is_none()
-            && last.is_some_and(|l| n.created_ms > l || !same)
-    });
+    // 続きの契約と言い切れるのは、種別が続きの契約で、別の契約の続きでなく、キャンセルした分そのものでもないとき
+    let fresh: Vec<&CompanyDeal> = (deals.iter())
+        .filter(|o| is_delivery(&o.pipeline) && o.id != deal.id && o.created_ms >= asked)
+        .collect();
+    let places: Vec<Option<&'static str>> = (newer.iter())
+        .filter(|n| {
+            let same = mine.iter().any(|c| c.contract_start == n.contract_start);
+            RENEWED.contains(&n.contract_type.as_str())
+                && rivals(n, asked).is_none()
+                && last.is_some_and(|l| n.created_ms > l || !same)
+        })
+        .map(|n| moved_to(n, start, &fresh, deals))
+        .collect();
+    // この取引で続いている分が 1 つでもあれば、この契約は続いている
+    let continued = places.contains(&None);
+    let moved = (places.iter().flatten().copied())
+        .filter(|_| !continued)
+        .max_by_key(|m| *m == MOVED_MAYBE);
     let all_booked = !mine.is_empty() && mine.iter().all(|d| d.stage == BOOKED);
     // 別の契約と同じ近さ (同じ期間の契約が 2 つ) は、人が番号で決める所なので注意しない
     let doubts: Vec<String> = (mine.iter().filter(|_| !log.booking.is_empty()))
@@ -402,6 +451,7 @@ fn link(
             .collect(),
         ids,
         continued,
+        moved,
         other_new: !continued && !newer.is_empty(),
         refunded: deals.iter().any(|d| {
             let at = d.stage_entered.map(ms);
@@ -418,7 +468,7 @@ pub(super) struct Cancel {
     pub rows: HashMap<RecordSource, Vec<FlowRecord>>,
     /// 行を止める取引
     pub hold: HashSet<String>,
-    /// 「閉じない」と入れたか、続きの契約が計上にあると言い切れた取引。計上がキャンセルでも、ふだんの行を出す
+    /// 「閉じない」と入れたか、続きの契約が計上にあり、この取引で続いている取引。計上がキャンセルでも、ふだんの行を出す
     pub kept: HashSet<String>,
     /// 計上のキャンセルの取引 → 相談で入った承認
     pub approved: HashMap<String, FlowRecordValue>,
@@ -608,6 +658,7 @@ pub(super) fn judge<'a>(
         if l.ids.iter().any(|i| used[i] > 1) {
             l.unsure.append(&mut l.ids);
             (l.booked, l.stuck, l.continued, l.doubt) = (None, None, false, None);
+            l.moved = None;
         }
     }
     let mut unsure: HashSet<String> = HashSet::new();
@@ -619,12 +670,12 @@ pub(super) fn judge<'a>(
         let l = found.clone().unwrap_or_default();
         unsure.extend(l.unsure.iter().cloned());
         let goes_on = l.continued || log.kept.is_some();
-        let moved = if goes_on {
+        let list = if goes_on {
             &mut out.kept
         } else {
             &mut out.hold
         };
-        moved.insert(id.clone());
+        list.insert(id.clone());
         if let Some(m) = &l.missing {
             let note = format!("相談に{m}。番号がそろうと、相談の承認が入ります");
             doubts.extend(l.found.iter().map(|f| (f.clone(), note.clone())));
@@ -707,6 +758,8 @@ pub(super) fn judge<'a>(
             if !closed && !goes_on {
                 let note = if near.is_some_and(|c| c.many) {
                     "。同じ会社の取引が多いので、閉じる前に、続きの契約が無いかを確かめる"
+                } else if let Some(m) = l.moved {
+                    m
                 } else if l.other_new {
                     "。申し出の後に、同じ会社の新しい計上があります。閉じる前に、続きの契約が無いかを確かめる"
                 } else {

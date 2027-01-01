@@ -768,3 +768,288 @@ fn 閉じないと入れた契約だけに印を付け_合わない番号には�
     let c = on(&own, vec![mine()]);
     assert!(c.kept.contains(DEAL) && c.hold.is_empty());
 }
+
+/// PR #890 のレビューの 21 場面と、続きの契約の納品管理の見分け。
+/// 左から: 出る段・承認が写る計上・ふだんの行が戻るか・行の題に入る文
+#[test]
+fn 番号と続きの契約の場面ごとに_出る行と戻る行が決まる() {
+    let c =
+        |id: &str, start: &str, created: &str| booking(id, "キャンセル", BOOKED, start, created);
+    let a = || c("51", "2026-12-01", "2027-01-12");
+    let b = || c("52", "2027-03-01", "2027-01-12");
+    let staged = |stage: &str| CompanyDeal {
+        stage: stage.into(),
+        ..b()
+    };
+    let n = |num: &str| {
+        let mut own = approved(0);
+        own.push(rec(CANCEL_BOOKING, num, "2027-01-13"));
+        own
+    };
+    let check =
+        |name: &str, c: Cancel, want: &[RecordSource], ids: &[&str], kept: bool, text: &str| {
+            assert_eq!(steps(&c), want, "{name}");
+            let mut got: Vec<&str> = c.approved.keys().map(String::as_str).collect();
+            got.sort();
+            assert_eq!(got, ids, "{name}");
+            assert_eq!(
+                (c.kept.contains(DEAL), c.hold.contains(DEAL)),
+                (kept, !kept),
+                "{name}"
+            );
+            let titles: String = c
+                .rows
+                .values()
+                .flatten()
+                .map(|r| r.title.as_str())
+                .collect();
+            assert!(titles.contains(text), "{name}: {titles}");
+            if text.is_empty() {
+                assert!(!titles.contains("確かめ"), "{name}: {titles}");
+            }
+        };
+    let two = ["51", "52"];
+    let close = [CancelClose];
+    let book = [CancelBook];
+
+    // 番号 2 件 (1〜11)
+    let on = |d: Vec<CompanyDeal>| run(&n("51,52"), d);
+    check("1 正しい 2 件", on(vec![a(), b()]), &close, &two, false, "");
+    check(
+        "2 片方が発生中",
+        on(vec![a(), staged("53292313")]),
+        &[],
+        &two,
+        false,
+        "",
+    );
+    check(
+        "3 片方が 1 次チェック",
+        on(vec![a(), staged(CHECKING)]),
+        &[],
+        &two,
+        false,
+        "",
+    );
+    let plain = CompanyDeal {
+        title: "架空取引".into(),
+        ..staged(CHECKING)
+    };
+    check(
+        "4 名前にキャンセルなし",
+        on(vec![a(), plain]),
+        &book,
+        &[],
+        false,
+        "番号 52 の取引",
+    );
+    let later = c("52", "2027-06-01", "2027-01-12");
+    check(
+        "5 片方が次の期間",
+        on(vec![a(), later]),
+        &close,
+        &two,
+        false,
+        "",
+    );
+    let blank = CompanyDeal {
+        contract_start: None,
+        ..b()
+    };
+    check(
+        "6 片方の開始日が空",
+        on(vec![a(), blank]),
+        &close,
+        &two,
+        false,
+        "",
+    );
+    let early = c("51", "2026-12-01", "2027-01-04");
+    let d = vec![early, b()];
+    check(
+        "7 片方が申し出より前",
+        on(d),
+        &close,
+        &two,
+        false,
+        "申し出の日より前に作られています",
+    );
+    check(
+        "8 別の契約がある会社",
+        on(vec![site_b(), a(), b()]),
+        &close,
+        &two,
+        false,
+        "",
+    );
+    check(
+        "9 片方がほかの会社",
+        on(vec![a()]),
+        &book,
+        &[],
+        false,
+        "番号 52 の取引",
+    );
+    let fr = |id: &str| FlowRecord {
+        id: id.into(),
+        title: "架空取引 キャンセル".into(),
+        pipeline: BOOKING.into(),
+        stage: BOOKED.into(),
+        props: [
+            (CONTRACT_START, "2026-12-01"),
+            ("createdate", "2027-01-12T01:00:00Z"),
+            (CURRENT_STAGE_ENTERED, "2027-01-12T01:00:00Z"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()))
+        .into(),
+        ..Default::default()
+    };
+    let big = DealCompanies {
+        companies: vec!["700".into()],
+        many: true,
+        ..Default::default()
+    };
+    let all = HashMap::from([(DEAL.to_string(), contract(RUNNING))]);
+    let (cal, day) = (BusinessCalendar::default(), date("2027-01-20").unwrap());
+    let many = |r: &[FlowRecord]| judge(&n("51,52"), &all, |_| Some(&big), r, &stages(), &cal, day);
+    let text = "続きの契約が無いかを確かめる";
+    check(
+        "10 多い会社・2 件",
+        many(&[fr("51"), fr("52")]),
+        &close,
+        &two,
+        false,
+        text,
+    );
+    check(
+        "11 多い会社・片方",
+        many(&[fr("51")]),
+        &book,
+        &[],
+        false,
+        "番号 52 の取引",
+    );
+
+    // 続きの契約 (20〜30)
+    let on = |d: Vec<CompanyDeal>| run(&approved(0), d);
+    let next = |kind: &str, start: &str| booking("60", kind, CHECKING, start, "2027-01-15");
+    let feb = || next("継続契約", "2027-02-01");
+    let one = ["51"];
+    check("20 継続契約", on(vec![a(), feb()]), &[], &one, true, "");
+    for (name, kind) in [("21 新規契約", "新規契約"), ("22 種別が空", "")] {
+        let d = vec![a(), next(kind, "2027-02-01")];
+        check(name, on(d), &close, &one, false, text);
+    }
+    // 別の契約と同じ期間なので、どちらのキャンセルかも決まらない
+    let d = vec![site_b(), a(), feb()];
+    check(
+        "23 別の契約の続きかもしれない",
+        on(d),
+        &book,
+        &[],
+        false,
+        WHICH,
+    );
+    let place = |id: &str, start: &str, end: &str| CompanyDeal {
+        contract_start: date(start),
+        contract_end: date(end),
+        created_ms: at("2027-01-16").timestamp_millis(),
+        id: id.into(),
+        ..site_b()
+    };
+    let own_place = || place("9500", "2027-02-01", "2027-07-31");
+    let again = || next("再契約", "2027-02-01");
+    let d = vec![a(), again(), own_place()];
+    check(
+        "24 続きが新しい納品管理にある",
+        on(d),
+        &close,
+        &one,
+        false,
+        MOVED,
+    );
+    // レビューの B (まれ。今回は直していない): 元の計上を続きと取り違える
+    let first = || booking("60", "再契約", CHECKING, "2026-12-01", "2027-01-06");
+    let d = vec![first(), c("51", "2027-02-01", "2027-01-12")];
+    check("25 元の計上が申し出の後", on(d), &[], &one, true, "");
+    check(
+        "26 25 で全部キャンセル",
+        on(vec![first(), a()]),
+        &close,
+        &one,
+        false,
+        text,
+    );
+    let d = vec![a(), next("継続契約", "2027-06-01")];
+    check("27 次の期間の続き", on(d), &[], &one, true, "");
+    let c28 = run(&[request(0, "2027-01-05")], vec![a(), feb()]);
+    check("28 承認前", c28, &[CancelManager], &[], true, "");
+    let c29 = run(&n("51,99"), vec![a(), feb()]);
+    check(
+        "29 番号 1 件が見つからない",
+        c29,
+        &book,
+        &[],
+        false,
+        "番号 99 の取引",
+    );
+    let off = CompanyDeal {
+        stage: BOOKED.into(),
+        ..feb()
+    };
+    let d = vec![a(), off];
+    check(
+        "30 続きの計上もキャンセル",
+        on(d),
+        &close,
+        &["51", "60"],
+        false,
+        "",
+    );
+
+    // 別の納品管理はあるが、続きの分と言い切れない: 開始日が違う・空・この取引と同じ・同じ日の計上がほかにもある
+    let maybe = "続きの契約の納品管理があるかを確かめる";
+    let no_start = CompanyDeal {
+        contract_start: None,
+        ..own_place()
+    };
+    let site_c = |start: &str| booking("61", "新規契約", CHECKING, start, "2027-01-15");
+    for (name, d) in [
+        (
+            "開始日が違う",
+            vec![a(), feb(), place("9500", "2027-02-15", "2027-08-14")],
+        ),
+        (
+            "計上の無い離れた契約",
+            vec![a(), feb(), place("9500", "2027-09-01", "2028-02-29")],
+        ),
+        ("開始日が空", vec![a(), feb(), no_start]),
+        (
+            "この取引と同じ日",
+            vec![
+                a(),
+                next("継続契約", "2026-12-01"),
+                place("9500", "2026-12-01", "2027-05-31"),
+            ],
+        ),
+        (
+            "同じ日の計上がほかにも",
+            vec![a(), feb(), site_c("2027-02-01"), own_place()],
+        ),
+    ] {
+        check(name, on(d), &close, &one, false, maybe);
+    }
+    // 別の拠点の新しい契約と分かる取引だけなら、この取引で続いている
+    let d = vec![
+        a(),
+        feb(),
+        site_c("2027-09-01"),
+        place("9500", "2027-09-01", "2028-02-29"),
+    ];
+    check("別の拠点の新しい契約", on(d), &[], &one, true, "");
+    // 人が「閉じない」と入れていれば、今までどおり戻る
+    let mut own = approved(0);
+    own.push(rec(CANCEL_KEPT, "この取引で続ける", "2027-01-18"));
+    let c = run(&own, vec![a(), again(), own_place()]);
+    check("閉じないと入れた", c, &[], &one, true, "");
+}
