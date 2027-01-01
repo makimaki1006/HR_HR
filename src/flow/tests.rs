@@ -32,7 +32,7 @@ fn pipe(id: &str, label: &str, stages: &[(&str, &str)]) -> PipelineDef {
 }
 
 /// パイプライン定義の見本。表示名は本物の HubSpot と同じ (2026-12-30 に確かめた)。
-/// 公開の src に無い ID (エージェントの未済・計上済み・MF計上済み) は作った値
+/// 公開の src に無い ID (計上済み・MF計上済み) は作った値
 pub(super) fn pipelines() -> Pipelines {
     Pipelines {
         deals: vec![
@@ -88,7 +88,8 @@ pub(super) fn pipelines() -> Pipelines {
                 &[
                     ("1016664325", "旧ステージ　TEL_未済"),
                     ("1025335864", "旧ステージ　TEL_未済(30名未満)"),
-                    ("900003", "未済"),
+                    ("4766234337", "未済"),
+                    ("4766234338", "未済＿エリア外"),
                     ("4766327532", "開拓ヨミ"),
                     ("4766327533", "アポ確定"),
                     ("4766327534", "開拓合意"),
@@ -4519,7 +4520,7 @@ fn 架電と商談の行のステージと見る範囲() {
         ("J04j", &["1095387443"]),
         ("J04i", &["presentationscheduled", "closedwon", "1387263026", "1430705153", "1404735259",
                    "155012220", "4766327520", "4766223073", "4766223074", "4766223075", "4766327530",
-                   "4766327531", "4766373577", "973220404", "4766373578"]),
+                   "4766327531", "4766373577", "973220404", "4766373578", "4766234337", "4766234338"]),
         ("J08e", &["4766327532", "4766327534", "4766373573", "4766327521", "4766373576"]),
         ("J08f", &["1016664325", "1025335864", "1025314205", "1025346954", "1031941507", "1025314206",
                    "1016858793", "1031941510", "1031941511", "1053920383", "998359423", "998359424",
@@ -4575,6 +4576,64 @@ fn 止めている先は空と_一覧に出ないステージの過ぎた日付�
     assert_eq!(t.key, "J04i:owner:all:month:2026-12");
     assert_eq!(t.assignee_email.as_deref(), Some("head@example.com"));
     assert_eq!(t.due_on, "2026-12-08");
+}
+
+/// D264: リクロジエージェントの「未済」は、もう電話したものだけを見直しに入れる。「未済＿エリア外」は全部。
+/// 検索のまとまりは重ならない (件数はまとまりごとの合計を足すため)
+#[test]
+fn エージェントの電話済みの未済とエリア外は見直しに入る() {
+    let run = Run::new();
+    let deal = |id: &str, stage: &str, next: &str, fs: &str, bpo: &str| {
+        staged(
+            id,
+            "681393283",
+            stage,
+            "2026-01-10T01:00:00Z",
+            &[
+                ("risuto_saikadennbi", next),
+                ("risuto_kadennbi", fs),
+                ("bpo_20", bpo),
+            ],
+        )
+    };
+    let (new, out_of_area) = ("4766234337", "4766234338");
+    let count = |r: FlowRecord| {
+        run.at("J04i", "2026-12-16T10:00:00+09:00", &[r])
+            .tasks
+            .len()
+    };
+    for (next, fs, bpo, want) in [
+        ("", "", "", 0), // まだ電話していない分は J04
+        ("", "2026-06-01", "", 1),
+        ("", "", "2026-06-01", 1),
+        ("2026-12-01", "2026-06-01", "2026-06-01", 1),
+        ("2027-01-20", "2026-06-01", "", 0), // 先の日付がある
+    ] {
+        assert_eq!(
+            count(deal("1", new, next, fs, bpo)),
+            want,
+            "{next} {fs} {bpo}"
+        );
+    }
+    assert_eq!(count(deal("1", out_of_area, "", "", "")), 1);
+    assert_eq!(count(deal("1", out_of_area, "2027-01-20", "", "")), 0);
+
+    let today = "2026-12-16".parse().unwrap();
+    let plan =
+        super::read::plan(run.rule("J04i"), &pipelines(), today, &run.cal, 90, false).unwrap();
+    let groups: Vec<_> = plan.searches.iter().flat_map(|s| &s.groups).collect();
+    // ほかのステージ・架電日あり・架電日が空で最終架電日あり の 3 つ × 空・過ぎた の 2 つ
+    assert_eq!(groups.len(), 6);
+    let has = |g: &super::read::GroupSpec, p: &str, op: &str| {
+        (g.extra.iter()).any(|f| f["propertyName"] == p && f["operator"] == op)
+    };
+    for g in &groups {
+        // 窓を入れても 1 まとまり 6 個まで
+        assert!(g.extra.len() <= 5);
+        if has(g, "bpo_20", "HAS_PROPERTY") {
+            assert!(has(g, "risuto_kadennbi", "NOT_HAS_PROPERTY"));
+        }
+    }
 }
 
 /// D236・D263: 見る範囲を過ぎた分は、1 件ずつの行と二重にも抜けにもならず、担当ごとに 1 行。

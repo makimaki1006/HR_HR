@@ -266,6 +266,12 @@ pub enum Condition {
         property: String,
         stage_ids: Vec<String>,
     },
+    /// 決まったステージ (`stage_ids`) では、項目のどれかに値がある。ほかのステージではいつも成り立つ。Search でも絞る。
+    /// 例: リクロジエージェントの「未済」は、もう電話したものだけを見直しに入れる (まだの分は J04。D264)
+    FilledIn {
+        stage_ids: Vec<String>,
+        properties: Vec<String>,
+    },
     /// 日時の項目が始まりより後でない (空は成り立つ)。例: 始まりより後に架電したら消える。
     /// `before_start_days` を書くと、始まりの n 日前と比べる (例: J11b は J11 の始まりと同じ日で、架電を済んだとみなす)
     NotAfterStart {
@@ -402,6 +408,7 @@ impl Condition {
             | Condition::NoteOnStartDay
             | Condition::WinbackClear
             | Condition::NoCallClear { .. }
+            | Condition::FilledIn { .. }
             | Condition::AnyOf { .. }
             | Condition::NoneOf { .. } => None,
         }
@@ -411,6 +418,9 @@ impl Condition {
     pub fn properties(&self) -> Vec<&str> {
         let mut out: Vec<&str> = self.property().into_iter().collect();
         match self {
+            Condition::FilledIn { properties, .. } => {
+                out.extend(properties.iter().map(String::as_str))
+            }
             Condition::SameAs { other, .. }
             | Condition::NotSameDay { other, .. }
             | Condition::SpanLongerThan { other, .. } => out.push(other),

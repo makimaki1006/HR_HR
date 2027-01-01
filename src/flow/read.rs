@@ -352,6 +352,44 @@ fn base_filters(rule: &ResolvedRule) -> Vec<Value> {
     base
 }
 
+/// 「決まったステージでは、項目のどれかに値がある」の条件 ([`Condition::FilledIn`]) を、ステージで分けたまとまりにする。
+/// 件数はまとまりごとの合計を足すので、同じ取引が 2 つのまとまりに入らないよう、前の項目が空のものだけを次に入れる
+fn split_filled(rule: &ResolvedRule, stages: Vec<String>, time_prop: &str) -> Vec<GroupSpec> {
+    let stage = rule.rule.object.stage_property();
+    let group = |ids: Vec<String>, more: Vec<Value>| GroupSpec {
+        extra: std::iter::once(f_values(stage, "IN", ids))
+            .chain(more)
+            .collect(),
+        time_prop: time_prop.to_string(),
+    };
+    let found = rule.rule.conditions.iter().find_map(|c| match c {
+        Condition::FilledIn {
+            stage_ids,
+            properties,
+        } => Some((stage_ids, properties)),
+        _ => None,
+    });
+    let Some((ids, properties)) = found else {
+        return vec![group(stages, vec![])];
+    };
+    let (here, rest): (Vec<String>, Vec<String>) =
+        stages.into_iter().partition(|s| ids.contains(s));
+    let mut out = Vec::new();
+    if !rest.is_empty() {
+        out.push(group(rest, vec![]));
+    }
+    if !here.is_empty() {
+        for (i, p) in properties.iter().enumerate() {
+            let before = properties[..i].iter().map(|q| f_has(q, false));
+            out.push(group(
+                here.clone(),
+                before.chain([f_has(p, true)]).collect(),
+            ));
+        }
+    }
+    out
+}
+
 /// 「空か、決まったステージでは今日より前」の条件 ([`Condition::EmptyOrPassedIn`]) を、まとまり 2 つに分けて足す
 fn split_passed(rule: &ResolvedRule, today: NaiveDate, groups: Vec<GroupSpec>) -> Vec<GroupSpec> {
     let Some((property, stage_ids)) = rule.rule.conditions.iter().find_map(|c| match c {
@@ -462,11 +500,11 @@ pub fn plan(
         if stages.is_empty() {
             return Vec::new();
         }
-        let g = GroupSpec {
-            extra: vec![f_values(o.stage_property(), "IN", stages)],
-            time_prop: CURRENT_STAGE_ENTERED.to_string(),
-        };
-        split_passed(rule, today, vec![g])
+        split_passed(
+            rule,
+            today,
+            split_filled(rule, stages, CURRENT_STAGE_ENTERED),
+        )
     };
     let searches = match (&source, fallback) {
         // ステージに入った時刻 (無ければ項目): ステージごとのまとまりに、項目の窓のまとまりを OR で足す。

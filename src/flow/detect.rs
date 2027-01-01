@@ -446,6 +446,10 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
             teams,
             unless_teams,
         } => owner_in(r, property, teams, owners) && !owner_in(r, property, unless_teams, owners),
+        Condition::FilledIn {
+            stage_ids,
+            properties,
+        } => !stage_ids.contains(&r.stage) || properties.iter().any(|p| r.prop(p).is_some()),
         Condition::AnyOf { conditions } => conditions.iter().any(|c| scope_holds(c, r, owners)),
         Condition::NoneOf { conditions } => !conditions.iter().any(|c| scope_holds(c, r, owners)),
         // 時刻による条件は始まりが決まってから見る
