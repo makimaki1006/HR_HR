@@ -32,6 +32,8 @@ pub struct Tally {
     pub rows: usize,
     /// 今の行の件数 (集計の行は件数、1 件ずつの行は 1)
     pub count: u64,
+    /// 前から残っている行の数
+    pub carried_rows: usize,
     /// 前から残っている件数
     pub carried: u64,
     /// 期限を過ぎた行の数
@@ -79,12 +81,27 @@ impl StoredView {
             used: s.config.as_ref().is_some_and(|c| !c.is_outdated()),
             missing,
             differs,
-            roles: (s.confirmed_roles.iter().flatten())
-                .map(|(role, _)| role.clone())
-                .collect(),
+            roles: role_names(s.confirmed_roles.iter().flatten().map(|(k, _)| k.as_str())),
             roles_unreadable: s.roles_unreadable,
         }
     }
+}
+
+/// 確かめ済みの役割の名前。ユニット長はユニットの名前 (自由な文) を出さず、「ユニット長 3 人分」のように数にする
+fn role_names<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut by: BTreeMap<&str, usize> = BTreeMap::new();
+    for k in keys {
+        *by.entry(super::rules::split_role_key(k).0).or_default() += 1;
+    }
+    (by.into_iter())
+        .map(|(role, n)| {
+            if role == super::rules::UNIT_LEAD {
+                format!("{role} {n} 人分")
+            } else {
+                role.to_string()
+            }
+        })
+        .collect()
 }
 
 /// 決まりごとの数 (「済み」で隠した行は、呼ぶ側が外して渡す)。0 行の決まりも番号は残す
@@ -101,6 +118,7 @@ pub fn tally(
         });
         let n = u64::from(t.count.unwrap_or(1));
         if is_carried(t, go_live) {
+            e.carried_rows += 1;
             e.carried += n;
         } else {
             e.rows += 1;
@@ -142,8 +160,12 @@ pub fn tally_lines(t: &[Tally]) -> Vec<String> {
     let parts: Vec<String> = (t.iter())
         .map(|x| {
             let mut s = format!("{} {}行/{}件", x.id, x.rows, comma(x.count));
-            if x.carried > 0 {
-                s.push_str(&format!("/前から{}件", comma(x.carried)));
+            if x.carried_rows > 0 {
+                s.push_str(&format!(
+                    "/前から{}行/{}件",
+                    x.carried_rows,
+                    comma(x.carried)
+                ));
             }
             s.push_str(&format!("/超過{}", x.overdue));
             s
@@ -508,7 +530,7 @@ mod tests {
         let l = build(&diag, &refs, go_live, &[], &[], &StoredView::default());
         assert_eq!(
             l.counts,
-            vec!["流れの件数 (1/1): J04 1行/3,640件/前から9,000件/超過0 ・ J06 2行/2件/超過1 ・ J99 0行/0件/超過0"]
+            vec!["流れの件数 (1/1): J04 1行/3,640件/前から1行/9,000件/超過0 ・ J06 2行/2件/超過1 ・ J99 0行/0件/超過0"]
         );
         assert_eq!(l.unassigned, "流れの担当が決まっていない行: 1 行");
         let text = all(&l);
@@ -591,6 +613,12 @@ mod tests {
         cfg.rules[0].label.push_str("（直した）");
         let mut roles = BTreeMap::new();
         roles.insert("事業部長".to_string(), "yamada@example.com".to_string());
+        for unit in ["山田チーム", "東ユニット", "西ユニット"] {
+            roles.insert(
+                format!("ユニット長:{unit}"),
+                "yamada@example.com".to_string(),
+            );
+        }
         let s = StoredSettings {
             config: Some(cfg),
             confirmed_roles: Some(roles),
@@ -603,10 +631,13 @@ mod tests {
                 format!(
                     "流れの決まりの表: 保存した決まりの表を使っています（足りない決まり {gone}、既定と中身が違う決まり {changed}）"
                 ),
-                "流れの役割: 確かめ済みの役割: 事業部長".to_string(),
+                "流れの役割: 確かめ済みの役割: ユニット長 3 人分・事業部長".to_string(),
             ]
         );
-        assert!(!lines.join("\n").contains("yamada"));
+        let text = lines.join("\n");
+        for s in ["yamada", "山田", "東ユニット", "西ユニット"] {
+            assert!(!text.contains(s), "{s} がログに出ています: {text}");
+        }
         let none = stored_lines(&StoredView::of(&StoredSettings::default()));
         assert_eq!(
             none,
