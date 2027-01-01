@@ -6,7 +6,7 @@
 //!
 //! ユニット長と所属は、担当の対応表で確かめた分だけを使う ([`Units`])。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
 
@@ -53,10 +53,26 @@ fn rank_of(r: &FlowRecord) -> Option<&str> {
     (gap.num_seconds().abs() <= 1).then_some(rank)
 }
 
+/// 済みを覚えるための、商談 1 件の印 (番号と商談の月日。短くするため番号は 36 進)
+fn mark_of(t: &FlowTask) -> String {
+    let mut n: u64 = t.object_id.parse().unwrap_or(0);
+    let mut id = Vec::new();
+    while n > 0 {
+        id.push(char::from_digit((n % 36) as u32, 36).unwrap_or('0'));
+        n /= 36;
+    }
+    let day = t.meeting_on.as_deref().unwrap_or("").replace('-', "");
+    format!(
+        "{}-{}",
+        id.iter().rev().collect::<String>(),
+        day.get(4..).unwrap_or("")
+    )
+}
+
 /// 「同席するか決める」の行を、ユニット長ごとに 1 つ作る。
 ///
-/// 「済み」は、その時に並んでいた商談の分だけに効く: key に一番新しい商談の時刻を入れ、次からはそれより後に
-/// 入ったアポ・出す日が来た商談だけを並べる (毎日、新しい分だけの 1 行になる)。
+/// 「済み」は、その時に並んでいた商談の分だけに効く: key に並べた商談の番号と日付を入れ、次からはそこに無い商談
+/// (後から入ったアポ・担当が移ってきたアポ・日を決め直した商談・出す日が来た商談) だけを並べる。
 /// ユニット長が自分で担当する商談は並べない
 pub(crate) fn attend_rows(
     rule: &ResolvedRule,
@@ -68,25 +84,21 @@ pub(crate) fn attend_rows(
     let mut one = rule.clone();
     one.rule.aggregate = None;
     let prefix = format!("{}:unit:", rule.rule.id);
-    // ユニット → 済みにした行の一番新しい時刻
-    let mut decided: HashMap<&str, i64> = HashMap::new();
+    // ユニット → 済みにした行に並んでいた商談 (番号と日付)
+    let mut decided: HashSet<(&str, &str)> = HashSet::new();
     for key in ctx.marked.keys() {
-        let Some((unit, ts)) = key
-            .strip_prefix(&prefix)
-            .and_then(|rest| rest.rsplit_once(':'))
+        let Some((unit, list)) = (key.strip_prefix(&prefix)).and_then(|x| x.rsplit_once(':'))
         else {
             continue;
         };
-        if let Ok(ts) = ts.parse::<i64>() {
-            let old = decided.entry(unit).or_insert(ts);
-            *old = (*old).max(ts);
-        }
+        decided.extend(list.split(',').map(|m| (unit, m)));
     }
     let by_id: HashMap<&str, &FlowRecord> = records.iter().map(|r| (r.id.as_str(), r)).collect();
     struct Row<'a> {
         task: FlowTask,
         record: &'a FlowRecord,
         listed: DateTime<FixedOffset>,
+        mark: String,
         owner: String,
     }
     let mut groups: BTreeMap<String, Vec<Row>> = BTreeMap::new();
@@ -106,13 +118,15 @@ pub(crate) fn attend_rows(
         let Some(listed) = listed_from(&task, record) else {
             continue;
         };
-        if (decided.get(unit)).is_some_and(|ts| listed.timestamp() <= *ts) {
+        let mark = mark_of(&task);
+        if decided.contains(&(unit, mark.as_str())) {
             continue;
         }
         groups.entry(unit.to_string()).or_default().push(Row {
             task,
             record,
             listed,
+            mark,
             owner: owner.map(|o| o.name.clone()).unwrap_or_default(),
         });
     }
@@ -120,7 +134,8 @@ pub(crate) fn attend_rows(
     for (unit, mut rows) in groups {
         let time = |r: &Row| r.record.prop(TIME).unwrap_or("").to_string();
         rows.sort_by_key(|r| (r.task.meeting_on.clone(), time(r), r.task.object_id.clone()));
-        let newest = rows.iter().map(|r| r.listed.timestamp()).max().unwrap_or(0);
+        let marks: Vec<&str> = rows.iter().map(|r| r.mark.as_str()).collect();
+        let key = format!("{prefix}{unit}:{}", marks.join(","));
         // 期限は商談の前営業日。その日を過ぎてから入ったアポは、入った日
         let due = (rows.iter())
             .filter_map(|r| {
@@ -134,7 +149,6 @@ pub(crate) fn attend_rows(
             *days.entry(md(r.task.meeting_on.as_deref())).or_default() += 1;
         }
         let days: Vec<String> = days.iter().map(|(d, n)| format!("{d} {n} 件")).collect();
-        let key = format!("{prefix}{unit}:{newest}");
         out.lists.insert(
             key.clone(),
             rows.iter()

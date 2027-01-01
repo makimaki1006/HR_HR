@@ -215,7 +215,13 @@ pub enum Condition {
         values: Vec<String>,
     },
     /// 2 つの項目が同じ値 (どちらかが空なら成り立たない)。例: 取引の担当 = アポ獲得者
-    SameAs { property: String, other: String },
+    /// `unless_teams` を書くと、`property` の担当者がそのチームにも入っていれば成り立たない (D243)
+    SameAs {
+        property: String,
+        other: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unless_teams: Vec<String>,
+    },
     /// 日付の項目が今日より前でない (空は成り立つ)。例: 商談日が過ぎたら消える。
     /// `business_days` を書くと「その日の n 営業日後より前」(例: 契約開始日の 3 営業日後まで出し続ける)
     DateNotPassed {
@@ -317,6 +323,9 @@ pub enum Condition {
     OwnerInTeam {
         property: String,
         teams: Vec<String>,
+        /// このチームにも入っている人は数えない (FS と BPO を兼ねる人は、受け渡しでは FS とみなす。D243)
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unless_teams: Vec<String>,
     },
     /// 中の条件のどれかが成り立つ。中に書けるのは、今いる所の条件 (空・値・同じ・チーム) だけ
     AnyOf { conditions: Vec<Condition> },
@@ -517,6 +526,8 @@ pub enum Aggregate {
     /// 配る前の預かり: `holding.from` の担当ごとの件数が `holding.threshold` 以上の人を 1 行ずつ出す
     /// (HubSpot は読まない)。その人の分は `from` の決まりから外す
     Holding,
+    /// 全部で 1 行。記録は読まず Search の total だけで数える (数千件ある決まり用。数え方は [`Self::Owner`] と同じく周回の外)
+    CountTotal,
     /// 担当で分けず、全部で 1 行 (記録は普通に読む)。役割の人が件数だけを見る決まり用
     Total,
     /// 取引の担当のユニットの、ユニット長ごとに 1 行 (記録は普通に読む。[`super::unit_rows::attend_rows`])
@@ -765,6 +776,16 @@ pub struct Rule {
     /// ユニットの人の期限切れの件数を、行に書く (暦のユニット長の決まりだけ。期限切れの人がいなければ出さない。D224)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overdue_people: bool,
+    /// 見る範囲 (`lookback_days`・`rows_since`) より前の分を、同じ担当に「前から残っている分」の 1 行で出す (D236)。
+    /// 担当の項目がある決まりは担当ごと、役割だけの決まりは全部で 1 行。[`ResolvedRule::old_part`] が決まりを作る
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_rows: bool,
+    /// 件数の行を月に 1 回だけ、月の第 1 営業日から出す (`aggregate: "count_total"` だけ。「済み」で翌月まで消える。D237)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub monthly: bool,
+    /// この日付の当日は、行の名前とやることを変えて残す (D242)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_day: Option<OnDaySpec>,
     /// 判定には使わず、行に出すためだけに読む HubSpot の項目。HubSpot に無くても決まりは止めない
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub show_properties: Vec<String>,
@@ -843,6 +864,18 @@ impl Rule {
             .any(|c| matches!(c, Condition::WinbackClear | Condition::NoCallClear { .. }))
     }
 
+    /// HR_HR の記録 (`record:...`) を、条件か日付の元に使うか
+    fn uses_record_properties(&self) -> bool {
+        let r = super::records::is_record_property;
+        self.hide_when_recorded.is_some()
+            || self
+                .conditions
+                .iter()
+                .flat_map(Condition::properties)
+                .any(r)
+            || matches!(self.date_source(), Some(DateSource::Property { property }) if r(&property))
+    }
+
     /// 集計の担当ごとに分ける項目
     pub fn aggregate_owner_property(&self) -> Option<&str> {
         self.assignee.iter().find_map(|a| match a {
@@ -856,6 +889,15 @@ impl Rule {
     pub fn starts_at_owner_assigned(&self) -> bool {
         self.start_property.as_deref() == Some("hubspot_owner_assigneddate")
     }
+}
+
+/// 日付の当日の行の形 ([`Rule::on_day`])。当日は、その日付を確かめた記録 (`not_same_day`) があっても出す
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnDaySpec {
+    pub property: String,
+    pub label: String,
+    pub action: String,
 }
 
 /// 同じ担当の別の行にまとめる相手 ([`Rule::fold_into`])
@@ -1488,6 +1530,31 @@ impl Rule {
                 ));
             }
         }
+        if self.old_rows
+            && (self.aggregate.is_some()
+                || self.source.is_some()
+                || self.count_old
+                || self.kind == RuleKind::Calendar
+                || self.uses_record_properties())
+        {
+            e.push(p(
+                "old_rows は、HubSpot を検索して 1 件ずつ出す、HR_HR の記録を使わない決まりにだけ書けます"
+                    .into(),
+            ));
+        }
+        if self.monthly != (self.aggregate == Some(Aggregate::CountTotal)) {
+            e.push(p("monthly と count_total は一緒に書いてください".into()));
+        }
+        if self.on_day.as_ref().is_some_and(|d| {
+            self.aggregate.is_some()
+                || d.property.trim().is_empty()
+                || d.label.trim().is_empty()
+                || d.action.trim().is_empty()
+        }) {
+            e.push(p(
+                "on_day は 1 件ずつ出す決まりに、日付の項目・名前・やることを書いてください".into(),
+            ));
+        }
         if self.rows_since.is_some() && self.old_as_count.is_none() {
             e.push(p("rows_since は old_as_count と一緒に書いてください".into()));
         }
@@ -1693,7 +1760,7 @@ impl Rule {
                 "unit_lead の集計は、担当がユニット長の、取引の date_offset にだけ書けます".into(),
             ));
         }
-        if self.aggregate.is_some() && !by_lead && self.can_mark_done {
+        if self.aggregate.is_some() && !by_lead && !self.monthly && self.can_mark_done {
             e.push(p("集計の決まりは「済み」を押せません".into()));
         }
         match (self.aggregate == Some(Aggregate::Holding), &self.holding) {
@@ -1813,9 +1880,74 @@ pub struct ResolvedRule {
     /// 今のステージに入った時刻を読むステージ (`current_stage_entered` で使う)。
     /// `stages` を書いていなければ、`pipelines` の全ステージ (`not_stages` を除く)
     pub entered_stages: BTreeSet<(String, String)>,
+    /// 元の決まりの見る範囲より前だけを数える決まりなら、その範囲 (`lookback_days`, `rows_since`) ([`Self::old_part`])
+    pub old_of: Option<(Option<u32>, Option<NaiveDate>)>,
 }
 
+/// 仕事が残っている間は消さない決まりの、見る範囲の日数 (D236)
+pub const WHOLE_DAYS: u32 = 3650;
+/// 「前から残っている分」の行の名前の後ろに付ける文字 (D236)
+pub const OLD_LABEL: &str = "（前から残っている分）";
+
 impl ResolvedRule {
+    /// 見る範囲より前の分を、担当ごと (役割だけの決まりは全部で) 1 行の件数にする決まり ([`Rule::old_rows`])
+    fn old_part(&self) -> ResolvedRule {
+        let r = &self.rule;
+        let owner = r.aggregate_owner_property().is_some();
+        let rule = Rule {
+            id: format!("{}old", r.id),
+            label: format!("{}{OLD_LABEL}", r.label),
+            aggregate: Some(if owner {
+                Aggregate::OwnerRows
+            } else {
+                Aggregate::CountTotal
+            }),
+            // 件数の行の添え書きは 1 件ずつの行のもの
+            assignee: (r.assignee.iter())
+                .filter(|a| !matches!(a, Assignee::RoleWhile(_)))
+                .cloned()
+                .collect(),
+            lookback_days: Some(WHOLE_DAYS),
+            refresh_minutes: owner.then_some(60),
+            read_daily_at: (!owner).then(|| "07:00".to_string()),
+            older_of: Some(r.id.clone()),
+            due: Due::default(),
+            can_mark_done: false,
+            old_rows: false,
+            rows_since: None,
+            old_as_count: None,
+            redo_after_done: None,
+            yield_to: vec![],
+            fold_into: None,
+            on_day: None,
+            app_url: None,
+            keep_if_on_or_after_go_live: None,
+            keep_due_business_days_before: None,
+            done_per_date: None,
+            ..r.clone()
+        };
+        ResolvedRule {
+            rule,
+            old_of: Some((r.lookback_days, r.rows_since)),
+            ..self.clone()
+        }
+    }
+
+    /// [`Self::old_part`] が数えるのは、始まりがこの日より前のものだけ
+    pub fn old_before(&self, today: NaiveDate, default_lookback: u32) -> Option<NaiveDate> {
+        let (days, since) = self.old_of?;
+        let day = today - chrono::Duration::days(i64::from(days.unwrap_or(default_lookback)));
+        Some(since.map_or(day, |s| s.max(day)))
+    }
+
+    /// 行のつなぎ目の番号 (「前から残っている分」の行は、元の決まりの番号)
+    pub fn junction(&self) -> &str {
+        match (&self.old_of, &self.rule.older_of) {
+            (Some(_), Some(parent)) => parent,
+            _ => &self.rule.id,
+        }
+    }
+
     /// 1 件ずつ出す一番古い始まりの日 (これより前は件数だけ)
     pub fn cutoff(&self, today: NaiveDate, default_lookback: u32) -> NaiveDate {
         let days = i64::from(self.rule.lookback_days.unwrap_or(default_lookback));
@@ -1876,6 +2008,7 @@ impl ResolvedRule {
             }
             _ => {}
         }
+        out.extend(self.rule.on_day.as_ref().map(|d| d.property.clone()));
         out.extend(self.rule.show_properties.iter().cloned());
         for a in &self.rule.assignee {
             match a {
@@ -2073,12 +2206,16 @@ pub fn resolve(cfg: &FlowConfig, pipelines: &Pipelines) -> (Vec<ResolvedRule>, V
                     .filter(|k| !not_stages.contains(k))
                     .collect()
             };
-            out.push(ResolvedRule {
+            let one = ResolvedRule {
                 rule: rule.clone(),
                 stages,
                 not_stages,
                 entered_stages,
-            });
+                old_of: None,
+            };
+            let old = rule.old_rows.then(|| one.old_part());
+            out.push(one);
+            out.extend(old);
         } else {
             problems.push(format!(
                 "「{}」: {NAME_MISMATCH}: {}",

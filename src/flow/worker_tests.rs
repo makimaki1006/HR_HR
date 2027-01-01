@@ -1728,7 +1728,8 @@ async fn 範囲より前の件数は普段とは別の枠で数え_429ならそ�
     .await;
     let flow = flow_with_config().await;
     let s = flow.run_cycle(&client, None, at(NOW), "1234").await;
-    assert_eq!(s.range_searches, 1, "{s:?}");
+    // (記録を読んで数える決まりの 1 回が、先に入ることがある)
+    assert!(s.range_searches <= 2, "{s:?}");
     let limited = st2
         .lock()
         .unwrap()
@@ -1905,8 +1906,9 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
     assert_eq!(flow.count_owners(&client, t).await.searches, 0);
     for (next, searches) in [
         ("2026-12-17T06:50:00+09:00", 0),
-        // 次の日は、担当ごとに数える決まり (J04・J04c・J04d・J04e) を 3 回ずつ
-        ("2026-12-17T07:05:00+09:00", 12),
+        // 次の日は、担当ごとに数える決まり (J04・J04c・J04d・J04e) を 3 回ずつと、
+        // 全部で 1 行の決まり (J04h・J04i・応募の前から残っている分) を 1 回ずつ
+        ("2026-12-17T07:05:00+09:00", 15),
     ] {
         flow.run_cycle(&client, None, at(next), "1234").await;
         assert_eq!(
@@ -2050,8 +2052,8 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
             .find(|f| f["operator"] == "GTE")
             .and_then(|f| f["value"].as_str()?.parse().ok())
             .unwrap();
-        let year_ago = at("2025-12-16T00:00:00+09:00").timestamp_millis();
-        if lo < year_ago {
+        let cutoff = at("2016-12-17T00:00:00+09:00").timestamp_millis();
+        if lo < cutoff {
             old_bodies += 1;
         }
         for g in b["filterGroups"].as_array().unwrap() {
@@ -2854,7 +2856,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 72);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 75);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(
@@ -3543,6 +3545,8 @@ async fn 範囲より前の未実施の商談は件数を画面に出す() {
     let mut cfg = config();
     for r in &mut cfg.rules {
         r.enabled = r.id == "J09b";
+        // 既定の表では 10 年前まで見る (D236)。ここでは範囲のある決まりの出し方を見る
+        r.lookback_days = None;
     }
     flow.set_settings(StoredSettings {
         config: Some(cfg),
@@ -3562,15 +3566,22 @@ async fn 範囲より前の未実施の商談は件数を画面に出す() {
     );
 }
 
-/// J21: 古い応募は 1 件ずつ出さず (前から残っているものにも並べず)、検索の合計だけを画面に出す
+/// J21: 7 日を過ぎた応募は、同じ担当に「前から残っている分」の件数の 1 行で残す (D236)。中身は読まず、検索の合計だけ
 #[tokio::test]
-async fn 古い応募は検索の合計だけを画面に出す() {
+async fn 古い応募は件数の1行で残す() {
     let app = json!({"id": "500", "properties": {
         "hs_pipeline": "t_3c8f8179ebedb62c890f1cf2c73ff9c8", "hs_pipeline_stage": "1343099551",
         "ichijitaiounoumu": "必要", "hs_createdate": "2026-12-15T01:00:00Z"
     }});
+    // 7 日の範囲の前の日まで
+    let end = at("2026-12-08T23:59:59.999+09:00")
+        .timestamp_millis()
+        .to_string();
+    let mut old = app.clone();
+    old["id"] = json!("400");
+    old["properties"]["hs_createdate"] = json!("2026-10-01T01:00:00Z");
     let (client, st) = start_fake(Fake {
-        results: vec![("1343099551".into(), app)],
+        results: vec![(end.clone(), old), ("1343099551".into(), app)],
         // 件数だけを数える検索 (limit 1) の合計
         totals: vec![("\"limit\":1}".into(), 3037)],
         ..Default::default()
@@ -3588,45 +3599,38 @@ async fn 古い応募は検索の合計だけを画面に出す() {
         ..Default::default()
     })
     .await;
-    // 件数の検索だけ失敗した: 無いとは読ませず、朝の知らせが拾う言葉も使わない
+    // まだ数えていない・数えられなかった間は、無いとは読ませない
+    use super::worker::NOT_COUNTED;
+    let waits = |r: &super::FlowTasksResponse| {
+        (r.problems.iter())
+            .any(|p| p.contains("応募の一次対応（前から残っている分）") && p.contains(NOT_COUNTED))
+    };
     st.lock().unwrap().fail = Some("\"limit\":1}".into());
     flow.run_cycle(&client, None, at(NOW), "1234").await;
+    flow.count_owners(&client, at(NOW)).await;
     let r = flow.response(at(NOW), |_| true);
     assert_eq!((r.tasks.len(), r.carried.len()), (1, 0));
-    let line = r
-        .problems
-        .iter()
-        .find(|p| p.contains("「応募の一次対応」"))
-        .unwrap_or_else(|| panic!("{:?}", r.problems));
-    assert!(
-        line.contains("7 日を過ぎた応募の件数はまだ確かめられていません"),
-        "{line}"
-    );
-    use super::worker::{CUT_SHORT, NEVER_JUDGED, NOT_COUNTED};
-    assert!([CUT_SHORT, NEVER_JUDGED, NOT_COUNTED]
-        .iter()
-        .all(|w| !line.contains(w)));
-    // 次の周回で数えられた。一覧の分と件数の分で、検索は 2 回だけ
+    assert!(waits(&r), "{:?}", r.problems);
+    // 数えられたら、次の周回で同じ担当に 1 行。検索は 1 回だけで、応募の中身は読まない
     {
         let mut f = st.lock().unwrap();
         f.fail = None;
         f.requests.clear();
     }
     let later = at("2026-12-16T10:15:00+09:00");
-    let stats = flow.run_cycle(&client, None, later, "1234").await;
-    assert_eq!(stats.searches, 2);
+    flow.run_cycle(&client, None, later, "1234").await;
+    assert_eq!(flow.count_owners(&client, later).await.searches, 1);
+    let later = at("2026-12-16T10:30:00+09:00");
+    flow.run_cycle(&client, None, later, "1234").await;
     let r = flow.response(later, |_| true);
-    assert_eq!((r.tasks.len(), r.carried.len()), (1, 0));
-    assert!(
-        r.problems
-            .iter()
-            .any(|p| p.contains("HubSpot の段階が一次対応のまま 7 日を過ぎた応募が 3,037 件")),
-        "{:?}",
-        r.problems
-    );
-    let end = at("2026-12-08T23:59:59.999+09:00")
-        .timestamp_millis()
-        .to_string();
+    assert_eq!((r.tasks.len(), r.carried.len()), (1, 1));
+    assert!(!waits(&r), "{:?}", r.problems);
+    let old = &r.carried[0];
+    assert_eq!(old.key, "J21old:owner:all");
+    assert_eq!((old.junction.as_str(), old.count), ("J21", Some(3037)));
+    assert_eq!(old.assignee_email, r.tasks[0].assignee_email);
+    assert_eq!((old.due_on.as_str(), old.overdue_days), ("", 0));
+    assert!(!old.can_mark_done);
     assert!(st
         .lock()
         .unwrap()

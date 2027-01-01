@@ -388,6 +388,11 @@ pub fn plan(
             0 => today,
             n => cal.sub(today, n),
         };
+        // 「前から残っている分」は、元の決まりの範囲より前だけ
+        let hi = match rule.old_before(today, default_lookback) {
+            Some(b) => hi.min(b - Duration::days(1)),
+            None => hi,
+        };
         (cutoff, hi)
     };
     let (span_lo, span_hi) = match (rule.rule.kind, rule.rule.offset) {
@@ -761,7 +766,7 @@ struct SharedRead {
     raw: Option<Vec<Value>>,
 }
 
-/// ステージの IN だけが違う検索なら、そのステージの一覧 (今のステージに入った日で窓を切る、まとまり 1 つの検索)
+/// ステージの IN だけが違う検索なら、そのステージの一覧 (まとまり 1 つの検索)
 fn stage_values<'a>(rule: &ResolvedRule, p: &'a mut RulePlan) -> Option<&'a mut Vec<Value>> {
     let [sp] = p.searches.as_mut_slice() else {
         return None;
@@ -769,8 +774,10 @@ fn stage_values<'a>(rule: &ResolvedRule, p: &'a mut RulePlan) -> Option<&'a mut 
     let [g] = sp.groups.as_mut_slice() else {
         return None;
     };
-    let [f] = g.extra.as_mut_slice() else {
-        return None;
+    // 今のステージに入った日で見る決まりはまとまりの中に、日の項目で見る決まりは全部に掛ける側に、ステージがある
+    let f = match (g.extra.as_mut_slice(), sp.base.as_mut_slice()) {
+        ([f], _) | ([], [f]) => f,
+        _ => return None,
     };
     (!rule.stages.is_empty() && f["propertyName"] == rule.rule.object.stage_property())
         .then(|| f["values"].as_array_mut())?
@@ -1239,6 +1246,27 @@ pub async fn count_for_owner(
         for_owner(sp, g, owner_property, owner_id)
     })
     .await?;
+    Ok(weighed(all, fresh, split))
+}
+
+/// 担当で分けない件数の決まり ([`Aggregate::CountTotal`]) を、Search の total で数える
+pub async fn count_total(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    pipelines: &Pipelines,
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+    default_lookback: u32,
+    stats: &mut ReadStats,
+) -> Result<Vec<FlowRecord>, HubSpotError> {
+    let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
+        return Ok(Vec::new());
+    };
+    let whole = |sp: &SearchPlan, g: &GroupSpec| SearchPlan {
+        base: sp.base.clone(),
+        groups: vec![g.clone()],
+    };
+    let (all, fresh, split) = count_by(client, rule, &p, None, stats, whole).await?;
     Ok(weighed(all, fresh, split))
 }
 

@@ -394,6 +394,17 @@ fn in_scope(rule: &ResolvedRule, r: &FlowRecord, owners: &HashMap<String, OwnerI
     })
 }
 
+/// `property` の担当者が、どれかのチームに入っているか
+fn owner_in(
+    r: &FlowRecord,
+    property: &str,
+    teams: &[String],
+    owners: &HashMap<String, OwnerInfo>,
+) -> bool {
+    (r.prop(property).and_then(|id| owners.get(id)))
+        .is_some_and(|o| o.teams.iter().any(|t| teams.iter().any(|x| x.trim() == t)))
+}
+
 /// 今いる所の条件 1 つ (時刻による条件は始まりが決まってから見るので、ここでは成り立つ)
 fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo>) -> bool {
     match c {
@@ -405,14 +416,19 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         Condition::In { property, values } => r
             .prop(property)
             .is_some_and(|v| values.iter().any(|x| x.trim() == v)),
-        Condition::SameAs { property, other } => match (r.prop(property), r.prop(other)) {
-            (Some(a), Some(b)) => a == b,
+        Condition::SameAs {
+            property,
+            other,
+            unless_teams,
+        } => match (r.prop(property), r.prop(other)) {
+            (Some(a), Some(b)) => a == b && !owner_in(r, property, unless_teams, owners),
             _ => false,
         },
-        Condition::OwnerInTeam { property, teams } => r
-            .prop(property)
-            .and_then(|id| owners.get(id))
-            .is_some_and(|o| o.teams.iter().any(|t| teams.iter().any(|x| x.trim() == t))),
+        Condition::OwnerInTeam {
+            property,
+            teams,
+            unless_teams,
+        } => owner_in(r, property, teams, owners) && !owner_in(r, property, unless_teams, owners),
         Condition::AnyOf { conditions } => conditions.iter().any(|c| scope_holds(c, r, owners)),
         Condition::NoneOf { conditions } => !conditions.iter().any(|c| scope_holds(c, r, owners)),
         // 時刻による条件は始まりが決まってから見る
@@ -514,6 +530,13 @@ fn time_conditions_hold(
         }
         Condition::NoNewerCompanyDeal => {
             many_company_deals(r) || r.newer_company_deal != Some(true)
+        }
+        // 当日は、確かめた記録があっても形を変えて残す (D242)
+        Condition::NotSameDay { other, .. }
+            if (rule.rule.on_day.as_ref())
+                .is_some_and(|d| d.property == *other && day_of(r, other) == Some(ctx.today())) =>
+        {
+            true
         }
         Condition::NotSameDay { property, other } => {
             let day = |p: &str| {
@@ -1153,6 +1176,8 @@ pub const TOTAL_KEY: &str = "all";
 
 /// 動かし始める前から残っていた集計の行の key の末尾
 pub const CARRIED_SUFFIX: &str = ":before";
+/// 月に 1 回の行の key で、月の前に付ける文字
+pub const MONTH_KEY: &str = ":m:";
 
 /// 動かし始める日 (`go_live_date`) より前から残っていたか (D108: 始まりも期限もその日より前のものだけ。
 /// 期限がその日以降なら普通の行にし、過ぎれば期限切れに数える)
@@ -1272,6 +1297,9 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
     // 集計の行は代表の記録の項目で期限を決めない
     let one = r.filter(|_| b.count.is_none());
     let due = due_of(rule, one, b.visible, ctx);
+    let on_day = (rule.rule.on_day.as_ref())
+        .filter(|d| one.and_then(|r| day_of(r, &d.property)) == Some(ctx.today()));
+    let due = if on_day.is_some() { ctx.today() } else { due };
     let (email, name, missing, source, instead) = assignee_of(rule, r, ctx);
     // 商談日が動かし始める日以降なら畳まず、期限が動かし始める日より前なら直す (D116・D117)
     let kept = kept_due(rule, one, ctx);
@@ -1287,11 +1315,12 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
             None => super::links::app_url(rule, &b.key, &b.object_id),
         }),
         key: b.key,
-        junction: rule.rule.id.clone(),
+        junction: rule.junction().to_string(),
         // MTG の記録があってステージが前のままの行は、種類の名前でも分ける (朝の知らせは名前で束ねる。D181)
         // 担当が退職・空のため代わりに受けた行も、種類の名前で分ける (朝の知らせで付け直しの行と分かるように)
         junction_label: match (&rule.rule.mtg_held, one.and_then(|r| r.prop(MTG_HELD))) {
             _ if instead.is_some() => format!("{}{INSTEAD_LABEL}", rule.rule.label),
+            _ if on_day.is_some() => on_day.map(|d| d.label.clone()).unwrap_or_default(),
             (Some(_), Some(_)) => format!("{}（済み・ステージを進める）", rule.rule.label),
             _ => rule.rule.label.clone(),
         },
@@ -1309,9 +1338,10 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
                         _ => None,
                     })
                 });
+                let action = on_day.map_or_else(|| row_action(rule, one), |d| d.action.clone());
                 match note {
-                    Some(n) => format!("{}（{n}）", row_action(rule, one)),
-                    None => row_action(rule, one),
+                    Some(n) => format!("{action}（{n}）"),
+                    None => action,
                 }
             }
         },
@@ -1474,6 +1504,12 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             continue;
         };
         let start_day = start.date_naive();
+        if rule
+            .old_before(today, ctx.default_lookback_days)
+            .is_some_and(|b| start_day >= b)
+        {
+            continue;
+        }
         // 退職した人の名前のまま・担当が空の取引 (D193) は、範囲より前からの分も数えてある (担当が空の分は下限なし)
         let orphan = r.prop(super::read::ORPHAN_KIND).is_some();
         if start_day < cutoff && !orphan {
@@ -1524,14 +1560,17 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
                     .and_then(|p| r.prop(p))
                     .unwrap_or("")
                     .to_string(),
-                Aggregate::Total => TOTAL_KEY.to_string(),
+                Aggregate::Total | Aggregate::CountTotal => TOTAL_KEY.to_string(),
                 Aggregate::ImportName => import_name(
                     r.prop("hs_object_source"),
                     r.prop("hs_object_source_detail_1"),
                 ),
             };
             // 集計の行の期限は代表の記録の項目で決めない (make_task と同じ)
-            let carried = is_carried(start, due_of(rule, None, visible, ctx), ctx);
+            // 「前から残っている分」と月に 1 回の行は、前からの分を分けない (1 行だけ)
+            let carried = rule.old_of.is_none()
+                && !rule.rule.monthly
+                && is_carried(start, due_of(rule, None, visible, ctx), ctx);
             let e = groups
                 .entry((group, carried))
                 .or_insert((0, start, visible, r, 0, None));
@@ -1625,7 +1664,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
     for ((group, carried), (n, start, visible, sample, noted, orphans)) in groups {
         let carried_n = carried_of.get(&group).copied().unwrap_or(0);
         let (key, title) = match rule.rule.aggregate {
-            Some(Aggregate::Total) => (
+            Some(Aggregate::Total | Aggregate::CountTotal) => (
                 format!("{}:owner:{TOTAL_KEY}", rule.rule.id),
                 "全員の分".to_string(),
             ),
@@ -1668,6 +1707,17 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         } else {
             key
         };
+        // 月に 1 回の行: その月の第 1 営業日に始まったものとし、「済み」は月ごとに覚える
+        let (key, start, visible) = if rule.rule.monthly {
+            let first = ctx.cal.on_or_after(today.with_day(1).unwrap_or(today));
+            if today < first {
+                continue;
+            }
+            let key = format!("{key}{MONTH_KEY}{}", today.format("%Y-%m"));
+            (key, midnight(first), first)
+        } else {
+            (key, start, visible)
+        };
         let base = Base {
             key,
             object_id: String::new(),
@@ -1678,6 +1728,12 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         };
         let mut t = make_task(rule, base, Some(sample), ctx);
         t.carried_count = Some(carried_n);
+        // 「前から残っている分」は期限を付けない (期限切れに数えず、前から残っているものに入れる)
+        if rule.old_of.is_some() {
+            t.due_on = String::new();
+            t.overdue_days = 0;
+            t.carried_count = None;
+        }
         if let Some(u) = unknown_of.get(&carried).filter(|u| **u > 0) {
             t.action = format!(
                 "{}（{UNKNOWN_NEXT_NOTE}が {u} 件あり、この件数に入れています）",

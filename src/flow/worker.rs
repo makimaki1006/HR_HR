@@ -1425,7 +1425,10 @@ impl FlowState {
             }
             let mut stale_range: Vec<&ResolvedRule> = rules
                 .iter()
+                .filter(|r| !covered_by_other(&rules, r))
                 .filter(|r| r.rule.count_old || counts_out_of_range(r))
+                // 10 年前まで見ている決まりは、その前を数えても出てこない
+                .filter(|r| r.rule.lookback_days.unwrap_or(0) < super::rules::WHOLE_DAYS)
                 .filter(|r| {
                     let at = if r.rule.count_old {
                         inner.old.get(&r.rule.id).map(|(_, at)| *at)
@@ -1972,11 +1975,16 @@ impl FlowState {
                 inner.owner_counts.clear();
                 inner.owner_failed.clear();
             }
-            for rule in rules
-                .iter()
-                .filter(|r| r.rule.aggregate == Some(Aggregate::Owner))
-            {
-                let Some(prop) = rule.rule.aggregate_owner_property().map(str::to_string) else {
+            for rule in rules.iter().filter(|r| {
+                matches!(
+                    r.rule.aggregate,
+                    Some(Aggregate::Owner | Aggregate::CountTotal)
+                )
+            }) {
+                // 全部で 1 行の件数は、担当者の代わりに 1 回だけ数える
+                let whole = rule.rule.aggregate == Some(Aggregate::CountTotal);
+                let prop = (rule.rule.aggregate_owner_property()).filter(|_| !whole);
+                let Some(prop) = prop.or(whole.then_some("")).map(str::to_string) else {
                     continue;
                 };
                 let every = rule
@@ -1990,6 +1998,9 @@ impl FlowState {
                     .map(|(id, _)| id.clone())
                     .collect();
                 active.sort();
+                if whole {
+                    active = vec![super::detect::TOTAL_KEY.to_string()];
+                }
                 let mut retired: Vec<String> = owners
                     .iter()
                     .filter(|(_, o)| !o.active)
@@ -1998,11 +2009,12 @@ impl FlowState {
                 retired.sort();
                 // 担当が退職・空のときの宛先がある決まりは、その取引もまとめて数える (D193)。
                 // 担当者の一覧をまだ一度も読めていない間は、だれが退職したか分からないので数えない (読めたらすぐ数える)
-                let has_orphans = rule
-                    .rule
-                    .assignee
-                    .iter()
-                    .any(|a| matches!(a, super::rules::Assignee::Instead(_)));
+                let has_orphans = !whole
+                    && rule
+                        .rule
+                        .assignee
+                        .iter()
+                        .any(|a| matches!(a, super::rules::Assignee::Instead(_)));
                 let orphans = has_orphans && !owners.is_empty();
                 let mut counts = inner.owner_counts.remove(&rule.rule.id).unwrap_or_default();
                 counts.retain(|id, _| active.contains(id) || (orphans && id == ORPHANS));
@@ -2057,11 +2069,18 @@ impl FlowState {
                 }
                 let missing = active.iter().filter(|id| !counts.contains_key(*id)).count();
                 if missing > 0 {
-                    rp.push(format!(
-                        "「{}」: 担当者 {} 人のうち {missing} 人は{NOT_COUNTED}（これから数え、次の周回で出します）",
-                        rule.rule.label,
-                        active.len()
-                    ));
+                    rp.push(if whole {
+                        format!(
+                            "「{}」: 件数は{NOT_COUNTED}（これから数え、次の周回で出します）",
+                            rule.rule.label
+                        )
+                    } else {
+                        format!(
+                            "「{}」: 担当者 {} 人のうち {missing} 人は{NOT_COUNTED}（これから数え、次の周回で出します）",
+                            rule.rule.label,
+                            active.len()
+                        )
+                    });
                     // この件数から預かりの人を見つける決まり (J03) も、まだ全部は分からない
                     let from_this = |r: &&ResolvedRule| {
                         r.rule
@@ -2296,14 +2315,17 @@ impl FlowState {
                 }
             }
             // 担当ごとの件数は 1 日 1 回なので、いつ数えた件数かを添える
-            if rule.rule.aggregate == Some(Aggregate::Owner) {
+            if matches!(
+                rule.rule.aggregate,
+                Some(Aggregate::Owner | Aggregate::CountTotal)
+            ) {
                 if let Some(counts) = inner.owner_counts.get(&rule.rule.id) {
                     let prefix = format!("{}:owner:", rule.rule.id);
                     for t in &mut out.tasks {
                         let at = t
                             .key
                             .strip_prefix(&prefix)
-                            .map(|id| id.strip_suffix(super::detect::CARRIED_SUFFIX).unwrap_or(id))
+                            .and_then(|id| id.split(':').next())
                             .and_then(|id| counts.get(id))
                             .map(|(_, at)| *at);
                         if let Some(at) = at {
@@ -2354,8 +2376,7 @@ impl FlowState {
             }
             // 今のステージの取引を全部読む決まりは、範囲より前の件数も判定で分かる (Search で数えない)
             // 範囲より前の分を別の決まりが数えていれば、そちらに任せる (D198)
-            let covered =
-                (rules.iter()).any(|o| o.rule.older_of.as_deref() == Some(rule.rule.id.as_str()));
+            let covered = covered_by_other(&rules, rule);
             if (rule.reads_whole_stage() || rule.rule.count_old) && out.out_of_range > 0 && !covered
             {
                 problems.push(format!(
@@ -2372,7 +2393,7 @@ impl FlowState {
                 ));
             }
         }
-        for rule in &rules {
+        for rule in rules.iter().filter(|r| !covered_by_other(&rules, r)) {
             if let Some(head) = &rule.rule.old_as_count {
                 let cutoff = rule.cutoff(today, cfg.lookback_days);
                 let old = if rule.rule.rows_since.is_some() {
@@ -2618,7 +2639,18 @@ impl FlowState {
                     break;
                 }
                 let mut s = ReadStats::default();
-                let r = if id == ORPHANS {
+                let r = if id == super::detect::TOTAL_KEY {
+                    read::count_total(
+                        client,
+                        &job.rule,
+                        &job.pipelines,
+                        job.today,
+                        &job.cal,
+                        job.lookback,
+                        &mut s,
+                    )
+                    .await
+                } else if id == ORPHANS {
                     read::count_orphans(
                         client,
                         &job.rule,
@@ -2760,13 +2792,18 @@ impl FlowState {
     }
 }
 
+/// この決まりの見る範囲より前の分を、別の決まりが数えているか (D198・D236)
+fn covered_by_other(rules: &[ResolvedRule], rule: &ResolvedRule) -> bool {
+    (rules.iter()).any(|o| o.rule.older_of.as_deref() == Some(rule.rule.id.as_str()))
+}
+
 /// 記録を HubSpot の Search で読む決まりか (暦・担当ごとの件数・預かり・HR_HR の中の計算は読まない)
 fn reads_records(r: &ResolvedRule) -> bool {
     r.rule.kind != RuleKind::Calendar
         && r.rule.source.is_none()
         && !matches!(
             r.rule.aggregate,
-            Some(Aggregate::Owner | Aggregate::Holding)
+            Some(Aggregate::Owner | Aggregate::CountTotal | Aggregate::Holding)
         )
 }
 

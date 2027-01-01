@@ -56,6 +56,7 @@ pub fn parse_key(key: &str) -> Option<(&str, &str, bool)> {
     let (rule, rest) = key
         .split_once(":owner:")
         .or_else(|| key.split_once(":holding:"))?;
+    let rest = rest.split(super::detect::MONTH_KEY).next()?;
     let (owner, carried) = match rest.strip_suffix(CARRIED_SUFFIX) {
         Some(o) => (o, true),
         None => (rest, false),
@@ -110,7 +111,12 @@ pub async fn read(
             _ => Some(r),
         })
         .ok_or(NO_LIST)?;
-    let counted = rule.rule.aggregate == Some(Aggregate::Owner);
+    let counted = matches!(
+        rule.rule.aggregate,
+        Some(Aggregate::Owner | Aggregate::CountTotal)
+    );
+    // 前からの分を分けない行
+    let whole = rule.old_of.is_some() || rule.rule.monthly;
     let one = per_deal(rule, owner).ok_or(NO_LIST)?;
     let (days, yearly) = cfg.holiday_set();
     let cal = BusinessCalendar::new(days, yearly);
@@ -198,7 +204,7 @@ pub async fn read(
         go_live: cfg.go_live_date,
     };
     let mut rows: Vec<FlowTask> = detect(&one, &read.records, &ctx).tasks;
-    rows.retain(|t| is_carried(t, cfg.go_live_date) == carried);
+    rows.retain(|t| whole || is_carried(t, cfg.go_live_date) == carried);
     rows.sort_by(|a, b| a.started_at.cmp(&b.started_at));
     Ok(FlowMembersResponse {
         total: rows.len() as u32,
@@ -301,7 +307,9 @@ async fn search(
         return Ok(out);
     };
     // 件数を数えるときと同じ境目で、動かし始める前からの分と新しい分を分ける
-    let split = carry_split_day(one, cfg.go_live_date, cal).map(day_start_ms);
+    let split = carry_split_day(one, cfg.go_live_date, cal)
+        .filter(|_| one.old_of.is_none() && !one.rule.monthly)
+        .map(day_start_ms);
     let (lo, hi) = match split {
         Some(s) if carried => (p.lo_ms, p.hi_ms.min(s - 1)),
         Some(s) => (p.lo_ms.max(s), p.hi_ms),
@@ -381,6 +389,14 @@ mod tests {
         );
         assert_eq!(parse_key("J11:owner:none"), Some(("J11", "none", false)));
         assert_eq!(parse_key("J06d:owner:all"), Some(("J06d", "all", false)));
+        assert_eq!(
+            parse_key("J04h:owner:all:m:2027-01"),
+            Some(("J04h", "all", false))
+        );
+        assert_eq!(
+            parse_key("J09cold:owner:101"),
+            Some(("J09cold", "101", false))
+        );
         assert_eq!(parse_key("J07:900:1"), None);
         assert_eq!(parse_key("J04:owner:x y"), None);
     }

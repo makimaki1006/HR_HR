@@ -55,6 +55,8 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J03c: "list", // 配った → 同じ会社が FS と BPO の両方にある
   J04: "call", // 配った → 架電を始める
   J04c: "call", // 再架電日を入れた → 再架電日が来たら架電する
+  J04h: "call", // 月初: 止めている先を見直す (BPO)
+  J04i: "call", // 月初: 止めている先を見直す (新規営業)
   J04e: "call", // アポ前のかけ直すステージ → 次にかける日を入れる
   J04d: "call", // 日程確保・SV依頼・番号検索 → 次回架電日を入れる
   J05: "call", // 架電 → アポ日確定
@@ -72,6 +74,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J07d: "apo", // アポ日確定 → ユニット長が同席するか決める
   J08: "meeting", // 商談の翌営業日、まだアポ日確定のまま
   J08b: "meeting", // 商談の日にメモが付いた → フォローを送る
+  J08f: "meeting", // リクロジエージェントの旧ステージに残っている
   J08c: "meeting", // ヨミの商談が止まっている（予定が過ぎた次の日から）
   J08e: "meeting", // リクロジエージェントの商談が止まっている（予定が過ぎた次の日から）
   J08d: "meeting", // 商談のキャンセル → 日を取り直す（予定が過ぎた次の日から）
