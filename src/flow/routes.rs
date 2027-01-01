@@ -240,7 +240,7 @@ pub(super) fn concerns(
             .filter_map(|a| match a {
                 Assignee::OwnerProperty(p) if p == "cs_owner" => Some("consultant".to_string()),
                 Assignee::OwnerProperty(p) => Some(p.clone()),
-                Assignee::Role(_) | Assignee::Instead(_) => None,
+                Assignee::Role(_) | Assignee::Instead(_) | Assignee::RoleWhile(_) => None,
             })
             .collect()
     };
@@ -268,9 +268,11 @@ pub(super) fn concerns(
         .iter()
         .filter(|r| r.label == label)
         .map(|r| {
-            let role = r.assignee.iter().any(
-                |a| matches!(a, Assignee::Role(role) | Assignee::Instead(role) if has_role(role)),
-            );
+            let role = r.assignee.iter().any(|a| match a {
+                Assignee::Role(role) | Assignee::Instead(role) => has_role(role),
+                Assignee::RoleWhile(w) => has_role(&w.role),
+                Assignee::OwnerProperty(_) => false,
+            });
             (r.id.as_str(), properties(&r.assignee), role)
         })
         .collect();
@@ -325,6 +327,15 @@ async fn members(
             "not_found",
             "そのやることは今の一覧にありません",
         );
+    }
+    // 周回で並べてある行 (ユニット長ごとの商談) は、HubSpot を読まない
+    if let Some(items) = snap.lists.get(&key) {
+        let body = super::members::FlowMembersResponse {
+            total: items.len() as u32,
+            items: items.iter().take(super::members::SHOWN).cloned().collect(),
+            ..Default::default()
+        };
+        return ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response();
     }
     let (Some(client), Some(pipelines)) = (state.crm_hubspot(), ctx.flow.pipelines().await) else {
         return err(

@@ -348,6 +348,8 @@ pub struct Snapshot {
     pub owners: Option<(DateTime<FixedOffset>, Owners)>,
     /// 別の決まりの行をまとめた行 (まとめた先の key → まとめた決まりの ID。`fold_into`)
     pub folded: HashMap<String, String>,
+    /// 行の key → 並べる取引 (ユニット長ごとの「同席するか決める」。開いたときに HubSpot を読まない)
+    pub lists: HashMap<String, Vec<super::members::FlowMember>>,
     /// ログに出す、周回の中身 ([`super::cycle_log`])
     pub diag: super::cycle_log::CycleDiag,
 }
@@ -2080,6 +2082,9 @@ impl FlowState {
         let mut deal_owners: HashMap<String, String> = HashMap::new();
         let mut entered: HashMap<String, records::ContractFrom> = HashMap::new();
         let closed_at = |deal: &str| closed.get(deal).copied();
+        // ユニット長ごとの行に使う、確かめた所属 (読んである設定から作る)
+        let units = super::units::from_settings(&settings, &owners);
+        let mut lists = HashMap::new();
         for rule in &rules {
             let rec = inner.records.get(&rule.rule.id);
             let by_hand = merged.get(&rule.rule.id);
@@ -2224,6 +2229,25 @@ impl FlowState {
                 continue;
             }
             let mut out = detect(rule, &records, &ctx);
+            if rule.rule.aggregate == Some(Aggregate::UnitLead) {
+                match &units {
+                    Some(units) => {
+                        let rows = super::unit_rows::attend_rows(rule, &records, &ctx, units);
+                        if rows.no_lead > 0 {
+                            problems.push(format!(
+                                "「{}」: 担当のユニットか、ユニット長が決まっていない商談が {} 件あります（やることには出していません。担当の対応表で確かめると出ます）",
+                                rule.rule.label, rows.no_lead
+                            ));
+                        }
+                        lists.extend(rows.lists);
+                        out.tasks = rows.tasks;
+                    }
+                    None => problems.push(format!(
+                        "「{}」: ユニットの所属を読めないので出していません",
+                        rule.rule.label
+                    )),
+                }
+            }
             // 始めるかを決めていない決まりは、行を出さず件数だけを知らせる (D203)
             if rule.rule.count_only {
                 let n: u32 = out.tasks.drain(..).map(|t| t.count.unwrap_or(1)).sum();
@@ -2432,6 +2456,20 @@ impl FlowState {
         let invites = super::drafts::premeeting::invites_sent(client, &deals, &domains).await;
         note_invites(&folded, &invites, &mut tasks);
         let folded = (folded.into_iter()).map(|(k, f)| (k, f.rule)).collect();
+        super::unit_rows::mention(&rules, &deal_owners, cfg.go_live_date, &mut tasks);
+        let names = owners
+            .values()
+            .filter(|o| !o.name.trim().is_empty())
+            .map(|o| (o.email.trim().to_ascii_lowercase(), o.name.clone()))
+            .collect();
+        problems.extend(super::unit_rows::fill_people(
+            &rules,
+            units.as_ref(),
+            &names,
+            today,
+            cfg.go_live_date,
+            &mut tasks,
+        ));
         tasks.extend(hidden);
         sort_tasks(&mut tasks);
         // 定義・担当者を読めて、記録を読む決まり全部を一度は読もうとしたか (担当ごとの件数は数え終わりを待たない)。
@@ -2500,6 +2538,7 @@ impl FlowState {
             unread_rules,
             owners,
             folded,
+            lists,
             diag,
         };
         if let Ok(mut r) = self.redo.write() {
@@ -3316,9 +3355,14 @@ pub(super) fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
 /// ユニット長をまだ確かめていないユニットの知らせ (管理者にだけ出す)
 pub fn unconfirmed_units(s: &StoredSettings) -> Vec<String> {
     let cfg = FlowState::effective(s);
-    let Some(rule) = cfg.rules.iter().find(|r| r.enabled && r.for_unit_leads()) else {
+    let labels: Vec<&str> = (cfg.rules.iter())
+        .filter(|r| r.enabled && r.for_unit_leads())
+        .map(|r| r.label.as_str())
+        .collect();
+    if labels.is_empty() {
         return vec![];
-    };
+    }
+    let label = labels.join("・");
     let led: HashSet<&str> = cfg
         .roles
         .iter()
@@ -3328,20 +3372,12 @@ pub fn unconfirmed_units(s: &StoredSettings) -> Vec<String> {
         .collect();
     let how = "担当の対応表で確かめると出ます";
     if led.is_empty() && s.units.is_empty() {
-        return vec![format!(
-            "「{}」: ユニット長が未確認です（{how}）",
-            rule.label
-        )];
+        return vec![format!("「{label}」: ユニット長が未確認です（{how}）")];
     }
     s.units
         .iter()
         .filter(|u| !led.contains(u.as_str()))
-        .map(|u| {
-            format!(
-                "「{}」: ユニット「{u}」のユニット長が未確認です（{how}）",
-                rule.label
-            )
-        })
+        .map(|u| format!("「{label}」: ユニット「{u}」のユニット長が未確認です（{how}）"))
         .collect()
 }
 

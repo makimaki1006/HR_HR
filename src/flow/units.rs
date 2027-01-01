@@ -117,6 +117,11 @@ impl Units {
             .map(|m| m.unit.as_str())
     }
 
+    /// ユニットのユニット長のメール。確かめていなければ `None`
+    pub fn lead(&self, unit: &str) -> Option<&str> {
+        self.leads.get(unit.trim()).map(String::as_str)
+    }
+
     /// その人がユニット長のユニット
     pub fn units_of_lead(&self, email: &str) -> Vec<&str> {
         self.leads
@@ -209,6 +214,12 @@ fn load_stored(audit: &AuditDb) -> Result<(Stored, String), String> {
 /// いま使ってよい所属を読む (監査 Turso の SELECT 1 回。`spawn_blocking` の中で呼ぶ)。
 /// `owners` は [`super::read::read_owners`] の結果。チームが変わった・退職した・見つからない人を外すために要る
 pub fn load(audit: &AuditDb, owners: &HashMap<String, OwnerInfo>) -> Result<Units, String> {
+    let owners = owner_facts(owners);
+    load_stored(audit).map(|(stored, _)| stored.current(&owners))
+}
+
+/// 担当者の一覧を、所属と比べる形にする
+fn owner_facts(owners: &HashMap<String, OwnerInfo>) -> Owners {
     let list = owners
         .iter()
         .map(|(id, o)| OwnerFact {
@@ -220,11 +231,26 @@ pub fn load(audit: &AuditDb, owners: &HashMap<String, OwnerInfo>) -> Result<Unit
             user_id: None,
         })
         .collect();
-    let owners = Owners {
+    Owners {
         list,
         truncated: false,
+    }
+}
+
+/// 読んである設定から、いま使ってよい所属を作る (DB は読まない)。
+/// 所属・ユニット長の形が読めないか、担当者の一覧がまだ無ければ `None`
+pub(super) fn from_settings(
+    s: &StoredSettings,
+    owners: &HashMap<String, OwnerInfo>,
+) -> Option<Units> {
+    if s.unit_members_unreadable || owners.is_empty() {
+        return None;
+    }
+    let stored = Stored {
+        members: s.unit_members.clone(),
+        leads: leads_of(s)?,
     };
-    load_stored(audit).map(|(stored, _)| stored.current(&owners))
+    Some(stored.current(&owner_facts(owners)))
 }
 
 // ---------------------------------------------------------------------------
