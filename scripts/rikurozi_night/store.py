@@ -296,28 +296,38 @@ class Box:
         return h.hexdigest(), file_sha256(dest)
 
     def pack_changes(self, path, before, dest):
-        """前の控えと違うページだけを、圧縮して暗号化する。(DB の SHA-256, できた物の SHA-256, 中身の SHA-256)"""
+        """前の控えと違うページだけを、圧縮して暗号化する。
+        (DB の SHA-256, できた物の SHA-256, 中身の SHA-256, DB のページの控え)"""
         plain = hashlib.sha256()
         with open(dest, 'wb') as f:
             with pipe_in([ZSTD, ['age', '-r', self.public]], f) as write:
                 def out(block):
                     plain.update(block)
                     write(block)
-                sha, _ = scan(path, before, out)
-        return sha, file_sha256(dest), plain.hexdigest()
+                sha, pages = scan(path, before, out)
+        return sha, file_sha256(dest), plain.hexdigest(), pages
 
     def apply_changes(self, path, db):
         """変わったページを DB のファイルに書き戻す。"""
-        rest, size = bytearray(), PAGE + 4
         with open(db, 'r+b') as f:
-            def write(block):
-                rest.extend(block)
-                whole = len(rest) // size * size
-                for at in range(0, whole, size):
-                    f.seek(int.from_bytes(rest[at:at + 4], 'big') * PAGE)
-                    f.write(rest[at + 4:at + size])
-                del rest[:whole]
-            self.unpack(path, write)
+            def put(i, page):
+                f.seek(i * PAGE)
+                f.write(page)
+            self.each_change(path, put)
+
+    def each_change(self, path, put, seen=None):
+        """変わった分をほどき、1 ページずつ put(番号, 中身) に渡す。seen には、ほどいたままの中身を流す。"""
+        rest, size = bytearray(), PAGE + 4
+
+        def write(block):
+            if seen:
+                seen(block)
+            rest.extend(block)
+            whole = len(rest) // size * size
+            for at in range(0, whole, size):
+                put(int.from_bytes(rest[at:at + 4], 'big'), rest[at + 4:at + size])
+            del rest[:whole]
+        self.unpack(path, write)
         if rest:
             raise StoreError('変わった分の形が違います')
 
@@ -335,7 +345,7 @@ def publish(r2, box, db, until, work, previous, before=None, warnings=(), runs=(
     packed = os.path.join(work, 'new.zst.age')
     parts = []
     if before and len(before[0]['parts']) < MAX_PARTS:
-        db_sha, packed_sha, plain_sha = box.pack_changes(db, before[1], packed)
+        db_sha, packed_sha, plain_sha, pages = box.pack_changes(db, before[1], packed)
         if os.path.getsize(packed) <= before[0]['parts'][0]['bytes'] * PART_RATE:
             parts = before[0]['parts']
     if not parts:
@@ -352,7 +362,21 @@ def publish(r2, box, db, until, work, previous, before=None, warnings=(), runs=(
     if r2.get_file(key, back) != (size, packed_sha):
         raise StoreError('置いた物が、送った物と違います')
     h = hashlib.sha256()
-    box.unpack(back, h.update)
+    if parts:
+        # 前の版に重ねると今日の DB になるかを、ページの控えの上で確かめる (DB をもう 1 つ作らない)
+        made = bytearray(before[1])
+
+        def put(i, page):
+            at = i * 16
+            if len(made) < at:
+                made.extend(bytes(at - len(made)))
+            made[at:at + 16] = page_hash(page)
+        box.each_change(back, put, h.update)
+        del made[len(pages):]
+        if made != pages:
+            raise StoreError('変わった分を前の版に重ねても、今日の DB になりません')
+    else:
+        box.unpack(back, h.update)
     os.remove(back)
     if h.hexdigest() != plain_sha:
         raise StoreError('置いた物をほどくと、元と違います')

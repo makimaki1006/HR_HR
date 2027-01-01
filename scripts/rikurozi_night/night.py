@@ -40,6 +40,10 @@ HEARTBEAT = '毎朝の数（Render）'
 # 月の費用の見込みが線の内の回だけ送る。超えると届かなくなり、朝の知らせでオーナーだけに出る
 COST_HEARTBEAT = '毎朝の数の費用が月3.4ドルの内'
 COST_LIMIT = 3.4
+# 新しい DB がある回だけ送る。2 回続けてできないと届かなくなり、朝の知らせに、手当てごと名前が出る
+SEED_HEARTBEAT = '毎朝の数の DB が2日より新しい（出たら Mac の DB を置き直す）'
+SEED_DAYS = 3  # 前の版からこの日数を空けると、一度に読む行が増えて、メモリ 2GB を超えるおそれがある
+SEED_COMMAND = 'python3 -I scripts/rikurozi_night/seed.py --db <Mac の ops.db> --replace'
 
 
 class Failed(Exception):
@@ -363,12 +367,19 @@ def main():
         if versions[0]['until'] >= until and not a.redo:
             say(f'RESULT ok until={until} (もう済んでいる)')
             heartbeat(HEARTBEAT)
+            heartbeat(SEED_HEARTBEAT)
             return 0
         versions = [v for v in versions if v['until'] < until]
         say(f'start until={until} versions={len(versions)}')
         night = Night(work, until, a.handoff)
         previous, pages = night.restore(r2, box, versions)
         versions = versions[versions.index(previous):]  # 使えなかった新しい版は残さない
+        # 機械ごと止まると終わりのログは残らないので、読む前に出す
+        gap = (day(until) - day(previous['until'])).days
+        say(f'gap days={gap} previous={previous["until"]}')
+        if gap >= SEED_DAYS - 1:
+            when = 'メモリ 2GB を超えるおそれがある。この回が落ちたら' if gap >= SEED_DAYS else 'この回も落ちたら、次の回の前に'
+            say(f'gap warn ({when} Mac の DB を置き直す: {SEED_COMMAND})')
         store.trim(night.db, say)
         meetings = night.read(deadline)
         night.make(meetings, previous)
@@ -395,6 +406,7 @@ def main():
             f'limit={COST_LIMIT} over={"yes" if month > COST_LIMIT else "no"}')
         say(f'RESULT ok until={until} warnings={",".join(night.warnings) or "none"} elapsed={minutes * 60:.0f}s')
         heartbeat(HEARTBEAT)
+        heartbeat(SEED_HEARTBEAT)
         if month <= COST_LIMIT:
             heartbeat(COST_HEARTBEAT)
         return 0
