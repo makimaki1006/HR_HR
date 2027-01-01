@@ -109,10 +109,16 @@ fn assemble(task: &FlowTask, own: &[FlowRecordValue], unread: bool) -> FlowDraft
             row(label, r.value.clone());
         }
     }
-    if let Some(r) = find(records::CANCEL_DOC_SKIPPED).filter(|r| !cancel::is_stale(own, r)) {
-        let day = crate::flow::detect::parse_hubspot_time(&r.at)
-            .map_or(String::new(), |t| t.format("%Y-%m-%d ").to_string());
-        row("合意書は出さない", format!("{}（{day}{}）", r.value, r.by));
+    for (kind, label) in [
+        (records::CANCEL_DOC_SKIPPED, "合意書は出さない"),
+        (records::CANCEL_BOOKING, "この契約の計上の取引"),
+        (records::CANCEL_KEPT, "納品管理を閉じない"),
+    ] {
+        if let Some(r) = find(kind).filter(|r| !cancel::is_stale(own, r)) {
+            let day = crate::flow::detect::parse_hubspot_time(&r.at)
+                .map_or(String::new(), |t| t.format("%Y-%m-%d ").to_string());
+            row(label, format!("{}（{day}{}）", r.value, r.by));
+        }
     }
     let refunded = find(records::CANCEL_REFUNDED).filter(|r| !cancel::is_stale(own, r));
     if let Some(r) = refunded.and_then(|r| CancelRefunded::parse(&r.value)) {

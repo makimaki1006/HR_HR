@@ -4,6 +4,7 @@ import { useState } from "react";
 import type { FlowRecordValue } from "../../../generated/FlowRecordValue";
 import { todayJst } from "../../crm/callResultModel";
 import { formatDateTimeJst } from "../../job-copy/format";
+import { parseDealId } from "../dealRecordsUrl";
 
 export const REQUEST = "cancel_request";
 export const OK_MANAGER = "cancel_ok_manager";
@@ -11,6 +12,8 @@ export const OK_HEAD = "cancel_ok_head";
 export const DOC_SENT = "cancel_doc_sent";
 export const DOC_RETURNED = "cancel_doc_returned";
 export const DOC_SKIPPED = "cancel_doc_skipped";
+export const BOOKING = "cancel_booking";
+export const KEPT = "cancel_kept";
 export const REFUND_DUE = "cancel_refund_due";
 export const REFUNDED = "cancel_refunded";
 
@@ -73,7 +76,7 @@ export function RequestForm({ records, busy, save }: FormProps) {
   const [reason, setReason] = useState(now?.reason ?? "");
   const [refund, setRefund] = useState<boolean | null>(now?.refund ?? null);
   const [amount, setAmount] = useState(now?.amount == null ? "" : String(now.amount));
-  const [askedOn, setAskedOn] = useState(now?.asked_on ?? todayJst());
+  const [askedOn, setAskedOn] = useState(now?.asked_on ?? "");
   const [wish, setWish] = useState(now?.wish ?? "");
   const [message, setMessage] = useState("");
   const digits = amount.normalize("NFKC").replace(/[,、\s円]/g, "");
@@ -368,23 +371,40 @@ export function RefundedForm({ records, busy, save }: FormProps) {
   );
 }
 
-/** 合意書を出さないと決めて、次の計上へ進む（業務管理部。理由が要る）。 */
-export function SkipDoc({ records, busy, save }: FormProps) {
-  const current = find(records, DOC_SKIPPED);
+/** 理由を入れて決める記録（合意書を出さない・納品管理を閉じない）。 */
+const REASONS = {
+  [DOC_SKIPPED]: {
+    name: "合意書は出さない",
+    label: "合意書を出さない理由",
+    done: "入れました。次は計上の行が出ます（最大 15 分）。",
+    undone: "取り消しました。合意書の行に戻ります。",
+  },
+  [KEPT]: {
+    name: "閉じない（続きの契約がある）",
+    label: "閉じない理由（続きの契約など）",
+    done: "入れました。この行は消え、止めていた「やること」が戻ります（最大 15 分）。",
+    undone: "取り消しました。",
+  },
+};
+export type ReasonKind = keyof typeof REASONS;
+
+export function ReasonForm({ records, busy, save, kind }: FormProps & { kind: ReasonKind }) {
+  const text = REASONS[kind];
+  const current = find(records, kind);
   const [reason, setReason] = useState(current?.value ?? "");
   const [message, setMessage] = useState("");
   const send = async (value: string, done: string) => {
-    setMessage((await save(DOC_SKIPPED, value)) ? done : "");
+    setMessage((await save(kind, value)) ? done : "");
   };
   return (
     <div className="flow-cancel-form">
       {current !== undefined && (
         <p>
-          合意書は出さない: {current.value}（{current.by}・{formatDateTimeJst(current.at)}）
+          {text.name}: {current.value}（{current.by}・{formatDateTimeJst(current.at)}）
         </p>
       )}
       <label>
-        合意書を出さない理由
+        {text.label}
         <textarea
           value={reason}
           maxLength={500}
@@ -400,21 +420,71 @@ export function SkipDoc({ records, busy, save }: FormProps) {
           type="button"
           className="jc-button"
           disabled={busy || reason.trim() === "" || reason.trim() === current?.value}
-          onClick={() => void send(reason.trim(), "入れました。次は計上の行が出ます（最大 15 分）。")}
+          onClick={() => void send(reason.trim(), text.done)}
         >
-          合意書は出さない
+          {text.name}
         </button>{" "}
         {current !== undefined && (
           <button
             type="button"
             className="jc-button"
             disabled={busy}
-            onClick={() => void send("", "取り消しました。合意書の行に戻ります。")}
+            onClick={() => void send("", text.undone)}
           >
-            「合意書は出さない」を取り消す
+            「{text.name}」を取り消す
           </button>
         )}
       </p>
+      {message !== "" && <p role="status">{message}</p>}
+    </div>
+  );
+}
+
+/** この契約の分と確かめた、計上のキャンセルの取引（番号か HubSpot の URL。2 件以上は空白か読点で区切る）。 */
+export function BookingForm({ records, busy, save }: FormProps) {
+  const current = find(records, BOOKING);
+  const [text, setText] = useState(current?.value.replaceAll(",", " ") ?? "");
+  const [message, setMessage] = useState("");
+  const parts = text.split(/[\s,、]+/).filter((p) => p !== "");
+  const ids = parts.map(parseDealId).filter((id) => id !== null);
+  const value = [...new Set(ids)].join(",");
+  const send = async (next: string, done: string) => {
+    setMessage((await save(BOOKING, next)) ? done : "");
+  };
+  return (
+    <div className="flow-cancel-form">
+      <label>
+        この契約のキャンセルの計上（取引の番号か HubSpot の URL。2 件以上は空白で区切る）
+        <input
+          type="text"
+          value={text}
+          disabled={busy}
+          onChange={(event) => {
+            setText(event.target.value);
+          }}
+        />
+      </label>
+      <p>
+        <button
+          type="button"
+          className="jc-button"
+          disabled={busy || value === "" || ids.length !== parts.length || value === current?.value}
+          onClick={() => void send(value, "入れました。次の更新（最大 15 分）で先へ進みます。")}
+        >
+          この契約の分として入れる
+        </button>{" "}
+        {current !== undefined && (
+          <button
+            type="button"
+            className="jc-button"
+            disabled={busy}
+            onClick={() => void send("", "取り消しました。")}
+          >
+            入れた計上を取り消す
+          </button>
+        )}
+      </p>
+      {ids.length !== parts.length && <p>取引の番号と分からないものがあります。</p>}
       {message !== "" && <p role="status">{message}</p>}
     </div>
   );

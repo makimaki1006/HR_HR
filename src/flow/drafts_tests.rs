@@ -2129,4 +2129,27 @@ async fn キャンセルの相談は担当が入れ_自分では承認できな�
     let uri = format!("/api/flow/records/{DEAL}");
     let (_, r) = e.send("GET", &uri, Some(&cs), false, json!({})).await;
     assert_eq!(r["records"].as_array().unwrap().len(), 2, "{r}");
+    // 相談を取り消すと、付いていた承認も消える (同じ申し出の日で入れ直しても、前の承認は効かない)
+    let now = r["records"].as_array().unwrap().iter();
+    let now = now.clone().find(|r| r["kind"] == "cancel_request").unwrap();
+    let clear = |base: Value| json!({"value": "", "base": base});
+    let ask_uri = format!("{uri}/cancel_request");
+    let (s, _) = e
+        .send("PUT", &ask_uri, Some(&cs), true, clear(json!("古い値")))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (_, r) = e.send("GET", &uri, Some(&cs), false, json!({})).await;
+    assert_eq!(r["records"].as_array().unwrap().len(), 2, "{r}");
+    let (s, r) = e
+        .send(
+            "PUT",
+            &ask_uri,
+            Some(&cs),
+            true,
+            clear(now["value"].clone()),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let (_, r) = e.send("GET", &uri, Some(&cs), false, json!({})).await;
+    assert!(r["records"].as_array().unwrap().is_empty(), "{r}");
 }

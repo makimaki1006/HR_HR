@@ -85,6 +85,8 @@ pub enum FlowRecordInput {
     CancelDecision,
     /// 理由の文
     Reason,
+    /// 計上の取引の番号 (2 件以上は `,` でつなぐ)
+    CancelBooking,
     /// 返金したか相殺したかと、その日
     CancelRefunded,
     /// 入金を確かめたか (計上の取引だけ。入れるのは入金の確かめの行から)
@@ -140,6 +142,11 @@ fn view_of(k: &records::RecordKind) -> FlowRecordKind {
         records::CANCEL_DOC_SENT => ("解除合意書を送った日", FlowRecordInput::Date),
         records::CANCEL_DOC_RETURNED => ("解除合意書が返った日", FlowRecordInput::Date),
         records::CANCEL_DOC_SKIPPED => ("解除合意書は出さない", FlowRecordInput::Reason),
+        records::CANCEL_BOOKING => ("この契約のキャンセルの計上", FlowRecordInput::CancelBooking),
+        records::CANCEL_KEPT => (
+            "納品管理を閉じない（続きの契約がある）",
+            FlowRecordInput::Reason,
+        ),
         records::CANCEL_REFUND_DUE => ("合意書に書いた返金日", FlowRecordInput::Date),
         records::CANCEL_REFUNDED => ("キャンセルの返金・相殺", FlowRecordInput::CancelRefunded),
         other => (other, FlowRecordInput::Date),
@@ -285,7 +292,7 @@ pub async fn load(
         if super::cancel::is_stale(&values, r) {
             let label = records::kind(&r.kind).map_or(String::new(), |k| view_of(k).label);
             problems.push(format!(
-                "「{label}」は、キャンセルの相談か承認が変わる前の記録なので使っていません。入れ直してください"
+                "「{label}」は、その後にキャンセルの相談・承認・合意書の日が変わったので使っていません。要れば入れ直してください"
             ));
         }
     }

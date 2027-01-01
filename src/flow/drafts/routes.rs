@@ -655,8 +655,10 @@ fn cancel_writers(kind: &str) -> Option<(&'static [&'static str], &'static [&'st
         records::CANCEL_DOC_SENT
         | records::CANCEL_DOC_RETURNED
         | records::CANCEL_DOC_SKIPPED
+        | records::CANCEL_BOOKING
         | records::CANCEL_REFUND_DUE => (&["業務管理部"], &["J26c", "J26d", "J26e"]),
         records::CANCEL_REFUNDED => (&["経理"], &["J26f"]),
+        records::CANCEL_KEPT => (&["マネージャー"], &["J26g"]),
         _ => return None,
     })
 }
@@ -1049,6 +1051,13 @@ async fn put_record(
             "記録を残せませんでした。何も変わっていません",
         )
     };
+    let record_changed = || {
+        err(
+            StatusCode::CONFLICT,
+            "record_changed",
+            "見ていた後で、ほかの人がこの記録を変えています。今の値を確かめてからもう一度入れてください。この記録は変わっていません",
+        )
+    };
     let Some(audit) = state.audit.clone() else {
         return unavailable();
     };
@@ -1078,7 +1087,7 @@ async fn put_record(
                 Err(err(
                     StatusCode::FORBIDDEN,
                     "role_only",
-                    "この記録は、決まった担当（承認は CS マネージャーか事業部長、合意書は業務管理部、返金は経理）と管理者だけが入れられます。何も変わっていません",
+                    "この記録は、決まった担当（承認は CS マネージャーか事業部長、合意書と計上は業務管理部、返金は経理、閉じないことはコンサル担当かマネージャー）と管理者だけが入れられます。何も変わっていません",
                 ))
             }
             Ok(_) => Ok(()),
@@ -1093,6 +1102,23 @@ async fn put_record(
         Ok(own) => {
             if let Some(m) = crate::flow::cancel::refuse(&own, &kind, body.value.trim()) {
                 return err(StatusCode::CONFLICT, "record_changed", m);
+            }
+            // 相談を取り消すときは、付いている承認・日付も一緒に取り消す (入れ直した相談に、前の承認を効かせない)。
+            // 途中で失敗しても承認だけが残らないよう、先に取り消す
+            if kind == records::CANCEL_REQUEST && body.value.trim().is_empty() {
+                let now = own.iter().find(|r| r.kind == kind).map_or("", |r| &r.value);
+                if body.base.as_deref().is_some_and(|b| b.trim() != now) {
+                    return record_changed();
+                }
+                for r in (own.iter()).filter(|r| r.kind != kind && records::is_cancel_kind(&r.kind))
+                {
+                    let base = Some(r.value.as_str());
+                    match records::save(&audit, &deal_id, &r.kind, "", "", base, &who).await {
+                        Ok(()) => {}
+                        Err(SaveError::Conflict) => return record_changed(),
+                        Err(_) => return unavailable(),
+                    }
+                }
             }
             // 相談が直されて効かなくなった承認・日付も、同じ値で入れ直せるようにする (D286)
             (own.iter())
@@ -1147,11 +1173,7 @@ async fn put_record(
             }
             ok(json!({ "ok": true }))
         }
-        Err(SaveError::Conflict) => err(
-            StatusCode::CONFLICT,
-            "record_changed",
-            "見ていた後で、ほかの人がこの記録を変えています。今の値を確かめてからもう一度入れてください。何も変わっていません",
-        ),
+        Err(SaveError::Conflict) => record_changed(),
         Err(SaveError::Invalid(m)) => err(StatusCode::BAD_REQUEST, "invalid", &m),
         Err(SaveError::Unavailable(_)) => unavailable(),
     }

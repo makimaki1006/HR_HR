@@ -11,7 +11,7 @@ import { safeHref } from "./draftParts";
 import { formatCount } from "./flowModel";
 import { dealRecordsUrl, parseDealId } from "./dealRecordsUrl";
 import CancelApproval from "./drafts/CancelApproval";
-import { cancelValueText, DecisionForm, RefundedForm, RequestForm, SkipDoc } from "./drafts/cancelForms";
+import { BookingForm, cancelValueText, DecisionForm, ReasonForm, RefundedForm, RequestForm, type ReasonKind } from "./drafts/cancelForms";
 import "./drafts.css";
 
 function errorText(error: ApiError, fallback: string): string {
@@ -166,7 +166,9 @@ function KindSection({
             ) : kind.input === "cancel_decision" ? (
               <DecisionForm key={now?.at ?? ""} records={data.records} busy={busy} save={save} kind={kind.kind} />
             ) : kind.input === "reason" ? (
-              <SkipDoc key={now?.at ?? ""} records={data.records} busy={busy} save={save} />
+              <ReasonForm key={now?.at ?? ""} records={data.records} busy={busy} save={save} kind={kind.kind as ReasonKind} />
+            ) : kind.input === "cancel_booking" ? (
+              <BookingForm key={now?.at ?? ""} records={data.records} busy={busy} save={save} />
             ) : kind.input === "cancel_refunded" ? (
               <RefundedForm key={now?.at ?? ""} records={data.records} busy={busy} save={save} />
             ) : (

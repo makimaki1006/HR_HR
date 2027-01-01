@@ -51,6 +51,10 @@ pub const CANCEL_DOC_SENT: &str = "cancel_doc_sent";
 pub const CANCEL_DOC_RETURNED: &str = "cancel_doc_returned";
 /// 合意書は出さない、と決めた理由 (人が書いた文のまま。だれが・いつは記録の `by` / `at`。D290)
 pub const CANCEL_DOC_SKIPPED: &str = "cancel_doc_skipped";
+/// この契約の分と人が確かめた、計上のキャンセルの取引の番号 (2 件以上は `,` でつなぐ)
+pub const CANCEL_BOOKING: &str = "cancel_booking";
+/// 続きの契約があるので納品管理を閉じない、と決めた理由 (人が書いた文のまま)
+pub const CANCEL_KEPT: &str = "cancel_kept";
 pub const CANCEL_REFUND_DUE: &str = "cancel_refund_due";
 /// 返金したか、ほかの請求と相殺した ([`CancelRefunded`] の JSON)
 pub const CANCEL_REFUNDED: &str = "cancel_refunded";
@@ -64,6 +68,8 @@ pub fn is_cancel_kind(kind: &str) -> bool {
         CANCEL_DOC_SENT,
         CANCEL_DOC_RETURNED,
         CANCEL_DOC_SKIPPED,
+        CANCEL_BOOKING,
+        CANCEL_KEPT,
         CANCEL_REFUND_DUE,
         CANCEL_REFUNDED,
     ]
@@ -205,8 +211,22 @@ const KINDS: &[RecordKind] = &[
         kind: CANCEL_DOC_SKIPPED,
         per_listing: false,
         renews: None,
-        check: |s| (1..=500).contains(&s.trim().chars().count()),
+        check: is_reason,
         message: "合意書を出さない理由を 500 字までで入れてください",
+    },
+    RecordKind {
+        kind: CANCEL_BOOKING,
+        per_listing: false,
+        renews: None,
+        check: |s| s.split(',').count() <= 10 && s.split(',').all(is_id),
+        message: "計上の取引の番号を 10 件までで入れてください",
+    },
+    RecordKind {
+        kind: CANCEL_KEPT,
+        per_listing: false,
+        renews: None,
+        check: is_reason,
+        message: "閉じない理由を 500 字までで入れてください",
     },
     RecordKind {
         kind: CANCEL_REFUND_DUE,
@@ -327,6 +347,10 @@ impl CancelRefunded {
 fn today() -> String {
     let now = chrono::Utc::now().with_timezone(&super::detect::jst());
     now.format("%Y-%m-%d").to_string()
+}
+
+fn is_reason(s: &str) -> bool {
+    (1..=500).contains(&s.trim().chars().count())
 }
 
 fn is_date(s: &str) -> bool {

@@ -2244,13 +2244,13 @@ impl FlowState {
                     .filter(|(_, at)| age(now, *at) <= COMPANY_CARRY_LIMIT)
                     .map(|(d, _)| d)
             };
-            let refunded = pipelines.as_ref().and_then(super::cancel::refunded_stage);
+            let stages = super::cancel::Stages::of(pipelines.as_ref(), &rules);
             cancel = super::cancel::judge(
                 own,
                 &inner.cancel_deals,
                 companies,
                 &cancel_booked,
-                refunded.as_deref(),
+                &stages,
                 &cal,
                 today,
             );

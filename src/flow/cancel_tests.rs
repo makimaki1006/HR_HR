@@ -85,6 +85,14 @@ fn company(deals: Vec<CompanyDeal>) -> DealCompanies {
 const RUNNING: &str = "52016153";
 const CHECKING: &str = "53282375";
 
+fn stages() -> Stages {
+    Stages {
+        refunded: Some("9999".into()),
+        shown: [CHECKING, "53292313", BOOKED].map(String::from).into(),
+        names: HashMap::from([("900001".to_string(), "計上済み".to_string())]),
+    }
+}
+
 fn run_with(own: &[FlowRecordValue], stage: &str, near: Option<DealCompanies>) -> Cancel {
     let deals = HashMap::from([(DEAL.to_string(), contract(stage))]);
     let cal = BusinessCalendar::default();
@@ -93,7 +101,7 @@ fn run_with(own: &[FlowRecordValue], stage: &str, near: Option<DealCompanies>) -
         &deals,
         |_| near.as_ref(),
         &[],
-        Some("9999"),
+        &stages(),
         &cal,
         date("2027-01-20").unwrap(),
     )
@@ -268,6 +276,7 @@ fn 分けて作ったキャンセルも_途中の月から始まるキャンセ�
     );
     assert_eq!(steps(&c), [CancelBook]);
     assert!(c.approved.is_empty());
+    assert!(c.rows[&CancelBook][0].title.contains(WHICH));
 }
 
 #[test]
@@ -276,21 +285,18 @@ fn 契約し直したら閉じる行を出さず止めた行を戻し_別の新�
     let mut own = own;
     own.push(answer(CANCEL_OK_HEAD, "approve", 50_000, "2027-01-06"));
     let cancel = || booking("51", "キャンセル", BOOKED, "2026-12-01", "2027-01-12");
-    for again in [
-        booking("71", "再契約", "53282376", "2027-02-01", "2027-01-15"),
-        booking("71", "", "53282376", "2026-12-01", "2027-01-15"),
-    ] {
-        let c = run(&own, vec![cancel(), again]);
-        // 返金は済んでいないので残る
-        assert_eq!(steps(&c), [CancelRefund]);
-        assert!(c.hold.is_empty());
-    }
+    let again = booking("71", "再契約", "53282376", "2027-02-01", "2027-01-15");
+    let c = run(&own, vec![cancel(), again]);
+    // 返金は済んでいないので残る
+    assert_eq!(steps(&c), [CancelRefund]);
+    assert!(c.hold.is_empty());
     // 別の拠点の契約の続きは、この契約の続きとみなさない
     let branch = CompanyDeal {
         pipeline: DELIVERY[0].into(),
         contract_end: date("2027-01-31"),
         ..booking("80", "", RUNNING, "2026-11-01", "2026-10-20")
     };
+    own.push(rec(CANCEL_BOOKING, "51", "2027-01-13"));
     let renewed = booking("71", "継続契約", "53282376", "2027-02-01", "2027-01-15");
     let c = run(&own, vec![cancel(), branch, renewed]);
     assert_eq!(steps(&c), [CancelRefund, CancelClose]);
@@ -327,12 +333,14 @@ fn 別の会社に付いた計上は見つからないままにし_計上の側�
         &deals,
         |id| Some(if id == DEAL { &mine } else { &wrong }),
         &rows,
-        None,
+        &stages(),
         &cal,
         date("2027-01-20").unwrap(),
     );
     assert_eq!(steps(&c), [CancelBook]);
-    assert!(c.notes["51"].contains("元の契約が見つかりません。会社の結び付きを確かめる"));
+    assert!(
+        c.notes["51"].contains("元の契約が見つかりません。会社の結び付きか契約開始日を確かめる")
+    );
     // 取引の多い会社は全部を読まないので、計上のキャンセルだけを会社の番号で照らす
     let big = |c: &str| DealCompanies {
         companies: vec![c.into()],
@@ -346,13 +354,26 @@ fn 別の会社に付いた計上は見つからないままにし_計上の側�
         &deals,
         of,
         &rows,
-        None,
+        &stages(),
         &cal,
         date("2027-01-20").unwrap(),
     );
+    // どの契約の分かは見分けられないので、承認を写さず、計上の行も残す
+    assert_eq!(steps(&c), [CancelBook]);
+    assert!(c.rows[&CancelBook][0].title.contains("取引が多く"));
+    assert!(c.approved.is_empty() && c.notes["51"].contains(WHICH));
+    assert!(!c.notes.contains_key("52"));
+    // 番号を入れれば決まる。別の会社の番号は使わない
+    let mut own = own;
+    own.push(rec(CANCEL_BOOKING, "51,52", "2027-01-13"));
+    let day = date("2027-01-20").unwrap();
+    let c = judge(&own, &deals, of, &rows, &stages(), &cal, day);
     assert_eq!(steps(&c), [CancelClose]);
     assert!(c.approved.contains_key("51") && !c.approved.contains_key("52"));
     assert!(c.notes["51"].contains("入れ直しは要りません"));
+    assert!(c.rows[&CancelClose][0]
+        .title
+        .contains("続きの契約が無いかを確かめる"));
 }
 
 #[test]
@@ -369,7 +390,7 @@ fn 会社を確かめられない回と_会社の無い契約と_読めない取
         &HashMap::new(),
         |_| None,
         &[],
-        None,
+        &stages(),
         &BusinessCalendar::default(),
         date("2027-01-20").unwrap(),
     );
@@ -427,6 +448,12 @@ fn 合意書を出さないと入れれば計上へ進み_取り消せば戻る(
     own.push(rec(CANCEL_DOC_SENT, "2027-01-07", "2027-01-07"));
     assert_eq!(steps(&run(&own, vec![])), [CancelBook]);
     own.pop();
+    // 出さないと入れた後で、やはり送った: 返事を待つ
+    own.push(rec(CANCEL_DOC_SENT, "2027-01-12", "2027-01-12"));
+    let c = run(&own, vec![]);
+    assert_eq!(steps(&c), [CancelReply]);
+    assert!(is_stale(&own, &own[2]));
+    own.pop();
     own[2].value.clear();
     assert_eq!(steps(&run(&own, vec![])), [CancelDoc]);
     // 承認の前には入れられず、承認をやり直したら前の分は使わない
@@ -448,7 +475,7 @@ fn 満了が近い相談の行には満了の日を添え_返事待ちでも満�
             &contracts,
             |_| Some(&near),
             &[],
-            None,
+            &stages(),
             &cal,
             date(today).unwrap(),
         )
@@ -479,4 +506,155 @@ fn 満了が近い相談の行には満了の日を添え_返事待ちでも満�
     ];
     let c = on(&sent, vec![], "2027-05-31");
     assert_eq!(start(&c, CancelReply), date("2027-05-31").unwrap());
+}
+
+/// 同じ会社・同じ期間の、別の拠点の契約
+fn site_b() -> CompanyDeal {
+    CompanyDeal {
+        pipeline: DELIVERY[0].into(),
+        contract_end: date("2027-05-31"),
+        ..booking("9002", "別拠点", RUNNING, "2026-12-01", "2026-11-20")
+    }
+}
+
+fn close_title(c: &Cancel) -> &str {
+    &c.rows[&CancelClose][0].title
+}
+
+/// PR #889 のレビュー 1・2
+#[test]
+fn 同じ会社に契約が二つあれば決めずに残し_番号を入れれば決まる() {
+    let mut other = contract(RUNNING);
+    other.id = "9002".into();
+    let deals = HashMap::from([
+        (DEAL.to_string(), contract(RUNNING)),
+        ("9002".to_string(), other),
+    ]);
+    let a = CompanyDeal {
+        id: DEAL.into(),
+        ..site_b()
+    };
+    let cancel = booking("51", "キャンセル", BOOKED, "2026-12-01", "2027-01-12");
+    let near = company(vec![a, site_b(), cancel]);
+    let b51 = FlowRecord {
+        id: "51".into(),
+        pipeline: BOOKING.into(),
+        stage: BOOKED.into(),
+        props: [(CONTRACT_START.to_string(), "2026-12-01".to_string())].into(),
+        ..Default::default()
+    };
+    let on = |own: &[FlowRecordValue]| {
+        let (cal, day) = (BusinessCalendar::default(), date("2027-01-20").unwrap());
+        judge(
+            own,
+            &deals,
+            |_| Some(&near),
+            std::slice::from_ref(&b51),
+            &stages(),
+            &cal,
+            day,
+        )
+    };
+    let of_b = |own: Vec<FlowRecordValue>| {
+        own.into_iter().map(|r| FlowRecordValue {
+            deal_id: "9002".into(),
+            ..r
+        })
+    };
+    // 相談は A だけ: 承認を写さず J15b を残す。計上の行も残る
+    let c = on(&approved(0));
+    assert_eq!(steps(&c), [CancelBook]);
+    assert!(c.approved.is_empty() && c.notes["51"].contains(WHICH));
+    // 2 つとも相談中で計上は 1 件: どちらの計上の行も残る
+    let mut own = approved(0);
+    own.extend(of_b(approved(0)));
+    let c = on(&own);
+    assert_eq!(
+        (steps(&c), c.rows[&CancelBook].len()),
+        (vec![CancelBook], 2)
+    );
+    // A の分と入れた: A は先へ進み、B の計上の行は残る
+    own.push(rec(CANCEL_BOOKING, "51", "2027-01-13"));
+    let c = on(&own);
+    assert_eq!(steps(&c), [CancelBook, CancelClose]);
+    assert_eq!(c.rows[&CancelBook][0].id, "9002");
+    assert_eq!(c.rows[&CancelClose][0].id, DEAL);
+    assert!(c.approved.contains_key("51"));
+    // 2 つの相談に同じ計上を入れても、両方には使わない
+    own.extend(of_b(vec![rec(CANCEL_BOOKING, "51", "2027-01-14")]));
+    let c = on(&own);
+    assert_eq!(
+        (steps(&c), c.rows[&CancelBook].len()),
+        (vec![CancelBook], 2)
+    );
+    assert!(c.approved.is_empty());
+}
+
+/// 同じ期間の請負の取引は、別の契約とみなさない
+#[test]
+fn 同じ契約の請負の取引があっても決まる() {
+    let note = CompanyDeal {
+        pipeline: DELIVERY[1].into(),
+        ..site_b()
+    };
+    let cancel = booking("51", "キャンセル", BOOKED, "2026-12-01", "2027-01-12");
+    assert_eq!(steps(&run(&approved(0), vec![note, cancel])), [CancelClose]);
+}
+
+/// PR #889 のレビュー 2 (返金)
+#[test]
+fn 別の契約の返金済では返金の行を消さない() {
+    let mut own = approved(50_000);
+    own.push(answer(CANCEL_OK_HEAD, "approve", 50_000, "2027-01-06"));
+    own.push(rec(CANCEL_BOOKING, "51", "2027-01-13"));
+    let paid = CompanyDeal {
+        pipeline: "21755268".into(),
+        ..booking("70", "", "9999", "2026-12-01", "2027-01-15")
+    };
+    let cancel = booking("51", "キャンセル", BOOKED, "2026-12-01", "2027-01-12");
+    let c = run(&own, vec![site_b(), paid.clone(), cancel.clone()]);
+    assert_eq!(steps(&c), [CancelRefund, CancelClose]);
+    assert_eq!(steps(&run(&own, vec![paid, cancel])), [CancelClose]);
+}
+
+/// PR #889 のレビュー 1・3・4
+#[test]
+fn 契約し直しの後のキャンセルは結び付けず_言い切れない続きは確かめて閉じないと入れられる() {
+    let mut own = approved(0);
+    let cancel = || booking("51", "キャンセル", BOOKED, "2026-12-01", "2027-01-12");
+    let fix = || booking("80", "キャンセル", BOOKED, "2027-03-01", "2027-03-10");
+    let again = || booking("60", "再契約", CHECKING, "2026-12-01", "2027-01-15");
+    // 契約し直した後の、金額の直しのキャンセル: 前の承認を写さず、止めた行も戻したまま
+    let c = run(&own, vec![cancel(), again(), fix()]);
+    assert!(steps(&c).is_empty() && c.hold.is_empty());
+    assert!(c.approved.contains_key("51") && !c.approved.contains_key("80"));
+    // 契約し直しの計上を先に作ってからキャンセルした
+    let first = booking("60", "新規契約", CHECKING, "2026-12-01", "2027-01-11");
+    let c = run(&own, vec![first.clone(), cancel()]);
+    assert_eq!(steps(&c), [CancelClose]);
+    assert!(close_title(&c).contains("閉じる前に、続きの契約が無いかを確かめる"));
+    // 次の期間の分をキャンセルした後、別の拠点が同じ開始日で新しく契約した
+    let next = booking("51", "キャンセル", BOOKED, "2027-06-01", "2027-01-12");
+    let new = booking("61", "新規契約", CHECKING, "2027-06-01", "2027-01-15");
+    let c = run(&own, vec![next, new]);
+    assert!(close_title(&c).contains("閉じる前に、続きの契約が無いかを確かめる"));
+    // 閉じないと入れた: 行が消え、止めた行が戻る。後のキャンセルは結び付けない
+    own.push(rec(CANCEL_KEPT, "契約し直した", "2027-01-18"));
+    let c = run(&own, vec![first, cancel(), fix()]);
+    assert!(steps(&c).is_empty() && c.hold.is_empty());
+    assert!(!c.approved.contains_key("80"));
+}
+
+/// PR #889 のレビュー「一緒に直すとよい」
+#[test]
+fn 申し出より前の計上と_行の出ないステージの計上は_計上の行に書いて残す() {
+    let own = approved(0);
+    let before = booking("51", "キャンセル", BOOKED, "2026-12-01", "2027-01-04");
+    let c = run(&own, vec![before]);
+    assert_eq!(steps(&c), [CancelBook]);
+    assert!(c.rows[&CancelBook][0].title.contains("もう 1 件作らず"));
+    let odd = booking("51", "キャンセル", "900001", "2026-12-01", "2027-01-12");
+    let c = run(&own, vec![odd]);
+    assert_eq!(steps(&c), [CancelBook]);
+    assert!(c.rows[&CancelBook][0].title.contains("「計上済み」にあり"));
 }
