@@ -95,11 +95,17 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J17b: "handover", // 担当が決まった → 初回の案内を送る
   J18: "handover", // 担当が決まった → FS から CS へ引き継ぐ
   J19: "first", // 契約開始日 → 初回 MTG
-  J19b: "first", // 初回 MTG の予定日の翌営業日 → 初回 MTG
+  J19b: "first", // 初回 MTG の予定日 → 初回 MTG
+  J19d: "first", // 初回 MTG の予定日の 2 営業日前 → 準備
+  J19e: "first", // 契約開始日に予定日が空 → 初回 MTG の日を決める
+  J19f: "first", // 契約開始から 3 営業日目を過ぎた → マネージャーが確かめる
   J19c: "first", // 続きの契約 → 条件と次の MTG を確かめる
   J20b: "listing", // 初回 MTG → 掲載前の確認
   J20: "listing", // 初回 MTG → 議事・宿題 → 求人の初稿 → 掲載
   J20c: "operation", // MTG で約束したこと（初回・定期のどちらの MTG も）
+  J20d: "operation", // MTG の当日（初回・定期）→ まとめと宿題を送る
+  J20e: "listing", // 求人が掲載中になった → 顧客に知らせる
+  J20f: "operation", // 顧客の宿題の期限が過ぎた → 催促する
   J21: "applicant", // 掲載 → 応募 → 一次対応
   J21b: "applicant", // 応募 → 顧客への報告
   J22: "operation", // 運用 → 定期 MTG
@@ -108,7 +114,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J22d: "operation", // 定期 MTG の予定日の 2 営業日前
   J23: "renewal", // 満了 90 日前 → 継続の情報
   J24: "renewal", // 満了 60 日前 → 継続 MTG
-  J24b: "renewal", // 満了日を過ぎた（継続のヨミなら満了 14 日前）→ 続けるか終わるかを決める
+  J24b: "renewal", // 満了の 10 営業日前 → 続けるか終わるかを決める
   J24c: "renewal", // 継続済 → 次の契約の取引を作る
   J24d: "renewal", // 継続済で次の契約が無いまま 91 日 → 件数を業務管理部が見る
   J25: "recontract", // 解約 → 3 か月 → 再契約の先の一覧を見て、かける人を決める

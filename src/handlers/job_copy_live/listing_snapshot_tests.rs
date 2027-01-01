@@ -20,6 +20,7 @@ fn fixture(count: usize) -> Index {
         row.spare_dates = Some(SpareDates {
             created_on: (n % 2 == 0).then(|| "2026-08-31".into()),
             ended_since: None,
+            live_since: Some("2026-08-31T01:00:00Z".into()),
         });
         row.perf = Some(home::PerfDigest {
             year: Some(tools::YearPerf {

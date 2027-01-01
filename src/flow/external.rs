@@ -5,7 +5,8 @@
 //! - 出力: 担当の「やること」（[`FlowTask`]）
 //!
 //! 決まり:
-//! - 弊社の分で、期限があるものだけを出す。お客様の約束は出さない（MTG の前の知らせに参考として出るまま）
+//! - 弊社の分で、期限があるものだけを出す。お客様の約束は、期限を過ぎたものを取引ごとにまとめ、
+//!   催促の行 (J20f、[`super::feeds`]) にする (D218)
 //! - 予定を書いただけの文（「25日10時に打ち合わせ」）は出さない
 //! - 古い宿題（決まって 2 週間・期限から 1 週間を過ぎたもの）は出さない（MTG の前の知らせに畳んで出るまま）
 //! - 「記録あり」の手がかりがあっても「済み」にしない（人が押す）
@@ -30,6 +31,9 @@ pub const LABEL: &str = "議事の約束";
 use super::detect::BusinessCalendar;
 use super::{AssigneeSource, FlowObjectType, FlowTask};
 use crate::handlers::job_copy_live::PromiseStamp;
+
+/// 期限の無い「顧客の約束」を、決まった日から何営業日で期限とみなすか (D218)
+pub const HOMEWORK_DAYS: u32 = 5;
 
 /// だれがやるか（MTG の前の知らせの「だれ」）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +71,8 @@ pub struct ExternalPromise {
     pub event: bool,
     /// 古い宿題（MTG の前の知らせが畳むもの）
     pub old: bool,
+    /// 期限が「次の MTG まで」（日付では数えられない）
+    pub due_next_mtg: bool,
     /// 約束を見分ける印（伏せる前の文の要約値の頭）
     pub mark: String,
     /// 議事の発言の引用
@@ -109,6 +115,27 @@ impl ExternalPromise {
     /// 「やること」に出すか: 弊社の分で、期限があり、古くなく、予定だけの文でないもの
     pub fn is_task(&self) -> bool {
         self.who == ExternalWho::Ours && !self.event && !self.old && self.due.is_some()
+    }
+
+    /// 議事に残っている「顧客の約束」(宿題) を催促する日 (D218): 期限の翌営業日。期限が無ければ、決まった日の
+    /// [`HOMEWORK_DAYS`] 営業日後を期限とみなす。「次の MTG まで」の約束・予定だけの文・お客様だけの分でないものは無し
+    pub fn remind_on(&self, cal: &BusinessCalendar) -> Option<NaiveDate> {
+        if !self.is_homework() {
+            return None;
+        }
+        let day = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
+        let due = match &self.due {
+            Some(d) => day(d)?,
+            None => cal.add(day(&self.said_on)?, HOMEWORK_DAYS),
+        };
+        Some(cal.add(due, 1))
+    }
+
+    fn is_homework(&self) -> bool {
+        self.who == ExternalWho::Customer
+            && self.from_minutes
+            && !self.event
+            && !(self.due.is_none() && self.due_next_mtg)
     }
 }
 
@@ -190,7 +217,9 @@ pub(crate) async fn read(
     match tokio::time::timeout(LIMIT, mtg_promises(&service, None, since.as_ref())).await {
         Ok(Ok(None)) => Ok(None),
         Ok(Ok(Some((list, stamp)))) => Ok(Some(PromiseRead {
-            list: list.into_iter().filter(ExternalPromise::is_task).collect(),
+            list: (list.into_iter())
+                .filter(|p| p.is_task() || p.is_homework())
+                .collect(),
             phone,
             has_phone: stamp.summary.is_some(),
             stamp: Some(stamp),
@@ -332,6 +361,7 @@ mod tests {
         ExternalPromise {
             mark: short_hash(&text),
             old: over.old,
+            due_next_mtg: false,
             quote: None,
             link: None,
             link_label: String::new(),

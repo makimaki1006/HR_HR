@@ -75,6 +75,9 @@ fn d_cadence() -> u32 {
 fn d_lookback() -> u32 {
     DEFAULT_LOOKBACK_DAYS
 }
+fn d_gap_days() -> u32 {
+    30
+}
 fn d_true() -> bool {
     true
 }
@@ -256,8 +259,8 @@ pub enum Condition {
     },
     /// 同じ会社で続いている契約の、次の契約か (`renewal: true` なら続きの契約だけ、`false` なら続きでない契約だけ。D167)。
     /// 続きとみなすのは、同じ会社の `pipeline` の取引のうち、`ended_stage_ids` (解約済) でないもののどれかが、
-    /// この契約の始まりのちょうど前の日に満了しているときだけ (D178)。拠点が違う契約は満了の日がずれるので当たらない。
-    /// 満了が空・日が空いているものは続きとみなさない。`not_stage_ids` (オプション) は数えない。
+    /// この契約の始まりの前の `gap_days` 日以内に満了しているとき (D178・D228)。満了が空・この契約の始まりの日より前に
+    /// 満了していないものは続きとみなさない。`not_stage_ids` (オプション) は数えない。
     /// 読み取り側が調べて渡す。調べられなければ続きでないとみなす (新しいお客様の行を落とさない)
     Renewal {
         renewal: bool,
@@ -265,6 +268,9 @@ pub enum Condition {
         ended_stage_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_stage_ids: Vec<String>,
+        /// 前の契約の満了から何日以内に始まれば続きとみなすか (仮。1 = 満了の翌日だけ)
+        #[serde(default = "d_gap_days")]
+        gap_days: u32,
     },
     /// 2 つの日付の項目 (始まり `property` と終わり `other`) の間が `days` 日より長い
     /// (どちらかが空・読めなければ成り立つ)。例: 120 日以下の短い契約には満了 90 日前の材料集めを出さない (D139)
@@ -506,6 +512,12 @@ pub enum RecordSource {
     NextMtg,
     /// 締結した申込書が見つかった商談の取引。始まりは、締結の日時
     OrderReturned,
+    /// MTG があった取引 (今日の予定か、録画・開催の記録)。始まりは、MTG の日 (D216)
+    MtgDone,
+    /// 求人が公開中になったのに、まだ顧客に知らせていない取引。始まりは、一番古い公開の日 (D217)
+    NewLive,
+    /// 議事の「顧客の約束」が期限を過ぎた取引。始まりは、催促する日 (期限の翌営業日。D218)
+    CustomerHomework,
     /// 入金の期日を過ぎた請求 (業務管理部と CS で 1 つずつ)。始まりは、期日
     OverduePayments,
     /// 「着金待ち」のまま支払期日を過ぎた債権 (件数で 1 つ。[`super::receivables`])。始まりは、期日
@@ -528,6 +540,9 @@ impl RecordSource {
             Self::ZeroLive => "live_ended_on",
             Self::QuietWeek => "quiet_week_on",
             Self::NextMtg => "mtg_prepare_on",
+            Self::MtgDone => "mtg_done_on",
+            Self::NewLive => "new_live_on",
+            Self::CustomerHomework => "homework_remind_on",
             Self::OrderReturned => "order_signed_at",
             Self::OverduePayments => "payment_due_on",
             Self::WaitingReceivables => "receivable_due_on",
@@ -659,6 +674,10 @@ pub struct Rule {
     /// `date_offset` の元の日からのずれ
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<Offset>,
+    /// `date_offset` の日を「〜まで」の期限とみなし、その n 営業日前から出す (D232・D233)。期限の日が休みなら、
+    /// 前の営業日に寄せる
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_business_days: Option<u32>,
     /// 始まりからこの営業日を過ぎてから出す (0 = 始まりの日から)
     #[serde(default)]
     pub show_after_business_days: u32,
@@ -805,8 +824,20 @@ impl Rule {
 pub struct FoldSpec {
     /// まとめる先の決まりの ID
     pub rule: String,
+    /// `rule` の行が無いときに、上から順に試す決まりの ID
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub or: Vec<String>,
     /// まとめる先の行の題に添える文
     pub note: String,
+}
+
+impl FoldSpec {
+    /// まとめる先を、試す順に
+    pub fn targets(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.rule)
+            .chain(&self.or)
+            .map(String::as_str)
+    }
 }
 
 /// 「済み」の後でもう一度出す日の決め方 ([`Rule::redo_after_done`])
@@ -864,7 +895,11 @@ pub struct MtgHeldSpec {
     /// この日以降の MTG の記録があれば済んだとみなす (契約開始日・今のステージに入った日など)
     pub since: DateSource,
     /// 済んでいたときの行の文
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub action: String,
+    /// 済んでいたら行を出さない (`action` は書かない)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide: bool,
 }
 
 impl ShortContractSpec {
@@ -1133,12 +1168,14 @@ impl FlowConfig {
                 }
             }
             if let Some(x) = &r.fold_into {
-                let ok = (self.rules.iter())
-                    .any(|o| o.id == x.rule && o.id != r.id && o.aggregate.is_none());
+                let ok = (x.targets()).all(|to| {
+                    (self.rules.iter()).any(|o| o.id == to && o.id != r.id && o.aggregate.is_none())
+                });
                 if !ok || r.aggregate.is_some() || x.note.trim().is_empty() {
                     e.push(format!(
                         "{}: fold_into「{}」は、件数でまとめないほかの決まりの ID にし、添える文も書いてください",
-                        r.id, x.rule
+                        r.id,
+                        x.targets().collect::<Vec<_>>().join("・")
                     ));
                 }
             }
@@ -1289,6 +1326,14 @@ impl Rule {
                 "count_old は、HubSpot を検索して 1 件ずつ出す決まりにだけ書けます".into(),
             ));
         }
+        if (self.lead_business_days).is_some_and(|n| {
+            n > 60 || self.kind != RuleKind::DateOffset || self.due != Due::default()
+        }) {
+            e.push(p(
+                "lead_business_days は、date_offset で期限 (due) を書かない決まりに、60 営業日までで書いてください"
+                    .into(),
+            ));
+        }
         if self.done_per_date.is_some() && !self.can_mark_done {
             e.push(p(
                 "done_per_date は「済み」を押せる決まりにだけ書けます".into()
@@ -1400,6 +1445,11 @@ impl Rule {
                         .into(),
                 ));
             }
+        }
+        if (self.mtg_held.as_ref()).is_some_and(|m| m.hide != m.action.trim().is_empty()) {
+            e.push(p(
+                "mtg_held には、action (空でない文) か hide のどちらか一方を書いてください".into(),
+            ));
         }
         if let Some(sc) = &self.short_contract {
             if sc.action.trim().is_empty()

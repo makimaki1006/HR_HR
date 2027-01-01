@@ -1,6 +1,7 @@
 //! 6-2 MTG のまとめのメールの文 (A27)。議事に残っている「決まったこと」と「次回までの約束」だけを並べる。
 //!
-//! - **一番新しい MTG の議事が読めないときは文を作らない** (前の回の議事で代わりにしない)
+//! - **一番新しい MTG の議事が読めないときは文を作らない** (前の回の議事で代わりにしない)。
+//!   MTG の当日に出る行 (J20d。D216) だけは、議事が無くても空欄の型で出す
 //! - AI は呼ばない。議事に無いことは書かない。顧客の懸念・温度感など、社内の見立ては入れない
 //! - 応募者の名前が入ることがあるので、名前・連絡先・会議番号を伏せてから出す
 //! - 送らない (表示とコピーだけ)
@@ -83,6 +84,9 @@ pub static DRAFTER: MtgSummary = MtgSummary;
 
 pub struct MtgSummary;
 
+/// MTG の当日に「まとめと宿題を送る」行 (D216)
+const SAME_DAY: &str = "J20d";
+
 impl Drafter for MtgSummary {
     fn id(&self) -> &'static str {
         "mtg_summary"
@@ -91,8 +95,8 @@ impl Drafter for MtgSummary {
         "MTG のまとめのメール"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        // 初回 MTG が済んだ行と、MTG で約束したことの行 (定期 MTG の後にも出る)
-        &["J20", external::JUNCTION]
+        // MTG の当日の行、初回 MTG が済んだ行、MTG で約束したことの行 (定期 MTG の後にも出る)
+        &[SAME_DAY, "J20", external::JUNCTION]
     }
     fn settings(&self) -> Vec<&'static SettingSpec> {
         vec![&SUBJECT, &BODY, &HOLD_WORDS, &MAX_DAYS]
@@ -120,14 +124,18 @@ impl Drafter for MtgSummary {
             let max_days = ctx.setting(&MAX_DAYS).as_i64().unwrap_or(7);
             let words = words_of(&ctx.setting(&HOLD_WORDS));
             let minutes = latest(&events, ctx.now.date_naive(), max_days, &words);
+            let form = (task.junction == SAME_DAY)
+                .then(|| super::cs_assigned::parse_day(&task.started_at))
+                .flatten();
             let customer = match minutes {
-                Ok(_) => cs_facts::customer(ctx, &deal).await?,
-                Err(_) => Customer::default(),
+                Err(_) if form.is_none() => Customer::default(),
+                _ => cs_facts::customer(ctx, &deal).await?,
             };
             let text = |s: &SettingSpec| ctx.setting(s).as_str().unwrap_or_default().to_string();
             Ok(vec![assemble(
                 task,
                 &minutes,
+                form,
                 &customer,
                 &text(&SUBJECT),
                 &text(&BODY),
@@ -288,9 +296,14 @@ fn latest(
     Ok(m)
 }
 
+/// 期限の欄 (人が日付を入れる)
+const DUE_BLANK: &str = "（期限：　月　日）";
+
+/// `form` は、MTG の当日の行の MTG の日。その日の議事が無ければ空欄の型で出し、宿題の期限と掲載の予定日の欄を置く
 fn assemble(
     task: &FlowTask,
     minutes: &Result<Minutes, String>,
+    form: Option<NaiveDate>,
     customer: &Customer,
     subject: &str,
     body: &str,
@@ -309,9 +322,21 @@ fn assemble(
         ],
         ..Default::default()
     };
-    let m = match minutes {
-        Ok(m) => m,
-        Err(why) => {
+    let blank = Minutes {
+        day: form,
+        ..Default::default()
+    };
+    let m = match (minutes, form) {
+        (Ok(m), None) => m,
+        (Ok(m), Some(day)) if m.day == Some(day) => m,
+        (_, Some(day)) => {
+            draft.warnings.push(format!(
+                "{} の MTG の議事がまだ無いため、空欄の型で出しています。メモか録画を見て埋めてください（議事は夜に入るので、翌日に作り直すと入ることがあります）。",
+                jp_day(day)
+            ));
+            &blank
+        }
+        (Err(why), None) => {
             draft.kind = FlowDraftKind::Doc;
             draft.title = "MTG のまとめのメール（文は作っていません）".into();
             draft.warnings.push(why.clone());
@@ -319,10 +344,25 @@ fn assemble(
         }
     };
     let mut parts: Vec<String> = Vec::new();
+    // 当日の行: 書くことの無い欄も残し、お願いには期限の欄を付ける (D216)
+    let fill_in = |lines: &[String], due: bool| -> Vec<String> {
+        if form.is_none() {
+            return lines.to_vec();
+        }
+        if lines.is_empty() {
+            return vec![format!("（　　　）{}", if due { DUE_BLANK } else { "" })];
+        }
+        (lines.iter())
+            .map(|l| match due && !l.contains("（期限：") {
+                true => format!("{l}{DUE_BLANK}"),
+                false => l.clone(),
+            })
+            .collect()
+    };
     for (head, lines) in [
-        ("■ 決まったこと", &m.decided),
-        ("■ 弊社で進めること", &m.ours),
-        ("■ 貴社にお願いしたいこと", &m.theirs),
+        ("■ 決まったこと", &fill_in(&m.decided, false)),
+        ("■ 弊社で進めること", &fill_in(&m.ours, true)),
+        ("■ 貴社にお願いしたいこと", &fill_in(&m.theirs, true)),
         ("■ 進めること（どちらが行うか確認してください）", &m.unknown),
     ] {
         if !lines.is_empty() {
@@ -330,14 +370,24 @@ fn assemble(
             parts.push(format!("{head}\n{}", list.join("\n")));
         }
     }
+    if form.is_some() {
+        parts.push("■ 掲載の予定日\n・　月　日".into());
+        draft.warnings.push(
+            "空欄（期限・掲載の予定日など）を埋めてから送ってください。要らない欄は消してください。"
+                .into(),
+        );
+    }
     if let Some(next) = &m.next {
         parts.push(format!("■ 次回のお打ち合わせ\n・{next}"));
     }
     let summary = parts.join("\n\n");
-    draft.warnings.push(
-        "議事（AI が書いた記録）をそのまま並べています。送る前に、録画か記憶と照らしてください。"
-            .into(),
-    );
+    let from_minutes = *m != blank;
+    if from_minutes {
+        draft.warnings.push(
+            "議事（AI が書いた記録）をそのまま並べています。送る前に、録画か記憶と照らしてください。"
+                .into(),
+        );
+    }
     draft.warnings.push(
         "同じまとめが、この案件のほかの約束の行にも出ます。もう送っていないか確かめてください。"
             .into(),
@@ -415,6 +465,9 @@ pub(super) fn draft_for_test(
     assemble(
         task,
         &latest(events, today, 7, &words_of(&(HOLD_WORDS.default)())),
+        (task.junction == SAME_DAY)
+            .then(|| super::cs_assigned::parse_day(&task.started_at))
+            .flatten(),
         customer,
         (SUBJECT.default)().as_str().unwrap(),
         (BODY.default)().as_str().unwrap(),

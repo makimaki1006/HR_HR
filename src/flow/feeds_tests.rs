@@ -431,3 +431,161 @@ async fn 配る前の預かりの人を_j03と同じ件数の線と名指しで�
     let owners = owners(&hs).await.unwrap();
     assert!(usable(&owners["301"]) && !usable(&owners["399"]));
 }
+
+fn deals() -> BTreeMap<String, FeedDeal> {
+    ["1", "2"].map(|id| (id.to_string(), deal(id))).into()
+}
+
+#[test]
+fn mtgの行は当日は予定で_翌日からは記録がある分だけ残す() {
+    let from = day("2027-01-04");
+    let rows = |plans: &Plans, last: &[(&str, &str)], today: &str, stage: &str| {
+        let mut deals = deals();
+        deals.get_mut("1").unwrap().stage = stage.into();
+        let last: HashMap<String, NaiveDate> = (last.iter())
+            .map(|(id, d)| (id.to_string(), day(d)))
+            .collect();
+        let (rows, notes) = mtg_done(&deals, plans, Some(&last), from, day(today));
+        assert!(notes.is_empty());
+        (rows.iter())
+            .map(|r| format!("{} {}", r.id, r.prop("mtg_done_on").unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let none = Plans::default();
+    let planned = Plans {
+        today: ["1".to_string()].into(),
+        ..Default::default()
+    };
+    let first = Plans {
+        first: [("1".to_string(), day("2027-01-06"))].into(),
+        ..Default::default()
+    };
+    // 当日: 予定か、初回の予定日の記録で出る
+    assert_eq!(rows(&planned, &[], "2027-01-06", "s"), ["1 2027-01-06"]);
+    let before = BEFORE_FIRST_MTG;
+    assert_eq!(rows(&first, &[], "2027-01-06", before), ["1 2027-01-06"]);
+    assert!(rows(&first, &[], "2027-01-05", before).is_empty());
+    // 翌日: 録画・開催の記録があれば同じ日の行のまま。無ければ、初回はステージが進んでいるときだけ
+    let held = [("1", "2027-01-06")];
+    assert_eq!(rows(&none, &held, "2027-01-07", "s"), ["1 2027-01-06"]);
+    assert!(rows(&none, &[], "2027-01-07", "s").is_empty());
+    assert!(rows(&first, &[], "2027-01-07", before).is_empty());
+    assert_eq!(rows(&first, &[], "2027-01-07", "s"), ["1 2027-01-06"]);
+    // 動かし始める日より前の MTG は出さない。1 つの取引に 1 行で、新しい MTG の分だけ
+    assert!(rows(&none, &[("1", "2027-01-03")], "2027-01-07", "s").is_empty());
+    let both = rows(&planned, &held, "2027-01-08", "s");
+    assert_eq!(both, ["1 2027-01-08"]);
+    // 記録を読めなければ、読めていないと書く
+    let (_, notes) = mtg_done(&deals(), &none, None, from, day("2027-01-06"));
+    assert!(notes[0].contains("MTG の記録を読めていない"), "{notes:?}");
+}
+
+#[test]
+fn 掲載の知らせは取引に1行で_済みにした後の求人だけで別の行になる() {
+    let t = |s: &str| at(s).with_timezone(&Utc);
+    let from = day("2027-01-04");
+    let rows = |times: &[&str], done: Option<&str>| {
+        let by = [("1".to_string(), times.iter().map(|s| t(s)).collect())].into();
+        let done = (done.into_iter())
+            .map(|d| ("1".to_string(), at(d)))
+            .collect();
+        new_live(&deals(), &by, &done, from)
+    };
+    // 動かし始める日より前に掲載中になった求人は数えない
+    assert!(rows(&["2027-01-03T23:59:00+09:00"], None).is_empty());
+    let (a, b) = ("2027-01-05T10:00:00+09:00", "2027-01-06T15:00:00+09:00");
+    let r = rows(&["2027-01-03T10:00:00+09:00", b, a], None);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].prop("new_live_on"), Some("2027-01-05"));
+    assert!(r[0].title.contains("求人 2 件"), "{}", r[0].title);
+    let key = r[0].key_suffix.clone();
+    assert_eq!(key, format!("{UNTIL_KEY}{}", at(b).timestamp()));
+    // 済みにした分は、行を戻せるよう同じ番号で残す (一覧には出ない)
+    assert_eq!(rows(&[a, b], Some(b))[0].key_suffix, key);
+    // 同じ日の後の時刻に掲載中になった求人は、その分だけで別の行
+    let c = "2027-01-06T18:00:00+09:00";
+    let r = rows(&[a, b, c], Some(b));
+    assert!(r[0].title.contains("求人 1 件"), "{}", r[0].title);
+    assert_ne!(r[0].key_suffix, key);
+    // 済みにした求人の掲載が終わっても、残りの求人で出し直さない
+    assert!(rows(&[a], Some(b)).is_empty());
+}
+
+#[test]
+fn 顧客の宿題は期限の翌営業日に_取引に1行で催促する() {
+    use crate::flow::external::ExternalWho;
+    let c = cal();
+    let p = |due: Option<&str>, said: &str, mark: &str| ExternalPromise {
+        deal_id: "1".into(),
+        deal_name: "架空商事".into(),
+        text: format!("写真を送る{mark}"),
+        who: ExternalWho::Customer,
+        due: due.map(String::from),
+        said_on: said.into(),
+        from_minutes: true,
+        evidence: None,
+        event: false,
+        old: false,
+        due_next_mtg: false,
+        mark: mark.into(),
+        quote: None,
+        link: None,
+        link_label: String::new(),
+        stale: None,
+        assignee: None,
+        as_of: None,
+    };
+    let rows = |list: &[ExternalPromise], done: Option<&str>, today: &str| {
+        let done = (done.into_iter())
+            .map(|d| ("1".to_string(), midnight(day(d))))
+            .collect();
+        customer_homework(&deals(), list, &done, day(today), &c)
+    };
+    // 期限 12/28 (月) の翌営業日は、休みをまたいで 1/4
+    let list = [p(Some("2026-12-28"), "2026-12-21", "a")];
+    assert!(rows(&list, None, "2027-01-03").is_empty());
+    let r = rows(&list, None, "2027-01-04");
+    assert_eq!(r[0].prop("homework_remind_on"), Some("2027-01-04"));
+    // 約束の文は、全員に見える題に出さない
+    assert!(!r[0].title.contains("写真"), "{}", r[0].title);
+    // 期限が無ければ MTG (1/5) から 5 営業日 (1/12) が期限で、1/13 に出す
+    let none = [p(None, "2027-01-05", "b")];
+    assert!(rows(&none, None, "2027-01-12").is_empty());
+    assert_eq!(rows(&none, None, "2027-01-13").len(), 1);
+    // 2 つの約束でも 1 行。済みにした後は、後から期限が過ぎた分だけ
+    let two = [
+        p(Some("2027-01-05"), "2027-01-04", "a"),
+        p(Some("2027-01-07"), "2027-01-04", "b"),
+    ];
+    let r = rows(&two, None, "2027-01-08");
+    assert_eq!(r.len(), 1);
+    assert!(r[0].title.contains("2 件"), "{}", r[0].title);
+    let r = rows(&two, Some("2027-01-06"), "2027-01-08");
+    assert!(r[0].title.contains("1 件"), "{}", r[0].title);
+    // 弊社の分・予定だけの文・電話の要約・「次の MTG まで」は催促しない
+    let base = || p(Some("2027-01-05"), "2027-01-04", "a");
+    for other in [
+        ExternalPromise {
+            who: ExternalWho::Ours,
+            ..base()
+        },
+        ExternalPromise {
+            event: true,
+            ..base()
+        },
+        ExternalPromise {
+            from_minutes: false,
+            ..base()
+        },
+        ExternalPromise {
+            due: None,
+            due_next_mtg: true,
+            ..p(None, "2026-12-21", "a")
+        },
+    ] {
+        assert!(
+            rows(&[other.clone()], None, "2027-01-08").is_empty(),
+            "{other:?}"
+        );
+    }
+}

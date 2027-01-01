@@ -396,3 +396,46 @@ fn 会社の担当は1人に決まるときだけ() {
     let got = works.consultant_by_company();
     assert_eq!(got, [("a".to_string(), "7".to_string())].into());
 }
+
+/// D229: 契約の期間の中だけを見る
+#[test]
+fn 契約が始まる前と_見る7日が始まりにかかる案件は出さない() {
+    let today = day(TODAY);
+    let starts = |w: Work, d: &str| Work {
+        starts: Some(day(d)),
+        ..w
+    };
+    // 掲載中 0 件: 始まる前は出さない。始まりより前に終わった求人は、始まりの日から数える
+    let zero = || work("1", "a", vec![listing(State::Ended)], &[]);
+    let one = |d: &str| (vec![("1", d.to_string())], 0);
+    for (start, want) in [
+        ("2027-06-16", (vec![], 0)),
+        ("2027-06-15", one("2027-06-15")),
+        ("2027-06-01", one("2027-06-10")),
+    ] {
+        let f = zero_live(&[starts(zero(), start)], today);
+        assert_eq!(ids(&f), want, "{start}");
+    }
+    // 7 日応募なし: 見る 7 日 (6/5〜6/11) が全部、契約の中にあるときだけ
+    let quiet = || work("1", "a", vec![listing(State::Live)], &[]);
+    let on = day("2027-06-11");
+    for (start, want) in [
+        ("2027-06-06", (vec![], 0)),
+        ("2027-06-05", one("2027-06-11")),
+    ] {
+        let f = quiet_week(&[starts(quiet(), start)], on, today);
+        assert_eq!(ids(&f), want, "{start}");
+    }
+}
+
+#[test]
+fn 求人は今の契約か_一番新しい運用中の案件から知らせる() {
+    let operating: BTreeMap<String, FeedDeal> = ["9", "10"]
+        .map(|id| (id.to_string(), FeedDeal::default()))
+        .into();
+    let ids = ["8", "9", "10"].map(String::from);
+    assert_eq!(owner_deal(&ids, Some("9"), &operating), Some("9"));
+    // 今の契約が終わっていれば、運用中で一番新しいもの
+    assert_eq!(owner_deal(&ids, Some("8"), &operating), Some("10"));
+    assert_eq!(owner_deal(&ids[..1], None, &operating), None);
+}

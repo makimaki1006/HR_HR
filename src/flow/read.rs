@@ -394,6 +394,11 @@ pub fn plan(
         (RuleKind::DateOffset, Some(off)) => offset_span(off.days, off.business),
         _ => (0, 0),
     };
+    // 期限の n 営業日前から出す決まりは、その分だけ先の日付まで読む
+    let (lead_lo, lead_hi) = (rule.rule.lead_business_days).map_or((0, 0), |n| {
+        offset_span(-i32::try_from(n).unwrap_or(0), true)
+    });
+    let (span_lo, span_hi) = (span_lo + lead_lo, span_hi + lead_hi);
     let lo = start_lo - Duration::days(span_hi);
     let hi = start_hi - Duration::days(span_lo);
     if lo > hi {

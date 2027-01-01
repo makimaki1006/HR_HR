@@ -347,7 +347,7 @@ pub struct Snapshot {
     /// 担当者の一覧と、それを読んだ時刻 (まだ読めていなければ None)
     pub owners: Option<(DateTime<FixedOffset>, Owners)>,
     /// 別の決まりの行をまとめた行 (まとめた先の key → まとめた決まりの ID。`fold_into`)
-    pub folded: HashMap<String, String>,
+    pub folded: HashMap<String, Vec<FoldedRow>>,
     /// ログに出す、周回の中身 ([`super::cycle_log`])
     pub diag: super::cycle_log::CycleDiag,
 }
@@ -409,6 +409,36 @@ impl FlowState {
             .rules
             .iter()
             .any(|r| r.enabled && r.source == Some(source))
+    }
+
+    /// 動かし始める日
+    pub(crate) async fn go_live(&self, audit: Option<&AuditDb>) -> Option<chrono::NaiveDate> {
+        Self::effective(&self.settings(audit).await).go_live_date
+    }
+
+    /// 決まり `rule_id` の行を済みにした取引と、どこまでを済みにしたか (番号の末尾に時刻があればその時刻、
+    /// 無ければ番号の日)。いくつもあれば一番新しいもの
+    pub(crate) fn done_until(&self, rule_id: &str) -> HashMap<String, DateTime<FixedOffset>> {
+        let mut out: HashMap<String, DateTime<FixedOffset>> = HashMap::new();
+        let Ok(done) = self.done.read() else {
+            return out;
+        };
+        for (deal, start, suffix) in
+            (done.keys()).filter_map(|k| super::detect::split_key(rule_id, k))
+        {
+            let until = (suffix.strip_prefix(super::feeds::UNTIL_KEY))
+                .and_then(|s| DateTime::from_timestamp(s.parse().ok()?, 0))
+                .map_or(start, |t| t.with_timezone(&jst()));
+            let e = out.entry(deal.to_string()).or_insert(until);
+            *e = (*e).max(until);
+        }
+        out
+    }
+
+    /// 議事の約束の一覧 (最後に組み立てた分)。一度も組み立てていなければ None
+    pub(crate) fn promise_list(&self) -> Option<Vec<ExternalPromise>> {
+        let p = self.promises.lock().ok()?;
+        p.read_at.is_some().then(|| p.list.clone())
     }
 
     /// 配る前の預かりの人の見分け方 (J03 の決まり。無ければ既定)
@@ -481,7 +511,14 @@ impl FlowState {
 
     /// この行に、同じ担当の別の決まりの行がまとまっていれば、その決まりの ID
     pub fn folded_from(&self, key: &str) -> Option<String> {
-        (self.snapshot.read().ok()).and_then(|s| s.folded.get(key).cloned())
+        Some(self.folded_rows(key).first()?.rule.clone())
+    }
+
+    /// この行にまとまっている行の全部
+    pub(crate) fn folded_rows(&self, key: &str) -> Vec<FoldedRow> {
+        (self.snapshot.read().ok())
+            .and_then(|s| s.folded.get(key).cloned())
+            .unwrap_or_default()
     }
 
     /// 済みにしたので出さない行か。「済み」を押せない行 (J10c など) は、前の版で付いた印があっても出す (D189)
@@ -2426,12 +2463,20 @@ impl FlowState {
         let folded = apply_fold_into(&rules, cfg.go_live_date, &mut tasks);
         // まとめた行の題: 案内を送ってあれば「まだです」と書かない (メールは周回ごとに見る)
         let domains = (self.domains.read()).map_or_else(|_| vec![], |d| d.clone());
-        let deals = (folded.values())
+        // 案内を見るのは、商談の前日の確認にまとめた行だけ (初回・定期の MTG の行では読まない)
+        let apo = |k: &str| (tasks.iter()).any(|t| t.key == k && t.junction == INVITE_PARTNER);
+        let apo: HashMap<String, Folded> = (folded.iter())
+            .filter(|(k, _)| apo(k))
+            .filter_map(|(k, f)| Some((k.clone(), f.first()?.clone())))
+            .collect();
+        let deals = (apo.values())
             .map(|f| (f.deal_id.clone(), (f.entered, f.meeting)))
             .collect();
         let invites = super::drafts::premeeting::invites_sent(client, &deals, &domains).await;
-        note_invites(&folded, &invites, &mut tasks);
-        let folded = (folded.into_iter()).map(|(k, f)| (k, f.rule)).collect();
+        note_invites(&apo, &invites, &mut tasks);
+        let folded = (folded.into_iter())
+            .map(|(k, f)| (k, f.into_iter().map(FoldedRow::from).collect()))
+            .collect();
         tasks.extend(hidden);
         sort_tasks(&mut tasks);
         // 定義・担当者を読めて、記録を読む決まり全部を一度は読もうとしたか (担当ごとの件数は数え終わりを待たない)。
@@ -3067,36 +3112,42 @@ pub(crate) fn apply_yield_to(
 }
 
 /// 同じ取引・同じ担当に `fold_into` の相手の行が出ていれば、この決まりの行を外し、相手の題に文を添える。
-/// 担当が違えば両方出す。「済み」を押せない行 (担当の付け直し) と、相手だけが「前から残っているもの」の行はまとめない。
+/// 担当が違えば両方出す。担当の付け直しの行と、相手だけが「前から残っているもの」の行はまとめない。
 /// 戻り値は、まとめた先の行の key → まとめた決まりの ID (まとめた先の下書きに、消えた行の分も並べるため)
 pub(crate) fn apply_fold_into(
     rules: &[ResolvedRule],
     go_live: Option<chrono::NaiveDate>,
     tasks: &mut Vec<FlowTask>,
-) -> HashMap<String, Folded> {
-    let mut out = HashMap::new();
+) -> HashMap<String, Vec<Folded>> {
+    let mut out: HashMap<String, Vec<Folded>> = HashMap::new();
     for rule in rules {
         let Some(spec) = &rule.rule.fold_into else {
             continue;
         };
         let mut folded: HashSet<String> = HashSet::new();
         let mut noted: HashMap<String, Folded> = HashMap::new();
-        for t in (tasks.iter()).filter(|t| t.junction == rule.rule.id && t.can_mark_done) {
-            let partner = tasks.iter().find(|p| {
-                p.junction == spec.rule
-                    && !p.object_id.is_empty()
-                    && (p.object_type, &p.object_id) == (t.object_type, &t.object_id)
-                    && p.assignee_email.is_some()
-                    && p.assignee_email == t.assignee_email
-                    && (!is_carried(p, go_live) || is_carried(t, go_live))
-            });
-            if let Some(p) = partner {
+        let own = |t: &&FlowTask| {
+            t.junction == rule.rule.id && t.assignee_source != super::AssigneeSource::Instead
+        };
+        for t in tasks.iter().filter(own) {
+            let of = |to: &str| {
+                tasks.iter().find(|p| {
+                    p.junction == to
+                        && !p.object_id.is_empty()
+                        && (p.object_type, &p.object_id) == (t.object_type, &t.object_id)
+                        && p.assignee_email.is_some()
+                        && p.assignee_email == t.assignee_email
+                        && (!is_carried(p, go_live) || is_carried(t, go_live))
+                })
+            };
+            if let Some(p) = spec.targets().find_map(of) {
                 folded.insert(t.key.clone());
                 let from = Folded {
                     rule: rule.rule.id.clone(),
                     note: spec.note.clone(),
                     deal_id: t.object_id.clone(),
                     entered: super::detect::parse_hubspot_time(&t.started_at),
+                    started_at: t.started_at.clone(),
                     meeting: (p.meeting_on.as_ref().or(t.meeting_on.as_ref()))
                         .and_then(|d| d.parse().ok()),
                 };
@@ -3107,7 +3158,7 @@ pub(crate) fn apply_fold_into(
         for t in tasks.iter_mut() {
             if let Some(from) = noted.remove(&t.key) {
                 t.title = format!("{}（{}）", t.title, from.note);
-                out.insert(t.key.clone(), from);
+                out.entry(t.key.clone()).or_default().push(from);
             }
         }
     }
@@ -3126,7 +3177,28 @@ pub(crate) struct Folded {
     pub entered: Option<DateTime<FixedOffset>>,
     /// いまの商談の日
     pub meeting: Option<chrono::NaiveDate>,
+    /// 消えた行の始まり (行に書いてある形のまま)
+    pub started_at: String,
 }
+
+/// まとめた先の行に残す、消えた行 (下書きを並べるため)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FoldedRow {
+    pub rule: String,
+    pub started_at: String,
+}
+
+impl From<Folded> for FoldedRow {
+    fn from(f: Folded) -> Self {
+        Self {
+            rule: f.rule,
+            started_at: f.started_at,
+        }
+    }
+}
+
+/// 商談の前日の確認。受け取り・会議と案内の行 (J06b・J06c) をまとめる先
+pub(crate) const INVITE_PARTNER: &str = "J07";
 
 /// まとめた行の題に添えた文を、案内を送ったかに合わせて直す。まだなら「まだです」のまま
 pub(crate) fn note_invites(

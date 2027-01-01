@@ -1439,6 +1439,7 @@ pub(crate) fn promises_of(card: &DealCard) -> Vec<crate::flow::external::Externa
             evidence: i.evidence.clone(),
             event: i.event,
             old: i.old,
+            due_next_mtg: i.due_next_mtg,
             mark: i.mark.clone(),
             quote: i.quote.clone(),
             link: i.link.clone(),

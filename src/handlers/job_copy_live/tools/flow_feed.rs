@@ -99,6 +99,8 @@ struct Work {
     deal: FeedDeal,
     /// 運用中 (終わったステージ・紹介料・オプション・満了日を過ぎた契約を除く)
     operating: bool,
+    /// 契約開始日。空なら期間の中とみなす
+    starts: Option<NaiveDate>,
     company: Option<String>,
     listings: Vec<One>,
     /// 応募の集計 (無ければ数えられない)
@@ -120,6 +122,10 @@ struct Apps {
 }
 
 impl Work {
+    /// 契約が `day` までに始まっているか (D229。終わった契約は `operating` で外している)
+    fn started_by(&self, day: NaiveDate) -> bool {
+        self.starts.is_none_or(|s| s <= day)
+    }
     fn live(&self) -> impl Iterator<Item = &One> {
         self.listings.iter().filter(|l| l.state == State::Live)
     }
@@ -228,12 +234,6 @@ pub(crate) async fn works(service: &JobReadService) -> Result<Works, String> {
         .filter(|(_, d)| listings::is_delivery(d.record.value("pipeline")))
         .map(|(id, d)| {
             let deal = feed_deal(id, d);
-            let over = d
-                .assignment
-                .contract_expiration_date
-                .as_deref()
-                .and_then(cs::date10)
-                .is_some_and(|end| end < today);
             Work {
                 told: told.remove(id).unwrap_or_default(),
                 short: (snapshot.facts.get(id)).and_then(|f| {
@@ -241,9 +241,8 @@ pub(crate) async fn works(service: &JobReadService) -> Result<Works, String> {
                     short_of(d.record.value("oubo")?, from, &f.days, f.unknown_dates)
                 }),
                 item_up: false,
-                operating: !owner_todo::ENDED_STAGES.contains(&deal.stage.as_str())
-                    && !cs::is_excluded_deal(&deal.name, &deal.stage)
-                    && !over,
+                operating: is_operating(&deal, d, today),
+                starts: d.record.value("contract_start_date").and_then(cs::date10),
                 company: snapshot.companies.get(id).map(|c| c.0.clone()),
                 listings: by_deal.remove(id.as_str()).unwrap_or_default(),
                 apps: snapshot.facts.get(id).and_then(|f| {
@@ -285,6 +284,96 @@ pub(crate) async fn next_mtg(
         .filter_map(|(id, day)| Some((feed_deal(&id, snapshot.deals.get(&id)?), day)))
         .collect();
     Ok((deals, gaps))
+}
+
+/// 運用中の案件 (終わったステージ・紹介料・オプション・満了日を過ぎた契約を除く)。案件の番号 → 案件
+pub(crate) async fn operating(
+    service: &JobReadService,
+) -> Result<BTreeMap<String, FeedDeal>, String> {
+    let (_, snapshot) = owner_todo::held(service)
+        .await
+        .ok_or("取引の一覧がまだ読めていません")?;
+    let today = owner_todo::today(Utc::now());
+    Ok(snapshot
+        .deals
+        .iter()
+        .filter(|(_, d)| listings::is_delivery(d.record.value("pipeline")))
+        .map(|(id, d)| (feed_deal(id, d), d))
+        .filter(|(deal, d)| is_operating(deal, d, today))
+        .map(|(deal, _)| (deal.id.clone(), deal))
+        .collect())
+}
+
+fn is_operating(deal: &FeedDeal, d: &owner_todo::WorkDeal, today: NaiveDate) -> bool {
+    let over = (d.assignment.contract_expiration_date.as_deref())
+        .and_then(cs::date10)
+        .is_some_and(|end| end < today);
+    !owner_todo::ENDED_STAGES.contains(&deal.stage.as_str())
+        && !cs::is_excluded_deal(&deal.name, &deal.stage)
+        && !over
+}
+
+/// 掲載中の求人が掲載中になった日時 (D217)。案件の番号 → 日時の全部。求人の一覧 (索引) だけを見る
+pub(crate) struct LiveSince {
+    pub(crate) by_deal: BTreeMap<String, Vec<DateTime<Utc>>>,
+    /// 索引が古いときの注意
+    pub(crate) note: Option<String>,
+}
+
+pub(crate) async fn live_since(
+    service: &JobReadService,
+    operating: &BTreeMap<String, FeedDeal>,
+) -> Result<LiveSince, String> {
+    let index = (service.listing_index.state.read().await.snapshot.clone())
+        .ok_or("求人の一覧がまだできていません")?;
+    let at = DateTime::parse_from_rfc3339(&index.built_at)
+        .map_err(|_| "求人の一覧の時刻が読めません")?
+        .with_timezone(&Utc);
+    let now = Utc::now();
+    if now - at > TOO_OLD {
+        return Err(format!(
+            "求人の一覧が {} の分で古いため、確かめられません",
+            jst_text(at)
+        ));
+    }
+    // この項目を足す前に作った一覧では、いつ掲載中になったかが分からない
+    if !super::has_live_since(&index) {
+        return Err("求人の一覧を作り直しています".into());
+    }
+    let mut by_deal: BTreeMap<String, Vec<DateTime<Utc>>> = BTreeMap::new();
+    for l in &index.records {
+        let since = (l.spare_dates.as_ref())
+            .filter(|_| l.publication_status.as_deref() == Some("掲載中"))
+            .and_then(|s| DateTime::parse_from_rfc3339(s.live_since.as_deref()?).ok());
+        if let (Some(since), Some(deal)) = (
+            since,
+            owner_deal(&l.deal_ids, l.current_deal.as_deref(), operating),
+        ) {
+            (by_deal.entry(deal.to_string()).or_default()).push(since.with_timezone(&Utc));
+        }
+    }
+    let note = (now - at > INDEX_OLD).then(|| {
+        format!(
+            "求人の一覧は {} の分です（新しい一覧がまだできていません）",
+            jst_text(at)
+        )
+    });
+    Ok(LiveSince { by_deal, note })
+}
+
+/// 求人 1 件を知らせる案件を 1 つに決める: 今の契約、無ければ付いている運用中の案件のうち一番新しいもの
+/// (契約を更新した案件で、同じ求人を 2 つの案件から知らせないため)
+fn owner_deal<'a>(
+    ids: &'a [String],
+    current: Option<&'a str>,
+    operating: &BTreeMap<String, FeedDeal>,
+) -> Option<&'a str> {
+    let on = |id: &&str| operating.contains_key(*id);
+    current.filter(on).or_else(|| {
+        (ids.iter().map(String::as_str))
+            .filter(on)
+            .max_by_key(|id| (id.len(), *id))
+    })
 }
 
 /// 応募数の項目 (`item`) が、HubSpot の契約の始まり (`from`) からの応募の数 (応募日の無い応募も入れる) より多いときの、両方の数
@@ -480,7 +569,7 @@ fn companies(works: &[Work]) -> BTreeMap<&str, Vec<usize>> {
 fn zero_live(works: &[Work], today: NaiveDate) -> Found {
     let by_company = companies(works);
     let mut out = Found::default();
-    for w in works.iter().filter(|w| w.operating) {
+    for w in (works.iter()).filter(|w| w.operating && w.started_by(today)) {
         let ended: Vec<&One> = (w.listings.iter())
             .filter(|l| l.state == State::Ended)
             .collect();
@@ -522,7 +611,9 @@ fn zero_live(works: &[Work], today: NaiveDate) -> Found {
         match last {
             Some(last) if !unsure => {
                 if (today - last).num_days() >= CONFIRM_DAYS {
-                    out.deals.push((w.deal.clone(), last));
+                    // 契約の始まりより前に終わっていれば、契約の始まりから数える (D229)
+                    let from = w.starts.map_or(last, |s| s.max(last));
+                    out.deals.push((w.deal.clone(), from));
                 }
             }
             _ => out.unknown += 1,
@@ -538,7 +629,8 @@ fn quiet_week(works: &[Work], on: NaiveDate, today: NaiveDate) -> Found {
     let unseen = |l: &One| import_stopped(l.media, l.seen, today);
     let by_company = companies(works);
     let mut out = Found::default();
-    for w in works.iter().filter(|w| w.operating) {
+    // 見る 7 日が、契約の期間に全部入っている案件だけ (D229)
+    for w in (works.iter()).filter(|w| w.operating && w.started_by(from)) {
         let live = w.live().count();
         if live == 0 && w.apps.as_ref().is_none_or(|a| a.live == 0) {
             continue;

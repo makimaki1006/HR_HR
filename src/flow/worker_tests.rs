@@ -253,13 +253,13 @@ fn searches(st: &Shared) -> usize {
 /// 役割の対応を入れた設定で周回する状態
 async fn flow_with_config() -> Arc<FlowState> {
     let flow = Arc::new(FlowState::new(true));
-    // HR_HR 側の記録を使う決まり (J07・J15b・J17b・J20b・J10c・J19b) は監査 DB の無いこの試験では判定できないので止める
+    // HR_HR 側の記録を使う決まり (J07・J15b・J17b・J20b・J10c・J19b・J19d) は監査 DB の無いこの試験では判定できないので止める
     // (記録を使う決まりは「周回はhr_hr側の記録を日付の元に使い…」の試験で見る)
     let mut cfg = config();
     for r in &mut cfg.rules {
         if matches!(
             r.id.as_str(),
-            "J07" | "J15b" | "J17b" | "J20b" | "J10c" | "J19b"
+            "J07" | "J15b" | "J17b" | "J20b" | "J10c" | "J19b" | "J19d"
         ) {
             r.enabled = false;
         }
@@ -2854,7 +2854,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 60);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 66);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(
@@ -3716,6 +3716,7 @@ async fn 議事の約束をやることに足し_読めなくなっても前の�
         from_minutes: true,
         evidence: None,
         event: false,
+        due_next_mtg: false,
         old: false,
         mark: "abc".into(),
         quote: None,

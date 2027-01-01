@@ -4,6 +4,9 @@
 //! |---|---|---|
 //! | J22b 掲載中 0 件・J22c 7 日応募なし | 案件管理の手元の控え (`tools::flow_feed`) | 周回ごと (HubSpot は、J22c の手がかりを 1 時間・1 日に 1 回だけ読む) |
 //! | J22d 定期 MTG の 2 営業日前 | MTG の前の知らせと同じ予定 (`tools::mtg_reminder`) | 営業日の朝 1 回 |
+//! | J20d MTG のまとめ (D216) | 今日の MTG の予定と、録画・開催の記録 | 周回ごと (HubSpot は読まない) |
+//! | J20e 掲載の知らせ (D217) | 求人の一覧 (索引) で、掲載中になった日時 | 周回ごと (HubSpot は読まない) |
+//! | J20f 顧客の宿題の催促 (D218) | 議事の約束の一覧 | 周回ごと (HubSpot は読まない) |
 //! | J13 申込書が返ってきた | CloudSign の締結済みの書類 (中身も読む) と、A ヨミの取引。人の印の分は `hand` | 営業日の朝 1 回 |
 //! | J16e 入金の期日を過ぎた | 経理の入金のシート (4-4 と同じ照らし)。人の印の分は `hand` | 営業日の朝 1 回 |
 //! | J03c 二重に配られた会社 | HubSpot の担当が付いた取引と、その会社の取引 | 営業日の朝 1 回 |
@@ -20,8 +23,9 @@ use std::time::Duration;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Timelike, Utc, Weekday};
 use serde_json::{json, Value};
 
-use super::detect::{jst, BusinessCalendar, FlowRecord, OwnerInfo, UNSURE};
+use super::detect::{jst, midnight, BusinessCalendar, FlowRecord, OwnerInfo, KEY_DAY, UNSURE};
 use super::drafts;
+use super::external::ExternalPromise;
 use super::order::first_check::DealValues;
 use super::rules::{HoldingSpec, RecordSource};
 use super::worker::{Fed, FlowState};
@@ -106,6 +110,7 @@ pub(crate) async fn feed_all(flow: &Arc<FlowState>, state: &Arc<AppState>) {
             flow.feed(source, fed);
         }
     }
+    after_mtg(flow, state, now, &cal).await;
 }
 
 fn task_name(source: RecordSource) -> &'static str {
@@ -431,6 +436,260 @@ fn mtg_record(d: &FeedDeal, day: NaiveDate, cal: &BusinessCalendar) -> FlowRecor
     r.props.insert("mtg_on".into(), day.to_string());
     r.props.insert(UNTIL.into(), day.to_string());
     r
+}
+
+// ---------------------------------------------------------------------------
+// J20d・J20e・J20f: MTG のまとめ・掲載の知らせ・顧客の宿題の催促
+// ---------------------------------------------------------------------------
+
+/// MTG のまとめ・掲載の知らせ・催促を、何日前の分まで見るか (仮)
+const AFTER_DAYS: i64 = 14;
+/// 番号の末尾に、どこまでの分の行かを時刻で入れる
+pub(crate) const UNTIL_KEY: &str = ":until:";
+/// 掲載の知らせ・催促の決まりの ID (「済み」の印で、どこまで済みかを見る)
+pub(crate) const NEW_LIVE: &str = "J20e";
+pub(crate) const HOMEWORK: &str = "J20f";
+/// 初回 MTG の前のステージ (ここを出ていれば、初回 MTG は済んでいる)
+const BEFORE_FIRST_MTG: &str = super::records::BEFORE_FIRST_MTG;
+
+async fn after_mtg(
+    flow: &Arc<FlowState>,
+    state: &Arc<AppState>,
+    now: DateTime<FixedOffset>,
+    cal: &BusinessCalendar,
+) {
+    let audit = state.audit.as_ref();
+    let (mtg, live, homework) = (
+        RecordSource::MtgDone,
+        RecordSource::NewLive,
+        RecordSource::CustomerHomework,
+    );
+    let mut used = Vec::new();
+    for s in [mtg, live, homework] {
+        if flow.uses(s, audit).await {
+            used.push(s);
+        }
+    }
+    if used.is_empty() {
+        return;
+    }
+    let today = now.date_naive();
+    let from = today - chrono::Duration::days(AFTER_DAYS);
+    let from = flow.go_live(audit).await.map_or(from, |g| g.max(from));
+    let deals = match deal_access::registered() {
+        Some(service) => flow_feed::operating(&service).await,
+        None => Err("HubSpot の鍵がありません".into()),
+    };
+    for s in used {
+        let got = match (&deals, s) {
+            (Err(why), _) => Err(why.clone()),
+            (Ok(deals), RecordSource::MtgDone) => {
+                let plans = Plans::read(audit, flow, now, cal).await;
+                let last = crate::handlers::job_copy_live::recorded_mtg_dates().await;
+                Ok(mtg_done(deals, &plans, last.as_ref(), from, today))
+            }
+            (Ok(deals), RecordSource::NewLive) => match deal_access::registered() {
+                Some(service) => flow_feed::live_since(&service, deals).await.map(|l| {
+                    let rows = new_live(deals, &l.by_deal, &flow.done_until(NEW_LIVE), from);
+                    (rows, l.note.into_iter().collect())
+                }),
+                None => Err("HubSpot の鍵がありません".into()),
+            },
+            (Ok(deals), _) => (flow.promise_list())
+                .ok_or_else(|| "議事の約束をまだ読めていません".to_string())
+                .map(|list| {
+                    let done = flow.done_until(HOMEWORK);
+                    (customer_homework(deals, &list, &done, today, cal), vec![])
+                }),
+        };
+        flow.feed(s, got);
+    }
+}
+
+/// MTG の予定
+#[derive(Default)]
+struct Plans {
+    /// 今日 MTG の予定がある取引 (Zoom の予定・議事の次回予定・メールの推定)
+    today: BTreeSet<String>,
+    /// HR_HR の記録にある初回 MTG の予定日
+    first: HashMap<String, NaiveDate>,
+    /// 読めなかった所
+    gaps: Vec<&'static str>,
+}
+
+impl Plans {
+    async fn read(
+        audit: Option<&crate::audit::AuditDb>,
+        flow: &FlowState,
+        now: DateTime<FixedOffset>,
+        cal: &BusinessCalendar,
+    ) -> Self {
+        use super::records;
+        let mut out = Self::default();
+        let today = now.date_naive().to_string();
+        match Morning::global().held(RecordSource::NextMtg, now, cal) {
+            Some(Ok((rows, _))) => {
+                out.today = (rows.iter())
+                    .filter(|r| r.prop("mtg_on") == Some(today.as_str()))
+                    .map(|r| r.id.clone())
+                    .collect()
+            }
+            _ => out.gaps.push("今日の MTG の予定"),
+        }
+        let rows = match audit {
+            Some(a) => records::all(a).await.ok(),
+            None => None,
+        };
+        match rows {
+            Some(rows) => {
+                // 日時の記録があれば、日だけの記録より先に使う
+                for kind in [records::FIRST_MTG_DATE, records::FIRST_MTG_AT] {
+                    for r in rows.iter().filter(|r| r.kind == kind) {
+                        let day = (r.value.get(..10)).and_then(|d| d.parse().ok());
+                        if let Some(day) = day.filter(|_| !flow.is_previous_contract(r)) {
+                            out.first.insert(r.deal_id.clone(), day);
+                        }
+                    }
+                }
+            }
+            None => out.gaps.push("初回 MTG の予定日の記録"),
+        }
+        out
+    }
+}
+
+/// MTG があった (今日ある) 取引。1 つの取引に 1 行で、一番新しい MTG の分だけ。
+/// 当日は予定で出し、翌日からは録画・開催の記録がある分だけ残す (記録は夜に入る。初回は、ステージが進んでいれば残す)
+fn mtg_done(
+    deals: &BTreeMap<String, FeedDeal>,
+    plans: &Plans,
+    last: Option<&HashMap<String, NaiveDate>>,
+    from: NaiveDate,
+    today: NaiveDate,
+) -> (Vec<FlowRecord>, Vec<String>) {
+    let mut out = Vec::new();
+    for (id, d) in deals {
+        let held = last.and_then(|l| l.get(id)).copied();
+        let first = (plans.first.get(id).copied())
+            .filter(|day| *day == today || d.stage != BEFORE_FIRST_MTG);
+        let plan = plans.today.contains(id).then_some(today);
+        let Some(day) = [held, first, plan]
+            .into_iter()
+            .flatten()
+            .filter(|day| (from..=today).contains(day))
+            .max()
+        else {
+            continue;
+        };
+        let what = if held == Some(day) { "" } else { "の予定" };
+        let title = format!("{}（{} の MTG{what}）", deal_name(d), day.format("%m/%d"));
+        out.push(cs_record(RecordSource::MtgDone, d, title, day));
+    }
+    let mut gaps = plans.gaps.clone();
+    if last.is_none() {
+        gaps.push("MTG の記録");
+    }
+    let notes = (!gaps.is_empty())
+        .then(|| {
+            format!(
+                "{}を読めていないので、その分の MTG は出ていないことがあります",
+                gaps.join("・")
+            )
+        })
+        .into_iter()
+        .collect();
+    (out, notes)
+}
+
+/// 済みにした分 (`done` まで) より後のもの。1 つも残らなければ、済みにした行のもの
+/// (行は済みのまま手元に残り、「済み」を戻せる)。済みにした行とも違えば空
+fn since_done<T: Copy>(
+    all: &[T],
+    done: Option<&DateTime<FixedOffset>>,
+    at: impl Fn(T) -> i64,
+) -> Vec<T> {
+    let Some(done) = done.map(DateTime::timestamp) else {
+        return all.to_vec();
+    };
+    let rest: Vec<T> = all.iter().copied().filter(|x| at(*x) > done).collect();
+    if rest.is_empty() && all.iter().any(|x| at(*x) == done) {
+        return all.to_vec();
+    }
+    rest
+}
+
+/// 掲載中になった求人を、まだ知らせていない取引 (取引に 1 行)。始まりは一番古い分、番号は一番新しい分で決めるので、
+/// 済みにした後に別の求人が掲載中になったら、その求人だけで別の行になる
+fn new_live(
+    deals: &BTreeMap<String, FeedDeal>,
+    by_deal: &BTreeMap<String, Vec<DateTime<Utc>>>,
+    done: &HashMap<String, DateTime<FixedOffset>>,
+    from: NaiveDate,
+) -> Vec<FlowRecord> {
+    let mut out = Vec::new();
+    for (id, times) in by_deal {
+        let Some(d) = deals.get(id) else {
+            continue;
+        };
+        let mut times: Vec<DateTime<FixedOffset>> = (times.iter())
+            .map(|t| t.with_timezone(&jst()))
+            .filter(|t| t.date_naive() >= from)
+            .collect();
+        times.sort();
+        let times = since_done(&times, done.get(id), |t| t.timestamp());
+        let (Some(first), Some(last)) = (times.first(), times.last()) else {
+            continue;
+        };
+        let title = format!(
+            "{}（{} から掲載中になった求人 {} 件）",
+            deal_name(d),
+            first.format("%m/%d"),
+            times.len()
+        );
+        let mut r = cs_record(RecordSource::NewLive, d, title, first.date_naive());
+        r.props
+            .insert(KEY_DAY.into(), last.date_naive().to_string());
+        r.key_suffix = format!("{UNTIL_KEY}{}", last.timestamp());
+        out.push(r);
+    }
+    out
+}
+
+/// 議事の「顧客の約束」が期限を過ぎた取引 (取引に 1 行)。約束の文は出さず、件数だけを題に書く
+fn customer_homework(
+    deals: &BTreeMap<String, FeedDeal>,
+    promises: &[ExternalPromise],
+    done: &HashMap<String, DateTime<FixedOffset>>,
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+) -> Vec<FlowRecord> {
+    let mut by_deal: BTreeMap<&str, BTreeSet<(NaiveDate, &str)>> = BTreeMap::new();
+    for p in promises {
+        let window = today - chrono::Duration::days(AFTER_DAYS)..=today;
+        if let Some(on) = p.remind_on(cal).filter(|d| window.contains(d)) {
+            (by_deal.entry(&p.deal_id).or_default()).insert((on, &p.mark));
+        }
+    }
+    let mut out = Vec::new();
+    for (id, items) in by_deal {
+        let Some(d) = deals.get(id) else {
+            continue;
+        };
+        let items: Vec<(NaiveDate, &str)> = items.into_iter().collect();
+        let items = since_done(&items, done.get(id), |(day, _)| midnight(day).timestamp());
+        let (Some((first, _)), Some((last, _))) = (items.first(), items.last()) else {
+            continue;
+        };
+        let title = format!(
+            "{}（期限を過ぎた、お願いしたこと {} 件）",
+            deal_name(d),
+            items.len()
+        );
+        let mut r = cs_record(RecordSource::CustomerHomework, d, title, *first);
+        r.props.insert(KEY_DAY.into(), last.to_string());
+        out.push(r);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
