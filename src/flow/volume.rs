@@ -278,9 +278,13 @@ pub(crate) fn spread(
             *left.entry(e).or_default() += 1;
         }
     }
-    let most = left.iter().max_by_key(|(e, n)| (**n, std::cmp::Reverse(**e)));
+    let most = left
+        .iter()
+        .max_by_key(|(e, n)| (**n, std::cmp::Reverse(**e)));
     if let (Some((e, n)), Some(total)) = (most, tasks.last_mut()) {
-        total.action.push_str(&format!("（一番多く残っている人: {} {n} 件）", name_of(e)));
+        total
+            .action
+            .push_str(&format!("（一番多く残っている人: {} {n} 件）", name_of(e)));
     }
     for mut t in own {
         let Some(email) = assigned.email_of(&t.object_id) else {

@@ -4645,11 +4645,12 @@ fn 定期mtgは契約の開始か前のmtgの遅い方から31日() {
     // 記録から 14 日より後にステージが進んでいれば、記録の残らない MTG があったとみなす
     let got = due("2026-12-01", "2027-02-10T01:00:00Z", "2027-01-12");
     assert_eq!(got, day("2027-03-13"));
-    // 前の MTG から 31 日たっていなければ出ない
-    assert_eq!(
-        due("2026-12-01", "2027-01-15T01:00:00Z", "2027-03-02"),
-        None
-    );
+    // 前の MTG から 31 日たっていなければ、次の行は出ない (行が出る 2/15 より前の MTG)
+    let got = due("2026-12-01", "2027-03-15T01:00:00Z", "2027-03-02");
+    assert_eq!(got, None);
+    // 行が出た後の MTG なら、元の始まりのまま「結果を入れる」行を残す (D246)
+    let got = due("2026-12-01", "2027-01-15T01:00:00Z", "2027-03-02");
+    assert_eq!(got, day("2027-02-15"));
 }
 
 /// D240: 120 日以下の契約の、初回の次の定期 MTG (開始から 45 日まで) にだけ、継続の情報を聞くことを書く
@@ -4737,6 +4738,43 @@ fn 契約種別が新規なら30日以内に続いていても新しい契約と
             let shown = !run.at(id, &now, &[r]).tasks.is_empty();
             assert_eq!(shown, renewal == (id == "J19c"), "{id} {kind}");
         }
+    }
+}
+
+/// D254: 契約種別が「継続契約」なら、前の契約が見つからない・読めないときも続きの契約とする
+#[test]
+fn 契約種別が継続契約なら前の契約が無くても続きの契約とする() {
+    let run = Run::new();
+    for deals in [None, Some(std::sync::Arc::new(vec![]))] {
+        let shown = |id: &str, kind: &str| {
+            let mut r = first_mtg_deal("2026-12-11", "");
+            r.props.insert("contract_type".into(), kind.into());
+            r.company_deals = deals.clone();
+            !run.at(id, "2026-12-11T10:00:00+09:00", &[r])
+                .tasks
+                .is_empty()
+        };
+        for id in ["J17b", "J18", "J19e"] {
+            assert!(!shown(id, "継続契約"), "{id}");
+            assert!(shown(id, "再契約") && shown(id, ""), "{id}");
+        }
+        assert!(shown("J19c", "継続契約") && !shown("J19c", "再契約"));
+    }
+}
+
+/// D252: まとめ・掲載の知らせ・宿題の行は、90 日を過ぎても残る
+#[test]
+fn mtgと掲載の後の行は90日を過ぎても残る() {
+    let run = Run::new();
+    for (id, prop) in [
+        ("J20d", "mtg_done_on"),
+        ("J20e", "new_live_on"),
+        ("J20f", "homework_remind_on"),
+    ] {
+        let props = [(prop, "2026-12-14"), ("consultant", "201")];
+        let r = rec("90", NOU, "52016155", &props);
+        let out = run.at(id, "2027-06-14T10:00:00+09:00", &[r]);
+        assert_eq!(out.tasks.len(), 1, "{id}");
     }
 }
 

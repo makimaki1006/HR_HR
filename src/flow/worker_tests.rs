@@ -4002,3 +4002,35 @@ fn source_days_note_after_three_business_days() {
         None
     );
 }
+
+/// D238: 周回は MTG の記録を定期 MTG に渡し、読めない回は前に読めた記録を使い続ける
+#[tokio::test]
+async fn 定期mtgは周回で渡されたmtgの記録から数え_読めない回も前の記録を使う() {
+    let deal = json!({"id": "92", "properties": {
+        "dealname": "架空取引92", "pipeline": "21596025", "dealstage": "121846961",
+        "contract_start_date": "2026-10-01", "consultant": "201",
+        "hs_v2_date_entered_current_stage": "2026-11-11T01:00:00Z"
+    }});
+    let (client, _st) = start_fake(Fake {
+        results: vec![("121846961".into(), deal)],
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J22").await;
+    let shown = |t| flow.response(t, |_| true).tasks.len();
+    let held = |d: &str| Some([("92".to_string(), d.parse().unwrap())].into());
+    // 一度も読めていなければ、ステージに入った 11/11 から 31 日
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    assert_eq!(shown(t0), 1);
+    // 11/20 に MTG をしていれば、12/21 まで出ない
+    let t1 = t0 + chrono::Duration::minutes(15);
+    flow.set_mtg_dates(held("2026-11-20"));
+    flow.run_cycle(&client, None, t1, "1234").await;
+    assert_eq!(shown(t1), 0);
+    // 読めない回も同じ
+    let t2 = t1 + chrono::Duration::minutes(15);
+    flow.set_mtg_dates(None);
+    flow.run_cycle(&client, None, t2, "1234").await;
+    assert_eq!(shown(t2), 0);
+}

@@ -5,6 +5,8 @@ use super::super::volume::{self, Assignments, Lists, Parts};
 use super::*;
 use std::collections::BTreeMap;
 
+const NOW_DAY: &str = "2026-12-16";
+
 fn d(s: &str) -> NaiveDate {
     s.parse().unwrap()
 }
@@ -107,6 +109,12 @@ fn 応募の一次対応は選んだ人に均等に分け_途中で人を変え�
         ("J21:owner:all", Some(15))
     );
     assert!(!sv[0].can_mark_done && !sv[0].has_draft);
+    let most = sv[0]
+        .action
+        .split_once("（一番多く残っている人: ")
+        .unwrap()
+        .1;
+    assert!(most.ends_with(" 5 件）"), "{most}");
     assert_eq!(lists["J21:owner:all"].len(), 15);
     assert!(lists["J21:owner:all"][0].since >= lists["J21:owner:all"][14].since);
     // 分けた人の名前で出す
@@ -163,50 +171,174 @@ fn 一次対応の担当が決まるまではsvに1行だけ出す() {
     assert!(s.rows(NOW, &[]).0.is_empty());
 }
 
-/// D246: 行が出た後に MTG を開いた継続 MTG は「結果を入れる」に変わり、「済み」の 1 回で消える
+/// `id` の決まりの行。`done` は (済みにした行の key, 済みにした日)。周回と同じく、済みの行は出し直しのほかは外す
+fn rows_done(
+    run: &Run,
+    id: &str,
+    day: &str,
+    r: &FlowRecord,
+    done: &[(&str, &str)],
+) -> Vec<FlowTask> {
+    let time = |d: &str| at(&format!("{d}T10:00:00+09:00"));
+    let marked = (done.iter())
+        .map(|(k, d)| (k.to_string(), time(d)))
+        .collect();
+    run.with_ctx(&format!("{day}T10:00:00+09:00"), |ctx| {
+        let ctx = DetectCtx {
+            marked: &marked,
+            ..*ctx
+        };
+        let mut out = detect(run.rule(id), std::slice::from_ref(r), &ctx);
+        let redo: Vec<String> = out.redo.iter().map(|(k, _)| k.clone()).collect();
+        (out.tasks).retain(|t| !marked.contains_key(&t.key) || redo.contains(&t.key));
+        out.tasks
+    })
+}
+
+/// 続いている契約の取引。満了 2027-02-10 → 60 日前は 12/12 (土) なので期限は 12/11、J24 が出るのは 12/4。
+/// J22 の元の始まりは、ステージに入った 11/02 の 31 日後の 12/03
+fn running(run: &Run, id: &str, held: &str) -> FlowRecord {
+    let mut r = staged(
+        "70",
+        NOU,
+        "121846961",
+        "2026-11-02T01:00:00Z",
+        &[
+            ("contract_start_date", "2026-06-01"),
+            ("contract_expiration_date", "2027-02-10"),
+            ("consultant", "201"),
+        ],
+    );
+    let last = (held.parse().ok())
+        .map(|d: NaiveDate| ("70".to_string(), d))
+        .into_iter()
+        .collect();
+    super::super::detect::mark_mtg_held(
+        run.rule(id),
+        std::slice::from_mut(&mut r),
+        &last,
+        &run.cal,
+    );
+    r
+}
+
+/// D246・D256: 継続 MTG は、行が出た後の MTG で「結果を入れる」に変わる。済みにしてもヨミが前のままなら出し直す
 #[test]
-fn 継続mtgは行が出た後のmtgだけで結果を入れる行になり_済みで消える() {
-    let mut run = Run::new();
-    let held = |run: &Run, id: &str, day: &str| {
-        // 満了 2027-02-10 → 60 日前は 12/12 (土) なので期限は 12/11、行が出るのはその 5 営業日前の 12/4
-        let mut r = staged(
-            "70",
-            NOU,
-            "121846961",
-            "2026-11-02T01:00:00Z",
-            &[
-                ("contract_start_date", "2026-06-01"),
-                ("contract_expiration_date", "2027-02-10"),
-                ("consultant", "201"),
-            ],
-        );
-        let last = [("70".to_string(), d(day))].into();
-        super::super::detect::mark_mtg_held(
-            run.rule(id),
-            std::slice::from_mut(&mut r),
-            &last,
-            &run.cal,
-        );
-        r
-    };
+fn 継続mtgは行が出た後のmtgだけで結果を入れる行になり_済みの後も5営業日で出し直す() {
+    let run = Run::new();
     // 行が出る前の MTG では変わらない
-    let t = run.one("J24", &[held(&run, "J24", "2026-12-03")]);
+    let t = run.one("J24", &[running(&run, "J24", "2026-12-03")]);
     assert_eq!(t.junction_label, "満了 60 日前の継続 MTG");
     assert!(!t.can_mark_done);
     assert_eq!(t.ends_on.as_deref(), Some("2027-02-10"));
     // 出た日からの MTG で変わる (自動では消えない)
-    let t = run.one("J24", &[held(&run, "J24", "2026-12-14")]);
+    let held = running(&run, "J24", "2026-12-14");
+    let t = run.one("J24", &[held.clone()]);
     assert_eq!(t.junction_label, "満了 60 日前の継続 MTG（結果を入れる）");
-    assert!(t.action.contains("継続 MTG の結果を入れる"), "{}", t.action);
+    let say = "継続の話が済んでいればヨミを入れる。まだなら継続 MTG を行う";
+    assert!(t.action.contains(say), "{}", t.action);
+    assert!(t.action.contains("MTG の記録があります"), "{}", t.action);
     assert!(t.can_mark_done);
     assert!(t.key.ends_with(":held:2026-12-14"), "{}", t.key);
-    // 済みにすると消え、同じ MTG を定期 MTG の行でも聞かない
-    run.done.insert(t.key);
-    run.none("J24", &[held(&run, "J24", "2026-12-14")]);
-    run.none("J22", &[held(&run, "J22", "2026-12-14")]);
-    // ステージを動かさないまま次の MTG を開いたら、もう一度出す
-    let again = run.one("J22", &[held(&run, "J22", "2026-12-16")]);
-    assert!(again.key.ends_with(":held:2026-12-16"));
+    // 済みにすると消え、5 営業日後 (12/16 → 12/23) に出し直す
+    let done = [(t.key.as_str(), "2026-12-16")];
+    assert!(rows_done(&run, "J24", "2026-12-22", &held, &done).is_empty());
+    let again = rows_done(&run, "J24", "2026-12-23", &held, &done);
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].due_on, "2026-12-23");
+    assert!(
+        again[0].title.contains("まだ動いていない"),
+        "{}",
+        again[0].title
+    );
+}
+
+/// D256: 同じ MTG をほかの決まりで済みにしても、継続 MTG・定期 MTG の次の仕事は消さない
+#[test]
+fn ほかの行でmtgを済みにしても継続mtgと次の定期mtgは消えない() {
+    let run = Run::new();
+    // 初回 MTG の結果を済みにした → 継続 MTG は、MTG の記録が無いときの形で残る
+    let done = [("J19:70:0:held:2026-12-14", "2026-12-15")];
+    let got = rows_done(
+        &run,
+        "J24",
+        NOW_DAY,
+        &running(&run, "J24", "2026-12-14"),
+        &done,
+    );
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].junction_label, "満了 60 日前の継続 MTG");
+    assert!(!got[0].can_mark_done);
+    // 継続 MTG の行で済みにした → 定期 MTG では同じ MTG を聞かず、その MTG の 31 日後 (1/14) に次を出す
+    let done = [("J24:70:0:held:2026-12-14", "2026-12-15")];
+    let r = running(&run, "J22", "2026-12-14");
+    assert!(rows_done(&run, "J22", "2027-01-13", &r, &done).is_empty());
+    let next = rows_done(&run, "J22", "2027-01-14", &r, &done);
+    assert_eq!(next.len(), 1);
+    assert!(!next[0].can_mark_done);
+}
+
+/// D256: 定期 MTG の結果を済みにし、ステージを動かさなくても、その MTG から 31 日で次を出す
+#[test]
+fn 定期mtgは済みにしてステージを動かさなくても次の31日で出る() {
+    let run = Run::new();
+    // 行が出る前の MTG は「結果を入れる」にせず、次の 31 日を待つ
+    run.none("J22", &[running(&run, "J22", "2026-12-02")]);
+    let r = running(&run, "J22", "2026-12-14");
+    let t = run.one("J22", &[r.clone()]);
+    assert!(t.junction_label.ends_with("（結果を入れる）"));
+    assert!(t.can_mark_done);
+    assert_eq!(&t.started_at[..10], "2026-12-03", "期限は元の行のまま");
+    let done = [(t.key.as_str(), "2026-12-16")];
+    assert!(rows_done(&run, "J22", "2027-01-13", &r, &done).is_empty());
+    let next = rows_done(&run, "J22", "2027-01-14", &r, &done);
+    assert_eq!(next.len(), 1);
+    assert_eq!(&next[0].started_at[..10], "2027-01-14");
+    assert!(!next[0].key.contains(":held:"));
+    // 済みにしないまま次の 31 日が来たら、両方出す
+    assert_eq!(rows_done(&run, "J22", "2027-01-14", &r, &[]).len(), 2);
+    // 次の MTG を開いたら、その MTG で聞き直す
+    let r = running(&run, "J22", "2027-01-15");
+    let again = rows_done(&run, "J22", "2027-01-18", &r, &done);
+    assert_eq!(again.len(), 1);
+    assert!(again[0].key.ends_with(":held:2027-01-15"));
+}
+
+/// D256: 初回 MTG の結果を済みにしても、ステージが前のままなら 5 営業日で出し直す
+#[test]
+fn 初回mtgは済みにしてもステージが前のままなら出し直す() {
+    let run = Run::new();
+    let mut r = first_mtg_deal("2026-12-11", "");
+    let last = [(r.id.clone(), d("2026-12-15"))].into();
+    super::super::detect::mark_mtg_held(
+        run.rule("J19"),
+        std::slice::from_mut(&mut r),
+        &last,
+        &run.cal,
+    );
+    let t = run.one("J19", &[r.clone()]);
+    assert!(t.key.ends_with(":held:2026-12-15"), "{}", t.key);
+    let done = [(t.key.as_str(), "2026-12-16")];
+    assert!(rows_done(&run, "J19", "2026-12-22", &r, &done).is_empty());
+    let again = rows_done(&run, "J19", "2026-12-23", &r, &done);
+    assert_eq!(again.len(), 1);
+    assert!(again[0].title.contains("まだ動いていない"));
+}
+
+/// D257: 担当が退職・空でも、商談の日がある行は件数にまとめず 1 件ずつ残す
+#[test]
+fn 商談の日がある行は担当の付け直しにまとめない() {
+    let run = Run::new();
+    let mut r = meeting("80", SHO, "52035886", "2026-12-17");
+    r.props.remove("hubspot_owner_id");
+    (r.props).insert(entered("52035886"), "2026-12-15T01:00:00Z".into());
+    let mut tasks = run.at("J07", NOW, &[r]).tasks;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].assignee_email.as_deref(), Some("head@example.com"));
+    let before = tasks.clone();
+    let (parts, _) = batch(&run, &mut tasks, NOW);
+    assert_eq!(tasks, before);
+    assert!(parts.is_empty());
 }
 
 /// D248: 半年を過ぎた失注の見直しは、月に 1 回だけ
@@ -352,7 +484,8 @@ fn 前から残っている満了の材料集めは次のmtgの準備にまと�
         ["1".to_string(), "2".into()].into(),
         ["3".to_string()].into(),
     );
-    volume::fold_carried(run.rule("J23"), &mut tasks, run.go_live, &waiting, &done);
+    let hidden = volume::fold_carried(run.rule("J23"), &mut tasks, run.go_live, &waiting, &done);
+    assert_eq!(hidden, 1, "準備の行が出るまで待つ分は、件数を知らせる");
     let mut left: Vec<(&str, bool)> = (tasks.iter())
         .map(|t| (t.key.as_str(), t.title.contains("継続の情報を聞く")))
         .map(|(k, n)| (k.rsplit_once(':').map_or(k, |(h, _)| h), n))
@@ -418,7 +551,10 @@ fn 量の決まりの形を検査し_古い表には知らせる() {
         f(c.rules.iter_mut().find(|r| r.id == id).unwrap());
         c
     };
-    let bad: [(&str, &dyn Fn(&mut super::super::rules::Rule)); 6] = [
+    let bad: [(&str, &dyn Fn(&mut super::super::rules::Rule)); 7] = [
+        ("J24", &|r| {
+            r.mtg_held.as_mut().unwrap().redo_business_days = Some(0)
+        }),
         ("J04c", &|r| r.daily_limit = None),
         ("J04c", &|r| r.daily_limit = Some(500)),
         ("J11b", &|r| r.month_from_day = Some(31)),

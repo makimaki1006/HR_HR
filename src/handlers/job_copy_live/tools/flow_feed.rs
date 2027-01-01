@@ -388,8 +388,12 @@ pub(crate) async fn live_since(
     Ok(LiveSince { by_deal, notes })
 }
 
-/// 番号だけが変わった載せ替え (D253): 媒体・アカウント・題名・場所が同じ求人が、先に公開されていたもの。
-/// アカウントの分からない媒体では、同じ案件に付いた求人どうしだけを見る
+/// 前の求人が終わってからこの日数までに公開した求人を、載せ替えとみなす (仮。D255)
+const REPLACED_DAYS: i64 = 7;
+
+/// 番号だけが変わった載せ替え (D253): 媒体・アカウント・題名・場所が同じ求人が先に公開されていて、
+/// 同じ案件に付いているか、終わってから [`REPLACED_DAYS`] 日以内に公開したもの (D255)。
+/// 別の拠点・再契約の新しい求人を黙って落とさないよう、場所・アカウント・終わった日の分からないものは載せ替えとしない
 fn replaced(records: &[listings::Listing]) -> BTreeSet<&str> {
     let mut groups: BTreeMap<moves::SameKey<'_>, Vec<&listings::Listing>> = BTreeMap::new();
     for l in records {
@@ -404,7 +408,7 @@ fn replaced(records: &[listings::Listing]) -> BTreeSet<&str> {
         for l in group {
             let older = group.iter().any(|o| {
                 age(o) < age(l)
-                    && (l.account_id.is_some() || o.deal_ids.iter().any(|d| l.deal_ids.contains(d)))
+                    && (o.deal_ids.iter().any(|d| l.deal_ids.contains(d)) || just_ended(o, l))
             });
             if older {
                 out.insert(l.id.as_str());
@@ -412,6 +416,22 @@ fn replaced(records: &[listings::Listing]) -> BTreeSet<&str> {
         }
     }
     out
+}
+
+/// `new` が、`old` の終わった日から [`REPLACED_DAYS`] 日以内に公開されたか
+fn just_ended(old: &listings::Listing, new: &listings::Listing) -> bool {
+    let spare = |l: &listings::Listing| l.spare_dates.clone().unwrap_or_default();
+    let since = (spare(new).live_since)
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|t| t.with_timezone(&crate::flow::detect::jst()).date_naive());
+    let ended = (old.publication_status.as_deref() == Some("掲載終了"))
+        .then(|| cs::date10(old.listing_ended_on.as_deref().unwrap_or_default()))
+        .flatten()
+        .or_else(|| cs::date10(&spare(old).ended_since?));
+    new.account_id.is_some()
+        && new.prefecture.is_some()
+        && (since.zip(ended))
+            .is_some_and(|(s, e)| (0..=REPLACED_DAYS).contains(&(s - e).num_days()))
 }
 
 /// 状態の変更履歴 (`propertiesWithHistory` の並び) で、公開中になったのが 2 回目以降か

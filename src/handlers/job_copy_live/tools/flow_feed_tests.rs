@@ -440,40 +440,123 @@ fn 求人は今の契約か_一番新しい運用中の案件から知らせる(
     assert_eq!(owner_deal(&ids[..1], None, &operating), None);
 }
 
-/// D253: 番号だけが変わった載せ替えは、初めての公開とみなさない
+/// 公開中になった日時と、終わった日を入れた求人
+fn shown_job(id: &str, deal: &str, since: &str, ended: Option<&str>) -> listings::Listing {
+    let mut l = super::super::tests::job(id, &[deal], "250000", 1, 0);
+    l.account_id = Some("a".into());
+    l.listing_ended_on = ended.map(String::from);
+    l.publication_status = Some(
+        if ended.is_some() {
+            "掲載終了"
+        } else {
+            "掲載中"
+        }
+        .into(),
+    );
+    let mut spare = l.spare_dates.clone().unwrap_or_default();
+    spare.live_since = ended.is_none().then(|| since.to_string());
+    l.spare_dates = Some(spare);
+    l
+}
+
+/// D253・D255: 番号だけが変わった載せ替えだけを外し、迷うときは初めての公開とする
 #[test]
-fn 同じ題名と場所の求人が先に公開されていれば載せ替え() {
-    use super::super::tests::job;
-    let found = |old: &listings::Listing, new: &listings::Listing| {
-        !replaced(&[new.clone(), old.clone()]).is_empty()
+fn 載せ替えとみなすのは同じ案件か_終わってから7日以内だけ() {
+    let new = shown_job("1000", "2", "2027-01-12T01:00:00Z", None);
+    let moved = |old: &listings::Listing, new: &listings::Listing| {
+        replaced(&[new.clone(), old.clone()]).contains("1000")
     };
-    let (mut old, mut new) = (
-        job("900", &["1"], "250000", 1, 0),
-        job("1000", &["2"], "250000", 1, 0),
-    );
-    (old.account_id, new.account_id) = (Some("a".into()), Some("a".into()));
-    assert_eq!(
-        replaced(&[new.clone(), old.clone()]),
-        BTreeSet::from(["1000"])
-    );
-    // 終わった求人の載せ替えも同じ。公開前のままの求人とは比べない
-    old.publication_status = Some("掲載終了".into());
-    assert!(found(&old, &new));
-    old.publication_status = Some("公開前".into());
-    assert!(!found(&old, &new));
-    old.publication_status = Some("掲載中".into());
-    // 場所・アカウントが違えば別の求人
+    let ended = |deal: &str, day: &str| shown_job("900", deal, "", Some(day));
+    // 終わってから 7 日以内
+    assert!(moved(&ended("1", "2027-01-05"), &new));
+    assert!(moved(&ended("1", "2027-01-12"), &new));
+    assert!(!moved(&ended("1", "2027-01-04"), &new));
+    // 別の案件で前の求人がまだ掲載中 (同じ市の別の拠点)
+    let live = |deal: &str| shown_job("900", deal, "2026-12-01T01:00:00Z", None);
+    assert!(!moved(&live("1"), &new));
+    // 同じ案件なら、日数によらない
+    assert!(moved(&live("2"), &new) && moved(&ended("2", "2026-06-01"), &new));
+    // 場所・アカウントの分からない求人どうしは、同じ案件のときだけ
+    for clear in [
+        |l: &mut listings::Listing| l.prefecture = None,
+        |l: &mut listings::Listing| l.account_id = None,
+    ] {
+        let (mut a, mut b, mut c) = (
+            ended("1", "2027-01-11"),
+            ended("2", "2027-01-11"),
+            new.clone(),
+        );
+        (clear(&mut a), clear(&mut b), clear(&mut c));
+        assert!(!moved(&a, &c) && moved(&b, &c));
+    }
+    // 場所・アカウントが違う、公開前のままの求人とは比べない
     let mut other = new.clone();
     other.prefecture = Some("大阪府".into());
-    assert!(!found(&old, &other));
+    assert!(!moved(&ended("2", "2027-01-11"), &other));
     other = new.clone();
     other.account_id = Some("b".into());
-    assert!(!found(&old, &other));
-    // アカウントの分からない媒体では、同じ案件の求人だけを見る
-    (old.account_id, new.account_id) = (None, None);
-    assert!(!found(&old, &new));
-    new.deal_ids = vec!["1".into()];
-    assert!(found(&old, &new));
+    assert!(!moved(&ended("2", "2027-01-11"), &other));
+    let mut draft = live("2");
+    draft.publication_status = Some("公開前".into());
+    assert!(!moved(&draft, &new));
+}
+
+/// D253: 掲載の知らせに渡す求人から、載せ替えと出し直しを外す
+#[tokio::test]
+async fn 掲載の知らせには初めて公開になった求人だけを渡す() {
+    let router = Router::new().fallback(|body: axum::body::Bytes| async move {
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        // 1002 だけ、止めた後の出し直し
+        let rows: Vec<Value> = (body["inputs"].as_array().unwrap().iter())
+            .map(|i| {
+                let mut h = vec![json!({"timestamp": "2027-01-12T01:00:00Z", "value": "公開中"})];
+                if i["id"] == "1002" {
+                    h.push(json!({"timestamp": "2027-01-08T01:00:00Z", "value": "公開終了"}));
+                    h.push(json!({"timestamp": "2026-12-01T01:00:00Z", "value": "公開中"}));
+                }
+                json!({"id": i["id"], "propertiesWithHistory": {"kyuujin_status": h}})
+            })
+            .collect();
+        Json(json!({"results": rows}))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = JobReadService::for_test(format!("http://{}", listener.local_addr().unwrap()));
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let live = |id: &str, deal: &str, title: &str| {
+        let mut l = shown_job(id, deal, "2027-01-12T01:00:00Z", None);
+        l.title = Some(title.into());
+        l
+    };
+    let mut old = shown_job("900", "1", "", Some("2027-01-11"));
+    old.title = Some("架空の載せ替え".into());
+    let records = vec![
+        live("1001", "1", "架空の載せ替え"),
+        live("1002", "2", "架空の出し直し"),
+        live("1003", "3", "架空の初めて"),
+        old,
+    ];
+    service.listing_index.state.write().await.snapshot = Some(Arc::new(Index {
+        records,
+        titles: vec![],
+        built_at: Utc::now().to_rfc3339(),
+        deals: vec![],
+    }));
+    let operating = (["1", "2", "3"].into_iter())
+        .map(|id| {
+            (
+                id.to_string(),
+                FeedDeal {
+                    id: id.into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let got = live_since(&service, &operating, day("2027-01-04"))
+        .await
+        .unwrap();
+    assert_eq!(got.by_deal.keys().collect::<Vec<_>>(), ["3"]);
+    assert!(got.notes.is_empty(), "{:?}", got.notes);
 }
 
 /// D253: 止めた求人を出し直したものは、初めての公開とみなさない

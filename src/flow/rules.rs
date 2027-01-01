@@ -304,6 +304,9 @@ pub enum Condition {
         /// (同じ会社の別の拠点など。D251)。種別が空なら日数だけで見る
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         new_types: Vec<String>,
+        /// 契約種別がこのどれかなら、前の契約が見つからなくても続きの契約とする (D254)
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        renewal_types: Vec<String>,
     },
     /// 2 つの日付の項目 (始まり `property` と終わり `other`) の間が `days` 日より長い
     /// (どちらかが空・読めなければ成り立つ)。例: 120 日以下の短い契約には満了 90 日前の材料集めを出さない (D139)
@@ -409,9 +412,13 @@ impl Condition {
             Condition::ContractNotCancelled { .. } | Condition::NoNextContract { .. } => {
                 out.push(CONTRACT_START)
             }
-            Condition::Renewal { new_types, .. } => {
+            Condition::Renewal {
+                new_types,
+                renewal_types,
+                ..
+            } => {
                 out.push(CONTRACT_START);
-                if !new_types.is_empty() {
+                if !(new_types.is_empty() && renewal_types.is_empty()) {
                     out.push(CONTRACT_TYPE);
                 }
             }
@@ -1697,7 +1704,10 @@ impl Rule {
                 "mtg_held には、action (空でない文) か hide のどちらか一方を書いてください".into(),
             ));
         }
-        if (self.mtg_held.as_ref()).is_some_and(|m| m.redo_business_days.is_some_and(|d| m.hide || !(1..=60).contains(&d))) {
+        if (self.mtg_held.as_ref()).is_some_and(|m| {
+            m.redo_business_days
+                .is_some_and(|d| m.hide || !(1..=60).contains(&d))
+        }) {
             e.push(p(
                 "mtg_held の redo_business_days は、action と一緒に 1〜60 で書いてください".into(),
             ));
