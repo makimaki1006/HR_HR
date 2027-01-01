@@ -445,6 +445,9 @@ async fn main() {
     // 取引の担当コンサルの変更を 1 分おきに読み、求人・アポへ写す (既定 ON、HUBSPOT_CONSULTANT_POLL=0 で止める。ADR-039 追記)
     rust_dashboard::hubspot::consultant_poll::spawn_poller(state.hubspot.clone());
 
+    // 本番への反映を 12:30 と 19:00 にまとめる (SCHEDULED_DEPLOY_HOOK_URL があるときだけ。docs/scheduled_deploy.md)
+    rust_dashboard::scheduled_deploy::spawn_worker(state.audit.clone());
+
     // メモリの使用量を 1 分おきに記録し、急増したら処理中の要求と一緒に出す
     rust_dashboard::mem_watch::spawn();
 

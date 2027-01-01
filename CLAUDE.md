@@ -561,6 +561,7 @@ turso db shell salesnow "SELECT COUNT(*) FROM v2_salesnow_companies"
 | [`docs/maintenance_posting_mesh1km.md`](docs/maintenance_posting_mesh1km.md) | posting_mesh1km メンテ |
 | [`docs/flow_ctas_restore.md`](docs/flow_ctas_restore.md) | ★ 5/1 後の CTAS 戻し手順 |
 | [`docs/release_binary.md`](docs/release_binary.md) | 本番の実行ファイルを GitHub Actions で作り、画像に入れる仕組み・失敗したときの見方・戻し方 (2027-01-01) |
+| [`docs/scheduled_deploy.md`](docs/scheduled_deploy.md) | 本番への反映を 12:30 と 19:00 にまとめる仕組み・切り替え・急ぎの直しの出し方・止め方・戻し方 (2027-01-01) |
 | [`docs/sales_kpi_sync_switchover.md`](docs/sales_kpi_sync_switchover.md) | 営業KPI のシートの日次同期を GitHub Actions から HR_HR (`src/sales_kpi_sync/`) に切り替える手順・戻し方 (2026-12-23) |
 | [`docs/consulting_sheet_switchover.md`](docs/consulting_sheet_switchover.md) | コンサルKPI の `CS_` の 15 枚を専用のスプレッドシートに移す手順・戻し方・読んでいる所の一覧 (設定 `CONSULTING_SPREADSHEET_ID` / `CONSULTING_WRITE_SPREADSHEET_ID`、2026-12-24) |
 | [`docs/consulting_nightly_in_app.md`](docs/consulting_nightly_in_app.md) | コンサルKPI の夜の更新を HR_HR の中で回す (C5)。既定は動かさない・書くのは `live` のときだけ・前の表を壊さない書き方・C6 の前に書く回を始めない理由 (2026-12-24) |
