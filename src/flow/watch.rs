@@ -422,8 +422,8 @@ pub(crate) fn valid_repo(r: &str) -> bool {
 /// 朝の知らせ (DM) が届かなかった宛先の行の名前。オーナーの知らせには別の欄で書くので、この表だけに出す
 pub const NOTICE_RECIPIENTS: &str = "朝の知らせの宛先";
 
-/// 前日の確認のまとめ (営業日の朝の Slack の 1 通) の行の名前。続けて失敗した回数でなく、どの日の 1 通がどうなったかを書く
-pub const MAEKAKU_MORNING: &str = "前日の確認のまとめ（朝の Slack の 1 通）";
+/// 前日の確認のまとめ (営業日の朝と夕方の Slack) の行の名前。続けて失敗した回数でなく、どの日の 1 通がどうなったかを書く
+pub const MAEKAKU_MORNING: &str = "前日の確認のまとめ（朝と夕方の Slack）";
 
 /// HR_HR の背景の処理。続けて失敗して止まっているものを「止まっている」にする
 pub fn bg_rows(tasks: &[BgTaskStatus], now: DateTime<FixedOffset>) -> Vec<WatchRow> {

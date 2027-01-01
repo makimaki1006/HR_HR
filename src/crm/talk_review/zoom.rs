@@ -314,6 +314,15 @@ const ASR_CACHE_MAX: usize = 3000;
 
 impl ZoomClient {
     pub fn from_env() -> Option<Arc<Self>> {
+        Self::build(super::asr::Asr::from_env())
+    }
+
+    /// 文字起こしが日本語になっていなくても、録音から起こし直さない (MiniMax を呼ばない)
+    pub fn from_env_without_asr() -> Option<Arc<Self>> {
+        Self::build(None)
+    }
+
+    fn build(asr: Option<super::asr::Asr>) -> Option<Arc<Self>> {
         let get = |k: &str| {
             std::env::var(k)
                 .ok()
@@ -331,7 +340,7 @@ impl ZoomClient {
             token: tokio::sync::Mutex::new(None),
             history: tokio::sync::Mutex::new(HashMap::new()),
             callers: tokio::sync::Mutex::new(HashMap::new()),
-            asr: super::asr::Asr::from_env(),
+            asr,
             asr_cache: tokio::sync::Mutex::new(HashMap::new()),
         }))
     }
@@ -858,7 +867,66 @@ pub fn number_dials(v: &Value, number9: &str) -> Vec<NumberDial> {
 /// 番号で引くときの 1 ページの件数と、ページ数の上限 (1 つの番号への発信は多くても数十件)
 const NUMBER_DIAL_MAX_PAGES: usize = 3;
 
+/// 番号で探すときの国内の形 (0 始まり)。`+81…` でも `0…` でも Zoom の結果は同じ
+fn domestic(number: &str) -> String {
+    let digits: String = number.chars().filter(char::is_ascii_digit).collect();
+    // `+810…` (国番号のあとに頭の 0 が残った形) は 0 を重ねない
+    match digits.strip_prefix("81") {
+        Some(rest) if number.trim_start().starts_with('+') && rest.starts_with('0') => {
+            rest.to_string()
+        }
+        Some(rest) if number.trim_start().starts_with('+') => format!("0{rest}"),
+        _ => digits,
+    }
+}
+
 impl ZoomClient {
+    /// [`TranscriptSource::find_recording`] と同じ。その日の履歴を全部読まず、番号で絞って 1 回で探す
+    /// (数本だけ調べるとき用)
+    pub async fn find_recording_by_number(
+        &self,
+        number: &str,
+        at_ms: i64,
+    ) -> Result<Option<String>, ZoomError> {
+        let (Some(n9), Some(at)) = (
+            normalize_number(number),
+            DateTime::<Utc>::from_timestamp_millis(at_ms),
+        ) else {
+            return Ok(None);
+        };
+        // Zoom の日付の区切りが UTC でも日本時間でも入るように、前後 12 時間の日を見る
+        let day = |h: i64| (at + chrono::Duration::hours(h)).date_naive().to_string();
+        let (from, to, keyword) = (day(-12), day(12), domestic(number));
+        let q = [
+            ("from", from.as_str()),
+            ("to", to.as_str()),
+            ("page_size", "300"),
+            ("keyword", keyword.as_str()),
+        ];
+        let url = reqwest::Url::parse_with_params("https://api.zoom.us/v2/phone/call_history", &q)
+            .map_err(|_| ZoomError::Transient("url".into()))?;
+        let list = history_entries(&self.get_json(url.as_str()).await?);
+        match pick_match(&list, &n9, at_ms) {
+            Some(entry) => self.recording_of(entry).await,
+            None => Ok(None),
+        }
+    }
+
+    /// 通話履歴の 1 件の録音 ID
+    async fn recording_of(&self, entry: &HistoryEntry) -> Result<Option<String>, ZoomError> {
+        for id in &entry.ids {
+            match self
+                .get_json(&format!("https://api.zoom.us/v2/phone/call_history/{id}"))
+                .await
+            {
+                Ok(v) => return Ok(recording_id_from(&v)),
+                Err(ZoomError::Gone) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+
     /// `from`〜`to` (日付。Zoom は 1 回に 1 か月までで、それより長いと新しい側の 1 か月に切り詰める) の、
     /// その番号への発信。`keyword` に番号を渡すと Zoom 側で絞られる (2026-11-21 本番で確認)
     pub async fn dials_to_number(
@@ -870,16 +938,7 @@ impl ZoomClient {
         let Some(number9) = normalize_number(number) else {
             return Ok(Vec::new());
         };
-        // 国内の形 (0 始まり) で探す。`+81…` でも `0…` でも同じ結果になる
-        let digits: String = number.chars().filter(char::is_ascii_digit).collect();
-        // `+810…` (国番号のあとに頭の 0 が残った形) は 0 を重ねない
-        let keyword = match digits.strip_prefix("81") {
-            Some(rest) if number.trim_start().starts_with('+') && rest.starts_with('0') => {
-                rest.to_string()
-            }
-            Some(rest) if number.trim_start().starts_with('+') => format!("0{rest}"),
-            _ => digits,
-        };
+        let keyword = domestic(number);
         let (from, to) = (from.to_string(), to.to_string());
         let mut out = Vec::new();
         let mut token: Option<String> = None;
@@ -939,20 +998,10 @@ impl TranscriptSource for ZoomClient {
         let list = self
             .history_for(crate::crm::caller_metrics::jst_day(at).0)
             .await?;
-        let Some(entry) = pick_match(&list, &n9, at_ms) else {
-            return Ok(None);
-        };
-        for id in &entry.ids {
-            match self
-                .get_json(&format!("https://api.zoom.us/v2/phone/call_history/{id}"))
-                .await
-            {
-                Ok(v) => return Ok(recording_id_from(&v)),
-                Err(ZoomError::Gone) => continue,
-                Err(e) => return Err(e),
-            }
+        match pick_match(&list, &n9, at_ms) {
+            Some(entry) => self.recording_of(entry).await,
+            None => Ok(None),
         }
-        Ok(None)
     }
 
     async fn fetch(&self, call_log_id: &str) -> Result<Vec<TalkTurn>, ZoomError> {

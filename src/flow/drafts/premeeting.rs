@@ -9,7 +9,7 @@
 //! いなければ、`apo_handover` の案内だけを出し、前日の知らせの文は作らない。送った後は前日の知らせだけを出す。
 //!
 //! 環境の変数 (どれも未設定なら動かない・送らない):
-//! - `FLOW_MAEKAKU_SLACK`: Slack のまとめのスイッチ (`off` 既定。`auto` のときだけ、朝の周回が 1 日 1 通送る)
+//! - `FLOW_MAEKAKU_SLACK`: Slack のまとめのスイッチ (`off` 既定。`auto` のときだけ、周回が朝と夕方に 1 通ずつ送る)
 //! - `FLOW_MAEKAKU_SLACK_TOKEN`: 投稿に使う Bot のトークン。無ければ `TALK_REVIEW_SLACK_BOT_TOKEN`
 //! - `FLOW_MAEKAKU_SLACK_CHANNEL`: 投稿先のチャンネル ID (設定 `maekaku.slack_channel` が優先)
 //! - `FLOW_MAEKAKU_AI`: 判定に MiniMax を使うか (`off` 既定 / `auto`)。off なら 1 回も呼ばず、通話の記録だけを並べる
@@ -41,10 +41,14 @@ use super::switch::{FlowSwitchMode, Switch};
 use super::*;
 use crate::crm::talk_review::hs_store::{parse_kept, Kept, TRANSCRIPT_PROP};
 use crate::crm::talk_review::judge::MiniMaxJudge;
+use crate::crm::talk_review::transcript::extract_call_log_id;
+use crate::crm::talk_review::zoom::ZoomClient;
 use crate::deal_note::link::parse_jikan;
 use crate::flow::actions::FlowActionState;
 use crate::flow::detect::{jst, parse_hubspot_time};
-use crate::flow::maekaku::{self, CallMeta, ContentSource, JudgeMemory, JudgedCall, Status};
+use crate::flow::maekaku::{
+    self, CallMeta, ContentSource, JudgeMemory, JudgedCall, Judging, Status,
+};
 use crate::flow::rules::CURRENT_STAGE_ENTERED;
 use crate::handlers::sales_kpi::ST_APO;
 use crate::hubspot::consultant_webhook::owner_display_name;
@@ -55,6 +59,7 @@ const AGENT_APO: &str = "4766327533";
 
 pub static DRAFTER: Premeeting = Premeeting {
     judge: None,
+    transcripts: None,
     memory: JudgeMemory::new(),
     judge_limit: maekaku::JUDGE_LIMIT,
     zoom: None,
@@ -63,6 +68,8 @@ pub static DRAFTER: Premeeting = Premeeting {
 pub struct Premeeting {
     /// 判定に使う口。None なら環境の変数から作る (試験では偽物を入れる)
     pub judge: Option<Arc<dyn maekaku::Judge>>,
+    /// 通話の文字起こしを取る口。None なら Zoom (試験では偽物を入れる)
+    pub transcripts: Option<Arc<dyn maekaku::Transcripts>>,
     /// 判定の答えの控え
     pub memory: JudgeMemory,
     /// 判定を待つ最長
@@ -82,9 +89,21 @@ impl Premeeting {
             None => None,
         }
     }
+
+    /// 文字起こしを取る口。判定の口を試験で差し替えているときは、環境の変数から作らない
+    fn transcripts(&self) -> Option<Arc<dyn maekaku::Transcripts>> {
+        /// トークの振り返りとは別に持つ。録音からの起こし直し (MiniMax を別に呼ぶ) はしない
+        static ZOOM: LazyLock<Option<Arc<ZoomClient>>> =
+            LazyLock::new(ZoomClient::from_env_without_asr);
+        match (&self.transcripts, &self.judge) {
+            (Some(t), _) => Some(t.clone()),
+            (None, Some(_)) => None,
+            (None, None) => ZOOM.clone().map(|z| z as Arc<dyn maekaku::Transcripts>),
+        }
+    }
 }
 
-/// Slack のチャンネルへのまとめ (1 日 1 通)。既定は off
+/// Slack のチャンネルへのまとめ (朝と夕方に 1 通ずつ)。既定は off
 static SLACK: Switch = Switch::up_to_auto("FLOW_MAEKAKU_SLACK");
 
 /// 判定に AI を使うか。既定は off。周回が先に作るので、開けると人が見なくても呼ぶ
@@ -236,6 +255,7 @@ fn call_meta(r: &HubSpotRecord) -> CallMeta {
         .and_then(|s| s.trim().parse::<f64>().ok())
         .map(|ms| (ms / 1000.0) as i64)
         .unwrap_or(0);
+    let body = text_of(p, "hs_call_body");
     CallMeta {
         id: r.id.clone(),
         at: p
@@ -243,7 +263,9 @@ fn call_meta(r: &HubSpotRecord) -> CallMeta {
             .and_then(|v| v.as_deref())
             .and_then(parse_hubspot_time),
         duration_sec: duration,
-        memo: text_of(p, "hs_call_body"),
+        memo: maekaku::human_memo(&body),
+        zoom_log_id: extract_call_log_id(&body),
+        to_number: text_of(p, "hs_call_to_number"),
         transcript: transcript_text(p.get(TRANSCRIPT_PROP).and_then(|v| v.as_deref())),
     }
 }
@@ -762,6 +784,7 @@ async fn read_calls(
                 "hs_timestamp",
                 "hs_call_duration",
                 "hs_call_body",
+                "hs_call_to_number",
                 TRANSCRIPT_PROP,
             ],
         )
@@ -944,6 +967,7 @@ impl Drafter for Premeeting {
             &RESCHEDULE,
             &SLACK_CHANNEL,
             &morning::SLACK_TIME,
+            &morning::EVENING_TIME,
             &MAX_CALLS,
             &CUTOFF_MINUTES,
             &URL_FROM_MAIL,
@@ -1038,6 +1062,7 @@ impl Drafter for Premeeting {
             let after = maekaku::calls_after_cutoff(entered, &calls, cutoff);
             let untimed = calls.iter().filter(|c| c.at.is_none()).count();
             let judge = self.judge();
+            let transcripts = self.transcripts();
             let url_wanted = ctx.setting(&URL_FROM_MAIL).as_bool().unwrap_or(true);
             let owner_id = text_of(props, "hubspot_owner_id");
             // 引き継ぎの前は、担当がアポを取った人のまま。商談に出る人とは限らない (新規営業のアポは担当が出る)
@@ -1047,12 +1072,15 @@ impl Drafter for Premeeting {
             // 判定を待つ間に、ほかの下書きに要るものを読む
             let (judged, (owner_name, zoom), emails, company, urls) = futures::join!(
                 maekaku::judge_calls(
-                    judge.as_ref(),
-                    &self.memory,
+                    Judging {
+                        judge: judge.as_ref(),
+                        zoom: transcripts.as_ref(),
+                        memory: &self.memory,
+                        limit: self.judge_limit,
+                    },
                     meeting,
                     &after,
                     max_calls,
-                    self.judge_limit,
                 ),
                 async {
                     let (name, email) = read_owner(hs, &owner_id).await;
@@ -1115,11 +1143,11 @@ impl Drafter for Premeeting {
                 let empty = after
                     .iter()
                     .take(max_calls)
-                    .filter(|c| c.content().is_none())
+                    .filter(|c| judged.iter().all(|j| j.call_id != c.id))
                     .count();
                 if empty > 0 {
                     check_warnings.push(format!(
-                        "文字起こしもメモも無いため、判定していない通話が {empty} 件あります"
+                        "つながっていないか、文字起こしもメモも無いため、判定していない通話が {empty} 件あります"
                     ));
                 }
                 if untimed > 0 {
@@ -1683,6 +1711,7 @@ mod tests {
     fn drafter(judge: Option<Arc<dyn maekaku::Judge>>) -> Premeeting {
         Premeeting {
             judge,
+            transcripts: None,
             memory: JudgeMemory::new(),
             judge_limit: Duration::from_secs(5),
             zoom: Some(ZoomState::NotConfigured),
@@ -1828,12 +1857,16 @@ mod tests {
         )]))
         .await;
         let judge = Arc::new(FakeJudge(
-            Mutex::new(vec![Ok(json!({
-                "is_maekaku": true,
-                "reached_person": true,
-                "summary": "明日14時の日時を本人に確認できた",
-                "quote": "はい、その時間で大丈夫です"
-            }))]),
+            Mutex::new(vec![
+                Ok(json!({
+                    "is_maekaku": true,
+                    "talked_to": "本人",
+                    "person_line": 2,
+                    "told_line": 2,
+                    "summary": "明日14時の日時を本人に確認できた"
+                }));
+                2
+            ]),
             Mutex::new(0),
         ));
         let drafter = drafter(Some(judge.clone()));
@@ -1858,16 +1891,16 @@ mod tests {
             .expect("通話の根拠");
         assert_eq!(
             call_src.quote.as_deref(),
-            Some("はい、その時間で大丈夫です")
+            Some("先方: はい、その時間で大丈夫です。")
         );
         assert_eq!(call_src.at.as_deref(), Some("2026-12-15 09:00"));
-        assert_eq!(*judge.1.lock().unwrap(), 1, "判定は 1 回だけ");
+        assert_eq!(*judge.1.lock().unwrap(), 2, "済みは 2 回読んで決める");
 
         no_writes(&seen);
     }
 
     #[tokio::test]
-    async fn 引用が記録に無ければ済みにならない() {
+    async fn 根拠の行が記録に無ければ済みにならない() {
         let transcript = "営業: 明日14時のお打ち合わせの確認でお電話しました。\n先方: はい、その時間で大丈夫です。";
         let (base, seen) = spawn_fake(responder(&[call(
             "503",
@@ -1879,20 +1912,19 @@ mod tests {
         let judge = Arc::new(FakeJudge(
             Mutex::new(vec![Ok(json!({
                 "is_maekaku": true,
-                "reached_person": true,
-                "summary": "確認できた",
-                "quote": "記録に無い発言"
+                "talked_to": "本人",
+                "person_line": 2,
+                "told_line": 9,
+                "summary": "確認できた"
             }))]),
             Mutex::new(0),
         ));
         let drafter = drafter(Some(judge));
         let ctx = DraftCtx::for_test(Some(client(&base)), None);
         let drafts = drafter.build(&task(), &ctx).await.unwrap();
-        assert_eq!(drafts[0].title, "前確の判定：確かめられない");
-        assert!(drafts[0]
-            .warnings
-            .iter()
-            .any(|w| w.contains("引用が通話記録に見つかりません")));
+        assert_eq!(drafts[0].title, "前確の判定：要確認（判定できず）");
+        let why = drafts[0].fields[5].proposed.as_deref().unwrap();
+        assert!(why.contains("言い切れません"), "{why}");
         no_writes(&seen);
     }
 
@@ -1909,7 +1941,7 @@ mod tests {
         // 判定の口が無い (AI を止めている) とき
         let drafter = drafter(None);
         let drafts = drafter.build(&task(), &ctx).await.unwrap();
-        assert_eq!(drafts[0].title, "前確の判定：確かめられない");
+        assert_eq!(drafts[0].title, "前確の判定：要確認（判定できず）");
         assert!(drafts[0]
             .warnings
             .iter()
@@ -2136,7 +2168,7 @@ mod tests {
         let task = task();
         let made = tokio::time::timeout(Duration::from_secs(10), d.build(&task, &ctx)).await;
         let drafts = made.expect("時間内に作る").unwrap();
-        assert_eq!(drafts[0].title, "前確の判定：確かめられない");
+        assert_eq!(drafts[0].title, "前確の判定：要確認（判定できず）");
         assert!(warned(&drafts[0], "判定に時間がかかっています"));
         assert!(drafts.iter().any(|d| d.id == "mail"));
     }

@@ -1,10 +1,13 @@
-//! 前確のまとめを、営業日の朝に 1 日 1 通だけ Slack のチャンネルへ送る周回。
+//! 前確のまとめを、営業日の朝と夕方に 1 通ずつ Slack のチャンネルへ送る周回。
 //!
 //! `FLOW_ENABLED=1` かつ `FLOW_MAEKAKU_SLACK=auto` のときだけ動く。どちらかが違えば HubSpot を 1 回も読まない。
 //!
-//! - 対象: BPO のアポ日確定にいて、商談予定日が今日か翌営業日の取引。予定日が空・読めない・過ぎたまま・その前の休みの日の取引は、件数だけを添える
-//! - 時刻: 設定 `maekaku.slack_time` (既定 08:00)。再起動などで過ぎても 2 時間以内なら送る
-//! - 1 日 1 通: 送る前に `flow_actions` の行を取る ([`actions::once_auto`])。届いたか分からないときは送り直さない
+//! - 対象: BPO のアポ日確定にいて、商談予定日が今日 (朝だけ) か翌営業日の取引。予定日が空・読めない・過ぎたまま・その前の休みの日の取引は、件数だけを添える
+//! - 時刻: 設定 `maekaku.slack_time` (既定 08:00) と `maekaku.evening_time` (既定 16:00。空なら夕方は送らない)。
+//!   再起動などで過ぎても 2 時間以内なら送る
+//! - 判定: 通話の文字起こしが手元に無ければ Zoom から取り、MiniMax で判定する。全部の取引を並べて待ち、
+//!   [`JUDGE_WAIT`] を過ぎた分は「要確認」にして送る
+//! - 朝と夕方それぞれ 1 日 1 通: 送る前に `flow_actions` の行を取る ([`actions::once_auto`])。届いたか分からないときは送り直さない
 //! - 失敗は 10 分あけて 3 回まで。3 回目か、送る時間の最後の回でも HubSpot を読めなければ「作れませんでした」と
 //!   1 通送る (「対象なし」と読ませない)
 //! - 毎回、今日と前の営業日の 1 通を監査 DB の記録で確かめ ([`Watch`])、「送れた」と言えなければ理由を付けて
@@ -30,6 +33,8 @@ const TICK: StdDuration = StdDuration::from_secs(300);
 const CATCH_UP_MINUTES: i64 = 120;
 const RETRY_MINUTES: i64 = 10;
 const ATTEMPTS: u32 = 3;
+/// まとめを作るときに、判定を待つ最長 (仮)。MiniMax は 1 回 1 分ほどかかることがあり、4 本ずつ呼ぶ
+const JUDGE_WAIT: StdDuration = StdDuration::from_secs(8 * 60);
 /// 「作れませんでした」とだけ送った日の、記録に残す文
 const NOT_MADE: &str = "まとめを作れず、「作れませんでした」とだけ送りました";
 /// 1 回の Search で読む件数
@@ -46,6 +51,45 @@ pub(super) static SLACK_TIME: SettingSpec = SettingSpec {
         None => Err("08:00 のように、時刻を 1 つ書いてください".into()),
     },
 };
+
+pub(super) static EVENING_TIME: SettingSpec = SettingSpec {
+    key: "maekaku.evening_time",
+    label: "前確のまとめを送る時刻 (営業日の夕方。翌営業日の商談だけ。空なら送らない)",
+    default: || json!("16:00"),
+    check: |v| match v.as_str() {
+        // 朝の 1 通の送る時間 (2 時間) と重ねない
+        Some(s) if s.trim().is_empty() || minutes_of(s).is_some_and(|m| m >= 12 * 60) => Ok(()),
+        _ => Err("16:00 のように、12:00 以降の時刻を 1 つ書いてください (空なら送りません)".into()),
+    },
+};
+
+/// 1 日のうちの、どの 1 通か
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Slot {
+    Morning,
+    Evening,
+}
+
+impl Slot {
+    /// 見張りの文で、日付の後に付ける言葉
+    fn word(self) -> &'static str {
+        match self {
+            Slot::Morning => "朝の",
+            Slot::Evening => "夕方の",
+        }
+    }
+}
+
+/// 送る 1 通 (どの 1 通か, 送る時刻の分)
+type Plan = Vec<(Slot, i64)>;
+
+/// 設定から、今日送る 1 通の並び
+fn plan_of(ctx: &DraftCtx) -> Plan {
+    let morning = minutes_of(&setting_text(ctx, &SLACK_TIME)).unwrap_or(8 * 60);
+    let mut out = vec![(Slot::Morning, morning)];
+    out.extend(minutes_of(&setting_text(ctx, &EVENING_TIME)).map(|m| (Slot::Evening, m)));
+    out
+}
 
 fn minutes_of(s: &str) -> Option<i64> {
     let t = chrono::NaiveTime::parse_from_str(s.trim(), "%H:%M").ok()?;
@@ -65,7 +109,7 @@ fn last_slot(now: DateTime<FixedOffset>, at: i64) -> bool {
     m + RETRY_MINUTES + TICK.as_secs() as i64 / 60 >= at + CATCH_UP_MINUTES
 }
 
-/// 今日の試し方 (プロセス内だけ。一度だけ送る記録は監査 DB にある)
+/// 今日の 1 通の試し方 (プロセス内だけ。一度だけ送る記録は監査 DB にある)
 #[derive(Default)]
 struct Today {
     day: Option<NaiveDate>,
@@ -94,16 +138,16 @@ enum Fate {
 }
 
 /// `open` はまだ送る時間の途中でやり直せること、`error` はその日の最後の失敗
-fn fate(day: NaiveDate, seen: &Seen, open: bool, error: Option<&str>) -> Fate {
+fn fate(day: NaiveDate, slot: Slot, seen: &Seen, open: bool, error: Option<&str>) -> Fate {
     use FlowActionState::{Done, Failed, Reserved, Unknown};
-    let d = day.format("%m/%d");
-    let missing = |why: &str| Fate::Bad(format!("{d} の 1 通は出ていません（{why}）"));
+    let d = format!("{} {}", day.format("%m/%d"), slot.word());
+    let missing = |why: &str| Fate::Bad(format!("{d} 1 通は出ていません（{why}）"));
     match seen {
-        Seen::Row(Done, r) if r == NOT_MADE => Fate::Bad(format!("{d} は、{NOT_MADE}")),
+        Seen::Row(Done, r) if r == NOT_MADE => Fate::Bad(format!("{d} 1 通は、{NOT_MADE}")),
         Seen::Row(Done, _) => Fate::Sent,
         Seen::Row(Reserved, _) if open => Fate::Waiting,
         Seen::Row(Unknown | Reserved, r) => Fate::Bad(format!(
-            "{d} の 1 通は、出たか分かりません。送り直していないので、チャンネルを見てください（{}）",
+            "{d} 1 通は、出たか分かりません。送り直していないので、チャンネルを見てください（{}）",
             if r.is_empty() { "送っている途中で止まりました" } else { r }
         )),
         Seen::Nothing | Seen::Row(Failed, _) if open => Fate::Waiting,
@@ -118,38 +162,42 @@ fn fate(day: NaiveDate, seen: &Seen, open: bool, error: Option<&str>) -> Fate {
 #[derive(Default)]
 struct Watch {
     /// もう変わらない記録 (読み直さない)
-    settled: BTreeMap<NaiveDate, Seen>,
-    errors: BTreeMap<NaiveDate, String>,
+    settled: BTreeMap<(NaiveDate, Slot), Seen>,
+    errors: BTreeMap<(NaiveDate, Slot), String>,
     last_ok: Option<DateTime<chrono::Utc>>,
 }
 
 /// 見張りに書く中身
 #[derive(Debug, PartialEq)]
 struct Report {
-    /// 出ていない・分からない一番古い日
-    since: Option<NaiveDate>,
+    /// 出ていない・分からない一番古い 1 通の (日, 送る時刻の分)
+    since: Option<(NaiveDate, i64)>,
     note: String,
 }
 
-fn key_of(day: NaiveDate) -> String {
-    format!("MAEKAKU:{day}")
+fn key_of(day: NaiveDate, slot: Slot) -> String {
+    match slot {
+        Slot::Morning => format!("MAEKAKU:{day}"),
+        Slot::Evening => format!("MAEKAKU:{day}:evening"),
+    }
 }
 
 impl Watch {
     async fn seen(
         &mut self,
         audit: &crate::audit::AuditDb,
-        day: NaiveDate,
+        one: (NaiveDate, Slot),
         over: bool,
         now: DateTime<FixedOffset>,
     ) -> Result<Seen, String> {
-        if let Some(s) = self.settled.get(&day) {
+        if let Some(s) = self.settled.get(&one) {
             return Ok(s.clone());
         }
-        let rows = actions::load(audit, &key_of(day), now.with_timezone(&chrono::Utc)).await?;
+        let key = key_of(one.0, one.1);
+        let rows = actions::load(audit, &key, now.with_timezone(&chrono::Utc)).await?;
         let Some(r) = rows.into_iter().next() else {
             if over {
-                self.settled.insert(day, Seen::Nothing);
+                self.settled.insert(one, Seen::Nothing);
             }
             return Ok(Seen::Nothing);
         };
@@ -160,37 +208,41 @@ impl Watch {
             self.last_ok = self.last_ok.max(at);
         }
         let seen = Seen::Row(r.state, r.result);
-        if r.state == FlowActionState::Done || (over && r.state != FlowActionState::Reserved) {
-            self.settled.insert(day, seen.clone());
+        // 「分からない」は、管理者が結果を入れると変わるので読み直す
+        if r.state == FlowActionState::Done || (over && r.state == FlowActionState::Failed) {
+            self.settled.insert(one, seen.clone());
         }
         Ok(seen)
     }
 
-    /// 今日 (送る時刻を過ぎていれば) と前の営業日の 1 通を確かめる
+    /// 今日 (送る時刻を過ぎた分) と前の営業日の 1 通を確かめる。`gave_up` はもう試さない 1 通
     async fn check(
         &mut self,
         audit: &crate::audit::AuditDb,
         now: DateTime<FixedOffset>,
-        at: i64,
+        plan: &[(Slot, i64)],
         cal: &BusinessCalendar,
-        gave_up: bool,
+        gave_up: &[Slot],
     ) -> Report {
         let day = now.date_naive();
         let m = chrono::Timelike::num_seconds_from_midnight(&now) as i64 / 60;
         let prev = cal.sub(day, 1);
-        self.settled.retain(|d, _| *d >= prev);
-        self.errors.retain(|d, _| *d >= prev);
-        let mut days = vec![prev];
-        if cal.is_business_day(day) && m >= at {
-            days.push(day);
+        self.settled.retain(|(d, _), _| *d >= prev);
+        self.errors.retain(|(d, _), _| *d >= prev);
+        let mut all: Vec<(NaiveDate, Slot, i64)> =
+            plan.iter().map(|(s, at)| (prev, *s, *at)).collect();
+        if cal.is_business_day(day) {
+            let passed = plan.iter().filter(|(_, at)| m >= *at);
+            all.extend(passed.map(|(s, at)| (day, *s, *at)));
         }
         let (mut since, mut notes, mut waiting) = (None, Vec::new(), false);
-        for d in days {
+        for (d, slot, at) in all {
+            let one = (d, slot);
             let in_time = d == day && m < at + CATCH_UP_MINUTES;
-            let seen = match self.seen(audit, d, !in_time, now).await {
+            let seen = match self.seen(audit, one, !in_time, now).await {
                 Ok(s) => s,
                 Err(e) => {
-                    since = since.or(Some(d));
+                    since = since.or(Some((d, at)));
                     notes.push(format!(
                         "送った記録を読めず、{} の 1 通が出たか分かりません（{e}）",
                         d.format("%m/%d")
@@ -198,29 +250,30 @@ impl Watch {
                     break;
                 }
             };
-            let error = self.errors.get(&d).map(String::as_str);
+            let error = self.errors.get(&one).map(String::as_str);
             // 動かし始める前の日は数えない
             if d != day && seen == Seen::Nothing && error.is_none() {
-                match actions::any_between(audit, "MAEKAKU:", &key_of(d)).await {
+                match actions::any_between(audit, "MAEKAKU:", &key_of(d, slot)).await {
                     Ok(false) => continue,
                     Ok(true) => {}
                     Err(_) => {
-                        self.settled.remove(&d);
+                        self.settled.remove(&one);
                         continue;
                     }
                 }
             }
-            match fate(d, &seen, in_time && !gave_up, error) {
+            let open = in_time && !gave_up.contains(&slot);
+            match fate(d, slot, &seen, open, error) {
                 Fate::Sent => {}
                 Fate::Waiting => waiting = true,
                 Fate::Bad(n) => {
-                    since = since.or(Some(d));
+                    since = since.or(Some((d, at)));
                     notes.push(n);
                 }
             }
         }
         if notes.is_empty() && waiting {
-            notes.push("今日の 1 通はまだ送っていません（送る時間の途中です）".into());
+            notes.push("今の時間の 1 通はまだ送っていません（送る時間の途中です）".into());
         }
         Report {
             since,
@@ -228,8 +281,8 @@ impl Watch {
         }
     }
 
-    fn write(&self, r: Report, at: i64) {
-        let since = r.since.map(|d| {
+    fn write(&self, r: Report) {
+        let since = r.since.map(|(d, at)| {
             (d.and_time(chrono::NaiveTime::MIN) + Duration::minutes(at) - Duration::hours(9))
                 .and_utc()
         });
@@ -293,7 +346,7 @@ pub fn spawn_worker(state: Arc<crate::AppState>) {
         loop {
             let (s, h, a) = (state.clone(), hubspot.clone(), audit.clone());
             let run = tokio::spawn(async move {
-                let (mut today, mut watch) = (Today::default(), Watch::default());
+                let (mut today, mut watch) = (BTreeMap::new(), Watch::default());
                 loop {
                     tick(&s, &h, &a, &mut today, &mut watch).await;
                     tokio::time::sleep(TICK).await;
@@ -315,7 +368,7 @@ async fn tick(
     state: &Arc<crate::AppState>,
     hubspot: &Arc<HubSpotClient>,
     audit: &crate::audit::AuditDb,
-    today: &mut Today,
+    today: &mut BTreeMap<Slot, Today>,
     watch: &mut Watch,
 ) {
     let now = chrono::Utc::now().with_timezone(&jst());
@@ -325,8 +378,12 @@ async fn tick(
         Err(e) => {
             tracing::warn!(error = %e, "前確のまとめ: 設定を読めませんでした");
             // 今日の分がもう出ていれば、前の書き込みのままにする
-            let sent = watch.settled.get(&now.date_naive());
-            if !matches!(sent, Some(Seen::Row(FlowActionState::Done, _))) {
+            let sent = |s| {
+                let seen = watch.settled.get(&(now.date_naive(), s));
+                matches!(seen, Some(Seen::Row(FlowActionState::Done, _)))
+            };
+            let m = chrono::Timelike::num_seconds_from_midnight(&now) / 60;
+            if !sent(Slot::Morning) || (m >= 16 * 60 && !sent(Slot::Evening)) {
                 report_blocked(
                     format!("設定を読めないので、1 通を送れません。今日の分が出たかも分かりません（{e}）"),
                     watch.last_ok,
@@ -350,13 +407,19 @@ async fn tick(
     let cfg = FlowState::effective(&FlowState::global().settings(Some(audit)).await);
     let (days, yearly) = cfg.holiday_set();
     let cal = BusinessCalendar::new(days, yearly);
-    let at = minutes_of(&setting_text(&ctx, &SLACK_TIME)).unwrap_or(8 * 60);
-    if due(now, at, &cal) && today.take(now) {
-        attempt(&ctx, audit, &cal, at, today, watch).await;
+    let plan = plan_of(&ctx);
+    for (slot, at) in &plan {
+        let t = today.entry(*slot).or_default();
+        if due(now, *at, &cal) && t.take(now) {
+            attempt(&ctx, audit, &cal, (*slot, *at), t, watch).await;
+        }
     }
-    let gave_up = today.gave_up && today.day == Some(now.date_naive());
-    let report = watch.check(audit, now, at, &cal, gave_up).await;
-    watch.write(report, at);
+    let gave_up: Vec<Slot> = (today.iter())
+        .filter(|(_, t)| t.gave_up && t.day == Some(now.date_naive()))
+        .map(|(s, _)| *s)
+        .collect();
+    let report = watch.check(audit, now, &plan, &cal, &gave_up).await;
+    watch.write(report);
 }
 
 /// 1 回試す。失敗の理由は見張りに出すので残す
@@ -364,32 +427,33 @@ async fn attempt(
     ctx: &DraftCtx,
     audit: &crate::audit::AuditDb,
     cal: &BusinessCalendar,
-    at: i64,
+    (slot, at): (Slot, i64),
     today: &mut Today,
     watch: &mut Watch,
 ) {
     let now = ctx.now;
     let _task = crate::mem_watch::task(TASK);
     let last_try = today.tries >= ATTEMPTS || last_slot(now, at);
-    match send_today(ctx, audit, cal, last_try).await {
+    match send_today(ctx, audit, cal, slot, last_try).await {
         // 出たかどうかは、残った記録で [`Watch`] が決める
         Ok(()) => {
             today.done = true;
-            watch.errors.remove(&now.date_naive());
+            watch.errors.remove(&(now.date_naive(), slot));
         }
         Err(e) => {
             tracing::warn!(error = %e, tries = today.tries, "前確のまとめ: 送れませんでした");
             today.gave_up = last_try;
-            watch.errors.insert(now.date_naive(), e);
+            watch.errors.insert((now.date_naive(), slot), e);
         }
     }
 }
 
-/// 今日の 1 通を作って送る。`Ok` は今日はもうしない (出たとは限らない)、`Err` は後でやり直す
+/// 1 通を作って送る。`Ok` は今日はもうしない (出たとは限らない)、`Err` は後でやり直す
 async fn send_today(
     ctx: &DraftCtx,
     audit: &crate::audit::AuditDb,
     cal: &BusinessCalendar,
+    slot: Slot,
     last_try: bool,
 ) -> Result<(), String> {
     let channel = slack_channel(ctx);
@@ -405,17 +469,17 @@ async fn send_today(
     }
     let day = ctx.now.date_naive();
     // もう送った・届いたか分からないなら、HubSpot を読まずに終わる
-    let id = ActionId::new(&key_of(day), "premeeting", "slack");
+    let id = ActionId::new(&key_of(day, slot), "premeeting", "slack");
     let before = actions::load(audit, &id.task_key, ctx.now.with_timezone(&chrono::Utc)).await?;
     if before.iter().any(|a| a.state != FlowActionState::Failed) {
         return Ok(());
     }
     let target = cal.add(day + Duration::days(1), 0);
-    let (text, made) = match compose(&DRAFTER, ctx, target).await {
+    let (text, made) = match compose(&DRAFTER, ctx, target, slot, JUDGE_WAIT).await {
         Ok(t) => (t, true),
         Err(e) if last_try => {
             tracing::warn!(error = %e.0, "前確のまとめ: 作れませんでした");
-            (escape(&failed_text(target)), false)
+            (escape(&failed_text(target, slot)), false)
         }
         Err(e) => return Err(e.0),
     };
@@ -437,9 +501,13 @@ async fn send_today(
     }
 }
 
-fn failed_text(target: NaiveDate) -> String {
+fn failed_text(target: NaiveDate, slot: Slot) -> String {
+    let (days, look) = match slot {
+        Slot::Morning => ("今日と", "今日と翌営業日"),
+        Slot::Evening => ("", "翌営業日"),
+    };
     format!(
-        "前確チェック（今日と{}の商談）を作れませんでした。HubSpot の取引を読めていません。該当 0 件という意味ではありません。HubSpot で今日と翌営業日の商談を確かめてください。",
+        "前確チェック（{days}{}の商談）を作れませんでした。HubSpot の取引を読めていません。該当 0 件という意味ではありません。HubSpot で{look}の商談を確かめてください。",
         target.format("%m/%d")
     )
 }
@@ -528,11 +596,23 @@ async fn read_deals(hs: &HubSpotClient) -> Result<Vec<HubSpotRecord>, DraftError
     ))
 }
 
-/// まとめの 1 通の文を作る (読むだけ)。そのまま Slack に渡せる形 ([`escape`] 済み・取引へのリンクつき)
+/// 1 つの取引の、判定に使う分
+struct Target {
+    meeting: NaiveDate,
+    /// 取引へのリンクと担当
+    base: String,
+    entered: Option<DateTime<FixedOffset>>,
+    /// 付いている通話。None は読めなかった
+    calls: Option<Vec<CallMeta>>,
+}
+
+/// まとめの 1 通の文を作る (読むだけ)。`wait` は判定を待つ最長。そのまま Slack に渡せる形 ([`escape`] 済み・取引へのリンクつき)
 async fn compose(
     drafter: &Premeeting,
     ctx: &DraftCtx,
     target: NaiveDate,
+    slot: Slot,
+    wait: StdDuration,
 ) -> Result<String, DraftError> {
     let hs = ctx.hubspot()?;
     let today = ctx.now.date_naive();
@@ -547,7 +627,7 @@ async fn compose(
             None if written => unreadable += 1,
             None => undated += 1,
             Some(m) if m < today => stale += 1,
-            Some(m) if m == target || m == today => targets.push((d, m)),
+            Some(m) if m == target || (m == today && slot == Slot::Morning) => targets.push((d, m)),
             // 今日と翌営業日の間 (土日・祝日)
             Some(m) if m > today && m < target => holiday += 1,
             Some(_) => {}
@@ -566,17 +646,13 @@ async fn compose(
         )
     };
     let judge = drafter.judge();
+    let transcripts = drafter.transcripts();
     let cutoff = setting_u64(ctx, &CUTOFF_MINUTES) as i64;
     let max_calls = setting_u64(ctx, &MAX_CALLS) as usize;
     let mut owners: BTreeMap<String, Option<String>> = BTreeMap::new();
     let portal = hubspot_portal_id();
-    let (mut lines, mut today_lines) = (Vec::new(), Vec::new());
+    let mut read = Vec::new();
     for (d, meeting) in &targets {
-        let out = if *meeting == today {
-            &mut today_lines
-        } else {
-            &mut lines
-        };
         let owner_id = text_of(&d.properties, "hubspot_owner_id");
         if !owners.contains_key(&owner_id) {
             owners.insert(owner_id.clone(), read_owner_name(hs, &owner_id).await);
@@ -599,40 +675,56 @@ async fn compose(
         };
         let direct = calls_of.remove(&d.id).unwrap_or_default();
         let contacts = contacts_of.remove(&d.id).unwrap_or_default();
-        // 1 件の失敗で全体を止めない。「未実施」にもしない
-        let Ok(calls) = read_calls(hs, direct, &contacts).await else {
-            out.push((
-                Status::Unverified,
-                format!("{base} — 通話の記録を読めませんでした → 記録を確かめてください"),
-            ));
-            continue;
+        read.push(Target {
+            meeting: *meeting,
+            base,
+            entered: maekaku::entered_at(&d.properties),
+            // 1 件の失敗で全体を止めない
+            calls: read_calls(hs, direct, &contacts).await.ok(),
+        });
+    }
+    // 判定は全部の取引を並べて待つ (1 件ずつ待つと、送る時間に間に合わない)
+    let by = Judging {
+        judge: judge.as_ref(),
+        zoom: transcripts.as_ref(),
+        memory: &drafter.memory,
+        limit: wait,
+    };
+    let lines = futures::future::join_all(read.iter().map(|t| async move {
+        // 読めなかったのを「未実施」にしない
+        let Some(calls) = &t.calls else {
+            let why = "通話の記録を読めませんでした → 記録を確かめてください";
+            return (t.meeting, Status::Unjudged, format!("{} — {why}", t.base));
         };
-        let entered = maekaku::entered_at(&d.properties);
-        let after = maekaku::calls_after_cutoff(entered, &calls, cutoff);
+        let after = maekaku::calls_after_cutoff(t.entered, calls, cutoff);
         let untimed = calls.iter().filter(|c| c.at.is_none()).count();
-        let judged = maekaku::judge_calls(
-            judge.as_ref(),
-            &drafter.memory,
-            *meeting,
-            &after,
-            max_calls,
-            drafter.judge_limit,
-        )
-        .await;
-        let mut o = maekaku::decide(entered, &after, &judged, untimed);
-        if judge.is_none() {
+        let mut judged = maekaku::judge_calls(by, t.meeting, &after, max_calls).await;
+        for j in &mut judged {
+            // 下書きの画面向けの「作り直すと」は、送る文には合わない
+            if j.failure.as_deref() == Some(maekaku::TOO_SLOW) {
+                j.failure = Some("判定が間に合いませんでした".into());
+            }
+        }
+        let mut o = maekaku::decide(t.entered, &after, &judged, untimed);
+        if by.judge.is_none() {
             if let Some(r) = maekaku::unjudged_reason(&o) {
                 o.reason = r;
             }
         }
         o.reason = escape(&o.reason);
-        out.push((o.status, o.line(&base)));
-    }
+        (t.meeting, o.status, o.line(&t.base))
+    }))
+    .await;
+    let of = |day: NaiveDate| -> Vec<(Status, String)> {
+        let hit = lines.iter().filter(|(m, ..)| *m == day);
+        hit.map(|(_, s, l)| (*s, l.clone())).collect()
+    };
+    let (today_lines, lines) = (of(today), of(target));
     let at = ctx.now.format("%Y-%m-%d %H:%M").to_string();
     let mut text = maekaku::summary_text(&maekaku::Summary {
         today,
         target,
-        today_lines: &today_lines,
+        today_lines: (slot == Slot::Morning).then_some(&today_lines),
         lines: &lines,
         undated,
         stale,
@@ -759,7 +851,7 @@ mod tests {
         }
     }
 
-    async fn text_with(deals: Vec<Value>) -> Result<String, DraftError> {
+    async fn text_with(deals: Vec<Value>, slot: Slot) -> Result<String, DraftError> {
         let (base, seen) = spawn_fake(Arc::new(
             move |_m: &str, path: &str, b: &Value| match path {
                 "/crm/v3/objects/deals/search" => page_of(&deals, deals.len(), 200, b),
@@ -779,18 +871,20 @@ mod tests {
         let ctx = DraftCtx::for_test(Some(client(&base)), None);
         let p = Premeeting {
             judge: None,
+            transcripts: None,
             memory: JudgeMemory::new(),
             judge_limit: StdDuration::from_secs(1),
             zoom: Some(ZoomState::NotConfigured),
         };
-        let r = compose(&p, &ctx, NaiveDate::from_ymd_opt(2026, 12, 16).unwrap()).await;
+        let day = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let r = compose(&p, &ctx, day, slot, StdDuration::from_secs(1)).await;
         assert!(seen.lock().unwrap().iter().all(|(m, _)| m != "PATCH"));
         r
     }
 
     #[tokio::test]
     async fn 翌営業日の商談だけを並べ_数えられないものは分けて出す() {
-        let t = text_with(deals()).await.unwrap();
+        let t = text_with(deals(), Slot::Morning).await.unwrap();
         assert!(t.contains("12/16の商談 2件"), "{t}");
         // 今日の商談が先に並ぶ。取引名は HubSpot へのリンクで、Slack の記号は置き換える
         assert!(t.starts_with("📅 今日の商談(12/15 1件)"), "{t}");
@@ -812,7 +906,12 @@ mod tests {
         assert!(t.contains("読めない取引が 1 件"), "{t}");
         assert!(!t.contains("先の日"), "{t}");
 
-        let none = text_with(vec![]).await.unwrap();
+        // 夕方の 1 通は翌営業日の分だけ
+        let e = text_with(deals(), Slot::Evening).await.unwrap();
+        assert!(e.starts_with("📞 前確チェック(12/16の商談 2件)"), "{e}");
+        assert!(!e.contains("今日の&lt;") && !e.contains("📅"), "{e}");
+
+        let none = text_with(vec![], Slot::Morning).await.unwrap();
         assert!(
             none.contains("翌営業日に商談予定の案件はありません"),
             "{none}"
@@ -825,8 +924,15 @@ mod tests {
             spawn_fake(Arc::new(|_m: &str, _p: &str, _b: &Value| json!({"x": 1}))).await;
         let ctx = DraftCtx::for_test(Some(client(&base)), None);
         let day = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
-        assert!(compose(&DRAFTER, &ctx, day).await.is_err());
-        assert!(failed_text(day).contains("該当 0 件という意味ではありません"));
+        let wait = StdDuration::from_secs(1);
+        assert!(compose(&DRAFTER, &ctx, day, Slot::Morning, wait)
+            .await
+            .is_err());
+        for s in [Slot::Morning, Slot::Evening] {
+            let t = failed_text(day, s);
+            assert!(t.contains("該当 0 件という意味ではありません"));
+            assert_eq!(t.contains("今日と"), s == Slot::Morning);
+        }
     }
 
     #[tokio::test]
@@ -877,7 +983,7 @@ mod tests {
         }
     }
 
-    const AT: i64 = 8 * 60;
+    const PLAN: [(Slot, i64); 1] = [(Slot::Morning, 8 * 60)];
 
     /// その日の 1 通の記録を、本番と同じ道で残す
     async fn put(audit: &crate::audit::AuditDb, day: &str, outcome: SendOutcome) {
@@ -892,7 +998,13 @@ mod tests {
     async fn look(audit: &crate::audit::AuditDb, now: &str, gave_up: bool) -> Report {
         let cal = cs_assigned::calendar(&[]);
         Watch::default()
-            .check(audit, at(now), AT, &cal, gave_up)
+            .check(
+                audit,
+                at(now),
+                &PLAN,
+                &cal,
+                if gave_up { &[Slot::Morning] } else { &[] },
+            )
             .await
     }
 
@@ -916,7 +1028,7 @@ mod tests {
         ] {
             let r = look(&audit, now, gave_up).await;
             assert!(r.since.is_some(), "{r:?}");
-            assert!(r.note.contains("12/14 の 1 通は出ていません"), "{r:?}");
+            assert!(r.note.contains("12/14 朝の 1 通は出ていません"), "{r:?}");
         }
 
         // 送れた日は正常。次の日の朝の前も正常のまま
@@ -927,7 +1039,7 @@ mod tests {
         }
         // 前の営業日に朝の間ずっと止まっていた
         let r = look(&audit, "2026-12-16T08:01:00+09:00", false).await;
-        assert!(r.note.contains("12/15 の 1 通は出ていません"), "{r:?}");
+        assert!(r.note.contains("12/15 朝の 1 通は出ていません"), "{r:?}");
 
         // 届いたか分からないときは、その場ですぐ出し、次の営業日の朝にも残す
         put(
@@ -940,7 +1052,7 @@ mod tests {
             let r = look(&audit, now, false).await;
             assert!(r.since.is_some(), "{r:?}");
             assert!(
-                r.note.contains("12/16 の 1 通は、出たか分かりません"),
+                r.note.contains("12/16 朝の 1 通は、出たか分かりません"),
                 "{r:?}"
             );
         }
@@ -954,7 +1066,7 @@ mod tests {
         let r = look(&audit, "2026-12-17T10:00:00+09:00", false).await;
         assert!(
             r.note
-                .contains("12/17 の 1 通は出ていません（送れませんでした（x））"),
+                .contains("12/17 朝の 1 通は出ていません（送れませんでした（x））"),
             "{r:?}"
         );
         // 「作れませんでした」とだけ送った
@@ -977,12 +1089,12 @@ mod tests {
             .unwrap();
         let r = look(&audit, "2026-12-21T08:05:00+09:00", true).await;
         assert!(
-            r.note.contains("12/21 の 1 通は、出たか分かりません"),
+            r.note.contains("12/21 朝の 1 通は、出たか分かりません"),
             "{r:?}"
         );
         let r = look(&audit, "2026-12-21T08:30:00+09:00", false).await;
         assert!(
-            r.note.contains("12/21 の 1 通は、出たか分かりません"),
+            r.note.contains("12/21 朝の 1 通は、出たか分かりません"),
             "{r:?}"
         );
 
@@ -996,6 +1108,43 @@ mod tests {
             r.since.is_some() && r.note.contains("記録を読めず"),
             "{r:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn 夕方の1通は朝とは別に1日1回で_出ていなければ見張りに出す() {
+        assert!((EVENING_TIME.check)(&json!("")).is_ok());
+        assert!((EVENING_TIME.check)(&json!("16:00")).is_ok());
+        assert!((EVENING_TIME.check)(&json!("09:00")).is_err());
+
+        let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+        let cal = cs_assigned::calendar(&[]);
+        let plan = [(Slot::Morning, 8 * 60), (Slot::Evening, 16 * 60)];
+        put(&audit, "2026-12-14", SendOutcome::Done("x".into())).await;
+        let mut w = Watch::default();
+        // 朝の分が出ていても、夕方の分は別に見る
+        for (now, want) in [
+            ("2026-12-14T15:00:00+09:00", None),
+            ("2026-12-14T16:10:00+09:00", Some("まだ送っていません")),
+            (
+                "2026-12-14T18:10:00+09:00",
+                Some("12/14 夕方の 1 通は出ていません"),
+            ),
+            (
+                "2026-12-15T07:30:00+09:00",
+                Some("12/14 夕方の 1 通は出ていません"),
+            ),
+        ] {
+            let r = w.check(&audit, at(now), &plan, &cal, &[]).await;
+            match want {
+                None => assert!(r.note.is_empty(), "{now} {r:?}"),
+                Some(x) => assert!(r.note.contains(x), "{now} {r:?}"),
+            }
+        }
+        put(&audit, "2026-12-14:evening", SendOutcome::Done("x".into())).await;
+        let r = Watch::default()
+            .check(&audit, at("2026-12-15T07:30:00+09:00"), &plan, &cal, &[])
+            .await;
+        assert!(r.since.is_none() && r.note.is_empty(), "{r:?}");
     }
 
     #[test]
