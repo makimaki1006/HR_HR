@@ -750,7 +750,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 
 | 変数 | デフォルト | 用途 | 未設定時影響 |
 |------|----------|------|-------------|
-| `SCHEDULED_DEPLOY_HOOK_URL` | - | Render の deploy hook の URL (秘密)。入れると 12:30 と 19:00 に、出す物があれば 1 回呼ぶ。入れるときは Render の Auto-Deploy を Off にする。手順は `docs/scheduled_deploy.md` | 何もしない |
+| `SCHEDULED_DEPLOY_HOOK_URL` | - | Render の deploy hook の URL (秘密)。入れると 12:30 と 19:00 に、CI の通った新しい版があれば 1 回呼ぶ。監査 DB (`AUDIT_TURSO_URL`) が要る (動いた版を残し、戻した版を出し直さないため)。入れるときは Render の Auto-Deploy を Off にする。手順は `docs/scheduled_deploy.md` | 何もしない |
 
 ### 土台の止まりの見張り (`src/flow/watch.rs`・`heartbeat.rs`)
 
