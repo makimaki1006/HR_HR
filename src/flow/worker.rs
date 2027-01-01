@@ -157,6 +157,8 @@ const PROMISES_MAX_TRIES: u32 = 3;
 const PROMISES_RETRY_AFTER: chrono::Duration = chrono::Duration::minutes(15);
 /// 起動してから取り直すまで待つ時間
 const PROMISES_BOOT_WAIT: Duration = Duration::from_secs(5 * 60);
+/// 議事の約束を、これより長く組み立て直せていなければ、いつの分かを添える (仮)
+const PROMISES_STALE: Duration = Duration::from_secs(2 * 60 * 60);
 /// 電話の要約を読めない間、前の電話の約束を残す日数 (古い宿題の決まりと同じ)
 const PHONE_KEEP_DAYS: i64 = 14;
 
@@ -174,6 +176,9 @@ struct Promises {
     problem: Option<String>,
     /// 組み立てを裏で走らせている (周回は待たない。同時に 1 本だけ)
     building: bool,
+    /// 最後に組み立てた、または記録が変わっていないと確かめた時刻。
+    /// これが古いのに前の一覧を出し続けているときは、いつの分かを添える
+    checked_at: Option<Instant>,
     /// 組み立ての最中に取り直した結果。終わったら、これでもう 1 回組み立てる
     pending_phone: Option<PhoneRead>,
 }
@@ -572,27 +577,27 @@ impl FlowState {
         tokio::spawn(async move {
             let mut phone = phone;
             loop {
-                let since = flow.promises.lock().ok().and_then(|p| p.stamp.clone());
-                let started = Instant::now();
-                let r = external::read(phone, since).await;
-                let today = chrono::Utc::now().with_timezone(&jst()).date_naive();
-                match &r {
-                    Ok(Some(read)) => tracing::info!(
-                        promises = read.list.len(),
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        "流れの見張り役: 議事の約束を組み立てました"
-                    ),
-                    Ok(None) => {}
-                    Err(why) => tracing::warn!(
-                        why = why.as_str(),
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        "流れの見張り役: 議事の約束を組み立てられませんでした"
-                    ),
-                }
-                flow.set_promises(r, today);
-                let Ok(mut p) = flow.promises.lock() else {
-                    return;
+                // 組み立ては別のタスクで走らせて、終わり方を見る。どこで落ちても (panic でも)
+                // 「走っている最中」の印を戻し、次の周回で走り直す
+                let one = {
+                    let flow = flow.clone();
+                    tokio::spawn(async move { flow.build_promises_once(phone).await })
                 };
+                let ended = one.await;
+                let mut p = flow
+                    .promises
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Err(e) = ended {
+                    tracing::error!(
+                        panicked = e.is_panic(),
+                        "流れの見張り役: 議事の約束の組み立てが途中で止まりました (次の周回でやり直します)"
+                    );
+                    p.problem = Some("組み立てが途中で止まりました。次の周回でやり直します".into());
+                    p.pending_phone = None;
+                    p.building = false;
+                    return;
+                }
                 match p.pending_phone.take() {
                     Some(next) => phone = next,
                     None => {
@@ -602,6 +607,29 @@ impl FlowState {
                 }
             }
         });
+    }
+
+    /// 組み立てを 1 回する (手元の記録を集め、組み立て、結果を入れる)
+    async fn build_promises_once(&self, phone: PhoneRead) {
+        let _task = crate::mem_watch::task("flow.promises.build");
+        let since = self.promises.lock().ok().and_then(|p| p.stamp.clone());
+        let started = Instant::now();
+        let r = external::read(phone, since).await;
+        let today = chrono::Utc::now().with_timezone(&jst()).date_naive();
+        match &r {
+            Ok(Some(read)) => tracing::info!(
+                promises = read.list.len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "流れの見張り役: 議事の約束を組み立てました"
+            ),
+            Ok(None) => {}
+            Err(why) => tracing::warn!(
+                why = why.as_str(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "流れの見張り役: 議事の約束を組み立てられませんでした"
+            ),
+        }
+        self.set_promises(r, today);
     }
 
     /// 引き直した結果を入れる。失敗したら前の一覧を残し、理由を出す。
@@ -614,9 +642,13 @@ impl FlowState {
         let Ok(mut p) = self.promises.lock() else {
             return;
         };
+        let now = Instant::now();
         match r {
             // 手元の記録が変わっていない
-            Ok(None) => p.problem = None,
+            Ok(None) => {
+                p.problem = None;
+                p.checked_at = Some(now);
+            }
             Ok(Some(r)) => {
                 let same = |a: &Option<crate::handlers::job_copy_live::PromiseStamp>| {
                     a.as_ref().and_then(|s| s.summary)
@@ -640,6 +672,7 @@ impl FlowState {
                 p.list = list;
                 p.stamp = r.stamp;
                 p.read_at = Some(Instant::now());
+                p.checked_at = Some(now);
                 p.problem = None;
             }
             Err(why) => p.problem = Some(why),
@@ -2300,13 +2333,28 @@ impl FlowState {
             } else {
                 "まだ出せていません"
             };
-            if let Some(why) = &p.problem {
-                problems.push(format!("「{}」: {why}（{old}）", external::LABEL));
-            } else if p.building && p.read_at.is_none() {
+            if p.building && p.read_at.is_none() {
                 // 一度も組み立て終わっていない間だけ出す (組み立て直しの最中は、前に読めた分で足りる)
                 problems.push(format!(
                     "「{}」: 案件の記録を組み立てています（{old}）",
                     external::LABEL
+                ));
+            } else if let Some(why) = &p.problem {
+                problems.push(format!("「{}」: {why}（{old}）", external::LABEL));
+            }
+            // 前の一覧を出しているのに、長く確かめ直せていない (組み立てが止まっているかもしれない)
+            // (経過は周回の時計でなく、実際にたった時間で見る)
+            if let Some(ago) = p
+                .checked_at
+                .map(|at| at.elapsed())
+                .filter(|ago| p.read_at.is_some() && *ago > PROMISES_STALE)
+            {
+                let at = chrono::Utc::now().with_timezone(&jst())
+                    - chrono::Duration::from_std(ago).unwrap_or_default();
+                problems.push(format!(
+                    "「{}」: {} 時点の分です（そのあと組み立て直せていません）",
+                    external::LABEL,
+                    at.format("%m/%d %H:%M")
                 ));
             }
             if p.phone_unread {
