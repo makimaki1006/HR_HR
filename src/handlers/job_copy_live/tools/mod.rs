@@ -80,7 +80,9 @@ pub(super) fn has_tool_columns(index: &Index) -> bool {
         all += 1;
         with += usize::from(perf.year.is_some());
     }
-    all == 0 || with * 10 >= all
+    // 開始日・終了日の代わりの日付も、足す前の控えには無い。
+    let dated = index.records.iter().filter(|r| r.spare_dates.is_some());
+    (all == 0 || with * 10 >= all) && dated.count() * 10 >= index.records.len()
 }
 
 /// 道具が答えを出せない理由。画面にそのまま出せる文を持つ。

@@ -3,12 +3,14 @@
 //! - [`zero_live`]: 運用中なのに掲載中の求人が 0 件の案件 (J22b)
 //! - [`quiet_week`]: 掲載中の求人があるのに 7 日応募が無い案件 (J22c、D104)
 //!
-//! 材料は手元の控え (求人の索引と、次にやることの取引・応募の集計) だけで、HubSpot を新しく読まない。
+//! 材料は手元の控え (求人の索引と、次にやることの取引・応募の集計)。HubSpot を新しく読むのは、7 日応募なしの手がかり
+//! ([`Works::read_clues`]) だけで、リクロジの応募が最後に入った日と、応募数の項目の変更履歴をプロセス内に覚える。
 //! 決まりは下書き (`flow/drafts/no_live_listing`・`quiet_week`) とそろえる。確かめられない案件は出さず、
 //! 件数だけを返す (「0 件」と「分からない」を取り違えない)。応募者の名前は読まない。
 use super::*;
 use chrono::{DateTime, Utc};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 /// 応募の集計・求人の索引がこれより古ければ、何も言わない (仮)
 const TOO_OLD: chrono::Duration = chrono::Duration::hours(24);
@@ -17,10 +19,27 @@ const OLD: chrono::Duration = chrono::Duration::hours(3);
 /// 求人の索引がこれより古ければ、いつの分かを添える。索引は 6 時間ごとに作り直す作りなので、
 /// 応募の集計と同じ 3 時間で見ると、何も止まっていなくても毎回後半の 3 時間に注意が出る (仮)
 const INDEX_OLD: chrono::Duration = chrono::Duration::hours(7);
-/// 媒体の一覧で見た日がこれを超えて前なら、取り込みが止まっているとみなす (「掲載の動き」と同じ)
-const SOURCE_STOP_DAYS: i64 = 3;
 /// 掲載が終わった日からこの日数がたつまで出さない (終了が後で取り消されることがある。48 時間)
 const CONFIRM_DAYS: i64 = 2;
+/// HubSpot の求人の段階に、入った日時が残り始めた日。終了した求人に日時が無ければ、この日までに終わっている
+const STAGE_DATES_FROM: NaiveDate = match NaiveDate::from_ymd_opt(2026, 11, 20) {
+    Some(d) => d,
+    None => unreachable!(),
+};
+/// 取り込みが止まっているか (案件管理の「掲載の動き」と同じ。便りの下書きもこれを使う)
+pub(crate) use super::listing_status::stop_days;
+/// リクロジの応募が最後に HubSpot に入った日から、この日数を過ぎたら取り込みが止まっているとみなす (調整役の決定)。
+/// リクロジは求人の一覧の取り込みが無いので、応募が入っているかで見る
+const RECLOGI_DAYS: i64 = 7;
+/// 応募が無いことを確かめられない求人か。`last` は媒体の一覧で最後に見た日。リクロジは、応募が最後に入った日
+pub(crate) fn unconfirmed(media: &str, last: Option<NaiveDate>, today: NaiveDate) -> bool {
+    match media {
+        "reclogi" => last.is_none_or(|d| (today - d).num_days() > RECLOGI_DAYS),
+        _ => listing_status::import_stopped(media, last, today),
+    }
+}
+/// 応募があるかもしれない案件の、行の題に添える文の頭 (便りの下書きもこれで見分ける)
+pub(crate) const MAYBE_MISSING: &str = "HubSpot に入っていない応募があるかもしれません";
 /// 応募が無いとみなす日数 (回の日を含む)
 const QUIET_DAYS: i64 = 7;
 
@@ -38,11 +57,42 @@ pub(crate) struct FeedDeal {
 /// 求人 1 件
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct One {
+    id: String,
+    media: &'static str,
     state: State,
     started: Option<NaiveDate>,
     ended: Option<NaiveDate>,
-    /// 媒体の一覧で最後に見た日
+    /// 媒体の一覧で最後に見た日 (リクロジは、どれかの求人に応募が最後に入った日。[`Works::read_clues`] で入れる)
     seen: Option<NaiveDate>,
+    /// 始めた日・終わった日が空の求人の、HubSpot に入った日 (掲載中は、掲載中になった日のほうが後ならその日)
+    created: Option<NaiveDate>,
+    /// 終わった日が空の求人の、状態が終了に変わった日
+    ended_since: Option<NaiveDate>,
+}
+/// 求人の掲載が終わった日
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    On(NaiveDate),
+    /// この日までに終わっている
+    By(NaiveDate),
+    Unknown,
+}
+impl One {
+    /// 掲載を始めた日。空なら HubSpot に入った日
+    fn since(&self) -> Option<NaiveDate> {
+        self.started.or(self.created)
+    }
+    /// 終わった日。空なら状態が終了に変わった日。HubSpot に入ったときから終了だった求人は、変わった日が無いので
+    /// 「その日まで」とする
+    fn end(&self) -> End {
+        match (self.ended, self.created, self.ended_since) {
+            (Some(d), ..) => End::On(d),
+            (_, None, _) => End::Unknown,
+            (_, Some(created), Some(d)) if d > created => End::On(d),
+            (_, Some(created), Some(_)) => End::By(created),
+            (_, Some(created), None) => End::By(created.max(STAGE_DATES_FROM)),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -62,6 +112,12 @@ struct Work {
     listings: Vec<One>,
     /// 応募の集計 (無ければ数えられない)
     apps: Option<Apps>,
+    /// 応募が来たことを顧客に知らせたメールの日 (手元に読めている分)
+    told: BTreeSet<NaiveDate>,
+    /// 取引の応募数の項目 (人が入れる) と、HubSpot の契約の始まりからの応募の数。項目のほうが多いときだけ
+    short: Option<(usize, usize)>,
+    /// 見る 7 日の間に、応募数の項目が増えた (`short` のある案件だけ確かめる)
+    item_up: bool,
 }
 #[derive(Clone, Debug, Default)]
 struct Apps {
@@ -85,6 +141,24 @@ impl Work {
             .as_ref()
             .is_some_and(|a| a.listings != self.listings.len())
     }
+    /// HubSpot に入っていない応募があるかもしれない手がかり (`from` 以降の知らせのメール・その間に増えた応募数の項目)。
+    /// 本当に無いかは決められないので、行は外さず題に添える。数が違うだけの案件は、便りの下書きの注意にだけ出す
+    fn maybe_missing(&self, from: NaiveDate) -> Option<String> {
+        let told: Vec<String> = (self.told.range(from..))
+            .map(|d| d.format("%m/%d").to_string())
+            .collect();
+        let mut why = Vec::new();
+        if !told.is_empty() {
+            why.push(format!("応募の知らせのメールが {}", told.join("・")));
+        }
+        if let Some((item, hubspot)) = self.short.filter(|_| self.item_up) {
+            why.push(format!(
+                "応募数の項目が {} から増えて {item} 件・HubSpot {hubspot} 件",
+                from.format("%m/%d")
+            ));
+        }
+        (!why.is_empty()).then(|| format!("{MAYBE_MISSING}: {}", why.join("、")))
+    }
 }
 
 /// 全部の案件と、応募の集計・求人の索引の時刻
@@ -94,6 +168,8 @@ pub(crate) struct Works {
     facts_at: DateTime<Utc>,
     /// 求人の索引を作った時刻 (読めなければ None)
     index_at: Option<DateTime<Utc>>,
+    /// 7 日応募なしの注意に添える文
+    pub(crate) clue_notes: Vec<String>,
 }
 
 /// 見つかった案件と、確かめられなかった案件の数
@@ -102,6 +178,8 @@ pub(crate) struct Found {
     /// (案件, 始まりの日)
     pub(crate) deals: Vec<(FeedDeal, NaiveDate)>,
     pub(crate) unknown: usize,
+    /// 案件の番号 → 行の題に添える文
+    pub(crate) hints: BTreeMap<String, String>,
 }
 
 /// 手元の控えを読む。まだ無い・古すぎるときは、人に見せる理由
@@ -131,7 +209,10 @@ pub(crate) async fn works(service: &JobReadService) -> Result<Works, String> {
     let day = |v: &Option<String>| v.as_deref().and_then(cs::date10);
     let mut by_deal: BTreeMap<&str, Vec<One>> = BTreeMap::new();
     for l in &index.records {
+        let spare = l.spare_dates.as_ref();
         let one = One {
+            id: l.id.clone(),
+            media: l.media,
             state: match l.publication_status.as_deref() {
                 Some("掲載中") => State::Live,
                 Some("掲載終了") => State::Ended,
@@ -142,11 +223,14 @@ pub(crate) async fn works(service: &JobReadService) -> Result<Works, String> {
             ended: day(&l.listing_ended_on),
             seen: listing_status::day(l.last_csv_detected_at.as_deref())
                 .and_then(|d| cs::date10(&d)),
+            created: spare.and_then(|s| day(&s.created_on)),
+            ended_since: spare.and_then(|s| day(&s.ended_since)),
         };
         for id in &l.deal_ids {
             by_deal.entry(id).or_default().push(one.clone());
         }
     }
+    let mut told = service.report_mails.report_days();
     let list = snapshot
         .deals
         .iter()
@@ -160,6 +244,12 @@ pub(crate) async fn works(service: &JobReadService) -> Result<Works, String> {
                 .and_then(cs::date10)
                 .is_some_and(|end| end < today);
             Work {
+                told: told.remove(id).unwrap_or_default(),
+                short: (snapshot.facts.get(id)).and_then(|f| {
+                    let from = d.record.value("contract_start_date").and_then(cs::date10);
+                    short_of(d.record.value("oubo")?, from, &f.days, f.unknown_dates)
+                }),
+                item_up: false,
                 operating: !owner_todo::ENDED_STAGES.contains(&deal.stage.as_str())
                     && !cs::is_excluded_deal(&deal.name, &deal.stage)
                     && !over,
@@ -181,6 +271,7 @@ pub(crate) async fn works(service: &JobReadService) -> Result<Works, String> {
         list,
         facts_at,
         index_at,
+        clue_notes: Vec::new(),
     })
 }
 
@@ -203,6 +294,111 @@ pub(crate) async fn next_mtg(
         .filter_map(|(id, day)| Some((feed_deal(&id, snapshot.deals.get(&id)?), day)))
         .collect();
     Ok((deals, gaps))
+}
+
+/// 応募数の項目 (`item`) が、HubSpot の契約の始まり (`from`) からの応募の数 (応募日の無い応募も入れる) より多いときの、両方の数
+pub(crate) fn short_of(
+    item: &str,
+    from: Option<NaiveDate>,
+    days: &[NaiveDate],
+    undated: usize,
+) -> Option<(usize, usize)> {
+    let item = item.trim().parse::<f64>().ok()?;
+    let hubspot = undated
+        + (days.iter())
+            .filter(|d| from.is_none_or(|from| **d >= from))
+            .count();
+    (item.is_finite() && item > hubspot as f64).then_some((item as usize, hubspot))
+}
+
+/// リクロジの応募が最後に HubSpot に入った日 (1 件も無ければ None)。1 時間覚える
+pub(crate) async fn reclogi_last(
+    hs: &crate::hubspot::HubSpotClient,
+) -> Result<Option<NaiveDate>, crate::hubspot::HubSpotError> {
+    static HELD: Mutex<Option<(Instant, Option<NaiveDate>)>> = Mutex::new(None);
+    let held = HELD.lock().ok().and_then(|h| *h);
+    if let Some((_, day)) = held.filter(|(at, _)| at.elapsed() < RECLOGI_TTL) {
+        return Ok(day);
+    }
+    let got = hs
+        .search(
+            "0-421",
+            json!({
+                "filterGroups": [{"filters": [
+                    {"propertyName": "oubobaitaimei", "operator": "EQ", "value": "リクロジメディア"}
+                ]}],
+                "sorts": [{"propertyName": "hs_createdate", "direction": "DESCENDING"}],
+                "properties": ["hs_createdate"],
+                "limit": 1,
+            }),
+        )
+        .await?;
+    let day = listing_status::day(got["results"][0]["properties"]["hs_createdate"].as_str())
+        .and_then(|d| cs::date10(&d));
+    if let Ok(mut h) = HELD.lock() {
+        *h = Some((Instant::now(), day));
+    }
+    Ok(day)
+}
+const RECLOGI_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// 応募数の項目の変更履歴 (`propertiesWithHistory` の並び) で、`from` の 0 時より前の値より今の値が大きいか
+fn went_up(history: &Value, from: NaiveDate) -> bool {
+    let mut all: Vec<(DateTime<chrono::FixedOffset>, f64)> = (history.as_array().into_iter())
+        .flatten()
+        .filter_map(|e| {
+            let at = DateTime::parse_from_rfc3339(e["timestamp"].as_str()?).ok()?;
+            let n = e["value"].as_str().unwrap_or("").trim().parse();
+            Some((
+                at.with_timezone(&crate::flow::detect::jst()),
+                n.unwrap_or(0.0),
+            ))
+        })
+        .collect();
+    all.sort_by_key(|e| std::cmp::Reverse(e.0));
+    let before = all
+        .iter()
+        .find(|e| e.0.date_naive() < from)
+        .map_or(0.0, |e| e.1);
+    all.first().is_some_and(|e| e.1 > before)
+}
+
+/// `ids` の取引のうち、`from` から応募数の項目が増えたもの。同じ日は読み直さない
+async fn items_up(
+    hs: &crate::hubspot::HubSpotClient,
+    ids: Vec<String>,
+    from: NaiveDate,
+    today: NaiveDate,
+) -> Result<BTreeSet<String>, crate::hubspot::HubSpotError> {
+    type Held = ((NaiveDate, NaiveDate), BTreeMap<String, bool>);
+    static HELD: Mutex<Option<Held>> = Mutex::new(None);
+    let key = (today, from);
+    let mut known = (HELD.lock().ok())
+        .and_then(|h| h.clone())
+        .filter(|(k, _)| *k == key)
+        .map_or_else(BTreeMap::new, |(_, m)| m);
+    let unread: Vec<String> = (ids.iter())
+        .filter(|id| !known.contains_key(*id))
+        .cloned()
+        .collect();
+    if !unread.is_empty() {
+        let rows = hs
+            .batch_read_with_history("deals", &unread, &["oubo"], &["oubo"])
+            .await?;
+        known.extend(unread.into_iter().map(|id| (id, false)));
+        for r in &rows {
+            if let Some(id) = r["id"].as_str() {
+                let up = went_up(&r["propertiesWithHistory"]["oubo"], from);
+                known.insert(id.to_string(), up);
+            }
+        }
+        if let Ok(mut h) = HELD.lock() {
+            *h = Some((key, known.clone()));
+        }
+    }
+    Ok((ids.into_iter())
+        .filter(|id| known.get(id) == Some(&true))
+        .collect())
 }
 
 fn feed_deal(id: &str, d: &owner_todo::WorkDeal) -> FeedDeal {
@@ -239,12 +435,56 @@ impl Works {
     pub(crate) fn zero_live(&self, today: NaiveDate) -> Found {
         zero_live(&self.list, today)
     }
+    /// 7 日応募なしの手がかりを HubSpot から読む (背景の優先度)。読めなければ、リクロジの求人は確かめられないままにし、
+    /// 応募数の項目は「増えた」と言わない
+    pub(crate) async fn read_clues(
+        &mut self,
+        service: &JobReadService,
+        on: NaiveDate,
+        today: NaiveDate,
+    ) {
+        let hs = service.hubspot().background();
+        let reclogi = |w: &Work| w.live().any(|l| l.media == "reclogi");
+        if self.list.iter().any(reclogi) {
+            let last = reclogi_last(&hs).await;
+            self.reclogi_seen(last.as_ref().ok().copied().flatten());
+            self.clue_notes.extend(match last {
+                Err(_) => Some("リクロジの応募が最後に入った日を読めませんでした".to_string()),
+                Ok(last) => reclogi_note(last, today),
+            });
+        }
+        let found: BTreeSet<String> = (self.quiet_week(on, today).deals.into_iter())
+            .map(|(d, _)| d.id)
+            .collect();
+        let ids: Vec<String> = (self.list.iter())
+            .filter(|w| w.short.is_some() && found.contains(&w.deal.id))
+            .map(|w| w.deal.id.clone())
+            .collect();
+        match items_up(&hs, ids, quiet_from(on), today).await {
+            Ok(up) => {
+                for w in &mut self.list {
+                    w.item_up = up.contains(&w.deal.id);
+                }
+            }
+            Err(_) => self.clue_notes.push(
+                "応募数の項目の変更履歴を読めなかったので、HubSpot に入っていない応募の手がかりは一部だけです"
+                    .into(),
+            ),
+        }
+    }
+    fn reclogi_seen(&mut self, last: Option<NaiveDate>) {
+        for l in self.list.iter_mut().flat_map(|w| &mut w.listings) {
+            if l.media == "reclogi" {
+                l.seen = last;
+            }
+        }
+    }
     pub(crate) fn quiet_week(&self, on: NaiveDate, today: NaiveDate) -> Found {
         quiet_week(&self.list, on, today)
     }
     /// 会社ごとの、運用中の案件のコンサル担当 (1 人に決まる会社だけ)
     pub(crate) fn consultant_by_company(&self) -> BTreeMap<String, String> {
-        let mut by: BTreeMap<&str, std::collections::BTreeSet<&str>> = BTreeMap::new();
+        let mut by: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for w in self.list.iter().filter(|w| w.operating) {
             if let Some(c) = &w.company {
                 by.entry(c).or_default().insert(&w.deal.consultant);
@@ -260,6 +500,21 @@ impl Works {
             })
             .collect()
     }
+}
+
+/// リクロジの応募の取り込みが止まっているとみなしたときの注意
+fn reclogi_note(last: Option<NaiveDate>, today: NaiveDate) -> Option<String> {
+    unconfirmed("reclogi", last, today).then(|| {
+        let when = last.map_or("まだ 1 件も".into(), |d| {
+            d.format("%m/%d を最後に").to_string()
+        });
+        format!("リクロジの応募は {when} HubSpot に入っていません。取り込みが止まっていないか確かめてください（リクロジの求人がある案件は「確かめられない」に数えています）")
+    })
+}
+
+/// 回の日 `on` で見る 7 日の、最初の日
+fn quiet_from(on: NaiveDate) -> NaiveDate {
+    on - chrono::Duration::days(QUIET_DAYS - 1)
 }
 
 /// 同じ会社の、ほかの契約 (会社が分からなければ None)
@@ -311,9 +566,21 @@ fn zero_live(works: &[Work], today: NaiveDate) -> Found {
         {
             continue;
         }
-        let last = (ended.iter().all(|l| l.ended.is_some()))
-            .then(|| ended.iter().filter_map(|l| l.ended).max())
-            .flatten();
+        let ends: Vec<End> = ended.iter().map(|l| l.end()).collect();
+        let last = (ends.iter())
+            .filter_map(|e| match e {
+                End::On(d) => Some(*d),
+                _ => None,
+            })
+            .max()
+            // 終わった日の分からない求人が、それより後に終わったかもしれなければ決めない
+            .filter(|last| {
+                ends.iter().all(|e| match e {
+                    End::On(_) => true,
+                    End::By(d) => d <= last,
+                    End::Unknown => false,
+                })
+            });
         let unsure = w.apps.is_none()
             || w.unreadable()
             || w.hidden()
@@ -332,14 +599,9 @@ fn zero_live(works: &[Work], today: NaiveDate) -> Found {
 
 /// 回の日 `on` までの 7 日 (と、その後今日まで) に応募が無い案件。始まりは `on`
 fn quiet_week(works: &[Work], on: NaiveDate, today: NaiveDate) -> Found {
-    let from = on - chrono::Duration::days(QUIET_DAYS - 1);
+    let from = quiet_from(on);
     let recent = |w: &Work| (w.apps.as_ref()).is_some_and(|a| a.days.iter().any(|d| *d >= from));
-    let unseen = |w: &Work| {
-        w.live().any(|l| {
-            l.seen
-                .is_none_or(|d| (today - d).num_days() > SOURCE_STOP_DAYS)
-        })
-    };
+    let unseen = |l: &One| unconfirmed(l.media, l.seen, today);
     let by_company = companies(works);
     let mut out = Found::default();
     for w in works.iter().filter(|w| w.operating) {
@@ -352,30 +614,42 @@ fn quiet_week(works: &[Work], on: NaiveDate, today: NaiveDate) -> Found {
             continue;
         }
         // 載せて 7 日たった求人がまだ無い。始めた日が分からない求人があれば、たったかを確かめられない
-        if live > 0 && !w.live().any(|l| l.started.is_some_and(|d| d <= from)) {
-            if w.live().any(|l| l.started.is_none()) {
+        if live > 0 && !w.live().any(|l| l.since().is_some_and(|d| d <= from)) {
+            if w.live().any(|l| l.since().is_none()) {
                 out.unknown += 1;
             }
             continue;
         }
         let counted = |w: &Work| w.apps.as_ref().is_some_and(|a| a.undated == 0);
+        // 応募を数え切れている契約 (この案件・同じ会社のほかの契約) に付いている求人
+        let in_counted: BTreeSet<&str> = (std::iter::once(w))
+            .chain(others.iter().flatten().copied())
+            .filter(|x| counted(x))
+            .flat_map(|x| x.listings.iter().map(|l| l.id.as_str()))
+            .collect();
+        let own: BTreeSet<&str> = w.listings.iter().map(|l| l.id.as_str()).collect();
         let unsure = live == 0
             || !counted(w)
             || w.unreadable()
             || w.hidden()
-            || unseen(w)
+            || w.live().any(unseen)
             || others.is_none_or(|o| {
                 o.iter().any(|o| {
                     o.unreadable()
                         || o.hidden()
-                        || unseen(o)
-                        // 掲載中の求人がある・集計のある契約は、応募を数え切れていること
-                        || ((o.live().next().is_some() || o.apps.is_some()) && !counted(o))
+                        || o.live().any(|l| !own.contains(l.id.as_str()) && unseen(l))
+                        // 集計のある契約は、応募を数え切れていること。集計の無い契約 (終わって日がたった契約など) は、
+                        // 掲載中の求人が全部、数え切れている契約にも付いていればよい (応募はもう見てある)
+                        || (o.apps.is_some() && !counted(o))
+                        || o.live().any(|l| !in_counted.contains(l.id.as_str()))
                 })
             });
         if unsure {
             out.unknown += 1;
         } else {
+            if let Some(hint) = w.maybe_missing(from) {
+                out.hints.insert(w.deal.id.clone(), hint);
+            }
             out.deals.push((w.deal.clone(), on));
         }
     }

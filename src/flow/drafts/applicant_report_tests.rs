@@ -6,6 +6,7 @@ use super::*;
 use crate::flow::detect::{detect, DetectCtx, OwnerInfo};
 use crate::flow::rules::{resolve, FlowConfig};
 use crate::flow::tests::{at, pipelines};
+use std::collections::BTreeSet;
 
 fn day(s: &str) -> NaiveDate {
     s.parse().unwrap()
@@ -19,9 +20,12 @@ fn deal(missing: &[(&str, &str)]) -> UnreportedDeal {
         stage: "1".into(),
         consultant: "201".into(),
         owner: "101".into(),
-        missing: missing
-            .iter()
-            .map(|(i, d)| (i.to_string(), day(d)))
+        missing: (missing.iter())
+            .map(|(i, d)| MissingApp {
+                id: i.to_string(),
+                day: day(d),
+                entered: day(d),
+            })
             .collect(),
         sheet_url: Some("https://docs.google.com/spreadsheets/d/x/edit".into()),
         ..Default::default()
@@ -29,6 +33,16 @@ fn deal(missing: &[(&str, &str)]) -> UnreportedDeal {
 }
 
 fn tasks(now: &str, d: &UnreportedDeal) -> Vec<FlowTask> {
+    tasks_with(now, d, &BTreeSet::new(), None)
+}
+
+/// `marks` は「済み」にした行の番号
+fn tasks_with(
+    now: &str,
+    d: &UnreportedDeal,
+    marks: &BTreeSet<String>,
+    go_live: Option<&str>,
+) -> Vec<FlowTask> {
     let cfg = FlowConfig::default_rules();
     let (rules, _) = resolve(&cfg, &pipelines());
     let rule = rules.iter().find(|r| r.rule.id == "J21b").unwrap();
@@ -53,12 +67,22 @@ fn tasks(now: &str, d: &UnreportedDeal) -> Vec<FlowTask> {
         owners: &owners,
         fallback_email: "",
         portal_id: "1234",
-        done: &Default::default(),
+        done: &marks.iter().cloned().collect(),
         marked: &Default::default(),
         default_lookback_days: 90,
-        go_live: None,
+        go_live: go_live.map(day),
     };
-    detect(rule, &[record(d).unwrap()], &ctx).tasks
+    let today = ctx.now.date_naive();
+    // 本番と同じ番号の作り方で、印を引く
+    let done = |day: NaiveDate| {
+        marks.contains(&format!(
+            "{RULE}:{}:{}",
+            d.deal_id,
+            midnight(day).timestamp()
+        ))
+    };
+    let r = record(d, today, today, &cal, done);
+    detect(rule, &Vec::from_iter(r), &ctx).tasks
 }
 
 #[test]
@@ -72,7 +96,82 @@ fn 応募の日から1営業日でコンサル担当のやることになる() {
     assert_eq!(t.due_on, "2026-12-21");
     assert_eq!(t.title, "架空の取引（報告の記録が見つからない応募 2 件）");
     assert_eq!(t.app_url.as_deref(), Some("/app/job-copy?deal=11"));
-    assert!(t.has_draft && !t.can_mark_done);
+    assert!(t.has_draft && t.can_mark_done);
+}
+
+#[test]
+fn 前から残っているものかは一番新しい応募で決める() {
+    // 12/29〜1/3 は休み。12/25 の応募は 12/28、12/26 以降の応募は 1/4 に出す
+    let (now, g) = ("2026-12-28T10:00:00+09:00", Some("2027-01-04"));
+    let one = |d: &UnreportedDeal| tasks_with(now, d, &BTreeSet::new(), g).remove(0);
+    let old = one(&deal(&[("1", "2026-12-24"), ("2", "2026-12-25")]));
+    let mixed = one(&deal(&[("1", "2026-12-24"), ("2", "2026-12-26")]));
+    let carried = |t: &FlowTask| crate::flow::worker::is_carried(t, g.map(day));
+    assert!(carried(&old) && !carried(&mixed));
+    assert_eq!(
+        (mixed.due_on.as_str(), mixed.overdue_days),
+        ("2027-01-04", 0)
+    );
+}
+
+#[test]
+fn 済みの後は新しい応募が来たときだけまた出る() {
+    let all = [
+        ("1", "2026-12-14"),
+        ("2", "2026-12-15"),
+        ("3", "2026-12-17"),
+    ];
+    let mut marks = BTreeSet::new();
+    let t = tasks_with("2026-12-16T10:00:00+09:00", &deal(&all[..2]), &marks, None).remove(0);
+    marks.insert(t.key.clone());
+    let show = |now: &str, d: &UnreportedDeal| tasks_with(now, d, &marks, None);
+    // 同じ応募・古い応募が外れただけ・新しい方の記録が見つかっただけでは、出ない
+    for left in [&all[..2], &all[1..2], &all[..1]] {
+        assert!(
+            show("2026-12-17T10:00:00+09:00", &deal(left)).is_empty(),
+            "{left:?}"
+        );
+    }
+    // 新しい応募は、出す日 (1 営業日後) になったら、その応募だけで出る
+    assert!(show("2026-12-17T10:00:00+09:00", &deal(&all)).is_empty());
+    let again = show("2026-12-18T10:00:00+09:00", &deal(&all)).remove(0);
+    assert_ne!(again.key, t.key);
+    assert_eq!(
+        again.title,
+        "架空の取引（報告の記録が見つからない応募 1 件）"
+    );
+    assert_eq!(again.due_on, "2026-12-18");
+    // 応募の日は前でも、済みの後に HubSpot に入った応募は、入った日の翌日に出る
+    let mut late = deal(&[("1", "2026-12-14"), ("4", "2026-12-15")]);
+    late.missing[1].entered = day("2026-12-17");
+    assert!(show("2026-12-17T18:00:00+09:00", &late).is_empty());
+    assert_eq!(show("2026-12-18T10:00:00+09:00", &late).len(), 1);
+}
+
+/// 遅れて入った応募の行を済みにしても、同じ日に後から入った応募は消えない
+#[test]
+fn 済みにした日に入った応募も必ずまた出る() {
+    let mut d = deal(&[("1", "2026-12-15"), ("2", "2026-12-14")]);
+    d.missing[1].entered = day("2026-12-16"); // 取り込みが遅れた
+    let morning = tasks("2026-12-16T09:00:00+09:00", &d).remove(0);
+    let marks = BTreeSet::from([morning.key]);
+    // 午後に普通の応募が入る。翌日、遅れた応募と一緒に出る
+    let late = MissingApp {
+        id: "3".into(),
+        day: day("2026-12-16"),
+        entered: day("2026-12-16"),
+    };
+    d.missing.push(late);
+    assert!(tasks_with("2026-12-16T17:00:00+09:00", &d, &marks, None).is_empty());
+    let next = tasks_with("2026-12-17T09:00:00+09:00", &d, &marks, None).remove(0);
+    assert!(next.title.contains("2 件"), "{}", next.title);
+
+    // 集計が前の日の分なら、その日の続きが入っていないかもしれないので、その日は番号に使わない
+    let cal = BusinessCalendar::default();
+    let (a, today) = (deal(&[("1", "2026-12-15")]), day("2026-12-16"));
+    let none = |_: NaiveDate| false;
+    assert!(pending(&a.missing, day("2026-12-15"), today, &cal, none).is_none());
+    assert!(pending(&a.missing, today, today, &cal, none).is_some());
 }
 
 #[test]

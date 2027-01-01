@@ -294,6 +294,18 @@ impl Cache {
         }
         Ok(())
     }
+    /// 取引ごとの、応募が来たことの知らせ（`Kind::Report`）を送った日。手元に読めている分だけで、読み直しは始めない。
+    pub(super) fn report_days(&self) -> HashMap<String, BTreeSet<NaiveDate>> {
+        let mut out: HashMap<String, BTreeSet<NaiveDate>> = HashMap::new();
+        for m in self.lock().store.mails.values() {
+            if m.content.kind == Kind::Report {
+                for d in &m.deals {
+                    out.entry(d.clone()).or_default().insert(m.at.date_naive());
+                }
+            }
+        }
+        out
+    }
     /// テスト用: 読み終えた状態にする（いま読んだことにする）。
     #[cfg(test)]
     pub(super) fn set_for_test(&self, mut store: Store) {

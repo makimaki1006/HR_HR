@@ -39,6 +39,9 @@ struct PrivateListing {
     perf: Option<home::PerfDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     current_deal: Option<String>,
+    /// 足す前の控えには無い (None)
+    #[serde(default)]
+    spare_dates: Option<SpareDates>,
 }
 #[derive(Serialize, Deserialize)]
 struct PrivateDeal {
@@ -95,6 +98,7 @@ fn to_json(index: &Index) -> Result<Vec<u8>, ()> {
                 body_summary: r.body_summary.clone(),
                 perf: r.perf.clone(),
                 current_deal: r.current_deal.clone(),
+                spare_dates: r.spare_dates.clone(),
             })
             .collect(),
         deals: index
@@ -162,6 +166,7 @@ fn decode(
         row.body_summary = private.body_summary;
         row.perf = private.perf;
         row.current_deal = private.current_deal;
+        row.spare_dates = private.spare_dates;
     }
     for (deal, private) in saved.index.deals.iter_mut().zip(saved.deals) {
         deal.assignment = private.assignment;

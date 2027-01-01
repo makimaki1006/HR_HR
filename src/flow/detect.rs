@@ -292,7 +292,7 @@ pub fn parse_hubspot_time(s: &str) -> Option<DateTime<FixedOffset>> {
         .map(|d| d.with_timezone(&jst()))
 }
 
-fn midnight(d: NaiveDate) -> DateTime<FixedOffset> {
+pub(super) fn midnight(d: NaiveDate) -> DateTime<FixedOffset> {
     jst()
         .from_local_datetime(&d.and_hms_opt(0, 0, 0).expect("0 時"))
         .single()
@@ -1309,6 +1309,10 @@ fn record_title(rule: &ResolvedRule, r: &FlowRecord) -> String {
     }
 }
 
+/// 行の番号に始まりの代わりに使う日を、計算する側が記録に入れる所 (HubSpot の項目ではない)。
+/// 始まりが動いても「済み」を保ち、新しい分が来たときだけ別の行にする (応募の報告。D210)
+pub const KEY_DAY: &str = "flow_key_day";
+
 /// もう一度出した行の題に添える文 (D191)
 pub const REDO_NOTE: &str = "前に済みにしたが、まだ動いていない";
 
@@ -1394,7 +1398,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         }
         // 「この日付から n 日たつまで出さない」決まり (D139) は、その日を始まりにする。
         // 期限と「前から残っているもの」の判定も、元の始まりとその日の遅い方から決める (key は元の始まりのまま)
-        let key_start = start;
+        let key_start = day_of(r, KEY_DAY).map_or(start, midnight);
         let start = match held_until(rule, r, ctx.cal) {
             Some(h) if h > start_day => midnight(h),
             _ => start,

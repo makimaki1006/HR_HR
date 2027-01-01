@@ -21,6 +21,7 @@ fn row(id: &str, status: &str, since: &str) -> Listing {
             entered_at: since.into(),
         },
         seen: Some(today()),
+        media: "airwork",
     }
 }
 fn apps(days: &[&str], undated: usize) -> Applications {
@@ -35,6 +36,8 @@ fn customer() -> Customer {
         to: vec!["hr@example.com".into()],
         to_truncated: false,
         owner_name: Some("担当一".into()),
+        item: None,
+        contract_start: None,
     }
 }
 fn letter(listings: &[Listing], a: &Applications) -> FlowDraft {
@@ -51,6 +54,7 @@ fn letter_with(
     assemble(
         &task(),
         listings,
+        a,
         &with_others(state, others, other_apps, today()),
         &customer(),
         (SUBJECT.default)().as_str().unwrap(),
@@ -92,16 +96,24 @@ fn 七日応募が無いときだけ便りを作る() {
     // 7 日の最初の日の応募も数える
     no_text(&letter(&live, &apps(&["2026-12-12"], 0)), "応募が 1 件");
     no_text(&letter(&live, &apps(&[], 1)), "応募日の分からない");
-    // 取り込みが止まっているかもしれないときは「0 件」と言わない (3 日前までは出す)
-    for (seen, ok) in [
-        (Some("2026-12-15"), true),
-        (Some("2026-12-14"), false),
-        (None, false),
+    // 取り込みが止まっているかもしれないときは「0 件」と言わない (3 日前まで、HRハッカーは 7 日前までは出す)
+    for (media, seen, ok) in [
+        ("airwork", Some("2026-12-15"), true),
+        ("airwork", Some("2026-12-14"), false),
+        ("airwork", None, false),
+        ("hrh", Some("2026-12-11"), true),
+        ("hrh", Some("2026-12-10"), false),
+        ("hrh", None, false),
+        // リクロジは、応募が最後に入った日
+        ("reclogi", Some("2026-12-11"), true),
+        ("reclogi", Some("2026-12-10"), false),
+        ("reclogi", None, false),
     ] {
         let mut rows = live.clone();
         rows[0].seen = seen.map(day);
+        rows[0].media = media;
         let d = letter(&rows, &apps(&[], 0));
-        assert_eq!(d.mail.is_some(), ok, "{seen:?}");
+        assert_eq!(d.mail.is_some(), ok, "{media} {seen:?}");
         if !ok {
             no_text(&d, "取り込みを確かめられません");
         }

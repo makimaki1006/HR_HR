@@ -67,6 +67,7 @@ pub(super) fn listing(
         body_summary: None,
         indexed_application_count: None,
         current_deal: None,
+        spare_dates: Some(SpareDates::default()),
         perf: perf.and_then(PerfDigest::from_json),
     }
 }

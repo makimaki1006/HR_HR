@@ -43,6 +43,23 @@ pub(super) struct Cached {
 }
 pub(super) type Cache = Arc<tokio::sync::Mutex<Option<Cached>>>;
 
+/// 媒体の一覧で最後に見た日がこれを超えて前なら、その媒体の取り込みは止まっているとみなす日数。
+/// 掲載の動き（listing_moves）・7 日応募なし（tools::flow_feed）・その便りの下書きが、同じ値を使う。
+///
+/// HRハッカーは、毎日取り込んでいても、変わった求人が 1 件も無い回は日付を進めない（休みの間は何日も続く）ので長くする。
+/// リクロジは一覧の取り込みが無いので None（見た日では決めない）。
+pub(crate) fn stop_days(media: &str) -> Option<i64> {
+    match media {
+        "hrh" => Some(7),
+        "reclogi" => None,
+        _ => Some(3),
+    }
+}
+/// 取り込みが止まっているか（見た日が無いときも、止まっているとみなす）。
+pub(crate) fn import_stopped(media: &str, last: Option<NaiveDate>, today: NaiveDate) -> bool {
+    stop_days(media).is_some_and(|days| last.is_none_or(|d| (today - d).num_days() > days))
+}
+
 fn jst() -> FixedOffset {
     FixedOffset::east_opt(9 * 3600).expect("valid offset")
 }

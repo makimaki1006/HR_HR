@@ -31,10 +31,10 @@ struct ApplicantReportRow {
     /// 報告の記録が無い応募の数。報告が要るかを担当が決める応募（`screened`）は入れない。
     #[ts(type = "number")]
     unreported: usize,
-    /// 記録が無い応募（応募の番号と日）。画面には返さない（流れの見張り役が使う）。
+    /// 記録が無い応募。画面には返さない（流れの見張り役が使う）。
     #[serde(skip)]
     #[ts(skip)]
-    missing: Vec<(String, NaiveDate)>,
+    missing: Vec<MissingApp>,
     /// 記録が無い応募のうち、最も古い応募の日。
     unreported_since: Option<String>,
     /// その応募の日から今日までの日数。
@@ -306,17 +306,20 @@ fn build(
             let count = |e: Evidence| results.iter().filter(|x| **x == e).count();
             // 古いメールしか無い間は、記録が無いと言い切らない。
             let current = mail.is_some_and(|(_, current)| current);
-            let missing: Vec<(String, NaiveDate)> = results
+            let missing: Vec<MissingApp> = results
                 .iter()
                 .zip(
                     g.apps
                         .iter()
                         .zip(&people)
-                        .filter(|(_, who)| who.is_some())
-                        .map(|(app, _)| app),
+                        .filter_map(|(app, who)| Some((app, (*who)?))),
                 )
                 .filter(|(e, _)| **e == Evidence::None)
-                .map(|(_, (day, app))| (app.clone(), *day))
+                .map(|(_, ((day, app), who))| MissingApp {
+                    id: app.clone(),
+                    day: *day,
+                    entered: (who.created).map_or(*day, |at| at.date_naive().max(*day)),
+                })
                 .collect();
             let unread = match mail {
                 None => 0,
@@ -377,11 +380,8 @@ fn build(
             // 知らせのメールか、記録ありの根拠にしたメールのうち、新しいほう。
             let last = last_report(&found).max(basis.keys().next_back().copied());
             // 並べ替え用: 記録が無い応募の、待たせている日数の合計。
-            let waited: i64 = waiting
-                .iter()
-                .map(|(_, d)| (today - *d).num_days() + 1)
-                .sum();
-            let since = waiting.iter().map(|(_, d)| *d).min();
+            let waited: i64 = waiting.iter().map(|a| (today - a.day).num_days() + 1).sum();
+            let since = waiting.iter().map(|a| a.day).min();
             let sheet_url = g.sheet.as_ref().and_then(|(_, url)| web_url(url));
             let row = ApplicantReportRow {
                 deal_name: deal.record.value("dealname").map(str::to_owned),
@@ -443,6 +443,15 @@ fn build(
     (rows.into_iter().map(|(_, row)| row).collect(), ended)
 }
 
+/// 報告の記録が見つからない応募。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MissingApp {
+    pub id: String,
+    /// 応募の日。
+    pub day: NaiveDate,
+    /// HubSpot に入った日（応募の日より前にはしない）。媒体からの取り込みは、応募の日より遅れることがある。
+    pub entered: NaiveDate,
+}
 /// 報告の記録が見つからない応募がある案件（流れの見張り役に渡す。応募者の名前・メールの件名は入れない）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct UnreportedDeal {
@@ -453,8 +462,8 @@ pub(crate) struct UnreportedDeal {
     /// コンサル担当・取引の担当（HubSpot の担当者の番号）。
     pub consultant: String,
     pub owner: String,
-    /// 記録が見つからない応募（番号と応募の日。古い順）。
-    pub missing: Vec<(String, NaiveDate)>,
+    /// 記録が見つからない応募（応募の日の古い順）。
+    pub missing: Vec<MissingApp>,
     /// 知らせのメールはあるが、この応募のことか決めきれない応募の数。
     pub uncertain: usize,
     /// ペルソナ外など、報告が要るかを担当が決める応募の数。
@@ -491,7 +500,7 @@ fn unreported_deals(
             let deal = snapshot.deals.get(&r.deal_id)?;
             let get = |k: &str| deal.record.value(k).unwrap_or("").to_owned();
             let mut missing = r.missing;
-            missing.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+            missing.sort_by(|a, b| (a.day, &a.id).cmp(&(b.day, &b.id)));
             Some(UnreportedDeal {
                 deal_name: r.deal_name.unwrap_or_default(),
                 pipeline: get("pipeline"),
@@ -853,9 +862,14 @@ mod tests {
         assert_eq!(
             got[0].missing,
             [
-                ("a".to_owned(), day("2026-12-20")),
-                ("b".to_owned(), day("2026-12-21"))
+                ("a", "2026-12-20", "2026-12-20"),
+                ("b", "2026-12-21", "2026-12-21")
             ]
+            .map(|(id, d, entered)| MissingApp {
+                id: id.into(),
+                day: day(d),
+                entered: day(entered),
+            })
         );
         assert_eq!(got[0].sheet_url.as_deref(), Some(SHEET));
         assert!(!format!("{got:?}").contains("架空 一郎"));
@@ -891,7 +905,7 @@ mod tests {
             .unwrap();
         // 画面の 7 日より前の応募でも、求めた日からなら出る
         assert_eq!(r.deals.len(), 1);
-        assert_eq!(r.deals[0].missing[0].0, "a");
+        assert_eq!(r.deals[0].missing[0].id, "a");
         // 4 時間前の集計なので、いつの分かが付く
         assert!(r.old_facts.is_some());
         // 求めた日より前の応募は出ない
