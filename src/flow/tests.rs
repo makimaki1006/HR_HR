@@ -2532,6 +2532,11 @@ fn j08c_止まっている商談を担当ごとに予定が過ぎた次の日か
         Some(Some(1))
     );
     assert_eq!(count(monday, passed.clone()), Some(Some(1)));
+    // 次の日付から 90 日を過ぎても消えない (D235)
+    let mut long = deal("8", "2026-07-01", recent);
+    long.props
+        .insert(entered("52035889"), "2026-06-01T01:00:00Z".into());
+    assert_eq!(count(monday, long), Some(Some(1)));
     // 予定が先にある
     assert_eq!(count(monday, deal("2", "2026-12-25", recent)), None);
     // 今のステージに入る前の古い予定は、予定とみなさない。動いてから 14 日は待つ
