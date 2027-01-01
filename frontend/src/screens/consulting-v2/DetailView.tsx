@@ -7,6 +7,7 @@ import type { Route } from './route';
 import type { DetailEvent, DetailResponse, GoalsResponse } from './types';
 import { useApi } from './useApi';
 import { useEffect } from 'react';
+import { hiddenPromises } from '../../shared/hiddenPromises';
 
 const RECENT_MONTHS = 3;
 const GOAL_PROPS = {
@@ -117,7 +118,9 @@ function EventItem({ e }: { e: DetailEvent }) {
             {e.link_reason ? `（${e.link_reason}）` : ''}。
           </p>
         ) : null}
-        {e.extracted === true ? (
+        {e.text_hidden === true ? (
+          <p className="cv2-via">{hiddenPromises(e.hidden_promises)}{e.risk ? `（リスク判定 ${e.risk}）` : ''}</p>
+        ) : e.extracted === true ? (
           <>
             <Pairs rows={[['約束', e.todo], ['顧客の懸念', e.concern]]} />
             <details className="cv2-more">
@@ -168,7 +171,9 @@ function EventItem({ e }: { e: DetailEvent }) {
       </>
     );
     const s = e.summary;
-    body = s?.summary ? (
+    body = s?.text_hidden === true ? (
+      <p className="cv2-via">{hiddenPromises(s.hidden_promises)}</p>
+    ) : s?.summary ? (
       <dl className="cv2-pairs">
         <div><dt>AI 要約（誤りを含むことがあります）</dt><dd><LongText text={s.summary} /></dd></div>
         <div><dt>次にやること</dt><dd><LongText text={s.next_action} /></dd></div>
@@ -399,6 +404,8 @@ function Body({ d, go }: { d: DetailResponse; go: (r: Partial<Route>) => void })
               出典: {sm.kind === 'call' ? `直近の電話（${sm.date}）の AI 要約。誤りを含むことがあります。` : `直近の録画 MTG（${sm.date}）から抽出した項目。`}
             </p>
           </>
+        ) : d.meta.promise_access === 'limited' && (d.meta.hidden_promises ?? 0) > 0 ? (
+          <p className="cv2-via">{hiddenPromises(d.meta.hidden_promises)}</p>
         ) : (
           <NoData label="次の対応・顧客の懸念" />
         )}

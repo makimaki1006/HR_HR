@@ -1,4 +1,5 @@
 import { apiGet } from '../../api/client';
+import { hiddenPromises } from '../../shared/hiddenPromises';
 
 /** 案件の詳細（コンサルKPIの「案件の詳細」と同じ元）から読む、顧客とのやり取り 1 件。 */
 export interface DealInteraction {
@@ -34,7 +35,7 @@ export interface DealInteractionData {
   elsewhereKnown: boolean;
 }
 
-interface RawEvent { kind?: string; call_id?: string | null; mail_id?: string | null; recording_id?: string | null; date?: string; time?: string | null; subject?: string | null; subject_hidden?: boolean; todo?: string | null; concern?: string | null; positive?: string | null; next?: string | null; risk?: string | null; risk_reason?: string | null; extracted?: boolean; direction?: string | null; period?: string | null; duration_sec?: number | null; same_day_recording?: boolean; summary?: { summary?: string | null; next_action?: string | null; concern?: string | null; transcript?: string | null; transcript_note?: string | null } | null; elsewhere?: boolean; attach?: { in_span?: boolean } }
+interface RawEvent { kind?: string; call_id?: string | null; mail_id?: string | null; recording_id?: string | null; date?: string; time?: string | null; subject?: string | null; subject_hidden?: boolean; todo?: string | null; concern?: string | null; positive?: string | null; next?: string | null; risk?: string | null; risk_reason?: string | null; extracted?: boolean; text_hidden?: boolean; hidden_promises?: number; direction?: string | null; period?: string | null; duration_sec?: number | null; same_day_recording?: boolean; summary?: { summary?: string | null; next_action?: string | null; concern?: string | null; transcript?: string | null; transcript_note?: string | null; text_hidden?: boolean; hidden_promises?: number } | null; elsewhere?: boolean; attach?: { in_span?: boolean } }
 interface RawDetail { meta?: { found?: boolean; elsewhere?: string }; deal?: { start?: string; expiration?: string }; events?: RawEvent[] }
 
 /** 案件の詳細はサーバー側で最大45秒待つことがあるので、画面の打ち切りはそれより長くする。 */
@@ -61,6 +62,7 @@ export function interactionsFromDetail(detail: RawDetail | undefined): DealInter
     if (event.kind === 'call') {
       const length = callLength(event.duration_sec);
       const s = event.summary;
+      if (s?.text_hidden === true) return [{ ...base, kind: 'call', text: length, details: [{ label: 'AI 要約', text: hiddenPromises(s.hidden_promises) }], ai: false, transcript: null, line: length }];
       const details = pairs([['AI 要約', s?.summary], ['次にやること', s?.next_action], ['顧客の懸念', s?.concern]]);
       const head = firstLine(s?.summary);
       const transcript = details.length === 0 && s?.transcript?.trim() ? s.transcript.trim() : null;
@@ -79,6 +81,7 @@ export function interactionsFromDetail(detail: RawDetail | undefined): DealInter
     if (event.kind === 'mtg') {
       const subject = event.subject?.trim() ?? '';
       if (event.extracted !== true) return [{ ...base, kind: 'mtg', text: subject ? `${subject}（約束などはまだ抽出していません）` : '約束などはまだ抽出していません', details: [], ai: false, transcript: null, line: subject !== '' ? subject : '録画あり' }];
+      if (event.text_hidden === true) return [{ ...base, kind: 'mtg', text: subject, details: pairs([['約束', hiddenPromises(event.hidden_promises)], ['リスク', event.risk]]), ai: false, transcript: null, line: subject !== '' ? subject : '録画あり' }];
       const details = pairs([['約束', event.todo], ['顧客の懸念', event.concern], ['前向きな点', event.positive], ['リスク', event.risk ? `${event.risk}${event.risk_reason ? `（${event.risk_reason}）` : ''}` : null], ['次回予定', event.next]]);
       return [{ ...base, kind: 'mtg', text: subject, details, ai: true, transcript: null, line: [subject, event.todo ? `約束：${firstLine(event.todo, 40)}` : ''].filter(Boolean).join('・') }];
     }
