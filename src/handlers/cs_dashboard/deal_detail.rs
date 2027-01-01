@@ -53,7 +53,7 @@ use super::{
     call_date_jst, consultant_of, customers_of, date10, deals_all_of, deals_of, flag_true, opt_num,
     Deal, Sheets, CONTACT_SEC,
 };
-use crate::handlers::call_quality::sheets::SheetData;
+use crate::handlers::call_quality::sheets::{Cols, SheetData};
 
 /// 探す欄で返す件数の上限。
 pub const SEARCH_LIMIT: usize = 50;
@@ -154,7 +154,7 @@ fn attach_json(
 }
 
 /// 要約の索引。`call_id` → `(取引ID, 行)` の並び（シートの順）。
-fn summary_index(sh: &SheetData) -> HashMap<&str, Vec<(&str, usize)>> {
+fn summary_index<'a>(sh: &'a Cols<'a>) -> HashMap<&'a str, Vec<(&'a str, usize)>> {
     let mut out: HashMap<&str, Vec<(&str, usize)>> = HashMap::new();
     for (i, r) in sh.rows.iter().enumerate() {
         let cid = sh.get(r, "call_id").trim();
@@ -168,7 +168,7 @@ fn summary_index(sh: &SheetData) -> HashMap<&str, Vec<(&str, usize)>> {
     out
 }
 
-fn summary_json(sh: &SheetData, row: usize) -> Value {
+fn summary_json(sh: &Cols, row: usize) -> Value {
     let r = &sh.rows[row];
     let g = |c: &str| sh.get(r, c);
     json!({
@@ -373,7 +373,7 @@ pub fn build_deal_detail(
     let mut events: Vec<(NaiveDate, String, u8, String, Value)> = Vec::new();
 
     // ---- MTG（録画・事実）----
-    let mtg = &sheets.mtg;
+    let mtg = sheets.mtg.cols();
     let mut n_mtg = 0usize;
     let mut n_mtg_extracted = 0usize;
     let (mut n_mtg_moved_in, mut n_mtg_outside, mut n_mtg_link_not_high) = (0usize, 0usize, 0usize);
@@ -434,11 +434,18 @@ pub fn build_deal_detail(
     }
 
     // ---- Zoomの開催記録。録画がある日は録画を優先する ----
-    let zoom = &sheets.zoom_mtg;
+    let zoom = sheets.zoom_mtg.cols();
+    let zoom_has_period = zoom.header.iter().any(|h| h == "period");
     let mut zoom_days = HashSet::new();
     let mut n_zoom = 0usize;
     let (mut n_zoom_moved_in, mut n_zoom_outside) = (0usize, 0usize);
-    let mut zoom_order: Vec<usize> = (0..zoom.rows.len()).collect();
+    // この取引と同じ拠点の取引の行だけを並べる (ほかの行は `pick` が必ず外すので、先に外しても結果は同じ)
+    let mut zoom_order: Vec<usize> = (0..zoom.rows.len())
+        .filter(|&i| {
+            let did = zoom.get(&zoom.rows[i], "deal_id").trim();
+            did == id || same_site.contains(did)
+        })
+        .collect();
     zoom_order.sort_by_key(|&i| {
         let did = zoom.get(&zoom.rows[i], "deal_id").trim();
         (did != id, is_opt(did), i)
@@ -451,7 +458,8 @@ pub fn build_deal_detail(
         let Some(day) = date10(zoom.get(r, "date")) else {
             continue;
         };
-        let in_contract = super::zoom_in_contract(zoom, r);
+        // `zoom_in_contract` と同じ決まり (見出しの有無は行ごとに探さない)
+        let in_contract = !zoom_has_period || zoom.get(r, "period").trim() == "契約期間内";
         let attach = if in_contract {
             let Some(attach) = pick(zoom.get(r, "deal_id").trim(), day) else {
                 continue;
@@ -479,13 +487,19 @@ pub fn build_deal_detail(
     }
 
     // ---- メール履歴。件名と送受信の記録だけ。接触には数えない ----
-    let history = &sheets.mail_history;
+    let history = sheets.mail_history.cols();
     let mut n_email = 0usize;
     let mut email_kinds: std::collections::BTreeMap<&str, usize> =
         std::collections::BTreeMap::new();
     let (mut n_email_moved_in, mut n_email_outside) = (0usize, 0usize);
     // 直接付いた行、本体契約、オプション契約の順で採用する。
-    let mut email_order: Vec<usize> = (0..history.rows.len()).collect();
+    // この取引と同じ拠点の取引の行だけを並べる (ほかの行は `pick` が必ず外すので、先に外しても結果は同じ)
+    let mut email_order: Vec<usize> = (0..history.rows.len())
+        .filter(|&i| {
+            let did = history.get(&history.rows[i], "deal_id").trim();
+            did == id || same_site.contains(did)
+        })
+        .collect();
     email_order.sort_by_key(|&i| {
         let did = history.get(&history.rows[i], "deal_id").trim();
         (did != id, is_opt(did), i)
@@ -532,7 +546,7 @@ pub fn build_deal_detail(
     //    前の契約の MTG がこの契約の出来事に見え、前の契約の詳細には出なかった）。
     //    同じ拠点の別の取引に付いた行も、この契約の期間の日なら並べる。
     //    同じ日の行が複数の取引に付いているときは1回だけ（この取引の行を優先、次に本体契約）。
-    let mail = &sheets.mail_mtg;
+    let mail = sheets.mail_mtg.cols();
     let (mut n_mail, mut n_mail_moved_in, mut n_mail_outside) = (0usize, 0usize, 0usize);
     let mut mail_other: HashMap<String, usize> = HashMap::new();
     let mut mail_order: Vec<usize> = Vec::new();
@@ -589,8 +603,9 @@ pub fn build_deal_detail(
     }
 
     // ---- 電話（事実）と要約 ----
-    let call = &sheets.call;
-    let sidx = summary.map(summary_index).unwrap_or_default();
+    let call = sheets.call.cols();
+    let summary_cols = summary.map(SheetData::cols);
+    let sidx = summary_cols.as_ref().map(summary_index).unwrap_or_default();
     // 🔴 この取引に直接付いた行を先に見る（同じ通話が付け直しでも来るときは直接の行を採る）
     let mut order: Vec<usize> = Vec::new();
     let mut later: Vec<(bool, usize)> = Vec::new();
@@ -633,7 +648,7 @@ pub fn build_deal_detail(
                 .or_else(|| v.first())
                 .map(|&(_, row)| row)
         });
-        let sj = match (summary, sm) {
+        let sj = match (&summary_cols, sm) {
             (Some(sh), Some(row)) => summary_json(sh, row),
             _ => Value::Null,
         };
@@ -673,7 +688,7 @@ pub fn build_deal_detail(
     }
 
     // ---- 担当の交代。この取引の行だけ ----
-    let hv = &sheets.handover;
+    let hv = sheets.handover.cols();
     let mut n_ho = 0usize;
     for (i, r) in hv.rows.iter().enumerate() {
         if hv.get(r, "deal_id").trim() != id {
