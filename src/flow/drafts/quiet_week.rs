@@ -65,15 +65,12 @@ impl Drafter for QuietWeek {
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
             cs_facts::check_deal(task)?;
-            let mut listings = cs_facts::listings(ctx, &task.object_id).await?;
-            cs_facts::fill_reclogi(ctx, &mut listings).await?;
+            let listings = cs_facts::listings(ctx, &task.object_id).await?;
             let apps = cs_facts::applications(ctx, &listings).await?;
             let today = ctx.now.date_naive();
             let mut state = judge(&listings, &apps, today);
             if matches!(state, State::Quiet(_)) {
-                let mut others =
-                    cs_facts::sibling_listings(ctx, &task.object_id, &listings).await?;
-                cs_facts::fill_reclogi(ctx, &mut others).await?;
+                let others = cs_facts::sibling_listings(ctx, &task.object_id, &listings).await?;
                 let apps = cs_facts::applications(ctx, &others).await?;
                 state = with_others(state, &others, &apps, today);
             }
@@ -182,7 +179,7 @@ fn judge(listings: &[Listing], apps: &Applications, today: NaiveDate) -> State {
     let unseen = cs_facts::unseen(listings.iter(), today);
     if unseen > 0 {
         return no(format!(
-            "媒体からの取り込みを確かめられません（掲載中の求人のうち {unseen} 件は、媒体の一覧で最後に見た日が無いか、{} 日（HRハッカーは {} 日）より前です。リクロジは、応募が HubSpot に最後に入った日から 7 日を過ぎています）。応募が 0 件かどうか分からないので、便りの文は作っていません。",
+            "媒体からの取り込みを確かめられません（掲載中の求人のうち {unseen} 件は、媒体の一覧で最後に見た日が無いか、{} 日（HRハッカーは {} 日）より前です）。応募が 0 件かどうか分からないので、便りの文は作っていません。",
             stop_days("airwork").unwrap_or_default(),
             stop_days("hrh").unwrap_or_default(),
         ));

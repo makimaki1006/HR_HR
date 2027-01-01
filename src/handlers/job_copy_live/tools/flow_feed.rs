@@ -4,7 +4,7 @@
 //! - [`quiet_week`]: 掲載中の求人があるのに 7 日応募が無い案件 (J22c、D104)
 //!
 //! 材料は手元の控え (求人の索引と、次にやることの取引・応募の集計)。HubSpot を新しく読むのは、7 日応募なしの手がかり
-//! ([`Works::read_clues`]) だけで、リクロジの応募が最後に入った日と、応募数の項目の変更履歴をプロセス内に覚える。
+//! ([`Works::read_clues`]) だけで、応募数の項目の変更履歴をプロセス内に覚える。
 //! 決まりは下書き (`flow/drafts/no_live_listing`・`quiet_week`) とそろえる。確かめられない案件は出さず、
 //! 件数だけを返す (「0 件」と「分からない」を取り違えない)。応募者の名前は読まない。
 use super::*;
@@ -26,18 +26,9 @@ const STAGE_DATES_FROM: NaiveDate = match NaiveDate::from_ymd_opt(2026, 11, 20) 
     Some(d) => d,
     None => unreachable!(),
 };
-/// 取り込みが止まっているか (案件管理の「掲載の動き」と同じ。便りの下書きもこれを使う)
-pub(crate) use super::listing_status::stop_days;
-/// リクロジの応募が最後に HubSpot に入った日から、この日数を過ぎたら取り込みが止まっているとみなす (調整役の決定)。
-/// リクロジは求人の一覧の取り込みが無いので、応募が入っているかで見る
-const RECLOGI_DAYS: i64 = 7;
-/// 応募が無いことを確かめられない求人か。`last` は媒体の一覧で最後に見た日。リクロジは、応募が最後に入った日
-pub(crate) fn unconfirmed(media: &str, last: Option<NaiveDate>, today: NaiveDate) -> bool {
-    match media {
-        "reclogi" => last.is_none_or(|d| (today - d).num_days() > RECLOGI_DAYS),
-        _ => listing_status::import_stopped(media, last, today),
-    }
-}
+/// 取り込みが止まっているか (案件管理の「掲載の動き」と同じ。便りの下書きもこれを使う)。リクロジは一覧の取り込みが
+/// 無いので、止まっているとはみなさず、応募が無ければそのまま「応募なし」とする
+pub(crate) use super::listing_status::{import_stopped, stop_days};
 /// 応募があるかもしれない案件の、行の題に添える文の頭 (便りの下書きもこれで見分ける)
 pub(crate) const MAYBE_MISSING: &str = "HubSpot に入っていない応募があるかもしれません";
 /// 応募が無いとみなす日数 (回の日を含む)
@@ -62,7 +53,7 @@ struct One {
     state: State,
     started: Option<NaiveDate>,
     ended: Option<NaiveDate>,
-    /// 媒体の一覧で最後に見た日 (リクロジは、どれかの求人に応募が最後に入った日。[`Works::read_clues`] で入れる)
+    /// 媒体の一覧で最後に見た日 (リクロジは一覧の取り込みが無いので、いつも空)
     seen: Option<NaiveDate>,
     /// 始めた日・終わった日が空の求人の、HubSpot に入った日 (掲載中は、掲載中になった日のほうが後ならその日)
     created: Option<NaiveDate>,
@@ -311,37 +302,6 @@ pub(crate) fn short_of(
     (item.is_finite() && item > hubspot as f64).then_some((item as usize, hubspot))
 }
 
-/// リクロジの応募が最後に HubSpot に入った日 (1 件も無ければ None)。1 時間覚える
-pub(crate) async fn reclogi_last(
-    hs: &crate::hubspot::HubSpotClient,
-) -> Result<Option<NaiveDate>, crate::hubspot::HubSpotError> {
-    static HELD: Mutex<Option<(Instant, Option<NaiveDate>)>> = Mutex::new(None);
-    let held = HELD.lock().ok().and_then(|h| *h);
-    if let Some((_, day)) = held.filter(|(at, _)| at.elapsed() < RECLOGI_TTL) {
-        return Ok(day);
-    }
-    let got = hs
-        .search(
-            "0-421",
-            json!({
-                "filterGroups": [{"filters": [
-                    {"propertyName": "oubobaitaimei", "operator": "EQ", "value": "リクロジメディア"}
-                ]}],
-                "sorts": [{"propertyName": "hs_createdate", "direction": "DESCENDING"}],
-                "properties": ["hs_createdate"],
-                "limit": 1,
-            }),
-        )
-        .await?;
-    let day = listing_status::day(got["results"][0]["properties"]["hs_createdate"].as_str())
-        .and_then(|d| cs::date10(&d));
-    if let Ok(mut h) = HELD.lock() {
-        *h = Some((Instant::now(), day));
-    }
-    Ok(day)
-}
-const RECLOGI_TTL: Duration = Duration::from_secs(60 * 60);
-
 /// 応募数の項目の変更履歴 (`propertiesWithHistory` の並び) で、`from` の 0 時より前の値より今の値が大きいか
 fn went_up(history: &Value, from: NaiveDate) -> bool {
     let mut all: Vec<(DateTime<chrono::FixedOffset>, f64)> = (history.as_array().into_iter())
@@ -435,8 +395,8 @@ impl Works {
     pub(crate) fn zero_live(&self, today: NaiveDate) -> Found {
         zero_live(&self.list, today)
     }
-    /// 7 日応募なしの手がかりを HubSpot から読む (背景の優先度)。読めなければ、リクロジの求人は確かめられないままにし、
-    /// 応募数の項目は「増えた」と言わない
+    /// 7 日応募なしの手がかりを HubSpot から読む (背景の優先度)。読めなければ、応募数の項目は
+    /// 「増えた」と言わない
     pub(crate) async fn read_clues(
         &mut self,
         service: &JobReadService,
@@ -444,15 +404,6 @@ impl Works {
         today: NaiveDate,
     ) {
         let hs = service.hubspot().background();
-        let reclogi = |w: &Work| w.live().any(|l| l.media == "reclogi");
-        if self.list.iter().any(reclogi) {
-            let last = reclogi_last(&hs).await;
-            self.reclogi_seen(last.as_ref().ok().copied().flatten());
-            self.clue_notes.extend(match last {
-                Err(_) => Some("リクロジの応募が最後に入った日を読めませんでした".to_string()),
-                Ok(last) => reclogi_note(last, today),
-            });
-        }
         let found: BTreeSet<String> = (self.quiet_week(on, today).deals.into_iter())
             .map(|(d, _)| d.id)
             .collect();
@@ -470,13 +421,6 @@ impl Works {
                 "応募数の項目の変更履歴を読めなかったので、HubSpot に入っていない応募の手がかりは一部だけです"
                     .into(),
             ),
-        }
-    }
-    fn reclogi_seen(&mut self, last: Option<NaiveDate>) {
-        for l in self.list.iter_mut().flat_map(|w| &mut w.listings) {
-            if l.media == "reclogi" {
-                l.seen = last;
-            }
         }
     }
     pub(crate) fn quiet_week(&self, on: NaiveDate, today: NaiveDate) -> Found {
@@ -500,16 +444,6 @@ impl Works {
             })
             .collect()
     }
-}
-
-/// リクロジの応募の取り込みが止まっているとみなしたときの注意
-fn reclogi_note(last: Option<NaiveDate>, today: NaiveDate) -> Option<String> {
-    unconfirmed("reclogi", last, today).then(|| {
-        let when = last.map_or("まだ 1 件も".into(), |d| {
-            d.format("%m/%d を最後に").to_string()
-        });
-        format!("リクロジの応募は {when} HubSpot に入っていません。取り込みが止まっていないか確かめてください（リクロジの求人がある案件は「確かめられない」に数えています）")
-    })
 }
 
 /// 回の日 `on` で見る 7 日の、最初の日
@@ -601,7 +535,7 @@ fn zero_live(works: &[Work], today: NaiveDate) -> Found {
 fn quiet_week(works: &[Work], on: NaiveDate, today: NaiveDate) -> Found {
     let from = quiet_from(on);
     let recent = |w: &Work| (w.apps.as_ref()).is_some_and(|a| a.days.iter().any(|d| *d >= from));
-    let unseen = |l: &One| unconfirmed(l.media, l.seen, today);
+    let unseen = |l: &One| import_stopped(l.media, l.seen, today);
     let by_company = companies(works);
     let mut out = Found::default();
     for w in works.iter().filter(|w| w.operating) {
