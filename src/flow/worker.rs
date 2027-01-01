@@ -193,14 +193,48 @@ pub(crate) fn source_days_note(
 /// 電話の要約を読めない間、前の電話の約束を残す日数 (古い宿題の決まりと同じ)
 const PHONE_KEEP_DAYS: i64 = 14;
 
+/// 電話の要約を読みに行って失敗している
+pub(crate) const PHONE_UNREAD: &str = "電話の約束を読めていません";
+/// 電話の要約をまだ読みに行っていない (起動の直後など)
+pub(crate) const PHONE_NOT_YET: &str = "電話の約束をまだ読んでいません";
+/// 電話の要約は読めたが、要約の入った電話が 1 件も無い
+pub(crate) const PHONE_EMPTY: &str =
+    "電話の要約は読めましたが、中身の入ったものが 1 件もありません";
+
+/// 電話の要約 (電話の約束の元) の今の様子
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PhoneState {
+    /// 読めている。まだ一度も組み立てていないときもこれ
+    #[default]
+    Ok,
+    /// 読めたが、要約の入った電話が無い
+    Empty,
+    /// まだ読みに行っていない
+    NotYet,
+    /// 読みに行って失敗した (電話の約束は前に読めた分)
+    Failed,
+}
+
+impl PhoneState {
+    fn note(self) -> Option<String> {
+        match self {
+            Self::Ok => None,
+            Self::Empty => Some(format!("{PHONE_EMPTY}（電話の約束は出ません）")),
+            Self::NotYet => Some(format!("{PHONE_NOT_YET}（次の見直しで読みます）")),
+            Self::Failed => Some(format!(
+                "{PHONE_UNREAD}（前に読めた分があれば、それを出しています）"
+            )),
+        }
+    }
+}
+
 /// 議事の約束 (HubSpot の Search ではなく、案件管理とコンサルKPI の手元の記録から)
 #[derive(Default)]
 struct Promises {
     list: Vec<ExternalPromise>,
     read_at: Option<Instant>,
     stamp: Option<crate::handlers::job_copy_live::PromiseStamp>,
-    /// 電話の要約を読めていない (電話の約束は前に読めた分)
-    phone_unread: bool,
+    phone: PhoneState,
     /// 最後に取り直しを始めた時刻・その日に始めた回数・全部読めたか
     refresh: Option<(DateTime<FixedOffset>, u32, bool)>,
     /// 直近の引き直しが失敗した理由 (人に見せる文。前に読めた一覧はそのまま使う)
@@ -816,6 +850,15 @@ impl FlowState {
                 self.promises_refreshed();
             }
             tracing::info!(all, "流れの見張り役: 議事の約束の元を取り直しました");
+        } else if uptime >= PROMISES_BOOT_WAIT {
+            // 取り直しは営業日の朝だけ。休みや夜に再起動すると次の朝まで手元に無いままなので、無いときだけ読む
+            phone = external::read_phone_if_missing().await;
+            if phone != PhoneRead::Held {
+                tracing::info!(
+                    ok = phone == PhoneRead::Read,
+                    "流れの見張り役: 手元に無かった電話の要約を読みに行きました"
+                );
+            }
         }
         self.start_promise_build(phone);
     }
@@ -885,6 +928,8 @@ impl FlowState {
             Ok(Some(read)) => tracing::info!(
                 promises = read.list.len(),
                 elapsed_ms = started.elapsed().as_millis() as u64,
+                phone = ?read.phone,
+                has_phone = read.has_phone,
                 summary_until = read.days.summary.map(|d| d.to_string()).unwrap_or_default(),
                 minutes_until = read.days.minutes.map(|d| d.to_string()).unwrap_or_default(),
                 "流れの見張り役: 議事の約束を組み立てました"
@@ -920,12 +965,23 @@ impl FlowState {
                 let same = |a: &Option<crate::handlers::job_copy_live::PromiseStamp>| {
                     a.as_ref().and_then(|s| s.summary)
                 };
-                p.phone_unread = match r.phone {
-                    PhoneRead::Read => false,
-                    PhoneRead::Failed => true,
-                    PhoneRead::Held => {
-                        !r.has_phone || (p.phone_unread && same(&p.stamp) == same(&r.stamp))
+                let read = if r.days.summary.is_some() {
+                    PhoneState::Ok
+                } else {
+                    PhoneState::Empty
+                };
+                p.phone = match r.phone {
+                    PhoneRead::Read => read,
+                    PhoneRead::Failed => PhoneState::Failed,
+                    // 前に失敗したままで、手元の値も変わっていない
+                    PhoneRead::Held
+                        if p.phone == PhoneState::Failed
+                            && (!r.has_phone || same(&p.stamp) == same(&r.stamp)) =>
+                    {
+                        PhoneState::Failed
                     }
+                    PhoneRead::Held if !r.has_phone => PhoneState::NotYet,
+                    PhoneRead::Held => read,
                 };
                 let mut list = r.list;
                 if !r.has_phone {
@@ -2856,11 +2912,8 @@ impl FlowState {
             if let Some(note) = source_days_note(&p.days, &cal, today) {
                 problems.push(format!("「{}」: {note}", external::LABEL));
             }
-            if p.phone_unread {
-                problems.push(format!(
-                    "「{}」: 電話の約束を読めていません（前に読めた分があれば、それを出しています）",
-                    external::LABEL
-                ));
+            if let Some(note) = p.phone.note() {
+                problems.push(format!("「{}」: {note}", external::LABEL));
             }
         }
         // 配る前の預かり (J03): 担当ごとの件数の決まり (J04) の行から作り、その人の分を J04 から外す

@@ -77,7 +77,7 @@ mod listings;
 pub(crate) use listings::tools::{
     flow_feed,
     mtg_reminder::{
-        call_next_sentences, promise_source_days, promises as mtg_promises,
+        call_next_sentences, load_phone_if_missing, promise_source_days, promises as mtg_promises,
         refresh_promise_sources, PromiseStamp, SourceDays,
     },
     similar, ToolError,

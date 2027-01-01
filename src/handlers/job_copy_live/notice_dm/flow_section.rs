@@ -25,7 +25,8 @@ use crate::flow::detect::{jst, BusinessCalendar};
 use crate::flow::rules::{NAME_MISMATCH, NO_PROPERTY, STAGE_DROPPED};
 use crate::flow::units::{self, Units};
 use crate::flow::worker::{
-    FlowState, CARRIED_NOTE, CUT_SHORT, NEVER_JUDGED, NOT_COUNTED, NOT_VERIFIED,
+    FlowState, CARRIED_NOTE, CUT_SHORT, NEVER_JUDGED, NOT_COUNTED, NOT_VERIFIED, PHONE_NOT_YET,
+    PHONE_UNREAD,
 };
 use crate::flow::{AssigneeSource, FlowTask};
 use crate::handlers::job_copy_live::weekly_review::{Flagged, Topic};
@@ -41,8 +42,6 @@ const NOT_SHOWN: [&str; 4] = [
     "まだ出せていません",
     "この決まりのやることは出していません",
 ];
-/// 電話の約束だけを読めていない。
-const PHONE_UNREAD: &str = "電話の約束を読めていません";
 /// ステージの一覧か HR_HR の記録を読めず、一部の決まりを判定していない。
 const NO_JUDGE: &str = "決まりを判定できません";
 
@@ -339,6 +338,7 @@ fn is_short(input: &Input) -> bool {
                 NO_PROPERTY,
                 CUT_SHORT,
                 PHONE_UNREAD,
+                PHONE_NOT_YET,
                 NO_JUDGE,
             ]
             .iter()
@@ -620,7 +620,7 @@ fn lines_and_quiet(input: &Input) -> (Vec<String>, HashSet<String>) {
     if let Some(names) = labels(&[CUT_SHORT]) {
         notes.push(format!("⚠ 件数が多く途中までしか数えていないもの: {names}"));
     }
-    if let Some(names) = labels(&[PHONE_UNREAD]) {
+    if let Some(names) = labels(&[PHONE_UNREAD, PHONE_NOT_YET]) {
         notes.push(format!(
             "⚠ 電話の約束を読めていないため、入っていないか、前に読めた分です: {names}"
         ));
@@ -1850,6 +1850,10 @@ mod tests {
                 "議事の約束",
             ),
             (
+                "「議事の約束」: 電話の約束をまだ読んでいません（次の見直しで読みます）",
+                "議事の約束",
+            ),
+            (
                 "「架空の入金」: 読めません（この決まりのやることは出していません）",
                 "架空の入金",
             ),
@@ -1902,7 +1906,7 @@ mod tests {
     #[test]
     fn the_watch_words_are_still_used_by_the_worker() {
         let worker = include_str!("../../../flow/worker.rs");
-        for word in NOT_SHOWN.iter().chain([&PHONE_UNREAD, &NO_JUDGE]) {
+        for word in NOT_SHOWN.iter().chain([&NO_JUDGE]) {
             assert!(worker.contains(word), "{word}");
         }
     }

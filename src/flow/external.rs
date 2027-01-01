@@ -199,6 +199,23 @@ pub(crate) async fn refresh() -> (bool, PhoneRead) {
     }
 }
 
+/// 電話の要約が手元に無ければ読みに行く（営業日の朝を待たない。起動の後はまだ手元に無いため）。
+/// 手元にあれば読まない
+pub(crate) async fn read_phone_if_missing() -> PhoneRead {
+    /// 読むのを待つ上限。過ぎたら次の周回でまた試す
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+    match tokio::time::timeout(
+        LIMIT,
+        crate::handlers::job_copy_live::load_phone_if_missing(),
+    )
+    .await
+    {
+        Ok(None) => PhoneRead::Held,
+        Ok(Some(true)) => PhoneRead::Read,
+        Ok(Some(false)) | Err(_) => PhoneRead::Failed,
+    }
+}
+
 /// 稼働中の取引の約束を引く（周回が裏で走らせる組み立てから）。失敗は人に見せる文で返す。
 /// 手元の記録が `since` から変わっていなければ `None`。`phone` は、直前の取り直しの結果 (していなければ `Held`)
 pub(crate) async fn read(

@@ -1644,7 +1644,11 @@ fn promises(c: &Chain, now: &str, list: Vec<ExternalPromise>) {
             stamp: None,
             phone: PhoneRead::Read,
             has_phone: true,
-            days: Default::default(),
+            // 電話の要約は毎日増えているものとする (先の日にして、「いつの分まで」の注意を場面に混ぜない)
+            days: crate::handlers::job_copy_live::SourceDays {
+                summary: Some(today + chrono::Duration::days(400)),
+                minutes: None,
+            },
         })),
         today,
     );

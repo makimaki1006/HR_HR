@@ -4133,6 +4133,49 @@ async fn 議事の約束をやることに足し_読めなくなっても前の�
 }
 
 #[tokio::test]
+async fn 電話の約束は_まだ読んでいない_読めない_読めたが無い_を分けて知らせる() {
+    use super::external::{PhoneRead, PromiseRead};
+    use super::worker::{PHONE_EMPTY, PHONE_NOT_YET, PHONE_UNREAD};
+    let (client, _st) = start_fake(Fake::default()).await;
+    let flow = flow_with_config().await;
+    let day = at(NOW).date_naive();
+    // (直前の読み方, 手元にあるか, 要約の入った電話があるか, 出る注意)。上から順に続けて起きる
+    let steps = [
+        (PhoneRead::Held, false, false, Some(PHONE_NOT_YET)),
+        (PhoneRead::Failed, false, false, Some(PHONE_UNREAD)),
+        (PhoneRead::Held, false, false, Some(PHONE_UNREAD)),
+        (PhoneRead::Read, true, false, Some(PHONE_EMPTY)),
+        (PhoneRead::Held, true, false, Some(PHONE_EMPTY)),
+        (PhoneRead::Read, true, true, None),
+        (PhoneRead::Held, true, true, None),
+    ];
+    for (i, (phone, has_phone, filled, want)) in steps.into_iter().enumerate() {
+        flow.set_promises(
+            Ok(Some(PromiseRead {
+                list: vec![],
+                stamp: None,
+                phone,
+                has_phone,
+                days: crate::handlers::job_copy_live::SourceDays {
+                    summary: filled.then_some(day),
+                    minutes: Some(day),
+                },
+            })),
+            day,
+        );
+        flow.run_cycle(&client, None, at(NOW), "1234").await;
+        let problems = flow.snapshot().problems.join("／");
+        for word in [PHONE_NOT_YET, PHONE_UNREAD, PHONE_EMPTY] {
+            assert_eq!(
+                problems.contains(word),
+                want == Some(word),
+                "{i}: {problems}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn 議事の約束の元を取り直すのは営業日の朝1回_失敗したら9時までに2回まで() {
     let (hd, hy) = super::rules::FlowConfig::default_rules().holiday_set();
     let cal = super::detect::BusinessCalendar::new(hd, hy);
