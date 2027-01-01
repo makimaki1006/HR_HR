@@ -1,0 +1,153 @@
+# 本番に載せる実行ファイルを作って、GitHub の Release (app-binaries) に置く。
+# Render のビルドの機械 (8GB) ではアプリの本体を作れなくなったため、ここ (16GB) で作る (2027-01-01)。
+# Dockerfile と Dockerfile.consulting-sync は、自分のコミットの物だけを取り、sha256 を確かめて入れる。
+#
+# 動くのは main への push と、手での Run workflow (main の画面からだけ)。PR からは動かない。
+name: Release binary
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: '作り直すコミット (40 桁。main に入っているものだけ。空なら main の先頭)'
+        required: false
+        default: ''
+
+permissions: {}
+
+# コミットごとに 1 本。別のコミットの回を止めない・待たせない (どのコミットも本番に出せるようにする)
+concurrency:
+  group: release-binary-${{ inputs.commit || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          # main に入っているコミットかを確かめるときだけ、履歴が要る
+          fetch-depth: ${{ inputs.commit && '0' || '1' }}
+          persist-credentials: false
+      - name: main に入っているコミットかを確かめる
+        id: commit
+        env:
+          WANTED: ${{ inputs.commit || github.sha }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          [ "$commit" = "$WANTED" ] || { echo "::error::コミットは 40 桁で入れてください"; exit 1; }
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            git merge-base --is-ancestor "$commit" origin/main \
+              || { echo "::error::main に入っていないコミットです"; exit 1; }
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      # 画像 (debian:bookworm-slim) と glibc をそろえるため、bookworm の rust で作る
+      - name: 作る
+        env:
+          RUST_IMAGE: rust:1.98-slim-bookworm
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          docker run --rm --cgroupns=private \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/out:/out" \
+            "$RUST_IMAGE" bash /src/scripts/build_release_binary.sh
+
+      # 落とさずに数字だけを出す。上限に近づいたら注意を出す
+      - name: メモリの余裕
+        if: always()
+        run: |
+          [ -f "$RUNNER_TEMP/out/peak-anon-bytes" ] || exit 0
+          peak=$(cat "$RUNNER_TEMP/out/peak-anon-bytes")
+          total=$(( $(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo) * 1024 ))
+          line=$(awk -v p="$peak" -v t="$total" 'BEGIN { g = 1073741824
+            printf "ビルドの最大メモリ %.2f GiB / 機械 %.2f GiB (残り %.2f GiB)", p/g, t/g, (t-p)/g }')
+          echo "$line" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ $((peak * 4)) -gt $((total * 3)) ]; then echo "::warning::$line"; fi
+
+      - name: 本番と同じ土台で起動し、/health が返ることを確かめる
+        env:
+          COMMIT: ${{ steps.commit.outputs.commit }}
+        run: |
+          docker run --rm -e RENDER_GIT_COMMIT="$COMMIT" -v "$RUNNER_TEMP/out:/out:ro" \
+            debian:bookworm-slim bash -euc '
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates libssl3 curl >/dev/null
+              if ldd /out/rust_dashboard /out/consulting_sync | grep "not found"; then exit 1; fi
+              cd "$(mktemp -d)"
+              /out/rust_dashboard > app.log 2>&1 &
+              for _ in $(seq 60); do
+                if curl -fsS http://localhost:9216/health > health.json 2>/dev/null; then break; fi
+                sleep 1
+              done
+              cat health.json || { tail -50 app.log; exit 1; }
+              grep -q "\"status\":\"healthy\"" health.json
+              grep -q "\"commit\":\"$RENDER_GIT_COMMIT\"" health.json
+            '
+
+      - name: 圧縮して sha256 を付ける
+        env:
+          COMMIT: ${{ steps.commit.outputs.commit }}
+        run: |
+          mkdir publish
+          for name in rust_dashboard consulting_sync; do
+            gzip -9nc "$RUNNER_TEMP/out/$name" > "publish/$name-$COMMIT.gz"
+          done
+          (cd publish && sha256sum ./*.gz | sed 's# \./# #' > "SHA256SUMS-$COMMIT.txt" && cat "SHA256SUMS-$COMMIT.txt")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: publish
+          path: publish
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # 書けるのはこの job だけ。リポジトリのコードのビルドは、書けない上の job で済ませてある
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/publish_release_binary.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: publish
+          path: publish
+      - name: Release に置き、古い物を消す
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: python3 scripts/publish_release_binary.py "$COMMIT" publish
+
+  # 失敗すると、そのコミットは本番に出せない (画像のビルドが必ず失敗する)。CI と同じ通知を使う
+  notify:
+    needs: [build, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Slack notification on failure
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "SLACK_WEBHOOK_URL is not configured; skipping notification."
+            exit 0
+          fi
+          curl -X POST -H 'Content-type: application/json' \
+            --data '{"text":"🚨 本番用の実行ファイルを作れませんでした @ ${{ github.sha }}\nこのコミットは本番に出せません。\nRun: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"}' \
+            "$SLACK_WEBHOOK_URL"

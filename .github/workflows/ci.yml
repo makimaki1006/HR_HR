@@ -91,28 +91,7 @@ jobs:
             exit 1
           fi
           git diff --exit-code -- frontend/src/generated
-      # release ビルドは LTO で約7分かかる。PR では docker-context-check が
-      # 同じ入力で cargo check --release を見るので、main への push のときだけ行う。
-      - name: Build release
-        if: github.event_name == 'push'
-        run: cargo build --release
-
-  docker-context-check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - uses: dtolnay/rust-toolchain@stable
-      # rust-test と同じ依存キー・target/ を使う。検査対象のソースは一時領域。
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: rust-test
-      - name: COPY と除外設定の再現を検証
-        run: python -m unittest discover -s scripts -p 'test_check_docker_context.py'
-      - name: Docker builder の入力だけでリリース用 Rust を検査
-        run: python scripts/check_docker_context.py
+      # release ビルドは release-binary.yml が main への push ごとに行う (本番に載せる実行ファイルそのもの)。
 
   # -----------------------------------------------------------------------
   # React フロントエンド (frontend/、Phase 0-5)

@@ -263,7 +263,7 @@ HR_HR は大きい。**タスクの「触るファイル」以外は読まなく
 - 受け入れ条件のテストに `#[ignore]` を付けない。`#[ignore]` で CI を緑にしても受け入れにはならない。
 - 仕様の食い違いで受け入れ条件を満たせないときは、PR を **下書き（draft）** で出し、本文の先頭に「受け入れ保留: 理由」と書く。
 - CI（GitHub Actions の `CI`）が緑になるまで直す（日付で落ちる既知の 2 本は除く。名前を PR に書く）。
-  - 通す必要があるジョブ: `rust-test`・`frontend`・`lint-*`・`docker-context-check`・`e2e-pr`・`offline-images`。
+  - 通す必要があるジョブ: `rust-test`・`frontend`・`lint-*`・`e2e-pr`・`offline-images`。
   - `security-audit`（依存の監査）は main でも失敗している既知のもので、`continue-on-error` になっている。このジョブだけが赤でも、このタスクでは直さない（PR に「既知」と書く）。
 
 ### 分からないとき

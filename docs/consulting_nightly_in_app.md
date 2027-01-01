@@ -439,7 +439,7 @@ AI の夜は、書く表に `CS_メール履歴`・`CS_MTG実施日_メール由
 
 ### 作り
 
-- イメージ: `Dockerfile.consulting-sync` (`consulting_sync` の bin だけを作る。画面・React・PDF・DB は入れない)。builder の COPY はアプリの `Dockerfile` と同じでなければならない。CI の `scripts/test_check_docker_context.py` が、2 つの COPY の並びが同じかを確かめる。
+- イメージ: `Dockerfile.consulting-sync` (`consulting_sync` の bin だけを作る。画面・React・PDF・DB は入れない)。実行ファイルは画像の中では作らず、アプリと同じ GitHub Actions が作った物を取る (`docs/release_binary.md`)。残すのは新しいほうから 10 コミット分なので、アプリのデプロイから日がたって無くなっていたら、そこに書いた手順で作り直す。
 - 起動: `./consulting_sync --cron-night`。日本時間 0:55 に起き、1:00〜2:30 に始め、済むか 3:15 を過ぎたら終わる (§2 と同じ時刻)。手順は §3〜§6 と同じ (`tick` を 1 分おきに回す)。
 - 終わりの番号: 0 = 済んだ・動かない日、1 = できなかった (前の表のまま。理由はログと `CS_夜の記録`)、2 = 設定が足りない。
 - アプリの中の定時の更新は使わない: アプリ (HR_HW) には `CONSULTING_SYNC_ENABLED` を入れない。入っていると、アプリの `/health` の `consulting_sync.in_app` が `true` になり、cron job は書かずに止まる。
