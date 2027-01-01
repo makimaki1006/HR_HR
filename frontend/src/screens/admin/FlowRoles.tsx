@@ -30,6 +30,8 @@ function rowKey(r: CandidateRow): string {
 
 /** ユニットごとに 1 人の役割。確かめるにはユニットの名前が要る */
 const UNIT_LEAD = 'ユニット長';
+/** 何人でも選べる役割（応募の一次対応。D245） */
+const FIRST_CONTACT = '一次対応の担当';
 
 function needsUnit(role: string, unit: string): boolean {
   return role === UNIT_LEAD && unit.trim() === '';
@@ -111,6 +113,7 @@ export const FIXTURE: FlowRolesResponse = {
       changed: false,
       change_note: '',
       dismissed: false,
+      load_note: '',
     },
     {
       role: 'SV',
@@ -138,6 +141,7 @@ export const FIXTURE: FlowRolesResponse = {
       changed: true,
       change_note: '前回からユニット・担当の種類・確からしさのどれかが変わりました',
       dismissed: false,
+      load_note: '',
     },
     {
       role: 'ユニット長',
@@ -158,6 +162,7 @@ export const FIXTURE: FlowRolesResponse = {
       changed: false,
       change_note: '',
       dismissed: false,
+      load_note: '',
     },
   ],
   assignments: [
@@ -214,7 +219,7 @@ export const FIXTURE: FlowRolesResponse = {
     unit_leader_keywords: ['ユニット長'],
     dept_role_hints: {},
   },
-  known_roles: ['事業部長', 'マネージャー', 'SV', '業務管理部', '経理', '管理', 'ユニット長'],
+  known_roles: ['事業部長', 'マネージャー', 'SV', '業務管理部', '経理', '管理', 'ユニット長', '一次対応の担当'],
 };
 
 interface ViewProps {
@@ -278,10 +283,12 @@ function EditForm({
           onChange={(e) => { setForm({ ...form, email: e.target.value }); }}
         />
       </label>
-      <label>
-        <span>ユニット</span>
-        <input type="text" value={form.unit} onChange={(e) => { setForm({ ...form, unit: e.target.value }); }} />
-      </label>
+      {form.role === FIRST_CONTACT ? null : (
+        <label>
+          <span>ユニット</span>
+          <input type="text" value={form.unit} onChange={(e) => { setForm({ ...form, unit: e.target.value }); }} />
+        </label>
+      )}
       <button
         type="button"
         className="w8-button"
@@ -396,13 +403,14 @@ export function RolesView({
 }: ViewProps) {
   const active = data.rows.filter((r) => !r.dismissed);
   const dismissed = data.rows.filter((r) => r.dismissed);
-  // ユニット長はユニットごとなので、1 人確かめた後も、候補の無いユニットの人を入れられるようにする
-  const unfilled = data.unfilled_roles.some((u) => u.role === UNIT_LEAD)
-    ? data.unfilled_roles
-    : [
-        ...data.unfilled_roles,
-        { role: UNIT_LEAD, reason: 'ユニットごとに 1 人です。候補に無いユニットの人は、ここから入れられます', confirmable: true },
-      ];
+  // ユニット長はユニットごと、一次対応の担当は何人でも選べるので、1 人確かめた後も入れられるようにする
+  const unfilled = [
+    ...data.unfilled_roles.filter((u) => u.role !== FIRST_CONTACT),
+    ...[
+      { role: UNIT_LEAD, reason: 'ユニットごとに 1 人です。候補に無いユニットの人は、ここから入れられます', confirmable: true },
+      { role: FIRST_CONTACT, reason: '何人でも選べます。選んだ人に、応募の一次対応を同じ数ずつ分けて出します。1 人ずつ入れてください', confirmable: true },
+    ].filter((u) => u.role === FIRST_CONTACT || !data.unfilled_roles.some((x) => x.role === u.role)),
+  ];
   return (
     <>
       <h1 className="w8-h1">担当の対応表の候補</h1>
@@ -508,6 +516,7 @@ export function RolesView({
                   <td>
                     {row.name}
                     <div className="w8-xs w8-muted">{row.email}</div>
+                    {row.load_note !== '' ? <div className="w8-xs">{row.load_note}</div> : null}
                   </td>
                   <td className="w8-xs">
                     {row.evidence.map((e) => (

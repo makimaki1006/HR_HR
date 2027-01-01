@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 /// 既定の決まりの表 (値はすべて仮)。
 pub const DEFAULT_RULES_JSON: &str = include_str!("default_rules.json");
 
-/// 役割の名前 (この 7 つだけ。書き間違いを検査で止めるため)。
-pub const KNOWN_ROLES: [&str; 7] = [
+/// 役割の名前 (この 8 つだけ。書き間違いを検査で止めるため)。
+pub const KNOWN_ROLES: [&str; 8] = [
     "事業部長",
     "マネージャー",
     "SV",
@@ -28,15 +28,22 @@ pub const KNOWN_ROLES: [&str; 7] = [
     "経理",
     "管理",
     "ユニット長",
+    FIRST_CONTACT,
 ];
+
+/// 応募の一次対応をする人 (D245)。何人でも選べる役割で、役割 → メールの表では
+/// 「一次対応の担当:メール」を鍵にする (1 人に 1 行)
+pub const FIRST_CONTACT: &str = "一次対応の担当";
 
 /// ユニットごとに 1 人の役割。役割 → メールの表では「ユニット長:ユニットの名前」を鍵にする ([`role_key`])。
 /// ほかの役割は役割ごとに 1 人
 pub const UNIT_LEAD: &str = "ユニット長";
 
-/// 役割 → メールの表の鍵
+/// 役割 → メールの表の鍵 (ユニット長はユニットの名前、一次対応の担当はその人のメールを `unit` に入れる)
 pub fn role_key(role: &str, unit: &str) -> String {
-    if role == UNIT_LEAD {
+    if role == FIRST_CONTACT {
+        format!("{role}:{}", unit.trim().to_ascii_lowercase())
+    } else if role == UNIT_LEAD {
         format!("{role}:{}", unit.trim())
     } else {
         role.to_string()
@@ -56,15 +63,37 @@ pub fn role_label(role: &str, unit: &str) -> String {
 pub fn split_role_key(key: &str) -> (&str, &str) {
     match key.split_once(':') {
         Some((UNIT_LEAD, unit)) => (UNIT_LEAD, unit),
+        Some((FIRST_CONTACT, email)) => (FIRST_CONTACT, email),
         _ => (key, ""),
     }
 }
 
-/// 使える鍵か (ユニット長にはユニットの名前が要る)
+/// 使える鍵か (ユニット長にはユニットの名前、一次対応の担当にはメールが要る)
 pub fn known_role_key(key: &str) -> bool {
     let (role, unit) = split_role_key(key);
-    KNOWN_ROLES.contains(&role) && (role != UNIT_LEAD || !unit.trim().is_empty())
+    KNOWN_ROLES.contains(&role)
+        && (![UNIT_LEAD, FIRST_CONTACT].contains(&role) || !unit.trim().is_empty())
 }
+
+/// ユニット長の鍵なら、ユニットの名前 (ほかの役割の鍵の後ろは、ユニットとして読まない)
+pub fn unit_of_lead(key: &str) -> Option<&str> {
+    let (role, unit) = split_role_key(key);
+    let unit = unit.trim();
+    (role == UNIT_LEAD && !unit.is_empty()).then_some(unit)
+}
+
+/// 何人でも選べる役割の人のメール (小文字・メールの順・重なりなし)
+pub fn people_of_role(roles: &BTreeMap<String, String>, role: &str) -> Vec<String> {
+    let found: BTreeSet<String> = (roles.iter())
+        .filter(|(k, _)| split_role_key(k).0 == role)
+        .map(|(_, e)| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
+    found.into_iter().collect()
+}
+
+/// `daily_limit` の上限 (行を開いて並べる件数と同じ)
+const SHOWN_LIMIT: u32 = super::members::SHOWN as u32;
 
 const DEFAULT_CADENCE_MINUTES: u32 = 15;
 const DEFAULT_LOOKBACK_DAYS: u32 = 90;
@@ -552,6 +581,13 @@ pub enum RecordSource {
     WaitingReceivables,
     /// FS と BPO の両方に配られた会社 (件数で 1 つ)。始まりは、数えた日
     DuplicateCompanies,
+    /// 再架電日が 30 日以内に来て、まだかけていない取引 (D247。[`super::recall`])。担当ごとに、新しい順に
+    /// `daily_limit` 件まで。この決まりのステージと条件で HubSpot を読み、下の 2 つの決まりにも分ける
+    RecallDue,
+    /// 再架電日のあとに電話した記録があるのに、再架電日が古いままの取引 (担当ごとの件数)
+    RecallCalled,
+    /// 再架電日が 30 日より前で、まだかけていない取引 (全部で 1 行)
+    RecallOld,
 }
 
 /// [`RecordSource::ApplicantReports`] の始まりの項目
@@ -561,6 +597,11 @@ pub const UNREPORTED_SINCE: &str = "unreported_since";
 pub const NEWEST_REPORT_ON: &str = "newest_report_on";
 
 impl RecordSource {
+    /// 再架電日が来た取引を分けた決まりか (D247)
+    pub fn is_recall(self) -> bool {
+        matches!(self, Self::RecallDue | Self::RecallCalled | Self::RecallOld)
+    }
+
     /// 渡す記録の、始まりの項目の名前 (決まりの表の `start_property`)
     pub fn start_property(self) -> &'static str {
         match self {
@@ -575,6 +616,7 @@ impl RecordSource {
             Self::OverduePayments => "payment_due_on",
             Self::WaitingReceivables => "receivable_due_on",
             Self::DuplicateCompanies => "counted_on",
+            Self::RecallDue | Self::RecallCalled | Self::RecallOld => "risuto_saikadennbi",
         }
     }
 }
@@ -598,6 +640,9 @@ pub struct HoldingSpec {
     /// 件数によらず預かりと見ない人 (担当者 ID かメール)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    /// 人ごとに分けず、配る人の 1 回の作業として 1 行にする (D248)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_row: bool,
 }
 
 impl Default for HoldingSpec {
@@ -607,6 +652,7 @@ impl Default for HoldingSpec {
             threshold: d_holding_threshold(),
             include: vec![],
             exclude: vec![],
+            one_row: false,
         }
     }
 }
@@ -765,6 +811,19 @@ pub struct Rule {
     /// ユニットの人の期限切れの件数を、行に書く (暦のユニット長の決まりだけ。期限切れの人がいなければ出さない。D224)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overdue_people: bool,
+    /// 1 件ずつの行を、何人でも選べる役割の人に分けて出す (D245)。`assignee` の人には件数の 1 行だけを出す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread: Option<SpreadSpec>,
+    /// 1 人に 1 日に出す件数の上限 (`source: "recall_due"` だけ。D247)。残りは件数だけを行に書く
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_limit: Option<u32>,
+    /// 全部で 1 行の集計を、毎月この日 (休みならその後の営業日) から月末まで出す (D248)。
+    /// 「済み」は月ごとに覚え、次の月にまた出す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub month_from_day: Option<u32>,
+    /// 「前から残っているもの」の行を、同じ取引に出ている別の決まりの行にまとめる (D249)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold_carried_into: Option<FoldCarriedSpec>,
     /// 判定には使わず、行に出すためだけに読む HubSpot の項目。HubSpot に無くても決まりは止めない
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub show_properties: Vec<String>,
@@ -880,6 +939,29 @@ impl FoldSpec {
     }
 }
 
+/// 1 件ずつの行を分ける相手 ([`Rule::spread`])
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpreadSpec {
+    /// 分ける相手の役割 (何人でも選べる役割)
+    pub role: String,
+    /// 件数の 1 行のやること
+    pub action: String,
+}
+
+/// 「前から残っているもの」をまとめる相手 ([`Rule::fold_carried_into`])
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FoldCarriedSpec {
+    /// まとめる先の決まりの ID (先に書いた決まりの行があれば、それにまとめる)
+    pub rules: Vec<String>,
+    /// まとめる先の行の題に添える文
+    pub note: String,
+    /// この決まり (計算から受け取る決まり) に記録がある取引は、その行が出るまで、この行も出さない
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wait_for: String,
+}
+
 /// 「済み」の後でもう一度出す日の決め方 ([`Rule::redo_after_done`])
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -932,8 +1014,10 @@ pub struct ShortContractSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MtgHeldSpec {
-    /// この日以降の MTG の記録があれば済んだとみなす (契約開始日・今のステージに入った日など)
-    pub since: DateSource,
+    /// この日以降の MTG の記録があれば済んだとみなす (契約開始日・今のステージに入った日など)。
+    /// 無ければ、この行が出た日以降 (D246)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<DateSource>,
     /// 済んでいたときの行の文
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub action: String,
@@ -1062,6 +1146,29 @@ impl FlowConfig {
         found.map(|r| r.label.as_str()).collect()
     }
 
+    /// 保存された表に、後から既定に足した量の決まり (D245〜D249: 分けて出す・1 日の件数・1 行にまとめる・
+    /// 月に 1 回・MTG の結果・満了の材料集めのまとめ) が無い決まりの見出し
+    pub fn rules_without_volume(&self) -> Vec<&str> {
+        let default = Self::default_rules();
+        let has = |r: &Rule| {
+            [
+                r.spread.is_some(),
+                r.daily_limit.is_some(),
+                r.month_from_day.is_some(),
+                r.fold_carried_into.is_some(),
+                r.mtg_held.is_some(),
+                r.holding.as_ref().is_some_and(|h| h.one_row),
+            ]
+        };
+        let old = |r: &&Rule| {
+            r.enabled
+                && (default.rules.iter().filter(|d| d.id == r.id))
+                    .any(|d| has(d).iter().zip(has(r)).any(|(d, r)| *d && !r))
+        };
+        let found = self.rules.iter().filter(old);
+        found.map(|r| r.label.as_str()).collect()
+    }
+
     /// 既定の決まりの表
     pub fn default_rules() -> FlowConfig {
         serde_json::from_str(DEFAULT_RULES_JSON).expect("default_rules.json の形が正しい")
@@ -1150,8 +1257,9 @@ impl FlowConfig {
             }
         }
         for (role, email) in self.roles.iter().chain(&self.role_candidates) {
-            if !known_role_key(role) {
-                e.push(format!("役割「{role}」は決まった名前ではありません（ユニット長は「ユニット長:ユニットの名前」）"));
+            // 表に役割の名前だけを並べておく書き方 (人は空) も許す
+            if !known_role_key(role) && !(role == FIRST_CONTACT && email.is_empty()) {
+                e.push(format!("役割「{role}」は決まった名前ではありません（ユニット長は「ユニット長:ユニットの名前」、一次対応の担当は「一次対応の担当:メール」）"));
             }
             if !email.is_empty() && !looks_like_email(email) {
                 e.push(format!(
@@ -1229,6 +1337,26 @@ impl FlowConfig {
                         r.id, x.rule
                     ));
                 }
+            }
+            if let Some(x) = &r.fold_carried_into {
+                let known = |id: &String| *id != r.id && ids.contains(id.as_str());
+                let ok = !x.rules.is_empty()
+                    && x.rules.iter().all(known)
+                    && (x.wait_for.is_empty() || known(&x.wait_for));
+                if !ok || r.aggregate.is_some() || x.note.trim().is_empty() {
+                    e.push(format!(
+                        "{}: fold_carried_into の rules・wait_for は、表にあるほかの決まりの ID にし、添える文も書いてください",
+                        r.id
+                    ));
+                }
+            }
+            if (r.source).is_some_and(|s| s.is_recall() && s != RecordSource::RecallDue)
+                && !(self.rules.iter()).any(|x| x.source == Some(RecordSource::RecallDue))
+            {
+                e.push(format!(
+                    "{}: recall_called・recall_old は、recall_due の決まりと一緒に書いてください",
+                    r.id
+                ));
             }
             for y in &r.yield_to {
                 if *y == r.id || !ids.contains(y.as_str()) {
@@ -1564,6 +1692,41 @@ impl Rule {
                 ));
             }
         }
+        if let Some(x) = &self.spread {
+            if x.role != FIRST_CONTACT
+                || x.action.trim().is_empty()
+                || self.kind != RuleKind::InStage
+                || self.source.is_some()
+                || self.aggregate.is_some()
+                || self.can_mark_done
+            {
+                e.push(p(format!(
+                    "spread は、「済み」を押せない 1 件ずつの in_stage に、役割「{FIRST_CONTACT}」と件数の行の文で書いてください"
+                )));
+            }
+        }
+        let due_recall = self.source == Some(RecordSource::RecallDue);
+        if self.daily_limit.is_some() != due_recall
+            || self
+                .daily_limit
+                .is_some_and(|n| !(1..=SHOWN_LIMIT).contains(&n))
+        {
+            e.push(p(format!(
+                "daily_limit は、recall_due の決まりに 1〜{SHOWN_LIMIT} で書いてください"
+            )));
+        }
+        let monthly = self.month_from_day.is_some();
+        if self.month_from_day.is_some_and(|d| !(1..=28).contains(&d))
+            || (monthly
+                && (self.aggregate != Some(Aggregate::Total)
+                    || self.source.is_some()
+                    || !self.due.month_end))
+        {
+            e.push(p(
+                "month_from_day は、全部で 1 行 (total) の、期限が月末 (due.month_end) の決まりに、1〜28 の日で書いてください"
+                    .into(),
+            ));
+        }
         if self.overdue_people && (self.kind != RuleKind::Calendar || !self.for_unit_leads()) {
             e.push(p(
                 "overdue_people は、担当がユニット長の calendar の決まりにだけ書けます".into(),
@@ -1665,12 +1828,19 @@ impl Rule {
             if self.kind != RuleKind::InStage
                 || self.object != ObjectKind::Deal
                 || self.start_property.as_deref() != Some(start)
-                || (self.aggregate.is_some()
-                    && !(source == RecordSource::WaitingReceivables
-                        && self.aggregate == Some(Aggregate::Total)))
+                || self.aggregate
+                    != match source {
+                        RecordSource::WaitingReceivables | RecordSource::RecallOld => {
+                            Some(Aggregate::Total)
+                        }
+                        RecordSource::RecallDue | RecordSource::RecallCalled => {
+                            Some(Aggregate::OwnerRows)
+                        }
+                        _ => None,
+                    }
             {
                 e.push(p(format!(
-                    "source を使う決まりは、取引の in_stage で、start_property を {start} にしてください"
+                    "source を使う決まりは、取引の in_stage で、start_property を {start} にし、集計 (aggregate) は計算ごとに決まった形で書いてください"
                 )));
             }
         }
@@ -1693,7 +1863,7 @@ impl Rule {
                 "unit_lead の集計は、担当がユニット長の、取引の date_offset にだけ書けます".into(),
             ));
         }
-        if self.aggregate.is_some() && !by_lead && self.can_mark_done {
+        if self.aggregate.is_some() && !by_lead && !monthly && self.can_mark_done {
             e.push(p("集計の決まりは「済み」を押せません".into()));
         }
         match (self.aggregate == Some(Aggregate::Holding), &self.holding) {
@@ -1830,6 +2000,10 @@ impl ResolvedRule {
         out.insert(o.pipeline_property().into());
         out.insert(o.stage_property().into());
         out.extend(o.title_property().map(String::from));
+        // 「前から残っているもの」を満了の近い順に並べるため (D249)
+        if self.for_consultant() {
+            out.insert(CONTRACT_END.into());
+        }
         if o == ObjectKind::Deal {
             // 下書きを見せてよい人 (取引の担当) を決めるため
             out.insert("hubspot_owner_id".into());
@@ -1857,7 +2031,7 @@ impl ResolvedRule {
             out.insert(sc.property.clone());
             out.insert(sc.other.clone());
         }
-        match self.rule.mtg_held.as_ref().map(|m| &m.since) {
+        match self.rule.mtg_held.as_ref().and_then(|m| m.since.as_ref()) {
             Some(DateSource::Property { property }) => {
                 out.insert(property.clone());
             }
@@ -1971,6 +2145,15 @@ impl ResolvedRule {
                 c.property().is_some_and(&r)
                     || matches!(c, Condition::SameAs { other, .. } | Condition::NotSameDay { other, .. } | Condition::SpanLongerThan { other, .. } if r(other))
             })
+    }
+
+    /// 運用中の契約をコンサル担当に 1 件ずつ出す決まりか (行に契約の満了日を出す。D249)
+    pub fn for_consultant(&self) -> bool {
+        self.rule.object == ObjectKind::Deal
+            && self.rule.source.is_none()
+            && self.rule.aggregate.is_none()
+            && (self.rule.assignee.iter())
+                .any(|a| matches!(a, Assignee::OwnerProperty(p) if p == "consultant"))
     }
 
     /// 同じ会社の取引を調べる条件を使うか

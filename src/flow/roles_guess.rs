@@ -18,10 +18,10 @@ use chrono::{Duration, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::rules::{known_role_key, role_key, KNOWN_ROLES};
+use super::rules::{known_role_key, role_key, split_role_key, FIRST_CONTACT, KNOWN_ROLES};
 
-/// 候補の表に出す役割 (仕様の 3-2 の 7 つ)。
-pub const TARGET_ROLES: [&str; 7] = [
+/// 候補の表に出す役割 (仕様の 3-2 の 7 つと、応募の一次対応の担当)。
+pub const TARGET_ROLES: [&str; 8] = [
     "事業部長",
     "マネージャー",
     "SV",
@@ -29,6 +29,7 @@ pub const TARGET_ROLES: [&str; 7] = [
     "業務管理部",
     "経理",
     "管理",
+    FIRST_CONTACT,
 ];
 
 /// 担当の変更履歴で「まとめて付け替えた」と数える項目。
@@ -489,6 +490,9 @@ pub struct CandidateRow {
     pub change_note: String,
     /// 外した行 (画面の操作で付ける。候補の計算では常に false)
     pub dismissed: bool,
+    /// ほかの役割をもう確かめてある人なら、その役割と、この役もしたときの行の数 (画面で付ける。D250)。ふつうは空
+    #[serde(default)]
+    pub load_note: String,
 }
 
 /// 候補が出なかった役割。
@@ -565,7 +569,7 @@ fn usable_email(s: &str) -> bool {
     }
 }
 
-fn role_order(role: &str) -> usize {
+pub(super) fn role_order(role: &str) -> usize {
     TARGET_ROLES
         .iter()
         .position(|r| *r == role)
@@ -1035,6 +1039,7 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
             changed: false,
             change_note: String::new(),
             dismissed: false,
+            load_note: String::new(),
         });
     }
 
@@ -1257,11 +1262,26 @@ pub fn mark_changes(prev: &[CandidateRow], next: &mut GuessOutput) {
     }
 }
 
+/// この人が、もう確かめてあるほかの役割 (D250)
+pub fn other_confirmed_roles(
+    row: &CandidateRow,
+    confirmed: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = (confirmed.iter())
+        .filter(|(_, e)| trim(e).eq_ignore_ascii_case(trim(&row.email)))
+        .map(|(k, _)| split_role_key(k).0.to_string())
+        .filter(|r| *r != row.role)
+        .collect();
+    out.sort_by_key(|r| role_order(r));
+    out.dedup();
+    out
+}
+
 /// 流れの見張り役 (1-1) の表示に使う「役割 → メールの候補」。
 ///
 /// - 確かめた役割・外した行・1-1 の役割の表に無い役割は入れない。
 /// - ユニット長はユニットごと (鍵は [`role_key`])。ユニットの分からない候補は入れない。
-/// - 同じ役割に複数の候補があるときは、確からしさ → 根拠の数 → メールの順で 1 人だけ選ぶ。
+/// - 同じ役割に複数の候補があるときは、ほかの役割をまだ持たない人 → 確からしさ → 根拠の数 → メールの順で 1 人だけ選ぶ。
 pub fn candidate_map(
     rows: &[CandidateRow],
     confirmed: &BTreeMap<String, String>,
@@ -1278,11 +1298,14 @@ pub fn candidate_map(
         let better = match best.get(&key) {
             None => true,
             Some(cur) => {
+                let free = |r: &CandidateRow| other_confirmed_roles(r, confirmed).is_empty();
                 (
+                    free(r),
                     r.confidence,
                     r.evidence.len(),
                     std::cmp::Reverse(trim(&r.email)),
                 ) > (
+                    free(cur),
                     cur.confidence,
                     cur.evidence.len(),
                     std::cmp::Reverse(trim(&cur.email)),
@@ -1744,7 +1767,8 @@ mod tests {
                 "ユニット長",
                 "業務管理部",
                 "経理",
-                "管理"
+                "管理",
+                "一次対応の担当"
             ]
         );
         let keiri = out

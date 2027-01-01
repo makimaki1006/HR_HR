@@ -855,6 +855,29 @@ async fn read_plan(
     Ok((raw, truncated))
 }
 
+/// 件数の多い決まりの記録を、`pages` 回の検索までまとめて読む (ほかの条件の確かめはしない)
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn read_many(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    pipelines: &Pipelines,
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+    default_lookback: u32,
+    pages: u32,
+    stats: &mut ReadStats,
+) -> Result<(Vec<FlowRecord>, bool), HubSpotError> {
+    let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
+        return Ok((Vec::new(), false));
+    };
+    let (raw, truncated) = read_plan(client, rule, &p, &rule.properties(), pages, stats).await?;
+    let mut seen = BTreeSet::new();
+    let records = (raw.iter().filter_map(|r| record_of(rule, r)))
+        .filter(|r| seen.insert(r.id.clone()))
+        .collect();
+    Ok((records, truncated))
+}
+
 /// 決まり 1 行の記録を読む
 #[allow(clippy::too_many_arguments)]
 pub async fn read_rule(

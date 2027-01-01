@@ -4556,7 +4556,7 @@ async fn 再架電日が来た取引をまだかけていない分とかけた�
     assert_eq!(ids(&v), [no("1"), no("4"), no("7")]);
     assert_eq!(
         v["partial"]["recall"],
-        json!({"called": 3, "unverified": 0, "no_phone": 0, "stopped": 1, "older": 4})
+        json!({"called": 3, "unverified": 0, "no_phone": 0, "stopped": 1, "older": 4, "daily_limit": null})
     );
     assert_eq!(v["items"][0]["recall"]["recall_on"], "2026-10-03");
     // 架電禁止先の印は検索でも外す (担当の条件が無いときは 6 つに収まる)
@@ -4591,6 +4591,8 @@ async fn 再架電日が来た取引をまだかけていない分とかけた�
     let (s, v) = e.bpo_get("/recall").await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["owner"], BPO_OWNER_ID);
+    // 担当 1 人の並びには、1 日にかける数の目安を付ける (D247)
+    assert_eq!(v["partial"]["recall"]["daily_limit"], 20);
     let last = e.searches().last().cloned().unwrap();
     assert_eq!(
         flt(&groups(&last)[0], "hubspot_owner_id").unwrap()["value"],

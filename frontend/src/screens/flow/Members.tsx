@@ -2,8 +2,8 @@
 // 読むのは開いたときだけ。先の 50 件と、残りの件数を出す。
 import { useEffect, useState } from "react";
 import { ApiHttpError, apiGet } from "../../api/client";
+import type { FlowMemberPart } from "../../generated/FlowMemberPart";
 import type { FlowMembersResponse } from "../../generated/FlowMembersResponse";
-import type { FlowTask } from "../../generated/FlowTask";
 import { formatDateJst } from "../job-copy/format";
 import { OutLink } from "../job-copy/Pressable";
 import { withBack } from "../../shared/backToFlow";
@@ -12,13 +12,48 @@ import { rememberView } from "./flowView";
 
 const TIMEOUT_MS = 60_000;
 
-export function Members({ task }: { task: FlowTask }) {
+/** 応募 1 件を CRM で開く URL */
+function applicantAppUrl(id: string): string {
+  return `/app/crm?crmMode=applicants&applicant=${encodeURIComponent(id)}`;
+}
+
+/** まとめた行の中の 1 まとまり。開いたときだけ読む */
+function Part({ part, rowKey }: { part: FlowMemberPart; rowKey: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <li>
+      <details
+        open={open}
+        onToggle={(event) => {
+          setOpen(event.currentTarget.open);
+        }}
+      >
+        <summary>
+          {part.title} <span className="flow-count">{formatCount(part.count)} 件</span>
+        </summary>
+        {open && <Members taskKey={part.key} rowKey={rowKey} applicant={false} />}
+      </details>
+    </li>
+  );
+}
+
+export function Members({
+  taskKey,
+  rowKey,
+  applicant,
+}: {
+  /** 中を読む行（まとめた行の中のまとまりなら、そのまとまり）の key */
+  taskKey: string;
+  /** 一覧に出ている行の key（戻ってきたときに、この行を見せる） */
+  rowKey: string;
+  applicant: boolean;
+}) {
   const [data, setData] = useState<FlowMembersResponse | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
     const abort = new AbortController();
     void apiGet<FlowMembersResponse>(
-      `/api/flow/tasks/${encodeURIComponent(task.key)}/members`,
+      `/api/flow/tasks/${encodeURIComponent(taskKey)}/members`,
       { signal: abort.signal, timeoutMs: TIMEOUT_MS },
     ).then((res) => {
       if (abort.signal.aborted) return;
@@ -39,10 +74,19 @@ export function Members({ task }: { task: FlowTask }) {
     return () => {
       abort.abort();
     };
-  }, [task.key]);
+  }, [taskKey]);
 
   if (error !== "") return <p role="alert">{error}</p>;
   if (data === null) return <p role="status">取引を読んでいます…</p>;
+  if (data.parts !== undefined) {
+    return (
+      <ul className="flow-members">
+        {data.parts.map((part) => (
+          <Part key={part.key} part={part} rowKey={rowKey} />
+        ))}
+      </ul>
+    );
+  }
   if (data.items.length === 0 && data.unverified > 0) {
     return (
       <p role="status">
@@ -62,7 +106,7 @@ export function Members({ task }: { task: FlowTask }) {
     <>
       <p className="flow-members-count">
         いま {formatCount(data.total)} 件{data.truncated && "以上（途中まで読みました）"}
-        {rest > 0 && `。古いものから ${formatCount(data.items.length)} 件を並べています（残り ${formatCount(rest)} 件）`}
+        {rest > 0 && `。${applicant ? "新しい" : "古い"}ものから ${formatCount(data.items.length)} 件を並べています（残り ${formatCount(rest)} 件）`}
       </p>
       {data.unverified > 0 && (
         <p className="flow-members-count" role="status">
@@ -85,10 +129,10 @@ export function Members({ task }: { task: FlowTask }) {
                 name={`${item.title} を HubSpot で開く`}
               />
               <a
-                href={withBack(dealAppUrl(item.id))}
+                href={withBack(applicant ? applicantAppUrl(item.id) : dealAppUrl(item.id))}
                 aria-label={`${item.title} を CRM で開く`}
                 onClick={() => {
-                  rememberView({ task: task.key });
+                  rememberView({ task: rowKey });
                 }}
               >
                 CRM で開く

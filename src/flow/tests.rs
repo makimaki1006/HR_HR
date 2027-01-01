@@ -366,20 +366,20 @@ fn 既定の表の済みと範囲() {
 }
 
 #[test]
-fn 既定の決まりの表は形の検査を通り72行ある() {
+fn 既定の決まりの表は形の検査を通り74行ある() {
     let cfg = FlowConfig::default_rules();
     cfg.validate().unwrap();
     let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
         ids,
         [
-            "J01", "J01c", "J01b", "J03", "J03c", "J04", "J04c", "J04d", "J04e", "J05b", "J05c",
-            "J06", "J06b", "J06c", "J06d", "J07", "J07b", "J07c", "J07d", "J08", "J08b", "J08c",
-            "J08e", "J08d", "J09", "J09b", "J09c", "J10", "J10c", "J13", "J13c", "J11", "J11b",
-            "J14b", "J14c", "J15", "J15b", "J15c", "J15d", "J15e", "J16", "J16b", "J16c", "J16d",
-            "J16e", "J16f", "J17", "J17b", "J18", "J19", "J19b", "J19d", "J19e", "J19f", "J19c",
-            "J20b", "J20", "J20d", "J20e", "J20f", "J21", "J21b", "J22", "J22b", "J22c", "J22d",
-            "J23", "J24", "J24b", "J24c", "J24d", "J25"
+            "J01", "J01c", "J01b", "J03", "J03c", "J04", "J04c", "J04f", "J04g", "J04d", "J04e",
+            "J05b", "J05c", "J06", "J06b", "J06c", "J06d", "J07", "J07b", "J07c", "J07d", "J08",
+            "J08b", "J08c", "J08e", "J08d", "J09", "J09b", "J09c", "J10", "J10c", "J13", "J13c",
+            "J11", "J11b", "J14b", "J14c", "J15", "J15b", "J15c", "J15d", "J15e", "J16", "J16b",
+            "J16c", "J16d", "J16e", "J16f", "J17", "J17b", "J18", "J19", "J19b", "J19d", "J19e",
+            "J19f", "J19c", "J20b", "J20", "J20d", "J20e", "J20f", "J21", "J21b", "J22", "J22b",
+            "J22c", "J22d", "J23", "J24", "J24b", "J24c", "J24d", "J25"
         ]
     );
     // 役割は空 (誰が SV かを推測で埋めない)、fallback も空 (社員のアドレスを公開リポジトリに書かない)
@@ -410,7 +410,7 @@ fn 前に保存された表に架電禁止のステージが無ければ既定�
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 72);
+    assert_eq!(rules.len(), 74);
     assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
@@ -428,7 +428,7 @@ fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに�
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 71);
+    assert_eq!(rules.len(), 73);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
     // 番号 (J16) は出さず、やることの名前で書く
@@ -1276,21 +1276,21 @@ fn mtgの記録があってステージが前のままなら_ステージを進�
             NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap(),
         )]
         .into();
-        super::detect::mark_mtg_held(&run.rule(id), std::slice::from_mut(&mut r), &last);
+        super::detect::mark_mtg_held(run.rule(id), std::slice::from_mut(&mut r), &last, &run.cal);
         r
     };
     // 契約開始の後に初回 MTG の記録がある
     let t = run.one("J19", &[mark("J19", first(), "2026-12-14")]);
     assert_eq!(
         t.action,
-        "MTG は済んでいます。ステージを進めてください（2026-12-14 の MTG の記録があります）"
+        "初回 MTG の結果を入れる（議事と約束を残し、ステージを進める）（2026-12-14 の MTG の記録があります）"
     );
     // 契約開始より前の記録 (商談など) では済んだとみなさない
     let t = run.one("J19", &[mark("J19", first(), "2026-12-01")]);
     assert!(t.action.starts_with("初回 MTG を行う"), "{}", t.action);
     // 定期: 今のステージに入った後の記録
     let t = run.one("J22", &[mark("J22", regular(), "2026-12-01")]);
-    assert!(t.action.starts_with("MTG は済んでいます"), "{}", t.action);
+    assert!(t.action.contains(" MTG の結果を入れる（"), "{}", t.action);
     let t = run.one("J22", &[mark("J22", regular(), "2026-11-01")]);
     assert_eq!(t.action, "次の定期 MTG を行う");
     // 今のステージに入った日 (11/11) の MTG は、そのステージに移すきっかけの MTG なので数えない。翌日からは数える (D181)
@@ -1298,12 +1298,12 @@ fn mtgの記録があってステージが前のままなら_ステージを進�
     assert_eq!(t.action, "次の定期 MTG を行う");
     assert_eq!(t.junction_label, "定期 MTG");
     let t = run.one("J22", &[mark("J22", regular(), "2026-11-12")]);
-    assert!(t.action.starts_with("MTG は済んでいます"), "{}", t.action);
+    assert!(t.action.contains(" MTG の結果を入れる（"), "{}", t.action);
     // 種類の名前でも分ける (朝の知らせは名前で束ねる)
-    assert_eq!(t.junction_label, "定期 MTG（済み・ステージを進める）");
+    assert_eq!(t.junction_label, "定期 MTG（結果を入れる）");
     // 契約開始日が元の初回 MTG は、開始日の当日の記録も数える
     let t = run.one("J19", &[mark("J19", first(), "2026-12-11")]);
-    assert!(t.action.starts_with("MTG は済んでいます"), "{}", t.action);
+    assert!(t.action.contains(" MTG の結果を入れる（"), "{}", t.action);
     // 記録を読めなければ今の形のまま
     let t = run.one("J22", &[regular()]);
     assert_eq!(t.action, "次の定期 MTG を行う");
@@ -2207,7 +2207,10 @@ fn 使う項目がhubspotに無い決まりだけを止め_応募は作成日か
     let only_j11: Vec<&str> = run
         .rules
         .iter()
-        .filter(|r| r.properties().contains(&"bpo_20".to_string()))
+        // 電話したかを見るだけの項目 (J04c) は、無くても止めない
+        .filter(|r| {
+            r.properties().contains(&"bpo_20".to_string()) && r.rule.show_properties.is_empty()
+        })
         .map(|r| r.rule.id.as_str())
         .collect();
     let props = ObjectProperties {
@@ -4152,7 +4155,12 @@ fn mtgの記録があれば日を決める行とマネージャーの行は出�
         for (held, want) in [("2026-12-11", 0), ("2026-12-10", 1)] {
             let mut r = first_mtg_deal("2026-12-11", "");
             let last = [(r.id.clone(), held.parse::<NaiveDate>().unwrap())].into();
-            super::detect::mark_mtg_held(&run.rule(id), std::slice::from_mut(&mut r), &last);
+            super::detect::mark_mtg_held(
+                run.rule(id),
+                std::slice::from_mut(&mut r),
+                &last,
+                &run.cal,
+            );
             assert_eq!(run.at(id, &now, &[r]).tasks.len(), want, "{id} {held}");
         }
     }
@@ -4584,3 +4592,7 @@ fn j04e_次の日付が空の取引のステージと条件() {
     assert_eq!(r.rule.due.business_days, 1);
     assert!(!r.rule.can_mark_done && r.rule.lookback_days == Some(3650));
 }
+
+/// D245〜D249: 1 人がさばける量にする分け方・まとめ方
+#[path = "volume_tests.rs"]
+mod volume_tests;
