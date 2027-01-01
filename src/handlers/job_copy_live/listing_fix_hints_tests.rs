@@ -149,7 +149,7 @@ fn nested_quotes_do_not_leak_through_the_sheet() {
 }
 
 /// シートの引用と要約は、その行の取引を見られる人（担当と管理者）にだけ返す。ほかの人と、担当を決められないときは、
-/// 日付と種類だけ。確度・直し方・正しい値はだれにでも返す。内側の項目は必ず消す。
+/// 日付と種類だけで、直し方の文は「担当に確かめる」に替える。指摘・確度・正しい値はだれにでも返す。内側の項目は必ず消す。
 #[test]
 fn quotes_and_summaries_only_for_owners_and_admins() {
     let base = hints_from(&sheet("D1")).remove(&key()).unwrap();
@@ -169,11 +169,46 @@ fn quotes_and_summaries_only_for_owners_and_admins() {
             assert_eq!(text.contains(word), shown, "{scope:?} {word} {text}");
         }
         assert_eq!(h["text_hidden"], !shown);
-        assert_eq!(h["how"], "年間休日をそろえる");
+        assert_eq!(
+            h["how"],
+            if shown {
+                "年間休日をそろえる"
+            } else {
+                "担当に確かめる"
+            }
+        );
+        assert_eq!(h["detail"], "作り物の指摘");
         assert_eq!(h["value"], "年間休日 120 日");
         assert_eq!(h["confidence"], "確定");
         assert_eq!(h["basis"].as_array().unwrap().len(), 2);
         assert_eq!(h["related"][0]["date"], "2030-01-04");
+    }
+}
+
+/// 引用だけ・要約だけを隠す行でも、直し方の文は短くても空でも「担当に確かめる」に替える。隠すものが無い行は替えない。
+#[test]
+fn how_is_replaced_whenever_text_is_hidden() {
+    let quote = "2030-01-03 電話（要約）「作り物」";
+    let related = r#"[{"date":"2030-01-04","kind":"電話","line":"作り物の要約の文"}]"#;
+    for (basis, rel, how, want) in [
+        (quote, "[]", "作り物の人に聞く", "担当に確かめる"),
+        ("", related, "作り物の人に聞く", "担当に確かめる"),
+        (quote, related, "", "担当に確かめる"),
+        ("", "[]", "", ""),
+    ] {
+        let mut rows = sheet("D1");
+        rows[1][6] = how.into();
+        rows[1][8] = basis.into();
+        rows[1][9] = rel.into();
+        let base = hints_from(&rows).remove(&key()).unwrap();
+        let mut h = base.clone();
+        gate_hint(&mut h, &only(&["D2"]));
+        assert_eq!(h["how"], want, "{basis} {rel} {how}");
+        for scope in [PromiseScope::All, only(&["D1"])] {
+            let mut h = base.clone();
+            gate_hint(&mut h, &scope);
+            assert_eq!(h["how"], how, "{scope:?}");
+        }
     }
 }
 

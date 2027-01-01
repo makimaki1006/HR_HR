@@ -1062,9 +1062,13 @@ fn related_head(x: &Value) -> Value {
     json!({"date": date, "kind": kind, "line": ""})
 }
 
+/// 引用や要約を隠す行で、「直し方」の文の代わりに出す文。
+const ASK_OWNER: &str = "担当に確かめる";
+
 /// 見る人ごとに、引用と要約を外す（D281）。その行の取引の担当（取引の担当・コンサル担当）と管理者だけが文を見られ、
 /// ほかの人には根拠の日付と種類、関係するやり取りの日付と種類だけを返す。取引が 2 つ以上の行は、全部を見られる人だけ
-/// （シートの行はどの取引のやり取りかを持たないため）。内側の項目（`_deals`・`_basis`・`_related`）は必ず消す。
+/// （シートの行はどの取引のやり取りかを持たないため）。引用か要約を隠す行は、「直し方」の文もいつも [`ASK_OWNER`] に替える
+/// （AI がやり取りを読んで書く文で、言い回しや人の名前が写ることがあるため）。内側の項目（`_deals`・`_basis`・`_related`）は必ず消す。
 pub(super) fn gate_hint(hint: &mut Value, scope: &super::deal_access::PromiseScope) {
     let Some(map) = hint.as_object_mut() else {
         return;
@@ -1093,6 +1097,9 @@ pub(super) fn gate_hint(hint: &mut Value, scope: &super::deal_access::PromiseSco
         let related = related.iter().map(related_head).collect();
         (short, related, hidden)
     };
+    if hidden {
+        map.insert("how".into(), json!(ASK_OWNER));
+    }
     map.insert("basis".into(), json!(basis));
     map.insert("related".into(), json!(related));
     map.insert("text_hidden".into(), json!(hidden));
