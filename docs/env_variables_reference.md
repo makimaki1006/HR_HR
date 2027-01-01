@@ -722,7 +722,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `FLOW_WRITE_REPORT_DRAFT` | `button` | 定期 MTG の報告書の下書きを取引に保存するボタン | `CRM_WRITES_ENABLED` | `src/flow/drafts/regular_report.rs` |
 | `FLOW_ZOOM_CREATE` | `button` | アポの引き継ぎで Zoom の会議を作るボタン | `ZOOM_ACCOUNT_ID`・`ZOOM_CLIENT_ID`・`ZOOM_CLIENT_SECRET` と、Zoom のアプリに会議を作る・予定を読む権限 | `src/flow/drafts/apo_handover.rs` |
 | `FLOW_ZOOM_CREATE_FIRST_MTG` | `button` | 初回 MTG の Zoom の会議を作るボタン | `FLOW_ZOOM_CREATE` と同じ | `src/flow/drafts/first_meeting.rs` |
-| `FLOW_MAEKAKU_SLACK` | `button`・`auto` | 前日確認のまとめの投稿 | `FLOW_ENABLED=1`・監査 DB・Bot のトークン・投稿先のチャンネル (Bot を入れておく)。`auto` で、営業日の朝に 1 日 1 通、今日と翌営業日の商談を送る (時刻は設定 `maekaku.slack_time`、既定 08:00)。送れずに終わると、管理者の「土台の止まりの見張り」に出る | `src/flow/drafts/premeeting.rs` |
+| `FLOW_MAEKAKU_SLACK` | `button`・`auto` | 前日確認のまとめの投稿 | `FLOW_ENABLED=1`・監査 DB・Bot のトークン・投稿先のチャンネル (Bot を入れておく)。`auto` で、営業日の朝に 1 日 1 通、今日と翌営業日の商談を送る (時刻は設定 `maekaku.slack_time`、既定 08:00)。「送れた」と言えない日 (出ていない・届いたか分からない・始められない) は、理由を付けて管理者の「土台の止まりの見張り」とオーナーの朝の知らせに出る | `src/flow/drafts/premeeting.rs` |
 | `FLOW_MAEKAKU_AI` | `auto` (`button` では呼ばない) | 前日確認の判定に MiniMax を使う。呼ぶのは、人が下書きを開いたときと、`FLOW_MAEKAKU_SLACK=auto` の朝のまとめを作るとき | `MINIMAX_API_KEY` | `src/flow/drafts/premeeting.rs` |
 | `FLOW_MEETING_PREP_AI` | `button`・`auto` | 商談の下調べの 1 枚に MiniMax を使い、会社のサイトも読む | `MINIMAX_API_KEY` | `src/flow/drafts/meeting_prep.rs` |
 | `FLOW_ONE_ON_ONE_AI` | `auto` (`button` では呼ばない) | 1on1 の材料に MiniMax のまとめを足す | `MINIMAX_API_KEY` | `src/flow/drafts/one_on_one.rs` |

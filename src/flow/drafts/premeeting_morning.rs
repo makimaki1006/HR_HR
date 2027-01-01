@@ -7,27 +7,31 @@
 //! - 1 日 1 通: 送る前に `flow_actions` の行を取る ([`actions::once_auto`])。届いたか分からないときは送り直さない
 //! - 失敗は 10 分あけて 3 回まで。3 回目か、送る時間の最後の回でも HubSpot を読めなければ「作れませんでした」と
 //!   1 通送る (「対象なし」と読ませない)
-//! - その日の 1 通を送れずに終わったら、裏の処理の状態 ([`crate::bg_retry`]) に「止まっている」と残す
-//!   (管理者の見張りの表と、オーナーの朝の知らせに出る。HSA の見張りの代わり)
+//! - 毎回、今日と前の営業日の 1 通を監査 DB の記録で確かめ ([`Watch`])、「送れた」と言えなければ理由を付けて
+//!   見張り ([`crate::bg_retry`]) に残す (管理者の見張りの表と、オーナーの朝の知らせに出る。HSA の見張りの代わり)。
+//!   前の営業日も見るのは、朝の知らせの後で分かった分を、次の朝に知らせるため
 //! - 1 つの取引の通話だけ読めないときは、その取引を「確かめられない」の行にして続ける
 
 use std::time::Duration as StdDuration;
 
 use super::*;
-use crate::crm::talk_review::slack_bot::{chat_post, escape, SLACK_API};
+use crate::crm::talk_review::slack_bot::{chat_post, escape, MAYBE_POSTED, SLACK_API};
 use crate::flow::actions::{self, ActionId};
 use crate::flow::detect::BusinessCalendar;
+use crate::flow::watch::MAEKAKU_MORNING;
 use crate::flow::worker::FlowState;
 use crate::hubspot::deep_link::{hubspot_portal_id, record_url};
 use crate::hubspot::types::RecordType;
 
-/// 裏の処理の状態の名前
+/// メモリの記録に出す名前
 const TASK: &str = "flow.maekaku_morning";
 const TICK: StdDuration = StdDuration::from_secs(300);
 /// 送る時刻を過ぎても取り返す長さ (分)
 const CATCH_UP_MINUTES: i64 = 120;
 const RETRY_MINUTES: i64 = 10;
 const ATTEMPTS: u32 = 3;
+/// 「作れませんでした」とだけ送った日の、記録に残す文
+const NOT_MADE: &str = "まとめを作れず、「作れませんでした」とだけ送りました";
 /// 1 回の Search で読む件数
 const PAGE: usize = 200;
 /// 読むページの上限 (これを超えたら、全部読めたように見せず失敗にする)
@@ -68,6 +72,178 @@ struct Today {
     tries: u32,
     last: Option<DateTime<FixedOffset>>,
     done: bool,
+    /// もう試さない (最後の回も失敗した)
+    gave_up: bool,
+}
+
+/// その日の 1 通の記録
+#[derive(Debug, Clone, PartialEq)]
+enum Seen {
+    Nothing,
+    Row(FlowActionState, String),
+}
+
+/// その日の 1 通がどうなったか
+#[derive(Debug, PartialEq)]
+enum Fate {
+    Sent,
+    /// まだ送る時間の途中
+    Waiting,
+    /// 出ていない・出たか分からない
+    Bad(String),
+}
+
+/// `open` はまだ送る時間の途中でやり直せること、`error` はその日の最後の失敗
+fn fate(day: NaiveDate, seen: &Seen, open: bool, error: Option<&str>) -> Fate {
+    use FlowActionState::{Done, Failed, Reserved, Unknown};
+    let d = day.format("%m/%d");
+    let missing = |why: &str| Fate::Bad(format!("{d} の 1 通は出ていません（{why}）"));
+    match seen {
+        Seen::Row(Done, r) if r == NOT_MADE => Fate::Bad(format!("{d} は、{NOT_MADE}")),
+        Seen::Row(Done, _) => Fate::Sent,
+        Seen::Row(Reserved, _) if open => Fate::Waiting,
+        Seen::Row(Unknown | Reserved, r) => Fate::Bad(format!(
+            "{d} の 1 通は、出たか分かりません。送り直していないので、チャンネルを見てください（{}）",
+            if r.is_empty() { "送っている途中で止まりました" } else { r }
+        )),
+        Seen::Nothing | Seen::Row(Failed, _) if open => Fate::Waiting,
+        Seen::Row(Failed, r) => missing(r),
+        Seen::Nothing => missing(error.unwrap_or(
+            "送る時間に送った記録がありません。アプリが止まっていたか、送る時間の後に動かし始めました",
+        )),
+    }
+}
+
+/// 1 通が出たかの見張り
+#[derive(Default)]
+struct Watch {
+    /// もう変わらない記録 (読み直さない)
+    settled: BTreeMap<NaiveDate, Seen>,
+    errors: BTreeMap<NaiveDate, String>,
+    last_ok: Option<DateTime<chrono::Utc>>,
+}
+
+/// 見張りに書く中身
+#[derive(Debug, PartialEq)]
+struct Report {
+    /// 出ていない・分からない一番古い日
+    since: Option<NaiveDate>,
+    note: String,
+}
+
+fn key_of(day: NaiveDate) -> String {
+    format!("MAEKAKU:{day}")
+}
+
+impl Watch {
+    async fn seen(
+        &mut self,
+        audit: &crate::audit::AuditDb,
+        day: NaiveDate,
+        over: bool,
+        now: DateTime<FixedOffset>,
+    ) -> Result<Seen, String> {
+        if let Some(s) = self.settled.get(&day) {
+            return Ok(s.clone());
+        }
+        let rows = actions::load(audit, &key_of(day), now.with_timezone(&chrono::Utc)).await?;
+        let Some(r) = rows.into_iter().next() else {
+            if over {
+                self.settled.insert(day, Seen::Nothing);
+            }
+            return Ok(Seen::Nothing);
+        };
+        if r.state == FlowActionState::Done {
+            let at = DateTime::parse_from_rfc3339(&r.at)
+                .ok()
+                .map(|t| t.with_timezone(&chrono::Utc));
+            self.last_ok = self.last_ok.max(at);
+        }
+        let seen = Seen::Row(r.state, r.result);
+        if r.state == FlowActionState::Done || (over && r.state != FlowActionState::Reserved) {
+            self.settled.insert(day, seen.clone());
+        }
+        Ok(seen)
+    }
+
+    /// 今日 (送る時刻を過ぎていれば) と前の営業日の 1 通を確かめる
+    async fn check(
+        &mut self,
+        audit: &crate::audit::AuditDb,
+        now: DateTime<FixedOffset>,
+        at: i64,
+        cal: &BusinessCalendar,
+        gave_up: bool,
+    ) -> Report {
+        let day = now.date_naive();
+        let m = chrono::Timelike::num_seconds_from_midnight(&now) as i64 / 60;
+        let prev = cal.sub(day, 1);
+        self.settled.retain(|d, _| *d >= prev);
+        self.errors.retain(|d, _| *d >= prev);
+        let mut days = vec![prev];
+        if cal.is_business_day(day) && m >= at {
+            days.push(day);
+        }
+        let (mut since, mut notes, mut waiting) = (None, Vec::new(), false);
+        for d in days {
+            let in_time = d == day && m < at + CATCH_UP_MINUTES;
+            let seen = match self.seen(audit, d, !in_time, now).await {
+                Ok(s) => s,
+                Err(e) => {
+                    since = since.or(Some(d));
+                    notes.push(format!(
+                        "送った記録を読めず、{} の 1 通が出たか分かりません（{e}）",
+                        d.format("%m/%d")
+                    ));
+                    break;
+                }
+            };
+            let error = self.errors.get(&d).map(String::as_str);
+            // 動かし始める前の日は数えない
+            if d != day && seen == Seen::Nothing && error.is_none() {
+                match actions::any_between(audit, "MAEKAKU:", &key_of(d)).await {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(_) => {
+                        self.settled.remove(&d);
+                        continue;
+                    }
+                }
+            }
+            match fate(d, &seen, in_time && !gave_up, error) {
+                Fate::Sent => {}
+                Fate::Waiting => waiting = true,
+                Fate::Bad(n) => {
+                    since = since.or(Some(d));
+                    notes.push(n);
+                }
+            }
+        }
+        if notes.is_empty() && waiting {
+            notes.push("今日の 1 通はまだ送っていません（送る時間の途中です）".into());
+        }
+        Report {
+            since,
+            note: notes.join("。"),
+        }
+    }
+
+    fn write(&self, r: Report, at: i64) {
+        let since = r.since.map(|d| {
+            (d.and_time(chrono::NaiveTime::MIN) + Duration::minutes(at) - Duration::hours(9))
+                .and_utc()
+        });
+        let failures = u32::from(since.is_some());
+        crate::bg_retry::report(MAEKAKU_MORNING, failures, 1, since, self.last_ok);
+        crate::bg_retry::describe(MAEKAKU_MORNING, r.note);
+    }
+}
+
+/// 送れるかどうかも分からない状態を、見張りに書く
+fn report_blocked(why: String, last_ok: Option<DateTime<chrono::Utc>>) {
+    let now = Some(chrono::Utc::now());
+    crate::bg_retry::report(MAEKAKU_MORNING, 1, 1, now, last_ok);
+    crate::bg_retry::describe(MAEKAKU_MORNING, why);
 }
 
 impl Today {
@@ -94,19 +270,42 @@ impl Today {
 /// 朝の周回を始める。動かす設定でなければ何もしない
 pub fn spawn_worker(state: Arc<crate::AppState>) {
     if !FlowState::global().enabled || SLACK.mode() != FlowSwitchMode::Auto {
+        if SLACK.mode() == FlowSwitchMode::Auto {
+            report_blocked(
+                "FLOW_ENABLED が入っていないので、始められません。1 通も出ません".into(),
+                None,
+            );
+        }
         tracing::info!("前確のまとめ: 無効 (FLOW_ENABLED=1 と FLOW_MAEKAKU_SLACK=auto のときだけ)");
         return;
     }
     let (Some(hubspot), Some(audit)) = (state.crm_hubspot(), state.audit.clone()) else {
         tracing::warn!("前確のまとめ: 無効 (HubSpot の鍵か監査 DB が無い)");
+        report_blocked(
+            "HubSpot の鍵か監査 DB が無いので、始められません。1 通も出ません".into(),
+            None,
+        );
         return;
     };
     let hubspot = Arc::new(hubspot.background());
     tracing::info!("前確のまとめ: 有効");
     tokio::spawn(async move {
-        let mut today = Today::default();
         loop {
-            tick(&state, &hubspot, &audit, &mut today).await;
+            let (s, h, a) = (state.clone(), hubspot.clone(), audit.clone());
+            let run = tokio::spawn(async move {
+                let (mut today, mut watch) = (Today::default(), Watch::default());
+                loop {
+                    tick(&s, &h, &a, &mut today, &mut watch).await;
+                    tokio::time::sleep(TICK).await;
+                }
+            });
+            // 終わらない周回なので、ここに来るのは途中で落ちたときだけ。始め直す (送ったかは監査 DB の記録で決まる)
+            let _: Result<(), _> = run.await;
+            tracing::error!("前確のまとめ: 周回が途中で止まりました。始め直します");
+            report_blocked(
+                "周回が途中で止まり、始め直しています。今日の 1 通が出たか分かりません".into(),
+                None,
+            );
             tokio::time::sleep(TICK).await;
         }
     });
@@ -117,6 +316,7 @@ async fn tick(
     hubspot: &Arc<HubSpotClient>,
     audit: &crate::audit::AuditDb,
     today: &mut Today,
+    watch: &mut Watch,
 ) {
     let now = chrono::Utc::now().with_timezone(&jst());
     // 設定を読めないと、送る時刻も送り先も決められない。次の周回で読み直す
@@ -124,6 +324,14 @@ async fn tick(
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(error = %e, "前確のまとめ: 設定を読めませんでした");
+            // 今日の分がもう出ていれば、前の書き込みのままにする
+            let sent = watch.settled.get(&now.date_naive());
+            if !matches!(sent, Some(Seen::Row(FlowActionState::Done, _))) {
+                report_blocked(
+                    format!("設定を読めないので、1 通を送れません。今日の分が出たかも分かりません（{e}）"),
+                    watch.last_ok,
+                );
+            }
             return;
         }
     };
@@ -143,36 +351,47 @@ async fn tick(
     let (days, yearly) = cfg.holiday_set();
     let cal = BusinessCalendar::new(days, yearly);
     let at = minutes_of(&setting_text(&ctx, &SLACK_TIME)).unwrap_or(8 * 60);
-    if !due(now, at, &cal) || !today.take(now) {
-        return;
+    if due(now, at, &cal) && today.take(now) {
+        attempt(&ctx, audit, &cal, at, today, watch).await;
     }
+    let gave_up = today.gave_up && today.day == Some(now.date_naive());
+    let report = watch.check(audit, now, at, &cal, gave_up).await;
+    watch.write(report, at);
+}
+
+/// 1 回試す。失敗の理由は見張りに出すので残す
+async fn attempt(
+    ctx: &DraftCtx,
+    audit: &crate::audit::AuditDb,
+    cal: &BusinessCalendar,
+    at: i64,
+    today: &mut Today,
+    watch: &mut Watch,
+) {
+    let now = ctx.now;
     let _task = crate::mem_watch::task(TASK);
     let last_try = today.tries >= ATTEMPTS || last_slot(now, at);
-    match send_today(&ctx, audit, &cal, last_try).await {
-        Ok(done) => {
-            today.done = done;
-            crate::bg_retry::report(TASK, 0, 1, None, Some(chrono::Utc::now()));
+    match send_today(ctx, audit, cal, last_try).await {
+        // 出たかどうかは、残った記録で [`Watch`] が決める
+        Ok(()) => {
+            today.done = true;
+            watch.errors.remove(&now.date_naive());
         }
         Err(e) => {
             tracing::warn!(error = %e, tries = today.tries, "前確のまとめ: 送れませんでした");
-            if last_try {
-                crate::bg_retry::report(TASK, 1, 1, Some(chrono::Utc::now()), None);
-                crate::bg_retry::describe(
-                    TASK,
-                    format!("今日の前確のまとめを送れていません（{e}）"),
-                );
-            }
+            today.gave_up = last_try;
+            watch.errors.insert(now.date_naive(), e);
         }
     }
 }
 
-/// 今日の 1 通を作って送る。`Ok(true)` は今日はもうしない、`Ok(false)` は後でやり直す
+/// 今日の 1 通を作って送る。`Ok` は今日はもうしない (出たとは限らない)、`Err` は後でやり直す
 async fn send_today(
     ctx: &DraftCtx,
     audit: &crate::audit::AuditDb,
     cal: &BusinessCalendar,
     last_try: bool,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let channel = slack_channel(ctx);
     let token = ["FLOW_MAEKAKU_SLACK_TOKEN", "TALK_REVIEW_SLACK_BOT_TOKEN"]
         .iter()
@@ -186,31 +405,34 @@ async fn send_today(
     }
     let day = ctx.now.date_naive();
     // もう送った・届いたか分からないなら、HubSpot を読まずに終わる
-    let id = ActionId::new(&format!("MAEKAKU:{day}"), "premeeting", "slack");
+    let id = ActionId::new(&key_of(day), "premeeting", "slack");
     let before = actions::load(audit, &id.task_key, ctx.now.with_timezone(&chrono::Utc)).await?;
     if before.iter().any(|a| a.state != FlowActionState::Failed) {
-        return Ok(true);
+        return Ok(());
     }
     let target = cal.add(day + Duration::days(1), 0);
-    let text = match compose(&DRAFTER, ctx, target).await {
-        Ok(t) => t,
+    let (text, made) = match compose(&DRAFTER, ctx, target).await {
+        Ok(t) => (t, true),
         Err(e) if last_try => {
             tracing::warn!(error = %e.0, "前確のまとめ: 作れませんでした");
-            escape(&failed_text(target))
+            (escape(&failed_text(target)), false)
         }
         Err(e) => return Err(e.0),
     };
     let sent = actions::once_auto(audit, &id, &SLACK, move || async move {
-        post(SLACK_API, &token, &channel, &text).await
+        match post(SLACK_API, &token, &channel, &text).await {
+            SendOutcome::Done(_) if !made => SendOutcome::Done(NOT_MADE.into()),
+            o => o,
+        }
     })
     .await?;
     match sent {
         // スイッチが閉じていた
-        None => Ok(true),
+        None => Ok(()),
         Some(r) if r.action.state == FlowActionState::Failed => Err(r.action.result),
         Some(r) => {
-            tracing::info!(state = ?r.action.state, "前確のまとめ: 送りました");
-            Ok(true)
+            tracing::info!(state = ?r.action.state, "前確のまとめ: 送り終えました");
+            Ok(())
         }
     }
 }
@@ -239,8 +461,8 @@ async fn post(api: &str, token: &str, channel: &str, text: &str) -> SendOutcome 
     });
     match chat_post(&http, api, token, &body).await {
         Ok(_) => SendOutcome::Done("チャンネルへ送りました".into()),
-        Err(e) if e.maybe_sent => {
-            SendOutcome::Unknown(format!("届いたか分かりません（{}）", e.reason))
+        Err(e) if e.maybe_sent || MAYBE_POSTED.contains(&e.reason.as_str()) => {
+            SendOutcome::Unknown(format!("Slack の答え: {}", e.reason))
         }
         Err(e) => SendOutcome::Failed(format!("送れませんでした（{}）", e.reason)),
     }
@@ -638,5 +860,151 @@ mod tests {
             post(&odd, "t", "C1", "x").await,
             SendOutcome::Unknown(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn slack_の中の失敗は届いたか分からないとする() {
+        for e in ["internal_error", "fatal_error"] {
+            let base = spawn_fake(Arc::new(
+                move |_: &str, _: &str, _: &Value| json!({"ok": false, "error": e}),
+            ))
+            .await
+            .0;
+            assert!(
+                matches!(post(&base, "t", "C1", "x").await, SendOutcome::Unknown(_)),
+                "{e}"
+            );
+        }
+    }
+
+    const AT: i64 = 8 * 60;
+
+    /// その日の 1 通の記録を、本番と同じ道で残す
+    async fn put(audit: &crate::audit::AuditDb, day: &str, outcome: SendOutcome) {
+        let id = ActionId::new(&format!("MAEKAKU:{day}"), "premeeting", "slack");
+        actions::once(audit, &id, "auto", actions::What::send(), move || async {
+            outcome
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn look(audit: &crate::audit::AuditDb, now: &str, gave_up: bool) -> Report {
+        let cal = cs_assigned::calendar(&[]);
+        Watch::default()
+            .check(audit, at(now), AT, &cal, gave_up)
+            .await
+    }
+
+    #[tokio::test]
+    async fn 送れたと言えない日は理由を付けて見張りに出す() {
+        let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+        // 動かし始める前 (記録が 1 つも無い)。休みの日と、送る時刻の前は何も言わない
+        for now in ["2026-12-13T09:00:00+09:00", "2026-12-14T07:00:00+09:00"] {
+            let r = look(&audit, now, false).await;
+            assert!(r.since.is_none() && r.note.is_empty(), "{r:?}");
+        }
+        // 送る時間の途中はまだ。あきらめた後と、時間が終わった後 (起動が遅れた日も) は出ていない
+        let r = look(&audit, "2026-12-14T08:20:00+09:00", false).await;
+        assert!(
+            r.since.is_none() && r.note.contains("まだ送っていません"),
+            "{r:?}"
+        );
+        for (now, gave_up) in [
+            ("2026-12-14T08:20:00+09:00", true),
+            ("2026-12-14T13:00:00+09:00", false),
+        ] {
+            let r = look(&audit, now, gave_up).await;
+            assert!(r.since.is_some(), "{r:?}");
+            assert!(r.note.contains("12/14 の 1 通は出ていません"), "{r:?}");
+        }
+
+        // 送れた日は正常。次の日の朝の前も正常のまま
+        put(&audit, "2026-12-14", SendOutcome::Done("送りました".into())).await;
+        for now in ["2026-12-14T08:06:00+09:00", "2026-12-15T07:30:00+09:00"] {
+            let r = look(&audit, now, false).await;
+            assert!(r.since.is_none() && r.note.is_empty(), "{r:?}");
+        }
+        // 前の営業日に朝の間ずっと止まっていた
+        let r = look(&audit, "2026-12-16T08:01:00+09:00", false).await;
+        assert!(r.note.contains("12/15 の 1 通は出ていません"), "{r:?}");
+
+        // 届いたか分からないときは、その場ですぐ出し、次の営業日の朝にも残す
+        put(
+            &audit,
+            "2026-12-16",
+            SendOutcome::Unknown("Slack の答え: x".into()),
+        )
+        .await;
+        for now in ["2026-12-16T08:06:00+09:00", "2026-12-17T08:01:00+09:00"] {
+            let r = look(&audit, now, false).await;
+            assert!(r.since.is_some(), "{r:?}");
+            assert!(
+                r.note.contains("12/16 の 1 通は、出たか分かりません"),
+                "{r:?}"
+            );
+        }
+        // 断られた
+        put(
+            &audit,
+            "2026-12-17",
+            SendOutcome::Failed("送れませんでした（x）".into()),
+        )
+        .await;
+        let r = look(&audit, "2026-12-17T10:00:00+09:00", false).await;
+        assert!(
+            r.note
+                .contains("12/17 の 1 通は出ていません（送れませんでした（x））"),
+            "{r:?}"
+        );
+        // 「作れませんでした」とだけ送った
+        put(&audit, "2026-12-18", SendOutcome::Done(NOT_MADE.into())).await;
+        let r = look(&audit, "2026-12-18T10:00:00+09:00", false).await;
+        assert!(
+            r.since.is_some() && r.note.contains("とだけ送りました"),
+            "{r:?}"
+        );
+
+        // 送っている途中で止まった (予約のまま)。時間の途中は待ち、終わったら分からない
+        put(&audit, "2026-12-21", SendOutcome::Done("x".into())).await;
+        conn.lock()
+            .unwrap()
+            .execute(
+                "UPDATE flow_actions SET state = 'reserved', result = '', \
+                 reserved_at = '2026-12-20T23:01:00.000Z' WHERE task_key = 'MAEKAKU:2026-12-21'",
+                [],
+            )
+            .unwrap();
+        let r = look(&audit, "2026-12-21T08:05:00+09:00", true).await;
+        assert!(
+            r.note.contains("12/21 の 1 通は、出たか分かりません"),
+            "{r:?}"
+        );
+        let r = look(&audit, "2026-12-21T08:30:00+09:00", false).await;
+        assert!(
+            r.note.contains("12/21 の 1 通は、出たか分かりません"),
+            "{r:?}"
+        );
+
+        // 記録を読めない
+        conn.lock()
+            .unwrap()
+            .execute("DROP TABLE flow_actions", [])
+            .unwrap();
+        let r = look(&audit, "2026-12-21T08:30:00+09:00", false).await;
+        assert!(
+            r.since.is_some() && r.note.contains("記録を読めず"),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn 始められない_設定を読めないときは_理由が見張りの表に出る() {
+        report_blocked("設定を読めないので、1 通を送れません".into(), None);
+        let now = at("2026-12-15T09:00:00+09:00");
+        let rows = crate::flow::watch::bg_rows(&crate::bg_retry::snapshot(), now);
+        let r = rows.iter().find(|r| r.name == MAEKAKU_MORNING).unwrap();
+        assert_eq!(r.state, crate::flow::watch::WatchState::Failed);
+        assert_eq!(r.note, "設定を読めないので、1 通を送れません");
     }
 }

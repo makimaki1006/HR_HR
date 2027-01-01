@@ -218,6 +218,19 @@ fn status_of(r: &Row, now: DateTime<Utc>) -> FlowActionStatus {
     }
 }
 
+/// 鍵が `from` 以上 `to` 未満の「やること」の記録が 1 つでもあるか
+pub async fn any_between(audit: &AuditDb, from: &str, to: &str) -> Result<bool, String> {
+    let (from, to) = (from.to_string(), to.to_string());
+    blocking(audit, move |t| {
+        t.query(
+            "SELECT task_key FROM flow_actions WHERE task_key >= ?1 AND task_key < ?2 LIMIT 1",
+            &[&from, &to],
+        )
+        .map(|r| !r.is_empty())
+    })
+    .await
+}
+
 /// 「やること」1 件の動きの結果を全部読む。会議は、同じ取引の別の行から作ったものも入れる。
 /// 「分からない」もののうち HubSpot への書き込みは、CRM の台帳の結果に直す
 pub async fn load(

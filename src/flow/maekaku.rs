@@ -572,7 +572,7 @@ fn day_text(title: &str, lines: &[(Status, String)], ai: bool, red: &str) -> Str
     out.push_str(&if ai {
         format!("🔴 未実施 {r}件 / 🟡 要フォロー {y}件 / ✅ 前確済み {g}件")
     } else {
-        format!("🔴 未実施 {r}件 / 🟡 架電の記録あり・要確認 {y}件")
+        format!("🔴 未実施 {r}件 / 🟡 要確認 {y}件")
     });
     let yellow = if ai {
         "🟡 要フォロー(本人未達 or 前確と確認できず)"
@@ -635,6 +635,12 @@ pub fn summary_text(x: &Summary) -> String {
             "🔴 未実施 — 商談の前に前確を",
         ));
         out.push_str("\n\n");
+    } else {
+        // 0 件を確かめたのか、見ていないのかが分かるように書く
+        out.push_str(&format!(
+            "📅 今日({})の商談はありません。\n\n",
+            x.today.format("%m/%d")
+        ));
     }
     out.push_str(&day_text(
         &format!("📞 前確チェック({}の商談", x.target.format("%m/%d")),
@@ -1021,7 +1027,10 @@ mod tests {
         let s = text(&[], &lines, 1, true);
         let head =
             "📞 前確チェック(12/16の商談 3件)\n🔴 未実施 1件 / 🟡 要フォロー 1件 / ✅ 前確済み 1件";
-        assert!(s.starts_with(head), "{s}");
+        assert!(
+            s.starts_with(&format!("📅 今日(12/15)の商談はありません。\n\n{head}")),
+            "{s}"
+        );
         let i_red = s.find("🔴 未実施 — 今日中に前確を").unwrap();
         let i_yel = s
             .find("🟡 要フォロー(本人未達 or 前確と確認できず)")
@@ -1054,10 +1063,7 @@ mod tests {
 
         // AI を止めている間は「済み」の件数を出さず、判定していないと書く
         let s = text(&[], &lines[1..], 0, false);
-        assert!(
-            s.contains("🔴 未実施 1件 / 🟡 架電の記録あり・要確認 1件\n"),
-            "{s}"
-        );
+        assert!(s.contains("🔴 未実施 1件 / 🟡 要確認 1件\n"), "{s}");
         assert!(
             !s.contains("前確済み") && s.contains("判定していません"),
             "{s}"

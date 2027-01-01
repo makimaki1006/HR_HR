@@ -422,6 +422,9 @@ pub(super) fn valid_repo(r: &str) -> bool {
 /// 朝の知らせ (DM) が届かなかった宛先の行の名前。オーナーの知らせには別の欄で書くので、この表だけに出す
 pub const NOTICE_RECIPIENTS: &str = "朝の知らせの宛先";
 
+/// 前日の確認のまとめ (営業日の朝の Slack の 1 通) の行の名前。続けて失敗した回数でなく、どの日の 1 通がどうなったかを書く
+pub const MAEKAKU_MORNING: &str = "前日の確認のまとめ（朝の Slack の 1 通）";
+
 /// HR_HR の背景の処理。続けて失敗して止まっているものを「止まっている」にする
 pub fn bg_rows(tasks: &[BgTaskStatus], now: DateTime<FixedOffset>) -> Vec<WatchRow> {
     let t = |s: &Option<String>| {
@@ -448,6 +451,25 @@ pub fn bg_rows(tasks: &[BgTaskStatus], now: DateTime<FixedOffset>) -> Vec<WatchR
                         task.detail.clone()
                     } else {
                         "最後の知らせで、届かなかった人はいません".into()
+                    },
+                };
+            }
+            if task.name == MAEKAKU_MORNING {
+                let bad = task.failures > 0;
+                return WatchRow {
+                    source: "HR_HR".into(),
+                    name: task.name.clone(),
+                    state: if bad {
+                        WatchState::Failed
+                    } else {
+                        WatchState::Ok
+                    },
+                    last_at: t(&task.last_ok_at).map(iso),
+                    stopped_days: None,
+                    note: if task.detail.is_empty() {
+                        "送る日の 1 通が出たかを、送った記録で見ています".into()
+                    } else {
+                        task.detail.clone()
                     },
                 };
             }
