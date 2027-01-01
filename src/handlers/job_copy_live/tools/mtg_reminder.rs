@@ -1473,6 +1473,12 @@ pub(crate) async fn refresh_promise_sources(service: &JobReadService) -> (bool, 
     (deals && sheets && phone, phone)
 }
 
+/// 電話の要約が手元に無いときだけ読む。手元にある・シートの設定が無いときは `None`、読みに行ったら読めたかを返す。
+pub(crate) async fn load_phone_if_missing() -> Option<bool> {
+    let cq = crate::handlers::call_quality::routes::cq_state().ok()?;
+    cs::load_call_summary_if_missing(&cq.client, &cq.store).await
+}
+
 /// 約束の一覧（`only` があればその取引だけ）。画面と同じ記録・同じ組み立てから作る。
 ///
 /// **手元の値だけを使い、期限を過ぎていても取りに行かない**（取り直しは [`refresh_promise_sources`] と、

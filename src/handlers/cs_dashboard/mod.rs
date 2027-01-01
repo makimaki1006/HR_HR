@@ -863,6 +863,18 @@ pub(crate) async fn held_call_summary(store: &SheetStore) -> Option<Arc<SheetDat
     store.latest(SHEET_CALL_SUMMARY).await
 }
 
+/// 電話の要約が手元に無ければ読みに行く。手元にあれば (期限を過ぎていても) 読まずに `None`、
+/// 読みに行ったら読めたかを返す。先読み (`SHEETS`) に入れていないので、再起動の後はだれかが読むまで手元に無い。
+pub(crate) async fn load_call_summary_if_missing(
+    client: &SheetsClient,
+    store: &SheetStore,
+) -> Option<bool> {
+    if held_call_summary(store).await.is_some() {
+        return None;
+    }
+    Some(load_call_summary(client, store, false).await.is_some())
+}
+
 /// 見張り役が営業日の朝に呼ぶ取り直し。(シートを読めたか, 電話の要約を読めたか) を返す。
 /// 直近 1 周期に取り直していればシートは読まない。「見ている人がいる」とは数えない。
 pub(crate) async fn refresh_for_morning(client: &SheetsClient, store: &SheetStore) -> (bool, bool) {
