@@ -205,6 +205,8 @@ struct Inner {
     owner_jobs: Vec<OwnerJob>,
     /// 直近に数えたとき、HubSpot を読めずに途中で止まった決まり
     owner_failed: HashSet<String>,
+    /// 直近に数えたとき、数え残した担当者の人数 (決まりID → 人数。ログに出す)
+    owner_left: HashMap<String, usize>,
     /// 決まりの表が変わった (次の周回は全部読み直す)
     dirty: bool,
     /// 全部の決まりを一度は読もうとした (それまでは応答の as_of を空にし、「0 件」と読ませない)
@@ -308,6 +310,8 @@ pub struct Snapshot {
     pub owners: Option<(DateTime<FixedOffset>, Owners)>,
     /// 別の決まりの行をまとめた行 (まとめた先の key → まとめた決まりの ID。`fold_into`)
     pub folded: HashMap<String, String>,
+    /// ログに出す、周回の中身 ([`super::cycle_log`])
+    pub diag: super::cycle_log::CycleDiag,
 }
 
 /// 見張り役の状態 (プロセスに 1 つ)
@@ -2309,6 +2313,22 @@ impl FlowState {
             .map(|(id, o)| (id.clone(), o.email.to_ascii_lowercase()))
             .collect();
         let owners = inner.owners.clone();
+        let diag = super::cycle_log::CycleDiag {
+            rules: (cfg.rules.iter())
+                .filter(|r| r.enabled)
+                .map(|r| (r.id.clone(), r.label.clone()))
+                .collect(),
+            unread: (searched.iter())
+                .filter(|r| !inner.records.contains_key(&r.rule.id))
+                .map(|r| r.rule.id.clone())
+                .collect(),
+            winback_pending: (rules.iter())
+                .filter_map(|r| {
+                    let n = inner.records.get(&r.rule.id)?.winback.pending;
+                    (n > 0).then(|| (r.rule.id.clone(), n))
+                })
+                .collect(),
+        };
         drop(inner);
         let snap = Snapshot {
             as_of: ever_complete.then_some(now),
@@ -2325,6 +2345,7 @@ impl FlowState {
             unread_rules,
             owners,
             folded,
+            diag,
         };
         if let Ok(mut r) = self.redo.write() {
             *r = redo;
@@ -2347,9 +2368,11 @@ impl FlowState {
         let started = Instant::now();
         let mut stats = ReadStats::default();
         let jobs = std::mem::take(&mut self.inner.lock().await.owner_jobs);
+        let mut left = HashMap::new();
         for job in jobs {
             let mut counted = Vec::new();
             let mut stopped = false;
+            let total = job.todo.len();
             for id in job.todo {
                 if started.elapsed() >= OWNER_COUNTS_LIMIT {
                     tracing::warn!(rule = %job.rule.rule.id, counted = counted.len(), "flow: 担当ごとの件数を時間の上限で切り上げました");
@@ -2397,6 +2420,9 @@ impl FlowState {
             }
             let mut inner = self.inner.lock().await;
             let rule = job.rule.rule.id;
+            if total > counted.len() {
+                left.insert(rule.clone(), total - counted.len());
+            }
             if stopped {
                 inner.owner_failed.insert(rule.clone());
             } else {
@@ -2404,7 +2430,42 @@ impl FlowState {
             }
             inner.owner_counts.entry(rule).or_default().extend(counted);
         }
+        self.inner.lock().await.owner_left = left;
         stats
+    }
+
+    /// 周回の中身をログに出す ([`super::cycle_log`])。出すかは `gate` が決める
+    pub async fn log_cycle(&self, gate: &mut super::cycle_log::Gate, audit: Option<&AuditDb>) {
+        let stored = super::cycle_log::StoredView::of(&self.settings(audit).await);
+        let snap = self.snapshot();
+        let tasks: Vec<&FlowTask> = (snap.tasks.iter()).filter(|t| !self.is_hidden(t)).collect();
+        let lines = super::cycle_log::build(
+            &snap.diag,
+            &tasks,
+            snap.go_live,
+            &snap.problems,
+            &self.owner_counts_left(),
+            &stored,
+        );
+        if !gate.open(Instant::now(), &lines.changing) {
+            return;
+        }
+        for l in lines.counts.iter().chain(&lines.changing) {
+            tracing::info!("{l}");
+        }
+        tracing::info!("{}", lines.unassigned);
+    }
+
+    /// 直近に数えたとき、担当ごとの件数を数え残した担当者の人数 (決まりID, 人数)。周回の途中なら空
+    pub fn owner_counts_left(&self) -> Vec<(String, usize)> {
+        let Ok(inner) = self.inner.try_lock() else {
+            return Vec::new();
+        };
+        let mut v: Vec<(String, usize)> = (inner.owner_left.iter())
+            .map(|(k, n)| (k.clone(), *n))
+            .collect();
+        v.sort();
+        v
     }
 
     /// 応答を作る (担当者・つなぎ目で絞り、「済み」を押した行を外す)
@@ -3251,6 +3312,7 @@ pub fn recent_marks(
 
 /// 起動時に周回を始める (`FLOW_ENABLED` が無ければ何もしない。HubSpot も読まない)
 pub fn spawn_worker(state: Arc<crate::AppState>) {
+    super::cycle_log::spawn_admin_check(state.clone());
     start_worker(FlowState::global(), state);
 }
 
@@ -3269,6 +3331,7 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
     tracing::info!("流れの見張り役: 有効");
     tokio::spawn(async move {
         let boot = Instant::now();
+        let mut gate = super::cycle_log::Gate::default();
         tokio::time::sleep(FIRST_DELAY).await;
         loop {
             let started = Instant::now();
@@ -3316,6 +3379,7 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
                     "流れの見張り役: 担当ごとの件数を数えました"
                 );
             }
+            flow.log_cycle(&mut gate, state.audit.as_ref()).await;
             let pre = {
                 let _task = crate::mem_watch::task("flow.prebuild");
                 super::drafts::build::Drafts::global()

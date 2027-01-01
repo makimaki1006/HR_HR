@@ -18,6 +18,7 @@
 //! `FLOW_ENABLED=1` のときだけ動く (無ければ HubSpot を 1 回も読まない)。
 
 pub mod actions;
+pub mod cycle_log;
 pub mod deal_records;
 pub mod detect;
 pub mod drafts;

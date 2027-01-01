@@ -157,6 +157,28 @@ pub fn update_account_role(turso: &TursoDb, account_id: &str, role: &str) -> Res
     )
 }
 
+/// 管理者の役割 (role = admin) なのに `admin_emails` に無い人の人数と、そのうち無効にした人の人数 (起動時のログ用。メールは返さない)
+pub fn admins_not_listed(
+    audit: &AuditDb,
+    admin_emails: &[String],
+) -> Result<(usize, usize), String> {
+    let rows = audit.turso().query(
+        "SELECT email, disabled_at FROM accounts WHERE role = 'admin'",
+        &[],
+    )?;
+    let out: Vec<bool> = rows
+        .iter()
+        .filter(|r| {
+            let e = get_str(r, "email");
+            !admin_emails
+                .iter()
+                .any(|a| a.trim().eq_ignore_ascii_case(e.trim()))
+        })
+        .map(|r| !get_str(r, "disabled_at").is_empty())
+        .collect();
+    Ok((out.len(), out.iter().filter(|d| **d).count()))
+}
+
 /// アカウント全件取得 (管理者画面用、最大 limit 件)。
 pub fn list_accounts(turso: &TursoDb, limit: i64) -> Vec<AccountRow> {
     let rows = turso
