@@ -81,8 +81,8 @@ fn tasks_with(
             midnight(day).timestamp()
         ))
     };
-    let r = record(d, today, &cal, done).unwrap();
-    detect(rule, &[r], &ctx).tasks
+    let r = record(d, today, today, &cal, done);
+    detect(rule, &Vec::from_iter(r), &ctx).tasks
 }
 
 #[test]
@@ -141,10 +141,37 @@ fn 済みの後は新しい応募が来たときだけまた出る() {
         "架空の取引（報告の記録が見つからない応募 1 件）"
     );
     assert_eq!(again.due_on, "2026-12-18");
-    // 応募の日は前でも、済みの後に HubSpot に入った応募は出る
+    // 応募の日は前でも、済みの後に HubSpot に入った応募は、入った日の翌日に出る
     let mut late = deal(&[("1", "2026-12-14"), ("4", "2026-12-15")]);
     late.missing[1].entered = day("2026-12-17");
-    assert_eq!(show("2026-12-17T10:00:00+09:00", &late).len(), 1);
+    assert!(show("2026-12-17T18:00:00+09:00", &late).is_empty());
+    assert_eq!(show("2026-12-18T10:00:00+09:00", &late).len(), 1);
+}
+
+/// 遅れて入った応募の行を済みにしても、同じ日に後から入った応募は消えない
+#[test]
+fn 済みにした日に入った応募も必ずまた出る() {
+    let mut d = deal(&[("1", "2026-12-15"), ("2", "2026-12-14")]);
+    d.missing[1].entered = day("2026-12-16"); // 取り込みが遅れた
+    let morning = tasks("2026-12-16T09:00:00+09:00", &d).remove(0);
+    let marks = BTreeSet::from([morning.key]);
+    // 午後に普通の応募が入る。翌日、遅れた応募と一緒に出る
+    let late = MissingApp {
+        id: "3".into(),
+        day: day("2026-12-16"),
+        entered: day("2026-12-16"),
+    };
+    d.missing.push(late);
+    assert!(tasks_with("2026-12-16T17:00:00+09:00", &d, &marks, None).is_empty());
+    let next = tasks_with("2026-12-17T09:00:00+09:00", &d, &marks, None).remove(0);
+    assert!(next.title.contains("2 件"), "{}", next.title);
+
+    // 集計が前の日の分なら、その日の続きが入っていないかもしれないので、その日は番号に使わない
+    let cal = BusinessCalendar::default();
+    let (a, today) = (deal(&[("1", "2026-12-15")]), day("2026-12-16"));
+    let none = |_: NaiveDate| false;
+    assert!(pending(&a.missing, day("2026-12-15"), today, &cal, none).is_none());
+    assert!(pending(&a.missing, today, today, &cal, none).is_some());
 }
 
 #[test]

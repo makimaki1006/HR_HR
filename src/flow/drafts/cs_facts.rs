@@ -9,7 +9,7 @@ use super::cs_assigned::{contact_emails, first_company, owner_name_of, parse_day
 use super::listing_status::ListingRow;
 use super::*;
 use crate::flow::FlowObjectType;
-use crate::handlers::job_copy_live::flow_feed::import_stopped;
+use crate::handlers::job_copy_live::flow_feed::{reclogi_last, unconfirmed};
 use crate::hubspot::{deep_link, HubSpotRecord, RecordType};
 
 const LISTING: &str = "0-420";
@@ -42,7 +42,7 @@ pub fn check_deal(task: &FlowTask) -> Result<(), DraftError> {
     ))
 }
 
-/// 求人 1 件と、媒体の一覧で最後に見た日
+/// 求人 1 件と、媒体の一覧で最後に見た日 (リクロジは、応募が最後に入った日。[`fill_reclogi`] で入れる)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
     pub row: ListingRow,
@@ -61,8 +61,23 @@ impl std::ops::Deref for Listing {
 /// 媒体からの取り込みを確かめられない、掲載中の求人の数 (最後に見た日が無いか、媒体ごとの日数を超えて古い)
 pub fn unseen<'a>(listings: impl Iterator<Item = &'a Listing>, today: NaiveDate) -> usize {
     listings
-        .filter(|l| l.status == LIVE && import_stopped(l.media, l.seen, today))
+        .filter(|l| l.status == LIVE && unconfirmed(l.media, l.seen, today))
         .count()
+}
+
+/// 掲載中のリクロジの求人があれば、リクロジの応募が最後に HubSpot に入った日を入れる
+pub async fn fill_reclogi(ctx: &DraftCtx, listings: &mut [Listing]) -> Result<(), DraftError> {
+    let live = |l: &Listing| l.media == "reclogi" && l.status == LIVE;
+    if !listings.iter().any(live) {
+        return Ok(());
+    }
+    let last = reclogi_last(ctx.hubspot()?).await?;
+    for l in listings {
+        if l.media == "reclogi" {
+            l.seen = last;
+        }
+    }
+    Ok(())
 }
 
 /// 案件に付いた求人の全部 (ID の順)
@@ -229,6 +244,9 @@ pub struct Customer {
     pub to: Vec<String>,
     pub to_truncated: bool,
     pub owner_name: Option<String>,
+    /// 取引の応募数の項目 (人が入れる) と契約開始日
+    pub item: Option<String>,
+    pub contract_start: Option<NaiveDate>,
 }
 
 pub async fn customer(ctx: &DraftCtx, deal_id: &str) -> Result<Customer, DraftError> {
@@ -237,7 +255,7 @@ pub async fn customer(ctx: &DraftCtx, deal_id: &str) -> Result<Customer, DraftEr
         .get_object_with_associations(
             "deals",
             deal_id,
-            &["consultant"],
+            &["consultant", "oubo", "contract_start_date"],
             &["contacts", "companies"],
         )
         .await?;
@@ -256,6 +274,8 @@ pub async fn customer(ctx: &DraftCtx, deal_id: &str) -> Result<Customer, DraftEr
         to,
         to_truncated,
         owner_name,
+        item: prop(&deal, "oubo"),
+        contract_start: prop(&deal, "contract_start_date").and_then(|v| parse_day(&v)),
     })
 }
 

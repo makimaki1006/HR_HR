@@ -36,6 +36,8 @@ fn customer() -> Customer {
         to: vec!["hr@example.com".into()],
         to_truncated: false,
         owner_name: Some("担当一".into()),
+        item: None,
+        contract_start: None,
     }
 }
 fn letter(listings: &[Listing], a: &Applications) -> FlowDraft {
@@ -52,6 +54,7 @@ fn letter_with(
     assemble(
         &task(),
         listings,
+        a,
         &with_others(state, others, other_apps, today()),
         &customer(),
         (SUBJECT.default)().as_str().unwrap(),
@@ -101,7 +104,10 @@ fn 七日応募が無いときだけ便りを作る() {
         ("hrh", Some("2026-12-11"), true),
         ("hrh", Some("2026-12-10"), false),
         ("hrh", None, false),
-        ("reclogi", None, true),
+        // リクロジは、応募が最後に入った日
+        ("reclogi", Some("2026-12-11"), true),
+        ("reclogi", Some("2026-12-10"), false),
+        ("reclogi", None, false),
     ] {
         let mut rows = live.clone();
         rows[0].seen = seen.map(day);

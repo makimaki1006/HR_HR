@@ -2,7 +2,7 @@
 //!
 //! | 決まり | 計算 | いつ |
 //! |---|---|---|
-//! | J22b 掲載中 0 件・J22c 7 日応募なし | 案件管理の手元の控え (`tools::flow_feed`) | 周回ごと (HubSpot は読まない) |
+//! | J22b 掲載中 0 件・J22c 7 日応募なし | 案件管理の手元の控え (`tools::flow_feed`) | 周回ごと (HubSpot は、J22c の手がかりを 1 時間・1 日に 1 回だけ読む) |
 //! | J22d 定期 MTG の 2 営業日前 | MTG の前の知らせと同じ予定 (`tools::mtg_reminder`) | 営業日の朝 1 回 |
 //! | J13 申込書が返ってきた | CloudSign の締結済みの書類 (中身も読む) と、A ヨミの取引。人の印の分は `hand` | 営業日の朝 1 回 |
 //! | J16e 入金の期日を過ぎた | 経理の入金のシート (4-4 と同じ照らし)。人の印の分は `hand` | 営業日の朝 1 回 |
@@ -57,11 +57,17 @@ pub(crate) async fn feed_all(flow: &Arc<FlowState>, state: &Arc<AppState>) {
     let (zero, quiet) = (RecordSource::ZeroLive, RecordSource::QuietWeek);
     let (use_zero, use_quiet) = (flow.uses(zero, audit).await, flow.uses(quiet, audit).await);
     if use_zero || use_quiet {
-        let works = works().await;
+        let mut works = works().await;
         if use_zero {
             flow.feed(zero, zero_live(&works, today));
         }
         if use_quiet {
+            let on = weekly_day(today, &cal);
+            if weekday_holidays(on, &cal) < QUIET_SKIP_HOLIDAYS {
+                if let (Ok(w), Some(service)) = (&mut works, deal_access::registered()) {
+                    w.read_clues(&service, on, today).await;
+                }
+            }
             flow.feed(quiet, quiet_week(&works, today, &cal));
         }
     }
@@ -380,7 +386,7 @@ fn quiet_week(works: &Result<Works, String>, today: NaiveDate, cal: &BusinessCal
     let unknown = "掲載中の求人の応募が 7 日無いかを確かめられない";
     let quiet = w.quiet_week(on, today);
     let hints = quiet.hints.clone();
-    found(w, quiet, unknown, |d, on| {
+    let (rows, mut notes) = found(w, quiet, unknown, |d, on| {
         let hint = (hints.get(&d.id)).map_or(String::new(), |h| format!("。{h}"));
         let title = format!(
             "{}（7 日応募なし、{} 時点{hint}）",
@@ -388,7 +394,9 @@ fn quiet_week(works: &Result<Works, String>, today: NaiveDate, cal: &BusinessCal
             on.format("%m/%d")
         );
         cs_record(RecordSource::QuietWeek, d, title, on)
-    })
+    })?;
+    notes.extend(w.clue_notes.iter().cloned());
+    Ok((rows, notes))
 }
 
 // ---------------------------------------------------------------------------

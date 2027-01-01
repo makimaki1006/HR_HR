@@ -259,10 +259,12 @@ fn 数え終えた求人と_始めた日が空の求人と_リクロジは確か
     };
     assert_eq!(one(no_start("2027-06-05")), (1, 0));
     assert_eq!(one(no_start("2027-06-06")), (0, 0));
-    // 一覧の取り込みが無い媒体は、見た日が無くてよい。ほかの媒体は止まっていれば確かめられない
-    // (HRハッカーは 7 日、ほかは 3 日を超えたら止まっているとみなす。今日は 6/15)
+    // 取り込みが止まっていれば確かめられない。リクロジは、応募が最後に入った日で見る
+    // (HRハッカーとリクロジは 7 日、ほかは 3 日を超えたら止まっているとみなす。今日は 6/15)
     for (media, seen, want) in [
-        ("reclogi", None, (1, 0)),
+        ("reclogi", None, (0, 1)),
+        ("reclogi", Some("2027-06-08"), (1, 0)),
+        ("reclogi", Some("2027-06-07"), (0, 1)),
         ("airwork", None, (0, 1)),
         ("airwork", Some("2027-06-12"), (1, 0)),
         ("airwork", Some("2027-06-11"), (0, 1)),
@@ -309,24 +311,76 @@ fn 応募があるかもしれない案件は外さずに添える() {
     // 見る 7 日 (6/5) より前のメールは手がかりにしない
     w.told = ["2027-06-04", "2027-06-08", "2027-06-10"].map(day).into();
     w.short = Some((7, 2));
-    let f = quiet_week(&[w.clone()], on, day(TODAY));
-    assert_eq!(f.deals.len(), 1);
-    assert_eq!(
-        f.hints["1"],
-        "HubSpot に入っていない応募があるかもしれません: 応募の知らせのメールが 06/08・06/10、応募数の項目 7 件・HubSpot 2 件"
-    );
-    let record = |item: &str| Record {
-        id: "1".into(),
-        properties: [("oubo", item), ("contract_start_date", "2027-04-01")]
-            .map(|(k, v)| (k.to_string(), Some(v.to_string())))
-            .into(),
+    let hint = |w: &Work| {
+        let f = quiet_week(std::slice::from_ref(w), on, day(TODAY));
+        assert_eq!(f.deals.len(), 1);
+        f.hints.get("1").cloned().unwrap_or_default()
     };
+    // 項目の差は、見る 7 日の間に増えたときだけ題に出す
+    assert!(hint(&w).ends_with("応募の知らせのメールが 06/08・06/10"));
+    w.item_up = true;
+    assert_eq!(
+        hint(&w),
+        "HubSpot に入っていない応募があるかもしれません: 応募の知らせのメールが 06/08・06/10、応募数の項目が 06/05 から増えて 7 件・HubSpot 2 件"
+    );
+    (w.told, w.item_up) = (BTreeSet::new(), false);
+    assert_eq!(hint(&w), "");
+
+    let from = Some(day("2027-04-01"));
     // 前の契約の応募は数えず、応募日の無い応募は数える
     let days = ["2027-03-31", "2027-04-01"].map(day);
-    assert_eq!(short_of(&record("3"), &days, 1), Some((3, 2)));
+    assert_eq!(short_of("3", from, &days, 1), Some((3, 2)));
     for item in ["2", "0", "", "3名"] {
-        assert_eq!(short_of(&record(item), &days, 1), None, "{item}");
+        assert_eq!(short_of(item, from, &days, 1), None, "{item}");
     }
+}
+
+#[test]
+fn 応募数の項目は見る7日の前の値より大きいときだけ増えたとみなす() {
+    let h = |v: &[(&str, &str)]| {
+        json!(v
+            .iter()
+            .map(|(t, n)| json!({"timestamp": t, "value": n}))
+            .collect::<Vec<_>>())
+    };
+    // 6/5 の 0 時 (日本時間) は、6/4 の 15 時 (UTC)
+    for (v, want) in [
+        (
+            &[("2027-06-08T01:00:00Z", "7"), ("2027-06-01T01:00:00Z", "3")][..],
+            true,
+        ),
+        (
+            &[("2027-06-04T15:00:00Z", "7"), ("2027-06-04T14:59:59Z", "3")],
+            true,
+        ),
+        (
+            &[("2027-06-04T14:59:59Z", "7"), ("2027-05-01T00:00:00Z", "3")],
+            false,
+        ),
+        (
+            &[("2027-06-08T01:00:00Z", "3"), ("2027-06-01T01:00:00Z", "3")],
+            false,
+        ),
+        (&[("2027-06-08T01:00:00Z", "2")], true),
+        (
+            &[("2027-06-08T01:00:00Z", ""), ("2027-06-01T01:00:00Z", "3")],
+            false,
+        ),
+        (&[], false),
+    ] {
+        assert_eq!(went_up(&h(v), day("2027-06-05")), want, "{v:?}");
+    }
+    assert!(!went_up(&Value::Null, day("2027-06-05")));
+}
+
+#[test]
+fn リクロジの応募が7日入っていなければ注意に出す() {
+    let note = |d| reclogi_note(d, day(TODAY));
+    assert_eq!(note(Some(day("2027-06-08"))), None);
+    assert!(note(Some(day("2027-06-07")))
+        .unwrap()
+        .contains("06/07 を最後に"));
+    assert!(note(None).unwrap().contains("まだ 1 件も"));
 }
 
 #[test]
@@ -349,6 +403,7 @@ fn 会社の担当は1人に決まるときだけ() {
         ],
         facts_at: Utc::now(),
         index_at: None,
+        clue_notes: Vec::new(),
     };
     let got = works.consultant_by_company();
     assert_eq!(got, [("a".to_string(), "7".to_string())].into());

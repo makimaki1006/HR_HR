@@ -56,9 +56,13 @@ fn is_done(flow: &FlowState, deal: &str, day: NaiveDate) -> bool {
 ///
 /// 番号は、もう出してよい応募のうち一番新しく入った日で決める。「済み」にすると、その日までに入った応募は片付いた分とし、
 /// 後から入った応募が出す日になったら、その応募だけで別の行になる。古い応募が外れても番号は変わらない。
-/// 新しい応募が無い間は、済みにした番号のまま返す (行は出ず、済みを戻せば元の行が出る)
+/// 新しい応募が無い間は、済みにした番号のまま返す (行は出ず、済みを戻せば元の行が出る)。
+///
+/// `until` (応募の集計を作った日) に入った応募は、同じ日にまだ続きが入るので番号に使わない。取り込みの遅れた応募も
+/// 翌日に回し、済みにした日より後の応募が必ずまた出るようにする
 fn pending(
     missing: &[MissingApp],
+    until: NaiveDate,
     today: NaiveDate,
     cal: &BusinessCalendar,
     done: impl Fn(NaiveDate) -> bool,
@@ -71,14 +75,14 @@ fn pending(
         .cloned()
         .collect();
     let ready = (after.iter())
-        .filter(|a| cal.add(a.day, SHOW_AFTER) <= today)
+        .filter(|a| a.entered < until && cal.add(a.day, SHOW_AFTER) <= today)
         .map(|a| a.entered)
         .max();
     match (ready, done_to) {
         (Some(day), _) => Some((after, day)),
         (None, Some(day)) if !missing.is_empty() => Some((missing.to_vec(), day)),
-        // まだ 1 件も出す日になっていない (行は出ない)
-        _ => Some((missing.to_vec(), missing.iter().map(|a| a.entered).max()?)),
+        // まだ 1 件も出す日になっていない
+        _ => None,
     }
 }
 
@@ -89,6 +93,11 @@ fn oldest(today: NaiveDate, cal: &BusinessCalendar) -> NaiveDate {
         .take_while(|d| cal.add(*d, KEEP_BUSINESS_DAYS) >= today)
         .last()
         .unwrap_or(today)
+}
+
+/// 応募の集計を作った日 (新しければ今日)
+fn facts_day(r: &Unreported, today: NaiveDate) -> NaiveDate {
+    r.old_facts.map_or(today, |at| at.date_naive())
 }
 
 /// 応募の集計が古いときの注意
@@ -109,7 +118,7 @@ pub async fn read(internal: Vec<String>, wait: Duration, cal: &BusinessCalendar)
         Ok(r) => Ok((
             (r.deals.iter())
                 .filter_map(|d| {
-                    record(d, today, cal, |day| {
+                    record(d, facts_day(&r, today), today, cal, |day| {
                         is_done(&FlowState::global(), &d.deal_id, day)
                     })
                 })
@@ -126,11 +135,12 @@ fn today() -> NaiveDate {
 
 fn record(
     d: &UnreportedDeal,
+    until: NaiveDate,
     today: NaiveDate,
     cal: &BusinessCalendar,
     done: impl Fn(NaiveDate) -> bool,
 ) -> Option<FlowRecord> {
-    let (missing, key_day) = pending(&d.missing, today, cal, done)?;
+    let (missing, key_day) = pending(&d.missing, until, today, cal, done)?;
     let since = missing.iter().map(|a| a.day).min()?;
     let newest = missing.iter().map(|a| a.day).max()?;
     let name = match d.deal_name.trim() {
@@ -246,7 +256,8 @@ impl Drafter for ApplicantReport {
                 .map_err(|e| DraftError(format!("{}。少し待ってから作り直してください", why(e))))?;
             let deal = (r.deals.iter().find(|d| d.deal_id == task.object_id)).and_then(|d| {
                 let done = |day| is_done(&FlowState::global(), &d.deal_id, day);
-                let (missing, _) = pending(&d.missing, today(), &cal, done)?;
+                let today = today();
+                let (missing, _) = pending(&d.missing, facts_day(&r, today), today, &cal, done)?;
                 Some(UnreportedDeal {
                     missing,
                     ..d.clone()

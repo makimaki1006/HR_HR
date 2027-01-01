@@ -12,7 +12,7 @@ use super::cs_facts::{self, jp_day, Applications, Customer, Listing, LIVE};
 use super::listing_status::listing_label;
 use super::settings::{check_text, fill, SettingSpec};
 use super::*;
-use crate::handlers::job_copy_live::flow_feed::{stop_days, MAYBE_MISSING};
+use crate::handlers::job_copy_live::flow_feed::{short_of, stop_days, MAYBE_MISSING};
 
 /// 応募が無いとみなす日数 (今日を含む)
 const QUIET_DAYS: i64 = 7;
@@ -65,12 +65,15 @@ impl Drafter for QuietWeek {
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
             cs_facts::check_deal(task)?;
-            let listings = cs_facts::listings(ctx, &task.object_id).await?;
+            let mut listings = cs_facts::listings(ctx, &task.object_id).await?;
+            cs_facts::fill_reclogi(ctx, &mut listings).await?;
             let apps = cs_facts::applications(ctx, &listings).await?;
             let today = ctx.now.date_naive();
             let mut state = judge(&listings, &apps, today);
             if matches!(state, State::Quiet(_)) {
-                let others = cs_facts::sibling_listings(ctx, &task.object_id, &listings).await?;
+                let mut others =
+                    cs_facts::sibling_listings(ctx, &task.object_id, &listings).await?;
+                cs_facts::fill_reclogi(ctx, &mut others).await?;
                 let apps = cs_facts::applications(ctx, &others).await?;
                 state = with_others(state, &others, &apps, today);
             }
@@ -82,6 +85,7 @@ impl Drafter for QuietWeek {
             Ok(vec![assemble(
                 task,
                 &listings,
+                &apps,
                 &state,
                 &customer,
                 &text(&SUBJECT),
@@ -178,7 +182,7 @@ fn judge(listings: &[Listing], apps: &Applications, today: NaiveDate) -> State {
     let unseen = cs_facts::unseen(listings.iter(), today);
     if unseen > 0 {
         return no(format!(
-            "媒体からの取り込みを確かめられません（掲載中の求人のうち {unseen} 件は、媒体の一覧で最後に見た日が無いか、{} 日（HRハッカーは {} 日）より前です）。応募が 0 件かどうか分からないので、便りの文は作っていません。",
+            "媒体からの取り込みを確かめられません（掲載中の求人のうち {unseen} 件は、媒体の一覧で最後に見た日が無いか、{} 日（HRハッカーは {} 日）より前です。リクロジは、応募が HubSpot に最後に入った日から 7 日を過ぎています）。応募が 0 件かどうか分からないので、便りの文は作っていません。",
             stop_days("airwork").unwrap_or_default(),
             stop_days("hrh").unwrap_or_default(),
         ));
@@ -201,6 +205,7 @@ fn judge(listings: &[Listing], apps: &Applications, today: NaiveDate) -> State {
 fn assemble(
     task: &FlowTask,
     listings: &[Listing],
+    apps: &Applications,
     state: &State,
     customer: &Customer,
     subject: &str,
@@ -249,6 +254,12 @@ fn assemble(
     if task.title.contains(MAYBE_MISSING) {
         draft.warnings.push(format!(
             "{MAYBE_MISSING}（行の題を見てください）。本当に応募が無いかを確かめてから送ってください。"
+        ));
+    } else if let Some((item, hubspot)) = (customer.item.as_deref())
+        .and_then(|n| short_of(n, customer.contract_start, &apps.days, apps.undated))
+    {
+        draft.warnings.push(format!(
+            "取引の応募数の項目は {item} 件で、HubSpot の応募 {hubspot} 件より多く入っています。HubSpot に入っていない応募が無いかを確かめてから送ってください。"
         ));
     }
     draft.warnings.push(

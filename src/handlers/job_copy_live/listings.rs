@@ -317,7 +317,7 @@ const STATUS_SINCE: &str = "hs_v2_date_entered_current_stage";
 /// 求人の中の日付でなく HubSpot の記録の日付なので、画面には出さない。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct SpareDates {
-    /// HubSpot に入った日。
+    /// HubSpot に入った日。掲載中は、先に作って後で公開した求人を早く数えないよう、掲載中になった日のほうが後ならその日。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_on: Option<String>,
     /// 終了した求人の、状態が終了に変わった日。
@@ -328,7 +328,7 @@ fn spare_dates(record: &Record, status: Option<&str>) -> SpareDates {
     let day = |k| super::listing_status::day(record.value(k));
     match status {
         Some("掲載中") if day("koukai_kaishi_nichiji").is_none() => SpareDates {
-            created_on: day(CREATED),
+            created_on: day(CREATED).map(|d| day(STATUS_SINCE).map_or(d.clone(), |s| s.max(d))),
             ended_since: None,
         },
         Some("掲載終了") if day("keisaishuuryounichi").is_none() => SpareDates {
@@ -4054,7 +4054,7 @@ mod publication_period_tests {
             (d.created_on, d.ended_since)
         };
         let (created, since) = (Some("2026-12-01".into()), Some("2026-12-10".into()));
-        assert_eq!(dates("公開中", &[]), (created.clone(), None));
+        assert_eq!(dates("公開中", &[]), (since.clone(), None));
         assert_eq!(dates("公開終了", &[]), (created, since));
         for (status, key) in [
             ("公開中", "koukai_kaishi_nichiji"),
