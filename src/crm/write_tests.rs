@@ -228,6 +228,9 @@ async fn hs_props(State(st): State<Shared<Fake>>, Path(o): Path<String>) -> Resp
              "externalOptions": true, "referencedObjectType": "OWNER", "options": []},
             {"name": "bpo_16", "label": "タスクメモ", "type": "string", "fieldType": "textarea", "groupName": "g"},
             {"name": "bpo_50", "label": "架電メモ", "type": "string", "fieldType": "textarea", "groupName": "g"},
+            {"name": "teiki_mtg_houkoku_data", "label": "定期MTG報告書", "type": "string", "fieldType": "textarea", "groupName": "g"},
+            {"name": "actionyotei", "label": "CSアクション予定日", "type": "date", "fieldType": "date", "groupName": "g"},
+            {"name": "actionnaiyou", "label": "CSアクション内容", "type": "string", "fieldType": "textarea", "groupName": "g"},
             {"name": "amount", "label": "金額", "type": "number", "fieldType": "number", "groupName": "g"},
             {"name": "bpo_hsurl", "label": "BPO_HSURL", "type": "string", "fieldType": "text", "groupName": "g"},
             {"name": "bpo_32", "label": "URL_求人検索 ※編集不可", "type": "string", "fieldType": "text", "groupName": "g"},
@@ -1724,6 +1727,126 @@ async fn 管理者以外は自分の担当でない取引に保存できず_403_
             .as_deref(),
         Some("管理者のメモ")
     );
+}
+
+/// コンサル担当 (`consultant`) は、本人の取引の報告書の下書きと週 1 の見直しの次の手だけ保存できる (D274)。
+/// ほかの項目・ステージの移動・担当者や会社の段を含む要求・ほかの人の取引・担当が空の取引には書けない。
+/// 取引の担当者と管理者は今までどおり。
+#[tokio::test(flavor = "multi_thread")]
+async fn コンサル担当は本人の取引に報告書と次の手だけ保存できる() {
+    let mut fake = base_fake();
+    fake.objects
+        .get_mut(&("deals".to_string(), DEAL.to_string()))
+        .unwrap()
+        .extend([
+            ("consultant".to_string(), "9102".to_string()),
+            ("teiki_mtg_houkoku_data".to_string(), "旧報告".to_string()),
+        ]);
+    let e = env_with(fake, open(), true).await;
+    let url = format!("/api/crm/deals/{DEAL}");
+    let as_cs = |op: &'static str, mut body: Value| {
+        body["operation_id"] = op.into();
+        let (app, cookie, url) = (e.app.clone(), e.other.clone(), url.clone());
+        async move { call(&app, Method::PATCH, &url, Some(&cookie), Some(body), true).await }
+    };
+    // 書ける: 報告書の下書き、次の手 (予定日・内容)
+    let (s, v) = as_cs(
+        "op-cs-report-0001",
+        json!({"base": {"teiki_mtg_houkoku_data": "旧報告"}, "set": {"teiki_mtg_houkoku_data": "新しい報告"}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = as_cs(
+        "op-cs-action-0002",
+        json!({"base": {"actionyotei": null, "actionnaiyou": null},
+               "set": {"actionyotei": "2030-01-10", "actionnaiyou": "架空の次の手"}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let patches = e.calls("PATCH");
+    assert_eq!(patches, 2);
+    // 書けない: ほかの項目、書ける項目とほかの項目を一緒に、担当者の段を含む要求、ステージの移動
+    for (op, body) in [
+        (
+            "op-cs-other-0003",
+            json!({"base": {"bpo_50": "旧メモ"}, "set": {"bpo_50": "x"}}),
+        ),
+        (
+            "op-cs-mixed-0004",
+            json!({"base": {"actionnaiyou": "架空の次の手", "bpo_50": "旧メモ"},
+            "set": {"actionnaiyou": "y", "bpo_50": "y"}}),
+        ),
+        (
+            "op-cs-contact-0005",
+            json!({"base": {"actionnaiyou": "架空の次の手"}, "set": {"actionnaiyou": "z"},
+            "objects": {"contact": {"id": CONTACT, "base": {"jobtitle": "旧役職"}, "set": {"jobtitle": "部長"}}}}),
+        ),
+        (
+            "op-cs-stage-0006",
+            json!({"base": {"actionnaiyou": "架空の次の手"}, "set": {"actionnaiyou": "w"},
+            "stage": {"pipeline_id": PIPELINE, "stage_id": UNPROCESSED}}),
+        ),
+    ] {
+        let (s, v) = as_cs(op, body).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{op} {v}");
+        assert_eq!(v["error_kind"], "not_owner", "{op}");
+    }
+    assert_eq!(e.calls("PATCH"), patches, "断った要求は HubSpot に書かない");
+    let value = |k: &str| e.hs.lock().unwrap().value("deals", DEAL, k);
+    assert_eq!(value("bpo_50").as_deref(), Some("旧メモ"));
+    assert_eq!(value("actionnaiyou").as_deref(), Some("架空の次の手"));
+    assert_eq!(
+        value("teiki_mtg_houkoku_data").as_deref(),
+        Some("新しい報告")
+    );
+    // 取引の担当者 (操作者) は今までどおり、ほかの項目も書ける
+    let (s, v) = e
+        .patch(json!({"operation_id": "op-owner-0007", "base": {"bpo_50": "旧メモ"}, "set": {"bpo_50": "本人のメモ"}}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// コンサル担当でない人・コンサル担当が空の取引には、書ける 2 つの項目でも書けない (D274)。
+#[tokio::test(flavor = "multi_thread")]
+async fn コンサル担当でない人と担当が空の取引には報告書も書けない() {
+    let report = |op: &str| json!({"operation_id": op, "base": {"teiki_mtg_houkoku_data": null}, "set": {"teiki_mtg_houkoku_data": "x"}});
+    // コンサル担当はほかの人 (9103)。取引の担当者 (9101) でも、コンサル担当でもない 9102 は書けない
+    let mut fake = base_fake();
+    fake.objects
+        .get_mut(&("deals".to_string(), DEAL.to_string()))
+        .unwrap()
+        .insert("consultant".to_string(), "9103".to_string());
+    let e = env_with(fake, open(), true).await;
+    let (s, v) = call(
+        &e.app,
+        Method::PATCH,
+        &format!("/api/crm/deals/{DEAL}"),
+        Some(&e.other),
+        Some(report("op-cs-notmine-0001")),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["error_kind"], "not_owner");
+    // 取引の担当者もコンサル担当も空の取引
+    let mut fake = base_fake();
+    fake.objects
+        .get_mut(&("deals".to_string(), DEAL.to_string()))
+        .unwrap()
+        .remove("hubspot_owner_id");
+    let e = env_with(fake, open(), true).await;
+    let (s, v) = call(
+        &e.app,
+        Method::PATCH,
+        &format!("/api/crm/deals/{DEAL}"),
+        Some(&e.other),
+        Some(report("op-cs-empty-0002")),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["error_kind"], "not_owner");
+    assert_eq!(e.calls("PATCH"), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
