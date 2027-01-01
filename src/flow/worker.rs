@@ -347,12 +347,15 @@ pub struct Snapshot {
     /// 担当者の一覧と、それを読んだ時刻 (まだ読めていなければ None)
     pub owners: Option<(DateTime<FixedOffset>, Owners)>,
     /// 別の決まりの行をまとめた行 (まとめた先の key → まとめた決まりの ID。`fold_into`)
-    pub folded: HashMap<String, Vec<FoldedRow>>,
+    pub(crate) folded: HashMap<String, Vec<FoldedRow>>,
     /// 行の key → 並べる取引 (ユニット長ごとの「同席するか決める」。開いたときに HubSpot を読まない)
     pub lists: HashMap<String, Vec<super::members::FlowMember>>,
     /// ログに出す、周回の中身 ([`super::cycle_log`])
     pub diag: super::cycle_log::CycleDiag,
 }
+
+/// 取引 → 最後の MTG の日 (録画・開催の記録)
+pub(crate) type MtgDates = HashMap<String, chrono::NaiveDate>;
 
 /// 見張り役の状態 (プロセスに 1 つ)
 pub struct FlowState {
@@ -369,6 +372,8 @@ pub struct FlowState {
     promises: std::sync::Mutex<Promises>,
     /// 次の周回で使う、HR_HR の中の計算から受け取った記録 ([`FlowState::feed`])
     fed: std::sync::Mutex<HashMap<RecordSource, Fed>>,
+    /// 最後に読めた MTG の記録 ([`FlowState::set_mtg_dates`])
+    mtg_dates: std::sync::Mutex<Option<Arc<MtgDates>>>,
     /// 「済み」の印を監査 DB から読めた (読めるまで周回ごとに読み直す)
     marks_loaded: std::sync::atomic::AtomicBool,
     /// 社内のドメイン ([`FlowState::set_domains`])
@@ -388,6 +393,7 @@ impl FlowState {
             cycle: Mutex::new(()),
             promises: std::sync::Mutex::new(Promises::default()),
             fed: std::sync::Mutex::new(HashMap::new()),
+            mtg_dates: std::sync::Mutex::new(None),
             domains: std::sync::RwLock::new(Vec::new()),
         }
     }
@@ -397,6 +403,19 @@ impl FlowState {
         if let Ok(mut m) = self.fed.lock() {
             m.insert(source, fed);
         }
+    }
+
+    /// MTG の記録を渡す。読めなかった回 (`None`) は、前に読めたものを使い続ける
+    /// (定期 MTG がステージに入った日からの数え方に戻り、済んだ行が出ないように)
+    pub(crate) fn set_mtg_dates(&self, dates: Option<MtgDates>) {
+        if let (Some(d), Ok(mut held)) = (dates, self.mtg_dates.lock()) {
+            *held = Some(Arc::new(d));
+        }
+    }
+
+    /// 最後に読めた MTG の記録。一度も読めていなければ `None`
+    pub(crate) fn mtg_dates(&self) -> Option<Arc<MtgDates>> {
+        self.mtg_dates.lock().ok()?.clone()
     }
 
     /// 営業日の暦 (休みの日は決まりの表の設定)
@@ -1174,7 +1193,7 @@ impl FlowState {
         }
 
         // 決まりごとに読み直す
-        let mut mtg_dates: Option<Option<HashMap<String, chrono::NaiveDate>>> = None;
+        let mtg_dates = self.mtg_dates();
         if let Some(p) = &pipelines {
             let every_of = |rule: &ResolvedRule| {
                 rule.rule
@@ -1312,13 +1331,13 @@ impl FlowState {
                             carry_listing_states(&mut r.records, prev);
                         }
                         // MTG が済んだかを、MTG の記録で見る (D154。読めなければ今の形のまま)
-                        if rule.rule.mtg_held.is_some() {
-                            if mtg_dates.is_none() {
-                                mtg_dates = Some(
-                                    crate::handlers::job_copy_live::recorded_mtg_dates().await,
-                                );
-                            }
-                            if let Some(Some(last)) = &mtg_dates {
+                        if rule.rule.mtg_held.is_some()
+                            || matches!(
+                                rule.rule.date,
+                                Some(super::rules::DateSource::LastMtg { .. })
+                            )
+                        {
+                            if let Some(last) = &mtg_dates {
                                 super::detect::mark_mtg_held(rule, &mut r.records, last);
                             }
                         }

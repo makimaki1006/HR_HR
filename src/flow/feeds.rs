@@ -58,6 +58,7 @@ pub(crate) async fn feed_all(flow: &Arc<FlowState>, state: &Arc<AppState>) {
     let cal = flow.calendar(audit).await;
     let now = Utc::now().with_timezone(&jst());
     let today = now.date_naive();
+    flow.set_mtg_dates(crate::handlers::job_copy_live::recorded_mtg_dates().await);
     let (zero, quiet) = (RecordSource::ZeroLive, RecordSource::QuietWeek);
     let (use_zero, use_quiet) = (flow.uses(zero, audit).await, flow.uses(quiet, audit).await);
     if use_zero || use_quiet {
@@ -434,6 +435,10 @@ fn mtg_record(d: &FeedDeal, day: NaiveDate, cal: &BusinessCalendar) -> FlowRecor
     r.props
         .insert("mtg_ready_by".into(), cal.sub(day, 1).to_string());
     r.props.insert("mtg_on".into(), day.to_string());
+    // 短い契約の、初回の次の MTG かを見るのに使う (D240)
+    let (from, to) = d.term.clone();
+    r.props.insert(super::rules::CONTRACT_START.into(), from);
+    r.props.insert(super::rules::CONTRACT_END.into(), to);
     r.props.insert(UNTIL.into(), day.to_string());
     r
 }
@@ -442,7 +447,7 @@ fn mtg_record(d: &FeedDeal, day: NaiveDate, cal: &BusinessCalendar) -> FlowRecor
 // J20d・J20e・J20f: MTG のまとめ・掲載の知らせ・顧客の宿題の催促
 // ---------------------------------------------------------------------------
 
-/// MTG のまとめ・掲載の知らせ・催促を、何日前の分まで見るか (仮)
+/// 動かし始める日が決まっていないとき、MTG のまとめ・掲載の知らせ・催促を何日前の分まで見るか (仮)
 const AFTER_DAYS: i64 = 14;
 /// 番号の末尾に、どこまでの分の行かを時刻で入れる
 pub(crate) const UNTIL_KEY: &str = ":until:";
@@ -451,6 +456,11 @@ pub(crate) const NEW_LIVE: &str = "J20e";
 pub(crate) const HOMEWORK: &str = "J20f";
 /// 初回 MTG の前のステージ (ここを出ていれば、初回 MTG は済んでいる)
 const BEFORE_FIRST_MTG: &str = super::records::BEFORE_FIRST_MTG;
+
+/// MTG のまとめ・掲載の知らせ・催促を見始める日。動かし始める日から後の分は、済むまで残す (D252)
+fn after_from(go_live: Option<NaiveDate>, today: NaiveDate) -> NaiveDate {
+    go_live.unwrap_or_else(|| today - chrono::Duration::days(AFTER_DAYS))
+}
 
 async fn after_mtg(
     flow: &Arc<FlowState>,
@@ -474,8 +484,7 @@ async fn after_mtg(
         return;
     }
     let today = now.date_naive();
-    let from = today - chrono::Duration::days(AFTER_DAYS);
-    let from = flow.go_live(audit).await.map_or(from, |g| g.max(from));
+    let from = after_from(flow.go_live(audit).await, today);
     let deals = match deal_access::registered() {
         Some(service) => flow_feed::operating(&service).await,
         None => Err("HubSpot の鍵がありません".into()),
@@ -485,13 +494,13 @@ async fn after_mtg(
             (Err(why), _) => Err(why.clone()),
             (Ok(deals), RecordSource::MtgDone) => {
                 let plans = Plans::read(audit, flow, now, cal).await;
-                let last = crate::handlers::job_copy_live::recorded_mtg_dates().await;
-                Ok(mtg_done(deals, &plans, last.as_ref(), from, today))
+                let last = flow.mtg_dates();
+                Ok(mtg_done(deals, &plans, last.as_deref(), from, today))
             }
             (Ok(deals), RecordSource::NewLive) => match deal_access::registered() {
-                Some(service) => flow_feed::live_since(&service, deals).await.map(|l| {
+                Some(service) => flow_feed::live_since(&service, deals, from).await.map(|l| {
                     let rows = new_live(deals, &l.by_deal, &flow.done_until(NEW_LIVE), from);
-                    (rows, l.note.into_iter().collect())
+                    (rows, l.notes)
                 }),
                 None => Err("HubSpot の鍵がありません".into()),
             },

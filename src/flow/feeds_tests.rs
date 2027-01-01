@@ -134,6 +134,7 @@ fn deal(id: &str) -> FeedDeal {
         stage: "s".into(),
         consultant: "201".into(),
         owner: "101".into(),
+        term: Default::default(),
     }
 }
 
@@ -594,8 +595,19 @@ fn 顧客の宿題は期限の翌営業日に_取引に1行で催促する() {
         },
     ] {
         assert!(
-            rows(&[other.clone()], None, "2027-01-08").is_empty(),
+            rows(std::slice::from_ref(&other), None, "2027-01-08").is_empty(),
             "{other:?}"
         );
     }
+}
+
+/// D252: 動かし始める日から後の MTG は、何日たっても済むまで残す
+#[test]
+fn 後の連絡の行は動かし始める日から後なら日数で消さない() {
+    let (live, today) = (day("2027-01-04"), day("2027-03-31"));
+    assert_eq!(after_from(Some(live), today), live);
+    assert_eq!(after_from(None, today), day("2027-03-17"));
+    let last = [("1".to_string(), day("2027-01-05"))].into();
+    let held = |from| mtg_done(&deals(), &Plans::default(), Some(&last), from, today).0;
+    assert_eq!(held(after_from(Some(live), today)).len(), 1);
 }

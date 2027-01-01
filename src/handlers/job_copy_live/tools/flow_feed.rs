@@ -4,7 +4,7 @@
 //! - [`quiet_week`]: 掲載中の求人があるのに 7 日応募が無い案件 (J22c、D104)
 //!
 //! 材料は手元の控え (求人の索引と、次にやることの取引・応募の集計)。HubSpot を新しく読むのは、7 日応募なしの手がかり
-//! ([`Works::read_clues`]) だけで、応募数の項目の変更履歴をプロセス内に覚える。
+//! ([`Works::read_clues`]) と掲載の知らせ ([`live_since`]) だけで、項目の変更履歴をプロセス内に覚える。
 //! 決まりは下書き (`flow/drafts/no_live_listing`・`quiet_week`) とそろえる。確かめられない案件は出さず、
 //! 件数だけを返す (「0 件」と「分からない」を取り違えない)。応募者の名前は読まない。
 use super::*;
@@ -43,6 +43,8 @@ pub(crate) struct FeedDeal {
     pub(crate) stage: String,
     pub(crate) consultant: String,
     pub(crate) owner: String,
+    /// 契約開始日・契約満了日 (HubSpot の値のまま)
+    pub(crate) term: (String, String),
 }
 
 /// 求人 1 件
@@ -313,16 +315,19 @@ fn is_operating(deal: &FeedDeal, d: &owner_todo::WorkDeal, today: NaiveDate) -> 
         && !over
 }
 
-/// 掲載中の求人が掲載中になった日時 (D217)。案件の番号 → 日時の全部。求人の一覧 (索引) だけを見る
+/// 初めて掲載中になった求人の、その日時 (D217・D253)。案件の番号 → 日時の全部
 pub(crate) struct LiveSince {
     pub(crate) by_deal: BTreeMap<String, Vec<DateTime<Utc>>>,
-    /// 索引が古いときの注意
-    pub(crate) note: Option<String>,
+    /// 索引が古い・出し直しを見分けられないときの注意
+    pub(crate) notes: Vec<String>,
 }
 
+/// `from` 以降に初めて掲載中になった求人。番号だけが変わった載せ替えは求人の一覧 (索引) で、
+/// 止めた求人の出し直しは状態の変更履歴で外す
 pub(crate) async fn live_since(
     service: &JobReadService,
     operating: &BTreeMap<String, FeedDeal>,
+    from: NaiveDate,
 ) -> Result<LiveSince, String> {
     let index = (service.listing_index.state.read().await.snapshot.clone())
         .ok_or("求人の一覧がまだできていません")?;
@@ -340,7 +345,8 @@ pub(crate) async fn live_since(
     if !super::has_live_since(&index) {
         return Err("求人の一覧を作り直しています".into());
     }
-    let mut by_deal: BTreeMap<String, Vec<DateTime<Utc>>> = BTreeMap::new();
+    let moved = replaced(&index.records);
+    let mut new: Vec<(&str, &str, DateTime<Utc>)> = Vec::new();
     for l in &index.records {
         let since = (l.spare_dates.as_ref())
             .filter(|_| l.publication_status.as_deref() == Some("掲載中"))
@@ -349,16 +355,128 @@ pub(crate) async fn live_since(
             since,
             owner_deal(&l.deal_ids, l.current_deal.as_deref(), operating),
         ) {
-            (by_deal.entry(deal.to_string()).or_default()).push(since.with_timezone(&Utc));
+            let day = since
+                .with_timezone(&crate::flow::detect::jst())
+                .date_naive();
+            if day >= from && !moved.contains(l.id.as_str()) {
+                new.push((&l.id, deal, since.with_timezone(&Utc)));
+            }
         }
     }
-    let note = (now - at > INDEX_OLD).then(|| {
-        format!(
+    let mut notes = Vec::new();
+    if now - at > INDEX_OLD {
+        notes.push(format!(
             "求人の一覧は {} の分です（新しい一覧がまだできていません）",
             jst_text(at)
-        )
-    });
-    Ok(LiveSince { by_deal, note })
+        ));
+    }
+    let hs = service.hubspot().background();
+    let again = match live_again(&hs, new.iter().map(|(id, _, at)| (*id, *at))).await {
+        Ok(ids) => ids,
+        Err(_) => {
+            notes.push(
+                "求人の状態の変更履歴を読めなかったので、止めた求人の出し直しが混じることがあります"
+                    .into(),
+            );
+            BTreeSet::new()
+        }
+    };
+    let mut by_deal: BTreeMap<String, Vec<DateTime<Utc>>> = BTreeMap::new();
+    for (_, deal, since) in new.iter().filter(|(id, _, _)| !again.contains(*id)) {
+        (by_deal.entry(deal.to_string()).or_default()).push(*since);
+    }
+    Ok(LiveSince { by_deal, notes })
+}
+
+/// 前の求人が終わってからこの日数までに公開した求人を、載せ替えとみなす (仮。D255)
+const REPLACED_DAYS: i64 = 7;
+
+/// 番号だけが変わった載せ替え (D253): 媒体・アカウント・題名・場所が同じ求人が先に公開されていて、
+/// 同じ案件に付いているか、終わってから [`REPLACED_DAYS`] 日以内に公開したもの (D255)。
+/// 別の拠点・再契約の新しい求人を黙って落とさないよう、場所・アカウント・終わった日の分からないものは載せ替えとしない
+fn replaced(records: &[listings::Listing]) -> BTreeSet<&str> {
+    let mut groups: BTreeMap<moves::SameKey<'_>, Vec<&listings::Listing>> = BTreeMap::new();
+    for l in records {
+        let shown = matches!(l.publication_status.as_deref(), Some("掲載中" | "掲載終了"));
+        if let Some(key) = moves::same_key(l).filter(|_| shown) {
+            groups.entry(key).or_default().push(l);
+        }
+    }
+    let age = |l: &listings::Listing| (l.id.len(), l.id.clone());
+    let mut out = BTreeSet::new();
+    for group in groups.values().filter(|g| g.len() > 1) {
+        for l in group {
+            let older = group.iter().any(|o| {
+                age(o) < age(l)
+                    && (o.deal_ids.iter().any(|d| l.deal_ids.contains(d)) || just_ended(o, l))
+            });
+            if older {
+                out.insert(l.id.as_str());
+            }
+        }
+    }
+    out
+}
+
+/// `new` が、`old` の終わった日から [`REPLACED_DAYS`] 日以内に公開されたか
+fn just_ended(old: &listings::Listing, new: &listings::Listing) -> bool {
+    let spare = |l: &listings::Listing| l.spare_dates.clone().unwrap_or_default();
+    let since = (spare(new).live_since)
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|t| t.with_timezone(&crate::flow::detect::jst()).date_naive());
+    let ended = (old.publication_status.as_deref() == Some("掲載終了"))
+        .then(|| cs::date10(old.listing_ended_on.as_deref().unwrap_or_default()))
+        .flatten()
+        .or_else(|| cs::date10(&spare(old).ended_since?));
+    new.account_id.is_some()
+        && new.prefecture.is_some()
+        && (since.zip(ended))
+            .is_some_and(|(s, e)| (0..=REPLACED_DAYS).contains(&(s - e).num_days()))
+}
+
+/// 状態の変更履歴 (`propertiesWithHistory` の並び) で、公開中になったのが 2 回目以降か
+fn was_live_before(history: &Value) -> bool {
+    let mut all: Vec<(&str, &str)> = (history.as_array().into_iter())
+        .flatten()
+        .filter_map(|e| Some((e["timestamp"].as_str()?, e["value"].as_str().unwrap_or(""))))
+        .collect();
+    all.sort_unstable();
+    all.dedup_by_key(|e| e.1);
+    all.iter().filter(|e| e.1 == "公開中").count() > 1
+}
+
+/// 止めた後に出し直した求人。求人と公開中になった日時が同じものは読み直さない (50 件ごとに 1 回)
+async fn live_again<'a>(
+    hs: &crate::hubspot::HubSpotClient,
+    ids: impl Iterator<Item = (&'a str, DateTime<Utc>)>,
+) -> Result<BTreeSet<String>, crate::hubspot::HubSpotError> {
+    type Held = BTreeMap<(String, DateTime<Utc>), bool>;
+    static HELD: Mutex<Held> = Mutex::new(BTreeMap::new());
+    let want: Vec<(String, DateTime<Utc>)> = ids.map(|(id, at)| (id.to_string(), at)).collect();
+    let mut known: Held = HELD.lock().map(|h| h.clone()).unwrap_or_default();
+    known.retain(|k, _| want.contains(k));
+    let unread: Vec<String> = (want.iter())
+        .filter(|k| !known.contains_key(*k))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !unread.is_empty() {
+        let status = ["kyuujin_status"];
+        let rows = (hs.batch_read_with_history("0-420", &unread, &status, &status)).await?;
+        for r in &rows {
+            let Some(key) = want.iter().find(|(id, _)| r["id"].as_str() == Some(id)) else {
+                continue;
+            };
+            let again = was_live_before(&r["propertiesWithHistory"]["kyuujin_status"]);
+            known.insert(key.clone(), again);
+        }
+        if let Ok(mut h) = HELD.lock() {
+            h.clone_from(&known);
+        }
+    }
+    Ok((known.into_iter())
+        .filter(|(_, again)| *again)
+        .map(|((id, _), _)| id)
+        .collect())
 }
 
 /// 求人 1 件を知らせる案件を 1 つに決める: 今の契約、無ければ付いている運用中の案件のうち一番新しいもの
@@ -459,6 +577,7 @@ fn feed_deal(id: &str, d: &owner_todo::WorkDeal) -> FeedDeal {
         stage: v("dealstage"),
         consultant: d.assignment.consultant.clone().unwrap_or_default(),
         owner: d.assignment.hubspot_owner_id.clone().unwrap_or_default(),
+        term: (v("contract_start_date"), v("contract_expiration_date")),
     }
 }
 

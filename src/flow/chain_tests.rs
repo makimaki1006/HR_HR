@@ -136,7 +136,7 @@ const PROPERTIES: &[(&str, &str)] = &[
         "dealname pipeline dealstage createdate hs_object_id hs_lastmodifieddate hs_object_source_detail_1 \
          hs_v2_date_entered_current_stage hubspot_owner_id hubspot_owner_assigneddate bpo_13 bpo_20 bpo_26 \
          risuto_kadennbi risuto_saikadennbi notes_last_updated scheduled_business_meeting_date jikan talk_apo_rank talk_apo_rank_entered_at consultant contract_start_date \
-         contract_expiration_date company_name contract_plan amount sales_amount contract_period \
+         contract_expiration_date contract_type company_name contract_plan amount sales_amount contract_period \
          invoice_sending_method invoice_mail_address_1 postcode_invoice mailing_address kaiyaku bpo_3 bpo_4 bpo_23 \
          forbidden_destination_of_call mensetu syoudaku teian customer_sheet_url teiki_mtg_houkoku_data \
          date_of_next_action name_of_person_in_charge website_url oubo \
@@ -1714,7 +1714,7 @@ async fn renewal(c: &mut Chain) {
     c.step(
         "定期 MTG の時期",
         "2027-07-06T10:00",
-        &[("J22", "cs1", "2027-07-06")],
+        &[("J22", "cs1", "2027-07-02")],
     )
     .await;
     // 予定日が分かれば、J22 は出さず J22d だけ
@@ -2780,7 +2780,7 @@ async fn no_applicant(c: &mut Chain) {
     c.step(
         "定期 MTG の時期",
         "2027-07-06T10:00",
-        &[("J22", "cs1", "2027-07-06")],
+        &[("J22", "cs1", "2027-07-02")],
     )
     .await;
 }
