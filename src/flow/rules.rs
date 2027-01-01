@@ -614,6 +614,32 @@ pub enum Aggregate {
     ImportName,
 }
 
+/// 件数だけを出す行 (`count_total` と、`old_rows` の全部で 1 行) の、古い分を数えない線 (D273)。
+/// 最後の動き = `properties` の日付のうち一番新しいもの。どれも空なら、決まりの始まりの日
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaleSpec {
+    /// 最後の動きがこの月数より前なら数えない (ちょうどその日は数える)
+    pub months: u32,
+    pub properties: Vec<String>,
+}
+
+impl StaleSpec {
+    /// 数える一番古い日
+    pub fn line(&self, today: NaiveDate) -> NaiveDate {
+        (today.checked_sub_months(chrono::Months::new(self.months))).unwrap_or(today)
+    }
+
+    /// 画面に出す期間の言い方
+    pub fn span(&self) -> String {
+        match self.months {
+            6 => "半年".into(),
+            m if m % 12 == 0 => format!("{} 年", m / 12),
+            m => format!("{m} か月"),
+        }
+    }
+}
+
 /// 記録を HubSpot の Search で読まず、HR_HR の中の計算から受け取る決まり
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -894,6 +920,9 @@ pub struct Rule {
     /// 「済み」は月ごとに覚え、次の月にまた出す
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub month_from_day: Option<u32>,
+    /// 件数だけを出す行で、最後の動きが古い取引・応募を数えない線 (D273)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<StaleSpec>,
     /// 「前から残っているもの」の行を、同じ取引に出ている別の決まりの行にまとめる (D249)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fold_carried_into: Option<FoldCarriedSpec>,
@@ -1275,6 +1304,7 @@ impl FlowConfig {
                 r.fold_carried_into.is_some(),
                 r.mtg_held.is_some(),
                 r.holding.as_ref().is_some_and(|h| h.one_row),
+                r.stale.is_some(),
             ]
         };
         let old = |r: &&Rule| {
@@ -1773,6 +1803,23 @@ impl Rule {
                 "old_rows は、HubSpot を検索して 1 件ずつ出す、HR_HR の記録を使わない決まりか、計算から渡す「済み」を押せる決まりにだけ書けます"
                     .into(),
             ));
+        }
+        if let Some(s) = &self.stale {
+            let counted = self.aggregate == Some(Aggregate::CountTotal)
+                || (self.old_rows && self.aggregate_owner_property().is_none());
+            if !counted || self.source.is_some() || self.kind != RuleKind::InStage {
+                e.push(p("stale は、全部で 1 行の件数だけを出す in_stage の決まり (count_total か、担当で分けない old_rows) にだけ書けます".into()));
+            }
+            if !(1..=120).contains(&s.months) || !(1..=2).contains(&s.properties.len()) {
+                e.push(p(
+                    "stale には、月数 (1〜120) と日付の項目 (1〜2 個) が要ります".into(),
+                ));
+            }
+            if (s.properties.iter())
+                .any(|x| !valid_property(x) || super::records::is_record_property(x))
+            {
+                e.push(p("stale の項目は HubSpot の項目で書いてください".into()));
+            }
         }
         if self.aggregate == Some(Aggregate::CountTotal) && self.month_from_day.is_none() {
             e.push(p("count_total には month_from_day が要ります".into()));
@@ -2349,6 +2396,10 @@ impl ResolvedRule {
                 }
                 Assignee::Role(_) | Assignee::Instead(_) => {}
             }
+        }
+        // 古い分を数えない線は、件数を数える検索でだけ使う (1 件ずつの行は読まない)
+        if let (Some(s), Some(Aggregate::CountTotal)) = (&self.rule.stale, self.rule.aggregate) {
+            out.extend(s.properties.iter().cloned());
         }
         if self.rule.aggregate == Some(Aggregate::ImportName) {
             out.insert("hs_object_source".into());
