@@ -35,6 +35,8 @@ const BATCH = 25;
 export const STALE_MS = 10 * 60_000;
 /** 取引を開いたとき・一覧を読み直したときは、これより古ければ聞き直す（サーバに控えがあれば HubSpot は読まない） */
 export const ASK_AGAIN_MS = 60_000;
+/** 開いたままの取引の答えが古くなっていないかを見る間隔（見るだけで、古くなければ聞かない） */
+const CHECK_AGE_MS = 60_000;
 /** 失敗したときに、間をあけてもう一度聞く（サーバは読み取りを続けていることがある） */
 const RETRY_MS = [4_000, 15_000];
 
@@ -46,6 +48,20 @@ export interface NoticeState { data: CompanyNotice | null; checking: boolean; fa
 const PENDING: NoticeState = { data: null, checking: true, failed: false };
 /** 前の答えのうち、古くなっても残すもの */
 const kept = (s: NoticeState | undefined) => (s?.data && s.data.notices.length > 0 ? s.data : null);
+/** サーバが「読み取れませんでした」と返すときの文（`company_notice.rs` の UNREAD と同じ） */
+export const NOTICE_FAILED = '会社では確かめられていません（読み取れませんでした）';
+/**
+ * 受け取った答えを状態にする。読めなかった・一部しか読めなかった答えなら、前の注意も残す
+ * （架電禁止のある方を元にし、もう片方にだけある文を足す）
+ */
+function received(data: CompanyNotice, prev: NoticeState | undefined): NoticeState {
+  const before = kept(prev);
+  const known = before?.notices.filter(x => x !== NOTICE_FAILED) ?? [];
+  if (data.read || before === null || known.length === 0) return { data, checking: false, failed: false };
+  const now = data.notices.filter(x => x !== NOTICE_FAILED);
+  const [base, first, second] = data.blocked && !before.blocked ? [data, now, known] : [before, known, now];
+  return { data: { ...base, notices: [...new Set([...first, ...second])] }, checking: false, failed: true };
+}
 /** await の後に読み直す（型の絞り込みを避ける） */
 const isAborted = (s: AbortSignal) => s.aborted;
 
@@ -125,7 +141,7 @@ export function useCompanyNotices(rowIds: readonly string[], openId: string | nu
       setView(prev => {
         const next = new Map(prev);
         for (const [id, data] of changes) {
-          next.set(key(id), data ? { data, checking: false, failed: false } : { data: kept(prev.get(key(id))), checking: false, failed: true });
+          next.set(key(id), data ? received(data, prev.get(key(id))) : { data: kept(prev.get(key(id))), checking: false, failed: true });
         }
         return next;
       });
@@ -145,6 +161,24 @@ export function useCompanyNotices(rowIds: readonly string[], openId: string | nu
     // 一覧の分としてまだ読んでいる途中でも、開いた取引は待たせずに読む
     if (openId !== null && needs(openId, ASK_AGAIN_MS)) load([openId], false);
   }, [openId, epoch, needs, load]);
+  // 開いたまま置いた取引: 画面に戻ったときは 1 分、出したままなら 10 分より古ければ聞き直す。隠れている間は聞かない
+  useEffect(() => {
+    if (openId === null) return undefined;
+    const ask = (maxAge: number) => {
+      const m = metaRef.current.get(`${mode}|${openId}`);
+      if (document.visibilityState === 'hidden' || m === undefined || m.inflight > 0 || Date.now() - m.at <= maxAge) return;
+      load([openId], false);
+    };
+    const back = () => { ask(ASK_AGAIN_MS); };
+    const timer = window.setInterval(() => { ask(STALE_MS); }, CHECK_AGE_MS);
+    document.addEventListener('visibilitychange', back);
+    window.addEventListener('focus', back);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', back);
+      window.removeEventListener('focus', back);
+    };
+  }, [openId, mode, load]);
   const rowKey = rowIds.join(',');
   const seenList = useRef(listKey);
   useEffect(() => {

@@ -3,7 +3,7 @@ import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { CompanyNotice } from '../../generated/CompanyNotice';
 import { ApiHttpError } from '../../api/client';
-import { ASK_AGAIN_MS, STALE_MS, useCompanyNotices } from './useCompanyNotices';
+import { ASK_AGAIN_MS, NOTICE_FAILED, STALE_MS, useCompanyNotices } from './useCompanyNotices';
 import type { NoticesFetch } from './useCompanyNotices';
 
 type Reply = Awaited<ReturnType<NoticesFetch>>;
@@ -21,7 +21,7 @@ const call = (i: number) => { const c = calls[i]; if (!c) throw new Error(`call 
 const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 
 beforeEach(() => { calls = []; vi.useFakeTimers(); });
-afterEach(() => { cleanup(); vi.useRealTimers(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 const ROWS = ['1', '2'];
 function setup() {
@@ -93,4 +93,64 @@ it('取引を開いた・一覧を読み直したときは、1 分より古け�
   expect(h.result.current.of('1').data?.blocked).toBe(true);
   h.rerender({ open: '1', list: 'b' });
   expect(call(2).ids).toEqual(['2']);
+});
+
+const show = (v: 'hidden' | 'visible') => {
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue(v);
+  act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+};
+
+it('開いたままの取引は、10 分を過ぎたら聞き直す。古い「印なし」は確かめている途中に戻る', async () => {
+  const h = setup();
+  await call(0).reply(ok(clear('1'), clear('2')));
+  h.rerender({ open: '1', list: 'a' });
+  await pass(STALE_MS);
+  expect(calls).toHaveLength(1);
+  await pass(60_000);
+  expect(calls.map(c => c.ids)).toEqual([['1', '2'], ['1']]);
+  expect(h.result.current.of('1')).toEqual({ data: null, checking: true, failed: false });
+  // 答えを待っている間は重ねて聞かない
+  await pass(STALE_MS * 2);
+  expect(calls).toHaveLength(2);
+  await call(1).reply(ok(blocked('1')));
+  expect(h.result.current.of('1').data?.blocked).toBe(true);
+  // 開いていなければ聞かない
+  h.rerender({ open: null, list: 'a' });
+  await pass(STALE_MS * 3);
+  expect(calls).toHaveLength(2);
+});
+
+it('隠れている間は聞かず、画面に戻ったときに 1 分より古ければ聞き直す', async () => {
+  const h = setup();
+  await call(0).reply(ok(clear('1'), clear('2')));
+  h.rerender({ open: '1', list: 'a' });
+  show('hidden');
+  await pass(30_000);
+  show('visible');
+  expect(calls).toHaveLength(1);
+  show('hidden');
+  await pass(4 * 60 * 60_000);
+  expect(calls).toHaveLength(1);
+  show('visible');
+  act(() => { window.dispatchEvent(new Event('focus')); });
+  expect(calls.map(c => c.ids)).toEqual([['1', '2'], ['1']]);
+  expect(h.result.current.of('1').checking).toBe(true);
+});
+
+it('サーバが「読み取れませんでした」と返しても前の印を残す。続けて読めなくても同じ。読めたら入れ替える', async () => {
+  const h = setup();
+  const unread = (id: string, over: Partial<CompanyNotice> = {}): CompanyNotice => ({ ...clear(id), read: false, notices: [NOTICE_FAILED], ...over });
+  await call(0).reply(ok(blocked('1'), clear('2')));
+  const again = async (id: string, r: CompanyNotice) => { act(() => { h.result.current.retry(id); }); await call(calls.length - 1).reply(ok(r)); return h.result.current.of(id); };
+  expect(await again('1', unread('1'))).toEqual({ data: blocked('1'), checking: false, failed: true });
+  expect(await again('1', unread('1'))).toEqual({ data: blocked('1'), checking: false, failed: true });
+  // 一部だけ読めた分の文は足す
+  expect((await again('1', unread('1', { notices: ['契約中', NOTICE_FAILED] }))).data?.notices).toEqual(['印あり', '契約中']);
+  expect(await again('1', clear('1'))).toEqual({ data: clear('1'), checking: false, failed: false });
+  // 前に印が無かったものは、読めなかった答えをそのまま出す
+  expect(await again('2', unread('2'))).toEqual({ data: unread('2'), checking: false, failed: false });
+  // 一部だけ読めて新しく架電禁止が見つかったら、それを元にする
+  await again('2', { ...clear('2'), notices: ['契約中'] });
+  const s = await again('2', unread('2', { blocked: true, notices: ['印あり', NOTICE_FAILED] }));
+  expect(s).toMatchObject({ failed: true, data: { blocked: true, notices: ['印あり', '契約中'] } });
 });

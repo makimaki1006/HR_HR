@@ -4,7 +4,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { CompanyNotice } from '../../generated/CompanyNotice';
 import { ApiHttpError } from '../../api/client';
 import { CallQueueScreen } from './CallQueueScreen';
-import { NOTICE_FAILED, NOTICE_LOADING } from './CompanyNotice';
+import { NOTICE_FAILED_NOW, NOTICE_LOADING } from './CompanyNotice';
+import { NOTICE_FAILED, STALE_MS } from './useCompanyNotices';
 import type { NoticesFetch } from './useCompanyNotices';
 import { makeItem, makeResponse, okCatalogFetch, okUserFetch, resetDockStorage } from './queueTestUtil';
 import type { QueueFetch } from './useCallQueue';
@@ -69,4 +70,24 @@ it('読めなかったら、印が無いようには見せない。間をあけ�
   await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
   expect(f).toHaveBeenCalledTimes(3);
   expect(screen.getAllByText(`⚠ ${NOTICE_FAILED}`)).toHaveLength(3);
+});
+
+it('印のあった取引は、次に読み取れなくても前の印と取引の名前を残し、今は確かめられていないと添える', async () => {
+  vi.useFakeTimers();
+  let unread = false;
+  const f = vi.fn<NoticesFetch>(ids => Promise.resolve({ ok: true, data: { items: ids.map(id => unread ? notice(id, { read: false, notices: [NOTICE_FAILED] }) : blocked(id)) } }));
+  render(<CallQueueScreen catalogFetcher={okCatalogFetch} userFetcher={okUserFetch} noticesFetcher={f} initialSearch="?view=queue&mode=fixture" />);
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  const button = (await vi.waitFor(() => screen.getByRole('list', { name: '架電キュー' }))).querySelector<HTMLButtonElement>('.cq-row button');
+  if (!button) throw new Error('button');
+  fireEvent.click(button);
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  unread = true;
+  await act(async () => { await vi.advanceTimersByTimeAsync(STALE_MS + 60_000); });
+  const box = screen.getAllByTestId('company-notice')[0];
+  expect(box?.textContent).toContain(BLOCKED);
+  expect(box?.textContent).toContain('架空取引甲');
+  expect(box?.textContent).toContain(NOTICE_FAILED_NOW);
+  expect(box?.textContent).not.toContain(NOTICE_FAILED);
+  expect(box?.textContent).toContain('もう一度確かめる');
 });

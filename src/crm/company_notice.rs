@@ -9,8 +9,8 @@
 //!   [`MAX_DEALS_PER_REQUEST`] 件まで。超えたら「確かめきれていません」と返す。
 //! - 2 件以上 (一覧の行) は背景の優先度、1 件 (開いた取引) は画面の優先度で読む。
 
-use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::MutexGuard;
 
 use futures::StreamExt;
 
@@ -96,8 +96,34 @@ pub struct NoticeCache {
     /// 取引 → 会社
     companies: TtlCache<String, Arc<Vec<String>>>,
     marks: TtlCache<String, Arc<CompanyMarks>>,
-    /// 書き込みのたびに進む。読んでいる間に進んだら、その答えは控えない
-    generation: AtomicU64,
+    written: Mutex<Written>,
+}
+
+/// 覚えておく書き込みの数
+const WRITTEN_MAX: usize = 1_000;
+
+/// 最近書き込んだ取引。読んでいる間に書き込まれた取引が付いた会社の答えは控えない
+#[derive(Default)]
+struct Written {
+    /// 書き込みのたびに進む番号
+    last: u64,
+    /// (番号, 取引)。古い順
+    deals: VecDeque<(u64, String)>,
+    /// この番号までの書き込みは、もう覚えていない
+    dropped: u64,
+}
+
+impl Written {
+    /// `since` より後に、`deals` のどれかを書き込んだか (覚えていない分があれば、書き込んだとみなす)
+    fn touched(&self, since: u64, deals: &HashSet<String>) -> bool {
+        since < self.dropped
+            || self
+                .deals
+                .iter()
+                .rev()
+                .take_while(|(n, _)| *n > since)
+                .any(|(_, d)| deals.contains(d))
+    }
 }
 
 impl std::fmt::Debug for NoticeCache {
@@ -113,7 +139,7 @@ impl Default for NoticeCache {
         Self {
             companies: TtlCache::new(NOTICE_TTL, NOTICE_MAX),
             marks: TtlCache::new(NOTICE_TTL, NOTICE_MAX),
-            generation: AtomicU64::new(0),
+            written: Mutex::default(),
         }
     }
 }
@@ -127,8 +153,34 @@ impl NoticeCache {
 
     /// この取引が付いた会社の控えを捨てる (書き込みの後)
     pub(crate) fn forget_deal(&self, deal: &str) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let mut w = self.written();
+        w.last += 1;
+        let n = w.last;
+        w.deals.push_back((n, deal.to_string()));
+        if w.deals.len() > WRITTEN_MAX {
+            if let Some((n, _)) = w.deals.pop_front() {
+                w.dropped = n;
+            }
+        }
+        // 控えに入れる側 (`keep`) と同じ鍵の中で捨てる
         self.marks.remove_if(|m| m.deals.contains(deal));
+    }
+
+    fn written(&self) -> MutexGuard<'_, Written> {
+        self.written.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 読み始めの番号 (`keep` に渡す)
+    fn started(&self) -> u64 {
+        self.written().last
+    }
+
+    /// 読んだ答えを控える。読み始めた後に、その会社の取引が書き込まれていれば控えない
+    fn keep(&self, company: &str, m: &Arc<CompanyMarks>, started: u64) {
+        let w = self.written();
+        if !m.failed && !m.deals.is_empty() && !w.touched(started, &m.deals) {
+            self.marks.insert(company.to_string(), m.clone());
+        }
     }
 
     /// 取引 `deals` が付いた会社の控えを入れる
@@ -402,8 +454,7 @@ async fn load(
     fresh: bool,
 ) -> Vec<CompanyNotice> {
     let cache = &ctx.queue.notices;
-    let generation = cache.generation.load(Ordering::Acquire);
-    let unchanged = || cache.generation.load(Ordering::Acquire) == generation;
+    let started = cache.started();
     let mut companies: HashMap<String, Arc<Vec<String>>> = HashMap::new();
     if !fresh {
         for d in &deals {
@@ -450,11 +501,8 @@ async fn load(
     }
     if !need.is_empty() {
         for (c, m) in read_marks(&client, &need, &no_call).await {
-            let keep = !m.failed && !m.deals.is_empty();
             let m = Arc::new(m);
-            if keep && unchanged() {
-                cache.marks.insert(c.clone(), m.clone());
-            }
+            cache.keep(&c, &m, started);
             marks.insert(c, m);
         }
     }
@@ -533,7 +581,37 @@ mod tests {
         c.forget_deal("1");
         assert!(!c.has_for_test("60"));
         assert!(c.has_for_test("61"));
-        assert_eq!(c.generation.load(Ordering::Acquire), 1);
+    }
+
+    /// 読んでいる間の書き込みで控えないのは、その取引が付いた会社の答えだけ
+    #[test]
+    fn 読んでいる間にほかの会社を保存しても控える() {
+        let marks = |deals: &[&str]| {
+            Arc::new(CompanyMarks {
+                deals: deals.iter().map(|d| d.to_string()).collect(),
+                ..CompanyMarks::default()
+            })
+        };
+        let c = NoticeCache::default();
+        c.forget_deal("1"); // 読み始める前の書き込みは関係ない
+        let started = c.started();
+        c.forget_deal("2");
+        c.keep("60", &marks(&["1", "9"]), started);
+        c.keep("61", &marks(&["2", "8"]), started);
+        assert!(c.has_for_test("60"));
+        assert!(!c.has_for_test("61"));
+        // 後から読み始めた答えは控える
+        c.keep("61", &marks(&["2", "8"]), c.started());
+        assert!(c.has_for_test("61"));
+
+        // 覚えきれないほど書き込まれたら、確かめられないので控えない
+        for _ in 0..=WRITTEN_MAX {
+            c.forget_deal("7");
+        }
+        c.keep("62", &marks(&["5"]), started);
+        assert!(!c.has_for_test("62"));
+        c.keep("62", &marks(&["5"]), c.started());
+        assert!(c.has_for_test("62"));
     }
 
     /// 1 回の上限は、取引の少ない会社から使う。入りきらない会社は読まない

@@ -1,8 +1,10 @@
 import type { CompanyNotice } from '../../generated/CompanyNotice';
+import { NOTICE_FAILED } from './useCompanyNotices';
 import type { NoticeState } from './useCompanyNotices';
 
 export const NOTICE_LOADING = '同じ会社の取引を確かめています…';
-export const NOTICE_FAILED = '会社では確かめられていません（読み取れませんでした）';
+/** 前の注意を残したまま、読み直せなかったとき */
+export const NOTICE_FAILED_NOW = '今は確かめられていません（上は前に確かめた内容です）';
 
 /** 印の種類（重なりなし） */
 function kindsOf(n: CompanyNotice): string {
@@ -14,7 +16,7 @@ export function CompanyNoticeText({ state }: { state: NoticeState }) {
   const n = state.data;
   return <>{n?.notices.map((text, i) => <span key={text} className={`cq-row-notice${n.blocked && i === 0 ? ' is-strong' : ''}`}>
     ⚠ {text}{n.blocked && i === 0 && `（${kindsOf(n)}）`}</span>)}
-    {state.failed && n?.read !== false && <span className="cq-row-notice">⚠ {NOTICE_FAILED}</span>}
+    {state.failed && !n?.notices.includes(NOTICE_FAILED) && <span className="cq-row-notice">⚠ {n?.notices.length ? NOTICE_FAILED_NOW : NOTICE_FAILED}</span>}
     {state.checking && !n?.blocked && <span className="cq-row-notice is-loading">{NOTICE_LOADING}</span>}</>;
 }
 
