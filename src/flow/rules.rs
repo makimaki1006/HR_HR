@@ -37,7 +37,9 @@ pub const KNOWN_ROLES: [&str; 9] = [
 pub const FIRST_CONTACT: &str = "一次対応の担当";
 
 /// 配る前のリストを持つ人 (D287)。何人でも選べる (鍵の形は [`FIRST_CONTACT`] と同じ)。
-/// 「まだ架電していない取引」の数え方の印だけで、「やること」の受け取り手にはしない
+/// 「まだ架電していない取引」の数え方の印だけで、「やること」の受け取り手にはしない。
+/// 保存は、ほかの確かめた役割とは別の鍵 (`worker::HOLDERS_KEY`)。この役割を知らない前の版は、
+/// 知らない役割が 1 つでも混じると全部を読めないものとするので、`roles`・`config` には書かない
 pub const HOLDER: &str = "預かり役";
 
 /// 何人でも選べる役割か (表の鍵の後ろは、その人のメール)
@@ -1398,9 +1400,14 @@ impl FlowConfig {
             }
         }
         for (role, email) in self.roles.iter().chain(&self.role_candidates) {
+            // 決まりの表に書くと、この役割を知らない前の版が表の全部を読めなくなる
+            if split_role_key(role).0 == HOLDER {
+                e.push(format!(
+                    "「{HOLDER}」は決まりの表に書けません。役割の画面で選んでください"
+                ));
             // 表に役割の名前だけを並べておく書き方 (人は空) も許す
-            if !known_role_key(role) && !(is_many(role) && email.is_empty()) {
-                e.push(format!("役割「{role}」は決まった名前ではありません（ユニット長は「ユニット長:ユニットの名前」、{FIRST_CONTACT}と{HOLDER}は「役割の名前:メール」）"));
+            } else if !known_role_key(role) && !(role == FIRST_CONTACT && email.is_empty()) {
+                e.push(format!("役割「{role}」は決まった名前ではありません（ユニット長は「ユニット長:ユニットの名前」、一次対応の担当は「一次対応の担当:メール」）"));
             }
             if !email.is_empty() && !looks_like_email(email) {
                 e.push(format!(
@@ -2171,6 +2178,22 @@ pub fn parse_confirmed_roles(json: &str) -> Result<BTreeMap<String, String>, Str
         }
     }
     Ok(m)
+}
+
+/// 鍵 `holders` に入れる預かり役 (「預かり役:メール」→ メール)。ほかの役割が混じれば全体を読めないものとする
+pub fn parse_holders(json: &str) -> Result<BTreeMap<String, String>, String> {
+    let m = parse_confirmed_roles(json)?;
+    match m.keys().find(|k| split_role_key(k).0 != HOLDER) {
+        Some(_) => Err(format!("{HOLDER}でない役割が入っています")),
+        None => Ok(m),
+    }
+}
+
+/// 確かめた役割を、鍵 `roles` に書く分と、鍵 `holders` に書く預かり役に分ける
+pub fn split_holders(
+    all: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    (all.clone().into_iter()).partition(|(k, _)| split_role_key(k).0 != HOLDER)
 }
 
 fn looks_like_email(s: &str) -> bool {

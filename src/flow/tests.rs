@@ -759,6 +759,18 @@ fn j03_預かり役を選ぶまでは1000件以上持つ人を_選んだ後は�
     assert!(note(&run, false).unwrap().contains("預かり役のうち 1 人"));
 }
 
+/// 前の版が読む決まりの表に、知らない役割を混ぜない (D287)
+#[test]
+fn 預かり役は決まりの表に書けない() {
+    assert!(!DEFAULT_RULES_JSON.contains(&format!("\"{HOLDER}\"")));
+    for key in ["預かり役", "預かり役:a@example.com"] {
+        let mut cfg = FlowConfig::default_rules();
+        cfg.roles.insert(key.into(), "a@example.com".into());
+        let e = cfg.validate().unwrap_err();
+        assert!(e.iter().any(|e| e.contains("役割の画面で選んで")), "{e:?}");
+    }
+}
+
 /// 預かり役は数え方の印だけで、やることの担当には書けない (D287)
 #[test]
 fn 預かり役はやることの担当にできない() {

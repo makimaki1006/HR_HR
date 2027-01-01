@@ -676,6 +676,9 @@ const OWNERS: &[(&str, &str, &str)] = &[
     ("901", "holder", "管理"),
 ];
 
+/// 預かり役に選んである人 (D287)
+const HOLDS: &str = "holder@example.com";
+
 fn owner_json(o: &(&str, &str, &str)) -> Value {
     json!({"id": o.0, "email": format!("{}@example.com", o.1), "lastName": "架空", "firstName": o.1,
            "archived": false, "teams": [{"id": "1", "name": o.2, "primary": true}]})
@@ -910,6 +913,7 @@ impl Chain {
         self.flow
             .set_settings(StoredSettings {
                 config: Some(table()),
+                confirmed_roles: Some([(role_key(HOLDER, HOLDS), HOLDS.to_string())].into()),
                 // 新規営業の人は「第1」ユニット
                 unit_members: (OWNERS.iter())
                     .filter(|o| o.2 == "新規営業")
@@ -1145,8 +1149,6 @@ fn table() -> FlowConfig {
         .insert(role_key(UNIT_LEAD, "第1"), "lead@example.com".into());
     let first = "bpo1@example.com";
     (cfg.roles).insert(role_key(FIRST_CONTACT, first), first.into());
-    let holder = "holder@example.com";
-    (cfg.roles).insert(role_key(HOLDER, holder), holder.into());
     cfg.go_live_date = FlowConfig::default_rules().go_live_date;
     // 件数だけにしてある決まり (D203) も、始めたときに行が出るかを見る
     for r in &mut cfg.rules {
