@@ -47,6 +47,8 @@ import {
   peopleOf,
   summarize,
   listNote,
+  splitEnding,
+  ENDING_DAYS,
   taskLinks,
   todayJst,
   unassignedOnly,
@@ -181,6 +183,11 @@ function Row({
   const listId = useId();
   const hasDraft = task.has_draft;
   const members = hasMembers(task);
+  const inside = task.key.endsWith(":batch")
+    ? "内訳"
+    : task.object_type === "applicant"
+      ? "応募"
+      : "取引";
   const links = taskLinks(task, isAdmin);
   const note = listNote(task);
   const bucket = carried ? "later" : bucketOf(task, today);
@@ -220,12 +227,12 @@ function Row({
             className="jc-button flow-draft-toggle"
             aria-expanded={listOpen}
             aria-controls={listOpen ? listId : undefined}
-            aria-label={`${task.title} の取引を${listOpen ? "閉じる" : "並べる"}`}
+            aria-label={`${task.title} の${inside}を${listOpen ? "閉じる" : "並べる"}`}
             onClick={() => {
               setListOpen((value) => !value);
             }}
           >
-            {listOpen ? "▾ 取引を閉じる" : "▸ 取引を並べる"}
+            {listOpen ? `▾ ${inside}を閉じる` : `▸ ${inside}を並べる`}
           </button>
         )}
       </th>
@@ -234,6 +241,11 @@ function Row({
         {task.meeting_on !== undefined && (
           <small className="flow-rule">
             商談 <time dateTime={task.meeting_on}>{formatDateJst(task.meeting_on, "—")}</time>
+          </small>
+        )}
+        {task.ends_on !== undefined && (
+          <small className="flow-rule">
+            契約の満了 <time dateTime={task.ends_on}>{formatDateJst(task.ends_on, "—")}</time>
           </small>
         )}
         {assignee === "fallback" && (
@@ -337,7 +349,7 @@ function Row({
         below(
           listId,
           <div className="flow-members-panel">
-            <Members task={task} />
+            <Members taskKey={task.key} rowKey={task.key} applicant={task.object_type === "applicant"} />
           </div>,
         )}
       {hasDraft &&
@@ -609,14 +621,24 @@ function Carried({
   pendingKeys: ReadonlySet<string>;
   onDone: (task: FlowTask) => Promise<void>;
 }) {
-  const groups = groupCarried(carried, byPerson);
-  if (groups.length === 0) return null;
+  const { ending, rest: others } = splitEnding(carried, rest.today);
+  const groups = groupCarried(others, byPerson);
+  if (carried.length === 0) return null;
+  const soon: CarriedGroup = {
+    key: "ending",
+    junction: "",
+    label: `契約の満了まで ${String(ENDING_DAYS)} 日以内`,
+    assignee: `${formatCount(peopleOf(ending).length)} 人`,
+    count: ending.length,
+    tasks: ending,
+  };
   return (
     <section className="flow-carried" aria-label="前から残っているもの">
       <h2 className="flow-carried-head">前から残っているもの</h2>
       <p className="flow-carried-lead">
         見張り役を動かし始める前に始まっていたものです。期限を過ぎた数には入れていません。
       </p>
+      {ending.length > 0 && <CarriedDetails group={soon} {...rest} />}
       {groups.map((group) => (
         <CarriedDetails key={group.key} group={group} {...rest} />
       ))}

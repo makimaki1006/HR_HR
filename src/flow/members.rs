@@ -34,6 +34,10 @@ pub struct FlowMembersResponse {
     pub items: Vec<FlowMember>,
     /// 架電禁止の会社でないかを確かめられなかった取引の数 (並べず、`total` にも入れない。D152)
     pub unverified: u32,
+    /// 1 行にまとめた行の中のまとまり (リストを預かっている人ごと・決まりごと)。無ければ欄ごと省く
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<super::volume::FlowMemberPart>>")]
+    pub parts: Vec<super::volume::FlowMemberPart>,
 }
 
 /// 件数の行に入っている取引 1 件
@@ -56,7 +60,8 @@ pub fn parse_key(key: &str) -> Option<(&str, &str, bool)> {
     let (rule, rest) = key
         .split_once(":owner:")
         .or_else(|| key.split_once(":holding:"))?;
-    let rest = rest.split(super::detect::MONTH_KEY).next()?;
+    // 月に 1 回の行は、key に月が付く (D248)
+    let rest = rest.split(super::detect::MONTH_ON).next().unwrap_or(rest);
     let (owner, carried) = match rest.strip_suffix(CARRIED_SUFFIX) {
         Some(o) => (o, true),
         None => (rest, false),
@@ -116,8 +121,23 @@ pub async fn read(
         Some(Aggregate::Owner | Aggregate::CountTotal)
     );
     // 前からの分を分けない行
-    let whole = rule.old_of.is_some() || rule.rule.monthly;
-    let one = per_deal(rule, owner).ok_or(NO_LIST)?;
+    let whole = rule.old_of.is_some();
+    let mut one = per_deal(rule, owner).ok_or(NO_LIST)?;
+    // 「前から残っている分」の担当が空の行には、退職した人の分も入っている (D263)
+    if rule.old_of.is_some() && owner == NO_OWNER {
+        if let (Some(empty), Some(property)) = (
+            one.rule.conditions.pop(),
+            rule.rule.aggregate_owner_property(),
+        ) {
+            let retired = Condition::In {
+                property: property.to_string(),
+                values: retired.to_vec(),
+            };
+            one.rule.conditions.push(Condition::AnyOf {
+                conditions: vec![empty, retired],
+            });
+        }
+    }
     let (days, yearly) = cfg.holiday_set();
     let cal = BusinessCalendar::new(days, yearly);
     let failed = |e: crate::hubspot::HubSpotError| {
@@ -204,8 +224,15 @@ pub async fn read(
         go_live: cfg.go_live_date,
     };
     let mut rows: Vec<FlowTask> = detect(&one, &read.records, &ctx).tasks;
-    rows.retain(|t| whole || is_carried(t, cfg.go_live_date) == carried);
+    // 毎日・毎月数え直す行は「前から残っているもの」に分けていない (D247・D248)
+    let recall = rule.rule.source.filter(|s| s.is_recall());
+    if !whole && recall.is_none() && rule.rule.month_from_day.is_none() {
+        rows.retain(|t| is_carried(t, cfg.go_live_date) == carried);
+    }
     rows.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+    if recall == Some(super::rules::RecordSource::RecallDue) {
+        rows.reverse();
+    }
     Ok(FlowMembersResponse {
         total: rows.len() as u32,
         truncated: read.truncated,
@@ -221,6 +248,7 @@ pub async fn read(
                 hubspot_url: t.hubspot_url,
             })
             .collect(),
+        ..Default::default()
     })
 }
 
@@ -308,7 +336,7 @@ async fn search(
     };
     // 件数を数えるときと同じ境目で、動かし始める前からの分と新しい分を分ける
     let split = carry_split_day(one, cfg.go_live_date, cal)
-        .filter(|_| one.old_of.is_none() && !one.rule.monthly)
+        .filter(|_| one.old_of.is_none() && one.rule.month_from_day.is_none())
         .map(day_start_ms);
     let (lo, hi) = match split {
         Some(s) if carried => (p.lo_ms, p.hi_ms.min(s - 1)),
@@ -390,7 +418,7 @@ mod tests {
         assert_eq!(parse_key("J11:owner:none"), Some(("J11", "none", false)));
         assert_eq!(parse_key("J06d:owner:all"), Some(("J06d", "all", false)));
         assert_eq!(
-            parse_key("J04h:owner:all:m:2027-01"),
+            parse_key("J04h:owner:all:month:2027-01"),
             Some(("J04h", "all", false))
         );
         assert_eq!(

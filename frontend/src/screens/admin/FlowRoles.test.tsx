@@ -56,6 +56,7 @@ const BASE_ROW: CandidateRow = {
   ],
   evidence_text: '直近 90 日に、ほかの人の取引 12 件の担当をまとめて付け替えた（1 回・担当の変更履歴から）',
   also_roles: ['事業部長'],
+  load_note: '',
   confirmable: true,
   confirmed_state: 'none',
   changed: false,
@@ -113,6 +114,29 @@ describe('担当の対応表の候補', () => {
     // 開くだけでは何も送らない (読むだけ)
     expect(posts(calls)).toHaveLength(0);
     expect(calls[0]?.url).toBe('/api/flow/roles/candidates');
+  });
+
+  it('一次対応の担当は、1 人ずつ何人でも入れられる（ユニットは聞かない）', async () => {
+    const calls = stub(() => json(FIXTURE));
+    render(<FlowRolesPanel />);
+    const list = await screen.findByTestId('flow-roles-unfilled');
+    const item = within(list).getByText(/^一次対応の担当:/);
+    expect(item.textContent).toContain('何人でも選べます');
+    fireEvent.click(within(item).getByRole('button', { name: '人を入れる' }));
+    const form = within(item).getByTestId('flow-roles-edit');
+    expect(within(form).queryByLabelText('ユニット')).toBeNull();
+    fireEvent.change(within(form).getByLabelText('人（メール）'), { target: { value: 'first@example.com' } });
+    fireEvent.click(within(form).getByRole('button', { name: '入れて確かめる' }));
+    await waitFor(() => {
+      expect(posts(calls)).toHaveLength(1);
+    });
+  });
+
+  it('ほかの役をもう持つ人には、この役もすると 1 日何行かを出す', async () => {
+    const note = 'もう「SV」に確かめてある人です。この役もすると 1 日 30 行です（いまの 10 行と、この役の 20 行）';
+    stub(() => json(withRows([row({ load_note: note })])));
+    render(<FlowRolesPanel />);
+    expect(await screen.findByText(note)).toBeTruthy();
   });
 
   it('候補の無い役割に、その場で人を入れて確かめられる', async () => {

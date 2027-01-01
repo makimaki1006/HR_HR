@@ -79,6 +79,8 @@ pub struct RecallSummary {
     pub stopped: u32,
     /// 30 日より前の再架電日の件数 (1 ページ目だけ。かけた分も含む。数えられなければ null)
     pub older: Option<u32>,
+    /// 1 日にかける数の目安 (「やること」の決まりの表と同じ。担当 1 人の、30 日以内の並びの 1 ページ目だけ。D247)
+    pub daily_limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -623,10 +625,22 @@ pub(in crate::crm) async fn get_recall_list(
         q.after,
         q.mark,
     );
+    let one_person = matches!(owner, OwnerParam::Me | OwnerParam::Id(_));
+    let limit = if one_person && !q.old && q.after == 0 && q.mark == WinbackMark::Fresh {
+        (crate::flow::worker::FlowState::global().recall_daily_limit(state.audit.as_ref())).await
+    } else {
+        None
+    };
+    let with_limit = |mut page: RecallListResponse| {
+        if let Some(s) = &mut page.partial.recall {
+            s.daily_limit = limit;
+        }
+        Json(page).into_response()
+    };
     if !q.fresh {
         if let Some(page) = ctx.queue.recall.get(&key) {
             cache_hit("call_queue_recall");
-            return Json(page.as_ref().clone()).into_response();
+            return with_limit(page.as_ref().clone());
         }
     }
     cache_miss("call_queue_recall");
@@ -649,7 +663,7 @@ pub(in crate::crm) async fn get_recall_list(
             {
                 ctx.queue.recall.insert(key, Arc::new(page.clone()));
             }
-            Json(page).into_response()
+            with_limit(page)
         }
     }
 }

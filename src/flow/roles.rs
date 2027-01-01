@@ -37,7 +37,7 @@ use super::roles_guess::{
 };
 use super::rules::{
     known_role_key, role_key, role_label, split_role_key, FlowConfig, PipelineDef, Pipelines,
-    KNOWN_ROLES, UNIT_LEAD,
+    FIRST_CONTACT, KNOWN_ROLES,
 };
 use super::worker::{ROLES_KEY, SETTINGS_KEY};
 use crate::audit::AuditDb;
@@ -307,11 +307,18 @@ pub fn apply_decision(
         return Err(DecideError::BadEmail);
     }
     let mut next = state.clone();
-    let unit = req.unit.trim();
+    // 一次対応の担当は何人でも選べるので、鍵はその人のメール (D245)
+    let unit_of = |role: &str, unit: &str, email: &str| match role {
+        FIRST_CONTACT => email.trim().to_ascii_lowercase(),
+        _ => unit.trim().to_string(),
+    };
+    let unit = unit_of(&role, &req.unit, &email);
+    let unit = unit.as_str();
     let key = role_key(&role, unit);
     let from_role = req.from_role.trim();
     let from_email = req.from_email.trim();
-    let from_unit = req.from_unit.trim();
+    let from_unit = unit_of(from_role, &req.from_unit, from_email);
+    let from_unit = from_unit.as_str();
     let from_key = role_key(from_role, from_unit);
     // 「直す」で、役割・ユニット・人のどれかを変えたか
     let changed = from_key != key || !from_email.eq_ignore_ascii_case(&email);
@@ -401,9 +408,9 @@ pub fn apply_decision(
         });
     }
     next.decisions.push(RoleDecision {
+        unit: unit.to_string(),
         role,
         email,
-        unit: req.unit.trim().to_string(),
         action,
         from_role: from_role.to_string(),
         from_email: from_email.to_string(),
@@ -489,7 +496,10 @@ fn confirmed_views(state: &RolesState, rows: &[CandidateRow]) -> Vec<FlowRoleCon
                 role: role.to_string(),
                 email: email.clone(),
                 name: row.map(|r| r.name.clone()).unwrap_or_default(),
-                unit: if unit.is_empty() {
+                // 一次対応の担当の鍵はメールなので、ユニットとして出さない
+                unit: if role == FIRST_CONTACT {
+                    String::new()
+                } else if unit.is_empty() {
                     d.map(|d| d.unit.clone()).unwrap_or_default()
                 } else {
                     unit.to_string()
@@ -1307,8 +1317,43 @@ async fn load_all(audit: &AuditDb) -> Result<Loaded, String> {
     Ok(loaded_of(&stored))
 }
 
+/// いま出ている「やること」の行の数 (前から残っているもの・済みを除く。D250)
+#[derive(Debug, Clone, Default)]
+struct RowsNow {
+    /// メール (小文字) → その人の行
+    person: BTreeMap<String, u32>,
+    /// 役割 → その役割に出る行
+    role: BTreeMap<String, u32>,
+}
+
+/// 見張り役の今の一覧から、人ごと・役割ごとの行を数える。まだ一覧が無ければ空
+async fn rows_now(flow: &super::worker::FlowState, audit: &AuditDb) -> RowsNow {
+    use super::rules::Assignee;
+    let cfg = super::worker::FlowState::effective(&flow.settings(Some(audit)).await);
+    let now = chrono::Utc::now().with_timezone(&jst());
+    let mut out = RowsNow::default();
+    for t in flow.response(now, |_| true).tasks {
+        if let Some(e) = &t.assignee_email {
+            *out.person.entry(e.trim().to_lowercase()).or_default() += 1;
+        }
+        let named = t.assignee_name.as_deref().unwrap_or("");
+        let role = (cfg.rules.iter().filter(|r| r.id == t.junction))
+            .flat_map(|r| &r.assignee)
+            .find_map(|a| match a {
+                Assignee::Role(r) | Assignee::Instead(r) if r == named => Some(r),
+                // 役割の人が決まっていない行
+                Assignee::Role(r) if t.assignee_missing => Some(r),
+                _ => None,
+            });
+        if let Some(r) = role {
+            *out.role.entry(r.clone()).or_default() += 1;
+        }
+    }
+    out
+}
+
 /// 応答を組み立てる (HubSpot は読まない)。
-fn respond(loaded: &Loaded, now: &Now) -> FlowRolesResponse {
+fn respond(loaded: &Loaded, now: &Now, rows_now: &RowsNow) -> FlowRolesResponse {
     let mut problems = loaded.problems.clone();
     if let Some(e) = &now.failed {
         problems.push(format!("候補を作れませんでした: {e}"));
@@ -1338,7 +1383,33 @@ fn respond(loaded: &Loaded, now: &Now) -> FlowRolesResponse {
             Some(e) if e.trim().eq_ignore_ascii_case(r.email.trim()) => "same".to_string(),
             Some(_) => "different".to_string(),
         };
+        // ほかの役割をもう持つ人には、この役もしたときの量を出す (D250)
+        let others = super::roles_guess::other_confirmed_roles(r, &loaded.state.confirmed);
+        r.load_note = if others.is_empty() {
+            String::new()
+        } else {
+            let held = format!("もう「{}」に確かめてある人です", others.join("・"));
+            let own = rows_now.person.get(&r.email.trim().to_lowercase());
+            match (own, rows_now.role.get(&r.role)) {
+                // 一覧がまだ無ければ、数は書かない
+                _ if rows_now.person.is_empty() => held,
+                (own, role) => {
+                    let (own, role) = (own.copied().unwrap_or(0), role.copied().unwrap_or(0));
+                    format!(
+                        "{held}。この役もすると 1 日 {} 行です（いまの {own} 行と、この役の {role} 行）",
+                        own + role
+                    )
+                }
+            }
+        };
     }
+    // ほかの役割をもう持つ人は、その役割の候補の下に回す
+    (output.rows).sort_by_key(|r| {
+        (
+            super::roles_guess::role_order(&r.role),
+            !r.load_note.is_empty(),
+        )
+    });
     // 確かめておらず、選べる候補も無い役割は、人を入れられるように必ず出す
     let has = |role: &str| {
         loaded
@@ -1421,7 +1492,8 @@ async fn candidates(
     };
     let force = q.refresh.as_deref() == Some("1");
     let now = current(&state, &loaded.config, force);
-    json_response(respond(&loaded, &now))
+    let rows = rows_now(&super::worker::FlowState::global(), &audit).await;
+    json_response(respond(&loaded, &now, &rows))
 }
 
 /// 確かめる人が、HubSpot の有効な担当者にいるか。いなければ、もう一度確かめてもらう文
@@ -1564,11 +1636,12 @@ async fn decide(
         );
     };
     let version = loaded.version.clone();
+    let rows = rows_now(&super::worker::FlowState::global(), &audit).await;
     let saved =
         tokio::task::spawn_blocking(move || save_decision(&audit, &values, &version, &w.email))
             .await;
     match saved {
-        Ok(Ok(true)) => json_response(respond(&loaded, &now)),
+        Ok(Ok(true)) => json_response(respond(&loaded, &now, &rows)),
         Ok(Ok(false)) => err(
             StatusCode::CONFLICT,
             "changed",
@@ -1665,6 +1738,7 @@ pub(crate) fn export_ts(cfg: &ts_rs::Config) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::rules::UNIT_LEAD;
     use super::*;
     use crate::flow::roles_guess::{Confidence, Evidence, EvidenceSource};
 
@@ -1707,6 +1781,7 @@ mod tests {
             changed: false,
             change_note: String::new(),
             dismissed: false,
+            load_note: String::new(),
         }
     }
 
@@ -2304,7 +2379,7 @@ mod tests {
             )
             .expect("通る");
         }
-        let body = respond(&loaded, &now(Some(computed())));
+        let body = respond(&loaded, &now(Some(computed())), &RowsNow::default());
         assert_eq!(body.source, "live");
         let of = |role: &str| body.rows.iter().find(|r| r.role == role).expect("行");
         assert!(!of("SV").dismissed);
@@ -2334,7 +2409,7 @@ mod tests {
         // 何も無い: 作っていることと、人を入れられる役割を出す
         let mut n = now(None);
         n.computing = true;
-        let body = respond(&stored(&[]), &n);
+        let body = respond(&stored(&[]), &n, &RowsNow::default());
         assert_eq!(body.source, "none");
         assert!(body.computing && !body.stale);
         assert_eq!(body.unfilled_roles.len(), KNOWN_ROLES.len());
@@ -2350,7 +2425,11 @@ mod tests {
         let raw = serde_json::to_string(&snap).unwrap();
         let mut n = now(None);
         n.failed = Some("担当者の一覧を読めませんでした".into());
-        let body = respond(&stored(&[(KEY_SNAPSHOT, raw.as_str())]), &n);
+        let body = respond(
+            &stored(&[(KEY_SNAPSHOT, raw.as_str())]),
+            &n,
+            &RowsNow::default(),
+        );
         assert_eq!((body.source.as_str(), body.stale), ("stored", true));
         assert_eq!(body.rows.len(), 1);
         assert!(body.problems[0].contains("担当者の一覧を読めませんでした"));
@@ -2366,7 +2445,54 @@ mod tests {
             (SETTINGS_KEY, raw.as_str()),
             (ROLES_KEY, r#"{"SV":"c@example.com"}"#),
         ]);
-        let body = respond(&l, &now(None));
+        let body = respond(&l, &now(None), &RowsNow::default());
         assert_eq!(body.config_roles, vec!["経理（b@example.com）".to_string()]);
+    }
+
+    /// D250: ほかの役をもう持つ人は、その役割の候補の下に回し、この役もしたときの量を添える
+    #[test]
+    fn ほかの役を持つ人は候補の下に回し_1日の行の数を添える() {
+        let l = stored(&[(ROLES_KEY, r#"{"SV":"a@example.com"}"#)]);
+        let mut held = row("事業部長", "A@example.com");
+        held.confidence = Confidence::High;
+        let saved = RolesSnapshot {
+            output: GuessOutput {
+                rows: vec![
+                    held,
+                    row("事業部長", "b@example.com"),
+                    row("SV", "a@example.com"),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let l = Loaded {
+            snapshot: Some(saved),
+            ..l
+        };
+        let counts = RowsNow {
+            person: [("a@example.com".to_string(), 10)].into(),
+            role: [("事業部長".to_string(), 20)].into(),
+        };
+        let body = respond(&l, &now(None), &counts);
+        let got: Vec<(&str, &str, &str)> = (body.rows.iter())
+            .map(|r| (r.role.as_str(), r.email.as_str(), r.load_note.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("事業部長", "b@example.com", ""),
+                (
+                    "事業部長",
+                    "A@example.com",
+                    "もう「SV」に確かめてある人です。この役もすると 1 日 30 行です（いまの 10 行と、この役の 20 行）"
+                ),
+                // 自分の役の行には添えない
+                ("SV", "a@example.com", ""),
+            ]
+        );
+        // 一覧がまだ無ければ、数は書かない
+        let body = respond(&l, &now(None), &RowsNow::default());
+        assert_eq!(body.rows[1].load_note, "もう「SV」に確かめてある人です");
     }
 }

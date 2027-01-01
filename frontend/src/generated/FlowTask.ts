@@ -66,7 +66,11 @@ carried_count: number | null,
 /**
  * 商談の日 (YYYY-MM-DD、JST)。決まりが商談の日を読んでいる 1 件ずつの行だけ。無ければ欄ごと省く
  */
-meeting_on?: string, can_mark_done: boolean, 
+meeting_on?: string, 
+/**
+ * 契約の満了日 (YYYY-MM-DD、JST)。運用中の契約を CS の担当に出す 1 件ずつの行だけ。無ければ欄ごと省く
+ */
+ends_on?: string, can_mark_done: boolean, 
 /**
  * HubSpot で開く (portal ID とオブジェクト ID から作る。対象が 1 件に決まらないときは一覧)
  */

@@ -79,6 +79,7 @@ pub(super) fn pipelines() -> Pipelines {
                     ("1387263026", "成果報酬のみ"),
                     ("1430705153", "パート募集のみ"),
                     ("1404735259", "ターゲット外"),
+                    ("973220404", "本社一括管理"),
                 ],
             ),
             pipe(
@@ -102,7 +103,7 @@ pub(super) fn pipelines() -> Pipelines {
                     ("1025346956", "旧ステージ　担当者ブロック"),
                     ("1031941508", "旧ステージ　ニーズなし"),
                     ("1025314205", "旧ステージ　不通"),
-                    ("1016858793", "旧ステージ　TEL_アポ確定"),
+                    ("1016858793", "旧ステージ　再調整"),
                     ("1053920383", "旧ステージ　長期交渉先"),
                     ("998359423", "旧ステージ　Dヨミ"),
                     ("4766223074", "停止先1"),
@@ -110,10 +111,13 @@ pub(super) fn pipelines() -> Pipelines {
                     ("4766327530", "停止先3"),
                     ("4766327531", "停止先4"),
                     ("4766373577", "ターゲット外"),
+                    ("4766373578", "本社一括"),
+                    ("1025346953", "旧ステージ　TEL_本社一括"),
+                    ("1031941506", "旧ステージ　成果報酬のみ"),
                     ("1031941509", "旧ステージ　ニーズなし（2）"),
                     ("1025346954", "旧ステージ　担当者不在"),
                     ("1031941507", "旧ステージ　可能性あり"),
-                    ("1025314206", "旧ステージ　再調整"),
+                    ("1025314206", "旧ステージ　TEL_アポ確定"),
                     ("1031941510", "旧ステージ　ニーズあり"),
                     ("1031941511", "旧ステージ　ニーズあり（2）"),
                     ("998359424", "旧ステージ　Cヨミ"),
@@ -410,20 +414,21 @@ fn 既定の表の済みと範囲() {
 }
 
 #[test]
-fn 既定の決まりの表は形の検査を通り75行ある() {
+fn 既定の決まりの表は形の検査を通り78行ある() {
     let cfg = FlowConfig::default_rules();
     cfg.validate().unwrap();
     let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
         ids,
         [
-            "J01", "J01c", "J01b", "J03", "J03c", "J04", "J04c", "J04d", "J04e", "J04h", "J04i",
-            "J05b", "J05c", "J06", "J06b", "J06c", "J06d", "J07", "J07b", "J07c", "J07d", "J08",
-            "J08b", "J08c", "J08e", "J08f", "J08d", "J09", "J09b", "J09c", "J10", "J10c", "J13",
-            "J13c", "J11", "J11b", "J14b", "J14c", "J15", "J15b", "J15c", "J15d", "J15e", "J16",
-            "J16b", "J16c", "J16d", "J16e", "J16f", "J17", "J17b", "J18", "J19", "J19b", "J19d",
-            "J19e", "J19f", "J19c", "J20b", "J20", "J20d", "J20e", "J20f", "J21", "J21b", "J22",
-            "J22b", "J22c", "J22d", "J23", "J24", "J24b", "J24c", "J24d", "J25"
+            "J01", "J01c", "J01b", "J03", "J03c", "J04", "J04c", "J04f", "J04g", "J04d", "J04e",
+            "J04h", "J04j", "J04i", "J05b", "J05c", "J06", "J06b", "J06c", "J06d", "J07", "J07b",
+            "J07c", "J07d", "J08", "J08b", "J08c", "J08e", "J08f", "J08d", "J09", "J09b", "J09c",
+            "J10", "J10c", "J13", "J13c", "J11", "J11b", "J14b", "J14c", "J15", "J15b", "J15c",
+            "J15d", "J15e", "J16", "J16b", "J16c", "J16d", "J16e", "J16f", "J17", "J17b", "J18",
+            "J19", "J19b", "J19d", "J19e", "J19f", "J19c", "J20b", "J20", "J20d", "J20e", "J20f",
+            "J21", "J21b", "J22", "J22b", "J22c", "J22d", "J23", "J24", "J24b", "J24c", "J24d",
+            "J25"
         ]
     );
     // 役割は空 (誰が SV かを推測で埋めない)、fallback も空 (社員のアドレスを公開リポジトリに書かない)
@@ -454,7 +459,7 @@ fn 前に保存された表に架電禁止のステージが無ければ既定�
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 81);
+    assert_eq!(rules.len(), 84);
     assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
@@ -472,7 +477,7 @@ fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに�
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 79);
+    assert_eq!(rules.len(), 82);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
     // 番号 (J16) は出さず、やることの名前で書く
@@ -1311,24 +1316,24 @@ fn mtgの記録があってステージが前のままなら_ステージを進�
             NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap(),
         )]
         .into();
-        super::detect::mark_mtg_held(&run.rule(id), std::slice::from_mut(&mut r), &last);
+        super::detect::mark_mtg_held(run.rule(id), std::slice::from_mut(&mut r), &last, &run.cal);
         r
     };
     // 契約開始の後に初回 MTG の記録がある
     let t = run.one("J19", &[mark("J19", first(), "2026-12-14")]);
     assert_eq!(
         t.action,
-        "MTG は済んでいます。ステージを進めてください（2026-12-14 の MTG の記録があります）"
+        "初回 MTG の結果を入れる（議事と約束を残し、ステージを進める）（2026-12-14 の MTG の記録があります）"
     );
     // 契約開始より前の記録 (商談など) では済んだとみなさない
     let t = run.one("J19", &[mark("J19", first(), "2026-12-01")]);
     assert!(t.action.starts_with("初回 MTG を行う"), "{}", t.action);
     // 種類の名前でも分ける (朝の知らせは名前で束ねる)
     let t = run.one("J19", &[mark("J19", first(), "2026-12-14")]);
-    assert_eq!(t.junction_label, "初回 MTG（済み・ステージを進める）");
+    assert_eq!(t.junction_label, "初回 MTG（結果を入れる）");
     // 契約開始日が元の初回 MTG は、開始日の当日の記録も数える
     let t = run.one("J19", &[mark("J19", first(), "2026-12-11")]);
-    assert!(t.action.starts_with("MTG は済んでいます"), "{}", t.action);
+    assert!(t.action.contains(" MTG の結果を入れる（"), "{}", t.action);
     // 記録を読めなければ今の形のまま
     let t = run.one("J19", &[first()]);
     assert!(t.action.starts_with("初回 MTG を行う"), "{}", t.action);
@@ -2234,7 +2239,10 @@ fn 使う項目がhubspotに無い決まりだけを止め_応募は作成日か
     let only_j11: Vec<&str> = run
         .rules
         .iter()
-        .filter(|r| r.properties().contains(&"bpo_20".to_string()))
+        // 電話したかを見るだけの項目 (J04c) は、無くても止めない
+        .filter(|r| {
+            r.properties().contains(&"bpo_20".to_string()) && r.rule.show_properties.is_empty()
+        })
         .map(|r| r.rule.id.as_str())
         .collect();
     let props = ObjectProperties {
@@ -4179,7 +4187,12 @@ fn mtgの記録があれば日を決める行とマネージャーの行は出�
         for (held, want) in [("2026-12-11", 0), ("2026-12-10", 1)] {
             let mut r = first_mtg_deal("2026-12-11", "");
             let last = [(r.id.clone(), held.parse::<NaiveDate>().unwrap())].into();
-            super::detect::mark_mtg_held(&run.rule(id), std::slice::from_mut(&mut r), &last);
+            super::detect::mark_mtg_held(
+                run.rule(id),
+                std::slice::from_mut(&mut r),
+                &last,
+                &run.cal,
+            );
             assert_eq!(run.at(id, &now, &[r]).tasks.len(), want, "{id} {held}");
         }
     }
@@ -4482,6 +4495,179 @@ fn j07d_同席の判断はユニット長ごとに1行で_後から入ったア�
     assert_eq!(out.no_lead, 2);
 }
 
+/// D236・D237・D244・D260〜D262: どのステージを、どの行が、どこまで前から見るか。
+/// 1 つ外しても気づけるように、表のまま並べて見る
+#[test]
+fn 架電と商談の行のステージと見る範囲() {
+    let run = Run::new();
+    let stages = |id: &str| -> Vec<&str> {
+        let mut s: Vec<&str> = (run.rule(id).stages.iter())
+            .map(|(_, s)| s.as_str())
+            .collect();
+        s.sort();
+        s
+    };
+    #[rustfmt::skip]
+    let want: [(&str, &[&str]); 7] = [
+        ("J04d", &["1095387445", "1325087324", "1095387448", "1319310149", "1448079987", "1274330477"]),
+        ("J04e", &["decisionmakerboughtin", "122445644", "122445645", "1435377571", "1435377572",
+                   "1435440973", "1435376679", "1332175104", "1366400580", "qualifiedtobuy"]),
+        ("J04h", &["1095387444", "1095387446", "1095387447", "1325087323", "1409897995"]),
+        ("J04j", &["1095387443"]),
+        ("J04i", &["presentationscheduled", "closedwon", "1387263026", "1430705153", "1404735259",
+                   "155012220", "4766327520", "4766223073", "4766223074", "4766223075", "4766327530",
+                   "4766327531", "4766373577", "973220404", "4766373578"]),
+        ("J08e", &["4766327532", "4766327534", "4766373573", "4766327521", "4766373576"]),
+        ("J08f", &["1016664325", "1025335864", "1025314205", "1025346954", "1031941507", "1025314206",
+                   "1016858793", "1031941510", "1031941511", "1053920383", "998359423", "998359424",
+                   "998359425", "998359426", "1025346955", "1025346956", "1031941508", "1031941509",
+                   "1025346953", "1031941506"]),
+    ];
+    for (id, want) in want {
+        let mut want = want.to_vec();
+        want.sort();
+        assert_eq!(stages(id), want, "{id}");
+    }
+    for id in [
+        "J04", "J04d", "J04e", "J04h", "J04i", "J04j", "J06d", "J08c", "J08d", "J08e", "J08f",
+        "J09b", "J15d", "J15e",
+    ] {
+        let days = run.rule(id).rule.lookback_days;
+        assert_eq!(days, Some(super::rules::WHOLE_DAYS), "{id}");
+    }
+    // 止めている先は、かけてよいと読める文にしない
+    for id in ["J04h", "J04i", "J04j"] {
+        let r = &run.rule(id).rule;
+        assert!(r.can_mark_done && r.month_from_day == Some(1), "{id}");
+        for word in ["架電する", "かける", "かけて"] {
+            assert!(!r.action.contains(word), "{id}: {}", r.action);
+        }
+    }
+}
+
+/// D237・D260: 止めている先は、次の日付が空の取引を数える。架電一覧に出ないステージは、日付が過ぎた取引も。
+/// 先の日付が入っていれば数えない
+#[test]
+fn 止めている先は空と_一覧に出ないステージの過ぎた日付を数える() {
+    let run = Run::new();
+    let deal = |id: &str, stage: &str, next: &str| {
+        staged(
+            id,
+            "default",
+            stage,
+            "2026-01-10T01:00:00Z",
+            &[("risuto_saikadennbi", next)],
+        )
+    };
+    let recs = [
+        deal("1", "closedwon", ""),
+        deal("2", "closedwon", "2026-12-01"), // 過ぎた分は J04c
+        deal("3", "1404735259", ""),
+        deal("4", "1404735259", "2026-12-15"),
+        deal("5", "1404735259", "2026-12-16"), // 今日
+        deal("6", "973220404", "2026-12-01"),
+    ];
+    let t = run.one("J04i", &recs);
+    assert_eq!(t.count, Some(4));
+    assert_eq!(t.key, "J04i:owner:all:month:2026-12");
+    assert_eq!(t.assignee_email.as_deref(), Some("head@example.com"));
+    assert_eq!(t.due_on, "2026-12-08");
+}
+
+/// D236・D263: 見る範囲を過ぎた分は、1 件ずつの行と二重にも抜けにもならず、担当ごとに 1 行。
+/// 担当が退職・空の分は、人ごとに分けず 1 行
+#[test]
+fn 前から残っている分は担当ごとに1行で_退職した人の分は1行にまとめる() {
+    let mut run = Run::new();
+    for (id, name) in [("701", "辞めた人1"), ("702", "辞めた人2")] {
+        run.owners.insert(
+            id.into(),
+            OwnerInfo {
+                email: format!("{id}@example.com"),
+                name: name.into(),
+                teams: vec![],
+                active: false,
+            },
+        );
+    }
+    let of = |id: &str, day: &str, owner: &str| -> FlowRecord {
+        let mut r = match id {
+            "J07b" => staged(
+                "50",
+                SHO,
+                "52035886",
+                &format!("{day}T01:00:00Z"),
+                &[("scheduled_business_meeting_date", "")],
+            ),
+            "J08" => meeting("50", SHO, "52035886", day),
+            "J09" => meeting("50", BPO, "1095457875", day),
+            _ => staged("50", BPO, "1325086466", &format!("{day}T01:00:00Z"), &[]),
+        };
+        r.props.insert("hubspot_owner_id".into(), owner.into());
+        r
+    };
+    for id in ["J07b", "J08", "J09", "J09c"] {
+        let old = format!("{id}old");
+        // 範囲の境目をまたいで、毎日ちょうど 1 つの行に入る
+        let mut seen = (0, 0);
+        for back in 8..120 {
+            let day = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap() - chrono::Duration::days(back);
+            let r = [of(id, &day.to_string(), "101")];
+            let (new, left) = (run.run(id, &r).tasks.len(), run.run(&old, &r).tasks.len());
+            // (出るまでの営業日の待ちが明けた日だけを見る)
+            assert_eq!(new + left, 1, "{id} {day}");
+            seen = (seen.0 + new, seen.1 + left);
+        }
+        assert!(seen.0 > 0 && seen.1 > 0, "{id} {seen:?}");
+        let many: Vec<FlowRecord> = (["101", "101", "102", "701", "702", ""].iter().enumerate())
+            .map(|(i, owner)| {
+                let mut r = of(id, "2026-05-15", owner);
+                r.id = format!("6{i}");
+                r
+            })
+            .collect();
+        let rows: Vec<(String, Option<u32>)> = (run.run(&old, &many).tasks.iter())
+            .map(|t| {
+                assert_eq!((t.junction.as_str(), t.due_on.as_str()), (id, ""));
+                assert!(!t.can_mark_done);
+                (t.key.clone(), t.count)
+            })
+            .collect();
+        let want = [("none", 3), ("101", 2), ("102", 1)];
+        assert_eq!(
+            rows,
+            want.map(|(o, n)| (format!("{old}:owner:{o}"), Some(n)))
+        );
+        let none = run.run(&old, &many).tasks.remove(0);
+        let to = if id == "J08" { "head" } else { "sv" };
+        assert_eq!(
+            none.assignee_email.as_deref(),
+            Some(format!("{to}@example.com").as_str()),
+            "{id}"
+        );
+        let n = "退職した人の名前のまま 2 件・担当が空 1 件";
+        assert!(none.action.contains(n), "{id}: {}", none.action);
+    }
+}
+
+/// D263: 前日の確認が SV に出る日は、渡す行をその行にまとめる。下書きは渡す行の分も並べる
+#[test]
+fn bpoのままのアポは前日の確認と渡す行を1行にまとめる() {
+    let run = Run::new();
+    let mut r = bpo_apo("10", "301", "301");
+    r.props.insert(
+        "scheduled_business_meeting_date".into(),
+        "2026-12-17".into(),
+    );
+    let r = [r];
+    let mut tasks = vec![run.one("J06", &r), run.one("J07", &r)];
+    let into = super::worker::apply_fold_into(&run.rules, None, &mut tasks);
+    assert_eq!((tasks.len(), tasks[0].junction.as_str()), (1, "J07"));
+    assert_eq!(tasks[0].assignee_email.as_deref(), Some("sv@example.com"));
+    assert!(tasks[0].title.contains("FS に付け替えるのもまだです"));
+    assert_eq!(into[&tasks[0].key][0].rule, super::worker::HAND_OVER);
+}
+
 /// D243: BPO と新規営業の両方のチームに入っている人は、アポの受け渡しでは新規営業とみなす
 #[test]
 fn 両方のチームに入っている人は新規営業とみなす() {
@@ -4666,7 +4852,7 @@ fn with_mtg(run: &Run, id: &str, mut r: FlowRecord, day: &str) -> FlowRecord {
         .map(|d| (r.id.clone(), d))
         .into_iter()
         .collect();
-    super::detect::mark_mtg_held(&run.rule(id), std::slice::from_mut(&mut r), &last);
+    super::detect::mark_mtg_held(run.rule(id), std::slice::from_mut(&mut r), &last, &run.cal);
     r
 }
 
@@ -4737,11 +4923,12 @@ fn 定期mtgは契約の開始か前のmtgの遅い方から31日() {
     // 記録から 14 日より後にステージが進んでいれば、記録の残らない MTG があったとみなす
     let got = due("2026-12-01", "2027-02-10T01:00:00Z", "2027-01-12");
     assert_eq!(got, day("2027-03-13"));
-    // 前の MTG から 31 日たっていなければ出ない
-    assert_eq!(
-        due("2026-12-01", "2027-01-15T01:00:00Z", "2027-03-02"),
-        None
-    );
+    // 前の MTG から 31 日たっていなければ、次の行は出ない (行が出る 2/15 より前の MTG)
+    let got = due("2026-12-01", "2027-03-15T01:00:00Z", "2027-03-02");
+    assert_eq!(got, None);
+    // 行が出た後の MTG なら、元の始まりのまま「結果を入れる」行を残す (D246)
+    let got = due("2026-12-01", "2027-01-15T01:00:00Z", "2027-03-02");
+    assert_eq!(got, day("2027-02-15"));
 }
 
 /// D240: 120 日以下の契約の、初回の次の定期 MTG (開始から 45 日まで) にだけ、継続の情報を聞くことを書く
@@ -4788,7 +4975,7 @@ fn 範囲より前の件数には直に置かれたステージの分を入れ�
     let today = NaiveDate::from_ymd_opt(2027, 1, 4).unwrap();
     let body = |old: bool| {
         let (rule, defs) = (run.rule("J19"), super::worker_tests::real_like());
-        let p = super::read::plan(&rule, &defs, today, &run.cal, 90, old);
+        let p = super::read::plan(rule, &defs, today, &run.cal, 90, old);
         serde_json::to_string(&p.unwrap().searches[0].base).unwrap()
     };
     assert!(body(false).contains("52016155"));
@@ -4887,3 +5074,7 @@ fn 初回mtgの行があれば準備は譲り_同じ担当の遅れの行はま�
         assert!(tasks[0].title.contains("3 営業日目を過ぎています"));
     }
 }
+
+/// D245〜D249: 1 人がさばける量にする分け方・まとめ方
+#[path = "volume_tests.rs"]
+mod volume_tests;

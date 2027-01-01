@@ -32,7 +32,9 @@ use super::drafts::switch::FlowSwitchMode;
 use super::drafts::{self, DraftCtx, FlowDraft};
 use super::external::{self, ExternalPromise, ExternalWho, PhoneRead, PromiseRead};
 use super::records::{self, Who};
-use super::rules::{role_key, FlowConfig, PipelineDef, Pipelines, RecordSource, UNIT_LEAD};
+use super::rules::{
+    role_key, FlowConfig, PipelineDef, Pipelines, RecordSource, FIRST_CONTACT, UNIT_LEAD,
+};
 use super::tests::{at, config, pipelines};
 use super::worker::{FlowState, StoredSettings};
 use super::FlowTask;
@@ -103,8 +105,17 @@ const NO_DRAFT: &[(&str, &str)] = &[
         "再架電日の並びは架電の画面で見る。やることに付ける下書きは無い",
     ),
     ("J04h", "件数だけを出す。止めている先を決めるのは人"),
+    ("J04j", "件数だけを出す。配り直すかを決めるのは人"),
     ("J04i", "件数だけを出す。止めている先を決めるのは人"),
     ("J08f", "件数の行を開くと取引が並ぶ。足す材料は無い"),
+    (
+        "J04f",
+        "再架電日を直すのは架電の画面。やることに付ける下書きは無い",
+    ),
+    (
+        "J04g",
+        "再架電日の並びは架電の画面で見る。やることに付ける下書きは無い",
+    ),
     ("J04e", "日を入れるのは架電の画面。足す材料は無い"),
     ("J04d", "日を入れるのは架電の画面。足す材料は無い"),
     ("J24d", "件数の行を開くと取引が並ぶ。足す材料は無い"),
@@ -138,7 +149,7 @@ const PROPERTIES: &[(&str, &str)] = &[
         "deals",
         "dealname pipeline dealstage createdate hs_object_id hs_lastmodifieddate hs_object_source_detail_1 \
          hs_v2_date_entered_current_stage hubspot_owner_id hubspot_owner_assigneddate bpo_13 bpo_20 bpo_26 \
-         risuto_kadennbi risuto_saikadennbi notes_last_updated scheduled_business_meeting_date jikan talk_apo_rank talk_apo_rank_entered_at consultant contract_start_date \
+         risuto_kadennbi risuto_saikadennbi notes_last_contacted notes_last_updated scheduled_business_meeting_date jikan talk_apo_rank talk_apo_rank_entered_at consultant contract_start_date \
          contract_expiration_date contract_type company_name contract_plan amount sales_amount contract_period \
          invoice_sending_method invoice_mail_address_1 postcode_invoice mailing_address kaiyaku bpo_3 bpo_4 bpo_23 \
          forbidden_destination_of_call mensetu syoudaku teian customer_sheet_url teiki_mtg_houkoku_data \
@@ -971,6 +982,10 @@ impl Chain {
                 .push(format!("{place}: 出ている行 {got:?} / 期待 {wanted:?}"));
         }
         for t in r.tasks {
+            // 件数だけの行 (応募の残り。D245) には、下書きを付けない
+            if t.count.is_some() && !t.has_draft && drafts::has_draft(&t.junction) {
+                continue;
+            }
             if self.seen.insert(t.junction.clone()) {
                 self.drafts(&place, &t, now).await;
             }
@@ -1116,6 +1131,8 @@ fn table() -> FlowConfig {
     let mut cfg = config();
     cfg.roles
         .insert(role_key(UNIT_LEAD, "第1"), "lead@example.com".into());
+    let first = "bpo1@example.com";
+    (cfg.roles).insert(role_key(FIRST_CONTACT, first), first.into());
     cfg.go_live_date = FlowConfig::default_rules().go_live_date;
     // 件数だけにしてある決まり (D203) も、始めたときに行が出るかを見る
     for r in &mut cfg.rules {
@@ -1631,8 +1648,12 @@ async fn applicant(c: &mut Chain) {
         w.stage("0-421", APPLICANT, &utc(t), APP, "1343099551");
         w.link(("0-421", APPLICANT), ("0-420", LISTING));
     });
-    c.step("応募が来た", t, &[("J21", "sv", "2027-06-11")])
-        .await;
+    c.step(
+        "応募が来た",
+        t,
+        &[("J21", "bpo1", "2027-06-11"), ("J21", "sv", "2027-06-11")],
+    )
+    .await;
     let t = "2027-06-11T10:00";
     c.with(|w| w.stage("0-421", APPLICANT, &utc(t), APP, "999"));
     c.feed_cs(RecordSource::ApplicantReports, "2027-06-10", &[]);
@@ -2178,7 +2199,7 @@ async fn lost(c: &mut Chain) {
     c.step(
         "失注から 181 日、90 日目より前にしか架電していない",
         "2027-10-25T12:00",
-        &[("J11b", "head", "2027-11-01")],
+        &[("J11b", "head", "2027-10-29")],
     )
     .await;
     c.set(
@@ -2206,17 +2227,26 @@ async fn recall_due(c: &mut Chain) {
     c.step(
         "再架電日が来た",
         "2027-04-12T10:00",
-        &[("J04c", "fs1", "2027-04-13")],
+        &[("J04c", "fs1", "2027-04-12")],
     )
     .await;
     c.set(
         FS_DEAL,
         "2027-04-12T11:00",
-        &[("risuto_saikadennbi", "2027-05-10")],
+        &[("risuto_kadennbi", "2027-04-12")],
     );
     // 担当ごとの件数は 1 日 1 回、朝 7 時を過ぎてから数え直す
-    c.step("次の再架電日を入れ直した次の日", "2027-04-13T10:00", &[])
-        .await;
+    c.step(
+        "電話したが、再架電日が古いまま (D247)",
+        "2027-04-13T10:00",
+        &[("J04f", "fs1", "2027-04-20")],
+    )
+    .await;
+    c.set(
+        FS_DEAL,
+        "2027-04-13T10:30",
+        &[("risuto_saikadennbi", "2027-05-10")],
+    );
     c.deal(
         BPO_DEAL,
         "2027-04-13T11:00",
@@ -2233,9 +2263,15 @@ async fn recall_due(c: &mut Chain) {
     c.set(BPO_DEAL, "2027-04-14T11:00", &[("bpo_13", "2027-04-20")]);
     c.step("次回架電日を入れた次の日", "2027-04-15T10:00", &[])
         .await;
+    c.step(
+        "再架電日から 30 日を過ぎた",
+        "2027-06-10T10:00",
+        &[("J04g", "head", "2027-06-17")],
+    )
+    .await;
 }
 
-/// 分かれ道: J04c は架電禁止先の印の取引を数えない。担当が空の取引は、再架電日が来たものだけ事業部長の行に数える
+/// 分かれ道: J04c は架電禁止先の印の取引を数えない。担当が空の取引は、事業部長の「担当の付け直し」の 1 行に入る (D248)
 /// (再架電日が空・先の日は数えない。始まりを作成日に差し替えるのは J04 だけ)
 async fn recall_excluded(c: &mut Chain) {
     let t = "2027-04-05T10:00";
@@ -2259,7 +2295,7 @@ async fn recall_excluded(c: &mut Chain) {
     c.step(
         "印の取引と、担当が空で再架電日が空・先の日",
         "2027-04-06T10:00",
-        &[("J04e", "head", "2027-04-06")],
+        &[("J04", "head", "2027-04-06")],
     )
     .await;
     c.deal(
@@ -2272,10 +2308,14 @@ async fn recall_excluded(c: &mut Chain) {
     c.step(
         "担当が空で、再架電日が来た",
         "2027-04-07T10:00",
-        &[
-            ("J04c", "head", "2027-04-06"),
-            ("J04e", "head", "2027-04-06"),
-        ],
+        &[("J04", "head", "2027-04-06")],
+    )
+    .await;
+    c.set(BPO_DEAL, "2027-04-07T11:00", &[("hubspot_owner_id", "101")]);
+    c.step(
+        "再架電日が空の取引に、担当が付いた",
+        "2027-04-08T10:00",
+        &[("J04", "head", "2027-04-08"), ("J04e", "fs1", "2027-04-06")],
     )
     .await;
 }
@@ -3635,17 +3675,32 @@ async fn parked(c: &mut Chain) {
         &[("hubspot_owner_id", "301")],
     );
     c.deal(FS_DEAL, t, "default", "closedwon", &[owner]);
-    c.deal("1006", t, AGENT, "1025346955", &[owner]);
-    let review = [("J04h", "sv", "2027-04-08"), ("J04i", "head", "2027-04-08")];
+    // ターゲット外は、次の日付が過ぎていても見直しに入る。アポ前のブロックで過ぎたものは「再架電日が来た」(D260)
+    let past = ("risuto_saikadennbi", "2027-03-15");
+    c.deal("1012", t, "default", "1404735259", &[owner, past]);
+    // 本社一括管理 (D262)・BPO の不通 (D261)
+    c.deal("1018", t, "default", "973220404", &[owner]);
+    c.deal("1007", t, BPO, "1095387443", &[("hubspot_owner_id", "301")]);
+    let review = [
+        ("J04h", "sv", "2027-04-08"),
+        ("J04i", "head", "2027-04-08"),
+        ("J04j", "sv", "2027-04-08"),
+    ];
     c.step("月の第 1 営業日", "2027-04-01T10:00", &review).await;
     let rows = c.flow.snapshot().tasks;
     let n = |j: &str| rows.iter().find(|t| t.junction == j).and_then(|t| t.count);
-    assert_eq!((n("J04h"), n("J04i")), (Some(1), Some(2)));
+    assert_eq!(
+        (n("J04h"), n("J04i"), n("J04j")),
+        (Some(1), Some(3), Some(1))
+    );
     c.done("J04h");
+    c.done("J04j");
     c.done("J04i");
     c.step("見直した", "2027-04-02T10:00", &[]).await;
     c.step("月末まで出ない", "2027-04-30T10:00", &[]).await;
-    c.set(BPO_DEAL, "2027-04-30T11:00", &[("bpo_13", "2030-01-07")]);
+    for id in [BPO_DEAL, "1007"] {
+        c.set(id, "2027-04-30T11:00", &[("bpo_13", "2030-01-07")]);
+    }
     // 5/1〜5/5 は休み。BPO は次の日付を入れたので数えない
     c.step("次の月の休みの間", "2027-05-04T10:00", &[]).await;
     c.step(
@@ -3655,9 +3710,10 @@ async fn parked(c: &mut Chain) {
     )
     .await;
     c.done("J04i");
-    // 旧ステージに残っている取引は、担当ごとに 1 行
+    // 旧ステージに残っている取引は、止めている先で日付が過ぎたままのものも、担当ごとに 1 行 (D244)
     let t = "2027-05-06T11:00";
-    c.stage("1006", t, AGENT, "1016858793");
+    c.deal("1006", t, AGENT, "1025314206", &[owner]);
+    c.deal("1020", t, AGENT, "1025346955", &[owner, past]);
     let old_stage = ("J08f", "fs1", "2027-05-13");
     c.step(
         "旧ステージのアポ確定に残っている",
@@ -3665,7 +3721,10 @@ async fn parked(c: &mut Chain) {
         &[old_stage],
     )
     .await;
-    // 応募は 7 日を過ぎたら、同じ担当に件数の 1 行で残る (期限は付かない)
+    let rows = c.flow.snapshot().tasks;
+    let old = rows.iter().find(|t| t.junction == "J08f").unwrap();
+    assert_eq!(old.count, Some(2));
+    // 応募は 7 日を過ぎたら、一次対応の担当には分けず、SV に件数の 1 行で残る (期限は付かない)
     c.with(|w| {
         let t = utc("2027-05-07T11:00");
         let need = [("ichijitaiounoumu", "必要"), ("hs_createdate", t.as_str())];
@@ -3675,7 +3734,11 @@ async fn parked(c: &mut Chain) {
     c.step(
         "応募が来た",
         "2027-05-10T10:00",
-        &[old_stage, ("J21", "sv", "2027-05-10")],
+        &[
+            old_stage,
+            ("J21", "bpo1", "2027-05-10"),
+            ("J21", "sv", "2027-05-10"),
+        ],
     )
     .await;
     c.step(
@@ -3687,7 +3750,9 @@ async fn parked(c: &mut Chain) {
     // 申込書の返事が無い取引を、その人の「止まっている商談」の行に件数と名前で添える
     let t = "2027-05-17T11:00";
     c.stage("1006", t, AGENT, "4766236380");
-    c.deal("1007", t, SHO, "52035888", &[owner]);
+    c.stage("1020", t, AGENT, "4766236380");
+    c.stage("1007", t, SHO, "52035888");
+    c.set("1007", t, &[owner, ("bpo_13", "")]);
     c.stage(FS_DEAL, t, SHO, "52035891");
     c.record(FS_DEAL, "order_sent", "", "2027-05-17").await;
     c.step(
@@ -3710,8 +3775,21 @@ async fn parked(c: &mut Chain) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn 取引1件がリストから再契約まで次の人のやることに出る() {
+/// 26 本の話を 1 つの枠で同時に進めるので、既定の 2MB のスタックでは足りない。広いスタックで動かす
+#[test]
+fn 取引1件がリストから再契約まで次の人のやることに出る() {
+    let run = || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(all_stories())
+    };
+    let wide = std::thread::Builder::new().stack_size(16 << 20);
+    if let Err(e) = wide.spawn(run).unwrap().join() {
+        std::panic::resume_unwind(e);
+    }
+}
+
+async fn all_stories() {
     let mut seen = BTreeSet::new();
     let mut made = BTreeMap::new();
     let mut errors = Vec::new();

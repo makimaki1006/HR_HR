@@ -45,4 +45,8 @@ changed: boolean, change_note: string,
 /**
  * 外した行 (画面の操作で付ける。候補の計算では常に false)
  */
-dismissed: boolean, };
+dismissed: boolean, 
+/**
+ * ほかの役割をもう確かめてある人なら、その役割と、この役もしたときの行の数 (画面で付ける。D250)。ふつうは空
+ */
+load_note: string, };

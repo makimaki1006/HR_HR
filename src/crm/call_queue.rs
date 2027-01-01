@@ -103,6 +103,7 @@ pub(super) use winback_queue::get_winback_list;
 #[path = "recall_queue.rs"]
 mod recall_queue;
 pub(super) use recall_queue::get_recall_list;
+pub(crate) use recall_queue::RECENT_DAYS as RECALL_RECENT_DAYS;
 pub use recall_queue::{CallQueueRecall, RecallListResponse, RecallStatus, RecallSummary};
 pub use winback_queue::{
     check_winback, CallQueueWinback, WinbackListResponse, WinbackSummary, WinbackVerdict,

@@ -352,6 +352,30 @@ fn base_filters(rule: &ResolvedRule) -> Vec<Value> {
     base
 }
 
+/// 「空か、決まったステージでは今日より前」の条件 ([`Condition::EmptyOrPassedIn`]) を、まとまり 2 つに分けて足す
+fn split_passed(rule: &ResolvedRule, today: NaiveDate, groups: Vec<GroupSpec>) -> Vec<GroupSpec> {
+    let Some((property, stage_ids)) = rule.rule.conditions.iter().find_map(|c| match c {
+        Condition::EmptyOrPassedIn {
+            property,
+            stage_ids,
+        } => Some((property, stage_ids)),
+        _ => None,
+    }) else {
+        return groups;
+    };
+    (groups.into_iter())
+        .flat_map(|g| {
+            let (mut empty, mut passed) = (g.clone(), g);
+            empty.extra.push(f_has(property, false));
+            passed.extra.extend([
+                f(property, "LT", day_start_ms(today).to_string()),
+                f_values(rule.rule.object.stage_property(), "IN", stage_ids.clone()),
+            ]);
+            [empty, passed]
+        })
+        .collect()
+}
+
 /// 決まり 1 行の読み方。`out_of_range` なら範囲より前 (件数を数える用)
 pub fn plan(
     rule: &ResolvedRule,
@@ -438,10 +462,11 @@ pub fn plan(
         if stages.is_empty() {
             return Vec::new();
         }
-        vec![GroupSpec {
+        let g = GroupSpec {
             extra: vec![f_values(o.stage_property(), "IN", stages)],
             time_prop: CURRENT_STAGE_ENTERED.to_string(),
-        }]
+        };
+        split_passed(rule, today, vec![g])
     };
     let searches = match (&source, fallback) {
         // ステージに入った時刻 (無ければ項目): ステージごとのまとまりに、項目の窓のまとまりを OR で足す。
@@ -869,6 +894,29 @@ async fn read_plan(
         .await?;
     }
     Ok((raw, truncated))
+}
+
+/// 件数の多い決まりの記録を、`pages` 回の検索までまとめて読む (ほかの条件の確かめはしない)
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn read_many(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    pipelines: &Pipelines,
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+    default_lookback: u32,
+    pages: u32,
+    stats: &mut ReadStats,
+) -> Result<(Vec<FlowRecord>, bool), HubSpotError> {
+    let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
+        return Ok((Vec::new(), false));
+    };
+    let (raw, truncated) = read_plan(client, rule, &p, &rule.properties(), pages, stats).await?;
+    let mut seen = BTreeSet::new();
+    let records = (raw.iter().filter_map(|r| record_of(rule, r)))
+        .filter(|r| seen.insert(r.id.clone()))
+        .collect();
+    Ok((records, truncated))
 }
 
 /// 決まり 1 行の記録を読む
