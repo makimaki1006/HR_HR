@@ -43,7 +43,7 @@ use ts_rs::TS;
 use super::op_status::{self, OpState, OpStatusCache};
 use super::pending::{self, Payload, StageMove, Step};
 use super::property_catalog::{valid_property_name, CatalogEntry, CrmCatalogProperty};
-use super::queue_pipelines::{find_write_pipeline, is_write_only_pipeline, write_pipelines};
+use super::queue_pipelines::{can_move_to, is_write_only_pipeline, write_pipelines};
 use super::rbac;
 use super::record_lock::{self, RecordLocks};
 use super::routes::{
@@ -1285,20 +1285,17 @@ async fn build_steps(
     // ステージ
     let mut stage_move = None;
     if let Some(s) = &req.stage {
-        match find_write_pipeline(&s.pipeline_id) {
-            Some(p) if p.rule(&s.stage_id).is_some() => {
-                stage_move = Some(StageMove {
-                    pipeline_id: s.pipeline_id.clone(),
-                    stage_id: s.stage_id.clone(),
-                    from_stage_id: s.from_stage_id.clone(),
-                });
-            }
-            _ => {
-                errors.insert(
-                    "stage".into(),
-                    "移動先のステージが許可されていません".into(),
-                );
-            }
+        if can_move_to(&s.pipeline_id, &s.stage_id) {
+            stage_move = Some(StageMove {
+                pipeline_id: s.pipeline_id.clone(),
+                stage_id: s.stage_id.clone(),
+                from_stage_id: s.from_stage_id.clone(),
+            });
+        } else {
+            errors.insert(
+                "stage".into(),
+                "移動先のステージが許可されていません".into(),
+            );
         }
     }
     add_step(

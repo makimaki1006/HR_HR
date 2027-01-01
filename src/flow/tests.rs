@@ -1003,7 +1003,11 @@ fn j04の数えるステージは全部_架電一覧に出る() {
         url.contains("681393283") && url.contains("&stage=4766234337"),
         "{url}"
     );
-    assert!(!rule.rule.action.contains("エージェント"));
+    // 会社で外す分は数えたままなので、そう書く (D278)
+    assert!(rule
+        .rule
+        .action
+        .contains("同じ会社の別の取引にその印がある取引は、架電一覧には出ません"));
 }
 
 fn bpo_apo(id: &str, owner: &str, getter: &str) -> FlowRecord {

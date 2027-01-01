@@ -278,6 +278,20 @@ pub const WRITE_ONLY_PIPELINES: &[QueuePipeline] = &[
     },
 ];
 
+/// 架電一覧に出すだけで、CRM からは移せないステージ (パイプライン, ステージ)。
+/// オーナーが決めたのは一覧に出すことだけなので、HubSpot に書ける範囲は広げない (D279)
+pub const LIST_ONLY_STAGES: &[(&str, &str)] = &[("681393283", "4766234337")];
+
+/// 同じ会社の別の取引に架電禁止・ブロックの印があるときも、架電一覧に出さないステージ (D278)。
+/// ほかのステージは、その取引の印だけで外す
+pub const COMPANY_CHECKED_STAGES: &[&str] = &["4766234337"];
+
+/// CRM からこのステージへ移してよいか (表にあり、一覧に出すだけのステージでない)
+pub fn can_move_to(pipeline: &str, stage: &str) -> bool {
+    !LIST_ONLY_STAGES.contains(&(pipeline, stage))
+        && find_write_pipeline(pipeline).is_some_and(|p| p.rule(stage).is_some())
+}
+
 /// 書き込みと必須ルールの照合に使う全パイプライン。
 pub fn write_pipelines() -> impl Iterator<Item = &'static QueuePipeline> {
     QUEUE_PIPELINES.iter().chain(WRITE_ONLY_PIPELINES.iter())

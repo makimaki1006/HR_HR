@@ -157,6 +157,9 @@ export function partialNotes(p: CallQueuePartial | null): string[] {
   if (p.failed.length > 0) notes.push(`取得に失敗した部分: ${[...new Set(p.failed.map(f => PARTIAL_LABELS[f] ?? 'その他の情報'))].join('、')}(関連情報を表示できない行があります)`);
   if (p.excluded.no_phone > 0) notes.push(`電話番号がどこにも無いため ${String(p.excluded.no_phone)} 件を除きました`);
   if (p.excluded.stop_reason > 0) notes.push(`架電禁止・ブロック理由があるため ${String(p.excluded.stop_reason)} 件を除きました`);
+  const company = p.company_check;
+  if (company && company.blocked > 0) notes.push(`同じ会社の別の取引に架電禁止・ブロックの印があるため ${String(company.blocked)} 件を除きました`);
+  if (company && company.unread > 0) notes.push(`同じ会社の取引を確かめられなかったため ${String(company.unread)} 件を除きました(読み直すと出ることがあります)`);
   if (p.excluded.out_of_scope > 0) notes.push(`対象外(別パイプライン・対象外ステージ・アーカイブ)の ${String(p.excluded.out_of_scope)} 件を除きました`);
   if (p.unknown_stages > 0) notes.push(`架電キューの設定に無いステージが HubSpot に ${String(p.unknown_stages)} 個あり、架電対象外として扱っています(管理者に連絡してください)`);
   return notes;
@@ -299,6 +302,7 @@ const QueueRow = memo(function QueueRow({ item, ownerName, selected, focusable, 
         再架電 <span className="cq-row-extra-v">{ymd(item.recall.recall_on) ?? '日付なし'}{item.recall.recall_time && ` ${item.recall.recall_time}時`}</span>
         {item.recall.called_on && <> <span className="cq-sep" aria-hidden="true">·</span> 再架電日以降の連絡 <span className="cq-row-extra-v">{ymd(item.recall.called_on)}</span></>}</span>}
       {item.recall?.notices.map(n => <span key={n} className="cq-row-notice">⚠ {n}</span>)}
+      {item.company_notices?.map(n => <span key={n} className="cq-row-notice">⚠ {n}</span>)}
       {extra.length > 0 && <span className="cq-row-extra" title={extraLine(extra)} data-testid="queue-row-extra">
         {extra.map((x, i) => <span key={x.label}>{i > 0 && <span className="cq-sep" aria-hidden="true"> · </span>}{x.label} <span className="cq-row-extra-v">{x.text}</span></span>)}
       </span>}
