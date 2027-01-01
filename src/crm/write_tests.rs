@@ -20,7 +20,7 @@ use tower_sessions::{MemoryStore, Session, SessionManagerLayer};
 use super::call_queue::CallQueueState;
 use super::rbac::{CrmAccess, CrmRole};
 use super::workspace_cache::WorkspaceCache;
-use super::write::{self, norm, WriteConfig};
+use super::write::{self, norm, ConsultantWrites, WriteConfig};
 use crate::audit::fake_turso::{start_sqlite_audit, SharedConn};
 use crate::audit::AuditDb;
 use crate::config::AppConfig;
@@ -546,6 +546,17 @@ fn open() -> WriteConfig {
     WriteConfig {
         enabled: true,
         ..WriteConfig::default()
+    }
+}
+
+/// `open()` に、コンサル担当の 2 つのスイッチ (D282) を開けたもの
+fn open_for_consultants() -> WriteConfig {
+    WriteConfig {
+        consultant: ConsultantWrites {
+            report_draft: true,
+            weekly_review: true,
+        },
+        ..open()
     }
 }
 
@@ -1742,7 +1753,7 @@ async fn コンサル担当は本人の取引に報告書と次の手だけ保�
             ("consultant".to_string(), "9102".to_string()),
             ("teiki_mtg_houkoku_data".to_string(), "旧報告".to_string()),
         ]);
-    let e = env_with(fake, open(), true).await;
+    let e = env_with(fake, open_for_consultants(), true).await;
     let url = format!("/api/crm/deals/{DEAL}");
     let as_cs = |op: &'static str, mut body: Value| {
         body["operation_id"] = op.into();
@@ -1816,7 +1827,7 @@ async fn コンサル担当でない人と担当が空の取引には報告書�
         .get_mut(&("deals".to_string(), DEAL.to_string()))
         .unwrap()
         .insert("consultant".to_string(), "9103".to_string());
-    let e = env_with(fake, open(), true).await;
+    let e = env_with(fake, open_for_consultants(), true).await;
     let (s, v) = call(
         &e.app,
         Method::PATCH,
@@ -1834,7 +1845,7 @@ async fn コンサル担当でない人と担当が空の取引には報告書�
         .get_mut(&("deals".to_string(), DEAL.to_string()))
         .unwrap()
         .remove("hubspot_owner_id");
-    let e = env_with(fake, open(), true).await;
+    let e = env_with(fake, open_for_consultants(), true).await;
     let (s, v) = call(
         &e.app,
         Method::PATCH,
@@ -1847,6 +1858,123 @@ async fn コンサル担当でない人と担当が空の取引には報告書�
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
     assert_eq!(v["error_kind"], "not_owner");
     assert_eq!(e.calls("PATCH"), 0);
+}
+
+/// コンサル担当のスイッチ (D282) が閉じていれば、全体の栓 (`CRM_WRITES_ENABLED=1`) と許可リストが開いていても、
+/// コンサル担当は報告書も次の手も書けない。スイッチは 1 つずつ開けられ、開けた方の項目だけ書ける。
+/// 取引の担当者はスイッチによらず今までどおり書ける。
+#[tokio::test(flavor = "multi_thread")]
+async fn コンサル担当はスイッチが閉じていれば栓と許可リストが開いていても書けない() {
+    let report = |op: &str| json!({"operation_id": op, "base": {"teiki_mtg_houkoku_data": "旧報告"}, "set": {"teiki_mtg_houkoku_data": "新しい報告"}});
+    let action = |op: &str| json!({"operation_id": op, "base": {"actionyotei": null}, "set": {"actionyotei": "2030-01-10"}});
+    let fake = || {
+        let mut fake = base_fake();
+        fake.objects
+            .get_mut(&("deals".to_string(), DEAL.to_string()))
+            .unwrap()
+            .extend([
+                ("consultant".to_string(), "9102".to_string()),
+                ("teiki_mtg_houkoku_data".to_string(), "旧報告".to_string()),
+            ]);
+        fake
+    };
+    let gate = |consultant: ConsultantWrites| WriteConfig {
+        allowlist: [DEAL.to_string()].into_iter().collect(),
+        consultant,
+        ..open()
+    };
+    let url = format!("/api/crm/deals/{DEAL}");
+    // どちらも閉じている
+    let e = env_with(fake(), gate(ConsultantWrites::default()), true).await;
+    for body in [report("op-sw-closed-0001"), action("op-sw-closed-0002")] {
+        let (s, v) = call(
+            &e.app,
+            Method::PATCH,
+            &url,
+            Some(&e.other),
+            Some(body),
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+        assert_eq!(v["error_kind"], "not_owner");
+    }
+    assert_eq!(e.calls("PATCH"), 0, "断った要求は HubSpot に書かない");
+    // 取引の担当者はスイッチによらず書ける
+    let (s, v) = e
+        .patch(json!({"operation_id": "op-sw-owner-0003", "base": {"bpo_50": "旧メモ"}, "set": {"bpo_50": "本人のメモ"}}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // 報告書だけ開ける: 報告書は書けて、次の手は書けない
+    let only_report = ConsultantWrites {
+        report_draft: true,
+        weekly_review: false,
+    };
+    let e = env_with(fake(), gate(only_report), true).await;
+    let (s, v) = call(
+        &e.app,
+        Method::PATCH,
+        &url,
+        Some(&e.other),
+        Some(report("op-sw-report-0004")),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call(
+        &e.app,
+        Method::PATCH,
+        &url,
+        Some(&e.other),
+        Some(action("op-sw-report-0005")),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(e.calls("PATCH"), 1);
+    // 週 1 の見直しだけ開ける: 次の手は書けて、報告書は書けない
+    let only_weekly = ConsultantWrites {
+        report_draft: false,
+        weekly_review: true,
+    };
+    let e = env_with(fake(), gate(only_weekly), true).await;
+    let (s, v) = call(
+        &e.app,
+        Method::PATCH,
+        &url,
+        Some(&e.other),
+        Some(action("op-sw-weekly-0006")),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call(
+        &e.app,
+        Method::PATCH,
+        &url,
+        Some(&e.other),
+        Some(report("op-sw-weekly-0007")),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(e.calls("PATCH"), 1);
+}
+
+/// 既定はどちらも閉じている。開けても、書けるのは報告書の下書きと次の手の 3 項目だけ。
+#[test]
+fn コンサル担当のスイッチは開けた項目だけ通す() {
+    let none = ConsultantWrites::default();
+    assert!(!none.allows("teiki_mtg_houkoku_data") && !none.allows("actionyotei"));
+    let both = ConsultantWrites {
+        report_draft: true,
+        weekly_review: true,
+    };
+    for p in ["teiki_mtg_houkoku_data", "actionyotei", "actionnaiyou"] {
+        assert!(both.allows(p), "{p}");
+    }
+    assert!(!both.allows("bpo_50"));
+    assert!(!both.allows("hubspot_owner_id"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
