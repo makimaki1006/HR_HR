@@ -48,15 +48,18 @@ const OTHER: StageId = "other";
  */
 const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J01: "list", // 月初: 目標 → リストの量を決める
+  J01c: "list", // 月初: ユニットの目標を個人まで割る
   J01b: "list", // 月の最後の営業日: 来月の目標の案
   J02: "list", // リストを集める → HubSpot に入れる
   J03: "list", // 取り込み → FS と BPO に配る
   J03c: "list", // 配った → 同じ会社が FS と BPO の両方にある
   J04: "call", // 配った → 架電を始める
   J04c: "call", // 再架電日を入れた → 再架電日が来たら架電する
+  J04e: "call", // アポ前のかけ直すステージ → 次にかける日を入れる
   J04d: "call", // 日程確保・SV依頼・番号検索 → 次回架電日を入れる
   J05: "call", // 架電 → アポ日確定
   J05b: "call", // 毎週: ユニット長の 1on1 の材料
+  J05c: "call", // 毎営業日: ユニット長が期限切れの多い人に声をかける
   J11: "call", // 失注 → 期間を空けて架電に戻る
   J11b: "call", // 失注から半年を過ぎた → 件数を事業部長が見る
   J06: "apo", // BPO のアポ → FS に渡す
@@ -66,6 +69,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J07b: "apo", // 商談予定日が空のアポ → 商談日を入れる
   J07c: "apo", // リクロジエージェントのアポに今回の商談日が無い → 日を入れる
   J07: "apo", // アポ日確定 → 商談の前日の確認
+  J07d: "apo", // アポ日確定 → ユニット長が同席するか決める
   J08: "meeting", // 商談の翌営業日、まだアポ日確定のまま
   J08b: "meeting", // 商談の日にメモが付いた → フォローを送る
   J08c: "meeting", // ヨミの商談が止まっている（毎週月曜から）
@@ -75,7 +79,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J09b: "meeting", // 商談が実施できなかった → 取り直すか、次回架電日を入れる
   J09c: "meeting", // 済んだ商談が商談実施処理のまま → 結果を入れる
   J10: "order", // 商談 → A ヨミ（申込書を送る）
-  J10c: "order", // 申込書を送って 2 営業日 → 返事を確かめる
+  J10c: "order", // 申込書を送って 2 日 → 返事を確かめる
   J12: "order", // A ヨミ → 申込書を作って送る
   J13: "order", // 申込書が返る → 成約
   J13c: "order", // 申込書を確かめた → 成約へ移す
@@ -84,6 +88,8 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J14c: "order", // リクロジエージェントの契約の後が止まっている（毎週月曜から）
   J15: "order", // 計上: 1 次チェック待ち
   J15c: "order", // 計上: 計上待ち
+  J15d: "order", // 計上: 差し戻された → 商談の担当が直す
+  J15e: "order", // 計上: 差し戻したままの件数
   J15b: "order", // 計上: キャンセルになった（計上と承認の記録）
   J16: "order", // 計上済 → 請求・入金
   J16b: "order", // 月末 → 会計ソフトのファイル
@@ -255,7 +261,7 @@ export function arrangeTasks(tasks: readonly FlowTask[], today: string): TaskGro
 
 /** 件数だけの行（中に入っている取引を、開いて並べられる）か。key の形は見張り役が決めている。 */
 export function hasMembers(task: FlowTask): boolean {
-  return task.count !== null && /:(owner|holding):/.test(task.key);
+  return task.count !== null && /:(owner|holding|unit):/.test(task.key);
 }
 
 const CRM_TOP = "/app/crm";

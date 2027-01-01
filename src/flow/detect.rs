@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::rules::{
     parse_weekday, split_role_key, Aggregate, Assignee, CalendarSpec, Condition, DateSource,
-    ObjectKind, ResolvedRule, RuleKind, UNIT_LEAD,
+    MonthWindow, ObjectKind, ResolvedRule, RuleKind, UNIT_LEAD,
 };
 use super::{AssigneeSource, FlowObjectType, FlowTask};
 
@@ -923,8 +923,28 @@ pub fn read_date(src: &DateSource, r: &FlowRecord) -> Option<DateTime<FixedOffse
     }
 }
 
+/// `month_window` の期限: `d` の月の `until_day` 日 (無い月は月末) までの最後の営業日
+fn window_end(w: &MonthWindow, d: NaiveDate, cal: &BusinessCalendar) -> NaiveDate {
+    let last = d
+        .with_day(w.until_day)
+        .unwrap_or_else(|| add_month(d.with_day(1).unwrap_or(d)) - Duration::days(1));
+    if cal.is_business_day(last) {
+        last
+    } else {
+        cal.sub(last, 1)
+    }
+}
+
 /// 出す日 (始まり + 「この営業日を過ぎてから」)
 fn visible_from(rule: &ResolvedRule, start: NaiveDate, ctx: &DetectCtx) -> NaiveDate {
+    if let Some(w) = &rule.rule.due.month_window {
+        let from = start.with_day(w.from_day).unwrap_or(start);
+        return if start <= window_end(w, start, ctx.cal) {
+            start.max(from)
+        } else {
+            start
+        };
+    }
     let day = match rule.rule.show_after_business_days {
         0 => start,
         n => ctx.cal.add(start, n),
@@ -958,11 +978,28 @@ fn due_of(
         // 期限の日が出す日より前なら、出す日を期限にする (満了日を過ぎてから出る契約など。D180)
         return ctx.cal.on_or_after(d.date_naive()).max(visible);
     }
+    if let Some(w) = &rule.rule.due.month_window {
+        let end = window_end(w, visible, ctx.cal);
+        return if visible <= end {
+            end
+        } else {
+            ctx.cal.on_or_after(visible + Duration::days(1))
+        };
+    }
     if rule.rule.due.month_end {
         ctx.cal.month_end_from(visible)
     } else {
         ctx.cal.add(visible, rule.rule.due.business_days)
     }
+}
+
+/// [`super::rules::Assignee::RoleWhile`] の条件が成り立つ取引か
+fn role_while_holds(
+    w: &super::rules::RoleWhile,
+    r: &FlowRecord,
+    owners: &HashMap<String, OwnerInfo>,
+) -> bool {
+    r.pipeline == w.pipeline && w.conditions.iter().all(|c| scope_holds(c, r, owners))
 }
 
 /// 担当 (メール, 名前, 決まらず fallback に出したか, どこから決めたか, 担当が退職・空のため代わりに出した役割)
@@ -977,8 +1014,29 @@ fn assignee_of(
     AssigneeSource,
     Option<String>,
 ) {
+    let role_of = |role: &str| {
+        let pick = |m: &BTreeMap<String, String>| {
+            m.get(role)
+                .map(|e| e.trim().to_string())
+                .filter(|e| !e.is_empty())
+        };
+        let (email, source) = match (pick(ctx.roles), pick(ctx.role_candidates)) {
+            (Some(e), _) => (e, AssigneeSource::Confirmed),
+            (None, Some(e)) => (e, AssigneeSource::Candidate),
+            (None, None) => return None,
+        };
+        Some((Some(email), Some(role.to_string()), false, source, None))
+    };
     for a in &rule.rule.assignee {
         match a {
+            Assignee::RoleWhile(w) => {
+                if r.is_some_and(|r| role_while_holds(w, r, ctx.owners)) {
+                    match role_of(&w.role) {
+                        Some(got) => return got,
+                        None => break,
+                    }
+                }
+            }
             // 担当の項目の人が退職した・空のときの代わり (D193)。確かめた役割だけ (候補の人には出さない)。
             // 担当者の一覧をまだ一度も読めていない (空) 間は、今いる担当も退職に見えるので使わない
             Assignee::Instead(role) if !ctx.owners.is_empty() => {
@@ -1013,28 +1071,8 @@ fn assignee_of(
                 }
             }
             Assignee::Role(role) => {
-                let pick = |m: &BTreeMap<String, String>| {
-                    m.get(role)
-                        .map(|e| e.trim().to_string())
-                        .filter(|e| !e.is_empty())
-                };
-                if let Some(e) = pick(ctx.roles) {
-                    return (
-                        Some(e),
-                        Some(role.clone()),
-                        false,
-                        AssigneeSource::Confirmed,
-                        None,
-                    );
-                }
-                if let Some(e) = pick(ctx.role_candidates) {
-                    return (
-                        Some(e),
-                        Some(role.clone()),
-                        false,
-                        AssigneeSource::Candidate,
-                        None,
-                    );
+                if let Some(got) = role_of(role) {
+                    return got;
                 }
             }
         }
@@ -1230,7 +1268,20 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         // 下書き・「済み」は出さず、取引を HubSpot で開く
         action: match &instead {
             Some(_) => INSTEAD_ACTION.to_string(),
-            None => row_action(rule, one),
+            None => {
+                let note = one.and_then(|r| {
+                    rule.rule.assignee.iter().find_map(|a| match a {
+                        Assignee::RoleWhile(w) if role_while_holds(w, r, ctx.owners) => {
+                            Some(&w.note)
+                        }
+                        _ => None,
+                    })
+                });
+                match note {
+                    Some(n) => format!("{}（{n}）", row_action(rule, one)),
+                    None => row_action(rule, one),
+                }
+            }
         },
         assignee_email: email,
         assignee_name: name,
@@ -1344,7 +1395,11 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
     }
     let cutoff = rule.cutoff(today, ctx.default_lookback_days);
     // 預かりは担当ごとの件数の決まりから作る (読み取り側の apply_holding)。ここでは何も出さない
-    if rule.rule.aggregate == Some(Aggregate::Holding) {
+    // ユニット長ごとの行は、所属を使って別に作る (`unit_rows::attend_rows`)
+    if matches!(
+        rule.rule.aggregate,
+        Some(Aggregate::Holding | Aggregate::UnitLead)
+    ) {
         return out;
     }
     // 集計: (分ける値, 動かし始める前からか) → (件数, 一番早い始まり, 一番早く出た日, 代表の記録,
@@ -1428,7 +1483,10 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
                 None => (start, visible),
             };
             let group = match agg {
-                Aggregate::Owner | Aggregate::OwnerRows | Aggregate::Holding => rule
+                Aggregate::Owner
+                | Aggregate::OwnerRows
+                | Aggregate::Holding
+                | Aggregate::UnitLead => rule
                     .rule
                     .aggregate_owner_property()
                     .and_then(|p| r.prop(p))
@@ -1673,7 +1731,8 @@ fn calendar_tasks(rule: &ResolvedRule, ctx: &DetectCtx) -> Vec<FlowTask> {
 
 /// ユニットごとの「やること」の key から、ユニットの名前を読む
 pub fn unit_of_key<'a>(junction: &str, key: &'a str) -> Option<&'a str> {
-    let rest = key.strip_prefix(junction)?.strip_prefix(":cal:")?;
+    let rest = key.strip_prefix(junction)?;
+    let rest = (rest.strip_prefix(":cal:")).or_else(|| rest.strip_prefix(":unit:"))?;
     rest.rsplit_once(':').map(|(unit, _)| unit)
 }
 
@@ -1711,6 +1770,8 @@ fn occurrence(rule: &ResolvedRule, ctx: &DetectCtx) -> Option<NaiveDate> {
                 ctx.cal.month_end_from(NaiveDate::from_ymd_opt(y, m, 1)?)
             }
         }
+        // 前の営業日の回は残さない (毎日、新しい 1 行)
+        CalendarSpec::EveryBusinessDay => ctx.cal.is_business_day(today).then_some(today)?,
         CalendarSpec::Weekly(w) => {
             let wd: Weekday = parse_weekday(w)?;
             let back = (7 + today.weekday().num_days_from_monday() as i64

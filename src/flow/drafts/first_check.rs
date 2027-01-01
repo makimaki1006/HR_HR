@@ -531,7 +531,7 @@ impl Drafter for FirstCheck {
         "申込書との照合"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        &["J15"]
+        &["J15", "J15d"]
     }
     fn settings(&self) -> Vec<&'static SettingSpec> {
         vec![

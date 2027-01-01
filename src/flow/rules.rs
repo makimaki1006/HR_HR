@@ -459,6 +459,18 @@ pub struct Due {
     /// 期限にする日付の項目 (契約開始日など)。空の記録は `business_days` で数える
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub property: Option<String>,
+    /// 月の決まった日にまとめてする仕事 (計上など。D221)。出す日と期限を、その月の日で決める
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub month_window: Option<MonthWindow>,
+}
+
+/// 月の `from_day` 日から出し、`until_day` 日 (その日が無い月は月末) までの最後の営業日を期限にする。
+/// 期限より後に始まったものは、始まった日から出し、翌営業日を期限にする
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MonthWindow {
+    pub from_day: u32,
+    pub until_day: u32,
 }
 
 /// 担当の決め方。上から順に試し、決まらなければ fallback。
@@ -472,6 +484,20 @@ pub enum Assignee {
     /// 上の担当の項目の人が退職した・空のときだけ使う役割 (D193)。確かめた役割の人だけに出し、
     /// 行に「担当が退職・空のため」と書く。役割が確かめられていなければ使わず、次の決め方 (最後は fallback) へ進む
     Instead(String),
+    /// `pipeline` の取引で条件が全部成り立つ間だけ使う役割 (D231)。やることに `note` を添える。
+    /// 成り立つのに役割が決まっていなければ、次の決め方へは進まず fallback に出す
+    RoleWhile(RoleWhile),
+}
+
+/// [`Assignee::RoleWhile`] の中身
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleWhile {
+    pub role: String,
+    pub pipeline: String,
+    /// 空・値・同じ・チームの条件と、そのどれか (any_of) だけ
+    pub conditions: Vec<Condition>,
+    pub note: String,
 }
 
 /// 集計の決まり (1 件ずつでなく、まとめて 1 件の「やること」にする)
@@ -487,6 +513,8 @@ pub enum Aggregate {
     Holding,
     /// 担当で分けず、全部で 1 行 (記録は普通に読む)。役割の人が件数だけを見る決まり用
     Total,
+    /// 取引の担当のユニットの、ユニット長ごとに 1 行 (記録は普通に読む。[`super::unit_rows::attend_rows`])
+    UnitLead,
     /// 取り込み名ごと (`hs_object_source_detail_1`。末尾の「 (31-40)」は外す)
     ImportName,
 }
@@ -596,6 +624,8 @@ pub enum CalendarSpec {
     MonthlyLastBusinessDay,
     /// 毎週この曜日 (mon〜sun。休みならその後の営業日)
     Weekly(String),
+    /// 毎営業日 (`"every_business_day"`)
+    EveryBusinessDay,
 }
 
 /// 決まり 1 行。
@@ -709,6 +739,16 @@ pub struct Rule {
     /// 例: 商談の前日の確認 (J07) が出る日は、BPO のアポの受け取り (J06b) を別の行にしない
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fold_into: Option<FoldSpec>,
+    /// 別の担当に出したこの行を、取引の担当に出ている別の決まりの行に、件数と名前で添える (D222)。
+    /// 例: 業務管理部に出した「申込書の返事を確かめる」を、商談の担当の「止まっている商談」に添える
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_in: Option<FoldSpec>,
+    /// ユニットの人の期限切れの件数を、行に書く (暦のユニット長の決まりだけ。期限切れの人がいなければ出さない。D224)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overdue_people: bool,
+    /// 判定には使わず、行に出すためだけに読む HubSpot の項目。HubSpot に無くても決まりは止めない
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub show_properties: Vec<String>,
     /// 取引に結び付いた求人の公開の状態で、行の形を変える (D133。取引の決まりだけ)。
     /// 求人を読めないときは今の形のまま出す
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -788,7 +828,7 @@ impl Rule {
     pub fn aggregate_owner_property(&self) -> Option<&str> {
         self.assignee.iter().find_map(|a| match a {
             Assignee::OwnerProperty(p) => Some(p.as_str()),
-            Assignee::Role(_) | Assignee::Instead(_) => None,
+            Assignee::Role(_) | Assignee::Instead(_) | Assignee::RoleWhile(_) => None,
         })
     }
 
@@ -1142,6 +1182,17 @@ impl FlowConfig {
                     ));
                 }
             }
+            if let Some(x) = &r.mention_in {
+                let ok = (self.rules.iter()).any(|o| {
+                    o.id == x.rule && o.id != r.id && o.aggregate == Some(Aggregate::OwnerRows)
+                });
+                if !ok || r.aggregate.is_some() || x.note.trim().is_empty() {
+                    e.push(format!(
+                        "{}: mention_in「{}」は、担当ごとに 1 行 (owner_rows) のほかの決まりの ID にし、添える文も書いてください",
+                        r.id, x.rule
+                    ));
+                }
+            }
             for y in &r.yield_to {
                 if *y == r.id || !ids.contains(y.as_str()) {
                     e.push(format!(
@@ -1323,6 +1374,28 @@ impl Rule {
                         e.push(p(format!("役割「{r}」は決まった名前ではありません")));
                     }
                 }
+                Assignee::RoleWhile(w) => {
+                    if !KNOWN_ROLES.contains(&w.role.as_str())
+                        || w.pipeline.trim().is_empty()
+                        || w.note.trim().is_empty()
+                        || w.conditions.is_empty()
+                        || !w.conditions.iter().all(|c| match c {
+                            Condition::AnyOf { conditions } => {
+                                conditions.iter().all(Condition::is_scope)
+                            }
+                            c => c.is_scope(),
+                        })
+                        || self.aggregate.is_some()
+                    {
+                        e.push(p(
+                            "role_while には、決まった名前の役割・パイプライン・添える文と、空・値・同じ・チームの条件を書いてください（集計の決まりには書けません）"
+                                .into(),
+                        ));
+                    }
+                    for c in &w.conditions {
+                        props.extend(c.properties());
+                    }
+                }
                 Assignee::Instead(r) => {
                     if !KNOWN_ROLES.contains(&r.as_str()) || r == UNIT_LEAD {
                         e.push(p(format!("役割「{r}」は決まった名前ではありません")));
@@ -1425,6 +1498,32 @@ impl Rule {
                 ));
             }
         }
+        if let Some(w) = &self.due.month_window {
+            if !(1..=28).contains(&w.from_day)
+                || !(w.from_day..=31).contains(&w.until_day)
+                || self.kind != RuleKind::InStage
+                || self.aggregate.is_some()
+                || self.due.month_end
+                || self.due.property.is_some()
+                || self.show_on.is_some()
+                || self.show_after_business_days > 0
+            {
+                e.push(p(
+                    "due.month_window は、1 件ずつ出す in_stage に、月の日 (from_day は 1〜28、until_day はそれ以降) だけで書いてください"
+                        .into(),
+                ));
+            }
+        }
+        if self.overdue_people && (self.kind != RuleKind::Calendar || !self.for_unit_leads()) {
+            e.push(p(
+                "overdue_people は、担当がユニット長の calendar の決まりにだけ書けます".into(),
+            ));
+        }
+        if self.show_properties.iter().any(|x| !valid_property(x)) {
+            e.push(p(
+                "show_properties は HubSpot の項目名で書いてください".into()
+            ));
+        }
         if self.due.business_days > 60 {
             e.push(p("期限は 60 営業日までにしてください".into()));
         }
@@ -1465,13 +1564,15 @@ impl Rule {
                             .into(),
                     ));
                 }
-                if self
-                    .aggregate
-                    .is_some_and(|a| !matches!(a, Aggregate::OwnerRows | Aggregate::Total))
-                    || self.calendar.is_some()
+                if self.aggregate.is_some_and(|a| {
+                    !matches!(
+                        a,
+                        Aggregate::OwnerRows | Aggregate::Total | Aggregate::UnitLead
+                    )
+                }) || self.calendar.is_some()
                 {
                     e.push(p(
-                        "date_offset に書ける集計は owner_rows と total だけです。calendar は書けません"
+                        "date_offset に書ける集計は owner_rows・total・unit_lead だけです。calendar は書けません"
                             .into(),
                     ));
                 }
@@ -1532,7 +1633,17 @@ impl Rule {
                 "担当ごとの集計には owner_property の担当が要ります".into()
             ));
         }
-        if self.aggregate.is_some() && self.can_mark_done {
+        let by_lead = self.aggregate == Some(Aggregate::UnitLead);
+        if by_lead
+            && (self.kind != RuleKind::DateOffset
+                || self.object != ObjectKind::Deal
+                || !self.for_unit_leads())
+        {
+            e.push(p(
+                "unit_lead の集計は、担当がユニット長の、取引の date_offset にだけ書けます".into(),
+            ));
+        }
+        if self.aggregate.is_some() && !by_lead && self.can_mark_done {
             e.push(p("集計の決まりは「済み」を押せません".into()));
         }
         match (self.aggregate == Some(Aggregate::Holding), &self.holding) {
@@ -1715,9 +1826,22 @@ impl ResolvedRule {
             }
             _ => {}
         }
+        out.extend(self.rule.show_properties.iter().cloned());
         for a in &self.rule.assignee {
-            if let Assignee::OwnerProperty(p) = a {
-                out.insert(p.clone());
+            match a {
+                Assignee::OwnerProperty(p) => {
+                    out.insert(p.clone());
+                }
+                Assignee::RoleWhile(w) => {
+                    let props = w.conditions.iter().flat_map(|c| match c {
+                        Condition::AnyOf { conditions } | Condition::NoneOf { conditions } => {
+                            conditions.iter().flat_map(|x| x.properties()).collect()
+                        }
+                        c => c.properties(),
+                    });
+                    out.extend(props.map(str::to_string));
+                }
+                Assignee::Role(_) | Assignee::Instead(_) => {}
             }
         }
         if self.rule.aggregate == Some(Aggregate::ImportName) {
@@ -1969,7 +2093,7 @@ pub fn check_properties(
         let missing: Vec<String> = rule
             .properties()
             .into_iter()
-            .filter(|p| !have.contains(p))
+            .filter(|p| !have.contains(p) && !rule.rule.show_properties.contains(p))
             .collect();
         if missing.is_empty() {
             out.push(rule);
