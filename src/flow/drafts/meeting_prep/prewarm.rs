@@ -3,6 +3,9 @@
 //! 画面で開いたときは、部品の待ちが 36 秒なので、AI の答えはほぼ必ず間に合わない。
 //! そこで営業日の朝の周回のあと、その日に「商談の前日の確認」(J07) の行が出ている商談の分を裏で順に作り、
 //! AI の答えをその日の終わりまで覚えておく ([`AskFor::Ahead`])。人が開いたときは、同じ材料なら覚えた答えを使う。
+//! 材料に欠けがある (電話・会社を読めない、文字起こしが無い、サイトが時間切れ) ときは 30 分だけ覚え、
+//! 開いたときに材料 (使った電話・文字起こしの有無・主の会社・サイト) が違えば聞き直す。
+//! HubSpot を読めなかった商談は作れたとみなさず、その朝のうちに 1 回だけ作り直す
 //!
 //! - スイッチ `FLOW_MEETING_PREP_AHEAD` (既定 off。`auto` で動く)。`FLOW_MEETING_PREP_AI` が止まっていれば動かない
 //! - 商談 1 件につき 1 日 1 回、同時に 2 件まで。作り始めの間をあけ、HubSpot の読み取りを朝に固めない
@@ -11,7 +14,7 @@
 //!   同じ間をあけて 1 件ずつ作る (昼の反映の後に、その日の分を全部作り直さない)
 //! - 作るのは AI の答えだけを覚えるため。下書きそのもの (HubSpot の値・ほかの部品) は、開いたときに今までどおり作る
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, FixedOffset, NaiveDate, Timelike};
@@ -36,6 +39,8 @@ const AT_ONCE: usize = 2;
 const GAP: Duration = Duration::from_secs(90);
 /// 失敗 (AI の答えを読めない・枠切れ・HubSpot を読めない) がこの回数続いたら、その日は止める
 const FAIL_STOP: u32 = 3;
+/// HubSpot を読めなかった商談を、その朝にもう 1 回だけ作り直すまでの間 (仮。次の周回で拾う)
+const RETRY_AFTER: chrono::Duration = chrono::Duration::minutes(10);
 
 /// 開く前に作るときの時間の上限。AI の答えが返るまで待つ
 const AHEAD_BUDGETS: Budgets = Budgets {
@@ -50,6 +55,10 @@ struct Day {
     day: Option<NaiveDate>,
     /// 作った (作り始めた) 取引
     done: HashSet<String>,
+    /// HubSpot を読めなかったので、この時刻を過ぎたらもう 1 回だけ作る取引
+    retry_at: HashMap<String, DateTime<FixedOffset>>,
+    /// もう 1 回作った (作り始めた) 取引 (3 回目は作らない)
+    retried: HashSet<String>,
     started: usize,
     /// 続けて失敗した数
     fails: u32,
@@ -107,7 +116,8 @@ impl Day {
                 t.junction == INVITE_PARTNER
                     && build::is_deal(t)
                     && !hidden(t)
-                    && !self.done.contains(&t.object_id)
+                    && (!self.done.contains(&t.object_id)
+                        || self.retry_at.get(&t.object_id).is_some_and(|at| now >= *at))
             })
             .min_by(|a, b| {
                 (a.meeting_on.as_deref().unwrap_or("9"), &a.key)
@@ -115,24 +125,31 @@ impl Day {
             })
             .cloned()
             .ok_or(Skip::Nothing)?;
+        if self.retry_at.remove(&next.object_id).is_some() {
+            self.retried.insert(next.object_id.clone());
+        }
         self.done.insert(next.object_id.clone());
         self.started += 1;
         Ok(next)
     }
 
-    /// 作った結果。失敗が続いたら、その日は止める
-    fn record(&mut self, day: NaiveDate, outcome: AiOutcome) {
-        if self.day != Some(day) {
+    /// 作った結果。失敗が続いたら、その日は止める。
+    /// HubSpot を読めなかった商談は作れたとみなさず、少し後にもう 1 回だけ作る
+    fn record(&mut self, at: DateTime<FixedOffset>, deal: &str, outcome: AiOutcome) {
+        if self.day != Some(at.date_naive()) {
             return;
         }
         match outcome {
             AiOutcome::Answered | AiOutcome::NotAsked => self.fails = 0,
-            AiOutcome::Failed | AiOutcome::Waiting => {
+            AiOutcome::Failed | AiOutcome::Waiting | AiOutcome::Unread => {
                 self.fails += 1;
                 if self.fails >= FAIL_STOP {
                     self.stopped = Some("失敗が続いたため");
                 }
             }
+        }
+        if outcome == AiOutcome::Unread && !self.retried.contains(deal) {
+            self.retry_at.insert(deal.to_string(), at + RETRY_AFTER);
         }
     }
 }
@@ -193,7 +210,8 @@ async fn run(state: &Arc<AppState>, flow: &Arc<FlowState>) {
             if outcome != AiOutcome::Answered {
                 tracing::info!(?outcome, "商談の下調べ: 開く前に作れませんでした");
             }
-            with_day(|d| d.record(now.date_naive(), outcome));
+            let at = chrono::Utc::now().with_timezone(&crate::flow::detect::jst());
+            with_day(|d| d.record(at, &task.object_id, outcome));
             drop(permit);
         });
         tokio::time::sleep(GAP).await;
@@ -212,7 +230,7 @@ async fn run(state: &Arc<AppState>, flow: &Arc<FlowState>) {
 /// 1 件を作る。覚えるのは AI の答えだけ (下書きは開いたときに作る)
 async fn build_one(state: &Arc<AppState>, task: &FlowTask) -> AiOutcome {
     let Some(client) = state.crm_hubspot() else {
-        return AiOutcome::Failed;
+        return AiOutcome::Unread;
     };
     let drafts = Drafts::global();
     let ctx = DraftCtx {
@@ -241,7 +259,8 @@ async fn build_one(state: &Arc<AppState>, task: &FlowTask) -> AiOutcome {
     .await
     {
         Ok((_, outcome)) => outcome,
-        Err(_) => AiOutcome::Failed,
+        // HubSpot につなげない
+        Err(_) => AiOutcome::Unread,
     }
 }
 
@@ -325,7 +344,6 @@ mod tests {
 
     #[test]
     fn stops_for_the_day_after_failures_and_at_the_day_max() {
-        let day = NaiveDate::from_ymd_opt(2027, 1, 5).unwrap();
         let now = at("2027-01-05T08:10:00+09:00");
         let tasks: Vec<FlowTask> = (0..DAY_MAX + 5)
             .map(|i| row(&format!("J07:{i}"), &format!("{}", 9000 + i), "2027-01-05"))
@@ -333,13 +351,13 @@ mod tests {
         let mut d = Day::default();
         d.pick(now, true, &tasks, |_| false).unwrap();
         // 成功をはさめば数え直す
-        d.record(day, AiOutcome::Failed);
-        d.record(day, AiOutcome::Failed);
-        d.record(day, AiOutcome::Answered);
-        d.record(day, AiOutcome::Failed);
-        d.record(day, AiOutcome::Waiting);
+        d.record(now, "9000", AiOutcome::Failed);
+        d.record(now, "9000", AiOutcome::Failed);
+        d.record(now, "9000", AiOutcome::Answered);
+        d.record(now, "9000", AiOutcome::Failed);
+        d.record(now, "9000", AiOutcome::Waiting);
         assert!(d.pick(now, true, &tasks, |_| false).is_ok());
-        d.record(day, AiOutcome::Failed);
+        d.record(now, "9000", AiOutcome::Failed);
         assert_eq!(d.pick(now, true, &tasks, |_| false), Err(Skip::Stopped));
         // 次の日は、また作る
         let next = at("2027-01-06T08:10:00+09:00");
@@ -349,5 +367,49 @@ mod tests {
         let n = std::iter::from_fn(|| d.pick(now, true, &tasks, |_| false).ok()).count();
         assert_eq!(n, DAY_MAX);
         assert_eq!(d.pick(now, true, &tasks, |_| false), Err(Skip::DayMax));
+    }
+
+    #[test]
+    fn a_deal_whose_hubspot_could_not_be_read_is_made_once_more_that_morning() {
+        let tasks = vec![
+            row("J07:9001", "9001", "2027-01-05"),
+            row("J07:9002", "9002", "2027-01-05"),
+        ];
+        let mut d = Day::default();
+        let t0 = at("2027-01-05T08:10:00+09:00");
+        assert_eq!(
+            d.pick(t0, true, &tasks, |_| false).unwrap().object_id,
+            "9001"
+        );
+        // 読めなかった: 作れたとはみなさず、失敗に数える
+        d.record(t0, "9001", AiOutcome::Unread);
+        assert_eq!(d.fails, 1);
+        assert_eq!(
+            d.pick(t0, true, &tasks, |_| false).unwrap().object_id,
+            "9002"
+        );
+        d.record(t0, "9002", AiOutcome::Answered);
+        assert_eq!(d.fails, 0);
+        // 少し後 (次の周回) に、もう 1 回だけ作る
+        assert_eq!(d.pick(t0, true, &tasks, |_| false), Err(Skip::Nothing));
+        let t1 = t0 + RETRY_AFTER;
+        assert_eq!(
+            d.pick(t1, true, &tasks, |_| false).unwrap().object_id,
+            "9001"
+        );
+        // 2 回目も読めなくても、3 回目は作らない
+        d.record(t1, "9001", AiOutcome::Unread);
+        let t2 = t1 + RETRY_AFTER * 2;
+        assert_eq!(d.pick(t2, true, &tasks, |_| false), Err(Skip::Nothing));
+        // 読めない朝が続けば、その日は止める
+        let mut d = Day::default();
+        let many: Vec<FlowTask> = (0..5)
+            .map(|i| row(&format!("J07:{i}"), &format!("{}", 9100 + i), "2027-01-05"))
+            .collect();
+        for _ in 0..FAIL_STOP {
+            let t = d.pick(t0, true, &many, |_| false).unwrap();
+            d.record(t0, &t.object_id, AiOutcome::Unread);
+        }
+        assert_eq!(d.pick(t0, true, &many, |_| false), Err(Skip::Stopped));
     }
 }
