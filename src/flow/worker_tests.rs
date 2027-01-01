@@ -4245,6 +4245,93 @@ async fn 定期mtgは周回で渡されたmtgの記録から数え_読めない�
     assert_eq!(shown(t2), 0);
 }
 
+/// PR #889 の続き: 「閉じない」と入れた契約だけ、計上のキャンセルで隠れていたふだんの行が戻る
+#[tokio::test(flavor = "multi_thread")]
+async fn 閉じないと入れれば続きの計上が無くてもふだんの行が戻る() {
+    let now = at("2027-01-20T10:00:00+09:00");
+    let contract = json!({
+        "dealname": "架空取引", "pipeline": "21596025", "dealstage": "52016153",
+        "contract_start_date": "2026-12-20", "contract_expiration_date": "2027-06-19",
+        "hs_v2_date_entered_current_stage": "2026-12-18T01:00:00Z"
+    });
+    let booked = json!({
+        "dealname": "架空取引 キャンセル", "pipeline": "22417753", "dealstage": "53282380",
+        "createdate": "2027-01-12T01:00:00Z", "contract_start_date": "2026-12-20",
+        "hs_v2_date_entered_current_stage": "2027-01-12T01:00:00Z"
+    });
+    // 90 と 91 は別の会社の、同じ形の契約。「閉じない」と入れるのは 90 だけ
+    let all = [
+        ("90", &contract),
+        ("91", &contract),
+        ("51", &booked),
+        ("52", &booked),
+    ];
+    let (client, _st) = start_fake(Fake {
+        results: (all.iter())
+            .map(|(id, p)| {
+                let stage = p["dealstage"].as_str().unwrap().to_string();
+                (stage, json!({"id": id, "properties": p}))
+            })
+            .collect(),
+        links: vec![
+            link("deals", "companies", "90", &[700]),
+            link("deals", "companies", "51", &[700]),
+            link("deals", "companies", "91", &[800]),
+            link("deals", "companies", "52", &[800]),
+            link("companies", "deals", "700", &[90, 51]),
+            link("companies", "deals", "800", &[91, 52]),
+        ],
+        objects: (all.iter())
+            .map(|(id, p)| (("deals".into(), id.to_string()), (*p).clone()))
+            .collect(),
+        ..Default::default()
+    })
+    .await;
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = r.id.starts_with("J26") || r.id == "J17";
+    }
+    let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let put = |kind: &str, value: String, at: &str| {
+        conn.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO flow_records (deal_id, kind, sub_id, value, by_email, at) VALUES ('90', ?1, '', ?2, 'cs@example.com', ?3)",
+                [kind, &value, at],
+            )
+            .unwrap();
+    };
+    let rows = || {
+        let (cfg, client, audit) = (cfg.clone(), client.clone(), audit.clone());
+        async move {
+            let flow = Arc::new(FlowState::new(true));
+            flow.set_settings(StoredSettings {
+                config: Some(cfg),
+                ..Default::default()
+            })
+            .await;
+            flow.run_cycle(&client, Some(&audit), now, "1234").await;
+            let mut v: Vec<String> = (flow.response(now, |_| true).tasks.iter())
+                .map(|t| format!("{} {}", t.junction, t.object_id))
+                .collect();
+            v.sort();
+            v
+        }
+    };
+    let q = json!({"reason": "架空の理由", "refund": false, "amount": null, "asked_on": "2027-01-05", "wish": ""});
+    put("cancel_request", q.to_string(), "2027-01-05T01:00:00Z");
+    let a = json!({"decision": "approve", "note": "", "asked_on": "2027-01-05", "refund": false, "amount": null});
+    put("cancel_ok_manager", a.to_string(), "2027-01-06T01:00:00Z");
+    put(
+        "cancel_doc_skipped",
+        "架空の理由".into(),
+        "2027-01-07T01:00:00Z",
+    );
+    assert_eq!(rows().await, ["J26g 90"]);
+    put("cancel_kept", "架空の続き".into(), "2027-01-18T01:00:00Z");
+    assert_eq!(rows().await, ["J17 90"]);
+}
+
 /// D286: 相談が入ると承認の行が出て、担当決めの行が止まる。役割がまだ無くても代わりの宛先に出る。
 /// Search の回数は変わらない。相談で承認したキャンセルの計上は、J15b で聞かれない
 #[tokio::test(flavor = "multi_thread")]

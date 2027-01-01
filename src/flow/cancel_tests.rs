@@ -658,3 +658,77 @@ fn 申し出より前の計上と_行の出ないステージの計上は_計上
     assert_eq!(steps(&c), [CancelBook]);
     assert!(c.rows[&CancelBook][0].title.contains("「計上済み」にあり"));
 }
+
+/// PR #889 の続き 1・3
+#[test]
+fn 閉じないと入れた契約だけに印を付け_合わない番号には理由を添えて先へ進める() {
+    let cancel = |start: &str, created: &str| booking("51", "キャンセル", BOOKED, start, created);
+    let j15b = |c: &Cancel| c.notes.get("51").cloned().unwrap_or_default();
+    let b51 = FlowRecord {
+        id: "51".into(),
+        pipeline: BOOKING.into(),
+        stage: BOOKED.into(),
+        ..Default::default()
+    };
+    let on = |own: &[FlowRecordValue], deals: Vec<CompanyDeal>| {
+        let near = company(deals);
+        let all = HashMap::from([(DEAL.to_string(), contract(RUNNING))]);
+        let (cal, day) = (BusinessCalendar::default(), date("2027-01-20").unwrap());
+        let b = std::slice::from_ref(&b51);
+        judge(own, &all, |_| Some(&near), b, &stages(), &cal, day)
+    };
+    let mut own = approved(0);
+    own.push(rec(CANCEL_BOOKING, "51", "2027-01-13"));
+    let mine = || cancel("2026-12-01", "2027-01-12");
+    let c = on(&own, vec![mine()]);
+    assert!(c.kept.is_empty() && !close_title(&c).contains("この契約の分か"));
+    // 期間が同じ別の契約があるときは、番号で決めてもらう所なので注意しない
+    let c = on(&own, vec![site_b(), mine()]);
+    assert!(!close_title(&c).contains("この契約の分か"));
+
+    let old = CompanyDeal {
+        contract_end: date("2026-11-30"),
+        contract_start: date("2026-06-01"),
+        ..site_b()
+    };
+    let (other, out, early) = (
+        "同じ会社の別の契約の期間に始まっています",
+        "この契約の期間に始まっていません",
+        "お客様の申し出の日より前に作られています",
+    );
+    for (deals, yes, no) in [
+        (
+            vec![old.clone(), cancel("2026-07-01", "2027-01-12")],
+            vec![other],
+            vec![out, early],
+        ),
+        (
+            vec![cancel("2026-07-01", "2027-01-12")],
+            vec![out],
+            vec![other, early],
+        ),
+        (
+            vec![cancel("2026-12-01", "2027-01-04")],
+            vec![early],
+            vec![other, out],
+        ),
+        (
+            vec![old, cancel("2026-07-01", "2026-12-20")],
+            vec![other, early],
+            vec![out],
+        ),
+    ] {
+        let c = on(&own, deals);
+        // 断らずに先へ進み、行と計上の行の両方に理由が出る
+        assert_eq!(steps(&c), [CancelClose]);
+        assert!(c.approved.contains_key("51"));
+        for title in [close_title(&c).to_string(), j15b(&c)] {
+            assert!(title.contains("この契約の分か確かめてください"), "{title}");
+            assert!(yes.iter().all(|t| title.contains(t)), "{title}");
+            assert!(!no.iter().any(|t| title.contains(t)), "{title}");
+        }
+    }
+    own.push(rec(CANCEL_KEPT, "契約し直した", "2027-01-18"));
+    let c = on(&own, vec![mine()]);
+    assert!(c.kept.contains(DEAL) && c.hold.is_empty());
+}

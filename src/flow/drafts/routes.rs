@@ -671,6 +671,7 @@ async fn may_write_cancel(
     v: &Viewer,
     deal_id: &str,
     kind: &str,
+    clear: bool,
 ) -> bool {
     let Some((roles, rows)) = cancel_writers(kind) else {
         return true;
@@ -687,6 +688,18 @@ async fn may_write_cancel(
     if row {
         return true;
     }
+    // 「閉じない」と入れると行が消えるので、取り消しは行が無くても、入れた本人とコンサル担当ができる
+    if clear && kind == records::CANCEL_KEPT {
+        let own = match &state.audit {
+            Some(a) => records::of_deal(a, deal_id).await.unwrap_or_default(),
+            None => vec![],
+        };
+        let mine = (own.iter())
+            .any(|r| r.kind == kind && r.by.trim().eq_ignore_ascii_case(v.email.trim()));
+        if mine || access::consultant_of(state, deal_id, &v.email).await {
+            return true;
+        }
+    }
     for role in roles {
         if ctx
             .flow
@@ -697,6 +710,29 @@ async fn may_write_cancel(
         }
     }
     false
+}
+
+/// 入れた計上の番号が、この契約の分でないかもしれないときの注意。記録はもう残っている
+async fn booking_notice(
+    state: &Arc<AppState>,
+    audit: &crate::audit::AuditDb,
+    deal_id: &str,
+) -> Option<String> {
+    let client = state.crm_hubspot()?;
+    let own = records::of_deal(audit, deal_id).await.ok()?;
+    match crate::flow::cancel::booking_notice(&client, deal_id, &own).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(
+                error_kind = e.error_kind(),
+                "flow: 入れた計上を照らせませんでした"
+            );
+            Some(
+                "入れた計上がこの契約の分かは、いま確かめられませんでした。番号を見直してください"
+                    .into(),
+            )
+        }
+    }
 }
 
 /// 「申込書が返った日」を、いつでも入れられる役割 (D189)
@@ -1083,7 +1119,18 @@ async fn put_record(
             )),
             // 役割だけで見られる人は、相談そのものは入れられない
             Ok(m) if kind == records::CANCEL_REQUEST && m.only.is_some() => Err(owner_only()),
-            Ok(_) if cancel && !may_write_cancel(&state, &ctx, &v, &deal_id, &kind).await => {
+            Ok(_)
+                if cancel
+                    && !may_write_cancel(
+                        &state,
+                        &ctx,
+                        &v,
+                        &deal_id,
+                        &kind,
+                        body.value.trim().is_empty(),
+                    )
+                    .await =>
+            {
                 Err(err(
                     StatusCode::FORBIDDEN,
                     "role_only",
@@ -1171,7 +1218,12 @@ async fn put_record(
                     "日時は入りましたが、予定日を同じ日に直せませんでした。予定日の記録を確かめてください",
                 );
             }
-            ok(json!({ "ok": true }))
+            let notice = if kind == records::CANCEL_BOOKING && !body.value.trim().is_empty() {
+                booking_notice(&state, &audit, &deal_id).await
+            } else {
+                None
+            };
+            ok(json!({ "ok": true, "notice": notice }))
         }
         Err(SaveError::Conflict) => record_changed(),
         Err(SaveError::Invalid(m)) => err(StatusCode::BAD_REQUEST, "invalid", &m),

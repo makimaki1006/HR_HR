@@ -2890,6 +2890,11 @@ fn j17からj19はキャンセルになった契約を出さない() {
                 vec![booked.clone(), cancel.clone()],
             )],
         );
+        // 「閉じない」と入れた契約には、続きの計上が無くても出す
+        let mut kept = deal(consultant, my_start, vec![booked.clone(), cancel.clone()]);
+        kept.props
+            .insert(super::detect::CONTRACT_KEPT.into(), "yes".into());
+        run.one(id, &[kept]);
         // キャンセルして計上し直した契約は続いている
         let mut again = booked.clone();
         again.created_ms = 3;

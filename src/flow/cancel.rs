@@ -213,6 +213,8 @@ struct Link {
     other_new: bool,
     /// この契約の債権が「返金済」になった
     refunded: bool,
+    /// 人が入れた番号の計上が、この契約の分でないかもしれないときの、理由付きの注意
+    doubt: Option<String>,
 }
 
 fn day_of(r: &FlowRecord, p: &str) -> Option<NaiveDate> {
@@ -338,7 +340,25 @@ fn link(
             && last.is_some_and(|l| n.created_ms > l || !same)
     });
     let all_booked = !mine.is_empty() && mine.iter().all(|d| d.stage == BOOKED);
+    // 別の契約と同じ近さ (同じ期間の契約が 2 つ) は、人が番号で決める所なので注意しない
+    let doubts: Vec<String> = (mine.iter().filter(|_| !log.booking.is_empty()))
+        .filter_map(|d| {
+            let (n, r) = (near(d), rivals(d, since(d)));
+            let mut why = vec![];
+            if r.is_some_and(|r| n.is_none_or(|n| r < n)) {
+                why.push("同じ会社の別の契約の期間に始まっています");
+            } else if n.is_none() && start.is_some() && d.contract_start.is_some() {
+                why.push("この契約の期間に始まっていません");
+            }
+            if since(d) < asked {
+                why.push("お客様の申し出の日より前に作られています");
+            }
+            (!why.is_empty()).then(|| format!("入れた計上 {} は、{}", d.id, why.join("。")))
+        })
+        .collect();
     Link {
+        doubt: (!doubts.is_empty())
+            .then(|| format!("{}。この契約の分か確かめてください", doubts.join("。"))),
         booked: (mine.iter().filter_map(|d| d.stage_entered).max()).filter(|_| all_booked),
         stuck: (mine.iter().map(|d| &d.stage))
             .find(|s| !stages.shown.contains(*s))
@@ -367,6 +387,8 @@ pub(super) struct Cancel {
     pub rows: HashMap<RecordSource, Vec<FlowRecord>>,
     /// 行を止める取引
     pub hold: HashSet<String>,
+    /// 「閉じない」と入れた取引。計上がキャンセルでも、ふだんの行を出す
+    pub kept: HashSet<String>,
     /// 計上のキャンセルの取引 → 相談で入った承認
     pub approved: HashMap<String, FlowRecordValue>,
     /// 計上のキャンセルの取引 → J15b の題に添える文
@@ -403,6 +425,7 @@ pub(super) async fn read_deals(
         "dealstage",
         "hubspot_owner_id",
         "consultant",
+        "createdate",
         CONTRACT_START,
         CONTRACT_END,
         CURRENT_STAGE_ENTERED,
@@ -553,10 +576,11 @@ pub(super) fn judge<'a>(
     for l in links.iter_mut().flatten() {
         if l.ids.iter().any(|i| used[i] > 1) {
             l.unsure.append(&mut l.ids);
-            (l.booked, l.stuck, l.continued) = (None, None, false);
+            (l.booked, l.stuck, l.continued, l.doubt) = (None, None, false, None);
         }
     }
     let mut unsure: HashSet<String> = HashSet::new();
+    let mut doubts: HashMap<String, String> = HashMap::new();
     for ((id, log, deal), found) in open.iter().zip(links) {
         let near = companies(id);
         // 会社の付いていない取引は、確かめ直しても分からない
@@ -567,6 +591,10 @@ pub(super) fn judge<'a>(
         if !goes_on {
             out.hold.insert(id.clone());
         }
+        if log.kept.is_some() {
+            out.kept.insert(id.clone());
+        }
+        let doubt = l.doubt.as_ref().map_or(String::new(), |d| format!("。{d}"));
         let closed = is_closed(&deal.stage);
         let end = day_of(deal, CONTRACT_END).filter(|_| !closed && !goes_on);
         let ends = match end {
@@ -639,7 +667,7 @@ pub(super) fn judge<'a>(
         // 計上が承認より先にあっても、行は承認から始まる
         if let Some(at) = l.booked.map(|t| t.max(approved_at)) {
             if log.request.refund && !log.refunded && !l.refunded {
-                add(RecordSource::CancelRefund, at, "");
+                add(RecordSource::CancelRefund, at, &doubt);
             }
             if !closed && !goes_on {
                 let note = if near.is_some_and(|c| c.many) {
@@ -650,10 +678,13 @@ pub(super) fn judge<'a>(
                     ""
                 };
                 let on = l.runs_until.map_or(at, |e| at.max(midnight(e)));
-                add(RecordSource::CancelClose, on, note);
+                add(RecordSource::CancelClose, on, &format!("{note}{doubt}"));
             }
         }
         for cancel in l.ids {
+            if let Some(d) = &l.doubt {
+                doubts.insert(cancel.clone(), d.clone());
+            }
             let approval = CancelApproval {
                 approver: if log.request.refund {
                     "CS マネージャー・事業部長"
@@ -676,7 +707,9 @@ pub(super) fn judge<'a>(
         }
     }
     for b in booked {
-        let note = if out.approved.contains_key(&b.id) {
+        let note = if let Some(d) = doubts.get(&b.id) {
+            format!("（{d}）")
+        } else if out.approved.contains_key(&b.id) {
             "（相談の承認は入っています。入れ直しは要りません）".to_string()
         } else if unsure.contains(&b.id) {
             format!("（{WHICH}）")
@@ -703,6 +736,39 @@ pub(super) fn judge<'a>(
         ));
     }
     out
+}
+
+/// 人が「この契約の分」と番号を入れた直後に知らせる注意。断らず、記録はそのまま残す。
+/// `own` は入れた後の、この取引の記録
+pub(super) async fn booking_notice(
+    client: &HubSpotClient,
+    deal_id: &str,
+    own: &[FlowRecordValue],
+) -> Result<Option<String>, HubSpotError> {
+    let Some(log) = Log::of(own).filter(|l| !l.booking.is_empty()) else {
+        return Ok(None);
+    };
+    let ids = [deal_id.to_string()];
+    let mut stats = ReadStats::default();
+    let mut read = read_deals(client, &ids, &mut stats).await?;
+    let near = super::read::company_deals(client, &ids, &mut stats).await?;
+    let Some(deal) = read.remove(deal_id) else {
+        return Ok(None);
+    };
+    let near = near.get(deal_id).cloned().unwrap_or_default();
+    let deals = match near.deals.or(near.partial) {
+        Some(d) => d.to_vec(),
+        // 取引の多い会社は全部を読まないので、入れた番号の計上だけを見る
+        None => (read_deals(client, &log.booking, &mut stats).await?)
+            .values()
+            .map(as_company_deal)
+            .collect(),
+    };
+    let picked = (log.booking.iter())
+        .map(|b| (b.as_str(), deal_id))
+        .collect();
+    let (asking, stages) = (ids.into(), Stages::default());
+    Ok(link(&deal, &log, &deals, near.many, &picked, &asking, &stages).doubt)
 }
 
 /// キャンセルの計上の取引に、元の契約 (納品管理) が見つかるか。取引の多い会社は見分けないので、あるとみなす

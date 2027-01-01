@@ -2471,6 +2471,15 @@ impl FlowState {
             if rule.rule.hold_on_cancel && records.iter().any(|r| cancel.hold.contains(&r.id)) {
                 Arc::make_mut(&mut records).retain(|r| !cancel.hold.contains(&r.id));
             }
+            // 「閉じない」と入れた契約は、計上のキャンセルを理由に外さない
+            if records.iter().any(|r| cancel.kept.contains(&r.id)) {
+                for r in Arc::make_mut(&mut records).iter_mut() {
+                    if cancel.kept.contains(&r.id) {
+                        r.props
+                            .insert(super::detect::CONTRACT_KEPT.into(), "yes".into());
+                    }
+                }
+            }
             if records.iter().any(|r| cancel.ends.contains_key(&r.id)) {
                 super::cancel::add_ends(Arc::make_mut(&mut records).as_mut_slice(), &cancel);
             }

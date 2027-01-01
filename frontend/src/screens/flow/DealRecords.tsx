@@ -319,7 +319,7 @@ function Deal({ dealId }: { dealId: string }) {
   const save: Save = async (kind, value, subId = "") => {
     setBusy(true);
     setNotice("");
-    const res = await apiPut<unknown>(`${base}/${encodeURIComponent(kind)}`, {
+    const res = await apiPut<{ notice?: string | null }>(`${base}/${encodeURIComponent(kind)}`, {
       value,
       sub_id: subId,
       // 見ていた値。ほかの人が先に変えていたら、書かずに知らせる
@@ -329,7 +329,9 @@ function Deal({ dealId }: { dealId: string }) {
       res.ok
         ? value === ""
           ? "記録を取り消しました。"
-          : "記録を直しました。"
+          : res.data.notice
+            ? `記録を直しました。▲ ${res.data.notice}`
+            : "記録を直しました。"
         : errorText(res.error, "記録を残せたか確かめられませんでした。下の値を確かめてください。"),
     );
     apply(await fetchRecords());

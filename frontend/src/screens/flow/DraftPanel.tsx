@@ -125,11 +125,12 @@ function Panel({ task }: { task: FlowTask }) {
   ): Promise<boolean> {
     setBusy(true);
     setNotice(null);
-    const res = await apiPut<unknown>(
+    const res = await apiPut<{ notice?: string | null }>(
       `/api/flow/records/${encodeURIComponent(dealId)}/${encodeURIComponent(kind)}`,
       { value, sub_id: subId, base },
     );
     if (!res.ok) setNotice(errorText(res.error, "記録を残せませんでした。"));
+    else if (res.data.notice) setNotice(`▲ ${res.data.notice}`);
     apply(await fetchDraft(true));
     setBusy(false);
     return res.ok;
