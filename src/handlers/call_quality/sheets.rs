@@ -194,6 +194,46 @@ impl SheetData {
             .map(|s| s.as_ref())
             .unwrap_or("")
     }
+
+    /// 列の位置を 1 回だけ求めた表。`get` を行ごとに呼ぶ所で使う (`get` は呼ぶたびに見出しを前から探す)。
+    /// 見出しは作った時のものなので、1 回の処理の中で作って使い、見出しを書き換えたら作り直す
+    pub fn cols(&self) -> Cols<'_> {
+        let mut ix = HashMap::with_capacity(self.header.len());
+        for (i, h) in self.header.iter().enumerate() {
+            // 同じ名前の列が 2 つあれば前の方 (`col` と同じ)
+            ix.entry(h.trim_start_matches('\u{feff}').trim())
+                .or_insert(i);
+        }
+        Cols { sheet: self, ix }
+    }
+}
+
+/// [`SheetData::cols`] で作る、列の位置を覚えた表。`get` / `col` は [`SheetData`] と同じ結果を返す。
+/// ほかの欄・関数は元の表のもの (`Deref`)
+pub struct Cols<'a> {
+    sheet: &'a SheetData,
+    ix: HashMap<&'a str, usize>,
+}
+
+impl Cols<'_> {
+    /// 列名 → 添字。無ければ None
+    pub fn col(&self, name: &str) -> Option<usize> {
+        self.ix.get(name).copied()
+    }
+
+    pub fn get<'r>(&self, row: &'r [Arc<str>], name: &str) -> &'r str {
+        self.col(name)
+            .and_then(|i| row.get(i))
+            .map(|s| s.as_ref())
+            .unwrap_or("")
+    }
+}
+
+impl std::ops::Deref for Cols<'_> {
+    type Target = SheetData;
+    fn deref(&self) -> &SheetData {
+        self.sheet
+    }
 }
 
 /// 全シートの常駐キャッシュ。シート単位で TTL を持つ。

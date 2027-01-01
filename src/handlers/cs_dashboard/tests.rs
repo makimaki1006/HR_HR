@@ -8427,3 +8427,124 @@ fn zoom_partial_does_not_create_contact_alerts_or_zeroes() {
         .iter()
         .any(|f| f == "接触の記録が無い"));
 }
+
+// ================================================================ 案件の詳細を多数組み立てる時間
+
+/// 本番に近い大きさの表。fixture に無い Zoom の開催記録とメール履歴は、fixture の行から架空に作る
+/// (Zoom はメール由来の MTG の行ごとに 1 行、メールは通話の行ごとに 1 行)。
+fn bench_sheets() -> Sheets {
+    let mut sh = sheets();
+    let m = &sh.mail_mtg;
+    let zoom_rows: Vec<Vec<String>> = m
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let day = m.get(r, "date").to_string();
+            vec![
+                m.get(r, "deal_id").to_string(),
+                day.clone(),
+                "実施".into(),
+                "zoom".into(),
+                "事実".into(),
+                format!("9{i:010}"),
+                format!("{day} 10:00:00"),
+                format!("{day} 11:00:00"),
+                format!("bench-zoom-{i}"),
+                "契約期間内".into(),
+            ]
+        })
+        .collect();
+    let c = &sh.call;
+    let mail_rows: Vec<Vec<String>> = c
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            vec![
+                c.get(r, "deal_id").to_string(),
+                c.get(r, "ts").chars().take(19).collect(),
+                if i % 2 == 0 { "送った" } else { "受けた" }.into(),
+                format!("架空の件名 {}", i % 50),
+                "その他".into(),
+                String::new(),
+                String::new(),
+                format!("bench-mail-{i}"),
+            ]
+        })
+        .collect();
+    let owned = |header: &[&str], rows: Vec<Vec<String>>| {
+        Arc::new(SheetData {
+            header: header.iter().map(|s| s.to_string()).collect(),
+            rows: rows
+                .into_iter()
+                .map(|r| r.into_iter().map(Arc::from).collect())
+                .collect(),
+            fetched_at: Instant::now(),
+        })
+    };
+    sh.zoom_mtg = owned(
+        &[
+            "deal_id",
+            "date",
+            "kind",
+            "source",
+            "certainty",
+            "zoom_meeting_id",
+            "start_jst",
+            "end_jst",
+            "uuid",
+            "period",
+        ],
+        zoom_rows,
+    );
+    sh.mail_history = owned(
+        &[
+            "deal_id",
+            "送信日時（JST）",
+            "向き",
+            "件名",
+            "種類",
+            "zoom_meeting_id",
+            "zoom_held",
+            "mail_id",
+        ],
+        mail_rows,
+    );
+    sh
+}
+
+/// 取引の 12 件に 1 件 (約 300 件) の詳細を組み立て、結果の要約値と時間を出す。手で回す:
+/// `cargo test --release --lib deal_detail_many_bench -- --ignored --nocapture`。
+/// 列の位置の求め方を変えた前後で、要約値が同じで時間が縮むことを確かめた (PR の本文に数字)
+#[test]
+#[ignore]
+fn deal_detail_many_bench() {
+    use sha2::{Digest, Sha256};
+    let sh = bench_sheets();
+    let summary = call_summary();
+    let ids: Vec<String> = super::deals_all_of(&sh.deal)
+        .into_iter()
+        .map(|d| d.id)
+        .collect();
+    let pick: Vec<&String> = ids.iter().step_by(12).collect();
+    let started = Instant::now();
+    let mut h = Sha256::new();
+    for id in &pick {
+        let v = build_deal_detail(&sh, Some(&summary), Some(id), None, fixture_day());
+        h.update(v.to_string().as_bytes());
+    }
+    let elapsed = started.elapsed();
+    let digest: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    eprintln!(
+        "deals={} elapsed_ms={} digest={digest} rows: call={} mtg={} mail_mtg={} zoom={} mail={} deal={}",
+        pick.len(),
+        elapsed.as_millis(),
+        sh.call.rows.len(),
+        sh.mtg.rows.len(),
+        sh.mail_mtg.rows.len(),
+        sh.zoom_mtg.rows.len(),
+        sh.mail_history.rows.len(),
+        sh.deal.rows.len(),
+    );
+}
