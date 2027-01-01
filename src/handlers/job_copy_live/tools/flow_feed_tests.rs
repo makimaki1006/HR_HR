@@ -188,7 +188,8 @@ fn 会社の担当は1人に決まるときだけ() {
             with("4", "b", "8"),
             with("6", "c", ""),
         ],
-        as_of: Utc::now(),
+        facts_at: Utc::now(),
+        index_at: None,
     };
     let got = works.consultant_by_company();
     assert_eq!(got, [("a".to_string(), "7".to_string())].into());

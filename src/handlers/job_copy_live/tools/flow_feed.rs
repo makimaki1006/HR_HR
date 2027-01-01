@@ -12,8 +12,11 @@ use std::collections::BTreeMap;
 
 /// 応募の集計・求人の索引がこれより古ければ、何も言わない (仮)
 const TOO_OLD: chrono::Duration = chrono::Duration::hours(24);
-/// これより古ければ、いつの分かを添える
+/// 応募の集計がこれより古ければ、いつの分かを添える (集計は 60 分ごとに作り直す。仮)
 const OLD: chrono::Duration = chrono::Duration::hours(3);
+/// 求人の索引がこれより古ければ、いつの分かを添える。索引は 6 時間ごとに作り直す作りなので、
+/// 応募の集計と同じ 3 時間で見ると、何も止まっていなくても毎回後半の 3 時間に注意が出る (仮)
+const INDEX_OLD: chrono::Duration = chrono::Duration::hours(7);
 /// 媒体の一覧で見た日がこれを超えて前なら、取り込みが止まっているとみなす (「掲載の動き」と同じ)
 const SOURCE_STOP_DAYS: i64 = 3;
 /// 掲載が終わった日からこの日数がたつまで出さない (終了が後で取り消されることがある。48 時間)
@@ -84,10 +87,13 @@ impl Work {
     }
 }
 
-/// 全部の案件と、応募の集計・求人の索引の古い方の時刻
+/// 全部の案件と、応募の集計・求人の索引の時刻
 pub(crate) struct Works {
     list: Vec<Work>,
-    as_of: DateTime<Utc>,
+    /// 応募の集計を作った時刻
+    facts_at: DateTime<Utc>,
+    /// 求人の索引を作った時刻 (読めなければ None)
+    index_at: Option<DateTime<Utc>>,
 }
 
 /// 見つかった案件と、確かめられなかった案件の数
@@ -112,7 +118,8 @@ pub(crate) async fn works(service: &JobReadService) -> Result<Works, String> {
     else {
         return Err("求人と応募の集計がまだ終わっていません".into());
     };
-    let as_of = built(&index.built_at).map_or(facts_at, |t| t.min(facts_at));
+    let index_at = built(&index.built_at);
+    let as_of = index_at.map_or(facts_at, |t| t.min(facts_at));
     let now = Utc::now();
     if now - as_of > TOO_OLD {
         return Err(format!(
@@ -170,7 +177,11 @@ pub(crate) async fn works(service: &JobReadService) -> Result<Works, String> {
             }
         })
         .collect();
-    Ok(Works { list, as_of })
+    Ok(Works {
+        list,
+        facts_at,
+        index_at,
+    })
 }
 
 /// 次の MTG の予定日が分かる案件 (画面の「MTG の前の確かめ」と同じ予定) と、予定を読めなかった所 (J22d)
@@ -213,14 +224,17 @@ fn jst_text(at: DateTime<Utc>) -> String {
 }
 
 impl Works {
-    /// 集計が古いときの注意
+    /// 集計が古いときの注意。応募の集計と求人の索引は作り直す間隔が違うので、別々の線で見る
     pub(crate) fn old_note(&self, now: DateTime<Utc>) -> Option<String> {
-        (now - self.as_of > OLD).then(|| {
-            format!(
-                "求人と応募の集計は {} の分です（新しい集計がまだできていません）",
-                jst_text(self.as_of)
-            )
-        })
+        let mut old = Vec::new();
+        if now - self.facts_at > OLD {
+            old.push(format!("応募の集計は {} の分", jst_text(self.facts_at)));
+        }
+        if let Some(at) = self.index_at.filter(|at| now - *at > INDEX_OLD) {
+            old.push(format!("求人の一覧は {} の分", jst_text(at)));
+        }
+        (!old.is_empty())
+            .then(|| format!("{}です（新しい集計がまだできていません）", old.join("、")))
     }
     pub(crate) fn zero_live(&self, today: NaiveDate) -> Found {
         zero_live(&self.list, today)
