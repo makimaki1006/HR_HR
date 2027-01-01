@@ -702,6 +702,8 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 
 `RIKUROZI_OPS_DB_PATH`・`RIKUROZI_OPS_SHEET_COPY`・`RIKUROZI_OPS_SHEET_REAL`・`RIKUROZI_OPS_SHEET_ID_MIN_LEN`・`RIKUROZI_OPS_ALLOW_REAL_SHEET` の 5 つ。道具 (`src/bin/rikurozi_ops.rs`) が読む。`RIKUROZI_OPS_DB_PATH` だけは、アプリの目標の案と 1on1 の材料も読む (読むだけ。無ければ「材料が無い」と出し、数を推測しない)。意味と手順は [`rikurozi_ops/night-machine.md`](rikurozi_ops/night-machine.md) 2 章。
 
+`RIKUROZI_NIGHT_*` は、毎朝の数を動かす Render の cron (アプリとは別のサービス) だけが読む。一覧は [`rikurozi_ops/night-cron.md`](rikurozi_ops/night-cron.md) 2 章。
+
 ## 流れの見張り役 (ADR-051)
 
 どれも既定では、HubSpot への書き込み・会議の作成・投稿・AI の呼び出しをしない。変更後は再起動。

@@ -82,7 +82,7 @@ jobs:
           docker run --rm -e RENDER_GIT_COMMIT="$COMMIT" -v "$RUNNER_TEMP/out:/out:ro" \
             debian:bookworm-slim bash -euc '
               apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates libssl3 curl >/dev/null
-              if ldd /out/rust_dashboard /out/consulting_sync | grep "not found"; then exit 1; fi
+              if ldd /out/rust_dashboard /out/consulting_sync /out/rikurozi_ops | grep "not found"; then exit 1; fi
               cd "$(mktemp -d)"
               /out/rust_dashboard > app.log 2>&1 &
               for _ in $(seq 60); do
@@ -99,7 +99,7 @@ jobs:
           COMMIT: ${{ steps.commit.outputs.commit }}
         run: |
           mkdir publish
-          for name in rust_dashboard consulting_sync; do
+          for name in rust_dashboard consulting_sync rikurozi_ops; do
             gzip -9nc "$RUNNER_TEMP/out/$name" > "publish/$name-$COMMIT.gz"
           done
           (cd publish && sha256sum ./*.gz | sed 's# \./# #' > "SHA256SUMS-$COMMIT.txt" && cat "SHA256SUMS-$COMMIT.txt")

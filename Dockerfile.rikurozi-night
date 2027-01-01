@@ -1,5 +1,6 @@
 # ===== 毎朝の数 (rikurozi_ops) を動かすイメージ (Render の cron job 用。docs/rikurozi_ops/night-cron.md) =====
-# いまは、置き場とメモリが足りるかを 1 回だけ測る命令 (probe.py) だけが入っている。鍵は要らない。
+# 実行ファイルはここでは作らず、アプリと同じく GitHub Actions が作った物を取る (Dockerfile の説明を参照)。
+# 置き場とメモリが足りるかを 1 回だけ測る命令 (probe.py) も入っている。
 #
 # 道具: zstd = DB の圧縮、age = 置く前の暗号化、python3 = 手順、sqlite3 は Python に付いている物を使う。
 
@@ -9,6 +10,8 @@ FROM debian:bookworm-slim
 ARG CA_REFRESH=2026-10-23
 RUN echo "ca-certificates refresh: ${CA_REFRESH}" && apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    libssl3 \
+    curl \
     python3 \
     zstd \
     age \
@@ -21,7 +24,12 @@ RUN mkdir -p /work
 ENV SQLITE_TMPDIR=/work
 
 WORKDIR /app
+# ビルド中のコミットの物だけを取る。無い・sha256 が合わないときは必ず失敗する
+COPY scripts/download_app_binary.sh scripts/download_app_binary.sh
+ARG RENDER_GIT_COMMIT=""
+RUN bash scripts/download_app_binary.sh rikurozi_ops "${RENDER_GIT_COMMIT}" /app/rikurozi_ops
+
 COPY scripts/rikurozi_night/ scripts/rikurozi_night/
 
-# 中で 25 分で終わる。それでも終わらなければ 30 分で外から止める
-CMD ["timeout", "--kill-after=30", "1800", "python3", "-I", "scripts/rikurozi_night/probe.py"]
+# 中で 2 時間で終わる。それでも終わらなければ外から止める
+CMD ["timeout", "--kill-after=60", "7500", "python3", "-I", "scripts/rikurozi_night/night.py"]

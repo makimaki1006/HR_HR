@@ -2,7 +2,7 @@
 """作った実行ファイルを GitHub の Release (app-binaries) に置き、古い物を消す。
 
 GitHub Actions (.github/workflows/release-binary.yml) の publish だけが動かす。
-置く物は 1 コミットにつき 3 つ: rust_dashboard-<commit>.gz・consulting_sync-<commit>.gz・SHA256SUMS-<commit>.txt。
+置く物は 1 コミットにつき 4 つ: rust_dashboard・consulting_sync・rikurozi_ops の -<commit>.gz と、SHA256SUMS-<commit>.txt。
 SHA256SUMS は最後に置き、消すときは最初に消す (あれば必ずそろっている、という印にする)。
 消すのは、この Release の中の、上の名前の物だけ。
 """
@@ -17,8 +17,8 @@ import sys
 
 TAG = os.environ.get('BINARY_TAG', 'app-binaries')
 KEEP = 10
-BINARIES = ('rust_dashboard', 'consulting_sync')
-OURS = re.compile(r'^(?:(?:rust_dashboard|consulting_sync)-([0-9a-f]{40})\.gz|SHA256SUMS-([0-9a-f]{40})\.txt)$')
+BINARIES = ('rust_dashboard', 'consulting_sync', 'rikurozi_ops')
+OURS = re.compile(r'^(?:(?:rust_dashboard|consulting_sync|rikurozi_ops)-([0-9a-f]{40})\.gz|SHA256SUMS-([0-9a-f]{40})\.txt)$')
 
 
 def gh(*args, check=True):
