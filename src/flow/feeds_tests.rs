@@ -134,6 +134,7 @@ fn deal(id: &str) -> FeedDeal {
         stage: "s".into(),
         consultant: "201".into(),
         owner: "101".into(),
+        term: Default::default(),
     }
 }
 
@@ -594,7 +595,7 @@ fn 顧客の宿題は期限の翌営業日に_取引に1行で催促する() {
         },
     ] {
         assert!(
-            rows(&[other.clone()], None, "2027-01-08").is_empty(),
+            rows(std::slice::from_ref(&other), None, "2027-01-08").is_empty(),
             "{other:?}"
         );
     }

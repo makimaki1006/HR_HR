@@ -43,6 +43,8 @@ pub(crate) struct FeedDeal {
     pub(crate) stage: String,
     pub(crate) consultant: String,
     pub(crate) owner: String,
+    /// 契約開始日・契約満了日 (HubSpot の値のまま)
+    pub(crate) term: (String, String),
 }
 
 /// 求人 1 件
@@ -459,6 +461,7 @@ fn feed_deal(id: &str, d: &owner_todo::WorkDeal) -> FeedDeal {
         stage: v("dealstage"),
         consultant: d.assignment.consultant.clone().unwrap_or_default(),
         owner: d.assignment.hubspot_owner_id.clone().unwrap_or_default(),
+        term: (v("contract_start_date"), v("contract_expiration_date")),
     }
 }
 

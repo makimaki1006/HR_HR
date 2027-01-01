@@ -271,6 +271,10 @@ pub enum Condition {
         /// 前の契約の満了から何日以内に始まれば続きとみなすか (仮。1 = 満了の翌日だけ)
         #[serde(default = "d_gap_days")]
         gap_days: u32,
+        /// 契約種別 ([`CONTRACT_TYPE`]) がこのどれかなら、日数によらず新しい契約とする
+        /// (同じ会社の別の拠点など。D251)。種別が空なら日数だけで見る
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        new_types: Vec<String>,
     },
     /// 2 つの日付の項目 (始まり `property` と終わり `other`) の間が `days` 日より長い
     /// (どちらかが空・読めなければ成り立つ)。例: 120 日以下の短い契約には満了 90 日前の材料集めを出さない (D139)
@@ -373,9 +377,15 @@ impl Condition {
                 "forbidden_destination_of_call",
                 CURRENT_STAGE_ENTERED,
             ]),
-            Condition::ContractNotCancelled { .. }
-            | Condition::NoNextContract { .. }
-            | Condition::Renewal { .. } => out.push(CONTRACT_START),
+            Condition::ContractNotCancelled { .. } | Condition::NoNextContract { .. } => {
+                out.push(CONTRACT_START)
+            }
+            Condition::Renewal { new_types, .. } => {
+                out.push(CONTRACT_START);
+                if !new_types.is_empty() {
+                    out.push(CONTRACT_TYPE);
+                }
+            }
             Condition::AnyOf { conditions } | Condition::NoneOf { conditions } => {
                 for c in conditions {
                     out.extend(c.properties());
@@ -433,10 +443,15 @@ pub enum DateSource {
         #[serde(default)]
         idle_days: u32,
     },
+    /// 前の MTG の日 (D238)。契約の始まり (`start`) と、その後の MTG の記録・今のステージに入った日から決める
+    /// (決め方は `detect::last_mtg_day`)。日付では絞って読めないので、`stages` にいる取引を全部読む
+    LastMtg { start: String },
 }
 
 /// 契約開始日 (同じ会社の取引と、契約どうしを照らす)
 pub const CONTRACT_START: &str = "contract_start_date";
+/// 契約種別 (新規契約・継続契約など)
+pub const CONTRACT_TYPE: &str = "contract_type";
 /// 契約満了日
 pub const CONTRACT_END: &str = "contract_expiration_date";
 
@@ -758,6 +773,10 @@ pub struct Rule {
     /// 例: 商談の前日の確認 (J07) が出る日は、BPO のアポの受け取り (J06b) を別の行にしない
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fold_into: Option<FoldSpec>,
+    /// 決まったステージを通らずに先のステージへ置かれた契約も見る (D239)。`mtg_held` と一緒に書く。
+    /// その契約は、契約の始まりより後の MTG の記録が無いときだけ出す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<SkippedSpec>,
     /// 別の担当に出したこの行を、取引の担当に出ている別の決まりの行に、件数と名前で添える (D222)。
     /// 例: 業務管理部に出した「申込書の返事を確かめる」を、商談の担当の「止まっている商談」に添える
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -912,6 +931,19 @@ pub struct LiveListingSpec {
     /// 公開中の求人があれば、これから公開する求人 (公開中でも公開終了でもない求人) が残っている取引だけ出す
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub only_pending: bool,
+    /// 公開中の求人があれば出さない (D241)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide: bool,
+}
+
+/// 決まったステージを通らずに、先のステージへ直に置かれた契約の見方 ([`Rule::skipped`]。D239)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkippedSpec {
+    /// 直に置かれる先のステージの ID (`stages` にも書く)
+    pub stage_ids: Vec<String>,
+    /// 「そのステージに入った日時」の項目。どれかに値があれば、通ったものとして出さない
+    pub passed: Vec<String>,
 }
 
 /// 短い契約の取引での行の形 ([`Rule::short_contract`])
@@ -926,6 +958,9 @@ pub struct ShortContractSpec {
     pub days: u32,
     /// 短い契約なら、やることをこの文にする
     pub action: String,
+    /// 行の始まりが、契約の始まりからこの日数までの行だけにする (初回の次の定期 MTG だけに添える。D240)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within_days: Option<u32>,
 }
 
 /// MTG が済んだかを記録で見る決まり ([`Rule::mtg_held`])
@@ -1405,6 +1440,12 @@ impl Rule {
                     ));
                 }
             }
+            Some(DateSource::LastMtg { start }) => {
+                props.push(start);
+                if self.stages.is_empty() {
+                    e.push(p("last_mtg にはステージを書いてください".into()));
+                }
+            }
             _ => {}
         }
         let mut owner_seen = false;
@@ -1460,6 +1501,7 @@ impl Rule {
                 "record: の記録を使う決まりは、取引で、ステージを書いてください".into(),
             ));
         }
+        props.extend((self.skipped.iter()).flat_map(|s| s.passed.iter().map(String::as_str)));
         for x in props {
             if !valid_property(x) {
                 e.push(p(format!(
@@ -1511,10 +1553,10 @@ impl Rule {
             let empty_action = l.action.as_ref().is_some_and(|a| a.trim().is_empty());
             if self.object != ObjectKind::Deal
                 || empty_action
-                || (l.action.is_none() && !l.only_pending)
+                || (l.action.is_none() && !l.only_pending && !l.hide)
             {
                 e.push(p(
-                    "live_listing は取引の決まりに、action (空でない文) か only_pending を書いてください"
+                    "live_listing は取引の決まりに、action (空でない文)・only_pending・hide のどれかを書いてください"
                         .into(),
                 ));
             }
@@ -1523,6 +1565,18 @@ impl Rule {
             e.push(p(
                 "mtg_held には、action (空でない文) か hide のどちらか一方を書いてください".into(),
             ));
+        }
+        if let Some(s) = &self.skipped {
+            let ok = !s.stage_ids.is_empty()
+                && !s.passed.is_empty()
+                && self.mtg_held.is_some()
+                && self.object == ObjectKind::Deal;
+            if !ok {
+                e.push(p(
+                    "skipped は取引の決まりに、stage_ids と passed を mtg_held と一緒に書いてください"
+                        .into(),
+                ));
+            }
         }
         if let Some(sc) = &self.short_contract {
             if sc.action.trim().is_empty()
@@ -1857,6 +1911,7 @@ impl ResolvedRule {
             out.insert(sc.property.clone());
             out.insert(sc.other.clone());
         }
+        out.extend(self.rule.skipped.iter().flat_map(|s| s.passed.clone()));
         match self.rule.mtg_held.as_ref().map(|m| &m.since) {
             Some(DateSource::Property { property }) => {
                 out.insert(property.clone());
@@ -1872,6 +1927,10 @@ impl ResolvedRule {
             }
             Some(DateSource::NextAction { next, idle, .. }) => {
                 out.extend(next.iter().chain(idle).cloned());
+                out.insert(CURRENT_STAGE_ENTERED.into());
+            }
+            Some(DateSource::LastMtg { start }) => {
+                out.insert(start.clone());
                 out.insert(CURRENT_STAGE_ENTERED.into());
             }
             _ => {}
@@ -1983,7 +2042,11 @@ impl ResolvedRule {
 
     /// 始まり・元の日を HubSpot の Search では絞れないか (今いるステージの取引を全部読む)
     pub fn reads_whole_stage(&self) -> bool {
-        self.record_dated() || matches!(self.rule.date, Some(DateSource::NextAction { .. }))
+        self.record_dated()
+            || matches!(
+                self.rule.date,
+                Some(DateSource::NextAction { .. } | DateSource::LastMtg { .. })
+            )
     }
 
     /// 始まり・元の日が HR_HR 側の記録か (HubSpot の Search では日付で絞れない)

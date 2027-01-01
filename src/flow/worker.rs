@@ -347,7 +347,7 @@ pub struct Snapshot {
     /// 担当者の一覧と、それを読んだ時刻 (まだ読めていなければ None)
     pub owners: Option<(DateTime<FixedOffset>, Owners)>,
     /// 別の決まりの行をまとめた行 (まとめた先の key → まとめた決まりの ID。`fold_into`)
-    pub folded: HashMap<String, Vec<FoldedRow>>,
+    pub(crate) folded: HashMap<String, Vec<FoldedRow>>,
     /// 行の key → 並べる取引 (ユニット長ごとの「同席するか決める」。開いたときに HubSpot を読まない)
     pub lists: HashMap<String, Vec<super::members::FlowMember>>,
     /// ログに出す、周回の中身 ([`super::cycle_log`])
@@ -1312,7 +1312,12 @@ impl FlowState {
                             carry_listing_states(&mut r.records, prev);
                         }
                         // MTG が済んだかを、MTG の記録で見る (D154。読めなければ今の形のまま)
-                        if rule.rule.mtg_held.is_some() {
+                        if rule.rule.mtg_held.is_some()
+                            || matches!(
+                                rule.rule.date,
+                                Some(super::rules::DateSource::LastMtg { .. })
+                            )
+                        {
                             if mtg_dates.is_none() {
                                 mtg_dates = Some(
                                     crate::handlers::job_copy_live::recorded_mtg_dates().await,
