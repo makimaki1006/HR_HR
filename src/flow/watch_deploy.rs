@@ -128,7 +128,7 @@ fn row(
         last_at: None,
         stopped_days: Some(days_since(since, now)),
         note: format!(
-            "{} より後に main に入った版が、本番に出ていません。Render のデプロイの記録を見てください",
+            "{} より後に main に入った版が、本番に出ていません。Render のデプロイの記録と、反映を止めるブランチ (deploy-hold) が残っていないかを見てください",
             md(since)
         ),
     })
