@@ -168,7 +168,7 @@ fn 一次対応の担当が決まるまではsvに1行だけ出す() {
 fn 継続mtgは行が出た後のmtgだけで結果を入れる行になり_済みで消える() {
     let mut run = Run::new();
     let held = |run: &Run, id: &str, day: &str| {
-        // 満了 2027-02-10 → 60 日前は 12/12 (土)
+        // 満了 2027-02-10 → 60 日前は 12/12 (土) なので期限は 12/11、行が出るのはその 5 営業日前の 12/4
         let mut r = staged(
             "70",
             NOU,
@@ -190,7 +190,7 @@ fn 継続mtgは行が出た後のmtgだけで結果を入れる行になり_済�
         r
     };
     // 行が出る前の MTG では変わらない
-    let t = run.one("J24", &[held(&run, "J24", "2026-12-11")]);
+    let t = run.one("J24", &[held(&run, "J24", "2026-12-03")]);
     assert_eq!(t.junction_label, "満了 60 日前の継続 MTG");
     assert!(!t.can_mark_done);
     assert_eq!(t.ends_on.as_deref(), Some("2027-02-10"));
@@ -201,7 +201,7 @@ fn 継続mtgは行が出た後のmtgだけで結果を入れる行になり_済�
     assert!(t.can_mark_done);
     assert!(t.key.ends_with(":held:2026-12-14"), "{}", t.key);
     // 済みにすると消え、同じ MTG を定期 MTG の行でも聞かない
-    run.done.insert(t.key.clone());
+    run.done.insert(t.key);
     run.none("J24", &[held(&run, "J24", "2026-12-14")]);
     run.none("J22", &[held(&run, "J22", "2026-12-14")]);
     // ステージを動かさないまま次の MTG を開いたら、もう一度出す
