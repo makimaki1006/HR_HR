@@ -18,10 +18,10 @@ use chrono::{Duration, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::rules::{known_role_key, role_key, split_role_key, FIRST_CONTACT, KNOWN_ROLES};
+use super::rules::{known_role_key, role_key, split_role_key, FIRST_CONTACT, HOLDER, KNOWN_ROLES};
 
-/// 候補の表に出す役割 (仕様の 3-2 の 7 つと、応募の一次対応の担当)。
-pub const TARGET_ROLES: [&str; 8] = [
+/// 候補の表に出す役割 (仕様の 3-2 の 7 つと、応募の一次対応の担当・預かり役)。
+pub const TARGET_ROLES: [&str; 9] = [
     "事業部長",
     "マネージャー",
     "SV",
@@ -30,6 +30,7 @@ pub const TARGET_ROLES: [&str; 8] = [
     "経理",
     "管理",
     FIRST_CONTACT,
+    HOLDER,
 ];
 
 /// 担当の変更履歴で「まとめて付け替えた」と数える項目。
@@ -1262,7 +1263,7 @@ pub fn mark_changes(prev: &[CandidateRow], next: &mut GuessOutput) {
     }
 }
 
-/// この人が、もう確かめてあるほかの役割 (D250)
+/// この人が、もう確かめてあるほかの役割 (D250)。預かり役は仕事が増えない印なので数えない (D287)
 pub fn other_confirmed_roles(
     row: &CandidateRow,
     confirmed: &BTreeMap<String, String>,
@@ -1270,7 +1271,7 @@ pub fn other_confirmed_roles(
     let mut out: Vec<String> = (confirmed.iter())
         .filter(|(_, e)| trim(e).eq_ignore_ascii_case(trim(&row.email)))
         .map(|(k, _)| split_role_key(k).0.to_string())
-        .filter(|r| *r != row.role)
+        .filter(|r| *r != row.role && r != HOLDER)
         .collect();
     out.sort_by_key(|r| role_order(r));
     out.dedup();
@@ -1768,7 +1769,8 @@ mod tests {
                 "業務管理部",
                 "経理",
                 "管理",
-                "一次対応の担当"
+                "一次対応の担当",
+                "預かり役"
             ]
         );
         let keiri = out

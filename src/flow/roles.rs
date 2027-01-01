@@ -36,8 +36,8 @@ use super::roles_guess::{
     HISTORY_CONSULTANT, HISTORY_OWNER, TARGET_ROLES,
 };
 use super::rules::{
-    known_role_key, role_key, role_label, split_role_key, FlowConfig, PipelineDef, Pipelines,
-    FIRST_CONTACT, KNOWN_ROLES,
+    is_many, known_role_key, role_key, role_label, split_role_key, FlowConfig, PipelineDef,
+    Pipelines, KNOWN_ROLES,
 };
 use super::worker::{ROLES_KEY, SETTINGS_KEY};
 use crate::audit::AuditDb;
@@ -307,10 +307,13 @@ pub fn apply_decision(
         return Err(DecideError::BadEmail);
     }
     let mut next = state.clone();
-    // 一次対応の担当は何人でも選べるので、鍵はその人のメール (D245)
-    let unit_of = |role: &str, unit: &str, email: &str| match role {
-        FIRST_CONTACT => email.trim().to_ascii_lowercase(),
-        _ => unit.trim().to_string(),
+    // 一次対応の担当・預かり役は何人でも選べるので、鍵はその人のメール (D245・D287)
+    let unit_of = |role: &str, unit: &str, email: &str| {
+        if is_many(role) {
+            email.trim().to_ascii_lowercase()
+        } else {
+            unit.trim().to_string()
+        }
     };
     let unit = unit_of(&role, &req.unit, &email);
     let unit = unit.as_str();
@@ -496,8 +499,8 @@ fn confirmed_views(state: &RolesState, rows: &[CandidateRow]) -> Vec<FlowRoleCon
                 role: role.to_string(),
                 email: email.clone(),
                 name: row.map(|r| r.name.clone()).unwrap_or_default(),
-                // 一次対応の担当の鍵はメールなので、ユニットとして出さない
-                unit: if role == FIRST_CONTACT {
+                // 何人でも選べる役割の鍵はメールなので、ユニットとして出さない
+                unit: if is_many(role) {
                     String::new()
                 } else if unit.is_empty() {
                     d.map(|d| d.unit.clone()).unwrap_or_default()

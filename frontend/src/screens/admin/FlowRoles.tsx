@@ -32,6 +32,9 @@ function rowKey(r: CandidateRow): string {
 const UNIT_LEAD = 'ユニット長';
 /** 何人でも選べる役割（応募の一次対応。D245） */
 const FIRST_CONTACT = '一次対応の担当';
+/** 配る前のリストを持つ人（D287）。何人でも選べる。数え方の印だけで、やることは出さない */
+const HOLDER = '預かり役';
+const MANY = [FIRST_CONTACT, HOLDER];
 
 function needsUnit(role: string, unit: string): boolean {
   return role === UNIT_LEAD && unit.trim() === '';
@@ -69,6 +72,13 @@ const SAVED: Record<string, string> = {
   unconfirm: '確かめを外しました。この人は割り当てに使われません。',
   dismiss: '候補から外しました。確かめた対応は変わっていません。',
   restore: '候補に戻しました。確かめるまで割り当てには使われません。',
+};
+
+/** 預かり役は割り当てに使わないので、文を分ける。件数に効くのは次の周回から */
+const SAVED_HOLDER: Record<string, string> = {
+  ...SAVED,
+  confirm: '保存しました。預かり役に入りました。件数は次の読み直し（15 分ほど）から変わります。',
+  unconfirm: '預かり役から外しました。件数は次の読み直し（15 分ほど）から変わります。',
 };
 
 /** 架空の見本 (画面を偽のデータで確かめるため。保存はしない) */
@@ -219,7 +229,7 @@ export const FIXTURE: FlowRolesResponse = {
     unit_leader_keywords: ['ユニット長'],
     dept_role_hints: {},
   },
-  known_roles: ['事業部長', 'マネージャー', 'SV', '業務管理部', '経理', '管理', 'ユニット長', '一次対応の担当'],
+  known_roles: ['事業部長', 'マネージャー', 'SV', '業務管理部', '経理', '管理', 'ユニット長', '一次対応の担当', '預かり役'],
 };
 
 interface ViewProps {
@@ -283,7 +293,7 @@ function EditForm({
           onChange={(e) => { setForm({ ...form, email: e.target.value }); }}
         />
       </label>
-      {form.role === FIRST_CONTACT ? null : (
+      {MANY.includes(form.role) ? null : (
         <label>
           <span>ユニット</span>
           <input type="text" value={form.unit} onChange={(e) => { setForm({ ...form, unit: e.target.value }); }} />
@@ -403,13 +413,19 @@ export function RolesView({
 }: ViewProps) {
   const active = data.rows.filter((r) => !r.dismissed);
   const dismissed = data.rows.filter((r) => r.dismissed);
-  // ユニット長はユニットごと、一次対応の担当は何人でも選べるので、1 人確かめた後も入れられるようにする
+  const holderChosen = data.confirmed.some((c) => c.role === HOLDER);
+  // ユニット長はユニットごと、一次対応の担当・預かり役は何人でも選べるので、1 人確かめた後も入れられるようにする
   const unfilled = [
-    ...data.unfilled_roles.filter((u) => u.role !== FIRST_CONTACT),
+    ...data.unfilled_roles.filter((u) => !MANY.includes(u.role)),
     ...[
       { role: UNIT_LEAD, reason: 'ユニットごとに 1 人です。候補に無いユニットの人は、ここから入れられます', confirmable: true },
       { role: FIRST_CONTACT, reason: '何人でも選べます。選んだ人に、応募の一次対応を同じ数ずつ分けて出します。1 人ずつ入れてください', confirmable: true },
-    ].filter((u) => u.role === FIRST_CONTACT || !data.unfilled_roles.some((x) => x.role === u.role)),
+      {
+        role: HOLDER,
+        reason: `配る前のリストを持つ人です。何人でも選べます。選んだ人の取引は「架電していない件数」に入れず、「取り込んだリストを配る」に出します（この役の分のやることは出ません）。1 人ずつ入れてください${holderChosen ? '' : '。まだ選ばれていないので、架電していない取引を多く持つ人を仮に預かりと見ています'}`,
+        confirmable: true,
+      },
+    ].filter((u) => MANY.includes(u.role) || !data.unfilled_roles.some((x) => x.role === u.role)),
   ];
   return (
     <>
@@ -873,7 +889,7 @@ function LivePanel() {
       if (r.ok) {
         setData(r.data);
         setEditing(null);
-        setMessage(SAVED[req.action] ?? '保存しました。');
+        setMessage((req.role === HOLDER ? SAVED_HOLDER : SAVED)[req.action] ?? '保存しました。');
         return;
       }
       const text = errorText(r.error, true);

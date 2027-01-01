@@ -116,11 +116,11 @@ describe('担当の対応表の候補', () => {
     expect(calls[0]?.url).toBe('/api/flow/roles/candidates');
   });
 
-  it('一次対応の担当は、1 人ずつ何人でも入れられる（ユニットは聞かない）', async () => {
+  it.each(['一次対応の担当', '預かり役'])('%sは、1 人ずつ何人でも入れられる（ユニットは聞かない）', async (role) => {
     const calls = stub(() => json(FIXTURE));
     render(<FlowRolesPanel />);
     const list = await screen.findByTestId('flow-roles-unfilled');
-    const item = within(list).getByText(/^一次対応の担当:/);
+    const item = within(list).getByText(new RegExp(`^${role}:`));
     expect(item.textContent).toContain('何人でも選べます');
     fireEvent.click(within(item).getByRole('button', { name: '人を入れる' }));
     const form = within(item).getByTestId('flow-roles-edit');

@@ -622,13 +622,14 @@ impl FlowState {
         p.read_at.is_some().then(|| p.list.clone())
     }
 
-    /// 配る前の預かりの人の見分け方 (J03 の決まり。無ければ既定)
-    pub(crate) async fn holding(&self, audit: Option<&AuditDb>) -> HoldingSpec {
-        Self::effective(&self.settings(audit).await)
-            .rules
-            .into_iter()
-            .find_map(|r| r.holding)
-            .unwrap_or_default()
+    /// 配る前の預かりの人の見分け方 (J03 の決まり。無ければ既定) と、役割 → メールの表
+    pub(crate) async fn holding(
+        &self,
+        audit: Option<&AuditDb>,
+    ) -> (HoldingSpec, BTreeMap<String, String>) {
+        let cfg = Self::effective(&self.settings(audit).await);
+        let spec = (cfg.rules.into_iter()).find_map(|r| r.holding);
+        (spec.unwrap_or_default(), cfg.roles)
     }
 
     /// プロセスに 1 つの状態 (`FLOW_ENABLED` は最初に読んだ値)
@@ -1148,6 +1149,9 @@ impl FlowState {
             }
         }
         let settings = self.settings(audit).await;
+        // 確かめた役割をまだ読めていない (形が違う・起動してから一度も設定を読めていない)
+        let roles_unread = settings.roles_unreadable
+            || (audit.is_some() && self.settings.lock().is_ok_and(|g| g.is_none()));
         if settings.unreadable {
             problems
                 .push("保存された決まりの表が読めないので、既定の決まりを使っています".to_string());
@@ -2712,6 +2716,7 @@ impl FlowState {
             .filter(|r| r.rule.aggregate == Some(Aggregate::Holding))
         {
             super::detect::apply_holding(rule, &mut tasks, &ctx);
+            problems.extend(super::detect::holders_note(rule, &ctx, roles_unread));
         }
         // 済みにした行には、ほかの決まりは譲らない
         let (hidden, mut tasks): (Vec<FlowTask>, Vec<FlowTask>) =

@@ -33,7 +33,7 @@ use super::drafts::{self, DraftCtx, FlowDraft};
 use super::external::{self, ExternalPromise, ExternalWho, PhoneRead, PromiseRead};
 use super::records::{self, Who};
 use super::rules::{
-    role_key, FlowConfig, PipelineDef, Pipelines, RecordSource, FIRST_CONTACT, UNIT_LEAD,
+    role_key, FlowConfig, PipelineDef, Pipelines, RecordSource, FIRST_CONTACT, HOLDER, UNIT_LEAD,
 };
 use super::tests::{at, config, pipelines};
 use super::worker::{FlowState, StoredSettings};
@@ -1145,6 +1145,8 @@ fn table() -> FlowConfig {
         .insert(role_key(UNIT_LEAD, "第1"), "lead@example.com".into());
     let first = "bpo1@example.com";
     (cfg.roles).insert(role_key(FIRST_CONTACT, first), first.into());
+    let holder = "holder@example.com";
+    (cfg.roles).insert(role_key(HOLDER, holder), holder.into());
     cfg.go_live_date = FlowConfig::default_rules().go_live_date;
     // 件数だけにしてある決まり (D203) も、始めたときに行が出るかを見る
     for r in &mut cfg.rules {
@@ -1184,7 +1186,7 @@ async fn list_to_call(
         ],
     );
     c.with(|w| {
-        w.totals.insert("901".into(), 1500);
+        w.totals.insert("901".into(), 150);
     });
     let hand_out = [("J03", "head", "2027-04-13")];
     c.step("取り込んだ", "2027-04-05T10:00", &hand_out).await;

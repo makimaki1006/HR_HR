@@ -9,8 +9,8 @@ use super::detect::{
     OwnerInfo, RuleOutput,
 };
 use super::rules::{
-    parse_confirmed_roles, resolve, FlowConfig, PipelineDef, Pipelines, ResolvedRule,
-    DEFAULT_RULES_JSON,
+    parse_confirmed_roles, resolve, Assignee, FlowConfig, PipelineDef, Pipelines, ResolvedRule,
+    DEFAULT_RULES_JSON, HOLDER,
 };
 use super::{AssigneeSource, FlowObjectType, FlowTask};
 
@@ -680,7 +680,7 @@ fn import(id: &str, created: &str, name: &str, owner: &str) -> FlowRecord {
 }
 
 #[test]
-fn j03_架電していない未済を1000件以上持つ人は預かりとして事業部長に出し_j04から外す() {
+fn j03_預かり役を選ぶまでは1000件以上持つ人を_選んだ後はその人だけを事業部長に出しj04から外す() {
     let mut run = Run::new();
     let weighted = |id: &str, owner: &str, n: u32| {
         let mut r = unworked(id, owner, "2026-12-07T01:00:00Z", "");
@@ -722,27 +722,56 @@ fn j03_架電していない未済を1000件以上持つ人は預かりとして
         .map(|t| t.key.as_str())
         .collect();
     assert_eq!(rest, ["J04:owner:102"]);
-    // 除外した人は件数によらず預かりにしない / 指定した人は件数が少なくても預かり
-    let spec = run
-        .rules
-        .iter_mut()
-        .find(|r| r.rule.id == "J03")
+    let note = |run: &Run, unread: bool| {
+        run.with_ctx(NOW, |ctx| {
+            super::detect::holders_note(run.rule("J03"), ctx, unread)
+        })
+    };
+    assert!(note(&run, false)
         .unwrap()
-        .rule
-        .holding
-        .as_mut()
-        .unwrap();
-    spec.exclude = vec!["bpo1@example.com".into()];
-    spec.include = vec!["102".into()];
+        .contains("預かり役が選ばれていません"));
+    assert!(note(&run, true).unwrap().contains("まだ読めていません"));
+    // 選んだ後 (D287): 件数によらずその人だけ。選ばれていない人が多くためていても、架電の件数に数える
+    let hold = |run: &mut Run, email: &str| {
+        (run.cfg.roles).insert(super::rules::role_key(HOLDER, email), email.into());
+    };
+    hold(&mut run, "nobody@example.com");
+    // 見つからない人だけなら、選ぶ前と同じ
     let mut tasks = j04(&run);
     run.holding(NOW, &mut tasks);
-    let held: Vec<&str> = tasks
+    assert!(tasks.iter().any(|t| t.key == "J03:holding:301"));
+    assert!(note(&run, false)
+        .unwrap()
+        .contains("担当者に見つかりません。それまでは"));
+    hold(&mut run, "FS2@example.com");
+    let mut tasks = j04(&run);
+    run.holding(NOW, &mut tasks);
+    let mut keys: Vec<(&str, Option<u32>)> =
+        (tasks.iter()).map(|t| (t.key.as_str(), t.count)).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [("J03:holding:102", Some(10)), ("J04:owner:301", Some(1200))]
+    );
+    // 受け取り手は今までどおり事業部長
+    let h = tasks.iter().find(|t| t.junction == "J03").unwrap();
+    assert_eq!(h.assignee_email.as_deref(), Some("head@example.com"));
+    assert!(note(&run, false).unwrap().contains("預かり役のうち 1 人"));
+}
+
+/// 預かり役は数え方の印だけで、やることの担当には書けない (D287)
+#[test]
+fn 預かり役はやることの担当にできない() {
+    let mut cfg = FlowConfig::default_rules();
+    (cfg.rules.iter_mut())
+        .find(|r| r.id == "J03")
+        .unwrap()
+        .assignee = vec![Assignee::Role(HOLDER.into())];
+    assert!(cfg
+        .validate()
+        .unwrap_err()
         .iter()
-        .filter(|t| t.junction == "J03")
-        .map(|t| t.key.as_str())
-        .collect();
-    assert_eq!(held, ["J03:holding:102"]);
-    assert!(tasks.iter().any(|t| t.key == "J04:owner:301"));
+        .any(|e| e.contains(HOLDER)));
 }
 
 #[test]
