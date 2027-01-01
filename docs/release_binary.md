@@ -2,6 +2,23 @@
 
 2027-01-01 から。アプリの本体 (lib) をコンパイルする rustc 1 本の使うメモリが、Render のビルドの機械の上限 (8GB) を超え、本番に出せなくなったため。
 
+## 設定では収まらなかったこと (2027-01-01 の実測)
+
+GitHub Actions (16GB・x86) の `rust:1.98-slim-bookworm` で、lib を `-j 1` で作ったときの rustc の最大メモリ。
+
+| 設定 | 最大 (GiB) |
+|---|---:|
+| 今のまま (codegen-units 16・thin LTO・opt-level 3) | 9.13 |
+| codegen-units 64 / 256 | 9.01 / 9.02 |
+| LTO なし (off) | 9.09 |
+| opt-level 2 | 9.11 |
+| 警告を出さない | 9.11 |
+| LTO なし + codegen-units 256 (opt-level 3 / 2) | 8.98 / 8.97 |
+| rustc の割り当ての設定 (空きをすぐ返す) | 8.76 |
+| opt-level 1 + LTO なし + codegen-units 256 + 割り当ての設定 | 8.28 |
+
+LLVM に入る前 (型の検査・借用の検査・作る関数の洗い出し) で、もう約 8.75 GiB に達する。下げるには lib のクレートを分けるしかない。機械 (16GB) の余裕が減ってきたら、それが次の手になる。
+
 ## 流れ
 
 1. main に入ると、`.github/workflows/release-binary.yml` (Release binary) が `rust:1.98-slim-bookworm` の中で `rust_dashboard` と `consulting_sync` を作る。最適化の設定は `Cargo.toml` の `[profile.release]` のまま。
