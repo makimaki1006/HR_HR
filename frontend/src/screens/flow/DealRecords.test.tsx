@@ -63,6 +63,16 @@ it('行が無くても案件の記録を開き、見ていた値を添えて直�
   expect(puts[1]?.[1]).toEqual({ value: '2026-12-16', sub_id: '88', base: '' });
 });
 
+it('記録を直した後に返ってきた注意を、入れた欄の中に出す', async () => {
+  vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) =>
+    Promise.resolve(init?.method === 'PUT' ? json({ ok: true, notice: 'この契約の分か確かめてください' }) : json(body))));
+  render(<DealRecords dealId="9001" />);
+  fireEvent.change(await screen.findByLabelText('初回 MTG の日時'), { target: { value: '2026-12-25T10:30' } });
+  fireEvent.click(screen.getByRole('button', { name: '初回 MTG の日時を保存する' }));
+  const caution = await screen.findByText('▲ この契約の分か確かめてください');
+  expect(caution.closest('section')?.getAttribute('aria-label')).toBe('初回 MTG の日時の記録');
+});
+
 it('担当でない人には、断られた理由だけを出す', async () => {
   vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(json({ code: 'owner_only', message: '担当の人だけが使えます' }, 403))));
   render(<DealRecords dealId="9001" />);

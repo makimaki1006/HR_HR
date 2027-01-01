@@ -207,6 +207,14 @@ struct Inner {
     raw_flights: Flights<Result<RawReply, HubSpotError>>,
 }
 
+/// 関連先の ID の 1 ページ目 ([`HubSpotClient::batch_association_id_pages`])
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssociationPage {
+    pub ids: Vec<String>,
+    /// 続きがある (読んでいない)
+    pub more: bool,
+}
+
 /// Debug にトークンを出さない。複製は軽い (中身は共有し、優先度だけ違う)。
 #[derive(Clone)]
 pub struct HubSpotClient {
@@ -1320,6 +1328,56 @@ impl HubSpotClient {
         ids: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<String>>, HubSpotError> {
         self.association_ids(from, to, ids, true).await
+    }
+
+    /// 関連先の ID を 1 ページ目 (1 件につき 500 件) だけ読む。続きがあれば `more`。関連の無い ID は空で返す。
+    /// 失敗した・返らなかった ID は応答に入れない (呼び出し側が「読めなかった」とみなす)
+    pub async fn batch_association_id_pages(
+        &self,
+        from: &str,
+        to: &str,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, AssociationPage>, HubSpotError> {
+        check_object(from)?;
+        check_object(to)?;
+        for id in ids {
+            check_id(id)?;
+        }
+        let path = format!("/crm/v4/associations/{from}/{to}/batch/read");
+        let mut out: std::collections::HashMap<String, AssociationPage> =
+            std::collections::HashMap::new();
+        for chunk in ids.chunks(500) {
+            let body = json!({
+                "inputs": chunk.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
+            });
+            let v = self.send(Method::POST, &path, &[], Some(&body)).await?;
+            let none = v
+                .get("errors")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|e| {
+                    e.get("subCategory").and_then(Value::as_str)
+                        == Some("crm.associations.NO_ASSOCIATIONS_FOUND")
+                })
+                .filter_map(|e| e.pointer("/context/fromObjectId")?.as_array())
+                .flatten()
+                .filter_map(id_string);
+            for id in none {
+                out.entry(id).or_default();
+            }
+            for r in batch_results(&v, "batch association id pages")? {
+                let Some(from_id) = r.pointer("/from/id").and_then(id_string) else {
+                    continue;
+                };
+                let page = out.entry(from_id).or_default();
+                let tos = r.get("to").and_then(Value::as_array).into_iter().flatten();
+                page.ids
+                    .extend(tos.filter_map(|t| t.get("toObjectId").and_then(id_string)));
+                page.more |= r.pointer("/paging/next/after").is_some();
+            }
+        }
+        Ok(out)
     }
 
     /// `batch_association_ids_strict` に加えて、聞いた ID が全部 (関連あり・関連なしのどちらかで) 返ったかを確かめ、

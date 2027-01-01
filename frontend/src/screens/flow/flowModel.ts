@@ -1,7 +1,7 @@
 // やることの画面の見せ方（純粋関数）。API の応答を、工程の順・期限の順に並べる。
 //
-// 工程の順は「つなぎ目の番号」（J01〜J25 と J15b）から決める。番号ごとにどの工程へ入れるかは
-// 1-1 の決まりの表と同じ番号で割り当てた。表に無い番号（J26・J27 など）や、こちらが知らない
+// 工程の順は「つなぎ目の番号」（J01〜J26 と、その枝）から決める。番号ごとにどの工程へ入れるかは
+// 1-1 の決まりの表と同じ番号で割り当てた。表に無い番号（J27 など）や、こちらが知らない
 // 番号は最後の「そのほか」に出す。行は落とさない。期限切れと今日の分は、工程によらず一番上にまとめる。
 import { withBack } from "../../shared/backToFlow";
 import type { FlowTask } from "../../generated/FlowTask";
@@ -20,6 +20,7 @@ export type StageId =
   | "applicant"
   | "operation"
   | "renewal"
+  | "cancel"
   | "recontract"
   | "other";
 
@@ -36,6 +37,7 @@ export const STAGES: readonly { id: StageId; label: string }[] = [
   { id: "applicant", label: "応募" },
   { id: "operation", label: "運用" },
   { id: "renewal", label: "継続" },
+  { id: "cancel", label: "キャンセル" },
   { id: "recontract", label: "再契約" },
   { id: "other", label: "そのほか" },
 ];
@@ -43,7 +45,7 @@ export const STAGES: readonly { id: StageId; label: string }[] = [
 const OTHER: StageId = "other";
 
 /**
- * つなぎ目の番号 → 工程。J01〜J25 と J15b だけを書いている（1-1 の決まりの表が使う番号）。
+ * つなぎ目の番号 → 工程。J01〜J26 と、その枝を書いている（1-1 の決まりの表が使う番号）。
  * ここに無い番号は「そのほか」に出す（落とさない）。1-1 の表に番号が足えたら、ここに 1 行足す。
  */
 const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
@@ -131,6 +133,13 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J24b: "renewal", // 満了の 10 営業日前 → 続けるか終わるかを決める
   J24c: "renewal", // 継続済 → 次の契約の取引を作る
   J24d: "renewal", // 継続済で次の契約が無いまま 91 日 → 件数を業務管理部が見る
+  J26: "cancel", // キャンセルの相談が入った → CS マネージャーが承認するか決める
+  J26b: "cancel", // 返金のある相談 → 事業部長が承認するか決める
+  J26c: "cancel", // 承認された → 解除合意書を送る
+  J26d: "cancel", // 合意書を送って 5 営業日 → 返事を確かめる
+  J26e: "cancel", // 合意書が返った → 計上にキャンセルの取引を作る
+  J26f: "cancel", // キャンセルを計上した → 返金する
+  J26g: "cancel", // キャンセルを計上した → 納品管理を閉じる
   J25: "recontract", // 解約 → 3 か月 → 再契約の先の一覧を見て、かける人を決める
 };
 

@@ -11,6 +11,7 @@ import { safeHref } from "./draftParts";
 import { formatCount } from "./flowModel";
 import { dealRecordsUrl, parseDealId } from "./dealRecordsUrl";
 import CancelApproval from "./drafts/CancelApproval";
+import { BookingForm, cancelValueText, DecisionForm, ReasonForm, RefundedForm, RequestForm, type ReasonKind } from "./drafts/cancelForms";
 import "./drafts.css";
 
 function errorText(error: ApiError, fallback: string): string {
@@ -26,6 +27,8 @@ function valueText(kind: FlowRecordKind | undefined, value: string): string {
   if (value === "") return "（なし）";
   if (kind?.input === "payment") return value === "paid" ? "確かめた" : "まだ入っていない";
   if (kind?.input === "date_time") return value.replace("T", " ");
+  const cancel = cancelValueText(kind?.input ?? "", value);
+  if (cancel !== null) return cancel;
   if (kind?.input === "approval") {
     try {
       const v = JSON.parse(value) as Record<string, unknown>;
@@ -99,17 +102,30 @@ function KindSection({
   kind,
   data,
   busy,
+  caution,
   save,
 }: {
   kind: FlowRecordKind;
   data: FlowDealRecords;
   busy: boolean;
+  /** この欄に入れた値への注意。無ければ空 */
+  caution: string;
   save: Save;
 }) {
   const records = data.records.filter((r) => r.kind === kind.kind);
   const history = data.history.filter((c) => c.kind === kind.kind);
   // 入金の印は計上の取引だけ。無い案件には欄を出さない
   if (kind.input === "payment" && records.length + history.length === 0) return null;
+  // キャンセルの相談の無い案件に、その先の欄を並べない
+  if (
+    kind.kind.startsWith("cancel_") &&
+    kind.kind !== "cancel_request" &&
+    kind.kind !== "cancel_approval" &&
+    records.length + history.length === 0 &&
+    !data.records.some((r) => r.kind === "cancel_request")
+  ) {
+    return null;
+  }
   const listing = (id: string) => data.listing_names[id] ?? `求人 ${id}`;
   // 取り消した求人も、入れ直せるように残す
   const subs = kind.per_listing
@@ -148,6 +164,16 @@ function KindSection({
                 settle={() => Promise.resolve()}
                 saveRecord={save}
               />
+            ) : kind.input === "cancel_request" ? (
+              <RequestForm key={now?.at ?? ""} records={data.records} busy={busy} save={save} />
+            ) : kind.input === "cancel_decision" ? (
+              <DecisionForm key={now?.at ?? ""} records={data.records} busy={busy} save={save} kind={kind.kind} />
+            ) : kind.input === "reason" ? (
+              <ReasonForm key={now?.at ?? ""} records={data.records} busy={busy} save={save} kind={kind.kind as ReasonKind} />
+            ) : kind.input === "cancel_booking" ? (
+              <BookingForm key={now?.at ?? ""} records={data.records} busy={busy} save={save} />
+            ) : kind.input === "cancel_refunded" ? (
+              <RefundedForm key={now?.at ?? ""} records={data.records} busy={busy} save={save} />
             ) : (
               <DateField
                 // 保存した後・読み直した後は、今の値から始める
@@ -163,6 +189,11 @@ function KindSection({
           </div>
         );
       })}
+      {caution !== "" && (
+        <p className="flow-warnings" role="alert">
+          ▲ {caution}
+        </p>
+      )}
       {kind.kind === "first_mtg_at" && (
         <p>日時を変えると、記録済みの予定日も同じ日に直します。顧客への案内と会議は変わりません。</p>
       )}
@@ -266,6 +297,8 @@ function Deal({ dealId }: { dealId: string }) {
   const [data, setData] = useState<FlowDealRecords | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  // 入れた値への注意は、画面の上でなく、入れた欄のそばに出す
+  const [caution, setCaution] = useState({ kind: "", text: "" });
   const [busy, setBusy] = useState(false);
   const base = `/api/flow/records/${encodeURIComponent(dealId)}`;
 
@@ -296,7 +329,8 @@ function Deal({ dealId }: { dealId: string }) {
   const save: Save = async (kind, value, subId = "") => {
     setBusy(true);
     setNotice("");
-    const res = await apiPut<unknown>(`${base}/${encodeURIComponent(kind)}`, {
+    setCaution({ kind: "", text: "" });
+    const res = await apiPut<{ notice?: string | null }>(`${base}/${encodeURIComponent(kind)}`, {
       value,
       sub_id: subId,
       // 見ていた値。ほかの人が先に変えていたら、書かずに知らせる
@@ -309,6 +343,7 @@ function Deal({ dealId }: { dealId: string }) {
           : "記録を直しました。"
         : errorText(res.error, "記録を残せたか確かめられませんでした。下の値を確かめてください。"),
     );
+    if (res.ok) setCaution({ kind, text: res.data.notice ?? "" });
     apply(await fetchRecords());
     setBusy(false);
     return res.ok;
@@ -333,7 +368,14 @@ function Deal({ dealId }: { dealId: string }) {
             </ul>
           )}
           {data.kinds.map((kind) => (
-            <KindSection key={kind.kind} kind={kind} data={data} busy={busy} save={save} />
+            <KindSection
+              key={kind.kind}
+              kind={kind}
+              data={data}
+              busy={busy}
+              caution={caution.kind === kind.kind ? caution.text : ""}
+              save={save}
+            />
           ))}
           <Meetings data={data} />
         </>

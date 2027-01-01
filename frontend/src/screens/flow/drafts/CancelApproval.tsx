@@ -46,7 +46,8 @@ export default function CancelApproval({
           settle={settle}
         />
       ))}
-      {response.viewer_is_owner && (
+      {/* 「キャンセルの相談」で入った承認を写したもの（sub_id "from_request"）は、ここで入れ直させない */}
+      {response.viewer_is_owner && current?.sub_id !== "from_request" && (
         <section className="flow-draft" aria-label="承認を記録する">
           <h4>{current === undefined ? "承認を記録する" : "承認の記録を入れ直す"}</h4>
           {current !== undefined && (

@@ -115,6 +115,7 @@ pub mod first_check;
 
 // 6-2 キャンセルの承認の記録
 pub mod cancel_approval;
+pub mod cancel_flow;
 
 // 4-3 会計ソフトのファイル
 pub mod accounting_file;
@@ -203,6 +204,7 @@ static ALL: &[&dyn Drafter] = &[
     &first_check::DRAFTER,
     // 6-2 キャンセルの承認の記録
     &cancel_approval::DRAFTER,
+    &cancel_flow::DRAFTER,
     // 4-3 会計ソフトのファイル
     &accounting_file::DRAFTER,
     // 4-4 請求書・入金・未入金

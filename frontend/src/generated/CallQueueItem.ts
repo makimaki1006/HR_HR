@@ -38,8 +38,4 @@ winback?: CallQueueWinback,
 /**
  * 「再架電日が来た」の並びのときだけ付く (`recall_queue.rs`)
  */
-recall?: CallQueueRecall, 
-/**
- * 会社でも確かめるステージの行に添える文 (D278)。無ければ省く
- */
-company_notices?: Array<string>, };
+recall?: CallQueueRecall, };

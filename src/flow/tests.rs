@@ -422,7 +422,7 @@ fn 既定の表の済みと範囲() {
 }
 
 #[test]
-fn 既定の決まりの表は形の検査を通り80行ある() {
+fn 既定の決まりの表は形の検査を通り87行ある() {
     let cfg = FlowConfig::default_rules();
     cfg.validate().unwrap();
     let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
@@ -436,7 +436,7 @@ fn 既定の決まりの表は形の検査を通り80行ある() {
             "J15b", "J15c", "J15d", "J15e", "J16", "J16b", "J16c", "J16d", "J16e", "J16f", "J17",
             "J17b", "J18", "J19", "J19b", "J19d", "J19e", "J19f", "J19c", "J20b", "J20", "J20d",
             "J20e", "J20f", "J21", "J21b", "J22", "J22b", "J22c", "J22d", "J23", "J24", "J24b",
-            "J24c", "J24d", "J25"
+            "J24c", "J24d", "J25", "J26", "J26b", "J26c", "J26d", "J26e", "J26f", "J26g"
         ]
     );
     // 役割は空 (誰が SV かを推測で埋めない)、fallback も空 (社員のアドレスを公開リポジトリに書かない)
@@ -467,7 +467,7 @@ fn 前に保存された表に架電禁止のステージが無ければ既定�
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 86);
+    assert_eq!(rules.len(), 93);
     assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
@@ -485,7 +485,7 @@ fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに�
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 84);
+    assert_eq!(rules.len(), 91);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
     // 番号 (J16) は出さず、やることの名前で書く
@@ -1044,11 +1044,7 @@ fn j04の数えるステージは全部_架電一覧に出る() {
         url.contains("681393283") && url.contains("&stage=4766234337"),
         "{url}"
     );
-    // 会社で外す分は数えたままなので、そう書く (D278)
-    assert!(rule
-        .rule
-        .action
-        .contains("同じ会社の別の取引にその印がある取引は、架電一覧には出ません"));
+    assert!(!rule.rule.action.contains("エージェント"));
 }
 
 fn bpo_apo(id: &str, owner: &str, getter: &str) -> FlowRecord {
@@ -2757,6 +2753,7 @@ fn other_deal(
         created_ms,
         contract_start: NaiveDate::parse_from_str(start, "%Y-%m-%d").ok(),
         contract_end: None,
+        ..Default::default()
     }
 }
 
@@ -2930,6 +2927,11 @@ fn j17からj19はキャンセルになった契約を出さない() {
                 vec![booked.clone(), cancel.clone()],
             )],
         );
+        // 「閉じない」と入れた契約には、続きの計上が無くても出す
+        let mut kept = deal(consultant, my_start, vec![booked.clone(), cancel.clone()]);
+        kept.props
+            .insert(super::detect::CONTRACT_KEPT.into(), "yes".into());
+        run.one(id, &[kept]);
         // キャンセルして計上し直した契約は続いている
         let mut again = booked.clone();
         again.created_ms = 3;

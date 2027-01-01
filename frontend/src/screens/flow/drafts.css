@@ -32,3 +32,16 @@
 .flow-ok-list { margin: 0; padding: 0; list-style: none; }
 .flow-ok-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 6px 0; overflow-wrap: anywhere; }
 .flow-ok-list li > span { flex: 1 1 200px; min-width: 0; }
+/* キャンセルの相談・承認の欄（案件の画面でも同じ部品を使う） */
+.flow-cancel-form { display: grid; gap: 10px; max-width: 480px; }
+.flow-cancel-form > p { margin: 0; overflow-wrap: anywhere; }
+.flow-cancel-form > label { display: grid; gap: 4px; }
+.flow-cancel-form textarea, .flow-cancel-form input[type="text"], .flow-cancel-form input[type="date"] { box-sizing: border-box; width: 100%; padding: 6px 8px; border: 1px solid #8a99a6; border-radius: 4px; font: inherit; font-weight: 400; }
+.flow-cancel-form fieldset { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin: 0; padding: 6px 10px; border: 1px solid #8a99a6; border-radius: 4px; }
+.flow-cancel-form fieldset label { display: inline-flex; flex-direction: row; align-items: center; }
+.flow-cancel-form fieldset input[type="radio"] { width: auto; margin: 0 6px 0 0; }
+.flow-cancel-form fieldset input[type="text"] { width: 140px; margin-left: 6px; }
+.jc-cancel { margin: 8px 0; padding: 8px 12px; border: 1px solid var(--jc-border, #d5dee5); border-radius: 6px; font-size: 13px; }
+.jc-cancel > summary { cursor: pointer; font-weight: 600; }
+.flow-cancel-day { display: flex; flex-wrap: wrap; align-items: end; gap: 6px 10px; margin: 0 0 10px; }
+.flow-cancel-day input[type="date"] { width: 180px; }

@@ -2978,7 +2978,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 80);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 87);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(
@@ -3762,6 +3762,95 @@ async fn 古い応募は件数の1行で残す() {
         .any(|(_, _, b)| b.contains("\"limit\":1}") && b.contains(&end)));
 }
 
+/// 朝の数え直しが時間の上限で切れたら、前に数えた件数のまま行が出ている人数を知らせる。数え終われば消える
+#[tokio::test]
+async fn 数え直しが上限で切れたら前に数えた件数だと知らせる() {
+    let deal = json!({"id": "70", "properties": {
+        "dealname": "架空取引70", "pipeline": "753186575", "dealstage": "1095387442",
+        "hubspot_owner_id": "101", "hubspot_owner_assigneddate": "2026-12-01T01:00:00Z"
+    }});
+    let (client, _) = start_fake(Fake {
+        results: vec![("\"101\"".into(), deal)],
+        totals: vec![("\"101\"".into(), 234)],
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    let note = |r: &super::FlowTasksResponse| -> Vec<String> {
+        (r.problems.iter())
+            .filter(|p| p.contains("前に数えた件数のままです"))
+            .cloned()
+            .collect()
+    };
+    let cycle = |t: &'static str| {
+        let (flow, client) = (flow.clone(), client.clone());
+        async move {
+            flow.run_cycle(&client, None, at(t), "1234").await;
+            flow.response(at(t), |_| true)
+        }
+    };
+    cycle(NOW).await;
+    flow.count_owners(&client, at(NOW)).await;
+    // 次の日の朝。数え直す前は、いつもの順番待ちなので知らせない
+    let morning = "2026-12-17T07:05:00+09:00";
+    assert!(note(&cycle(morning).await).is_empty());
+    let s = flow
+        .count_owners_within(&client, at(morning), Duration::ZERO)
+        .await;
+    assert_eq!(s.searches, 1); // 再架電日のまとめ読みだけ
+    let r = cycle("2026-12-17T07:20:00+09:00").await;
+    let told = note(&r);
+    assert!(
+        told.iter().any(|p| p.contains("配ったリストに架電する")
+            && p.contains("担当者 1 人分は、前に数えた件数のままです")),
+        "{:?}",
+        r.problems
+    );
+    assert!(r
+        .tasks
+        .iter()
+        .any(|t| t.key == "J04:owner:101" && t.count == Some(234)));
+    // 続きを数え終われば消える
+    flow.count_owners(&client, at("2026-12-17T07:20:00+09:00"))
+        .await;
+    assert!(note(&cycle("2026-12-17T07:35:00+09:00").await).is_empty());
+}
+
+/// 前に数えた人とまだ数えていない人が混ざったら、2 つの文に分ける
+#[tokio::test]
+async fn 数え残しは前に数えた人とまだの人を分けて知らせる() {
+    let deal = json!({"id": "70", "properties": {
+        "dealname": "架空取引70", "pipeline": "753186575", "dealstage": "1095387442",
+        "hubspot_owner_id": "101", "hubspot_owner_assigneddate": "2026-12-01T01:00:00Z"
+    }});
+    let (client, _) = start_fake(Fake {
+        results: vec![("\"101\"".into(), deal)],
+        totals: vec![("\"101\"".into(), 234)],
+        // 2 人目で読めなくなる
+        fail: Some("\"201\"".into()),
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    flow.count_owners(&client, at(NOW)).await;
+    let morning = at("2026-12-17T07:05:00+09:00");
+    flow.run_cycle(&client, None, morning, "1234").await;
+    flow.count_owners_within(&client, morning, Duration::ZERO)
+        .await;
+    let later = at("2026-12-17T07:20:00+09:00");
+    flow.run_cycle(&client, None, later, "1234").await;
+    let r = flow.response(later, |_| true);
+    for want in [
+        "担当者 1 人分は、前に数えた件数のままです",
+        "2 人のうち 1 人はまだ数えていません",
+    ] {
+        let found =
+            (r.problems.iter()).any(|p| p.contains("配ったリストに架電する") && p.contains(want));
+        assert!(found, "{want}: {:?}", r.problems);
+    }
+}
+
 /// D273: 最後の動きが半年より前の分は件数に入れず、外した件数を行に書く。開いた一覧も同じ条件で読む
 #[tokio::test]
 async fn 半年より前の不通は数えず_一覧も同じ条件で読む() {
@@ -4243,4 +4332,235 @@ async fn 定期mtgは周回で渡されたmtgの記録から数え_読めない�
     flow.set_mtg_dates(None);
     flow.run_cycle(&client, None, t2, "1234").await;
     assert_eq!(shown(t2), 0);
+}
+
+/// PR #889 の続き: 「閉じない」と入れたか、続きの契約が計上にある契約だけ、計上のキャンセルで隠れていたふだんの行が戻る
+#[tokio::test(flavor = "multi_thread")]
+async fn 閉じないと入れれば続きの計上が無くてもふだんの行が戻る() {
+    let now = at("2027-01-20T10:00:00+09:00");
+    let contract = json!({
+        "dealname": "架空取引", "pipeline": "21596025", "dealstage": "52016153",
+        "contract_start_date": "2026-12-20", "contract_expiration_date": "2027-06-19",
+        "hs_v2_date_entered_current_stage": "2026-12-18T01:00:00Z"
+    });
+    let booked = json!({
+        "dealname": "架空取引 キャンセル", "pipeline": "22417753", "dealstage": "53282380",
+        "createdate": "2027-01-12T01:00:00Z", "contract_start_date": "2026-12-20",
+        "hs_v2_date_entered_current_stage": "2027-01-12T01:00:00Z"
+    });
+    // 92 は、開始日の違う「継続契約」が計上にある
+    let next = json!({
+        "dealname": "架空取引 続き", "pipeline": "22417753", "dealstage": "53282375",
+        "createdate": "2027-01-15T01:00:00Z", "contract_start_date": "2027-03-01",
+        "contract_type": "継続契約"
+    });
+    // 90 と 91 は別の会社の、同じ形の契約。「閉じない」と入れるのは 90 だけ
+    let all = [
+        ("92", &contract),
+        ("53", &booked),
+        ("60", &next),
+        ("90", &contract),
+        ("91", &contract),
+        ("51", &booked),
+        ("52", &booked),
+    ];
+    let (client, _st) = start_fake(Fake {
+        results: (all.iter())
+            .map(|(id, p)| {
+                let stage = p["dealstage"].as_str().unwrap().to_string();
+                (stage, json!({"id": id, "properties": p}))
+            })
+            .collect(),
+        links: vec![
+            link("deals", "companies", "90", &[700]),
+            link("deals", "companies", "51", &[700]),
+            link("deals", "companies", "91", &[800]),
+            link("deals", "companies", "52", &[800]),
+            link("deals", "companies", "92", &[900]),
+            link("deals", "companies", "53", &[900]),
+            link("companies", "deals", "900", &[92, 53, 60]),
+            link("companies", "deals", "700", &[90, 51]),
+            link("companies", "deals", "800", &[91, 52]),
+        ],
+        objects: (all.iter())
+            .map(|(id, p)| (("deals".into(), id.to_string()), (*p).clone()))
+            .collect(),
+        ..Default::default()
+    })
+    .await;
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = r.id.starts_with("J26") || r.id == "J17";
+    }
+    let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let put = |kind: &str, value: String, at: &str| {
+        conn.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO flow_records (deal_id, kind, sub_id, value, by_email, at) VALUES ('90', ?1, '', ?2, 'cs@example.com', ?3)",
+                [kind, &value, at],
+            )
+            .unwrap();
+    };
+    let rows = || {
+        let (cfg, client, audit) = (cfg.clone(), client.clone(), audit.clone());
+        async move {
+            let flow = Arc::new(FlowState::new(true));
+            flow.set_settings(StoredSettings {
+                config: Some(cfg),
+                ..Default::default()
+            })
+            .await;
+            flow.run_cycle(&client, Some(&audit), now, "1234").await;
+            let mut v: Vec<String> = (flow.response(now, |_| true).tasks.iter())
+                .map(|t| format!("{} {}", t.junction, t.object_id))
+                .collect();
+            v.sort();
+            v
+        }
+    };
+    let q = json!({"reason": "架空の理由", "refund": false, "amount": null, "asked_on": "2027-01-05", "wish": ""});
+    put("cancel_request", q.to_string(), "2027-01-05T01:00:00Z");
+    let a = json!({"decision": "approve", "note": "", "asked_on": "2027-01-05", "refund": false, "amount": null});
+    put("cancel_ok_manager", a.to_string(), "2027-01-06T01:00:00Z");
+    put(
+        "cancel_doc_skipped",
+        "架空の理由".into(),
+        "2027-01-07T01:00:00Z",
+    );
+    assert_eq!(rows().await, ["J26g 90"]);
+    put("cancel_kept", "架空の続き".into(), "2027-01-18T01:00:00Z");
+    assert_eq!(rows().await, ["J17 90"]);
+    // 92 も同じ相談をする。続きの計上があるので、「閉じない」を入れなくても戻る
+    conn.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO flow_records (deal_id, kind, sub_id, value, by_email, at) SELECT '92', kind, sub_id, value, by_email, at FROM flow_records WHERE kind <> 'cancel_kept'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(rows().await, ["J17 90", "J17 92"]);
+}
+
+/// D286: 相談が入ると承認の行が出て、担当決めの行が止まる。役割がまだ無くても代わりの宛先に出る。
+/// Search の回数は変わらない。相談で承認したキャンセルの計上は、J15b で聞かれない
+#[tokio::test(flavor = "multi_thread")]
+async fn キャンセルの相談で行が入れ替わり_役割が無くても代わりの宛先に出る() {
+    let now = at("2027-01-20T10:00:00+09:00");
+    let booked = |id: &str| {
+        json!({"id": id, "properties": {
+            "dealname": format!("架空取引{id} キャンセル"), "pipeline": "22417753", "dealstage": "53282380",
+            "createdate": "2027-01-12T01:00:00Z", "contract_start_date": "2027-02-20",
+            "hs_v2_date_entered_current_stage": "2027-01-12T01:00:00Z"
+        }})
+    };
+    let contract = json!({
+        "dealname": "架空取引90", "pipeline": "21596025", "dealstage": "52016153",
+        "contract_start_date": "2026-12-20", "contract_expiration_date": "2027-06-19",
+        "hs_v2_date_entered_current_stage": "2026-12-18T01:00:00Z"
+    });
+    let (client, st) = start_fake(Fake {
+        results: vec![
+            (
+                "52016153".into(),
+                json!({"id": "90", "properties": contract}),
+            ),
+            ("53282380".into(), booked("51")),
+            ("53282380".into(), booked("52")),
+        ],
+        links: vec![
+            link("deals", "companies", "90", &[700]),
+            link("deals", "companies", "51", &[700]),
+            link("deals", "companies", "52", &[800]),
+            link("companies", "deals", "700", &[90, 51]),
+            link("companies", "deals", "800", &[52]),
+        ],
+        objects: vec![
+            (("deals".into(), "90".into()), contract.clone()),
+            (
+                ("deals".into(), "51".into()),
+                booked("51")["properties"].clone(),
+            ),
+            (
+                ("deals".into(), "52".into()),
+                booked("52")["properties"].clone(),
+            ),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let mut cfg = config();
+    cfg.roles.values_mut().for_each(String::clear);
+    cfg.fallback_email = "desk@example.com".into();
+    for r in &mut cfg.rules {
+        r.enabled = r.id.starts_with("J26") || matches!(r.id.as_str(), "J17" | "J15b");
+    }
+    let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let put = |kind: &str, value: String, at: &str| {
+        conn.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO flow_records (deal_id, kind, sub_id, value, by_email, at) VALUES ('90', ?1, '', ?2, 'cs@example.com', ?3)",
+                [kind, &value, at],
+            )
+            .unwrap();
+    };
+    let cycle = |cfg: FlowConfig| {
+        let (client, audit) = (client.clone(), audit.clone());
+        async move {
+            let flow = Arc::new(FlowState::new(true));
+            flow.set_settings(StoredSettings {
+                config: Some(cfg),
+                ..Default::default()
+            })
+            .await;
+            flow.run_cycle(&client, Some(&audit), now, "1234").await;
+            flow
+        }
+    };
+    let rows = |flow: &FlowState| -> Vec<String> {
+        let mut v: Vec<String> = (flow.response(now, |_| true).tasks.iter())
+            .map(|t| {
+                let who = t.assignee_email.clone().unwrap_or_default();
+                format!(
+                    "{} {} {who} {}",
+                    t.junction, t.object_id, t.assignee_missing
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let desk = |s: &str| format!("{s} desk@example.com true");
+    let flow = cycle(cfg.clone()).await;
+    assert_eq!(
+        rows(&flow),
+        [desk("J15b 51"), desk("J15b 52"), desk("J17 90")]
+    );
+    let before = searches(&st);
+
+    let q = json!({"reason": "架空の理由", "refund": false, "amount": null, "asked_on": "2027-01-05", "wish": ""});
+    put("cancel_request", q.to_string(), "2027-01-05T01:00:00Z");
+    let flow = cycle(cfg.clone()).await;
+    assert_eq!(
+        rows(&flow),
+        [desk("J15b 51"), desk("J15b 52"), desk("J26 90")]
+    );
+    assert_eq!(searches(&st), before * 2, "Search は増えない");
+    let title = |flow: &FlowState, id: &str| {
+        let tasks = flow.response(now, |_| true).tasks;
+        tasks.into_iter().find(|t| t.object_id == id).unwrap().title
+    };
+    assert!(title(&flow, "51").contains("承認を待っています"));
+    assert!(title(&flow, "52").contains("元の契約が見つかりません"));
+
+    // 承認された: 相談の付いた計上は J15b から消え、下書きに承認が写る。相談の無い計上は今までどおり出る
+    let a = json!({"decision": "approve", "note": "", "asked_on": "2027-01-05", "refund": false, "amount": null});
+    put("cancel_ok_manager", a.to_string(), "2027-01-06T01:00:00Z");
+    let flow = cycle(cfg).await;
+    assert_eq!(
+        rows(&flow),
+        [desk("J15b 52"), desk("J26c 90"), desk("J26g 90")]
+    );
+    assert!(flow.cancel_approval_of("51").is_some() && flow.cancel_approval_of("52").is_none());
 }

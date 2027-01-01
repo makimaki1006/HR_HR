@@ -40,6 +40,42 @@ pub const FIRST_MTG_AT: &str = "first_mtg_at";
 /// キャンセルの承認 (取引に 1 つ、[`CancelApproval`] の JSON。D102)。入れた人と時刻は記録の `by` / `at`
 pub const CANCEL_APPROVAL: &str = "cancel_approval";
 
+/// 契約のキャンセルの相談 (納品管理の取引に 1 つ、[`CancelRequest`] の JSON。D286、[`super::cancel`])
+pub const CANCEL_REQUEST: &str = "cancel_request";
+/// 相談への CS マネージャーの答え ([`CancelDecision`] の JSON)
+pub const CANCEL_OK_MANAGER: &str = "cancel_ok_manager";
+/// 相談への事業部長の答え (返金があるときだけ。[`CancelDecision`] の JSON)
+pub const CANCEL_OK_HEAD: &str = "cancel_ok_head";
+/// 解除合意書を送った日・返った日・合意書に書いた返金日 (`YYYY-MM-DD`)
+pub const CANCEL_DOC_SENT: &str = "cancel_doc_sent";
+pub const CANCEL_DOC_RETURNED: &str = "cancel_doc_returned";
+/// 合意書は出さない、と決めた理由 (人が書いた文のまま。だれが・いつは記録の `by` / `at`。D290)
+pub const CANCEL_DOC_SKIPPED: &str = "cancel_doc_skipped";
+/// この契約の分と人が確かめた、計上のキャンセルの取引の番号 (2 件以上は `,` でつなぐ)
+pub const CANCEL_BOOKING: &str = "cancel_booking";
+/// 続きの契約があるので納品管理を閉じない、と決めた理由 (人が書いた文のまま)
+pub const CANCEL_KEPT: &str = "cancel_kept";
+pub const CANCEL_REFUND_DUE: &str = "cancel_refund_due";
+/// 返金したか、ほかの請求と相殺した ([`CancelRefunded`] の JSON)
+pub const CANCEL_REFUNDED: &str = "cancel_refunded";
+
+/// 契約のキャンセルの流れの記録か (計上の取引に付く [`CANCEL_APPROVAL`] は入らない)
+pub fn is_cancel_kind(kind: &str) -> bool {
+    [
+        CANCEL_REQUEST,
+        CANCEL_OK_MANAGER,
+        CANCEL_OK_HEAD,
+        CANCEL_DOC_SENT,
+        CANCEL_DOC_RETURNED,
+        CANCEL_DOC_SKIPPED,
+        CANCEL_BOOKING,
+        CANCEL_KEPT,
+        CANCEL_REFUND_DUE,
+        CANCEL_REFUNDED,
+    ]
+    .contains(&kind)
+}
+
 /// 商談の前日の確認で確かめた商談の日 (取引に 1 つ、`YYYY-MM-DD`)。今の商談日と同じ間だけ J07 が消え、
 /// 商談日が変われば前の確認は効かない (D112)
 pub const MEETING_CONFIRMED: &str = "meeting_confirmed";
@@ -74,6 +110,8 @@ pub(crate) const BEFORE_FIRST_MTG: &str = "52016153";
 const SAME_CONTRACT_DAYS: i64 = 14;
 
 const DATE_MESSAGE: &str = "日付は YYYY-MM-DD で入れてください";
+
+const PAST_DATE_MESSAGE: &str = "今日までの日付（YYYY-MM-DD）で入れてください";
 
 const KINDS: &[RecordKind] = &[
     RecordKind {
@@ -134,6 +172,76 @@ const KINDS: &[RecordKind] = &[
         check: |s| [PAID, NOT_PAID].contains(&s),
         message: "入金は「確かめた」か「まだ入っていない」で入れてください",
     },
+    RecordKind {
+        kind: CANCEL_REQUEST,
+        per_listing: false,
+        renews: None,
+        check: |s| CancelRequest::parse(s).is_some_and(|r| r.asked_on <= today()),
+        message: "理由（500 字まで）・返金の有無・申し出の日（今日まで）を入れてください。返金ありなら額も要ります",
+    },
+    RecordKind {
+        kind: CANCEL_OK_MANAGER,
+        per_listing: false,
+        renews: None,
+        check: |s| CancelDecision::parse(s).is_some(),
+        message: "承認か見送りを選んでください（ひとことは 500 字まで）",
+    },
+    RecordKind {
+        kind: CANCEL_OK_HEAD,
+        per_listing: false,
+        renews: None,
+        check: |s| CancelDecision::parse(s).is_some(),
+        message: "承認か見送りを選んでください（ひとことは 500 字まで）",
+    },
+    RecordKind {
+        kind: CANCEL_DOC_SENT,
+        per_listing: false,
+        renews: None,
+        check: |s| is_date(s) && s <= today().as_str(),
+        message: PAST_DATE_MESSAGE,
+    },
+    RecordKind {
+        kind: CANCEL_DOC_RETURNED,
+        per_listing: false,
+        renews: None,
+        check: |s| is_date(s) && s <= today().as_str(),
+        message: PAST_DATE_MESSAGE,
+    },
+    RecordKind {
+        kind: CANCEL_DOC_SKIPPED,
+        per_listing: false,
+        renews: None,
+        check: is_reason,
+        message: "合意書を出さない理由を 500 字までで入れてください",
+    },
+    RecordKind {
+        kind: CANCEL_BOOKING,
+        per_listing: false,
+        renews: None,
+        check: |s| s.split(',').count() <= 10 && s.split(',').all(is_id),
+        message: "計上の取引の番号を 10 件までで入れてください",
+    },
+    RecordKind {
+        kind: CANCEL_KEPT,
+        per_listing: false,
+        renews: None,
+        check: is_reason,
+        message: "閉じない理由を 500 字までで入れてください",
+    },
+    RecordKind {
+        kind: CANCEL_REFUND_DUE,
+        per_listing: false,
+        renews: None,
+        check: is_date,
+        message: DATE_MESSAGE,
+    },
+    RecordKind {
+        kind: CANCEL_REFUNDED,
+        per_listing: false,
+        renews: None,
+        check: |s| CancelRefunded::parse(s).is_some_and(|r| r.on <= today()),
+        message: "返金か相殺かと、その日（今日まで）を入れてください",
+    },
 ];
 
 /// `YYYY-MM-DDTHH:MM` (秒や時差は受け取らない)
@@ -161,10 +269,88 @@ impl CancelApproval {
     }
 }
 
+/// 契約のキャンセルの相談 (CS が入れる)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelRequest {
+    pub reason: String,
+    pub refund: bool,
+    /// 返金の額 (円)。返金ありのときだけ
+    pub amount: Option<u64>,
+    /// お客様の申し出の日 (`YYYY-MM-DD`)
+    pub asked_on: String,
+    /// お客様の希望 (空でもよい)
+    pub wish: String,
+}
+
+impl CancelRequest {
+    pub fn parse(s: &str) -> Option<Self> {
+        let v: Self = serde_json::from_str(s).ok()?;
+        let money = match v.amount {
+            Some(n) => v.refund && n > 0,
+            None => !v.refund,
+        };
+        ((1..=500).contains(&v.reason.trim().chars().count())
+            && v.wish.chars().count() <= 500
+            && money
+            && is_date(&v.asked_on))
+        .then_some(v)
+    }
+}
+
+/// 相談への答え。何に答えたか (申し出の日・返金の有無と額) を控え、相談が直されたら効かなくする
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelDecision {
+    /// `approve` (承認) か `decline` (見送り)
+    pub decision: String,
+    pub note: String,
+    pub asked_on: String,
+    pub refund: bool,
+    pub amount: Option<u64>,
+}
+
+impl CancelDecision {
+    pub fn parse(s: &str) -> Option<Self> {
+        let v: Self = serde_json::from_str(s).ok()?;
+        (["approve", "decline"].contains(&v.decision.as_str()) && v.note.chars().count() <= 500)
+            .then_some(v)
+    }
+
+    pub fn approved(&self) -> bool {
+        self.decision == "approve"
+    }
+
+    /// 今の相談への答えか
+    pub fn answers(&self, r: &CancelRequest) -> bool {
+        (&self.asked_on, self.refund, self.amount) == (&r.asked_on, r.refund, r.amount)
+    }
+}
+
+/// 返金したか、ほかの請求と相殺した
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelRefunded {
+    pub on: String,
+    /// `refunded` (返金した) か `offset` (相殺した)
+    pub how: String,
+}
+
+impl CancelRefunded {
+    pub fn parse(s: &str) -> Option<Self> {
+        let v: Self = serde_json::from_str(s).ok()?;
+        (is_date(&v.on) && ["refunded", "offset"].contains(&v.how.as_str())).then_some(v)
+    }
+}
+
 /// 日本時間の今日 (`YYYY-MM-DD`)
 fn today() -> String {
     let now = chrono::Utc::now().with_timezone(&super::detect::jst());
     now.format("%Y-%m-%d").to_string()
+}
+
+fn is_reason(s: &str) -> bool {
+    (1..=500).contains(&s.trim().chars().count())
 }
 
 fn is_date(s: &str) -> bool {

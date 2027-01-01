@@ -54,6 +54,7 @@ export const draftViews: Record<string, View> = {
 
   // 6-2 キャンセルの承認の記録
   cancel_approval: view(() => import("./CancelApproval")),
+  cancel_flow: view(() => import("./CancelFlow")),
 
   // 4-3 会計ソフトのファイル
 

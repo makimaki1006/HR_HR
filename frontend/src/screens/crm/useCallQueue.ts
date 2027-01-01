@@ -78,12 +78,6 @@ function addPartial(a: CallQueuePartial, b: CallQueuePartial): CallQueuePartial 
     unknown_stages: Math.max(a.unknown_stages, b.unknown_stages),
     ...(winback ? { winback } : {}),
     ...(recall ? { recall } : {}),
-    ...(a.company_check || b.company_check ? {
-      company_check: {
-        blocked: (a.company_check?.blocked ?? 0) + (b.company_check?.blocked ?? 0),
-        unread: (a.company_check?.unread ?? 0) + (b.company_check?.unread ?? 0),
-      },
-    } : {}),
   };
 }
 

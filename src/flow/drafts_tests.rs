@@ -109,6 +109,8 @@ struct Hs {
     /// 商談の日時 (会議の下書きの名前に入る)
     meeting: Option<String>,
     pipeline: Option<String>,
+    /// まとめ読みで返す取引 (番号 → 項目)。1 つでもあれば、全部を同じ会社の取引とする
+    deals: std::collections::BTreeMap<String, Value>,
     reads: usize,
 }
 
@@ -134,12 +136,32 @@ async fn hs_get(State(hs): State<Arc<Mutex<Hs>>>, req: Request<Body>) -> Respons
         ]}]}))
         .into_response();
     }
+    let company = (path.ends_with("/associations/deals/companies/batch/read"))
+        .then(|| (DEAL.to_string(), vec!["700".to_string()]))
+        .or_else(|| {
+            let all = hs.lock().unwrap().deals.keys().cloned().collect();
+            (path.ends_with("/associations/companies/deals/batch/read"))
+                .then(|| ("700".to_string(), all))
+        });
+    if let Some((from, to)) = company {
+        let to: Vec<Value> = (to.iter().filter(|_| !hs.lock().unwrap().deals.is_empty()))
+            .map(|t| json!({"toObjectId": t.parse::<u64>().unwrap(), "associationTypes": []}))
+            .collect();
+        return Json(json!({"results": [{"from": {"id": from}, "to": to}]})).into_response();
+    }
     if path.ends_with("/objects/deals/batch/read") {
-        let pipeline = hs.lock().unwrap().pipeline.clone();
+        let (pipeline, deals) = {
+            let h = hs.lock().unwrap();
+            (h.pipeline.clone(), h.deals.clone())
+        };
         let body: Value =
             serde_json::from_slice(&to_bytes(req.into_body(), 1 << 20).await.unwrap()).unwrap();
         let rows: Vec<Value> = (body["inputs"].as_array().unwrap().iter())
-            .map(|i| json!({"id": i["id"], "properties": {"pipeline": pipeline}}))
+            .map(|i| {
+                let own = deals.get(i["id"].as_str().unwrap_or_default()).cloned();
+                let props = own.unwrap_or_else(|| json!({ "pipeline": pipeline }));
+                json!({"id": i["id"], "properties": props})
+            })
             .collect();
         return Json(json!({ "results": rows })).into_response();
     }
@@ -920,8 +942,9 @@ async fn 行が消えた後でも案件の記録を開いて直せ_直した人�
         d["problems"],
         json!(["前の会議が残っています（2099-12-20 14:00）。要らなければ Zoom で消してください"])
     );
-    // 記録の種類は全部並ぶ
-    assert_eq!(d["kinds"].as_array().unwrap().len(), records::kinds().len());
+    // 記録の種類は全部並ぶ (キャンセルの相談は納品管理の取引だけ)
+    let want = (records::kinds().iter()).filter(|k| !records::is_cancel_kind(k.kind));
+    assert_eq!(d["kinds"].as_array().unwrap().len(), want.count());
 
     // 担当でないテスターには、何も見せない。無い取引・番号でないものも断る
     let (s, r) = e.send("GET", &uri, Some(&b), false, Value::Null).await;
@@ -2089,4 +2112,160 @@ fn 求人ごとの確認は対象の全部にそろったときだけ取引に�
     assert_eq!(recs[0].prop("record:prepublish_ok"), None);
     records::attach(&mut recs, &own, &["90".to_string()].into());
     assert_eq!(recs[0].prop("record:prepublish_ok"), Some("2026-12-16"));
+}
+
+/// D286: 相談は案件の担当が入れ、承認はその役割の行の担当か管理者だけが入れる。納品管理でない取引には入れられない
+#[tokio::test(flavor = "multi_thread")]
+async fn キャンセルの相談は担当が入れ_自分では承認できない() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    // TESTER2 は取引の担当。TESTER は承認の行の担当
+    let mut row = task(DEAL);
+    row.junction = "J26".into();
+    e.flow.set_tasks_for_test(vec![row]);
+    e.flow.set_deal_owner_for_test(KEY, TESTER2);
+    let (cs, boss) = (e.login(TESTER2).await, e.login(TESTER).await);
+    let put = |who: String, kind: &'static str, v: Value| {
+        let uri = format!("/api/flow/records/{DEAL}/{kind}");
+        let e = &e;
+        async move {
+            let body = json!({"value": v.to_string(), "base": ""});
+            let (s, r) = e.send("PUT", &uri, Some(&who), true, body).await;
+            (s, r["code"].as_str().unwrap_or_default().to_string())
+        }
+    };
+    let ask = json!({"reason": "架空の理由", "refund": false, "amount": null, "asked_on": "2026-12-10", "wish": ""});
+    let ok = json!({"decision": "approve", "note": "", "asked_on": "2026-12-10", "refund": false, "amount": null});
+    e.hs.lock().unwrap().pipeline = Some("21724969".into());
+    let (s, _) = put(cs.clone(), "cancel_request", ask.clone()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    e.hs.lock().unwrap().pipeline = Some("21596025".into());
+    let (s, _) = put(boss.clone(), "cancel_ok_manager", ok.clone()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "相談の無い承認");
+    let (s, c) = put(cs.clone(), "cancel_request", ask).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    let (s, c) = put(cs.clone(), "cancel_ok_manager", ok.clone()).await;
+    assert_eq!((s, c.as_str()), (StatusCode::FORBIDDEN, "role_only"));
+    let (s, c) = put(boss, "cancel_ok_manager", ok).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    let uri = format!("/api/flow/records/{DEAL}");
+    let (_, r) = e.send("GET", &uri, Some(&cs), false, json!({})).await;
+    assert_eq!(r["records"].as_array().unwrap().len(), 2, "{r}");
+    // 相談を取り消すと、付いていた承認も消える (同じ申し出の日で入れ直しても、前の承認は効かない)
+    let now = r["records"].as_array().unwrap().iter();
+    let now = now.clone().find(|r| r["kind"] == "cancel_request").unwrap();
+    let clear = |base: Value| json!({"value": "", "base": base});
+    let ask_uri = format!("{uri}/cancel_request");
+    let (s, _) = e
+        .send("PUT", &ask_uri, Some(&cs), true, clear(json!("古い値")))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (_, r) = e.send("GET", &uri, Some(&cs), false, json!({})).await;
+    assert_eq!(r["records"].as_array().unwrap().len(), 2, "{r}");
+    let (s, r) = e
+        .send(
+            "PUT",
+            &ask_uri,
+            Some(&cs),
+            true,
+            clear(now["value"].clone()),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let (_, r) = e.send("GET", &uri, Some(&cs), false, json!({})).await;
+    assert!(r["records"].as_array().unwrap().is_empty(), "{r}");
+}
+
+/// PR #889 の続き: 「閉じない」は行が消えた後も、入れた本人が取り消せる。
+/// 番号の入れ間違いかもしれない計上は、断らずに理由を返す
+#[tokio::test(flavor = "multi_thread")]
+async fn 閉じないは入れた本人が取り消せ_番号の入れ間違いは断らずに知らせる() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    let row = |junction: &str| {
+        let mut r = task(DEAL);
+        r.junction = junction.into();
+        e.flow.set_tasks_for_test(vec![r]);
+        e.flow.set_deal_owner_for_test(KEY, TESTER2);
+    };
+    let contract = |start: &str, end: &str| {
+        json!({"pipeline": "21596025", "dealstage": "52016153", "createdate": "2026-01-01T01:00:00Z",
+            "contract_start_date": start, "contract_expiration_date": end})
+    };
+    let cancel = |start: &str, created: &str| {
+        json!({"pipeline": "22417753", "dealstage": "53282380", "dealname": "架空取引 キャンセル",
+            "createdate": created, "hs_v2_date_entered_current_stage": created, "contract_start_date": start})
+    };
+    {
+        let mut h = e.hs.lock().unwrap();
+        h.pipeline = Some("21596025".into());
+        h.deals = [
+            (DEAL.to_string(), contract("2026-12-01", "2027-05-31")),
+            ("9002".into(), contract("2026-02-01", "2026-07-31")),
+            ("51".into(), cancel("2026-12-01", "2026-12-12T01:00:00Z")),
+            ("52".into(), cancel("2026-02-01", "2026-03-01T01:00:00Z")),
+        ]
+        .into();
+    }
+    let (cs, boss) = (e.login(TESTER2).await, e.login(TESTER).await);
+    let admin = e.login(ADMIN).await;
+    let put = |who: String, kind: &'static str, v: String, base: &'static str| {
+        let uri = format!("/api/flow/records/{DEAL}/{kind}");
+        let e = &e;
+        async move {
+            let body = json!({"value": v, "base": base});
+            e.send("PUT", &uri, Some(&who), true, body).await
+        }
+    };
+    let ask = json!({"reason": "架空の理由", "refund": false, "amount": null, "asked_on": "2026-12-10", "wish": ""});
+    let ok = json!({"decision": "approve", "note": "", "asked_on": "2026-12-10", "refund": false, "amount": null});
+    row("J26");
+    put(cs.clone(), "cancel_request", ask.to_string(), "").await;
+    let (s, r) = put(admin.clone(), "cancel_ok_manager", ok.to_string(), "").await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+
+    // 番号: 合っていれば注意は無い。別の契約の、申し出より前の計上なら、残したうえで理由を返す
+    let (s, r) = put(admin.clone(), "cancel_booking", "51".into(), "").await;
+    assert_eq!((s, &r["notice"]), (StatusCode::OK, &Value::Null), "{r}");
+    let (s, r) = put(admin.clone(), "cancel_booking", "52".into(), "51").await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let notice = r["notice"].as_str().unwrap();
+    for part in [
+        "52",
+        "別の契約の期間",
+        "申し出の日より前",
+        "この契約の分か確かめてください",
+    ] {
+        assert!(notice.contains(part), "{notice}");
+    }
+
+    // 1 件でも見つからなければ、その番号を名指しする
+    let (_, r) = put(admin.clone(), "cancel_booking", "51,77".into(), "52").await;
+    let notice = r["notice"].as_str().unwrap();
+    assert!(
+        notice.contains("番号 77 の取引") && !notice.contains("51"),
+        "{notice}"
+    );
+
+    // 行の担当 (TESTER) が入れる。行が消えた後、ほかの人は取り消せず、入れた本人は取り消せる
+    row("J26g");
+    let (s, r) = put(boss.clone(), "cancel_kept", "契約し直した".into(), "").await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    row("J18");
+    let (s, r) = put(cs, "cancel_kept", String::new(), "契約し直した").await;
+    assert_eq!(
+        (s, r["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("role_only"))
+    );
+    // 行が無いときに新しい理由を入れることは、本人でもできない
+    let (s, _) = put(
+        boss.clone(),
+        "cancel_kept",
+        "別の理由".into(),
+        "契約し直した",
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, r) = put(boss, "cancel_kept", String::new(), "契約し直した").await;
+    assert_eq!(s, StatusCode::OK, "{r}");
 }

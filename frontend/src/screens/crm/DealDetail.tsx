@@ -7,6 +7,8 @@ import type { SavedEmailNotice } from './emailApi';
 import type { WorkspaceResponse } from '../../generated/WorkspaceResponse';
 import type { CallQueueItem } from '../../generated/CallQueueItem';
 import { RowPreview } from './RowPreview';
+import { CompanyNoticeBox } from './CompanyNotice';
+import type { NoticeState } from './useCompanyNotices';
 import { formatPhoneForDisplay, toDomesticPhone } from './phone';
 import { toE164Jp } from './smartEmbed';
 import type { DialResult, ZoomPhone } from './useZoomPhone';
@@ -208,7 +210,8 @@ function ZoomWarn({ text, onOpenZoom }: { text: string | null; onOpenZoom?: (() 
     {onOpenZoom && <button type="button" onClick={onOpenZoom}>Zoomを開く</button>}</p>;
 }
 
-function Overview({ data, zoom, stopLabel, callBar, onOpenZoom, refreshing, refreshError, onRefresh, density, stageMove, zoomNotice = null, onOpenActivity }: {
+function Overview({ data, zoom, stopLabel, callBar, onOpenZoom, refreshing, refreshError, onRefresh, density, stageMove, zoomNotice = null, onOpenActivity, companyNotice = null, onRetryNotice }: {
+  companyNotice?: NoticeState | null | undefined; onRetryNotice?: (() => void) | undefined;
   zoomNotice?: string | null;
   onOpenActivity?: (() => void) | undefined;
   data: WorkspaceResponse; zoom: ZoomPhone; stopLabel: StopLabel;
@@ -258,6 +261,8 @@ function Overview({ data, zoom, stopLabel, callBar, onOpenZoom, refreshing, refr
           {stopReasons.length > 0 && <span className="cq-flag wd-line-flag" title={stopReasons.join(' / ')}>架電の注意 {String(stopReasons.length)} 件</span>}
           {notes.length > 0 && <span className="cq-flag wd-line-flag" title={notes.join(' / ')}>一部の情報が欠けています</span>}
         </div>
+        {/* 後から付くので、番号と発信の位置が動かないよう下に出す */}
+        {companyNotice && <CompanyNoticeBox state={companyNotice} onRetry={onRetryNotice} />}
         <LastActivity data={data} onOpenActivity={onOpenActivity} />
         {/* 発信できなかったときは、何をすればよいかを 1 行の下に出す */}
         {callBar?.kind === 'failed' && <CallBar info={callBar} now={zoom.now} onOpenZoom={onOpenZoom} />}
@@ -294,6 +299,8 @@ function Overview({ data, zoom, stopLabel, callBar, onOpenZoom, refreshing, refr
         </div>}</div>
         {data.dial ? <PhoneRow blocked={blocked} blockReason={blockReason} label={SOURCE_LABELS[data.dial.source] ?? '電話'} raw={data.dial.number} zoom={zoom} primary />
           : <p className="crm-muted">番号を確認できません。担当者・会社の情報を HubSpot で確認してください。</p>}
+        {/* 後から付くので、番号と発信の位置が動かないよう下に出す */}
+        {companyNotice && <CompanyNoticeBox state={companyNotice} onRetry={onRetryNotice} />}
         {otherPhones.length > 0 && <details className="wd-other"><summary>ほかの番号({otherPhones.length})</summary>
           <div className="wd-other-list">{otherPhones.map(p => <PhoneRow blocked={blocked} blockReason={blockReason} key={p.key} label={p.label} raw={p.raw} zoom={zoom} />)}</div></details>}
         <ZoomWarn text={zoomNotice} onOpenZoom={onOpenZoom} />
@@ -366,7 +373,9 @@ function DetailMessage({ state, reload }: { state: DetailState; reload: () => vo
     <p>{state.message || '取得に失敗しました。'}</p><button type="button" onClick={reload}>再試行</button></div>;
 }
 
-function DealOverviewImpl({ state, reload, refresh, zoom, stopLabel = rawStopLabel, callBar, onOpenZoom, density, stageMove, sample = false, previewItem, previewOwner, onOpenActivity }: {
+function DealOverviewImpl({ state, reload, refresh, zoom, stopLabel = rawStopLabel, callBar, onOpenZoom, density, stageMove, sample = false, previewItem, previewOwner, onOpenActivity, companyNotice, onRetryNotice }: {
+  /** 同じ会社の取引の注意 (発信ボタンのそばに出す。発信は止めない) */
+  companyNotice?: NoticeState | null | undefined; onRetryNotice?: (() => void) | undefined;
   sample?: boolean;
   /** 「前回 …」の行を押したときに活動ログを前に出す */
   onOpenActivity?: (() => void) | undefined;
@@ -388,7 +397,8 @@ function DealOverviewImpl({ state, reload, refresh, zoom, stopLabel = rawStopLab
   if (state.phase === 'ready' && state.data !== null) {
     return <><Overview data={state.data} zoom={zoom} stopLabel={stopLabel} callBar={callBar} onOpenZoom={onOpenZoom}
       zoomNotice={zoomWarning(zoom, sample, callBar?.kind === 'failed')}
-      refreshing={state.refreshing} refreshError={state.refreshError} onRefresh={refresh} density={density} stageMove={stageMove} onOpenActivity={onOpenActivity} /><EmailPanel key={state.data.deal.id} data={state.data} sample={sample} onSaved={refresh} context={<div className="crm-email-context"><strong>{state.data.companies.find(c => c.is_primary)?.name ?? state.data.deal.name}</strong>{state.data.dial && <PhoneRow blocked={(Boolean(state.data.deal.stop.prohibited_reason) || Boolean(state.data.deal.stop.block_reason))} label={SOURCE_LABELS[state.data.dial.source] ?? '電話'} raw={state.data.dial.number} zoom={zoom} primary compact />}</div>} /></>;
+      refreshing={state.refreshing} refreshError={state.refreshError} onRefresh={refresh} density={density} stageMove={stageMove} onOpenActivity={onOpenActivity}
+      companyNotice={companyNotice} onRetryNotice={onRetryNotice} /><EmailPanel key={state.data.deal.id} data={state.data} sample={sample} onSaved={refresh} context={<div className="crm-email-context"><strong>{state.data.companies.find(c => c.is_primary)?.name ?? state.data.deal.name}</strong>{state.data.dial && <PhoneRow blocked={(Boolean(state.data.deal.stop.prohibited_reason) || Boolean(state.data.deal.stop.block_reason))} label={SOURCE_LABELS[state.data.dial.source] ?? '電話'} raw={state.data.dial.number} zoom={zoom} primary compact />}{companyNotice && <CompanyNoticeBox state={companyNotice} onRetry={onRetryNotice} />}</div>} /></>;
   }
   if (state.phase === 'loading' && previewItem) return <div className="cq-detail-scroll"><RowPreview item={previewItem} ownerName={previewOwner} /></div>;
   return <div className="cq-detail-scroll"><DetailMessage state={state} reload={reload} /></div>;

@@ -140,7 +140,7 @@ pub fn tally(
 }
 
 /// 数に桁の区切りを入れる (12,345)
-fn comma(n: u64) -> String {
+pub(super) fn comma(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
