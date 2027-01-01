@@ -1584,6 +1584,65 @@ pub(crate) async fn promises(
     Ok(Some((list, stamp)))
 }
 
+/// 約束の材料が、いつの分まであるか（電話の要約・MTG の議事）。材料が増えていないことに気づけるように。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SourceDays {
+    /// 要約の文がある、いちばん新しい電話の日（日本時間）
+    pub(crate) summary: Option<NaiveDate>,
+    /// 議事（抽出ややること）がある、いちばん新しい MTG の日
+    pub(crate) minutes: Option<NaiveDate>,
+}
+
+/// 手元の記録から [`SourceDays`] を数える。期限を過ぎていても取りに行かない。
+pub(crate) async fn promise_source_days() -> SourceDays {
+    let Ok(cq) = crate::handlers::call_quality::routes::cq_state() else {
+        return SourceDays::default();
+    };
+    let sheets = cs::held(&cq.store).await;
+    let summary = cs::held_call_summary(&cq.store).await;
+    tokio::task::spawn_blocking(move || {
+        source_days(sheets.as_ref().map(|s| &*s.mtg), summary.as_deref())
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// 議事があるとみなす欄（案件の詳細の「抽出済み」と同じ）
+const MINUTES_COLUMNS: [&str; 5] = [
+    "抽出",
+    "やること",
+    "顧客の懸念",
+    "前向きシグナル",
+    "リスク判定",
+];
+
+pub(crate) fn source_days(
+    mtg: Option<&crate::handlers::call_quality::sheets::SheetData>,
+    summary: Option<&crate::handlers::call_quality::sheets::SheetData>,
+) -> SourceDays {
+    let summary = summary.and_then(|sh| {
+        let c = sh.cols();
+        sh.rows
+            .iter()
+            .filter(|r| !c.get(r, "summary").trim().is_empty())
+            .filter_map(|r| cs::call_date_jst(c.get(r, "ts")))
+            .max()
+    });
+    let minutes = mtg.and_then(|sh| {
+        let c = sh.cols();
+        sh.rows
+            .iter()
+            .filter(|r| {
+                MINUTES_COLUMNS
+                    .iter()
+                    .any(|k| !c.get(r, k).trim().is_empty())
+            })
+            .filter_map(|r| cs::date10(c.get(r, "開催日")))
+            .max()
+    });
+    SourceDays { summary, minutes }
+}
+
 /// 記録を読んだ時刻（日本時間、`MM/DD HH:MM`）。
 fn read_time(at: std::time::Instant) -> String {
     let ago = chrono::Duration::from_std(at.elapsed()).unwrap_or_default();

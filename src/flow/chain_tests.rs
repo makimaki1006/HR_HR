@@ -1521,6 +1521,7 @@ fn promises(c: &Chain, now: &str, list: Vec<ExternalPromise>) {
             stamp: None,
             phone: PhoneRead::Read,
             has_phone: true,
+            days: Default::default(),
         })),
         today,
     );

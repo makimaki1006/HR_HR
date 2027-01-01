@@ -159,6 +159,33 @@ const PROMISES_RETRY_AFTER: chrono::Duration = chrono::Duration::minutes(15);
 const PROMISES_BOOT_WAIT: Duration = Duration::from_secs(5 * 60);
 /// 議事の約束を、これより長く組み立て直せていなければ、いつの分かを添える (仮)
 const PROMISES_STALE: Duration = Duration::from_secs(2 * 60 * 60);
+/// 議事の約束の材料が、これより長く (営業日) 増えていなければ注意を出す (仮)
+const SOURCE_STALE_BUSINESS_DAYS: u32 = 3;
+
+/// 電話の要約・MTG の議事が増えていないときの注意の文。増えていれば None
+pub(crate) fn source_days_note(
+    days: &crate::handlers::job_copy_live::SourceDays,
+    cal: &BusinessCalendar,
+    today: chrono::NaiveDate,
+) -> Option<String> {
+    let stale = |d: Option<chrono::NaiveDate>| {
+        d.filter(|d| cal.between(*d, today) > SOURCE_STALE_BUSINESS_DAYS)
+            .map(|d| d.format("%m/%d").to_string())
+    };
+    let parts: Vec<String> = [
+        stale(days.summary).map(|d| format!("電話の要約は {d} の分まで")),
+        stale(days.minutes).map(|d| format!("MTG の議事は {d} の分まで")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| {
+        format!(
+            "{}です（そのあとの分が増えていないので、約束が出ないことがあります）",
+            parts.join("、")
+        )
+    })
+}
 /// 電話の要約を読めない間、前の電話の約束を残す日数 (古い宿題の決まりと同じ)
 const PHONE_KEEP_DAYS: i64 = 14;
 
@@ -176,6 +203,8 @@ struct Promises {
     problem: Option<String>,
     /// 組み立てを裏で走らせている (周回は待たない。同時に 1 本だけ)
     building: bool,
+    /// 電話の要約・MTG の議事が、いつの分まであるか (最後に組み立てた時)
+    days: crate::handlers::job_copy_live::SourceDays,
     /// 最後に組み立てた、または記録が変わっていないと確かめた時刻。
     /// これが古いのに前の一覧を出し続けているときは、いつの分かを添える
     checked_at: Option<Instant>,
@@ -623,6 +652,8 @@ impl FlowState {
             Ok(Some(read)) => tracing::info!(
                 promises = read.list.len(),
                 elapsed_ms = started.elapsed().as_millis() as u64,
+                summary_until = read.days.summary.map(|d| d.to_string()).unwrap_or_default(),
+                minutes_until = read.days.minutes.map(|d| d.to_string()).unwrap_or_default(),
                 "流れの見張り役: 議事の約束を組み立てました"
             ),
             Ok(None) => {}
@@ -673,6 +704,7 @@ impl FlowState {
                     );
                 }
                 p.list = list;
+                p.days = r.days;
                 p.stamp = r.stamp;
                 p.read_at = Some(Instant::now());
                 p.checked_at = Some(now);
@@ -2365,6 +2397,11 @@ impl FlowState {
                     external::LABEL,
                     at.format("%m/%d %H:%M")
                 ));
+            }
+            // 材料 (電話の要約・MTG の議事) が増えていなければ、いつの分までかを添える。
+            // 0 件を「約束が無い」と読まないため (要約の作成が止まっていることがある)
+            if let Some(note) = source_days_note(&p.days, &cal, today) {
+                problems.push(format!("「{}」: {note}", external::LABEL));
             }
             if p.phone_unread {
                 problems.push(format!(

@@ -3732,6 +3732,7 @@ async fn 議事の約束をやることに足し_読めなくなっても前の�
             stamp: None,
             phone,
             has_phone,
+            days: Default::default(),
         }))
     };
     let (client, st) = start_fake(Fake::default()).await;
@@ -3972,4 +3973,31 @@ async fn 応募に今のステージに入った日が無ければ作成日で�
         .problems
         .iter()
         .any(|p| p.contains("「応募の一次対応」") && p.contains("作成日から数えています")));
+}
+
+/// 議事の約束の材料が 3 営業日より長く増えていなければ、いつの分までかを出す (日付は架空)
+#[test]
+fn source_days_note_after_three_business_days() {
+    use crate::handlers::job_copy_live::SourceDays;
+    let d = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+    let cal = super::detect::BusinessCalendar::new(Default::default(), Default::default());
+    let days = SourceDays {
+        summary: Some(d("2030-03-04")),
+        minutes: Some(d("2030-01-15")),
+    };
+    // 03-04 (月) の 3 営業日後の 03-07 (木) はまだ出さない。議事だけが古い
+    assert_eq!(
+        super::worker::source_days_note(&days, &cal, d("2030-03-07")).as_deref(),
+        Some("MTG の議事は 01/15 の分までです（そのあとの分が増えていないので、約束が出ないことがあります）")
+    );
+    // 4 営業日後の 03-08 (金) は両方を出す
+    assert_eq!(
+        super::worker::source_days_note(&days, &cal, d("2030-03-08")).as_deref(),
+        Some("電話の要約は 03/04 の分まで、MTG の議事は 01/15 の分までです（そのあとの分が増えていないので、約束が出ないことがあります）")
+    );
+    // 材料が読めていないときは何も言わない (別の注意が出る)
+    assert_eq!(
+        super::worker::source_days_note(&SourceDays::default(), &cal, d("2030-03-08")),
+        None
+    );
 }

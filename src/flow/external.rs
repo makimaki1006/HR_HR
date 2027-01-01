@@ -154,6 +154,8 @@ pub(crate) struct PromiseRead {
     pub phone: PhoneRead,
     /// 手元に電話の要約があるか（無ければ `list` に電話の約束は入っていない）
     pub has_phone: bool,
+    /// 電話の要約・MTG の議事が、いつの分まであるか
+    pub days: crate::handlers::job_copy_live::SourceDays,
 }
 
 /// 元の記録を取り直す。(全部読めたか, 電話の要約を読めたか) を返す
@@ -192,6 +194,7 @@ pub(crate) async fn read(
             phone,
             has_phone: stamp.summary.is_some(),
             stamp: Some(stamp),
+            days: crate::handlers::job_copy_live::promise_source_days().await,
         })),
         Ok(Err(ToolError::Preparing)) => Err("案件の一覧を準備しています".into()),
         Ok(Err(ToolError::Cannot(why))) => Err(why),
