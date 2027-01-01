@@ -18,6 +18,7 @@ RUN echo "ca-certificates refresh: ${CA_REFRESH}" && apt-get update && apt-get i
 
 # 大きいファイルの置き場。/tmp は使わない (Render では /tmp にだけ 2GB の上限が付いているという報告がある)
 RUN mkdir -p /work
+ENV SQLITE_TMPDIR=/work
 
 WORKDIR /app
 COPY scripts/rikurozi_night/ scripts/rikurozi_night/
