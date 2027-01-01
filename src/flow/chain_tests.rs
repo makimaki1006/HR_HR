@@ -176,7 +176,7 @@ const PROPERTIES: &[(&str, &str)] = &[
          airwork_weekly_perf koukai_kaishi_nichiji koukai_shuuryou_nichiji hrh_kyuujinhyou_honbun \
          aw_kyuujinhyou_honbun todoufuken jobgen_draft_facts",
     ),
-    ("companies", "hs_object_id name domain"),
+    ("companies", "hs_object_id name domain website"),
     ("contacts", "hs_object_id email firstname lastname"),
     ("notes", "hs_object_id hs_note_body hs_timestamp hs_createdate hs_lastmodifieddate"),
     (

@@ -41,6 +41,15 @@ pub static PREBUILD_CALLS: SettingSpec = SettingSpec {
     },
 };
 
+/// 画面で開いたときに使い回す時間。作れなかった・読めなかった・裏で作っている途中なら短くする
+fn view_ttl(short: bool, normal: Duration) -> Duration {
+    if short {
+        ERROR_TTL.min(normal)
+    } else {
+        normal
+    }
+}
+
 /// 覚えている下書き 1 件
 #[derive(Clone)]
 pub(super) struct Entry {
@@ -218,6 +227,7 @@ impl Drafts {
             unread,
             folded_from: FlowState::global().folded_from(&task.key),
             sent_urls: Arc::default(),
+            fresh: false,
         }
     }
 
@@ -236,7 +246,7 @@ impl Drafts {
         {
             return e.body.clone();
         }
-        let e = self.build(state, task, state.crm_hubspot()).await;
+        let e = self.build(state, task, state.crm_hubspot(), fresh).await;
         let body = e.body.clone();
         *entry = Some(e);
         body
@@ -247,8 +257,10 @@ impl Drafts {
         state: &Arc<AppState>,
         task: &FlowTask,
         hubspot: Option<Arc<HubSpotClient>>,
+        fresh: bool,
     ) -> Entry {
-        let dc = self.draft_ctx(state, task, hubspot).await;
+        let mut dc = self.draft_ctx(state, task, hubspot).await;
+        dc.fresh = fresh;
         let built_at = dc.now.to_rfc3339_opts(SecondsFormat::Millis, false);
         // この行にまとまっている行の部品も並べる (D215。商談の前日の確認は、部品が自分で受け取り・案内の分も作る)。
         // 部品には、消えた行の番号と始まりを付けた「やること」を渡す
@@ -326,6 +338,8 @@ impl Drafts {
         let normal =
             Duration::from_secs(60 * dc.setting(&DRAFT_CACHE_MINUTES).as_u64().unwrap_or(30));
         let failed = groups.iter().any(|g| g.error.is_some());
+        // 裏で AI の答えを待っている下書きは長く覚えない (答えが出た後も、前の「作っています」を出し続けないため)
+        let pending = groups.iter().any(|g| g.drafts.iter().any(|d| d.pending));
         let problems = if dc.unread {
             vec!["HR_HR 側の記録（予定日・前に押した結果など）を読めませんでした。「入っていない」とは限りません。1 分ほど待ってから作り直してください".to_string()]
         } else {
@@ -333,11 +347,7 @@ impl Drafts {
         };
         Entry {
             at: Instant::now(),
-            ttl: if failed || dc.unread {
-                ERROR_TTL.min(normal)
-            } else {
-                normal
-            },
+            ttl: view_ttl(failed || pending || dc.unread, normal),
             act_ttl: if dc.unread {
                 ERROR_TTL.min(normal)
             } else {
@@ -409,7 +419,9 @@ impl Drafts {
             let budget = client.background().with_budget(left);
             let slot = self.slot(&t.key);
             let mut entry = slot.lock().await;
-            let e = self.build(state, t, Some(Arc::new(budget.clone()))).await;
+            let e = self
+                .build(state, t, Some(Arc::new(budget.clone())), false)
+                .await;
             let used = budget.budget_used().min(left);
             stats.calls += used;
             if budget.budget_exceeded() && left < limit {
@@ -502,5 +514,22 @@ fn limit_files(groups: &mut [FlowDraftGroup]) {
         } else {
             total += size;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drafts_waiting_for_the_ai_are_kept_only_briefly() {
+        // AI の答えを待っている下書きを 30 分覚えると、答えが出ても「間に合いませんでした」のまま
+        let normal = Duration::from_secs(30 * 60);
+        assert_eq!(view_ttl(true, normal), ERROR_TTL);
+        assert_eq!(view_ttl(false, normal), normal);
+        assert_eq!(
+            view_ttl(true, Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
     }
 }

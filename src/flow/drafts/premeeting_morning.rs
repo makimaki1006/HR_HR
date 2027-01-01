@@ -403,6 +403,7 @@ async fn tick(
         stored_settings: Arc::new(stored),
         folded_from: None,
         sent_urls: Arc::default(),
+        fresh: false,
     };
     let cfg = FlowState::effective(&FlowState::global().settings(Some(audit)).await);
     let (days, yearly) = cfg.holiday_set();

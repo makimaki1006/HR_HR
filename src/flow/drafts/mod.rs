@@ -356,6 +356,8 @@ pub struct DraftCtx {
     /// まとまった行で、案内を送ったかを部品どうしで同じに見るための控え
     /// ([`premeeting::folded_meeting_urls`]。片方だけ読めずに、顧客に送る文が 2 通・0 通になるのを防ぐ)
     pub(super) sent_urls: Arc<tokio::sync::OnceCell<Result<premeeting::SentInvites, String>>>,
+    /// 画面の「作り直す」で作っている (部品が覚えている答えを使い回さない判断に使う)
+    pub fresh: bool,
 }
 
 impl DraftCtx {
@@ -414,6 +416,7 @@ impl DraftCtx {
             stored_settings: Arc::default(),
             folded_from: None,
             sent_urls: Arc::default(),
+            fresh: false,
         }
     }
 }
@@ -495,6 +498,11 @@ pub struct FlowDraft {
     pub switch: Option<FlowSwitch>,
     /// 作った時刻 (共通の口が入れる。部品は空のままでよい)
     pub built_at: String,
+    /// AI の答えなどを裏で作っている途中。true なら共通の口は長く覚えず、少し後に開けば作り直す
+    /// (画面には出さない)
+    #[serde(skip)]
+    #[ts(skip)]
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
