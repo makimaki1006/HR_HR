@@ -283,7 +283,7 @@ fn rec(id: &str, pipeline: &str, stage: &str, props: &[(&str, &str)]) -> FlowRec
     }
 }
 
-struct Run {
+pub(super) struct Run {
     /// 動かし始める日 (既定の試験では None)
     go_live: Option<NaiveDate>,
     cfg: FlowConfig,
@@ -295,7 +295,7 @@ struct Run {
 
 impl Run {
     /// 止めてある決まり (J04) も含めて全部の決まりを試す
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut cfg = config();
         for r in &mut cfg.rules {
             r.enabled = true;
@@ -316,7 +316,7 @@ impl Run {
             .find(|r| r.rule.id == id)
             .unwrap_or_else(|| panic!("{id}"))
     }
-    fn at(&self, id: &str, now: &str, records: &[FlowRecord]) -> RuleOutput {
+    pub(super) fn at(&self, id: &str, now: &str, records: &[FlowRecord]) -> RuleOutput {
         self.with_ctx(now, |ctx| detect(self.rule(id), records, ctx))
     }
     /// 配る前の預かり (J03) を J04 の行に当てる
@@ -5102,7 +5102,7 @@ fn 契約種別が継続契約なら前の契約が無くても続きの契約�
     }
 }
 
-/// D252: まとめ・掲載の知らせ・宿題の行は、日数で消さない。14 日を過ぎたら期限を外し、名前を分ける (画面が 1 行にたたむ)。
+/// D252: まとめ・掲載の知らせ・宿題の行は、日数で消さない。14 日を過ぎたら名前だけを分け (画面が 1 行にたたむ)、期限は残す。
 /// 「済み」は 1 件ずつ押せ、番号は変わらない
 #[test]
 fn mtgと掲載の後の行は90日を過ぎても残る() {
@@ -5130,9 +5130,34 @@ fn mtgと掲載の後の行は90日を過ぎても残る() {
             let old = at(day);
             let label = format!("{}（前から残っている分）", fresh.junction_label);
             assert_eq!(old.junction_label, label, "{id}");
-            assert_eq!((old.due_on.as_str(), old.overdue_days), ("", 0), "{id}");
+            assert_eq!(old.due_on, fresh.due_on, "{id}");
+            assert!(old.overdue_days > 0, "{id}");
             assert!(old.can_mark_done && old.key == fresh.key, "{id}");
         }
+    }
+}
+
+/// D252: 古いまとめの行が残る取引に、新しい掲載・宿題が来たら、その行にまとめ、期限切れのまま残す
+#[test]
+fn 古いまとめの行に新しい掲載と宿題が入っても期限が残る() {
+    let run = Run::new();
+    let now = "2027-01-26T10:00:00+09:00";
+    let row = |id: &str, prop: &str, day: &str| {
+        let r = rec("90", NOU, "52016155", &[(prop, day), ("consultant", "201")]);
+        run.at(id, now, &[r]).tasks.remove(0)
+    };
+    let old = row("J20d", "mtg_done_on", "2027-01-08");
+    assert!(old.junction_label.contains("前から残っている分"));
+    for new in [
+        row("J20e", "new_live_on", "2027-01-26"),
+        row("J20f", "homework_remind_on", "2027-01-26"),
+    ] {
+        assert!(!new.due_on.is_empty() && !new.junction_label.contains("前から"));
+        let mut tasks = vec![old.clone(), new];
+        super::worker::apply_fold_into(&run.rules, None, &mut tasks);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].due_on, "2027-01-08");
+        assert!(tasks[0].overdue_days > 0 && tasks[0].title != old.title);
     }
 }
 

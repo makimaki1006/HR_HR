@@ -641,3 +641,22 @@ fn 後の連絡の行は動かし始める日から後なら日数で消さな�
     let held = |from| mtg_done(&deals(), &Plans::default(), Some(&last), from, today).0;
     assert_eq!(held(after_from(Some(live), today)).len(), 1);
 }
+
+/// D252: 知らせていない古い掲載が残る取引に、別の求人が掲載になった。1 行 (2 件) のまま、期限切れとして残る
+#[test]
+fn 古い掲載に新しい掲載が足されても_行の期限は残る() {
+    let t = |s: &str| at(s).with_timezone(&Utc);
+    let times = vec![
+        t("2027-01-05T10:00:00+09:00"),
+        t("2027-01-25T10:00:00+09:00"),
+    ];
+    let by = [("1".to_string(), times)].into();
+    let rows = new_live(&deals(), &by, &HashMap::new(), day("2027-01-04"));
+    let run = crate::flow::tests::Run::new();
+    let out = run.at("J20e", "2027-01-26T10:00:00+09:00", &rows).tasks;
+    assert_eq!(out.len(), 1);
+    assert!(out[0].title.contains("2 件"), "{}", out[0].title);
+    assert!(out[0].junction_label.contains("前から残っている分"));
+    assert_eq!(out[0].due_on, "2027-01-06");
+    assert!(out[0].overdue_days > 0);
+}

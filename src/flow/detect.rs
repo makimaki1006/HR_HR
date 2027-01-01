@@ -1840,14 +1840,13 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             count: None,
         };
         let mut t = make_task(rule, base, Some(r), ctx);
-        // 「済み」でしか消えない行の古い分: 期限を外し、種類の名前を分ける (画面が 1 行にたたむ。D252)
+        // 「済み」でしか消えない行の古い分: 種類の名前だけを分ける (画面が 1 行にたたむ。D252)。
+        // 期限は残す: 同じ取引の新しい分がこの行に入ることがあり、外すと期限切れの件数と朝の知らせから落ちる
         if rule
             .old_row_before(today, ctx.default_lookback_days)
             .is_some_and(|b| start_day < b)
         {
             t.junction_label = format!("{}{}", t.junction_label, super::rules::OLD_LABEL);
-            t.due_on = String::new();
-            t.overdue_days = 0;
         }
         // 済みにした後で日を決め直した行: 元の期限 (アポの日から数える) のままだと、出たとたんに期限切れになる
         if let Some(due) = done_day.filter(|_| again).map(|d| ctx.cal.sub(d, 1)) {

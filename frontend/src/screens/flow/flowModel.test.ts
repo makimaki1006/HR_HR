@@ -395,11 +395,15 @@ describe("foldTasks", () => {
     const old = (index: number): FlowTask => ({
       ...apo(index, undefined),
       junction_label: "見出し（前から残っている分）",
-      due_on: "",
+      due_on: "2026-12-10",
+      overdue_days: 9,
     });
     const kinds = (tasks: FlowTask[]) => foldTasks(tasks, TODAY_).map((line) => line.kind);
     expect(kinds([old(1)])).toEqual(["task"]);
     expect(kinds([apo(0, undefined), old(1), old(2)])).toEqual(["task", "fold"]);
+    // 期限は残るので、たたんだ行にも期限切れの件数が出る
+    const [line] = foldTasks([old(1), old(2)], TODAY_);
+    expect(line?.kind === "fold" && line.fold.overdue).toBe(2);
   });
 
   it("同じ人・同じ番号が 5 件までは 1 件ずつ、6 件からたたみ、商談の近い順に並べる", () => {
