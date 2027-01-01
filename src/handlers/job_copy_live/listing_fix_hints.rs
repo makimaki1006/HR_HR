@@ -11,10 +11,9 @@
 //! 求人票・HubSpot には書かない（「求人票の修正などはリアルでは行わない」）。毎朝 9 時以降に 1 回、
 //! 指摘の内容と元のやり取りの最新日が前回と同じ行は、前回の結果を使い MiniMax を呼ばない。単一インスタンス前提。
 //!
-//! 見せる範囲（D281・D275）: シートは案件ごとに見る人を分けられないので、シートには確度・直し方・正しい値と、
-//! 根拠・関係するやり取りの日付と種類だけを書き、引用と要約の文は書かない。引用と要約はこのプロセスの中にだけ持ち
-//! （[`DETAILS`]。再起動で消え、次に作るまで日付と種類だけになる）、アプリの口が、その取引の担当（取引の担当・
-//! コンサル担当）と管理者にだけ返す。
+//! 見せる範囲（D281・D275）: シートは今までどおり引用と要約も書く（開けるのはオーナーとサービスアカウントだけ）。
+//! アプリの口は、シートから読んだ引用と要約を、その行の取引の担当（取引の担当・コンサル担当）と管理者にだけ返す
+//! （[`gate_hint`]）。ほかの人には、根拠とやり取りの日付と種類だけを返す。
 use super::listing_checks::{self as checks, key_of_list_row, Key};
 use super::listing_fix_list::{self as fix, LIST_TAB};
 use super::JobReadService;
@@ -140,8 +139,6 @@ fn about_applicant(subject: &str) -> bool {
 /// 1 件の関係するやり取り（画面に出す 1 行）。
 #[derive(Clone)]
 struct Related {
-    /// どの取引のやり取りか（見せる範囲の判定に使う）。
-    deal: String,
     date: String,
     kind: &'static str,
     line: String,
@@ -157,7 +154,7 @@ fn short(s: &str, max: usize) -> String {
 }
 
 /// 話題に触れたやり取り（新しい順）。
-fn related_events(deal: &str, events: &[Value], words: &[&str]) -> Vec<(Related, String)> {
+fn related_events(events: &[Value], words: &[&str]) -> Vec<(Related, String)> {
     let mut out: Vec<(Related, String)> = events
         .iter()
         .filter(|e| {
@@ -177,7 +174,6 @@ fn related_events(deal: &str, events: &[Value], words: &[&str]) -> Vec<(Related,
             let date = e["date"].as_str()?.to_string();
             Some((
                 Related {
-                    deal: deal.to_string(),
                     date,
                     kind: kind_label(e["kind"].as_str().unwrap_or("")),
                     line: short(&text, 120),
@@ -475,10 +471,6 @@ async fn bodies_of(
 /// MiniMax に渡す元の文 1 件。
 struct Source {
     id: String,
-    /// どの取引のやり取りか。
-    deal: String,
-    /// MiniMax にだけ渡す補い（メールの件名）。保存しない。
-    subject: String,
     date: String,
     label: String,
     text: String,
@@ -494,16 +486,8 @@ fn build_prompt(f: &Finding, sources: &[Source]) -> String {
     s.push_str("## やり取りの記録（新しい順。S は記録の番号）\n");
     for src in sources {
         s.push_str(&format!(
-            "[{}] {} {}{}\n{}\n\n",
-            src.id,
-            src.date,
-            src.label,
-            if src.subject.is_empty() {
-                String::new()
-            } else {
-                format!("・件名「{}」", src.subject)
-            },
-            src.text
+            "[{}] {} {}\n{}\n\n",
+            src.id, src.date, src.label, src.text
         ));
     }
     s.push_str(
@@ -547,65 +531,14 @@ fn norm_ws(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// 根拠 1 件（日付・種類・引用と、どの取引のやり取りか）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Basis {
-    /// この取引の担当と管理者だけが引用を見られる。複数のときは全部の取引を見られる人だけ。
-    pub deals: Vec<String>,
-    pub date: String,
-    pub label: String,
-    /// 引用。シートには書かない。前の形の行から読んだときは、シートにあった引用。
-    pub quote: String,
-}
-
-impl Basis {
-    /// シートに書く 1 行（日付と種類だけ）。
-    fn sheet_line(&self) -> String {
-        format!("{} {}", self.date, self.label)
-    }
-    /// 担当と管理者に見せる 1 行。
-    fn full_line(&self) -> String {
-        if self.quote.is_empty() {
-            self.sheet_line()
-        } else {
-            format!("{} {}「{}」", self.date, self.label, self.quote)
-        }
-    }
-}
-
-/// 関係するやり取り 1 件（要約の文は担当と管理者だけ）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct RelatedItem {
-    pub deals: Vec<String>,
-    pub date: String,
-    pub kind: String,
-    pub line: String,
-}
-
-/// 指摘 1 件の引用と要約（プロセスの中だけに持つ）。
-#[derive(Clone, Debug, Default)]
-pub(super) struct Detail {
-    /// 作ったときの指摘の内容（変わったら使わない）。
-    pub finding: String,
-    pub basis: Vec<Basis>,
-    pub related: Vec<RelatedItem>,
-}
-
-/// 指摘ごとの引用と要約。毎朝の作り直しで置き換える。単一インスタンス前提。
-static DETAILS: std::sync::LazyLock<std::sync::Mutex<HashMap<Key, Detail>>> =
-    std::sync::LazyLock::new(Default::default);
-
-fn details() -> std::sync::MutexGuard<'static, HashMap<Key, Detail>> {
-    DETAILS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// MiniMax の答えをコードで確かめた結果。
 #[derive(Clone, Default)]
 pub(super) struct Hint {
     pub confidence: String,
     pub how: String,
     pub value: String,
-    pub basis: Vec<Basis>,
+    /// 根拠（日付・種類・引用）。
+    pub basis: Vec<(String, String, String)>,
 }
 
 /// 答えを確かめる: 確度は 4 つのどれか、引用は元の文にそのまま有るものだけ。根拠が残らない「確定」「かもしれない」は下げる。
@@ -626,12 +559,7 @@ fn check_answer(category: &str, v: &Value, sources: &[Source]) -> Hint {
         if q.is_empty() || !norm_ws(&src.text).contains(&norm_ws(q)) {
             continue;
         }
-        basis.push(Basis {
-            deals: vec![src.deal.clone()],
-            date: src.date.clone(),
-            label: src.label.clone(),
-            quote: short(q, 80),
-        });
+        basis.push((src.date.clone(), src.label.clone(), short(q, 80)));
         if basis.len() >= 3 {
             break;
         }
@@ -651,7 +579,7 @@ fn check_answer(category: &str, v: &Value, sources: &[Source]) -> Hint {
     if confidence == "全くない" {
         value.clear();
     }
-    let labels: Vec<String> = basis.iter().map(|b| b.label.clone()).collect();
+    let labels: Vec<String> = basis.iter().map(|(_, l, _)| l.clone()).collect();
     let (confidence, value) = capped(category, &confidence, &value, &labels);
     Hint {
         confidence,
@@ -687,94 +615,21 @@ fn cell(r: &[String], head: &[String], name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// シートの「根拠」の列: 日付と種類だけ（引用は書かない）。
-fn basis_text(basis: &[Basis]) -> String {
-    basis
+fn basis_text(h: &Hint) -> String {
+    h.basis
         .iter()
-        .map(Basis::sheet_line)
+        .map(|(d, l, q)| format!("{d} {l}「{q}」"))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// シートの「関係するやり取り」の列: 日付と種類だけ（要約の文は書かない）。
-fn related_json(rel: &[RelatedItem]) -> String {
+fn related_json(rel: &[Related]) -> String {
     serde_json::to_string(
         &rel.iter()
-            .map(|r| json!({"date": r.date, "kind": r.kind}))
+            .map(|r| json!({"date": r.date, "kind": r.kind, "line": r.line}))
             .collect::<Vec<_>>(),
     )
     .unwrap_or_default()
-}
-
-fn related_items(rel: &[Related]) -> Vec<RelatedItem> {
-    rel.iter()
-        .map(|r| RelatedItem {
-            deals: vec![r.deal.clone()],
-            date: r.date.clone(),
-            kind: r.kind.to_string(),
-            line: r.line.clone(),
-        })
-        .collect()
-}
-
-/// シートの「取引」の列（カンマ区切り）。
-fn deals_of_cell(cell: &str) -> Vec<String> {
-    cell.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-/// シートの「根拠」の列を読む。前の形（「…」の引用つき）の行は、引用も読む。
-fn parse_basis(cell: &str, deals: &[String]) -> Vec<Basis> {
-    cell.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| {
-            // 前の形: 「日付 種類（…・件名「…」）「引用」」。引用は最後の「）「」の後ろ
-            let (head, quote) = match l.rfind("）「") {
-                Some(i) if l.ends_with('」') => {
-                    let cut = i + '）'.len_utf8();
-                    (
-                        &l[..cut],
-                        l[cut + '「'.len_utf8()..l.len() - '」'.len_utf8()].to_string(),
-                    )
-                }
-                _ => (l, String::new()),
-            };
-            let (date, label) = head.split_once(' ').unwrap_or((head, ""));
-            Basis {
-                deals: deals.to_vec(),
-                date: date.to_string(),
-                label: without_subject(label.trim()),
-                quote,
-            }
-        })
-        .collect()
-}
-
-/// 前の形の種類から件名を外す（「メール（顧客から届いた・件名「…」）」→「メール（顧客から届いた）」）。
-fn without_subject(label: &str) -> String {
-    match label.find("・件名「") {
-        Some(i) if label.ends_with("」）") => format!("{}）", &label[..i]),
-        _ => label.to_string(),
-    }
-}
-
-/// シートの「関係するやり取り」の列を読む。前の形の行は、要約の文（line）も読む。
-fn parse_related(cell: &str, deals: &[String]) -> Vec<RelatedItem> {
-    let v: Value = serde_json::from_str(cell).unwrap_or_else(|_| json!([]));
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .map(|r| RelatedItem {
-            deals: deals.to_vec(),
-            date: r["date"].as_str().unwrap_or("").to_string(),
-            kind: r["kind"].as_str().unwrap_or("").to_string(),
-            line: r["line"].as_str().unwrap_or("").to_string(),
-        })
-        .collect()
 }
 
 fn days_old(made: &str, today: NaiveDate) -> i64 {
@@ -871,15 +726,13 @@ pub(super) async fn run(
         let words = topic(&f.key.2);
         let mut rel: Vec<(Related, String)> = deals
             .iter()
-            .flat_map(|d| related_events(d, events.get(d).map_or(&[][..], Vec::as_slice), words))
+            .flat_map(|d| related_events(events.get(d).map_or(&[][..], Vec::as_slice), words))
             .collect();
         rel.sort_by(|a, b| b.0.date.cmp(&a.0.date));
         let mut sources: Vec<Source> = Vec::new();
         for (r, text) in rel.iter().take(MAX_SUMMARY_SOURCES) {
             sources.push(Source {
                 id: String::new(),
-                deal: r.deal.clone(),
-                subject: String::new(),
                 date: r.date.clone(),
                 label: format!("{}（要約）", r.kind),
                 text: short(text, MAX_SOURCE_CHARS),
@@ -887,9 +740,9 @@ pub(super) async fn run(
         }
         let mut seen = BTreeSet::new();
         let mut n_body = 0;
-        for (deal, b) in deals
+        for b in deals
             .iter()
-            .flat_map(|d| bodies.get(d).into_iter().flatten().map(move |b| (d, b)))
+            .flat_map(|d| bodies.get(d).into_iter().flatten())
         {
             if n_body >= MAX_BODY_SOURCES {
                 break;
@@ -901,12 +754,18 @@ pub(super) async fn run(
                 continue;
             }
             n_body += 1;
-            // 件名はシートにも画面にも出さない（件名だけで中身が分かるため。根拠の「種類」は届いた / 送った / メモまで）
-            let label = format!("{}（{}）", b.kind, b.from);
+            let label = if b.subject.is_empty() {
+                format!("{}（{}）", b.kind, b.from)
+            } else {
+                format!(
+                    "{}（{}・件名「{}」）",
+                    b.kind,
+                    b.from,
+                    short(&b.subject, 40)
+                )
+            };
             sources.push(Source {
                 id: String::new(),
-                deal: deal.clone(),
-                subject: short(&b.subject, 40),
                 date: b.date.clone(),
                 label,
                 text: w,
@@ -932,9 +791,6 @@ pub(super) async fn run(
     let (mut n_reused, mut n_asked, mut n_failed, mut n_none) = (0, 0, 0, 0);
     let mut by_conf: BTreeMap<String, usize> = BTreeMap::new();
     let mut pending: Vec<&Job> = Vec::new();
-    // 引用と要約はプロセスの中にだけ持つ（シートには書かない）
-    let held = details().clone();
-    let mut fresh: HashMap<Key, Detail> = HashMap::new();
     for job in &jobs {
         if let Some(p) = prev.get(&job.f.key) {
             if p.detail == job.f.detail
@@ -942,25 +798,12 @@ pub(super) async fn run(
                 && days_old(&p.made, today) < REUSE_DAYS
             {
                 let mut row = p.row.clone();
-                // 前の形の行（引用・要約つき）は、引用をプロセスに移して、シートには日付と種類だけを書き直す
-                let kept = held
-                    .get(&job.f.key)
-                    .filter(|d| d.finding == job.f.detail)
-                    .map(|d| d.basis.clone());
-                let items =
-                    kept.unwrap_or_else(|| parse_basis(row[8].as_str().unwrap_or(""), &job.deals));
-                let related = related_items(&job.related);
-                row[8] = json!(basis_text(&items));
-                row[9] = json!(related_json(&related));
-                fresh.insert(
-                    job.f.key.clone(),
-                    Detail {
-                        finding: job.f.detail.clone(),
-                        basis: items.clone(),
-                        related,
-                    },
-                );
-                let basis: Vec<String> = items.iter().map(|b| b.label.clone()).collect();
+                let basis: Vec<String> = row[8]
+                    .as_str()
+                    .unwrap_or("")
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
                 let (c, v) = capped(
                     &job.f.key.2,
                     row[5].as_str().unwrap_or(""),
@@ -989,8 +832,8 @@ pub(super) async fn run(
             json!(h.confidence),
             json!(h.how),
             json!(h.value),
-            json!(basis_text(&h.basis)),
-            json!(related_json(&related_items(&job.related))),
+            json!(basis_text(h)),
+            json!(related_json(&job.related)),
             json!(job.latest),
             json!(made),
         ]
@@ -1026,14 +869,6 @@ pub(super) async fn run(
                     }
                     *by_conf.entry(h.confidence.clone()).or_default() += 1;
                     rows.push(base_row(job, &h));
-                    fresh.insert(
-                        job.f.key.clone(),
-                        Detail {
-                            finding: job.f.detail.clone(),
-                            basis: h.basis.clone(),
-                            related: related_items(&job.related),
-                        },
-                    );
                 }
                 None => {
                     // 答えが無いときは関係するやり取りだけ出し、次の回にやり直す（作った日時を空にして使い回させない）
@@ -1041,19 +876,10 @@ pub(super) async fn run(
                     let mut row = base_row(job, &Hint::default());
                     row[11] = json!("");
                     rows.push(row);
-                    fresh.insert(
-                        job.f.key.clone(),
-                        Detail {
-                            finding: job.f.detail.clone(),
-                            basis: Vec::new(),
-                            related: related_items(&job.related),
-                        },
-                    );
                 }
             }
         }
     }
-    *details() = fresh;
     let n = rows.len() - 1;
     fix::rewrite_tab(sa, sheet, &metas, TAB, None, n + 1, HEADER.len(), rows).await?;
     Ok(format!(
@@ -1142,10 +968,10 @@ pub(super) async fn read_hints(sa: &GoogleSa, sheet: &str) -> HashMap<Key, Value
     let Ok(v) = fix::read_values(sa, sheet, TAB).await else {
         return HashMap::new();
     };
-    hints_from(&v, &details())
+    hints_from(&v)
 }
 
-fn hints_from(v: &[Vec<String>], held: &HashMap<Key, Detail>) -> HashMap<Key, Value> {
+fn hints_from(v: &[Vec<String>]) -> HashMap<Key, Value> {
     let head = v.first().cloned().unwrap_or_default();
     v.iter()
         .skip(1)
@@ -1155,86 +981,84 @@ fn hints_from(v: &[Vec<String>], held: &HashMap<Key, Detail>) -> HashMap<Key, Va
             if key.0.is_empty() || key.1.is_empty() {
                 return None;
             }
-            let deals = deals_of_cell(&c("取引"));
-            let finding = c("直すところ（内容）");
-            // プロセスに持つ引用・要約を先に使う。無ければシートの列（前の形なら引用・要約も入っている）
-            let (basis, related) = match held.get(&key).filter(|d| d.finding == finding) {
-                Some(d) => (d.basis.clone(), d.related.clone()),
-                None => (
-                    parse_basis(&c("根拠"), &deals),
-                    parse_related(&c("関係するやり取り"), &deals),
-                ),
-            };
-            let labels: Vec<String> = basis.iter().map(|b| b.label.clone()).collect();
+            let basis: Vec<String> = c("根拠")
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.trim().to_string())
+                .collect();
+            let related: Value =
+                serde_json::from_str(&c("関係するやり取り")).unwrap_or_else(|_| json!([]));
             // 前に作った行にも同じ抑えをかける（作り直しを待たない）
-            let (confidence, value) = capped(&key.2, &c("確度"), &c("正しい値"), &labels);
+            let (confidence, value) = capped(&key.2, &c("確度"), &c("正しい値"), &basis);
+            let deals: Vec<String> = c("取引")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
             Some((
                 key,
                 json!({
-                    "detail": finding,
+                    "detail": c("直すところ（内容）"),
                     "confidence": confidence, "how": c("直し方"), "value": value,
                     "made": c("作った日時"),
                     "has_deal": !deals.is_empty(),
-                    "_basis": basis.iter().map(|b| json!({
-                        "deals": b.deals, "short": b.sheet_line(), "full": b.full_line(),
-                    })).collect::<Vec<_>>(),
-                    "_related": related.iter().map(|x| json!({
-                        "deals": x.deals, "date": x.date, "kind": x.kind, "line": x.line,
-                    })).collect::<Vec<_>>(),
+                    "_deals": deals, "_basis": basis, "_related": related,
                 }),
             ))
         })
         .collect()
 }
 
-/// 見る人ごとに、引用と要約を外す（D281）。その取引の担当（取引の担当・コンサル担当）と管理者だけが文を見られ、
-/// ほかの人には根拠の日付と種類、関係するやり取りの日付と種類だけを返す。複数の取引のやり取りは、全部を見られる人だけ。
-/// 内側の項目（`_basis`・`_related`）は必ず消す。
+/// 根拠の 1 行（「日付 種類（…・件名「…」）「引用」」）から、日付と種類だけを残す。件名も外す。
+fn basis_head(line: &str) -> String {
+    let head = match line.rfind("）「") {
+        Some(i) if line.ends_with('」') => &line[..i + '）'.len_utf8()],
+        _ => line,
+    };
+    match head.find("・件名「") {
+        Some(i) if head.ends_with("」）") => format!("{}）", &head[..i]),
+        _ => head.to_string(),
+    }
+}
+
+/// 見る人ごとに、引用と要約を外す（D281）。その行の取引の担当（取引の担当・コンサル担当）と管理者だけが文を見られ、
+/// ほかの人には根拠の日付と種類、関係するやり取りの日付と種類だけを返す。取引が 2 つ以上の行は、全部を見られる人だけ
+/// （シートの行はどの取引のやり取りかを持たないため）。内側の項目（`_deals`・`_basis`・`_related`）は必ず消す。
 pub(super) fn gate_hint(hint: &mut Value, scope: &super::deal_access::PromiseScope) {
     let Some(map) = hint.as_object_mut() else {
         return;
     };
-    let may = |item: &Value| {
-        let deals: Vec<&str> = item["deals"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        !deals.is_empty() && deals.iter().all(|d| scope.allows(d))
-    };
-    let mut hidden = 0usize;
-    let basis: Vec<Value> = map
+    let deals: Vec<String> = map
+        .remove("_deals")
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let basis: Vec<String> = map
         .remove("_basis")
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .map(|b| {
-            let ok = may(b);
-            let (full, short) = (b["full"].as_str(), b["short"].as_str());
-            if !ok && full != short {
-                hidden += 1;
-            }
-            json!(if ok { full } else { short }.unwrap_or(""))
-        })
-        .collect();
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
     let related: Vec<Value> = map
         .remove("_related")
         .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .map(|x| {
-            let ok = may(x);
-            let line = x["line"].as_str().unwrap_or("");
-            if !ok && !line.is_empty() {
-                hidden += 1;
-            }
-            json!({"date": x["date"], "kind": x["kind"], "line": if ok { line } else { "" }})
-        })
-        .collect();
+        .unwrap_or_default();
+    let full = !deals.is_empty() && deals.iter().all(|d| scope.allows(d));
+    let (basis, related, hidden) = if full {
+        (basis, related, false)
+    } else {
+        let short: Vec<String> = basis.iter().map(|l| basis_head(l)).collect();
+        let hidden = short != basis
+            || related
+                .iter()
+                .any(|x| x["line"].as_str().is_some_and(|l| !l.is_empty()));
+        let related = related
+            .iter()
+            .map(|x| json!({"date": x["date"], "kind": x["kind"], "line": ""}))
+            .collect();
+        (short, related, hidden)
+    };
     map.insert("basis".into(), json!(basis));
     map.insert("related".into(), json!(related));
-    map.insert("text_hidden".into(), json!(hidden > 0));
+    map.insert("text_hidden".into(), json!(hidden));
 }
 
 #[cfg(test)]
