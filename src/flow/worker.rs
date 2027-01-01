@@ -1447,9 +1447,17 @@ impl FlowState {
                 let before = stats.searches - stats.range_searches;
                 if !due_ids.contains(rule.rule.id.as_str()) || deferred {
                     // 架電禁止の会社でないかの確かめが残っている決まりは、検索を読み直さず、
-                    // 覚えている記録で続きを確かめる (D152。HubSpot の Search は増えない)
+                    // 覚えている記録で続きを確かめる (D152。HubSpot の Search は増えない)。
+                    // 期限の近い答えも確かめ直す (1 日 1 回しか読まない決まりで、答えがまとめて切れて件数が減らないように)
+                    let old = |r: &FlowRecord| {
+                        (r.props.get(super::detect::WINBACK_CHECKED_AT))
+                            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                            .is_some_and(|t| age(now, t) >= WINBACK_REFRESH_AFTER)
+                    };
                     let left = (inner.records.get(&rule.rule.id))
-                        .filter(|o| o.winback.pending + o.winback.unread > 0)
+                        .filter(|o| {
+                            o.winback.pending + o.winback.unread > 0 || o.records.iter().any(old)
+                        })
                         .map(|o| o.records.clone());
                     if let (true, Some(old)) = (rule.rule.checks_no_call(), left) {
                         let mut recs = (*old).clone();

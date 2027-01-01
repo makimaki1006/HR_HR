@@ -782,6 +782,43 @@ async fn 失注の後に電話した取引は_別の取引の本部一括だけ�
     }
 }
 
+/// D271: 1 日 1 回しか読まない決まりでも、会社の確かめの答えは期限の前に少しずつ確かめ直し、朝の件数が減らない
+#[tokio::test]
+async fn 一日一回読む決まりの件数は_答えの期限が切れて減らない() {
+    use super::worker::WINBACK_CHECKS_PER_CYCLE;
+    // 1 周で確かめられる数の 2 倍を超えると、後の分の答えが次の次の朝にまとめて切れていた
+    let n = 2 * WINBACK_CHECKS_PER_CYCLE + 1;
+    let p = json!({
+        "hs_v2_date_entered_current_stage": "2026-01-10T01:00:00Z",
+        "risuto_kadennbi": "2026-09-16", "risuto_saikadennbi": "2026-10-01"
+    });
+    let (client, _st) = start_fake(Fake {
+        results: (1..=n)
+            .map(|i| {
+                let d = lost_deal(&i.to_string(), "101", p.clone());
+                ("62583420".to_string(), d)
+            })
+            .collect(),
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J11c").await;
+    let run = async |t: &str| {
+        let t = at(&format!("2026-12-{t}:00+09:00"));
+        flow.run_cycle(&client, None, t, "1234").await;
+        let r = flow.response(t, |_| true);
+        r.tasks.iter().filter_map(|t| t.count).sum::<u32>() as usize
+    };
+    assert_eq!(run("21T10:00").await, WINBACK_CHECKS_PER_CYCLE);
+    assert_eq!(run("21T10:15").await, 2 * WINBACK_CHECKS_PER_CYCLE);
+    assert_eq!(run("21T10:30").await, n);
+    for day in [22, 23, 24] {
+        for time in ["06:35", "06:50", "07:05", "10:05"] {
+            assert_eq!(run(&format!("{day}T{time}")).await, n, "{day}日 {time}");
+        }
+    }
+}
+
 /// D203: 始めていない決まり (J14c) は行を出さず、当てはまる件数だけを知らせる
 #[tokio::test]
 async fn 始めていない決まりは件数だけを知らせる() {

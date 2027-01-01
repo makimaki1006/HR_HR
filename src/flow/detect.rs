@@ -515,6 +515,10 @@ pub(crate) fn fails_before_winback(
             .and_then(parse_hubspot_time)
             .is_some_and(|d| d.date_naive() >= today),
         Condition::DaysAfterStage { days } => !days_after_stage(rule, r, *days),
+        // どれかの項目に値がある、だけの条件
+        Condition::AnyOf { conditions } => conditions
+            .iter()
+            .all(|c| matches!(c, Condition::NotEmpty { property } if r.prop(property).is_none())),
         _ => false,
     })
 }

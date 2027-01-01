@@ -454,6 +454,7 @@ pub(crate) fn add_counts(
                 && t.assignee_email.is_some()
                 && t.assignee_source != AssigneeSource::Instead
         };
+        let owner_of = |t: &FlowTask| parse_key(&t.key).map(|(_, owner, _)| owner.to_string());
         let (own, rest): (Vec<FlowTask>, Vec<FlowTask>) =
             (std::mem::take(tasks).into_iter()).partition(|t| plain(t, &rule.rule.id));
         *tasks = rest;
@@ -462,6 +463,8 @@ pub(crate) fn add_counts(
                 plain(p, &spec.rule)
                     && !p.key.ends_with(JOINED)
                     && p.assignee_email == t.assignee_email
+                    // 退職した人の行は、別々の人の分でも同じ人 (事業部長) に出る
+                    && owner_of(p) == owner_of(&t)
                     && is_carried(p, go_live) == is_carried(&t, go_live)
             }) else {
                 tasks.push(t);
