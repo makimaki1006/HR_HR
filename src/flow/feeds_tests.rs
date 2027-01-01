@@ -134,7 +134,7 @@ fn deal(id: &str) -> FeedDeal {
         stage: "s".into(),
         consultant: "201".into(),
         owner: "101".into(),
-        term: Default::default(),
+        ..Default::default()
     }
 }
 
@@ -481,6 +481,36 @@ fn mtgの行は当日は予定で_翌日からは記録がある分だけ残す(
     assert!(notes[0].contains("MTG の記録を読めていない"), "{notes:?}");
 }
 
+/// D258: MTG の日に「継続済」へ移した契約でも、その MTG のまとめは出す
+#[test]
+fn 継続済へ移した日までのmtgは_まとめの行を残す() {
+    let from = day("2027-01-04");
+    let rows = |held: &str, moved: &str, today: &str| {
+        let d = FeedDeal {
+            renewed_on: Some(day(moved)),
+            ..deal("1")
+        };
+        let last = [("1".to_string(), day(held))].into();
+        let deals = [("1".to_string(), d)].into();
+        let (rows, _) = mtg_done(&deals, &Plans::default(), Some(&last), from, day(today));
+        (rows.iter())
+            .map(|r| r.prop("mtg_done_on").unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    // MTG の日に移した・MTG の後に移した (金曜の MTG が、休みをまたいでも残る)
+    assert_eq!(
+        rows("2027-01-08", "2027-01-08", "2027-01-12"),
+        ["2027-01-08"]
+    );
+    assert_eq!(
+        rows("2027-01-06", "2027-01-08", "2027-01-08"),
+        ["2027-01-06"]
+    );
+    // 移した後の MTG は次の契約の分。動かし始める日より前の MTG も出さない
+    assert!(rows("2027-01-12", "2027-01-08", "2027-01-12").is_empty());
+    assert!(rows("2026-12-28", "2026-12-28", "2027-01-05").is_empty());
+}
+
 #[test]
 fn 掲載の知らせは取引に1行で_済みにした後の求人だけで別の行になる() {
     let t = |s: &str| at(s).with_timezone(&Utc);
@@ -610,4 +640,23 @@ fn 後の連絡の行は動かし始める日から後なら日数で消さな�
     let last = [("1".to_string(), day("2027-01-05"))].into();
     let held = |from| mtg_done(&deals(), &Plans::default(), Some(&last), from, today).0;
     assert_eq!(held(after_from(Some(live), today)).len(), 1);
+}
+
+/// D252: 知らせていない古い掲載が残る取引に、別の求人が掲載になった。1 行 (2 件) のまま、期限切れとして残る
+#[test]
+fn 古い掲載に新しい掲載が足されても_行の期限は残る() {
+    let t = |s: &str| at(s).with_timezone(&Utc);
+    let times = vec![
+        t("2027-01-05T10:00:00+09:00"),
+        t("2027-01-25T10:00:00+09:00"),
+    ];
+    let by = [("1".to_string(), times)].into();
+    let rows = new_live(&deals(), &by, &HashMap::new(), day("2027-01-04"));
+    let run = crate::flow::tests::Run::new();
+    let out = run.at("J20e", "2027-01-26T10:00:00+09:00", &rows).tasks;
+    assert_eq!(out.len(), 1);
+    assert!(out[0].title.contains("2 件"), "{}", out[0].title);
+    assert!(out[0].junction_label.contains("前から残っている分"));
+    assert_eq!(out[0].due_on, "2027-01-06");
+    assert!(out[0].overdue_days > 0);
 }

@@ -576,3 +576,24 @@ fn 公開中になったのが2回目なら出し直し() {
     assert!(again(&["公開中", "公開前", "公開中"]));
     assert!(!was_live_before(&Value::Null));
 }
+
+/// D258: 「継続済」へ移した日を日本時間で読む。ほかのステージ・日時の無いものは空
+#[test]
+fn 継続済へ移した日を読む() {
+    let moved = |stage: &str, at: Option<&str>| {
+        let record = crate::handlers::job_copy_live::Record {
+            id: "1".into(),
+            properties: [
+                ("dealstage".to_string(), Some(stage.to_string())),
+                (owner_todo::STAGE_ENTERED.into(), at.map(Into::into)),
+            ]
+            .into(),
+        };
+        let assignment = owner_todo::Assignment::from_record(&record);
+        feed_deal("1", &owner_todo::WorkDeal { record, assignment }).renewed_on
+    };
+    let at = Some("2027-01-07T15:30:00.000Z");
+    assert_eq!(moved(RENEWED, at), Some(day("2027-01-08")));
+    assert_eq!(moved("52016154", at), None);
+    assert_eq!(moved(RENEWED, None), None);
+}

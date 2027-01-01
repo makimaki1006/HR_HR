@@ -375,6 +375,9 @@ export function peopleOf(tasks: readonly FlowTask[]): Person[] {
 /** 同じ人・同じ番号の行がこの数を超えたら、1 行にたたむ（朝の知らせも同じ数）。 */
 export const FOLD_OVER = 5;
 
+/** 「前から残っている分」の行の、種類の名前の終わり（Rust の `OLD_LABEL`）。2 件からたたむ。 */
+const OLD_LABEL = "（前から残っている分）";
+
 /** たたんだ 1 行。 */
 export interface TaskFold {
   key: string;
@@ -389,7 +392,7 @@ export interface TaskFold {
 export type TaskLine = { kind: "task"; task: FlowTask } | { kind: "fold"; fold: TaskFold };
 
 /**
- * 並べ終えた行を、同じ人・同じ番号で 5 件を超えた分だけ 1 行にたたむ。
+ * 並べ終えた行を、同じ人・同じ番号で 5 件を超えた分だけ 1 行にたたむ（前から残っている分は 2 件から）。
  * たたんだ行は、その中で一番上だった行の所に出す。行は落とさない。
  */
 export function foldTasks(sorted: readonly FlowTask[], today: string): TaskLine[] {
@@ -407,7 +410,7 @@ export function foldTasks(sorted: readonly FlowTask[], today: string): TaskLine[
   for (const task of sorted) {
     const key = foldKey(task);
     const same = byKey.get(key) ?? [];
-    if (same.length <= FOLD_OVER) {
+    if (same.length <= (task.junction_label.endsWith(OLD_LABEL) ? 1 : FOLD_OVER)) {
       lines.push({ kind: "task", task });
       continue;
     }
