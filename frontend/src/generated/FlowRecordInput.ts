@@ -3,4 +3,4 @@
 /**
  * 入力の形。
  */
-export type FlowRecordInput = "date" | "date_time" | "approval" | "cancel_request" | "cancel_decision" | "cancel_refunded" | "payment";
+export type FlowRecordInput = "date" | "date_time" | "approval" | "cancel_request" | "cancel_decision" | "reason" | "cancel_refunded" | "payment";

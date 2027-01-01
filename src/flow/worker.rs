@@ -2252,6 +2252,7 @@ impl FlowState {
                 &cancel_booked,
                 refunded.as_deref(),
                 &cal,
+                today,
             );
             problems.append(&mut cancel.problems);
             if let Ok(mut m) = self.cancel_approved.write() {
@@ -2469,6 +2470,9 @@ impl FlowState {
             // キャンセルの相談が入っている取引には出さない (D286)
             if rule.rule.hold_on_cancel && records.iter().any(|r| cancel.hold.contains(&r.id)) {
                 Arc::make_mut(&mut records).retain(|r| !cancel.hold.contains(&r.id));
+            }
+            if records.iter().any(|r| cancel.ends.contains_key(&r.id)) {
+                super::cancel::add_ends(Arc::make_mut(&mut records).as_mut_slice(), &cancel);
             }
             for r in Arc::make_mut(&mut records).iter_mut() {
                 if let Some(at) = closed_at(&r.id) {

@@ -10,6 +10,7 @@ export const OK_MANAGER = "cancel_ok_manager";
 export const OK_HEAD = "cancel_ok_head";
 export const DOC_SENT = "cancel_doc_sent";
 export const DOC_RETURNED = "cancel_doc_returned";
+export const DOC_SKIPPED = "cancel_doc_skipped";
 export const REFUND_DUE = "cancel_refund_due";
 export const REFUNDED = "cancel_refunded";
 
@@ -364,5 +365,57 @@ export function RefundedForm({ records, busy, save }: FormProps) {
       )}
       {message !== "" && <span role="status">{message}</span>}
     </p>
+  );
+}
+
+/** 合意書を出さないと決めて、次の計上へ進む（業務管理部。理由が要る）。 */
+export function SkipDoc({ records, busy, save }: FormProps) {
+  const current = find(records, DOC_SKIPPED);
+  const [reason, setReason] = useState(current?.value ?? "");
+  const [message, setMessage] = useState("");
+  const send = async (value: string, done: string) => {
+    setMessage((await save(DOC_SKIPPED, value)) ? done : "");
+  };
+  return (
+    <div className="flow-cancel-form">
+      {current !== undefined && (
+        <p>
+          合意書は出さない: {current.value}（{current.by}・{formatDateTimeJst(current.at)}）
+        </p>
+      )}
+      <label>
+        合意書を出さない理由
+        <textarea
+          value={reason}
+          maxLength={500}
+          rows={2}
+          disabled={busy}
+          onChange={(event) => {
+            setReason(event.target.value);
+          }}
+        />
+      </label>
+      <p>
+        <button
+          type="button"
+          className="jc-button"
+          disabled={busy || reason.trim() === "" || reason.trim() === current?.value}
+          onClick={() => void send(reason.trim(), "入れました。次は計上の行が出ます（最大 15 分）。")}
+        >
+          合意書は出さない
+        </button>{" "}
+        {current !== undefined && (
+          <button
+            type="button"
+            className="jc-button"
+            disabled={busy}
+            onClick={() => void send("", "取り消しました。合意書の行に戻ります。")}
+          >
+            「合意書は出さない」を取り消す
+          </button>
+        )}
+      </p>
+      {message !== "" && <p role="status">{message}</p>}
+    </div>
   );
 }

@@ -49,6 +49,8 @@ pub const CANCEL_OK_HEAD: &str = "cancel_ok_head";
 /// 解除合意書を送った日・返った日・合意書に書いた返金日 (`YYYY-MM-DD`)
 pub const CANCEL_DOC_SENT: &str = "cancel_doc_sent";
 pub const CANCEL_DOC_RETURNED: &str = "cancel_doc_returned";
+/// 合意書は出さない、と決めた理由 (人が書いた文のまま。だれが・いつは記録の `by` / `at`。D290)
+pub const CANCEL_DOC_SKIPPED: &str = "cancel_doc_skipped";
 pub const CANCEL_REFUND_DUE: &str = "cancel_refund_due";
 /// 返金したか、ほかの請求と相殺した ([`CancelRefunded`] の JSON)
 pub const CANCEL_REFUNDED: &str = "cancel_refunded";
@@ -61,6 +63,7 @@ pub fn is_cancel_kind(kind: &str) -> bool {
         CANCEL_OK_HEAD,
         CANCEL_DOC_SENT,
         CANCEL_DOC_RETURNED,
+        CANCEL_DOC_SKIPPED,
         CANCEL_REFUND_DUE,
         CANCEL_REFUNDED,
     ]
@@ -197,6 +200,13 @@ const KINDS: &[RecordKind] = &[
         renews: None,
         check: |s| is_date(s) && s <= today().as_str(),
         message: PAST_DATE_MESSAGE,
+    },
+    RecordKind {
+        kind: CANCEL_DOC_SKIPPED,
+        per_listing: false,
+        renews: None,
+        check: |s| (1..=500).contains(&s.trim().chars().count()),
+        message: "合意書を出さない理由を 500 字までで入れてください",
     },
     RecordKind {
         kind: CANCEL_REFUND_DUE,

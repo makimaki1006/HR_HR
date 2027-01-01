@@ -109,6 +109,11 @@ fn assemble(task: &FlowTask, own: &[FlowRecordValue], unread: bool) -> FlowDraft
             row(label, r.value.clone());
         }
     }
+    if let Some(r) = find(records::CANCEL_DOC_SKIPPED).filter(|r| !cancel::is_stale(own, r)) {
+        let day = crate::flow::detect::parse_hubspot_time(&r.at)
+            .map_or(String::new(), |t| t.format("%Y-%m-%d ").to_string());
+        row("合意書は出さない", format!("{}（{day}{}）", r.value, r.by));
+    }
     let refunded = find(records::CANCEL_REFUNDED).filter(|r| !cancel::is_stale(own, r));
     if let Some(r) = refunded.and_then(|r| CancelRefunded::parse(&r.value)) {
         let how = if r.how == "offset" {

@@ -652,9 +652,10 @@ fn cancel_writers(kind: &str) -> Option<(&'static [&'static str], &'static [&'st
     Some(match kind {
         records::CANCEL_OK_MANAGER => (&["マネージャー"], &["J26"]),
         records::CANCEL_OK_HEAD => (&["事業部長"], &["J26b"]),
-        records::CANCEL_DOC_SENT | records::CANCEL_DOC_RETURNED | records::CANCEL_REFUND_DUE => {
-            (&["業務管理部"], &["J26c", "J26d", "J26e"])
-        }
+        records::CANCEL_DOC_SENT
+        | records::CANCEL_DOC_RETURNED
+        | records::CANCEL_DOC_SKIPPED
+        | records::CANCEL_REFUND_DUE => (&["業務管理部"], &["J26c", "J26d", "J26e"]),
         records::CANCEL_REFUNDED => (&["経理"], &["J26f"]),
         _ => return None,
     })

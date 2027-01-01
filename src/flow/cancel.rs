@@ -4,13 +4,15 @@
 //! |---|---|---|
 //! | J26・J26b 承認 (CS マネージャー、返金があれば事業部長も) | 相談が入った | 承認か見送りが入った |
 //! | J26c 解除合意書を送る | 要る承認が全部そろった | 送った日が入った |
-//! | J26d 合意書の返事を確かめる | 送って 5 営業日 | 返った日が入った |
+//! | J26d 合意書の返事を確かめる | 送って 5 営業日 (先に満了するなら満了日) | 返った日が入った |
 //! | J26e 計上にキャンセルの取引を作る | 返った日が入った | 計上にキャンセルの取引ができた |
 //! | J26f 返金する | 返金ありで、キャンセル計上済になった | 債権が「返金済」になったか、返金・相殺を入れた |
 //! | J26g 納品管理を閉じる | キャンセル計上済なのに納品管理が続いている | 解約済などへ移した。続きの契約が計上にあれば出さない |
 //!
 //! - HubSpot には書かない。始まりと承認は [`records`]、計上・債権・納品管理は HubSpot を読む (Search は使わない)
+//! - 合意書を出さないときは、業務管理部が理由を入れれば J26c・J26d を飛ばして J26e へ進む (D290)
 //! - 相談が入っている間は、`hold_on_cancel` の決まりの行を止める。見送り・取り消し・契約し直しで戻る
+//! - 止めている間に契約の満了が来ても黙って過ぎないよう、満了の 10 営業日前から、出ている行に満了の日を添える (D291)
 //! - 相談の無いまま計上にキャンセルが出たものは、今までどおり J15b で気づける
 
 use std::collections::{HashMap, HashSet};
@@ -47,6 +49,8 @@ const RENEWED: [&str; 2] = ["継続契約", "再契約"];
 const GAP_DAYS: i64 = 30;
 /// 合意書を送ってから返事を確かめるまでの営業日 (仮)
 const REPLY_AFTER: u32 = 5;
+/// 満了の何営業日前から、行に満了の日を添えるか (止めている J24b が出る日と同じ)
+const END_NEAR: u32 = 10;
 /// 合意書に返金日が無いときの返金の期限 (計上からの日数。仮)
 const REFUND_DAYS: i64 = 30;
 /// 返金の期限を記録に入れる所 (決まりの表の `due.property`)
@@ -71,6 +75,8 @@ pub(super) struct Log {
     pub approved_at: Option<DateTime<FixedOffset>>,
     sent: Option<NaiveDate>,
     returned: Option<NaiveDate>,
+    /// 業務管理部が「合意書は出さない」と入れた日 (D290)
+    skipped: Option<NaiveDate>,
     refund_due: Option<NaiveDate>,
     refunded: bool,
 }
@@ -109,6 +115,7 @@ impl Log {
         Some(Self {
             sent,
             returned: day(records::CANCEL_DOC_RETURNED).filter(|d| sent.is_none_or(|s| *d >= s)),
+            skipped: after(records::CANCEL_DOC_SKIPPED).map(|(_, at)| at.date_naive()),
             refund_due: day(records::CANCEL_REFUND_DUE),
             refunded: after(records::CANCEL_REFUNDED)
                 .is_some_and(|(v, _)| CancelRefunded::parse(v).is_some()),
@@ -131,6 +138,7 @@ pub(super) fn is_stale(own: &[FlowRecordValue], r: &FlowRecordValue) -> bool {
         records::CANCEL_OK_HEAD => !used(|l| l.head),
         records::CANCEL_DOC_SENT => !used(|l| l.sent.is_some()),
         records::CANCEL_DOC_RETURNED => !used(|l| l.returned.is_some()),
+        records::CANCEL_DOC_SKIPPED => !used(|l| l.skipped.is_some()),
         records::CANCEL_REFUND_DUE => !used(|l| l.refund_due.is_some()),
         records::CANCEL_REFUNDED => !used(|l| l.refunded),
         _ => false,
@@ -263,6 +271,8 @@ pub(super) struct Cancel {
     pub approved: HashMap<String, FlowRecordValue>,
     /// 計上のキャンセルの取引 → J15b の題に添える文
     pub notes: HashMap<String, &'static str>,
+    /// 計上のキャンセルの取引 → 元の契約の満了が近い・過ぎたこと (計上の行の題に添える)
+    pub ends: HashMap<String, String>,
     pub problems: Vec<String>,
 }
 
@@ -329,6 +339,15 @@ pub(super) fn still_open(r: &FlowRecord, go_live: Option<NaiveDate>) -> bool {
         || current_stage_entered(r).is_some_and(|t| go_live.is_none_or(|g| t.date_naive() >= g))
 }
 
+/// 計上の行 (J15・J15c・J15b) に、元の契約の満了の日を添える (D291)
+pub(super) fn add_ends(rows: &mut [FlowRecord], c: &Cancel) {
+    for r in rows {
+        if let Some(n) = c.ends.get(&r.id) {
+            r.title = format!("{}{n}", r.title.trim());
+        }
+    }
+}
+
 /// J15b の行に、相談で入った承認と、添える文を入れる
 pub(super) fn annotate(rows: &mut [FlowRecord], c: &Cancel) {
     for r in rows {
@@ -368,6 +387,7 @@ pub(super) fn judge<'a>(
     booked: &[FlowRecord],
     refunded: Option<&str>,
     cal: &BusinessCalendar,
+    today: NaiveDate,
 ) -> Cancel {
     let mut out = Cancel::default();
     let (mut unread, mut unverified) = (0usize, 0usize);
@@ -404,6 +424,19 @@ pub(super) fn judge<'a>(
         if !l.continued {
             out.hold.insert(id.clone());
         }
+        let closed = ENDED_STAGES.contains(&deal.stage.as_str()) || deal.stage == ENDED_OPTION;
+        let end = day_of(deal, CONTRACT_END).filter(|_| !closed && !l.continued);
+        let ends = match end {
+            Some(e) if today > e => format!("・契約の満了日 {} を過ぎています", e.format("%m/%d")),
+            Some(e) if today >= cal.sub(e, END_NEAR) => {
+                format!("・契約の満了日 {}", e.format("%m/%d"))
+            }
+            _ => String::new(),
+        };
+        if !ends.is_empty() {
+            let note = format!("（{}）", ends.trim_start_matches('・'));
+            (out.ends).extend(l.ids.iter().map(|c| (c.clone(), note.clone())));
+        }
         let mut add = |source: RecordSource, start: DateTime<FixedOffset>, note: &str| {
             let mut r = deal.clone();
             let money = if log.request.refund {
@@ -411,7 +444,7 @@ pub(super) fn judge<'a>(
             } else {
                 "返金なし"
             };
-            r.title = format!("{}（{money}{note}）", r.title.trim());
+            r.title = format!("{}（{money}{ends}{note}）", r.title.trim());
             (r.props).insert(source.start_property().into(), start.to_rfc3339());
             let due = log
                 .refund_due
@@ -429,10 +462,11 @@ pub(super) fn judge<'a>(
             waiting.extend(l.ids);
             continue;
         };
-        match (log.returned, log.sent) {
+        match (log.returned.or(log.skipped), log.sent) {
             (None, None) => add(RecordSource::CancelDoc, approved_at, ""),
             (None, Some(sent)) => {
-                let on = midnight(cal.add(sent, REPLY_AFTER));
+                let on = cal.add(sent, REPLY_AFTER);
+                let on = midnight(end.filter(|e| *e >= sent).map_or(on, |e| e.min(on)));
                 let note = format!("・合意書を送った日 {}", sent.format("%m/%d"));
                 add(RecordSource::CancelReply, on, &note);
             }
@@ -453,7 +487,6 @@ pub(super) fn judge<'a>(
             if log.request.refund && !log.refunded && !l.refunded {
                 add(RecordSource::CancelRefund, at, "");
             }
-            let closed = ENDED_STAGES.contains(&deal.stage.as_str()) || deal.stage == ENDED_OPTION;
             if !closed && !l.continued {
                 let note = if near.is_some_and(|c| c.many) {
                     "。同じ会社の取引が多いので、続きの契約が計上に無いかを先に確かめる"

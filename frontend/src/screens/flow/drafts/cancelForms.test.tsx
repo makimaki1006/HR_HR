@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { FlowRecordValue } from "../../../generated/FlowRecordValue";
-import { cancelValueText, DecisionForm, OK_HEAD, RequestForm } from "./cancelForms";
+import { cancelValueText, DecisionForm, OK_HEAD, RequestForm, SkipDoc } from "./cancelForms";
 
 const request = { reason: "架空の理由", refund: true, amount: 50000, asked_on: "2026-12-10", wish: "" };
 const record = (kind: string, value: unknown): FlowRecordValue => ({
@@ -36,4 +36,19 @@ it("承認は、見ている相談の申し出の日と額を控えて送る", (
     decision: "approve", note: "", asked_on: "2026-12-10", refund: true, amount: 50000,
   });
   expect(cancelValueText("cancel_decision", '{"decision":"decline","note":"続ける"}')).toBe("見送り・続ける");
+});
+
+it("合意書は出さない、は理由を入れて送り、取り消せる", () => {
+  const save = vi.fn().mockResolvedValue(true);
+  const { rerender } = render(<SkipDoc records={[]} busy={false} save={save} />);
+  const button = screen.getByRole<HTMLButtonElement>("button", { name: "合意書は出さない" });
+  expect(button.disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText("合意書を出さない理由"), { target: { value: " 始まる前のため " } });
+  fireEvent.click(button);
+  expect(save).toHaveBeenLastCalledWith("cancel_doc_skipped", "始まる前のため");
+  const saved = { ...record("cancel_doc_skipped", ""), value: "始まる前のため" };
+  rerender(<SkipDoc records={[saved]} busy={false} save={save} />);
+  expect(screen.getByText(/cs@example.test/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "「合意書は出さない」を取り消す" }));
+  expect(save).toHaveBeenLastCalledWith("cancel_doc_skipped", "");
 });

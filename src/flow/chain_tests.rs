@@ -2586,6 +2586,38 @@ async fn cancel_asked(c: &mut Chain) {
     c.step("返金した", "2027-06-01T10:00", &[]).await;
 }
 
+/// 分かれ道: 満了の前にキャンセルの相談が入り、見送られた。満了の続け方 (J24b) はすぐ戻る (D291)
+async fn cancel_declined(c: &mut Chain) {
+    let props = [
+        ("consultant", "201"),
+        ("hubspot_owner_id", "101"),
+        ("contract_start_date", "2027-05-17"),
+        ("contract_expiration_date", "2027-11-16"),
+    ];
+    c.deal(NOU_DEAL, "2027-05-07T10:00", NOU, "1216616082", &props);
+    let decide = ("J24b", "cs1", "2027-11-16");
+    c.step("満了 10 営業日前", "2027-11-01T10:00", &[decide])
+        .await;
+    let ask =
+        r#"{"reason":"架空の理由","refund":false,"amount":null,"asked_on":"2027-11-01","wish":""}"#;
+    c.record_at(NOU_DEAL, "cancel_request", ask, "2027-11-02T09:00")
+        .await;
+    let boss = [("J26", "manager", "2027-11-04")];
+    c.step("キャンセルの相談", "2027-11-02T10:00", &boss).await;
+    c.step("答えの無いまま満了を過ぎた", "2027-11-17T10:00", &boss)
+        .await;
+    for t in titles(c, "J26") {
+        if !t.contains("契約の満了日 11/16 を過ぎています") {
+            c.errors.push(format!("題に満了の日が無い: {t}"));
+        }
+    }
+    let no =
+        r#"{"decision":"decline","note":"","asked_on":"2027-11-01","refund":false,"amount":null}"#;
+    c.record_at(NOU_DEAL, "cancel_ok_manager", no, "2027-11-17T11:00")
+        .await;
+    c.step("見送った", "2027-11-17T12:00", &[decide]).await;
+}
+
 /// 分かれ道: 初回 MTG の日が決まらず、決めた日も過ぎた
 async fn late_first_mtg(c: &mut Chain) {
     c.deal(
@@ -4034,7 +4066,38 @@ async fn all_stories() {
             })
         };
     }
-    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, aa, ab, ac) = futures::join!(
+    let (
+        a,
+        b,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        i,
+        j,
+        k,
+        l,
+        m,
+        n,
+        o,
+        p,
+        q,
+        r,
+        s,
+        t,
+        u,
+        v,
+        w,
+        x,
+        y,
+        z,
+        aa,
+        ab,
+        ac,
+        ad,
+    ) = futures::join!(
         Box::pin(main(true)),
         Box::pin(main(false)),
         branch!("未実施", not_held),
@@ -4064,9 +4127,11 @@ async fn all_stories() {
         branch!("止めている先と前からの分", parked),
         branch!("担当が退職した", owner_left),
         branch!("キャンセルの相談", cancel_asked),
+        branch!("キャンセルの見送り", cancel_declined),
     );
     for c in [
         a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, aa, ab, ac,
+        ad,
     ] {
         c.end(&mut seen, &mut made, &mut errors);
     }

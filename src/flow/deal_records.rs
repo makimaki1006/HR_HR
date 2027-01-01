@@ -83,6 +83,8 @@ pub enum FlowRecordInput {
     CancelRequest,
     /// 相談への答え (承認・見送り)
     CancelDecision,
+    /// 理由の文
+    Reason,
     /// 返金したか相殺したかと、その日
     CancelRefunded,
     /// 入金を確かめたか (計上の取引だけ。入れるのは入金の確かめの行から)
@@ -137,6 +139,7 @@ fn view_of(k: &records::RecordKind) -> FlowRecordKind {
         ),
         records::CANCEL_DOC_SENT => ("解除合意書を送った日", FlowRecordInput::Date),
         records::CANCEL_DOC_RETURNED => ("解除合意書が返った日", FlowRecordInput::Date),
+        records::CANCEL_DOC_SKIPPED => ("解除合意書は出さない", FlowRecordInput::Reason),
         records::CANCEL_REFUND_DUE => ("合意書に書いた返金日", FlowRecordInput::Date),
         records::CANCEL_REFUNDED => ("キャンセルの返金・相殺", FlowRecordInput::CancelRefunded),
         other => (other, FlowRecordInput::Date),

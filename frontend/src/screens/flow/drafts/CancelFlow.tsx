@@ -5,10 +5,12 @@ import {
   DecisionForm,
   DOC_RETURNED,
   DOC_SENT,
+  DOC_SKIPPED,
   OK_HEAD,
   OK_MANAGER,
   REFUND_DUE,
   RefundedForm,
+  SkipDoc,
 } from "./cancelForms";
 
 export default function CancelFlow(props: DraftViewProps) {
@@ -22,18 +24,29 @@ export default function CancelFlow(props: DraftViewProps) {
         <p>解除合意書は HR_HR では作りません。作って送ったら、送った日を入れてください。</p>
         <CancelDay {...form} kind={DOC_SENT} label="合意書を送った日" />
         <CancelDay {...form} kind={REFUND_DUE} label="合意書に書いた返金日（あれば）" future />
+        <details>
+          <summary>合意書を出さないとき</summary>
+          <SkipDoc {...form} />
+        </details>
       </>
     ),
     J26d: (
       <>
         <CancelDay {...form} kind={DOC_RETURNED} label="合意書が返った日" />
         <CancelDay {...form} kind={DOC_SENT} label="合意書を送り直した日" />
+        <details>
+          <summary>合意書を出さないことになったとき</summary>
+          <SkipDoc {...form} />
+        </details>
       </>
     ),
     J26e: (
-      <p>
-        HubSpot の計上に、この契約と同じ会社・同じ契約開始日で、名前に「キャンセル」を入れた取引を作ります。できると、この行は消えます（最大で 1 時間ほど）。
-      </p>
+      <>
+        <p>
+          HubSpot の計上に、この契約と同じ会社・同じ契約開始日で、名前に「キャンセル」を入れた取引を作ります。できると、この行は消えます（最大で 1 時間ほど）。
+        </p>
+        {response.records.some((r) => r.kind === DOC_SKIPPED) && <SkipDoc {...form} />}
+      </>
     ),
     J26f: <RefundedForm {...form} />,
     J26g: (

@@ -88,7 +88,15 @@ const CHECKING: &str = "53282375";
 fn run_with(own: &[FlowRecordValue], stage: &str, near: Option<DealCompanies>) -> Cancel {
     let deals = HashMap::from([(DEAL.to_string(), contract(stage))]);
     let cal = BusinessCalendar::default();
-    judge(own, &deals, |_| near.as_ref(), &[], Some("9999"), &cal)
+    judge(
+        own,
+        &deals,
+        |_| near.as_ref(),
+        &[],
+        Some("9999"),
+        &cal,
+        date("2027-01-20").unwrap(),
+    )
 }
 
 fn run(own: &[FlowRecordValue], deals: Vec<CompanyDeal>) -> Cancel {
@@ -321,6 +329,7 @@ fn 別の会社に付いた計上は見つからないままにし_計上の側�
         &rows,
         None,
         &cal,
+        date("2027-01-20").unwrap(),
     );
     assert_eq!(steps(&c), [CancelBook]);
     assert!(c.notes["51"].contains("元の契約が見つかりません。会社の結び付きを確かめる"));
@@ -332,7 +341,15 @@ fn 別の会社に付いた計上は見つからないままにし_計上の側�
     };
     let (mine, other) = (big("700"), big("800"));
     let of = |id: &str| Some(if id == "52" { &other } else { &mine });
-    let c = judge(&own, &deals, of, &rows, None, &cal);
+    let c = judge(
+        &own,
+        &deals,
+        of,
+        &rows,
+        None,
+        &cal,
+        date("2027-01-20").unwrap(),
+    );
     assert_eq!(steps(&c), [CancelClose]);
     assert!(c.approved.contains_key("51") && !c.approved.contains_key("52"));
     assert!(c.notes["51"].contains("入れ直しは要りません"));
@@ -354,6 +371,7 @@ fn 会社を確かめられない回と_会社の無い契約と_読めない取
         &[],
         None,
         &BusinessCalendar::default(),
+        date("2027-01-20").unwrap(),
     );
     assert!(c.problems[0].contains("読めません"));
     assert!(c.hold.contains(DEAL));
@@ -390,4 +408,75 @@ fn 入れる前の確かめ() {
             good
         );
     }
+}
+
+/// D290
+#[test]
+fn 合意書を出さないと入れれば計上へ進み_取り消せば戻る() {
+    let mut own = approved(0);
+    own.truncate(2);
+    own.push(rec(
+        CANCEL_DOC_SKIPPED,
+        "始まる前の申し出のため",
+        "2027-01-08",
+    ));
+    let c = run(&own, vec![]);
+    assert_eq!(steps(&c), [CancelBook]);
+    assert_eq!(start(&c, CancelBook), date("2027-01-08").unwrap());
+    // 送った後で、返らないまま出さないことにした
+    own.push(rec(CANCEL_DOC_SENT, "2027-01-07", "2027-01-07"));
+    assert_eq!(steps(&run(&own, vec![])), [CancelBook]);
+    own.pop();
+    own[2].value.clear();
+    assert_eq!(steps(&run(&own, vec![])), [CancelDoc]);
+    // 承認の前には入れられず、承認をやり直したら前の分は使わない
+    assert!(refuse(&own[..1], CANCEL_DOC_SKIPPED, "理由").is_some());
+    own[2] = rec(CANCEL_DOC_SKIPPED, "理由", "2027-01-05");
+    assert!(is_stale(&own, &own[2]));
+    assert_eq!(steps(&run(&own, vec![])), [CancelDoc]);
+}
+
+/// D291
+#[test]
+fn 満了が近い相談の行には満了の日を添え_返事待ちでも満了の日には行が出る() {
+    let on = |own: &[FlowRecordValue], deals: Vec<CompanyDeal>, today: &str| {
+        let contracts = HashMap::from([(DEAL.to_string(), contract(RUNNING))]);
+        let near = company(deals);
+        let cal = BusinessCalendar::default();
+        judge(
+            own,
+            &contracts,
+            |_| Some(&near),
+            &[],
+            None,
+            &cal,
+            date(today).unwrap(),
+        )
+    };
+    let own = approved(0);
+    // 満了は 5/31 (月)。10 営業日前は 5/17
+    for (today, want) in [
+        ("2027-05-16", "架空取引（返金なし）"),
+        ("2027-05-17", "架空取引（返金なし・契約の満了日 05/31）"),
+        (
+            "2027-06-01",
+            "架空取引（返金なし・契約の満了日 05/31 を過ぎています）",
+        ),
+    ] {
+        let c = on(&own[..1], vec![], today);
+        assert_eq!(c.rows[&CancelManager][0].title, want, "{today}");
+        assert!(c.hold.contains(DEAL));
+    }
+    // 計上の行にも添える
+    let booked = booking("51", "キャンセル", CHECKING, "2026-12-01", "2027-01-12");
+    let c = on(&own, vec![booked], "2027-06-01");
+    assert_eq!(c.ends["51"], "（契約の満了日 05/31 を過ぎています）");
+    // 合意書の返事を待つ間に満了する
+    let sent = [
+        own[0].clone(),
+        own[1].clone(),
+        rec(CANCEL_DOC_SENT, "2027-05-28", "2027-05-28"),
+    ];
+    let c = on(&sent, vec![], "2027-05-31");
+    assert_eq!(start(&c, CancelReply), date("2027-05-31").unwrap());
 }
