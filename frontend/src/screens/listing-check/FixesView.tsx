@@ -33,6 +33,8 @@ interface FixHint {
   related: { date: string; kind: string; line: string }[];
   made: string;
   has_deal: boolean;
+  /** 引用と要約を外したか（その案件の担当と管理者だけが見られる。D281）。 */
+  text_hidden?: boolean;
 }
 interface FixesResponse {
   made: string;
@@ -398,6 +400,11 @@ function HintBlock({ hint }: { hint: FixHint }) {
         <div className="fx-hint-value">正しい値: {hint.value}</div>
       )}
       {hint.how !== "" && <p className="fx-hint-how">{hint.how}</p>}
+      {hint.text_hidden === true && (
+        <p className="fx-hint-hidden">
+          やり取りの引用と要約は、この案件の担当と管理者だけが見られます
+        </p>
+      )}
       {hint.basis.length > 0 && (
         <ul className="fx-hint-basis">
           {hint.basis.map((b) => (
@@ -414,7 +421,7 @@ function HintBlock({ hint }: { hint: FixHint }) {
                 <span className="fx-hint-date">
                   {x.date} {x.kind}
                 </span>
-                {x.line}
+                {x.line !== "" && x.line}
               </li>
             ))}
           </ul>

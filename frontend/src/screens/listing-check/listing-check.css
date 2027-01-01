@@ -355,6 +355,7 @@
 .fx-hint-value { margin-top: 4px; font-weight: 600; color: #222; }
 .fx-hint-how { margin: 2px 0 0; color: #222; }
 .fx-hint-basis { margin: 4px 0 0; padding-left: 16px; color: #555; }
+.fx-hint-hidden { margin: 4px 0 0; color: #555; font-size: 12px; }
 .fx-hint-related { margin-top: 4px; color: #555; }
 .fx-hint-related summary { cursor: pointer; color: #2b5a7a; }
 .fx-hint-related ul { margin: 4px 0 0; padding-left: 16px; }
