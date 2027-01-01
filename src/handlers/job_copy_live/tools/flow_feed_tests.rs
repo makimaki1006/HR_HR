@@ -259,12 +259,10 @@ fn 数え終えた求人と_始めた日が空の求人と_リクロジは確か
     };
     assert_eq!(one(no_start("2027-06-05")), (1, 0));
     assert_eq!(one(no_start("2027-06-06")), (0, 0));
-    // 取り込みが止まっていれば確かめられない。リクロジは、応募が最後に入った日で見る
-    // (HRハッカーとリクロジは 7 日、ほかは 3 日を超えたら止まっているとみなす。今日は 6/15)
+    // 取り込みが止まっていれば確かめられない。リクロジは一覧の取り込みが無いので、見た日では決めない
+    // (HRハッカーは 7 日、ほかは 3 日を超えたら止まっているとみなす。今日は 6/15)
     for (media, seen, want) in [
-        ("reclogi", None, (0, 1)),
-        ("reclogi", Some("2027-06-08"), (1, 0)),
-        ("reclogi", Some("2027-06-07"), (0, 1)),
+        ("reclogi", None, (1, 0)),
         ("airwork", None, (0, 1)),
         ("airwork", Some("2027-06-12"), (1, 0)),
         ("airwork", Some("2027-06-11"), (0, 1)),
@@ -371,16 +369,6 @@ fn 応募数の項目は見る7日の前の値より大きいときだけ増え�
         assert_eq!(went_up(&h(v), day("2027-06-05")), want, "{v:?}");
     }
     assert!(!went_up(&Value::Null, day("2027-06-05")));
-}
-
-#[test]
-fn リクロジの応募が7日入っていなければ注意に出す() {
-    let note = |d| reclogi_note(d, day(TODAY));
-    assert_eq!(note(Some(day("2027-06-08"))), None);
-    assert!(note(Some(day("2027-06-07")))
-        .unwrap()
-        .contains("06/07 を最後に"));
-    assert!(note(None).unwrap().contains("まだ 1 件も"));
 }
 
 #[test]

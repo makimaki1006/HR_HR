@@ -104,10 +104,8 @@ fn 七日応募が無いときだけ便りを作る() {
         ("hrh", Some("2026-12-11"), true),
         ("hrh", Some("2026-12-10"), false),
         ("hrh", None, false),
-        // リクロジは、応募が最後に入った日
-        ("reclogi", Some("2026-12-11"), true),
-        ("reclogi", Some("2026-12-10"), false),
-        ("reclogi", None, false),
+        // リクロジは一覧の取り込みが無いので、見た日では決めない
+        ("reclogi", None, true),
     ] {
         let mut rows = live.clone();
         rows[0].seen = seen.map(day);
