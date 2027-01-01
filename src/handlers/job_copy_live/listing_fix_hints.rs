@@ -1010,16 +1010,56 @@ fn hints_from(v: &[Vec<String>]) -> HashMap<Key, Value> {
         .collect()
 }
 
+/// 根拠の行に付ける種類（件名と引用を除いた形）。[`basis_text`] がシートに書く形と同じ。
+const BASIS_KINDS: [&str; 6] = [
+    "電話（要約）",
+    "メール（要約）",
+    "MTG（要約）",
+    "メール（顧客から届いた）",
+    "メール（弊社が送った）",
+    "メモ（弊社のメモ）",
+];
+
+/// 「2030-01-05」の形の日付だけを返す。
+fn plain_date(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    let ok = b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            _ => c.is_ascii_digit(),
+        });
+    ok.then_some(s)
+}
+
 /// 根拠の 1 行（「日付 種類（…・件名「…」）「引用」」）から、日付と種類だけを残す。件名も外す。
-fn basis_head(line: &str) -> String {
-    let head = match line.rfind("）「") {
-        Some(i) if line.ends_with('」') => &line[..i + '）'.len_utf8()],
-        _ => line,
-    };
-    match head.find("・件名「") {
-        Some(i) if head.ends_with("」）") => format!("{}）", &head[..i]),
-        _ => head.to_string(),
-    }
+/// 行の頭から見て、日付と決まった種類の後が件名・引用・行の終わりのどれかのときだけ返す。件名と引用の中身は見ないので、
+/// 中にかぎ括弧があっても漏れない。ほかの形の行（引用が改行で分かれた続き・日付の無い行など）は何も返さない。
+fn basis_head(line: &str) -> Option<String> {
+    let date = plain_date(line.get(..10)?)?;
+    let rest = line[10..].strip_prefix(' ')?;
+    BASIS_KINDS
+        .iter()
+        .find(|kind| {
+            let quoted = rest
+                .strip_prefix(**kind)
+                .is_some_and(|r| r.is_empty() || r.starts_with('「'));
+            let with_subject = kind
+                .strip_suffix('）')
+                .and_then(|k| rest.strip_prefix(k))
+                .is_some_and(|r| r.starts_with("・件名「"));
+            quoted || with_subject
+        })
+        .map(|kind| format!("{date} {kind}"))
+}
+
+/// 関係するやり取りの 1 件から、日付と種類だけを残す。知らない形の値は空にする。
+fn related_head(x: &Value) -> Value {
+    let date = x["date"].as_str().and_then(plain_date).unwrap_or("");
+    let kind = x["kind"]
+        .as_str()
+        .filter(|k| matches!(*k, "電話" | "メール" | "MTG"))
+        .unwrap_or("");
+    json!({"date": date, "kind": kind, "line": ""})
 }
 
 /// 見る人ごとに、引用と要約を外す（D281）。その行の取引の担当（取引の担当・コンサル担当）と管理者だけが文を見られ、
@@ -1045,15 +1085,12 @@ pub(super) fn gate_hint(hint: &mut Value, scope: &super::deal_access::PromiseSco
     let (basis, related, hidden) = if full {
         (basis, related, false)
     } else {
-        let short: Vec<String> = basis.iter().map(|l| basis_head(l)).collect();
+        let short: Vec<String> = basis.iter().filter_map(|l| basis_head(l)).collect();
         let hidden = short != basis
             || related
                 .iter()
                 .any(|x| x["line"].as_str().is_some_and(|l| !l.is_empty()));
-        let related = related
-            .iter()
-            .map(|x| json!({"date": x["date"], "kind": x["kind"], "line": ""}))
-            .collect();
+        let related = related.iter().map(related_head).collect();
         (short, related, hidden)
     };
     map.insert("basis".into(), json!(basis));
