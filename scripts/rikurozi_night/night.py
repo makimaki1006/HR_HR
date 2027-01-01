@@ -13,6 +13,7 @@
 import argparse
 import csv
 import datetime
+import http.client
 import json
 import os
 import resource
@@ -36,6 +37,9 @@ READ_ENV = ('HUBSPOT_ACCESS_TOKEN', 'ZOOM_ACCOUNT_ID', 'ZOOM_CLIENT_ID', 'ZOOM_C
             'RIKUROZI_NIGHT_ZOOM_DEPTS', 'RIKUROZI_NIGHT_INTERNAL_DOMAINS')
 NEED_ENV = (*store.R2_ENV, 'RIKUROZI_NIGHT_AGE_KEY', 'RIKUROZI_NIGHT_COMPANY_HOLIDAYS')
 HEARTBEAT = '毎朝の数（Render）'
+# 月の費用の見込みが線の内の回だけ送る。超えると届かなくなり、朝の知らせでオーナーだけに出る
+COST_HEARTBEAT = '毎朝の数の費用が月3.4ドルの内'
+COST_LIMIT = 3.4
 
 
 class Failed(Exception):
@@ -64,20 +68,27 @@ def next_block(now):
 
 def heartbeat(name):
     """動いたことを HR_HR の見張りへ送る。届かなくなると、朝の知らせでオーナーだけに「止まっている」と出る。"""
-    url, token = os.environ.get('RIKUROZI_NIGHT_HEARTBEAT_URL'), os.environ.get('RIKUROZI_NIGHT_HEARTBEAT_TOKEN')
+    url, token = (os.environ.get(f'RIKUROZI_NIGHT_HEARTBEAT_{k}', '').strip() for k in ('URL', 'TOKEN'))
     if not url or not token:
         return say('heartbeat skipped (設定が無い。止まっても知らせは出ない)')
     body = json.dumps({'name': name, 'at': datetime.datetime.now(JST).isoformat(timespec='seconds')}).encode()
-    req = urllib.request.Request(url, data=body, method='POST',
-                                 headers={'Content-Type': 'application/json', 'X-Api-Token': token})
-    for _ in range(3):
+    for left in (2, 1, 0):
         try:
+            req = urllib.request.Request(url, data=body, method='POST',
+                                         headers={'Content-Type': 'application/json', 'X-Api-Token': token})
             urllib.request.urlopen(req, timeout=30).close()
-            return say('heartbeat ok')
-        except OSError as e:
+            return say(f'heartbeat ok name={name}')
+        except (OSError, ValueError, http.client.HTTPException) as e:  # 文には URL や鍵が入りうるので、型だけを出す
             reason = getattr(e, 'code', type(e).__name__)
-            time.sleep(5)
-    say(f'heartbeat failed reason={reason}')
+            if left:
+                time.sleep(5)
+    say(f'heartbeat failed name={name} reason={reason}')
+
+
+def month_cost(minutes, sent):
+    """この回が 31 日続いたときの月の費用 (ドル) の上の見込み。
+    cron は 1 分 0.00058 ドル (最低 1 ドル)、送る量は込みの分を全部使い切っているとして 1GB 0.15 ドル。"""
+    return max(1.0, minutes * 31 * 0.00058) + sent / 1e9 * 31 * 0.15
 
 
 class Night:
@@ -149,20 +160,6 @@ class Night:
                 if os.path.exists(packed):
                     os.remove(packed)
         raise Failed('restore')
-
-    def trim(self):
-        """使わない控え (ops_raw_links。書くだけで、どこからも読まない) を空にする。空きが大きければ詰め直す。"""
-        db = sqlite3.connect(self.db, isolation_level=None)
-        db.execute('DELETE FROM ops_raw_links')
-        free, page = (db.execute(f'PRAGMA {p}').fetchone()[0] for p in ('freelist_count', 'page_size'))
-        if free * page > GIB // 2:
-            small = self.db + '.small'
-            db.execute('VACUUM INTO ?', (small,))
-            db.close()
-            os.replace(small, self.db)
-            say(f'step=compact ok db_gib={os.path.getsize(self.db) / GIB:.2f}')
-        else:
-            db.close()
 
     # --- 読む ---
 
@@ -288,14 +285,18 @@ class Night:
 
     # --- 置く ---
 
-    def keep_numbers(self, r2, box):
-        """その日に作った数を、比べる用に置く。"""
+    def pack_numbers(self, box):
+        """その日に作った数を、比べる用に包む。"""
         tar, packed = (os.path.join(self.work, n) for n in ('numbers.tar', 'numbers.tar.zst.age'))
         subprocess.run(['tar', '-C', self.run, '-cf', tar, 'export', 'views'], check=True)
         _, sha = box.pack(tar, packed)
+        os.remove(tar)
+        return packed, sha
+
+    def put_numbers(self, r2, packed, sha):
+        """DB を切り替えた後に置く (切り替わらなかった回の数を、比べる側に「できた」と数えさせない)。"""
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
         r2.put_file(f'numbers/{self.until}-{stamp}.tar.zst.age', packed, sha)
-        os.remove(tar)
         os.remove(packed)
         say('step=numbers ok')
 
@@ -355,29 +356,32 @@ def main():
         night = Night(work, until, a.handoff)
         previous = night.restore(r2, box, versions)
         versions = versions[versions.index(previous):]  # 使えなかった新しい版は残さない
-        night.trim()
+        store.trim(night.db, say)
         meetings = night.read(deadline)
         night.make(meetings, previous)
-        night.trim()
+        store.trim(night.db, say)
         if night.ask('PRAGMA quick_check') != [('ok',)]:
             raise Failed('quick_check')
         used = sum(e.stat().st_size for d, _, _ in os.walk(work) for e in os.scandir(d) if e.is_file())
         # Linux の ru_maxrss は KiB。一番メモリを使った子 1 つの最大
         peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
         say(f'size work_gib={used / GIB:.2f} child_peak_mib={peak:.0f}')
-        night.keep_numbers(r2, box)
+        numbers = night.pack_numbers(box)
         kept = store.publish(r2, box, night.db, until, work, versions, night.warnings, say)
         say(f'step=publish ok versions={len(kept)}')
+        night.put_numbers(r2, *numbers)
         try:
             say(f'step=prune removed={store.prune(r2, kept)}')
         except store.StoreError as e:
             say(f'step=prune warn reason={e}')
-        # 見込み: cron は 1 分 0.00058 ドル (最低 1 ドル)、送る量は込みの分を全部使い切っているときで 1GB 0.15 ドル
         minutes = (time.monotonic() - T0) / 60
-        month = max(1.0, minutes * 30 * 0.00058) + r2.sent / 1e9 * 30 * 0.15
-        say(f'cost minutes={minutes:.0f} sent_mb={r2.sent / 1e6:.0f} month_usd_max={month:.1f}')
+        month = month_cost(minutes, r2.sent)
+        say(f'cost minutes={minutes:.0f} sent_mb={r2.sent / 1e6:.0f} month_usd_max={month:.2f} '
+            f'limit={COST_LIMIT} over={"yes" if month > COST_LIMIT else "no"}')
         say(f'RESULT ok until={until} warnings={",".join(night.warnings) or "none"} elapsed={minutes * 60:.0f}s')
         heartbeat(HEARTBEAT)
+        if month <= COST_LIMIT:
+            heartbeat(COST_HEARTBEAT)
         return 0
     except Failed as e:
         say(f'RESULT failed step={e} until={until}')

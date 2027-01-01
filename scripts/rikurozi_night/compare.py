@@ -26,7 +26,7 @@ import store  # noqa: E402
 HEARTBEAT = '毎朝の数が Mac と合った'
 # 合ったとみなす線 (仮)。読む時刻が違うので、その間に HubSpot で変わった分は違ってよい
 VALUE_ABS, VALUE_RATE, ROW_RATE = 2, 0.005, 0.98
-GOAL_DAYS = 7
+GOAL_DAYS = 7  # 営業日で数える。休みの日は動きがほとんど無く、合っても確かめたことにならない
 # 比べない物: FB の記録 (Render はシートを読まない) と、毎回の動き方そのものを見る見張り (R5)・FB の見張り (R18)
 SKIP_FILES = {'watch/watch_feedback.csv'}
 SKIP_RULES = {'R5', 'R18'}
@@ -106,11 +106,18 @@ def mac_done(root, until):
     return bool(last) and ' RESULT ok ' in last[-1]
 
 
-def streak(history, until):
-    """until から前へ、続けて合った日数。"""
+def days_off(root, until):
+    """Mac がその日に使った休みの表 (祝日と会社の休み)。"""
+    with open(os.path.join(root, 'runs', until, 'holidays.csv'), encoding='utf-8-sig', newline='') as f:
+        return {r['day'] for r in csv.DictReader(f)}
+
+
+def streak(history, until, off):
+    """until から前へ、続けて合った間の営業日の数。休みの日は数えないが、合わなければそこで切れる。"""
     days, d = 0, datetime.date.fromisoformat(until)
     while history.get(d.isoformat()) == '合った':
-        days, d = days + 1, d - datetime.timedelta(days=1)
+        days += d.weekday() < 5 and d.isoformat() not in off
+        d -= datetime.timedelta(days=1)
     return days
 
 
@@ -162,9 +169,10 @@ def main():
         w.writeheader()
         w.writerows(history[d] for d in sorted(history))
     os.replace(path + '.tmp', path)
-    days = streak({k: v['verdict'] for k, v in history.items()}, until)
+    days = 0 if verdict != '合った' else streak(
+        {k: v['verdict'] for k, v in history.items()}, until, days_off(a.mac, until))
 
-    print(f'{until} {verdict} (同じ行 {same} / Mac の行 {rows}、続けて合った日 {days} / {GOAL_DAYS})')
+    print(f'{until} {verdict} (同じ行 {same} / Mac の行 {rows}、続けて合った営業日 {days} / {GOAL_DAYS})')
     for k, v in values.items():
         print(f'  {k}: Mac {v["mac"]:g} / Render {v["render"]:g}')
     for b in bad:

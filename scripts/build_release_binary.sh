@@ -1,5 +1,5 @@
 #!/bin/bash
-# 本番に載せる実行ファイル (rust_dashboard・consulting_sync・rikurozi_ops) を作る。
+# 本番に載せる実行ファイル (rust_dashboard・consulting_sync) を作る。
 # GitHub Actions (.github/workflows/release-binary.yml) が rust:1.98-slim-bookworm のコンテナの中で動かす。
 #   /src  リポジトリ (読むだけ)
 #   /out  できた物と、使ったメモリの記録
@@ -37,8 +37,8 @@ watcher=$!
 # 2027-01-01 の実測 (-j 1) は 8.8 GiB で、型の検査から metadata までの解析だけでほぼその量になる。
 # codegen-units・LTO・opt-level を変えても 8 GiB を下回らなかった (Render の中で作るのをやめた理由)。
 cargo build --release --locked -j 2 --lib
-cargo build --release --locked --bin rust_dashboard --bin consulting_sync --bin rikurozi_ops
+cargo build --release --locked --bin rust_dashboard --bin consulting_sync
 kill "$watcher"
 
-cp target/release/rust_dashboard target/release/consulting_sync target/release/rikurozi_ops /out/
-sha256sum /out/rust_dashboard /out/consulting_sync /out/rikurozi_ops
+cp target/release/rust_dashboard target/release/consulting_sync /out/
+sha256sum /out/rust_dashboard /out/consulting_sync

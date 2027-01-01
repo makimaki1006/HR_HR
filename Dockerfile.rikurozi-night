@@ -1,5 +1,5 @@
 # ===== 毎朝の数 (rikurozi_ops) を動かすイメージ (Render の cron job 用。docs/rikurozi_ops/night-cron.md) =====
-# 実行ファイルはここでは作らず、アプリと同じく GitHub Actions が作った物を取る (Dockerfile の説明を参照)。
+# 実行ファイルはここでは作らず、GitHub Actions の「Rikurozi ops binary」(手で動かす。アプリの物とは別) が作った物を取る。
 # 置き場とメモリが足りるかを 1 回だけ測る命令 (probe.py) も入っている。
 #
 # 道具: zstd = DB の圧縮、age = 置く前の暗号化、python3 = 手順、sqlite3 は Python に付いている物を使う。
@@ -24,10 +24,12 @@ RUN mkdir -p /work
 ENV SQLITE_TMPDIR=/work
 
 WORKDIR /app
-# ビルド中のコミットの物だけを取る。無い・sha256 が合わないときは必ず失敗する
+# ビルド中のコミットの物だけを取る。無い・sha256 が合わないときは必ず失敗する。
+# 先に作っておく物なので、長くは待たない (待つ間も Render の組み立ての分を使うため)
 COPY scripts/download_app_binary.sh scripts/download_app_binary.sh
 ARG RENDER_GIT_COMMIT=""
-RUN bash scripts/download_app_binary.sh rikurozi_ops "${RENDER_GIT_COMMIT}" /app/rikurozi_ops
+RUN BINARY_WAIT_SECS=60 BINARY_BASE_URL=https://github.com/makimaki1006/HR_HR/releases/download/rikurozi-ops-binary \
+    bash scripts/download_app_binary.sh rikurozi_ops "${RENDER_GIT_COMMIT}" /app/rikurozi_ops
 
 COPY scripts/rikurozi_night/ scripts/rikurozi_night/
 

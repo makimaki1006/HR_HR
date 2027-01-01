@@ -14,6 +14,8 @@ import hmac
 import http.client
 import json
 import os
+import re
+import sqlite3
 import subprocess
 import time
 import urllib.parse
@@ -43,6 +45,9 @@ class R2:
 
     def __init__(self, env):
         endpoint, self.bucket, self.key_id, self.secret = (env[k].strip() for k in R2_ENV)
+        for name in R2_ENV:
+            if not re.fullmatch(r'[!-~]+', env[name].strip()):
+                raise StoreError(f'{name} に使えない字が入っています')
         u = urllib.parse.urlsplit(endpoint)
         if u.path.strip('/') or not u.hostname:
             raise StoreError('接続先は https://<アカウント>.r2.cloudflarestorage.com の形で入れてください')
@@ -70,9 +75,9 @@ class R2:
                    f'AWS4-HMAC-SHA256 Credential={self.key_id}/{scope}, SignedHeaders={names}, Signature={k.hex()}'}
         if body is not None:
             headers['Content-Length'] = str(length)
+        self.sent += length  # 途中で切れた分も、送った量に数える
         try:
             conn.request(method, path + ('?' + q if q else ''), body=body, headers=headers)
-            self.sent += length
             return conn, conn.getresponse()
         except BaseException:
             conn.close()
@@ -157,6 +162,20 @@ class R2:
         if d.get('format') != 1 or not d.get('versions'):
             raise StoreError('current.json の形が違います')
         return d
+
+
+def trim(path, say=print):
+    """使わない控え (ops_raw_links。書くだけで、どこからも読まない) を空にする。空きが大きければ詰め直す。"""
+    db = sqlite3.connect(path, isolation_level=None)
+    db.execute('DELETE FROM ops_raw_links')
+    free, page = (db.execute(f'PRAGMA {p}').fetchone()[0] for p in ('freelist_count', 'page_size'))
+    small = path + '.small' if free * page > 2**29 else None
+    if small:
+        db.execute('VACUUM INTO ?', (small,))
+    db.close()
+    if small:
+        os.replace(small, path)
+        say(f'step=compact ok db_gib={os.path.getsize(path) / 2**30:.2f}')
 
 
 def file_sha256(path):

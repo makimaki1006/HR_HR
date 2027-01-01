@@ -21,9 +21,9 @@ LLVM に入る前 (型の検査・借用の検査・作る関数の洗い出し)
 
 ## 流れ
 
-1. main に入ると、`.github/workflows/release-binary.yml` (Release binary) が `rust:1.98-slim-bookworm` の中で `rust_dashboard` と `consulting_sync` と `rikurozi_ops` (毎朝の数。`docs/rikurozi_ops/night-cron.md`) を作る。最適化の設定は `Cargo.toml` の `[profile.release]` のまま。
+1. main に入ると、`.github/workflows/release-binary.yml` (Release binary) が `rust:1.98-slim-bookworm` の中で `rust_dashboard` と `consulting_sync` を作る。最適化の設定は `Cargo.toml` の `[profile.release]` のまま。
 2. 本番と同じ `debian:bookworm-slim` の中で起動し、`/health` が返ることを確かめる (DB・鍵なし)。
-3. Release `app-binaries` に 4 つ置く: `rust_dashboard-<コミット>.gz`・`consulting_sync-<コミット>.gz`・`rikurozi_ops-<コミット>.gz`・`SHA256SUMS-<コミット>.txt`。新しいほうから 10 コミット分を残し、古い物を消す (消すのは、この Release の中の、この名前の物だけ)。
+3. Release `app-binaries` に 3 つ置く: `rust_dashboard-<コミット>.gz`・`consulting_sync-<コミット>.gz`・`SHA256SUMS-<コミット>.txt`。新しいほうから 10 コミット分を残し、古い物を消す (消すのは、この Release の中の、この名前の物だけ)。
 4. Render が画像を作るとき、`scripts/download_app_binary.sh` がビルド中のコミット (`RENDER_GIT_COMMIT`) の物だけを取り、sha256 を確かめて入れる。まだ無ければ最長 40 分待つ。無い・合わないときは必ず失敗し、別のコミットの物は入れない (動いている本番はそのまま)。
 5. 同じスクリプトが、実行ファイルの隣に `rust_dashboard.commit` (コミットの番号) を書く。`/health` の `commit`・決まった時刻の反映 (`docs/scheduled_deploy.md`)・「本番に出ていない」の見張りは、この番号だけで動いている版を見分ける。画像に入っているので、Rollback しても中身と合う。読めなければ `/health` は `unknown` になり、自動では出さず、見張りの表に「番号が分からない」と出る。
 

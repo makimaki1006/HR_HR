@@ -2,6 +2,7 @@
 
 - 鍵は環境変数から読む。値は表示しない・ログに出さない。
 - 失敗の文には HTTP の番号と API の種類だけを入れ、応答の本文は入れない（ID・名前が入りうるため）。
+  思わぬ失敗も、型と行だけを出す（Python の既定の文は、送ろうとした見出しを鍵ごと出すことがある）。
 - 書き込みの API は呼ばない（GET と、検索・batch read の POST だけ）。
 """
 import base64
@@ -9,6 +10,7 @@ import http.client
 import json
 import os
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -28,11 +30,30 @@ class ApiError(RuntimeError):
         self.zoom_code = str(zoom_code)
 
 
+def quiet_error(kind, value, tb):
+    """止まるときに出すのは、自分で書いた文か、型と行だけ。"""
+    while tb and tb.tb_next:
+        tb = tb.tb_next
+    at = f'{os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}' if tb else '?'
+    print(f'{value if kind is ApiError else kind.__name__} at={at}', file=sys.stderr, flush=True)
+
+
+sys.excepthook = quiet_error
+
+
+def secret(name):
+    """鍵を読む。貼ったときに付いた前後の空白・改行は落とす。途中に使えない字があれば、名前だけを出して止める。"""
+    value = os.environ.get(name, '').strip()
+    if not re.fullmatch(r'[!-~]+', value):
+        raise ApiError(f'{name} が空か、使えない字が入っています')
+    return value
+
+
 class HubSpot:
     GAP = {'search': 1.0, 'other': 0.34}
 
     def __init__(self):
-        self.token = os.environ['HUBSPOT_ACCESS_TOKEN']
+        self.token = secret('HUBSPOT_ACCESS_TOKEN')
         self.last = {'search': 0.0, 'other': 0.0}
         self.calls = {'search': 0, 'other': 0}
 
@@ -81,9 +102,9 @@ class Zoom:
     def _token(self):
         if time.time() < self.until:
             return self.tok
-        q = urllib.parse.urlencode({'grant_type': 'account_credentials', 'account_id': os.environ['ZOOM_ACCOUNT_ID']})
+        q = urllib.parse.urlencode({'grant_type': 'account_credentials', 'account_id': secret('ZOOM_ACCOUNT_ID')})
         r = urllib.request.Request('https://zoom.us/oauth/token?' + q, method='POST')
-        basic = base64.b64encode((os.environ['ZOOM_CLIENT_ID'] + ':' + os.environ['ZOOM_CLIENT_SECRET']).encode()).decode()
+        basic = base64.b64encode((secret('ZOOM_CLIENT_ID') + ':' + secret('ZOOM_CLIENT_SECRET')).encode()).decode()
         r.add_header('Authorization', 'Basic ' + basic)
         for attempt in range(5):
             try:
