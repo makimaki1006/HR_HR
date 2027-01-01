@@ -170,15 +170,16 @@ pub(crate) async fn refresh() -> (bool, PhoneRead) {
     }
 }
 
-/// 稼働中の取引の約束を引く（周回から）。失敗は人に見せる文で返す。
+/// 稼働中の取引の約束を引く（周回が裏で走らせる組み立てから）。失敗は人に見せる文で返す。
 /// 手元の記録が `since` から変わっていなければ `None`。`phone` は、直前の取り直しの結果 (していなければ `Held`)
 pub(crate) async fn read(
     phone: PhoneRead,
     since: Option<PromiseStamp>,
 ) -> Result<Option<PromiseRead>, String> {
     use crate::handlers::job_copy_live::{deal_access, mtg_promises, ToolError};
-    /// 数百件の取引の記録を組み立てるので、周回を長く止めないための上限
-    const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+    /// 数百件の取引の記録を組み立てるので、数分かかることがある。周回は待たず裏で走らせる (`worker`)。
+    /// これは止まったときに「組み立て中」を戻すための上限 (仮。組み立て自体は途中で止められない)
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
     let Some(service) = deal_access::registered() else {
         return Err("案件管理の読み取りが始まっていません".into());
     };
@@ -195,7 +196,7 @@ pub(crate) async fn read(
         Ok(Err(ToolError::Preparing)) => Err("案件の一覧を準備しています".into()),
         Ok(Err(ToolError::Cannot(why))) => Err(why),
         Ok(Err(ToolError::Read(_))) => Err("案件の記録を読めませんでした".into()),
-        Err(_) => Err("時間内に読めませんでした".into()),
+        Err(_) => Err("20 分たっても組み立て終わりませんでした".into()),
     }
 }
 
