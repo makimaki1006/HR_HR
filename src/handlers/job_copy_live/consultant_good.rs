@@ -75,6 +75,18 @@ fn signals(
     }
     flags
 }
+/// 担当でない人に返すときは、前向きな話の札を 1 文に替え、全文を付けない。
+const POSITIVE_HIDDEN: &str = "MTG：前向きな話が記録されています";
+fn hide_positive(row: &mut Value) {
+    if let Some(flags) = row["good_flags"].as_array_mut() {
+        for flag in flags.iter_mut().filter(|f| f["key"] == "positive") {
+            flag["label"] = json!(POSITIVE_HIDDEN);
+            if let Some(map) = flag.as_object_mut() {
+                map.remove("full");
+            }
+        }
+    }
+}
 fn good_rows(
     mut rows: Vec<Value>,
     apps: &Applications,
@@ -160,8 +172,13 @@ pub(super) async fn read(
                 owner.as_deref(),
             )
         });
+        // 前向きな話の文は、その案件の担当（取引の担当・コンサル担当）と管理者だけに返す (D275)。
+        let scope = super::deal_access::promise_scope(&state, &email).await;
         for row in &mut rows {
             let id = row["deal_id"].as_str().unwrap_or_default().to_string();
+            if !scope.allows(&id) {
+                hide_positive(row);
+            }
             row["company"] = json!(snapshot.companies.get(&id).and_then(|c| c.1.as_deref()));
             if let Some(deal) = snapshot.deals.get(&id) {
                 row["contract_count"] = json!(super::todo_signals::contract_count(&deal.record));
@@ -213,6 +230,22 @@ mod tests {
             meta: empty,
             all_cached: true,
         }
+    }
+    /// 担当でない人には、前向きな話の札を 1 文にし、全文を返さない。ほかの札と並びは変えない。
+    #[test]
+    fn positive_text_is_hidden_for_others() {
+        let mut row = json!({"deal_id":"d1","cpa":1.0,"cpa_band_median":2.0});
+        let text = "前向きな話の作り物の文。".repeat(5);
+        row["good_flags"] = json!(signals(&row, Some(&(1, 9)), Some(&text)));
+        let kept = row.clone();
+        hide_positive(&mut row);
+        let flags = row["good_flags"].as_array().unwrap();
+        assert_eq!(flags.len(), 3);
+        assert_eq!(flags[..2], kept["good_flags"].as_array().unwrap()[..2]);
+        assert_eq!(flags[2]["label"], POSITIVE_HIDDEN);
+        assert!(flags[2].get("full").is_none());
+        assert!(!row.to_string().contains("作り物"));
+        assert!(kept.to_string().contains("作り物"));
     }
     /// Zoom を一度も読めていない間は、案件を出さず「未取得」の印を返す。前の値があるときは、その時刻も返す。
     #[test]

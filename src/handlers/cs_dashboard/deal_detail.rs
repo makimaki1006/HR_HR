@@ -838,6 +838,92 @@ pub(crate) fn gate_transcripts(
     }
 }
 
+/// 議事の約束の文・発言の引用・電話の要約（「次にやること」を含む）を、その案件の担当（コンサル担当・取引の担当者）と
+/// 管理者のときだけ残す（D275。「今日の MTG」の D146 と同じ相手）。ほかの人には件数（`hidden_promises`）だけを返す。
+/// MTG は議事から書いた文（約束・懸念・前向きな点・リスクの理由・次回予定）を全部外し、リスクの区分だけを残す
+/// （案件管理の「過去の連絡」の議事の本文と同じ範囲）。電話は要約・次にやること・懸念を外す。
+pub(crate) fn gate_promises(v: &mut Value, allowed: bool) {
+    v["meta"]["promise_access"] = json!(if allowed { "full" } else { "limited" });
+    if allowed {
+        return;
+    }
+    let mut total = 0usize;
+    for event in v["events"].as_array_mut().into_iter().flatten() {
+        let n = match event["kind"].as_str() {
+            Some("mtg") => hide_minutes(event),
+            Some("call") => hide_call_summary(event),
+            _ => continue,
+        };
+        total += n;
+    }
+    v["meta"]["hidden_promises"] = json!(total);
+}
+
+/// 議事の文を外し、約束の件数を返す。約束の件数は「次回までの約束」の数（無ければ「やること」を読点で分けた数）。
+pub(crate) fn hide_minutes(event: &mut Value) -> usize {
+    let promises = event["promises"].as_array().map_or(0, Vec::len);
+    let n = if promises > 0 {
+        promises
+    } else {
+        todo_parts(event["todo"].as_str().unwrap_or(""))
+    };
+    let had = ["todo", "concern", "positive", "risk_reason", "next"]
+        .iter()
+        .any(|k| event[*k].as_str().is_some_and(|t| !t.trim().is_empty()))
+        || promises > 0
+        || event["decided"].as_array().is_some_and(|d| !d.is_empty());
+    for k in ["todo", "concern", "positive", "risk_reason", "next"] {
+        if event.get(k).is_some() {
+            event[k] = Value::Null;
+        }
+    }
+    for k in ["promises", "decided"] {
+        if event.get(k).is_some() {
+            event[k] = json!([]);
+        }
+    }
+    if had {
+        event["text_hidden"] = json!(true);
+        event["hidden_promises"] = json!(n);
+    }
+    n
+}
+
+/// 議事 1 件の約束の件数。「次回までの約束」の数、無ければ「やること」を読点で分けた数。
+pub(crate) fn promise_count(extracted: &str, todo: &str) -> usize {
+    match promises_of(extracted).as_array().map_or(0, Vec::len) {
+        0 => todo_parts(todo),
+        n => n,
+    }
+}
+
+/// 「やること」の列は約束を読点でつないだもの（`consulting_sync::mtg::sheet`）。
+pub(crate) fn todo_parts(todo: &str) -> usize {
+    todo.split('、').filter(|x| !x.trim().is_empty()).count()
+}
+
+fn hide_call_summary(event: &mut Value) -> usize {
+    let summary = &mut event["summary"];
+    if !summary.is_object() {
+        return 0;
+    }
+    let n = crate::handlers::job_copy_live::call_next_sentences(
+        summary["next_action"].as_str().unwrap_or(""),
+    )
+    .count();
+    let had = ["summary", "next_action", "concern"]
+        .iter()
+        .any(|k| summary[*k].as_str().is_some_and(|t| !t.trim().is_empty()));
+    for k in ["summary", "next_action", "concern"] {
+        summary[k] = Value::Null;
+    }
+    if had {
+        summary["text_hidden"] = json!(true);
+        summary["hidden_promises"] = json!(n);
+    }
+    n
+}
+
 /// メールの件名を、その案件の担当と管理者のときだけ残す（応募者の名前が入ることがあるため）。
 /// 応募者あてのメールの印はシートに無く、件名だけでは見分けきれないので、メールは全部外す
 /// （案件管理の「過去の連絡」と同じ。`contact_links::SUBJECT_RULE`）。

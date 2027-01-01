@@ -97,6 +97,79 @@ fn owner_access(
     }
 }
 
+/// 議事の約束の文・発言の引用・電話の要約（「次にやること」を含む）を返してよい取引（D146・D275）。
+/// コンサル担当・取引の担当者・管理者だけ。決められないとき（担当の情報をまだ読めていない・古い）は、どの取引も返さない。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PromiseScope {
+    /// 管理者。全部の取引。
+    All,
+    /// この取引だけ（空なら、どの取引も返さない）。
+    Deals(std::collections::BTreeSet<String>),
+}
+
+impl Default for PromiseScope {
+    fn default() -> Self {
+        Self::Deals(Default::default())
+    }
+}
+
+impl PromiseScope {
+    pub(crate) fn allows(&self, deal: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Deals(deals) => !deal.trim().is_empty() && deals.contains(deal.trim()),
+        }
+    }
+}
+
+/// 取引ごとの判定は、「今日の MTG」（D146、`mtg_reminder::gate`）と同じ [`owner_access`] を、
+/// コンサル担当と取引の担当者の 2 つの項目に当てたもの。
+fn promise_deals(
+    snapshot: Option<&owner_todo::Snapshot>,
+    read_at: Option<Instant>,
+    email: &str,
+) -> PromiseScope {
+    let Some(s) = snapshot else {
+        return PromiseScope::default();
+    };
+    PromiseScope::Deals(
+        s.deals
+            .keys()
+            .filter(|deal| {
+                [CONSULTANT, DEAL_OWNER]
+                    .iter()
+                    .any(|field| owner_access(snapshot, read_at, deal, email, field).is_full())
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
+/// 見ている人に、議事の約束などを返してよい取引の集まり。メールが空なら、どの取引も返さない。
+pub(crate) async fn promise_scope(state: &AppState, email: &str) -> PromiseScope {
+    promise_scope_with(state, SERVICE.get().map(Arc::as_ref), email).await
+}
+
+/// [`promise_scope`] の中身（担当の情報を持つ案件管理の読み取りを渡す）。
+pub(crate) async fn promise_scope_with(
+    state: &AppState,
+    service: Option<&JobReadService>,
+    email: &str,
+) -> PromiseScope {
+    if email.trim().is_empty() {
+        return PromiseScope::default();
+    }
+    let lookup = rbac::lookup_role(state, &rbac::global_role_cache(), email, Instant::now()).await;
+    if rbac::finalize_role(lookup, email, &state.config.admin_emails).is_admin() {
+        return PromiseScope::All;
+    }
+    let Some(service) = service else {
+        return PromiseScope::default();
+    };
+    let view = owner_todo::view(service).await;
+    promise_deals(view.snapshot.as_deref(), view.read_at, email)
+}
+
 /// 登録した案件管理の読み取りで判定する（案件管理の外から呼ぶとき）。
 pub(crate) async fn deal_access(state: &AppState, deal: &str, email: &str) -> DealAccess {
     deal_access_with(state, SERVICE.get().map(Arc::as_ref), deal, email).await

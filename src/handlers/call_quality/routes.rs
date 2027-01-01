@@ -988,6 +988,20 @@ where
     Ok((q, ignored))
 }
 
+/// データブラウザで見ている人。管理者か（メールの件名と電話の文字起こしの全文）と、
+/// 議事の約束などを返してよい取引（D275、案件の詳細と同じ相手）。
+async fn browser_viewer(state: &AppState, session: &Session) -> tabs::p7_data_browser::Viewer {
+    let email: Option<String> = session.get(SESSION_USER_KEY).await.ok().flatten();
+    tabs::p7_data_browser::Viewer {
+        admin: viewer_is_admin(state, session).await,
+        promises: crate::handlers::job_copy_live::deal_access::promise_scope(
+            state,
+            email.as_deref().unwrap_or(""),
+        )
+        .await,
+    }
+}
+
 /// 見ている人が管理者か（CRM と同じ判定）。データブラウザでメールの件名と電話の文字起こしの全文を見せる相手を決める。
 async fn viewer_is_admin(state: &AppState, session: &Session) -> bool {
     use crate::crm::rbac;
@@ -1011,12 +1025,12 @@ async fn p7_browse(
     Json(body): Json<serde_json::Value>,
 ) -> Result<Response, CqError> {
     let s = cq()?;
-    let admin = viewer_is_admin(&app, &session).await;
+    let viewer = browser_viewer(&app, &session).await;
     let (q, ignored) = from_json_body::<tabs::p7_data_browser::BrowseQuery>("p7", body)?;
     finish(
         "p7",
         ignored,
-        tabs::p7_data_browser::handle_browse(&s.store, &s.client, q, admin).await,
+        tabs::p7_data_browser::handle_browse(&s.store, &s.client, q, &viewer).await,
     )
 }
 
@@ -1032,9 +1046,9 @@ async fn p7_export(
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<tabs::p7_data_browser::CsvExport>, CqError> {
     let s = cq()?;
-    let admin = viewer_is_admin(&app, &session).await;
+    let viewer = browser_viewer(&app, &session).await;
     let (q, ignored) = from_json_body::<tabs::p7_data_browser::ExportQuery>("p7", body)?;
-    tabs::p7_data_browser::handle_export(&s.store, &s.client, q, admin)
+    tabs::p7_data_browser::handle_export(&s.store, &s.client, q, &viewer)
         .await
         .map(|mut c| {
             c.ignored_params = ignored;
@@ -1051,12 +1065,12 @@ async fn p7_chart(
     Json(body): Json<serde_json::Value>,
 ) -> Result<Response, CqError> {
     let s = cq()?;
-    let admin = viewer_is_admin(&app, &session).await;
+    let viewer = browser_viewer(&app, &session).await;
     let (q, ignored) = from_json_body::<tabs::p7_data_browser::ChartQuery>("p7", body)?;
     finish(
         "p7",
         ignored,
-        tabs::p7_data_browser::handle_chart(&s.store, &s.client, q, admin).await,
+        tabs::p7_data_browser::handle_chart(&s.store, &s.client, q, &viewer).await,
     )
 }
 
@@ -1148,6 +1162,8 @@ async fn p13_index(RawQuery(raw): RawQuery) -> Result<Response, CqError> {
 }
 
 async fn p13_deal(
+    axum::extract::State(app): axum::extract::State<Arc<AppState>>,
+    session: Session,
     RawQuery(raw): RawQuery,
     CqQuery(q): CqQuery<tabs::p13_timeline::DealDetailQuery>,
 ) -> Result<Response, CqError> {
@@ -1156,11 +1172,18 @@ async fn p13_deal(
     if q.deal_id.trim().is_empty() {
         return Err(CqError::bad_request("deal_id は必須です".to_string()));
     }
-    finish(
-        "p13",
-        ignored,
-        tabs::p13_timeline::get_deal_detail(&s.client, &s.store, &q).await,
-    )
+    let mut result = tabs::p13_timeline::get_deal_detail(&s.client, &s.store, &q).await;
+    // MTG の要約と次の手順は、その案件の担当と管理者だけ（D275。コンサルKPI の案件の詳細と同じ相手）。
+    if let Ok(payload) = &mut result {
+        if !browser_viewer(&app, &session)
+            .await
+            .promises
+            .allows(&payload.data.deal_id)
+        {
+            tabs::p13_timeline::hide_minutes(&mut payload.data);
+        }
+    }
+    finish("p13", ignored, result)
 }
 
 // ---- pja 求人・応募 ----

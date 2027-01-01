@@ -167,7 +167,7 @@ fn parse_summary_details(raw: &str) -> Vec<SummaryDetail> {
 
 /// next_steps_json = 文字列配列、または `{"action"|"text"|"summary": ...}` の配列。
 /// javascript.html `_p13RenderMtgCard`(15704-15706行) と同じ優先順で文字列を取り出す。
-fn parse_next_steps(raw: &str) -> Vec<String> {
+pub(crate) fn parse_next_steps(raw: &str) -> Vec<String> {
     let t = raw.trim();
     if t.is_empty() {
         return Vec::new();
@@ -423,6 +423,29 @@ pub struct MeetingCard {
     pub summary_overview: String,
     pub summary_details: Vec<SummaryDetail>,
     pub next_steps: Vec<String>,
+    /// 要約・次の手順を、担当と管理者でないため外した（D275）。`summary_overview` には件数の一言だけが入る。
+    pub text_hidden: bool,
+}
+
+/// 担当（コンサル担当・取引の担当者）と管理者でない人には、MTG の要約と次の手順を外し、件数だけを残す（D275）。
+pub fn hide_minutes(detail: &mut DealDetail) {
+    for card in &mut detail.meetings {
+        let n = card.next_steps.len();
+        let had = !card.summary_overview.is_empty() || !card.summary_details.is_empty() || n > 0;
+        card.summary_details.clear();
+        card.next_steps.clear();
+        card.summary_overview = if had {
+            let head = if n > 0 {
+                format!("約束が {n} 件あります")
+            } else {
+                "記録があります".to_string()
+            };
+            format!("{head}（中身はこの案件の担当と管理者だけが見られます）")
+        } else {
+            String::new()
+        };
+        card.text_hidden = had;
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -525,6 +548,7 @@ pub fn build_meeting_card(data: &SheetData, row: &[Arc<str>]) -> MeetingCard {
         summary_details: details,
         next_steps,
         source,
+        text_hidden: false,
     }
 }
 
@@ -952,6 +976,61 @@ mod tests {
     }
 
     // ---- 担当者名解決 ----
+
+    /// 担当と管理者でない人には、要約と次の手順を外し、件数だけを残す（D275）。文の無いカードには印を付けない。
+    #[test]
+    fn 要約と次の手順を外して件数だけを残す() {
+        let card = |overview: &str, steps: &[&str]| MeetingCard {
+            meeting_id: "m".into(),
+            start_time: "2030-01-10T01:00:00Z".into(),
+            topic: "見本の会議".into(),
+            duration_min: Some(30),
+            host_email: String::new(),
+            zoom_url: String::new(),
+            source: "zoom".into(),
+            confidence: "high",
+            has_summary: true,
+            summary_overview: overview.into(),
+            summary_details: vec![SummaryDetail {
+                label: "架空の見出し".into(),
+                summary: "架空の中身".into(),
+            }],
+            next_steps: steps.iter().map(|s| s.to_string()).collect(),
+            text_hidden: false,
+        };
+        let mut d = DealDetail {
+            deal_id: "1".into(),
+            customer_label: String::new(),
+            consultant_name: String::new(),
+            pipeline_label: String::new(),
+            stage_label: String::new(),
+            meetings: vec![
+                card("架空の要約", &["架空の手順A", "架空の手順B"]),
+                {
+                    let mut c = card("", &[]);
+                    c.summary_details.clear();
+                    c
+                },
+            ],
+            meetings_shown: 2,
+            meetings_total: 2,
+            latest_meeting_start: None,
+            rollup: None,
+            phase_kpi: None,
+            contact_trend: vec![],
+            nps_trend: vec![],
+        };
+        hide_minutes(&mut d);
+        let text = serde_json::to_string(&d).unwrap();
+        assert!(!text.contains("架空の"), "{text}");
+        assert!(d.meetings[0].text_hidden);
+        assert!(d.meetings[0]
+            .summary_overview
+            .starts_with("約束が 2 件あります"));
+        assert_eq!(d.meetings[0].topic, "見本の会議");
+        assert!(!d.meetings[1].text_hidden);
+        assert_eq!(d.meetings[1].summary_overview, "");
+    }
 
     #[test]
     fn 担当者名がid形式ならフェーズkpiにフォールバックする() {

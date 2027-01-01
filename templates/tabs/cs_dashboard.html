@@ -7882,6 +7882,10 @@ function ddText(v) {
     '<div class="full">' + esc(t) + "</div></details>";
 }
 /** 項目名と本文の組。値が空の項目は出さない（空白の項目を並べない） */
+/* 議事の約束・電話の要約を、担当と管理者でないためサーバが外した（D275）。React の shared/hiddenPromises と同じ文 */
+function hiddenPromises(n) {
+  return (n > 0 ? "約束が " + n + " 件あります" : "記録があります") + "（中身はこの案件の担当と管理者だけが見られます）";
+}
 function ddRows(rows, long) {
   const r = rows.filter((x) => x[1] != null && String(x[1]) !== "");
   return r.length ? "<dl>" + r.map(([k, v]) => "<dt>" + esc(k) + "</dt><dd>" + (long ? ddText(v) : esc(v)) + "</dd>").join("") + "</dl>" : "";
@@ -7910,7 +7914,9 @@ function detailItem(e) {
         "録画があったことは事実ですが、この取引の MTG だという結び付けは推定で、確かさは中です" +
         (e.link_reason ? "（" + esc(e.link_reason) + "）" : "") + "</span>";
     }
-    if (e.extracted) {
+    if (e.text_hidden) {
+      body += '<span class="via">' + esc(hiddenPromises(e.hidden_promises)) + (e.risk ? "（リスク判定 " + esc(e.risk) + "）" : "") + "</span>";
+    } else if (e.extracted) {
       const main = ddRows([["約束", e.todo], ["顧客の懸念", e.concern]], true);
       body += main || '<span class="via"><span class="tag d">記載なし</span>抽出済みですが、約束・顧客の懸念は空です</span>';
       body += ddMore([["前向きシグナル", e.positive],
@@ -7944,7 +7950,9 @@ function detailItem(e) {
       (who ? meta((e.handler ? "話した人 " : "担当 ") + esc(who), e.handler ? "Zoom の表示名: " + e.handler : "") : "") +
       meta("文字起こし" + (e.has_transcript ? "あり" : "なし"));
     const s = e.summary;
-    if (s && s.summary) {
+    if (s && s.text_hidden) {
+      body += '<span class="via">' + esc(hiddenPromises(s.hidden_promises)) + "</span>";
+    } else if (s && s.summary) {
       /* 🔴 AI 要約は取り違えを含む（2026-09-26 検証: 手で突き合わせた約11件中2件が誤り）。要約の見出しで必ず断る。
          次にやること・顧客の懸念が空のときは「記載なし」と書く（要約が無いのとは別） */
       body += "<dl><dt>AI 要約（誤りを含むことがあります）</dt><dd>" + ddText(s.summary) + "</dd>" +
@@ -8217,6 +8225,8 @@ function detailNext(D) {
       sm.summary.next_action, sm.summary.concern);
   } else if (sm) {
     h += nextBox("出典: 直近の録画 MTG（" + esc(sm.date) + "）から抽出した項目。全部の項目は下の時系列にあります。", sm.todo, sm.concern);
+  } else if (D.meta.promise_access === "limited" && D.meta.hidden_promises > 0) {
+    h += '<div class="lede">' + esc(hiddenPromises(D.meta.hidden_promises)) + "</div>";
   } else {
     h += '<div class="lede">この契約の期間の電話の要約・MTG の抽出はまだありません（「次にやること」「顧客の懸念」を出せません）。</div>';
   }
