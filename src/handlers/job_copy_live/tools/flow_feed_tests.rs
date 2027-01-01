@@ -9,11 +9,19 @@ fn day(s: &str) -> NaiveDate {
 const TODAY: &str = "2027-06-15";
 
 fn listing(state: State) -> One {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     One {
+        // 呼ぶたびに別の求人
+        id: N
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_string(),
+        no_list: false,
         state,
         started: Some(day("2027-05-01")),
         ended: (state == State::Ended).then(|| day("2027-06-10")),
         seen: Some(day("2027-06-15")),
+        created: None,
+        ended_since: None,
     }
 }
 
@@ -33,6 +41,7 @@ fn work(id: &str, company: &str, listings: Vec<One>, days: &[&str]) -> Work {
             undated: 0,
         }),
         listings,
+        ..Default::default()
     }
 }
 
@@ -168,6 +177,146 @@ fn 掲載中なのに7日応募が無い案件だけを回の日から出す() {
     old.apps = None;
     let f = quiet(vec![work("1", "a", live(), &[]), old]);
     assert_eq!(ids(&f), (vec![], 1));
+}
+
+#[test]
+fn 終わった日が空なら_状態が終了に変わった日で見る() {
+    use State::*;
+    let ended = |end: Option<&str>, created: Option<&str>, since: Option<&str>| One {
+        ended: end.map(day),
+        created: created.map(day),
+        ended_since: since.map(day),
+        ..listing(Ended)
+    };
+    let (old, june) = (Some("2026-07-10"), Some("2027-06-01"));
+    for (l, want) in [
+        // 変わった日を使う
+        (
+            vec![ended(None, old, Some("2027-06-08"))],
+            Some("2027-06-08"),
+        ),
+        (
+            vec![
+                ended(june, None, None),
+                ended(None, old, Some("2027-06-08")),
+            ],
+            Some("2027-06-08"),
+        ),
+        // 変わった日も無ければ、日時が残り始めた日までに終わっている。それより後に終わった求人があれば決まる
+        (
+            vec![ended(june, None, None), ended(None, old, None)],
+            Some("2027-06-01"),
+        ),
+        (vec![ended(None, old, None)], None),
+        (
+            vec![
+                ended(Some("2026-11-13"), None, None),
+                ended(None, old, None),
+            ],
+            None,
+        ),
+        // 入ったときから終了だった求人は、入った日までに終わっている
+        (vec![ended(None, june, june)], None),
+        (
+            vec![
+                ended(Some("2027-06-02"), None, None),
+                ended(None, june, june),
+            ],
+            Some("2027-06-02"),
+        ),
+        (
+            vec![
+                ended(Some("2027-05-30"), None, None),
+                ended(None, june, june),
+            ],
+            None,
+        ),
+        // 代わりの日付の無い古い控え
+        (vec![ended(june, None, None), ended(None, None, None)], None),
+    ] {
+        let f = zero_live(&[work("1", "a", l.clone(), &[])], day(TODAY));
+        let want = match want {
+            Some(d) => (vec![("1", d.to_string())], 0),
+            None => (vec![], 1),
+        };
+        assert_eq!(ids(&f), want, "{l:?}");
+    }
+}
+
+#[test]
+fn 数え終えた求人と_始めた日が空の求人と_リクロジは確かめられる() {
+    use State::*;
+    let quiet = |w: Vec<Work>| {
+        let f = quiet_week(&w, day("2027-06-11"), day(TODAY));
+        (f.deals.len(), f.unknown)
+    };
+    let one = |l: One| quiet(vec![work("1", "a", vec![l], &[])]);
+    // 始めた日が空なら、HubSpot に入った日で 7 日を数える
+    let no_start = |d: &str| One {
+        started: None,
+        created: Some(day(d)),
+        ..listing(Live)
+    };
+    assert_eq!(one(no_start("2027-06-05")), (1, 0));
+    assert_eq!(one(no_start("2027-06-06")), (0, 0));
+    // 一覧の取り込みが無い媒体は、見た日が無くてよい。ほかの媒体は止まっていれば確かめられない
+    let unseen = |no_list| One {
+        no_list,
+        seen: None,
+        ..listing(Live)
+    };
+    assert_eq!(one(unseen(true)), (1, 0));
+    assert_eq!(one(unseen(false)), (0, 1));
+    // 集計の無い契約の掲載中の求人が、全部この案件にも付いていれば、応募は見てある
+    let (x, y) = (listing(Live), listing(Live));
+    let over = |l: Vec<One>| {
+        let mut w = work("2", "a", l, &[]);
+        (w.operating, w.apps) = (false, None);
+        w
+    };
+    let mine = || work("1", "a", vec![x.clone(), y.clone()], &[]);
+    assert_eq!(quiet(vec![mine(), over(vec![x.clone()])]), (1, 0));
+    assert_eq!(
+        quiet(vec![mine(), over(vec![x.clone(), listing(Live)])]),
+        (0, 1)
+    );
+    // この案件の集計が無ければ、付いていても見たことにならない
+    let mut uncounted = mine();
+    uncounted.apps = None;
+    assert_eq!(quiet(vec![uncounted, over(vec![x.clone()])]), (0, 1));
+    // 別の契約に集計があるのに応募日の無い応募があれば、確かめられない
+    let mut half = work("2", "a", vec![x.clone()], &[]);
+    half.operating = false;
+    half.apps.as_mut().unwrap().undated = 1;
+    assert_eq!(quiet(vec![mine(), half]), (0, 1));
+}
+
+#[test]
+fn 応募があるかもしれない案件は外さずに添える() {
+    let on = day("2027-06-11");
+    let mut w = work("1", "a", vec![listing(State::Live)], &[]);
+    assert!(quiet_week(&[w.clone()], on, day(TODAY)).hints.is_empty());
+    // 見る 7 日 (6/5) より前のメールは手がかりにしない
+    w.told = ["2027-06-04", "2027-06-08", "2027-06-10"].map(day).into();
+    w.short = Some((7, 2));
+    let f = quiet_week(&[w.clone()], on, day(TODAY));
+    assert_eq!(f.deals.len(), 1);
+    assert_eq!(
+        f.hints["1"],
+        "HubSpot に入っていない応募があるかもしれません: 応募の知らせのメールが 06/08・06/10、応募数の項目 7 件・HubSpot 2 件"
+    );
+    let record = |item: &str| Record {
+        id: "1".into(),
+        properties: [("oubo", item), ("contract_start_date", "2027-04-01")]
+            .map(|(k, v)| (k.to_string(), Some(v.to_string())))
+            .into(),
+    };
+    // 前の契約の応募は数えず、応募日の無い応募は数える
+    let days = ["2027-03-31", "2027-04-01"].map(day);
+    assert_eq!(short_of(&record("3"), &days, 1), Some((3, 2)));
+    for item in ["2", "0", "", "3名"] {
+        assert_eq!(short_of(&record(item), &days, 1), None, "{item}");
+    }
 }
 
 #[test]

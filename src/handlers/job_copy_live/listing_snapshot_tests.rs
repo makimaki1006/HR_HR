@@ -17,6 +17,10 @@ fn fixture(count: usize) -> Index {
         })).unwrap();
         row.indexed_application_count = Some(n % 31);
         row.body_summary = Some(row.summary.clone());
+        row.spare_dates = Some(SpareDates {
+            created_on: (n % 2 == 0).then(|| "2026-08-31".into()),
+            ended_since: None,
+        });
         row.perf = Some(home::PerfDigest {
             year: Some(tools::YearPerf {
                 to: chrono::NaiveDate::from_ymd_opt(2026, 10, 11).unwrap(),
@@ -67,6 +71,7 @@ fn assert_same(actual: &Index, expected: &Index) {
     for (a, b) in actual.records.iter().zip(&expected.records) {
         assert_eq!(a.indexed_application_count, b.indexed_application_count);
         assert_eq!(a.perf, b.perf);
+        assert_eq!(a.spare_dates, b.spare_dates);
         assert_eq!(
             serde_json::to_value(&a.body_summary).unwrap(),
             serde_json::to_value(&b.body_summary).unwrap()
@@ -481,8 +486,13 @@ async fn skipping_the_startup_build_drops_queued_updates() {
     // 質問の画面が使う合計を持つ前の控えは、新しくても作り直す。
     let mut old = fixture(1);
     old.records[0].perf.as_mut().unwrap().year = None;
-    cache.state.write().await.snapshot = Some(Arc::new(old));
-    assert!(skip_startup_build(&cache, service.hs.clone())
-        .await
-        .is_none());
+    // 開始日・終了日の代わりの日付を持つ前の控えも同じ。
+    let mut undated = fixture(1);
+    undated.records[0].spare_dates = None;
+    for old in [old, undated] {
+        cache.state.write().await.snapshot = Some(Arc::new(old));
+        assert!(skip_startup_build(&cache, service.hs.clone())
+            .await
+            .is_none());
+    }
 }

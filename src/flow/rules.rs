@@ -516,6 +516,9 @@ pub enum RecordSource {
 
 /// [`RecordSource::ApplicantReports`] の始まりの項目
 pub const UNREPORTED_SINCE: &str = "unreported_since";
+/// [`RecordSource::ApplicantReports`] の、一番新しい応募を出す日 (応募の日の 1 営業日後)。
+/// 「前から残っているもの」に畳むかを、これで決める (D210)
+pub const NEWEST_REPORT_ON: &str = "newest_report_on";
 
 impl RecordSource {
     /// 渡す記録の、始まりの項目の名前 (決まりの表の `start_property`)

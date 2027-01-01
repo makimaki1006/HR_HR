@@ -37,6 +37,7 @@ fn listing(id: &str, deals: &[&str], status: &str, apps: Option<(i64, i64)>) -> 
         body_summary: None,
         indexed_application_count: None,
         current_deal: None,
+        spare_dates: Some(SpareDates::default()),
         perf: apps.map(|(a, c)| home::PerfDigest {
             year: None,
             comparison_recent: None,

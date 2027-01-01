@@ -378,9 +378,12 @@ fn quiet_week(works: &Result<Works, String>, today: NaiveDate, cal: &BusinessCal
     }
     let w = works.as_ref().map_err(String::clone)?;
     let unknown = "掲載中の求人の応募が 7 日無いかを確かめられない";
-    found(w, w.quiet_week(on, today), unknown, |d, on| {
+    let quiet = w.quiet_week(on, today);
+    let hints = quiet.hints.clone();
+    found(w, quiet, unknown, |d, on| {
+        let hint = (hints.get(&d.id)).map_or(String::new(), |h| format!("。{h}"));
         let title = format!(
-            "{}（7 日応募なし、{} 時点）",
+            "{}（7 日応募なし、{} 時点{hint}）",
             deal_name(d),
             on.format("%m/%d")
         );

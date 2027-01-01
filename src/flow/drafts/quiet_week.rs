@@ -12,6 +12,7 @@ use super::cs_facts::{self, jp_day, Applications, Customer, Listing, LIVE};
 use super::listing_status::listing_label;
 use super::settings::{check_text, fill, SettingSpec};
 use super::*;
+use crate::handlers::job_copy_live::flow_feed::MAYBE_MISSING;
 
 /// 応募が無いとみなす日数 (今日を含む)
 const QUIET_DAYS: i64 = 7;
@@ -243,6 +244,11 @@ fn assemble(
         proposed: None,
         source: "HubSpot の応募の応募日（無ければ作成日）".into(),
     });
+    if task.title.contains(MAYBE_MISSING) {
+        draft.warnings.push(format!(
+            "{MAYBE_MISSING}（行の題を見てください）。本当に応募が無いかを確かめてから送ってください。"
+        ));
+    }
     draft.warnings.push(
         "HubSpot に求人票のある媒体だけで数えています。アイデム・ブルルなど、求人票の無い媒体への応募は入っていません。"
             .into(),

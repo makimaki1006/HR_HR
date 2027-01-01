@@ -48,6 +48,8 @@ pub fn check_deal(task: &FlowTask) -> Result<(), DraftError> {
 pub struct Listing {
     pub row: ListingRow,
     pub seen: Option<NaiveDate>,
+    /// 媒体の一覧を取り込んでいない媒体 (リクロジ) だけの求人。見た日は無くてよい
+    pub no_list: bool,
 }
 
 impl std::ops::Deref for Listing {
@@ -60,7 +62,7 @@ impl std::ops::Deref for Listing {
 /// 媒体からの取り込みを確かめられない、掲載中の求人の数 (最後に見た日が無いか、3 日を超えて古い)
 pub fn unseen<'a>(listings: impl Iterator<Item = &'a Listing>, today: NaiveDate) -> usize {
     listings
-        .filter(|l| l.status == LIVE)
+        .filter(|l| l.status == LIVE && !l.no_list)
         .filter(|l| {
             l.seen
                 .is_none_or(|d| (today - d).num_days() > SOURCE_STOP_DAYS)
@@ -137,6 +139,9 @@ async fn listings_of(ctx: &DraftCtx, deals: &[String]) -> Result<Vec<Listing>, D
                 "kyuujin_status",
                 "hs_v2_date_entered_current_stage",
                 LAST_SEEN,
+                "id_reclogi",
+                "id_hrhakkaa",
+                "id_airwork",
             ],
         )
         .await?
@@ -149,6 +154,9 @@ async fn listings_of(ctx: &DraftCtx, deals: &[String]) -> Result<Vec<Listing>, D
                 entered_at: prop(r, "hs_v2_date_entered_current_stage").unwrap_or_default(),
             },
             seen: prop(r, LAST_SEEN).and_then(|v| parse_day(&v)),
+            no_list: prop(r, "id_reclogi").is_some()
+                && prop(r, "id_hrhakkaa").is_none()
+                && prop(r, "id_airwork").is_none(),
         })
         .collect();
     if rows.len() != ids.len() {

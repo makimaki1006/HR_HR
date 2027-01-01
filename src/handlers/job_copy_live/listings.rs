@@ -300,6 +300,8 @@ const PROPERTIES: &[&str] = &[
     "koukai_kaishi_nichiji",
     "koukai_shuuryou_nichiji",
     "keisaishuuryounichi",
+    CREATED,
+    STATUS_SINCE,
     INDEED_TITLE_PROPERTY,
     INDEED_WEEKLY_PERF,
     AIRWORK_WEEKLY_PERF,
@@ -307,6 +309,35 @@ const PROPERTIES: &[&str] = &[
 ];
 /// 今の契約の取引（夜間の同期が整える。ADR-039）。
 const CURRENT_DEAL: &str = "genkeiyaku_deal_id";
+/// 求人が HubSpot に入った日時。
+const CREATED: &str = "hs_createdate";
+/// 今の状態（段階）になった日時。段階は状態と一緒に動く（recent_changes.rs と同じ項目）。
+const STATUS_SINCE: &str = "hs_v2_date_entered_current_stage";
+/// 掲載の開始日・終了日が空の求人だけが持つ、代わりの日付（流れの見張り役 `tools::flow_feed` 用）。
+/// 求人の中の日付でなく HubSpot の記録の日付なので、画面には出さない。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct SpareDates {
+    /// HubSpot に入った日。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_on: Option<String>,
+    /// 終了した求人の、状態が終了に変わった日。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_since: Option<String>,
+}
+fn spare_dates(record: &Record, status: Option<&str>) -> SpareDates {
+    let day = |k| super::listing_status::day(record.value(k));
+    match status {
+        Some("掲載中") if day("koukai_kaishi_nichiji").is_none() => SpareDates {
+            created_on: day(CREATED),
+            ended_since: None,
+        },
+        Some("掲載終了") if day("keisaishuuryounichi").is_none() => SpareDates {
+            created_on: day(CREATED),
+            ended_since: day(STATUS_SINCE),
+        },
+        _ => SpareDates::default(),
+    }
+}
 #[derive(Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ListingsQuery {
@@ -378,6 +409,9 @@ struct Listing {
     /// 今の契約の取引（求人票の項目）。関連する取引のどれを今の契約とみなすかに使う。
     #[serde(skip)]
     current_deal: Option<String>,
+    /// 掲載の開始日・終了日が空のときの代わりの日付。この項目を足す前の控えでは None。
+    #[serde(skip)]
+    spare_dates: Option<SpareDates>,
 }
 fn normalize(value: &str) -> String {
     value
@@ -454,6 +488,7 @@ fn listing(record: &Record) -> Option<Listing> {
         indexed_application_count: None,
         perf: home::PerfDigest::from_record(record, media),
         current_deal: record.value(CURRENT_DEAL).map(str::to_owned),
+        spare_dates: Some(spare_dates(record, publication(record, media).as_deref())),
         draft_status: record
             .value("jobgen_draft_status")
             .filter(|v| ["pending", "adopted", "rejected"].contains(v))
@@ -2562,6 +2597,7 @@ mod publication_count_tests {
             body_summary: None,
             indexed_application_count: None,
             current_deal: None,
+            spare_dates: Some(SpareDates::default()),
             perf: None,
         }
     }
@@ -3994,6 +4030,39 @@ use index_summary::{enrich_index_summaries, index_properties};
 #[cfg(test)]
 mod publication_period_tests {
     use super::*;
+    /// 開始日・終了日が空の求人だけが、代わりの日付を持つ。
+    #[test]
+    fn spare_dates_are_kept_only_for_blank_days() {
+        let dates = |status: &str, more: &[(&str, &str)]| {
+            let mut properties: BTreeMap<String, Option<String>> = [
+                ("id_airwork", "42"),
+                (CREATED, "2026-11-30T15:30:00Z"),
+                (STATUS_SINCE, "2026-12-09T20:00:00Z"),
+                ("kyuujin_status", status),
+            ]
+            .map(|(k, v)| (k.to_string(), Some(v.to_string())))
+            .into();
+            properties.extend(
+                more.iter()
+                    .map(|(k, v)| (k.to_string(), Some(v.to_string()))),
+            );
+            let id = "1".into();
+            let d = listing(&Record { id, properties })
+                .unwrap()
+                .spare_dates
+                .unwrap();
+            (d.created_on, d.ended_since)
+        };
+        let (created, since) = (Some("2026-12-01".into()), Some("2026-12-10".into()));
+        assert_eq!(dates("公開中", &[]), (created.clone(), None));
+        assert_eq!(dates("公開終了", &[]), (created, since));
+        for (status, key) in [
+            ("公開中", "koukai_kaishi_nichiji"),
+            ("公開終了", "keisaishuuryounichi"),
+        ] {
+            assert_eq!(dates(status, &[(key, "2026-12-02")]), (None, None));
+        }
+    }
     #[test]
     fn publication_days_are_exposed_for_both_media_without_history_reads() {
         for media_id in ["id_hrhakkaa", "id_airwork"] {

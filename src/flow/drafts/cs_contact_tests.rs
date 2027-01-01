@@ -21,6 +21,7 @@ fn row(id: &str, status: &str, since: &str) -> Listing {
             entered_at: since.into(),
         },
         seen: Some(today()),
+        no_list: false,
     }
 }
 fn apps(days: &[&str], undated: usize) -> Applications {
