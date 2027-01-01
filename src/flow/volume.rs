@@ -454,6 +454,7 @@ pub(crate) fn add_counts(
                 && t.assignee_email.is_some()
                 && t.assignee_source != AssigneeSource::Instead
         };
+        let owner_of = |t: &FlowTask| parse_key(&t.key).map(|(_, owner, _)| owner.to_string());
         let (own, rest): (Vec<FlowTask>, Vec<FlowTask>) =
             (std::mem::take(tasks).into_iter()).partition(|t| plain(t, &rule.rule.id));
         *tasks = rest;
@@ -462,6 +463,8 @@ pub(crate) fn add_counts(
                 plain(p, &spec.rule)
                     && !p.key.ends_with(JOINED)
                     && p.assignee_email == t.assignee_email
+                    // 退職した人の行は、別々の人の分でも同じ人 (事業部長) に出る
+                    && owner_of(p) == owner_of(&t)
                     && is_carried(p, go_live) == is_carried(&t, go_live)
             }) else {
                 tasks.push(t);
@@ -473,13 +476,24 @@ pub(crate) fn add_counts(
             };
             let inside = vec![named(into), named(&t)];
             let n = t.count.unwrap_or(0);
-            into.key = format!("{}{JOINED}", into.key);
+            let key = format!("{}{JOINED}", into.key);
+            // 行を開いた形へ飛ぶ行は、新しい番号の行を開く
+            if into.app_url.as_deref() == Some(super::links::row_url(&into.key).as_str()) {
+                into.app_url = Some(super::links::row_url(&key));
+            }
+            into.key = key;
             into.count = Some(into.count.unwrap_or(0) + n);
             into.carried_count = match (into.carried_count, t.carried_count) {
                 (None, None) => None,
                 (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
             };
-            into.action = format!("{}（うち {n} 件は、{}）", into.action, spec.note);
+            // かける前に確かめる件数など、足す行に添えてある文も移す
+            let added = t.action.strip_prefix(&rule.rule.action).unwrap_or("");
+            let added = match added.strip_prefix("（うち ") {
+                Some(rest) => format!("。その中の {rest}"),
+                None => format!("）{added}"),
+            };
+            into.action = format!("{}（うち {n} 件は、{}{added}", into.action, spec.note);
             // 始まりと期限は早い方
             if t.started_at < into.started_at {
                 into.started_at = t.started_at;

@@ -67,6 +67,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J05b: "call", // 毎週: ユニット長の 1on1 の材料
   J05c: "call", // 毎営業日: ユニット長が期限切れの多い人に声をかける
   J11: "call", // 失注 → 期間を空けて架電に戻る
+  J11c: "call", // 前の電話から 90 日、次の日付も過ぎた → 架電に戻す（J11 の行に足す）
   J11b: "call", // 失注から半年を過ぎた → 件数を事業部長が見る
   J06: "apo", // BPO のアポ → FS に渡す
   J06b: "apo", // FS に渡った BPO のアポ → 会議と案内を用意する

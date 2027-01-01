@@ -191,12 +191,14 @@ pub enum WinbackVerdict {
 
 /// 取引ごとに、この一覧と同じ決まり ([`judge`]) で外すかを答える (D150)。`entered` は解約済に入った時刻 (ミリ秒)。
 /// 同じ会社の取引の読み方も一覧と同じ ([`read_company_deals`])。読み取りに失敗したら全部を答えずにエラーを返す。
-/// `contracts` が偽なら、契約が続いている・新しい取引があることでは外さず、架電禁止だけを見る (D202)
+/// `contracts` が偽なら、契約が続いている・新しい取引があることでは外さず、架電禁止だけを見る (D202)。
+/// `soft` が真なら、`contracts` が真でも、同じ会社の別の取引の本部一括・リスト被りだけでは外さない (D272)
 pub async fn check_winback(
     client: &HubSpotClient,
     deals: &[(HubSpotRecord, Option<i64>)],
     no_call: &[NoCallStage],
     contracts: bool,
+    soft: bool,
 ) -> Result<HashMap<String, WinbackVerdict>, HubSpotError> {
     if deals.is_empty() {
         return Ok(HashMap::new());
@@ -208,7 +210,7 @@ pub async fn check_winback(
         .map(|(d, entered)| {
             let others = company_deals.others(&d.id);
             let v = match if contracts {
-                judge(d, *entered, &others, no_call)
+                judge(d, *entered, &others, no_call, soft)
             } else {
                 judge_no_call(d, &others, no_call)
             } {
@@ -296,9 +298,11 @@ fn judge(
     entered: Option<i64>,
     others: &Others<'_>,
     no_call: &[NoCallStage],
+    soft: bool,
 ) -> Verdict {
-    let cautions = match judge_no_call(deal, others, no_call) {
-        Verdict::Show(n) => n,
+    let (cautions, is_soft) = match judge_no_call(deal, others, no_call) {
+        Verdict::Show(n) => (n, false),
+        Verdict::CompanySoft(n) if soft => (n, true),
         // 再契約の先では、本部一括・リスト被りの会社も外す
         Verdict::CompanySoft(_) => return Verdict::Blocked,
         v => return v,
@@ -324,6 +328,9 @@ fn judge(
         }
     }
     notices.extend(cautions);
+    if is_soft {
+        return Verdict::CompanySoft(notices);
+    }
     Verdict::Show(notices)
 }
 
@@ -484,6 +491,7 @@ async fn read_page(
                 entered.map(|t| t.timestamp_millis()),
                 &company_deals.others(&d.id),
                 &cfg.no_call_stages,
+                false,
             ) {
                 Verdict::Show(n) => n,
                 Verdict::Blocked | Verdict::CompanySoft(_) => {

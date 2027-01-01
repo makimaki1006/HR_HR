@@ -119,6 +119,10 @@ const NO_DRAFT: &[(&str, &str)] = &[
     ("J04e", "日を入れるのは架電の画面。足す材料は無い"),
     ("J04d", "日を入れるのは架電の画面。足す材料は無い"),
     ("J04k", "日を入れるのは架電の画面。足す材料は無い"),
+    (
+        "J11c",
+        "架電の並びは架電一覧で見る。やることに付ける下書きは無い",
+    ),
     ("J24d", "件数の行を開くと取引が並ぶ。足す材料は無い"),
     ("J19f", "担当に聞く行。初回 MTG の下書きは担当の行に付く"),
     (
@@ -2169,6 +2173,17 @@ async fn retaken(c: &mut Chain) {
 
 /// 分かれ道: 失注 → 90 日 → 架電
 async fn lost(c: &mut Chain) {
+    // 同じ担当のアポ前の取引 (失注の後に作ると「あとから同じ会社の取引ができた」になるので、先に作る)
+    c.deal(
+        "1009",
+        "2027-04-26T09:00",
+        "default",
+        "qualifiedtobuy",
+        &[
+            ("hubspot_owner_id", "101"),
+            ("risuto_saikadennbi", "2030-01-07"),
+        ],
+    );
     c.deal(
         FS_DEAL,
         "2027-04-27T10:00",
@@ -2195,17 +2210,39 @@ async fn lost(c: &mut Chain) {
         &[("J04k", "fs1", "2027-07-28")],
     )
     .await;
-    c.set(
-        FS_DEAL,
-        "2027-07-27T11:00",
-        &[("risuto_saikadennbi", "2027-12-01")],
-    );
-    c.step("次の日付を入れた", "2027-07-28T10:00", &[]).await;
-    // 失注に入って 90 日目以降に架電した取引は J11 で済んでいるので、181 日を過ぎても J11b に数えない
+    // 同じ担当に「次にかける日を入れる」(J04e) があれば、その行に足して 1 行にする。開くと 2 つに分かれる
+    c.with(|w| {
+        let key = ("deals".to_string(), "1009".to_string());
+        w.objects
+            .get_mut(&key)
+            .unwrap()
+            .remove("risuto_saikadennbi");
+    });
     c.step(
-        "失注から 181 日、90 日目以降に架電した",
+        "アポ前にも、次の日付の無い取引がある",
+        "2027-07-28T10:00",
+        &[("J04e", "fs1", "2027-04-27")],
+    )
+    .await;
+    let snap = c.flow.snapshot();
+    let row = snap.tasks.iter().find(|t| t.junction == "J04e");
+    let inside = row.and_then(|t| snap.parts.get(&t.key));
+    let keys = inside.map(|p| p.iter().map(|p| (p.key.as_str(), p.count)).collect());
+    let want = vec![("J04e:owner:101", 1), ("J04k:owner:101", 1)];
+    if row.and_then(|t| t.count) != Some(2) || keys != Some(want) {
+        c.errors.push(format!("J04e に足されていない: {row:?}"));
+    }
+    let t = "2027-07-28T11:00";
+    c.set(FS_DEAL, t, &[("risuto_saikadennbi", "2027-09-01")]);
+    c.set("1009", t, &[("risuto_saikadennbi", "2030-01-07")]);
+    c.step("次の日付を入れた", "2027-07-29T10:00", &[]).await;
+    // 失注に入って 90 日目以降に架電した取引は J11 で済んでいるので、181 日を過ぎても J11b に数えない。
+    // 入れた次の日付が過ぎたままなので、最後の電話から 90 日で失注の一覧に戻る (D271)
+    let back = ("J11c", "fs1", "2027-11-01");
+    c.step(
+        "次の日付が過ぎ、前の電話から 90 日",
         "2027-10-25T11:00",
-        &[],
+        &[back],
     )
     .await;
     // 90 日目より前にしか架電していない取引は、J11 の範囲の外なので事業部長に件数で出す (D198)
@@ -2219,9 +2256,17 @@ async fn lost(c: &mut Chain) {
     c.step(
         "失注から 181 日、90 日目より前にしか架電していない",
         "2027-10-25T12:00",
-        &[("J11b", "head", "2027-10-29")],
+        &[("J11b", "head", "2027-10-29"), back],
     )
     .await;
+    c.set(
+        FS_DEAL,
+        "2027-10-26T09:00",
+        &[
+            ("risuto_kadennbi", "2027-10-26"),
+            ("risuto_saikadennbi", "2027-12-01"),
+        ],
+    );
     c.set(
         "1008",
         "2027-10-26T09:00",

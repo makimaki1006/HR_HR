@@ -468,7 +468,7 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         | Condition::DaysAfterStage { .. }
         | Condition::NoNewerCompanyDeal
         | Condition::NoBookingDeal
-        | Condition::WinbackClear
+        | Condition::WinbackClear { .. }
         | Condition::NoCallClear { .. }
         | Condition::NoteOnStartDay => true,
     }
@@ -483,6 +483,10 @@ pub(crate) fn fails_before_winback(
     today: NaiveDate,
     cal: &BusinessCalendar,
 ) -> bool {
+    // 入れた次の日付を待っている取引 (D271)
+    if held_until(rule, r, cal).is_some_and(|h| h > today) {
+        return true;
+    }
     rule.rule.conditions.iter().any(|c| match c {
         Condition::NotAfterStart {
             property,
@@ -510,15 +514,20 @@ pub(crate) fn fails_before_winback(
             .prop(property)
             .and_then(parse_hubspot_time)
             .is_some_and(|d| d.date_naive() >= today),
-        Condition::DaysAfterStage { days } => !days_after_stage(r, start, *days),
+        Condition::DaysAfterStage { days } => !days_after_stage(rule, r, *days),
+        // どれかの項目に値がある、だけの条件
+        Condition::AnyOf { conditions } => conditions
+            .iter()
+            .all(|c| matches!(c, Condition::NotEmpty { property } if r.prop(property).is_none())),
         _ => false,
     })
 }
 
-/// 始まりの日が、今のステージに入った日の `days` 日後以降か
-fn days_after_stage(r: &FlowRecord, start: DateTime<FixedOffset>, days: u32) -> bool {
-    current_stage_entered(r)
-        .is_some_and(|e| start.date_naive() >= e.date_naive() + Duration::days(i64::from(days)))
+/// 日付の元 (ずらす前の日) が、今のステージに入った日の `days` 日後以降か
+fn days_after_stage(rule: &ResolvedRule, r: &FlowRecord, days: u32) -> bool {
+    let base = rule.rule.date_source().and_then(|s| read_date(&s, r));
+    base.zip(current_stage_entered(r))
+        .is_some_and(|(b, e)| b.date_naive() >= e.date_naive() + Duration::days(i64::from(days)))
 }
 
 /// 始まりが決まってから見る条件
@@ -565,7 +574,7 @@ fn time_conditions_hold(
                     (false, Some(d)) => d <= start,
                 })
         }
-        Condition::DaysAfterStage { days } => days_after_stage(r, start, *days),
+        Condition::DaysAfterStage { days } => days_after_stage(rule, r, *days),
         Condition::NoNewerCompanyDeal => {
             many_company_deals(r) || r.newer_company_deal != Some(true)
         }
@@ -639,7 +648,9 @@ fn time_conditions_hold(
             is == *renewal
         }
         Condition::NoBookingDeal => r.prop(BOOKING_DEAL) == Some("no"),
-        Condition::WinbackClear | Condition::NoCallClear { .. } => r.prop(WINBACK) == Some("show"),
+        Condition::WinbackClear { .. } | Condition::NoCallClear { .. } => {
+            r.prop(WINBACK) == Some("show")
+        }
         Condition::NoteOnStartDay => r.prop(NOTE_ON_START_DAY) == Some("yes"),
         _ => true,
     })
@@ -1094,6 +1105,9 @@ pub fn read_date(src: &DateSource, r: &FlowRecord) -> Option<DateTime<FixedOffse
         DateSource::Property { property } => r.prop(property).and_then(parse_hubspot_time),
         DateSource::CurrentStageEntered => current_stage_entered(r),
         DateSource::LastMtg { start } => last_mtg_day(start, r),
+        DateSource::LatestOf { properties } => (properties.iter())
+            .filter_map(|p| r.prop(p).and_then(parse_hubspot_time))
+            .max(),
         DateSource::NextAction {
             next,
             idle,
@@ -1696,7 +1710,10 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         let Some(start) = start_of(rule, r, ctx) else {
             // date_offset の元の日 (商談日など) が空なのは「この決まりの対象でない」なので数えない
             let date_missing = rule.rule.kind == RuleKind::DateOffset
-                && matches!(rule.rule.date, Some(DateSource::Property { .. }))
+                && matches!(
+                    rule.rule.date,
+                    Some(DateSource::Property { .. } | DateSource::LatestOf { .. })
+                )
                 && rule.rule.start_fallback_property.is_none();
             if !date_missing {
                 out.missing_start += 1;

@@ -463,7 +463,14 @@ fn 失注の後に電話した取引は次にかける日を入れるの行に�
             now,
             &[
                 called("11", "101", "2027-01-07"),
-                called("12", "101", "2027-01-08"),
+                // かける前に確かめることのある取引 (D272)
+                {
+                    let mut r = called("12", "101", "2027-01-08");
+                    let why = "架空の理由".to_string();
+                    r.props
+                        .insert(super::super::detect::WINBACK_NOTES.into(), why);
+                    r
+                },
                 called("13", "101", "2026-12-14"),
                 called("14", "102", "2027-01-08"),
             ],
@@ -491,11 +498,12 @@ fn 失注の後に電話した取引は次にかける日を入れるの行に�
         .unwrap();
     assert_eq!(t.junction, "J04e");
     assert_eq!(t.carried_count, Some(301));
-    assert!(
-        t.action.contains("うち 2 件は、失注の後に電話した取引"),
-        "{}",
-        t.action
-    );
+    let want = "（うち 2 件は、失注の後に電話した取引。「取引を並べる」から開く。その中の 1 件は、かける前に確かめる";
+    assert!(t.action.contains(want), "{}", t.action);
+    let marks = |c: char| t.action.matches(c).count();
+    assert_eq!(marks('（'), marks('）'), "{}", t.action);
+    let before = tasks.iter().find(|t| t.key.contains(":before:")).unwrap();
+    assert!(before.action.ends_with("から開く）"), "{}", before.action);
     let inside: Vec<(&str, u32)> = (parts[&t.key].iter())
         .map(|p| (p.key.as_str(), p.count))
         .collect();
@@ -509,6 +517,52 @@ fn 失注の後に電話した取引は次にかける日を入れるの行に�
         r.add_count_to.as_mut().unwrap().rule = to.into();
         assert!(c.validate().is_err(), "{to}");
     }
+}
+
+/// 退職した人の行は、別々の人の分でも事業部長に出る。件数は同じ人の行にだけ足す (D271)
+#[test]
+fn 退職した別々の人の件数は1行に混ぜない() {
+    let mut run = Run::new();
+    for id in ["901", "902"] {
+        let gone = OwnerInfo {
+            email: format!("gone{id}@example.com"),
+            name: format!("退職{id}"),
+            active: false,
+            teams: vec![],
+        };
+        run.owners.insert(id.into(), gone);
+    }
+    let lost = |id: &str, owner: &str, props: &[(&str, &str)]| {
+        let mut all = vec![("hubspot_owner_id", owner)];
+        all.extend(props);
+        let r = staged(id, "62583420", "155012224", "2026-01-10T01:00:00Z", &all);
+        winback(r, "show")
+    };
+    let called = [
+        ("risuto_kadennbi", "2026-09-10"),
+        ("risuto_saikadennbi", "2026-10-01"),
+    ];
+    // 足す先は後の人の行だけにある
+    let mut recent = lost("1", "902", &[]);
+    (recent.props).insert(
+        super::super::rules::CURRENT_STAGE_ENTERED.into(),
+        "2026-09-10T01:00:00Z".into(),
+    );
+    let mut tasks = run.run("J11", &[recent]).tasks;
+    let back = [lost("2", "902", &called), lost("3", "901", &called)];
+    tasks.extend(run.run("J11c", &back).tasks);
+    let to: Vec<_> = tasks.iter().map(|t| t.assignee_email.as_deref()).collect();
+    assert_eq!(to, [Some("head@example.com"); 3]);
+    let mut parts = Parts::new();
+    volume::add_counts(&run.rules, &mut tasks, run.go_live, &mut parts);
+    let mut rows: Vec<(&str, u32)> = (tasks.iter())
+        .map(|t| (t.key.as_str(), t.count.unwrap()))
+        .collect();
+    rows.sort();
+    assert_eq!(rows, [("J11:owner:902:joined", 2), ("J11c:owner:901", 1)]);
+    let t = tasks.iter().find(|t| t.key.ends_with(":joined")).unwrap();
+    assert!(t.action.contains("件数に出るのは次の朝"), "{}", t.action);
+    assert!(t.title.contains("退職902"), "{}", t.title);
 }
 
 /// D248: 配り直しと担当の付け直しは、それぞれ 1 回の作業として 1 行
