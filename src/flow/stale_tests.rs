@@ -172,6 +172,33 @@ fn 分けて数えるステージでも線は同じ() {
     }
 }
 
+/// かけ直す日を人が入れ、それが半年以内に過ぎた取引は、電話が古くても数える。
+/// かけ直す日が古いことは、外す理由にしない (電話が無い取引は、ステージに入った日で見る)
+#[test]
+fn かけ直す日が半年以内なら数える() {
+    let run = Run::new();
+    let agent = ("681393283", "4766234337");
+    for (stage, next, call, want) in [
+        (HQ, "2026-12-01", "2026-05-20", 1),
+        (HQ, "2026-06-16", "2026-05-20", 1),
+        (HQ, "2026-06-15", "2026-05-20", 0),
+        (HQ, "", "2026-05-20", 0),
+        (HQ, "2026-06-15", "", 1),
+        (HQ, "2026-12-01", "2026-12-01", 1),
+        (agent, "2026-12-01", "2026-05-20", 1),
+        (agent, "2026-06-15", "2026-05-20", 0),
+    ] {
+        let props = [("risuto_saikadennbi", next), ("risuto_kadennbi", call)];
+        let r = deal(stage, "2026-12-01T01:00:00Z", &props);
+        assert_eq!(counted(&run, "J04i", &r), (1, want), "{next} {call}");
+        // BPO の 2 つの行も同じ
+        for (id, stage) in [("J04h", BLOCKED), ("J04j", UNREACHED)] {
+            let r = deal(stage, "2026-12-01T01:00:00Z", &props);
+            assert_eq!(counted(&run, id, &r), (1, want), "{id} {next} {call}");
+        }
+    }
+}
+
 /// 応募は応募日で見る (まとめて取り込んだ応募は、作成日では新しく見える)。応募日が空なら作成日
 #[test]
 fn 応募は応募日で見る() {
@@ -218,6 +245,7 @@ fn 線を引く行と月数() {
     let months = |months| StaleSpec {
         months,
         properties: vec!["risuto_kadennbi".into()],
+        keep_if_recent: None,
     };
     // 月末は、その月の最後の日にそろえる
     assert_eq!(months(6).line(day("2026-08-31")), day("2026-02-28"));
@@ -250,6 +278,7 @@ fn 線を引く行と月数() {
             r.stale = Some(StaleSpec {
                 months,
                 properties: vec![prop.into()],
+                keep_if_recent: None,
             })
         });
         assert!(c.validate().is_err(), "{id} {months} {prop}");

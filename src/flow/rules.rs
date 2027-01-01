@@ -622,6 +622,9 @@ pub struct StaleSpec {
     /// 最後の動きがこの月数より前なら数えない (ちょうどその日は数える)
     pub months: u32,
     pub properties: Vec<String>,
+    /// この日付 (人が入れた、かけ直す日など) も線の日以降なら、最後の動きが古くても数える
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_if_recent: Option<String>,
 }
 
 impl StaleSpec {
@@ -1815,7 +1818,7 @@ impl Rule {
                     "stale には、月数 (1〜120) と日付の項目 (1〜2 個) が要ります".into(),
                 ));
             }
-            if (s.properties.iter())
+            if (s.properties.iter().chain(&s.keep_if_recent))
                 .any(|x| !valid_property(x) || super::records::is_record_property(x))
             {
                 e.push(p("stale の項目は HubSpot の項目で書いてください".into()));
@@ -2399,7 +2402,7 @@ impl ResolvedRule {
         }
         // 古い分を数えない線は、件数を数える検索でだけ使う (1 件ずつの行は読まない)
         if let (Some(s), Some(Aggregate::CountTotal)) = (&self.rule.stale, self.rule.aggregate) {
-            out.extend(s.properties.iter().cloned());
+            out.extend(s.properties.iter().chain(&s.keep_if_recent).cloned());
         }
         if self.rule.aggregate == Some(Aggregate::ImportName) {
             out.insert("hs_object_source".into());

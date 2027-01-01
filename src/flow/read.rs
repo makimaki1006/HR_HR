@@ -589,7 +589,7 @@ fn group_filters(sp: &SearchPlan, g: &GroupSpec, lo: i64, hi: i64) -> Value {
 }
 
 /// 件数だけを出す行 (と、開いた一覧) の検索のまとまり。古い分を数えない線 ([`super::rules::StaleSpec`]) があれば、
-/// 最後の動きが線より前のものを外す: 「項目のどれかが線の日以降」か「項目がどれも空で、始まりが線の日以降」。
+/// 最後の動きが線より前のものを外す: 「項目 (`keep_if_recent` も) のどれかが線の日以降」か「`properties` がどれも空で、始まりが線の日以降」。
 /// まとまりは 1 回の検索の中の OR なので、2 つに当てはまる取引も 1 件と数えられる。空なら 1 件も当てはまらない
 pub(super) fn counted_groups(
     rule: &ResolvedRule,
@@ -609,11 +609,12 @@ pub(super) fn counted_groups(
         }
         let all = sp.base.iter().chain(&g.extra).cloned().chain(more);
         let mut filters = tidy(all.collect())?;
-        let n = filters.len();
-        filters.extend(time_window(&g.time_prop, lo, hi, n));
+        // まとまりが多いので、窓はいつも 1 つの条件にする (1 回の検索は全部で 18 個まで)
+        filters.extend(time_window(&g.time_prop, lo, hi, MAX_FILTERS_PER_GROUP));
         Some(json!({ "filters": filters }))
     };
-    let moved = (s.properties.iter()).map(|p| arm(vec![f(p, "GTE", line.to_string())], lo));
+    let moved = (s.properties.iter().chain(&s.keep_if_recent))
+        .map(|p| arm(vec![f(p, "GTE", line.to_string())], lo));
     let blank = s.properties.iter().map(|p| f_has(p, false)).collect();
     (moved.chain([arm(blank, lo.max(line))]))
         .flatten()
@@ -1637,10 +1638,17 @@ async fn count_by(
             let shaped = one(sp, g);
             // 組み直しで時刻の項目を変えたら (担当が空の取引の作成日)、その項目で並べて読む
             let g = shaped.groups.first().unwrap_or(g);
+            let mut none = false;
             for (lo, into) in [(Some(p.lo_ms), &mut all), (split_ms, &mut fresh)] {
                 let Some(lo) = lo else { continue };
+                // 全部が 0 件なら、境目より後も 0 件
+                if none {
+                    continue;
+                }
                 let groups = vec![group_filters(&shaped, g, lo, p.hi_ms)];
-                into.add(count_once(client, rule, groups, &g.time_prop, &props, stats).await?);
+                let c = count_once(client, rule, groups, &g.time_prop, &props, stats).await?;
+                none = c.n == 0;
+                into.add(c);
             }
         }
     }

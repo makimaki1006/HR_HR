@@ -73,7 +73,8 @@ use super::queue_cache::{
     QUEUE_PAGE_MAX, QUEUE_PAGE_TTL,
 };
 use super::queue_pipelines::{
-    default_pipeline, find_pipeline, QueuePipeline, StageRule, QUEUE_PIPELINES,
+    default_pipeline, find_pipeline, QueuePipeline, StageRule, COMPANY_CHECKED_STAGES,
+    QUEUE_PIPELINES,
 };
 use super::rbac::{self, CrmRole};
 use super::routes::{
@@ -483,6 +484,10 @@ pub struct CallQueueItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub recall: Option<CallQueueRecall>,
+    /// 会社でも確かめるステージの行に添える文 (D278)。無ければ省く
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub company_notices: Option<Vec<String>>,
 }
 
 /// 行に添える項目 1 つ分の値
@@ -551,6 +556,19 @@ pub struct CallQueuePartial {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub recall: Option<RecallSummary>,
+    /// 会社でも確かめるステージ (`queue_pipelines::COMPANY_CHECKED_STAGES`) で外した件数。無ければ省く
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub company_check: Option<CompanyCheckSummary>,
+}
+
+/// 同じ会社の別の取引を見て、架電一覧から外した件数 (D278)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
+pub struct CompanyCheckSummary {
+    /// 同じ会社の別の取引に、架電禁止・ブロックの印がある
+    pub blocked: u32,
+    /// 同じ会社の取引を確かめられなかった
+    pub unread: u32,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -1853,6 +1871,7 @@ fn build_item_for_scope(
         contact_score: None,
         winback: None,
         recall: None,
+        company_notices: None,
     })
 }
 
@@ -2197,6 +2216,7 @@ pub(super) async fn get_call_queue(
     let run = execute(
         &client,
         &ctx,
+        state.audit.as_ref(),
         &params,
         resolved.filter.as_ref(),
         &filter,
@@ -2362,6 +2382,7 @@ fn assemble(
 async fn execute(
     client: &HubSpotClient,
     ctx: &CrmCtx,
+    audit: Option<&crate::audit::AuditDb>,
     params: &Params,
     owner_filter: Option<&Value>,
     filter: &QueueFilterKey,
@@ -2626,10 +2647,28 @@ async fn execute(
     } else {
         let deal_ids: Vec<String> = deals.iter().map(|d| d.id.clone()).collect();
         let mut failed: Vec<String> = Vec::new();
-        let (rel, defs, counted) = tokio::join!(
+        // 会社でも確かめるステージの取引だけ、同じ会社の別の取引の印を読む (ほかのステージでは呼び出しは増えない)
+        let by_company: Vec<&HubSpotRecord> = deals
+            .iter()
+            .filter(|d| {
+                nz(d, "dealstage").is_some_and(|s| COMPANY_CHECKED_STAGES.contains(&s.as_str()))
+            })
+            .collect();
+        let company_check = async {
+            if by_company.is_empty() {
+                return HashMap::new();
+            }
+            let settings = crate::flow::worker::FlowState::global()
+                .settings(audit)
+                .await;
+            let cfg = crate::flow::worker::FlowState::effective(&settings);
+            winback_queue::check_company_no_call(client, &by_company, &cfg.no_call_stages).await
+        };
+        let (rel, defs, counted, mut company) = tokio::join!(
             load_related(client, &deal_ids, &mut failed),
             ctx.queue.pipeline_defs(client),
-            count_rest
+            count_rest,
+            company_check
         );
         total_all = counted;
         let labels = match defs {
@@ -2656,8 +2695,29 @@ async fn execute(
         };
         let portal = hubspot_portal_id();
         let shown = params.shown_properties();
+        let mut by_company = CompanyCheckSummary::default();
         for d in &deals {
-            if let Some(item) = build_item_for_scope(
+            use winback_queue::CompanyCheck;
+            // すべての取引では外さず、文だけを添える (その取引の印と同じ扱い)
+            let notices = match company.remove(&d.id) {
+                None => Vec::new(),
+                Some(CompanyCheck::Show(n)) => n,
+                Some(CompanyCheck::Blocked) if params.all_deals => {
+                    vec!["同じ会社の別の取引に、架電禁止・ブロックの印があります".to_string()]
+                }
+                Some(CompanyCheck::Unread) if params.all_deals => {
+                    vec!["会社では確かめられていない（読み取れませんでした）".to_string()]
+                }
+                Some(CompanyCheck::Blocked) => {
+                    by_company.blocked += 1;
+                    continue;
+                }
+                Some(CompanyCheck::Unread) => {
+                    by_company.unread += 1;
+                    continue;
+                }
+            };
+            if let Some(mut item) = build_item_for_scope(
                 d,
                 &rel,
                 &labels,
@@ -2666,8 +2726,12 @@ async fn execute(
                 params.all_deals,
                 &shown,
             ) {
+                item.company_notices = (!notices.is_empty()).then_some(notices);
                 items.push(item);
             }
+        }
+        if by_company != CompanyCheckSummary::default() {
+            partial.company_check = Some(by_company);
         }
         partial.missing_contacts = items.iter().filter(|i| i.contact.is_none()).count() as u32;
         partial.missing_companies = items.iter().filter(|i| i.company.is_none()).count() as u32;
@@ -2703,7 +2767,9 @@ async fn execute(
 
     let total = total_all.map(|n| n.min(u64::from(u32::MAX)) as u32);
     // 欠けがあった応答・数えるべき総数を数えられなかった応答はキャッシュに入れない (次の要求で読み直す)
-    let cacheable = partial.failed.is_empty() && (rest.is_empty() || total.is_some());
+    let cacheable = partial.failed.is_empty()
+        && partial.company_check.as_ref().is_none_or(|c| c.unread == 0)
+        && (rest.is_empty() || total.is_some());
 
     Ok((
         QueueCore {

@@ -106,6 +106,19 @@ describe('CallQueueScreen', () => {
       .toEqual(['架電キューの設定に無いステージが HubSpot に 2 個あり、架電対象外として扱っています(管理者に連絡してください)']);
   });
 
+  it('会社でも確かめた行に文を添え、外した件数を出す', async () => {
+    const { calls, fetcher } = deferredFetcher();
+    render(<CallQueueScreen catalogFetcher={okCatalogFetch} userFetcher={okUserFetch} fetcher={fetcher} initialSearch="?view=queue" />);
+    const note = '同じ会社の別の取引が「本社一括」です。かける前に確かめる';
+    const partial = { missing_contacts: 0, missing_companies: 0, failed: [], excluded: { no_phone: 0, stop_reason: 0, out_of_scope: 0 }, unknown_stages: 0, company_check: { blocked: 2, unread: 1 } };
+    await act(async () => { if (calls[0]) calls[0].resolve({ ok: true, data: makeResponse(calls[0].filters, [makeItem('1', { company_notices: [note] }), makeItem('2')], { partial }) }); await Promise.resolve(); });
+    expect(screen.getAllByText(`⚠ ${note}`)).toHaveLength(1);
+    expect(partialNotes(partial)).toEqual([
+      '同じ会社の別の取引に架電禁止・ブロックの印があるため 2 件を除きました',
+      '同じ会社の取引を確かめられなかったため 1 件を除きました(読み直すと出ることがあります)',
+    ]);
+  });
+
   it('error: shows the kind-specific message and retries from the first page; it does not show fixture rows', async () => {
     const { calls, fetcher } = deferredFetcher();
     render(<CallQueueScreen catalogFetcher={okCatalogFetch} userFetcher={okUserFetch} fetcher={fetcher} initialSearch="?view=queue" />);
