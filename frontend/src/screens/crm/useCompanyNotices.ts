@@ -13,14 +13,14 @@ export const liveNoticesFetch: NoticesFetch = (ids, fresh, signal) =>
   apiGet<CompanyNoticesResponse>(`/api/crm/call-queue/company-notices?ids=${ids.join(',')}${fresh ? '&fresh=1' : ''}`, { signal, timeoutMs: 30_000 });
 
 const clear = (deal_id: string): CompanyNotice => ({ deal_id, blocked: false, read: true, notices: [], deals: [], deals_total: 0 });
-/** 架空サンプル: 5 件に 1 件に注意を付ける（HubSpot は読まない） */
+/** 架空サンプル: 番号の終わりが 1 と 2 の取引に注意を付ける（HubSpot は読まない） */
 export const fixtureNoticesFetch: NoticesFetch = async ids => {
   await Promise.resolve();
   return {
     ok: true,
     data: {
       items: ids.map(id => {
-        const n = Number(id.slice(-1)) % 5;
+        const n = Number(id.slice(-1));
         if (n === 1) return { ...clear(id), blocked: true, notices: ['同じ会社に架電禁止の取引があります'], deals: [{ name: '架空の別取引', kinds: ['架電禁止理由', '担当者ブロック'], url: null }], deals_total: 1 };
         if (n === 2) return { ...clear(id), notices: ['同じ会社が契約中です'] };
         return clear(id);

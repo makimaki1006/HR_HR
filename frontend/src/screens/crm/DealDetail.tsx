@@ -250,7 +250,6 @@ function Overview({ data, zoom, stopLabel, callBar, onOpenZoom, refreshing, refr
             <DensityToggle density={density} />
           </span>
         </div>
-        {companyNotice && <CompanyNoticeBox state={companyNotice} onRetry={onRetryNotice} />}
         <div className="wd-line wd-line-2" data-testid="head-line-2">
           {data.dial ? <PhoneRow blocked={blocked} blockReason={blockReason} label={SOURCE_LABELS[data.dial.source] ?? '電話'} raw={data.dial.number} zoom={zoom} primary compact />
             : <span className="wd-dial-reason" data-testid="dial-disabled-reason">電話番号がありません</span>}
@@ -262,6 +261,8 @@ function Overview({ data, zoom, stopLabel, callBar, onOpenZoom, refreshing, refr
           {stopReasons.length > 0 && <span className="cq-flag wd-line-flag" title={stopReasons.join(' / ')}>架電の注意 {String(stopReasons.length)} 件</span>}
           {notes.length > 0 && <span className="cq-flag wd-line-flag" title={notes.join(' / ')}>一部の情報が欠けています</span>}
         </div>
+        {/* 後から付くので、番号と発信の位置が動かないよう下に出す */}
+        {companyNotice && <CompanyNoticeBox state={companyNotice} onRetry={onRetryNotice} />}
         <LastActivity data={data} onOpenActivity={onOpenActivity} />
         {/* 発信できなかったときは、何をすればよいかを 1 行の下に出す */}
         {callBar?.kind === 'failed' && <CallBar info={callBar} now={zoom.now} onOpenZoom={onOpenZoom} />}
@@ -296,9 +297,10 @@ function Overview({ data, zoom, stopLabel, callBar, onOpenZoom, refreshing, refr
           {contact.job_title?.trim() && <span>{contact.job_title}</span>}
           {contact.labels.filter(label => label.trim()).map((label, index) => <span className="cq-stage" key={`${String(index)}-${label}`}>{label}</span>)}
         </div>}</div>
-        {companyNotice && <CompanyNoticeBox state={companyNotice} onRetry={onRetryNotice} />}
         {data.dial ? <PhoneRow blocked={blocked} blockReason={blockReason} label={SOURCE_LABELS[data.dial.source] ?? '電話'} raw={data.dial.number} zoom={zoom} primary />
           : <p className="crm-muted">番号を確認できません。担当者・会社の情報を HubSpot で確認してください。</p>}
+        {/* 後から付くので、番号と発信の位置が動かないよう下に出す */}
+        {companyNotice && <CompanyNoticeBox state={companyNotice} onRetry={onRetryNotice} />}
         {otherPhones.length > 0 && <details className="wd-other"><summary>ほかの番号({otherPhones.length})</summary>
           <div className="wd-other-list">{otherPhones.map(p => <PhoneRow blocked={blocked} blockReason={blockReason} key={p.key} label={p.label} raw={p.raw} zoom={zoom} />)}</div></details>}
         <ZoomWarn text={zoomNotice} onOpenZoom={onOpenZoom} />
@@ -396,7 +398,7 @@ function DealOverviewImpl({ state, reload, refresh, zoom, stopLabel = rawStopLab
     return <><Overview data={state.data} zoom={zoom} stopLabel={stopLabel} callBar={callBar} onOpenZoom={onOpenZoom}
       zoomNotice={zoomWarning(zoom, sample, callBar?.kind === 'failed')}
       refreshing={state.refreshing} refreshError={state.refreshError} onRefresh={refresh} density={density} stageMove={stageMove} onOpenActivity={onOpenActivity}
-      companyNotice={companyNotice} onRetryNotice={onRetryNotice} /><EmailPanel key={state.data.deal.id} data={state.data} sample={sample} onSaved={refresh} context={<div className="crm-email-context"><strong>{state.data.companies.find(c => c.is_primary)?.name ?? state.data.deal.name}</strong>{companyNotice && <CompanyNoticeBox state={companyNotice} onRetry={onRetryNotice} />}{state.data.dial && <PhoneRow blocked={(Boolean(state.data.deal.stop.prohibited_reason) || Boolean(state.data.deal.stop.block_reason))} label={SOURCE_LABELS[state.data.dial.source] ?? '電話'} raw={state.data.dial.number} zoom={zoom} primary compact />}</div>} /></>;
+      companyNotice={companyNotice} onRetryNotice={onRetryNotice} /><EmailPanel key={state.data.deal.id} data={state.data} sample={sample} onSaved={refresh} context={<div className="crm-email-context"><strong>{state.data.companies.find(c => c.is_primary)?.name ?? state.data.deal.name}</strong>{state.data.dial && <PhoneRow blocked={(Boolean(state.data.deal.stop.prohibited_reason) || Boolean(state.data.deal.stop.block_reason))} label={SOURCE_LABELS[state.data.dial.source] ?? '電話'} raw={state.data.dial.number} zoom={zoom} primary compact />}{companyNotice && <CompanyNoticeBox state={companyNotice} onRetry={onRetryNotice} />}</div>} /></>;
   }
   if (state.phase === 'loading' && previewItem) return <div className="cq-detail-scroll"><RowPreview item={previewItem} ownerName={previewOwner} /></div>;
   return <div className="cq-detail-scroll"><DetailMessage state={state} reload={reload} /></div>;
