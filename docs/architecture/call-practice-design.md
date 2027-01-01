@@ -498,7 +498,7 @@ frontend/src/entries/call-practice.tsx
 frontend/src/screens/call-practice/   画面
 ```
 
-- JSON を `include_str!` で埋め込む場合は、Dockerfile の COPY と `docker-context-check` (CLAUDE.md の絶対ルール、2026-10-11 の事故) に含まれることを確かめる。
+- JSON を `include_str!` で埋め込む場合は、リポジトリにコミットしてあることを確かめる (2027-01-01 から、実行ファイルは Dockerfile の COPY ではなくリポジトリ全体から作る。`docs/release_binary.md`)。
 - LLM は既存の `MiniMaxJudge` の作りを使い回す (`Completer` トレイト・`extract_json`・`lang.rs`)。お客さん役は温度と `max_tokens` を変えたいので、要求の本文を作る関数だけ別にする。
 
 ### 6.4 LLM の選び方

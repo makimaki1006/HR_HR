@@ -1,7 +1,6 @@
 # ===== フロントエンド (React) ビルドステージ (Phase 0-5, 2026-09-29) =====
 # frontend/ を Vite でビルドし、成果物 (static/app/ = ハッシュ付き JS/CSS + .vite/manifest.json)
 # だけをランタイムに渡す。Node 本体と node_modules はランタイムに入らない。
-# Rust の builder とは依存が無いので、BuildKit なら並列に走る。
 # node のメジャーは CI (.github/workflows/ci.yml の frontend ジョブ) の 22 と揃える。
 # 版は固定する (2026-10-21 の Node.js のセキュリティ更新 22.23.4)。上げるときは下の pdf ステージも同じ版にする。
 # vite.config.ts の outDir は '../static/app' なので、リポジトリと同じ並び
@@ -15,99 +14,11 @@ COPY frontend/ ./
 RUN npm run build \
     && test -f /src/static/app/.vite/manifest.json
 
-# ===== ビルドステージ =====
-# ベースを固定する理由が 2 つある。
-#  1) glibc: rust:latest は Debian 13 (trixie/glibc 2.41) に上がっており、
-#     ランタイムの debian:bookworm-slim (glibc 2.36) より新しい。新しい glibc で
-#     リンクしたバイナリは古い glibc では起動しない可能性がある。bookworm 版の
-#     rust イメージを使ってランタイムと glibc を揃える。
-#  2) キャッシュ: latest はタグの中身が動くので、動いた瞬間に下の依存ビルド層まで
-#     まるごと無効化される。バージョンを固定するとそれが起きない。
+# ===== PDF 用の部品 =====
 FROM node:22.23.4-bookworm-slim AS pdf
 WORKDIR /app
 COPY scripts/pdf/package.json scripts/pdf/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts
-
-FROM rust:1.98-slim-bookworm AS builder
-
-# ビルドに必要なシステムライブラリ
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config \
-    libssl-dev \
-    build-essential \
-    && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /app
-
-# ---- 依存クレートだけを先にビルドする層 ----
-# Cargo.toml / Cargo.lock が変わらない限り、この RUN はキャッシュに乗る。
-# ソースを 1 文字直しただけで 312 個の依存クレートを再ビルドしないための層。
-#
-# 仕組み: 中身が空の src/main.rs と src/lib.rs を置いて依存だけコンパイルする。
-#   - src/bin/ を置かないので、cargo のターゲット自動検出には何も引っかからない
-#   - ビルド対象を --bin rust_dashboard に固定しているのでダミーはこの 2 つで足りる
-#     (cargo-chef を使わずに済むのはこのため。複数バイナリを全部ビルドするなら
-#      ダミーも全部用意する必要があり、その場合は cargo-chef の方が向く)
-#   - 最後の cargo clean -p はダミー本体の成果物だけを捨てる。依存 312 個は残る。
-#     これをやらないと、COPY したソースの mtime がダミーのビルド時刻より古い場合に
-#     cargo が「変更なし」と誤判定し、空のダミーバイナリをそのまま出荷してしまう。
-COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src \
-    && echo 'fn main() {}' > src/main.rs \
-    && : > src/lib.rs \
-    && cargo build --release --locked --bin rust_dashboard \
-    && cargo clean --release -p rust_dashboard \
-    && rm -rf src
-
-# ---- アプリ本体 ----
-# ソースコード + テンプレート（include_str!がコンパイル時に参照）
-COPY src/ src/
-# HRハッカー本文の列順をフロントと共有（include_str! の入力）
-COPY frontend/src/screens/job-copy/hrhCopyColumns.json frontend/src/screens/job-copy/hrhCopyColumns.json
-COPY frontend/src/screens/job-copy/manualEditPolicy.json frontend/src/screens/job-copy/manualEditPolicy.json
-COPY frontend/src/screens/job-copy/hrhCodeLabels.json frontend/src/screens/job-copy/hrhCodeLabels.json
-COPY templates/ templates/
-# include_str! で driver/data.rs が wage_census → 国勢調査中分類のマッピングを参照
-COPY data/wage_census_to_occupation_middle_map.json data/wage_census_to_occupation_middle_map.json
-COPY data/minimum_wage_rates.csv data/minimum_wage_rates.csv
-# include_str! で media_engine/handlers.rs がキーワード需要ビューアの UI を埋め込む
-COPY static/keywords.html static/keywords.html
-# include_str! で job_gen が求人票生成 UI と知識データ (NGワード/職種知識) を埋め込む
-COPY static/jobgen.html static/jobgen.html
-COPY static/jobgen_competitive_beta.html static/jobgen_competitive_beta.html
-COPY static/jobgen_applicant_journey_beta.html static/jobgen_applicant_journey_beta.html
-COPY assets/ assets/
-# include_str! で採用提案の試作モックページを埋め込む
-COPY static/proposal_mock.html static/proposal_mock.html
-# include_str! で競合調査ダッシュボードのCSS・タブ操作を埋め込む
-COPY static/css/competitor-dashboard.css static/css/competitor-dashboard.css
-COPY static/js/competitor-tabs.js static/js/competitor-tabs.js
-# 競合調査のキーワード図の再描画 (competitor_report.rs が include_str! で埋め込む。2026-10-06 #79 で追加。
-# ここに無いと Render のビルドだけが「ファイルが無い」で失敗する。ローカルと CI はリポジトリ全体があるので通る)
-COPY static/js/competitor-keywords.js static/js/competitor-keywords.js
-COPY scripts/pdf/render.cjs scripts/pdf/render.cjs
-
-# touch は上の cargo clean と同じ目的の二重の保険。COPY はコンテキスト側の mtime を
-# そのまま持ち込むため、キャッシュ層のビルド時刻より古いソースが来ることがある。
-#
-# ランタイムに載せるのは rust_dashboard 1 本だけ。--bin を付けないと
-# src/bin/ の 10 本 (probe_* / gen_vrt_fixtures 等) も一緒にビルド・リンクされる。
-#
-# -j 4: アプリ本体のコンパイルの並列数を絞り、Render のビルド機の上限 (8GB) に収める。
-# 2026-11-11 に #442・#441 のデプロイが 2 回続けて「Ran out of memory (used over 8GB)」で失敗した。
-# 手元 (15 コア) の実測で、最大メモリは 並列数指定なし 8.97GB / -j 4 6.66GB / -j 2 6.14GB、
-# 時間は 1分24秒 / 2分24秒 / 3分45秒。#440 の版も 8.94GB で、境目で成功・失敗が揺れていた。
-#
-# 2026-12-24: #695 を入れた c22c122f が同じ「used over 8Gi」で失敗した。1 つ前の 05805c8e も
-# 手元の Linux (Docker、cgroup の anon) で最大 7.76GB あり、境目にいた (c22c122f は 7.88GB)。
-# 最大はアプリの lib クレートの rustc 1 本の中で出る。lib の解析 (型の検査・MIR・metadata) で
-# 約 7.0GB まで増え、そこに LLVM の並列の分が重なる。並列数ごとの lib の最大は
-# -j 4 7.88GB / -j 2 7.25GB / -j 1 6.95GB。bin のリンク (thin LTO) は -j 4 でも約 3GB。
-# そこで lib だけを -j 1 で先に作り、bin は -j 4 で作る。2 つ目の cargo は 1 つ目の lib をそのまま使う。
-# 最適化の設定は変えていない。できる実行ファイルは 1 回で作ったときと同じ (sha256 が一致)。
-RUN touch src/main.rs src/lib.rs \
-    && cargo build --release --locked -j 1 --lib \
-    && cargo build --release --locked -j 4 --bin rust_dashboard
 
 # ===== ランタイムステージ =====
 FROM debian:bookworm-slim
@@ -151,8 +62,17 @@ COPY --from=pdf /app/node_modules/playwright-core /app/node_modules/playwright-c
 ENV PDF_CHROMIUM_PATH=/usr/bin/chromium
 RUN node --version && "$PDF_CHROMIUM_PATH" --version
 
-# バイナリ
-COPY --from=builder /app/target/release/rust_dashboard .
+# アプリの実行ファイル。ここでは作らず、GitHub Actions (.github/workflows/release-binary.yml) が
+# main のコミットごとに作って Release (app-binaries) に置いた物を取る。
+# 2027-01-01: アプリの本体の rustc 1 本が、Render のビルドの機械の上限 (8GB) を超えるようになったため。
+# 取るのはビルド中のコミットの物だけ。無い・sha256 が合わないときは、ここで必ず失敗する (古い物は入れない)。
+# main に入れた直後は、Actions ができるまで最長 40 分待つ。
+# 作る側は rust:1.98-slim-bookworm。土台の debian:bookworm-slim と glibc をそろえるため、片方だけ上げない。
+# RENDER_GIT_COMMIT は Render が入れる。手元では --build-arg RENDER_GIT_COMMIT=$(git rev-parse HEAD) を付ける。
+# この ARG はコミットごとに変わるので、これより上に置かない (上の層のキャッシュが毎回外れる)。
+COPY scripts/download_app_binary.sh scripts/download_app_binary.sh
+ARG RENDER_GIT_COMMIT=""
+RUN bash scripts/download_app_binary.sh rust_dashboard "${RENDER_GIT_COMMIT}" /app/rust_dashboard
 
 # テンプレート（ランタイムでは不要だがディレクトリ構造維持）
 COPY templates/ templates/

@@ -20,7 +20,7 @@
 | HW 掲載求人のみが対象であり、全求人市場ではないことを UI/レポートに必ず明記 | UI 誤認リスク | `feedback_hw_data_scope` |
 | 雇用形態を必ず dedup キーに含める (V2 では「正社員」、V1 では「正職員」と区別) | 2026-02-24 大量データ消失 | `feedback_dedup_rules` |
 | 部分コミット時は依存チェーン (`include_str!`/`pub mod`/可視性) を確認。ローカル成功 ≠ 本番成功 | 2026-04-22 Render deploy 失敗 | `feedback_partial_commit_verify` |
-| CI の `docker-context-check` は builder の COPY と除外設定だけを再現し、`cargo check --release --locked` でコンパイル時の依存ファイル漏れを機械的に検査する | 2026-10-11 #139 の COPY 漏れによる Render ビルド失敗 | `scripts/check_docker_context.py` |
+| 本番の実行ファイルは Render では作らない。main への push ごとに GitHub Actions の `Release binary` が作って Release `app-binaries` に置き、画像はそのコミットの物だけを sha256 を確かめて入れる。Actions が成功するまで、そのコミットは本番に出せない | 2026-11-11・12-24・2027-01-01 の Render のビルドのメモリ切れ (8GB) | `docs/release_binary.md` |
 | 並列 agent 間の契約 (JSON shape 等) は agent 個別テスト pass でも別途 cross-check | 2026-04-23 採用診断 8 panel 全滅 | `feedback_agent_contract_verification` |
 | テストはデータ妥当性 (具体値) で検証する。「要素存在」だけでは不可 | 2026-03-22 / 2026-04-12 バグ見逃し | `feedback_test_data_validation` / `feedback_reverse_proof_tests` |
 | E2E では canvas 存在ではなく ECharts 初期化完了を確認 | 2026-04-08 19/24 ブランク見逃し | `feedback_e2e_chart_verification` |
@@ -560,6 +560,7 @@ turso db shell salesnow "SELECT COUNT(*) FROM v2_salesnow_companies"
 | [`docs/turso_import_agoop.md`](docs/turso_import_agoop.md) | Agoop 人流投入手順 |
 | [`docs/maintenance_posting_mesh1km.md`](docs/maintenance_posting_mesh1km.md) | posting_mesh1km メンテ |
 | [`docs/flow_ctas_restore.md`](docs/flow_ctas_restore.md) | ★ 5/1 後の CTAS 戻し手順 |
+| [`docs/release_binary.md`](docs/release_binary.md) | 本番の実行ファイルを GitHub Actions で作り、画像に入れる仕組み・失敗したときの見方・戻し方 (2027-01-01) |
 | [`docs/sales_kpi_sync_switchover.md`](docs/sales_kpi_sync_switchover.md) | 営業KPI のシートの日次同期を GitHub Actions から HR_HR (`src/sales_kpi_sync/`) に切り替える手順・戻し方 (2026-12-23) |
 | [`docs/consulting_sheet_switchover.md`](docs/consulting_sheet_switchover.md) | コンサルKPI の `CS_` の 15 枚を専用のスプレッドシートに移す手順・戻し方・読んでいる所の一覧 (設定 `CONSULTING_SPREADSHEET_ID` / `CONSULTING_WRITE_SPREADSHEET_ID`、2026-12-24) |
 | [`docs/consulting_nightly_in_app.md`](docs/consulting_nightly_in_app.md) | コンサルKPI の夜の更新を HR_HR の中で回す (C5)。既定は動かさない・書くのは `live` のときだけ・前の表を壊さない書き方・C6 の前に書く回を始めない理由 (2026-12-24) |

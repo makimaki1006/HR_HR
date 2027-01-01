@@ -1,21 +1,12 @@
 # Docker のビルドコンテキストから外すもの。
 #
 # 【ここに何か足す前に必ず読むこと】
-# このリポジトリは include_str! でコンパイル時にファイルを埋め込む。次のどれかを
-# 除外すると cargo build がコンパイルエラーで落ちる:
-#   src/  templates/  assets/
-#   static/keywords.html  static/jobgen.html
-#   static/jobgen_competitive_beta.html  static/jobgen_applicant_journey_beta.html
-#   static/proposal_mock.html
-#   data/wage_census_to_occupation_middle_map.json
-# 確認コマンド:
-#   grep -rn "include_str!\|include_bytes!" src/ --include=*.rs
-#
-# ランタイムステージが COPY するもの (これも除外しない):
+# アプリの実行ファイルは画像の中では作らない (GitHub Actions が作った物を取る。Dockerfile の説明を参照)。
+# 画像が COPY するもの (除外しない):
 #   templates/  static/css/  static/js/  static/guide/
 #   frontend/ (web ステージが npm ci / npm run build する。node_modules だけは除外)
 #   data/geojson_gz/  data/media_engine/  data/indeed_insights.db.gz
-#   scripts/download_db.sh
+#   scripts/download_db.sh  scripts/download_app_binary.sh  scripts/pdf/
 
 # --- VCS / ビルド生成物 ---
 .git
@@ -48,7 +39,6 @@ static/geojson/
 *.db-journal
 
 # --- テスト一式 ---
-# cargo build --release は tests/ の統合テストをビルドしない。
 tests/
 test-results/
 playwright-report/
