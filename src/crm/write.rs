@@ -86,6 +86,40 @@ pub struct WriteConfig {
     pub statuses: Arc<OpStatusCache>,
     /// 1 回の PATCH 要求を待つ最長 (超えたとき、台帳に記録済みなら 202、未記録なら 504)
     pub deadline: Duration,
+    /// コンサル担当が本人の取引に書いてよいもの (D274・D282)。既定はどちらも閉じていて、
+    /// `enabled`・`allowlist` が何であっても、コンサル担当は書けない。
+    pub consultant: ConsultantWrites,
+}
+
+/// コンサル担当 (`consultant`) の書き込みのスイッチ (D282)。報告書の下書きと週 1 の見直しを別々に開ける。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConsultantWrites {
+    /// `CRM_CONSULTANT_WRITE_REPORT_DRAFT=1`: 定期 MTG の報告書の下書き (`teiki_mtg_houkoku_data`)
+    pub report_draft: bool,
+    /// `CRM_CONSULTANT_WRITE_WEEKLY_REVIEW=1`: 週 1 の見直しの次の手 (`actionyotei`・`actionnaiyou`)
+    pub weekly_review: bool,
+}
+
+impl ConsultantWrites {
+    pub fn from_env() -> Self {
+        let on = |k: &str| {
+            std::env::var(k)
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+                .unwrap_or(false)
+        };
+        Self {
+            report_draft: on("CRM_CONSULTANT_WRITE_REPORT_DRAFT"),
+            weekly_review: on("CRM_CONSULTANT_WRITE_WEEKLY_REVIEW"),
+        }
+    }
+
+    /// 開いているスイッチで書いてよい項目か
+    pub fn allows(&self, prop: &str) -> bool {
+        match prop {
+            REPORT_DRAFT_PROP => self.report_draft,
+            p => self.weekly_review && WEEKLY_REVIEW_PROPS.contains(&p),
+        }
+    }
 }
 
 impl WriteConfig {
@@ -116,6 +150,7 @@ impl WriteConfig {
             lock_wait: record_lock::DEFAULT_LOCK_WAIT,
             statuses: op_status::shared(),
             deadline: CRM_REQUEST_DEADLINE,
+            consultant: ConsultantWrites::from_env(),
         }
     }
 
@@ -137,6 +172,7 @@ impl Default for WriteConfig {
             lock_wait: record_lock::DEFAULT_LOCK_WAIT,
             statuses: Arc::new(OpStatusCache::default()),
             deadline: CRM_REQUEST_DEADLINE,
+            consultant: ConsultantWrites::default(),
         }
     }
 }
@@ -824,15 +860,33 @@ fn step_ptype<'a>(step: &'a Step, prop: &str) -> &'a str {
 
 /// 現在値を読み、競合 (`base` と違う) と移動先の必須項目の不足を確かめる。HubSpot の書き込みはしない
 pub async fn prepare(client: &HubSpotClient, step: &Step) -> Result<Prepared, Stop> {
-    prepare_owned(client, step, None).await
+    prepare_owned(client, step, None, false).await
+}
+
+/// コンサル担当 (`consultant`) が本人の取引に書いてよい項目 (D274、2027-01-01 オーナーの決定)。
+/// 定期 MTG の報告書の下書きと、週 1 の見直しの次の手 (予定日・内容) だけ。ほかの項目は取引の担当者と管理者だけ。
+/// どちらも [`ConsultantWrites`] のスイッチが開いているときだけ (D282)。
+pub const REPORT_DRAFT_PROP: &str = "teiki_mtg_houkoku_data";
+pub const WEEKLY_REVIEW_PROPS: [&str; 2] = ["actionyotei", "actionnaiyou"];
+
+/// 取引の段 1 つだけで、ステージを移さず、開いているスイッチ ([`ConsultantWrites`]) の項目だけを書く要求か。
+/// 担当者・会社の段があるとき (ほかのレコードに書く) は当たらない。スイッチが閉じていれば常に false。
+pub fn consultant_may_write(steps: &[Step], switches: ConsultantWrites) -> bool {
+    matches!(steps, [s] if s.object == "deals"
+        && s.stage.is_none()
+        && !s.set.is_empty()
+        && s.set.keys().all(|k| switches.allows(k)))
 }
 
 /// [`prepare`] に加えて、取引の段なら担当者 (`hubspot_owner_id`) が `owner` と同じかを、競合より先に確かめる
-/// (同じ読み取りで読むので HubSpot の呼び出しは増えない)。`owner` が None なら確かめない (管理者・再送)
+/// (同じ読み取りで読むので HubSpot の呼び出しは増えない)。`owner` が None なら確かめない (管理者・再送)。
+/// `consultant_ok` のときは、コンサル担当 (`consultant`) が `owner` と同じ取引にも書ける (D274。
+/// 呼ぶ側が [`consultant_may_write`] で項目を確かめたときだけ true にする)。どちらも空の取引には書けない
 pub async fn prepare_owned(
     client: &HubSpotClient,
     step: &Step,
     owner: Option<&str>,
+    consultant_ok: bool,
 ) -> Result<Prepared, Stop> {
     let check_owner = owner.filter(|_| step.object == "deals");
     let mut props: BTreeSet<String> = step.set.keys().cloned().collect();
@@ -854,14 +908,20 @@ pub async fn prepare_owned(
     if check_owner.is_some() && !props.contains("hubspot_owner_id") {
         names.push("hubspot_owner_id");
     }
+    let check_consultant = consultant_ok && check_owner.is_some();
+    if check_consultant && !props.contains("consultant") {
+        names.push("consultant");
+    }
     // 競合確認の読み取りは相乗り・キャッシュをしない (直前の書き込み前の値と比べると、更新を取りこぼす)
     let rec = client
         .get_object_fresh(&step.object, &step.id, &names)
         .await
         .map_err(classify)?;
     if let Some(me) = check_owner {
-        let cur_owner = rec.properties.get("hubspot_owner_id").cloned().flatten();
-        if cur_owner.as_deref() != Some(me) {
+        let cur = |k: &str| rec.properties.get(k).cloned().flatten();
+        let owner_is_me = cur("hubspot_owner_id").as_deref() == Some(me);
+        let consultant_is_me = check_consultant && cur("consultant").as_deref() == Some(me);
+        if !owner_is_me && !consultant_is_me {
             return Err(Stop::NotOwner);
         }
     }
@@ -1664,11 +1724,13 @@ async fn run_patch(
     // 担当者の確認はその段の事前確認の読み取りで一緒に行う (HubSpot の呼び出しは増えない)
     // 事前確認 (現在値の読み取り → 担当者・競合・必須項目)
     let mut prepared = Vec::new();
+    // コンサル担当は、本人の取引の報告書の下書きと週 1 の見直しの次の手だけ書ける (D274)
+    let consultant_ok = consultant_may_write(&steps, ctx.write.consultant);
     for s in &steps {
         let guard = owner_guard
             .as_deref()
             .filter(|_| s.object == "deals" && s.id == deal_id);
-        match prepare_owned(client, s, guard).await {
+        match prepare_owned(client, s, guard, consultant_ok).await {
             Ok(p) => prepared.push(p),
             Err(stop) => {
                 // 何も書かない終わり方 (競合など)。監査の書き込みを待たせないよう、先に鍵を放す

@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::sheets_client::SheetsClient;
 use crate::handlers::call_quality::query_audit::ValueAudit;
 use crate::handlers::call_quality::sheets::{SheetData, SheetStore};
+use crate::handlers::job_copy_live::deal_access::PromiseScope;
 
 use super::{SourceInfo, TabPayload};
 
@@ -238,16 +239,128 @@ fn hide_admin_only(sheet: &str, data: Arc<SheetData>, admin: bool) -> Arc<SheetD
     Arc::new(hidden)
 }
 
-/// 表示・CSV・簡易可視化が読むシート。3つとも必ずここを通す（管理者だけの列を外し忘れないため）。
+/// 見ている人。管理者か（[`ADMIN_ONLY_COLUMNS`]）と、議事の約束などを返してよい取引（[`PROMISE_COLUMNS`]、D275）。
+#[derive(Clone, Debug, Default)]
+pub struct Viewer {
+    pub admin: bool,
+    pub promises: PromiseScope,
+}
+
+impl Viewer {
+    /// 管理者（全部の列・全部の取引を見られる）。
+    pub fn admin() -> Self {
+        Self {
+            admin: true,
+            promises: PromiseScope::All,
+        }
+    }
+}
+
+/// 議事の約束の文・発言の引用・電話の要約の列。その行の取引の担当（コンサル担当・取引の担当者）と管理者だけに見せる
+/// （D275。案件の詳細と同じ相手）。ほかの人には、約束の件数を書く列（2 つ目）に「約束が N 件あります」とだけ入れる。
+/// 件数の数え方は案件の詳細と同じ（議事は `deal_detail::promise_count`、電話は「次にやること」の文の数）。
+const PROMISE_COLUMNS: &[(&str, &str, &[&str])] = &[
+    (
+        crate::handlers::cs_dashboard::SHEET_MTG,
+        "やること",
+        &[
+            "抽出",
+            "議題",
+            "決定事項",
+            "やること",
+            "顧客の懸念",
+            "前向きシグナル",
+            "次回予定",
+            "リスク理由",
+            "リスク根拠(引用)",
+        ],
+    ),
+    (
+        crate::handlers::cs_dashboard::SHEET_CALL_SUMMARY,
+        "next_action",
+        &["summary", "next_action", "concern"],
+    ),
+    // 前の仕組み（Zoom の AI の議事）の表。架電クオリティの案件タイムラインと同じ中身。
+    (
+        "コンサルMTGタイムライン",
+        "next_steps_json",
+        &[
+            "summary_overview",
+            "summary_details_json",
+            "next_steps_json",
+        ],
+    ),
+];
+
+/// 返してはいけない取引の行から [`PROMISE_COLUMNS`] を外す。取引の番号が空の行も外す。
+/// 検索・絞り込み・並べ替えの前に外し、中身を当てられないようにする。
+fn hide_promises(sheet: &str, data: Arc<SheetData>, scope: &PromiseScope) -> Arc<SheetData> {
+    let Some((_, count_column, columns)) = PROMISE_COLUMNS.iter().find(|(s, ..)| *s == sheet)
+    else {
+        return data;
+    };
+    if *scope == PromiseScope::All {
+        return data;
+    }
+    let deal = data.col("deal_id");
+    let columns: Vec<usize> = columns.iter().filter_map(|c| data.col(c)).collect();
+    let count_at = data.col(count_column);
+    if columns.is_empty() {
+        return data;
+    }
+    let mut hidden = (*data).clone();
+    let empty: Arc<str> = "".into();
+    for row in &mut hidden.rows {
+        let allowed = deal
+            .and_then(|i| row.get(i))
+            .is_some_and(|id| scope.allows(id));
+        if allowed {
+            continue;
+        }
+        let cell = |name: &str| {
+            data.col(name)
+                .and_then(|i| row.get(i))
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        };
+        let had = columns
+            .iter()
+            .any(|&i| row.get(i).is_some_and(|v| !v.trim().is_empty()));
+        let n = if sheet == "コンサルMTGタイムライン" {
+            super::p13_timeline::parse_next_steps(&cell("next_steps_json")).len()
+        } else if sheet == crate::handlers::cs_dashboard::SHEET_MTG {
+            crate::handlers::cs_dashboard::deal_detail::promise_count(
+                &cell("抽出"),
+                &cell("やること"),
+            )
+        } else {
+            crate::handlers::job_copy_live::call_next_sentences(&cell("next_action")).count()
+        };
+        for &i in &columns {
+            if let Some(c) = row.get_mut(i) {
+                *c = empty.clone();
+            }
+        }
+        if let (true, Some(i)) = (had, count_at) {
+            if let Some(c) = row.get_mut(i) {
+                *c = format!("約束が {n} 件あります（中身は担当と管理者だけが見られます）").into();
+            }
+        }
+    }
+    Arc::new(hidden)
+}
+
+/// 表示・CSV・簡易可視化が読むシート。3つとも必ずここを通す（管理者だけの列・担当だけの列を外し忘れないため）。
 async fn load_sheet(
     store: &SheetStore,
     client: &SheetsClient,
     sheet: &str,
-    admin: bool,
+    viewer: &Viewer,
 ) -> Result<(Arc<SheetData>, bool)> {
     check_sheet_allowed(sheet)?;
     let (data, from_cache) = store.get(client, sheet).await?;
-    Ok((hide_admin_only(sheet, data, admin), from_cache))
+    let data = hide_admin_only(sheet, data, viewer.admin);
+    Ok((hide_promises(sheet, data, &viewer.promises), from_cache))
 }
 
 /// フロントが起動時に呼ぶ、シート選択肢の一覧(GAS版 `getRawSheetList`相当)。
@@ -488,10 +601,10 @@ pub async fn handle_browse(
     store: &SheetStore,
     client: &SheetsClient,
     q: BrowseQuery,
-    admin: bool,
+    viewer: &Viewer,
 ) -> Result<TabPayload<BrowseData>> {
     let started = Instant::now();
-    let (data, from_cache) = load_sheet(store, client, &q.sheet, admin).await?;
+    let (data, from_cache) = load_sheet(store, client, &q.sheet, viewer).await?;
     let mut audit = ValueAudit::new();
     let out = browse(&data, &q, &mut audit);
     let sources = vec![SourceInfo {
@@ -595,9 +708,9 @@ pub async fn handle_export(
     store: &SheetStore,
     client: &SheetsClient,
     q: ExportQuery,
-    admin: bool,
+    viewer: &Viewer,
 ) -> Result<CsvExport> {
-    let (data, _from_cache) = load_sheet(store, client, &q.sheet, admin).await?;
+    let (data, _from_cache) = load_sheet(store, client, &q.sheet, viewer).await?;
     Ok(build_csv(&data, &q.filter, ValueAudit::new()))
 }
 
@@ -747,10 +860,10 @@ pub async fn handle_chart(
     store: &SheetStore,
     client: &SheetsClient,
     q: ChartQuery,
-    admin: bool,
+    viewer: &Viewer,
 ) -> Result<TabPayload<ChartData>> {
     let started = Instant::now();
-    let (data, from_cache) = load_sheet(store, client, &q.sheet, admin).await?;
+    let (data, from_cache) = load_sheet(store, client, &q.sheet, viewer).await?;
     let mut audit = ValueAudit::new();
     let out = aggregate_chart(&data, &q, &mut audit)?;
     let sources = vec![SourceInfo {
@@ -803,6 +916,11 @@ mod tests {
             );
             store.put_for_test(name, data).await;
             for admin in [true, false] {
+                // 約束の列は別の試験で見る。ここでは全部の取引を見られる人にする。
+                let viewer = Viewer {
+                    admin,
+                    promises: PromiseScope::All,
+                };
                 let shown = admin || name == "CS_MTG";
                 let by = |search: Option<&str>, value: Option<&str>| RowFilter {
                     search: search.map(Into::into),
@@ -823,12 +941,15 @@ mod tests {
                         filter: filter.clone(),
                         ..BrowseQuery::default()
                     };
-                    let page = handle_browse(&store, &client, q, admin).await.unwrap().data;
+                    let page = handle_browse(&store, &client, q, &viewer)
+                        .await
+                        .unwrap()
+                        .data;
                     let q = ExportQuery {
                         sheet: name.into(),
                         filter: filter.clone(),
                     };
-                    let csv = handle_export(&store, &client, q, admin).await.unwrap();
+                    let csv = handle_export(&store, &client, q, &viewer).await.unwrap();
                     let q = ChartQuery {
                         sheet: name.into(),
                         filter,
@@ -837,7 +958,10 @@ mod tests {
                         agg: Agg::Count,
                         top_n: 10,
                     };
-                    let chart = handle_chart(&store, &client, q, admin).await.unwrap().data;
+                    let chart = handle_chart(&store, &client, q, &viewer)
+                        .await
+                        .unwrap()
+                        .data;
                     assert_eq!((page.matched_rows, csv.matched_rows), (rows, rows), "{at}");
                     let chart = serde_json::to_string(&chart).unwrap();
                     for text in [format!("{:?}", page.rows), csv.csv.clone(), chart] {
@@ -845,6 +969,139 @@ mod tests {
                     }
                     assert_eq!(csv.csv.contains("見本の要約"), rows > 0, "{at}");
                 }
+            }
+        }
+    }
+
+    /// 議事の約束・電話の要約は、その行の取引を返してよい人だけに見せる（D275）。ほかの人には、表示・検索・
+    /// 絞り込み・CSV・グラフのどこからも中身を出さず、件数だけを入れる。取引の番号が空の行も外す。
+    #[tokio::test]
+    async fn promise_columns_only_for_the_deal_owners_and_admins() {
+        let client = SheetsClient::for_test();
+        let extracted = r#"{"yakusoku":[{"task":"秘密の約束その一"},{"task":"秘密の約束その二"}]}"#;
+        let cases: [(&str, &str, Vec<&str>, &str); 3] = [
+            (
+                "CS_MTG",
+                "やること",
+                vec![
+                    "deal_id",
+                    "件名",
+                    "抽出",
+                    "やること",
+                    "顧客の懸念",
+                    "リスク判定",
+                ],
+                "約束が 2 件あります",
+            ),
+            (
+                "CS_通話要約",
+                "next_action",
+                vec!["deal_id", "call_id", "summary", "next_action", "concern"],
+                "約束が 1 件あります",
+            ),
+            (
+                "コンサルMTGタイムライン",
+                "next_steps_json",
+                vec!["deal_id", "topic", "summary_overview", "next_steps_json"],
+                "約束が 1 件あります",
+            ),
+        ];
+        for (name, count_column, header, count_text) in cases {
+            let rows = if name == "CS_MTG" {
+                vec![
+                    vec![
+                        "1",
+                        "見本の件名",
+                        extracted,
+                        "秘密の約束その一、秘密の約束その二",
+                        "秘密の懸念",
+                        "中",
+                    ],
+                    vec![
+                        "2",
+                        "見本の件名",
+                        extracted,
+                        "秘密の約束その一",
+                        "秘密の懸念",
+                        "中",
+                    ],
+                    vec!["", "見本の件名", "", "秘密の約束", "", "低"],
+                ]
+            } else if name == "コンサルMTGタイムライン" {
+                let steps = r#"["秘密の手順"]"#;
+                vec![
+                    vec!["1", "見本の会議", "秘密の要約", steps],
+                    vec!["2", "見本の会議", "秘密の要約", steps],
+                    vec!["", "見本の会議", "秘密の要約", steps],
+                ]
+            } else {
+                vec![
+                    vec!["1", "c1", "秘密の要約", "秘密の約束をする", "秘密の懸念"],
+                    vec!["2", "c2", "秘密の要約", "秘密の約束をする", "秘密の懸念"],
+                    vec!["", "c3", "秘密の要約", "秘密の約束をする", "秘密の懸念"],
+                ]
+            };
+            let store = SheetStore::new();
+            store.put_for_test(name, sheet(&header, rows)).await;
+            let only_1 = PromiseScope::Deals(["1".to_string()].into());
+            for (viewer, secret_rows) in [
+                (Viewer::admin(), 3usize),
+                (
+                    Viewer {
+                        admin: false,
+                        promises: only_1,
+                    },
+                    1,
+                ),
+                (Viewer::default(), 0),
+            ] {
+                let at = format!("{name} {viewer:?}");
+                let search = RowFilter {
+                    search: Some("秘密".into()),
+                    filters: HashMap::new(),
+                };
+                let q = BrowseQuery {
+                    sheet: name.into(),
+                    filter: search.clone(),
+                    ..BrowseQuery::default()
+                };
+                let found = handle_browse(&store, &client, q, &viewer)
+                    .await
+                    .unwrap()
+                    .data;
+                assert_eq!(found.matched_rows, secret_rows, "{at}");
+                let q = BrowseQuery {
+                    sheet: name.into(),
+                    ..BrowseQuery::default()
+                };
+                let page = handle_browse(&store, &client, q, &viewer)
+                    .await
+                    .unwrap()
+                    .data;
+                let q = ExportQuery {
+                    sheet: name.into(),
+                    filter: RowFilter::default(),
+                };
+                let csv = handle_export(&store, &client, q, &viewer).await.unwrap();
+                let q = ChartQuery {
+                    sheet: name.into(),
+                    filter: RowFilter::default(),
+                    x_col: count_column.into(),
+                    y_col: None,
+                    agg: Agg::Count,
+                    top_n: 10,
+                };
+                let chart = handle_chart(&store, &client, q, &viewer)
+                    .await
+                    .unwrap()
+                    .data;
+                let chart = serde_json::to_string(&chart).unwrap();
+                for text in [format!("{:?}", page.rows), csv.csv.clone(), chart] {
+                    assert_eq!(text.contains("秘密"), secret_rows > 0, "{at}");
+                    assert_eq!(text.contains(count_text), secret_rows < 3, "{at}");
+                }
+                // 件名・リスクの区分・取引の番号など、約束でない列はそのまま。
+                assert_eq!(page.matched_rows, 3, "{at}");
             }
         }
     }

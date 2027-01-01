@@ -1318,7 +1318,7 @@ pub const INSTEAD_LABEL: &str = "（担当の付け直し）";
 /// MTG の記録がある行の種類の名前の後ろに付ける文字 (D246)
 pub const HELD_LABEL: &str = "（結果を入れる）";
 
-fn hubspot_url(object: ObjectKind, id: &str, portal: &str) -> String {
+pub(super) fn hubspot_url(object: ObjectKind, id: &str, portal: &str) -> String {
     if id.is_empty() {
         return format!("https://app.hubspot.com/contacts/{portal}/objects/0-3/views/all/list");
     }
@@ -1647,6 +1647,15 @@ fn redo_day(
     Some(not_before.map_or(after, |d| d.max(after)))
 }
 
+/// 古い分を数えない線 (D273) で外した件数の知らせ。外していなければ None
+pub fn stale_note(rule: &ResolvedRule, left_out: u32) -> Option<String> {
+    let s = rule.rule.stale.as_ref().filter(|_| left_out > 0)?;
+    Some(format!(
+        "最後の動きが{}より前の {left_out} 件は数えていません",
+        s.span()
+    ))
+}
+
 /// 決まり 1 つを判定する。
 pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> RuleOutput {
     let mut out = RuleOutput::default();
@@ -1729,6 +1738,10 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         }
         // 退職した人の名前のまま・担当が空の取引 (D193) は、範囲より前からの分も数えてある (担当が空の分は下限なし)
         let orphan = r.prop(super::read::ORPHAN_KIND).is_some();
+        // 古い分だけが残った件数の行 (D273) は出さない (外した件数は周回が知らせる)
+        if r.weight == Some(0) {
+            continue;
+        }
         if start_day < cutoff && !orphan {
             // 今日の時点で消える記録 (過ぎた商談など) は、止まっているとは数えない
             if time_conditions_hold(rule, r, start, ctx) {
@@ -1979,6 +1992,10 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
                 "{}（{UNKNOWN_NEXT_NOTE}が {u} 件あり、この件数に入れています）",
                 t.action
             );
+        }
+        let left_out = sample.prop(super::read::STALE_LEFT_OUT);
+        if let Some(note) = left_out.and_then(|n| stale_note(rule, n.parse().ok()?)) {
+            t.action = format!("{}（{note}）", t.action);
         }
         if noted > 0 {
             t.action = format!(

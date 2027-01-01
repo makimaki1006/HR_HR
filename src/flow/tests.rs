@@ -5364,5 +5364,7 @@ fn 初回mtgの行があれば準備は譲り_同じ担当の遅れの行はま�
 }
 
 /// D245〜D249: 1 人がさばける量にする分け方・まとめ方
+#[path = "stale_tests.rs"]
+mod stale_tests;
 #[path = "volume_tests.rs"]
 mod volume_tests;

@@ -1916,11 +1916,7 @@ pub(crate) fn card(
         n_calls += 1;
         let call_id = s(e, "call_id");
         let summary = s(&e["summary"], "summary");
-        for sentence in next
-            .split(['。', '\n'])
-            .map(str::trim)
-            .filter(|x| x.chars().count() >= 4)
-        {
+        for sentence in call_next_sentences(next) {
             let who = who_of_sentence(sentence, internal);
             let due = read_due(sentence, d);
             items.push(item(
@@ -2828,6 +2824,14 @@ pub(crate) fn hide_mail_subjects(card: &mut DealCard) {
             }
         }
     }
+}
+
+/// 電話の要約の「次にやること」を、約束 1 件ずつの文に分ける（4 文字に満たない切れ端は数えない）。
+/// 「今日の MTG」の約束と、案件の詳細で隠したときの件数（D275）が同じ数え方を使う。
+pub(crate) fn call_next_sentences(next: &str) -> impl Iterator<Item = &str> {
+    next.split(['。', '\n'])
+        .map(str::trim)
+        .filter(|x| x.chars().count() >= 4)
 }
 
 /// 約束の番号。「やること」の「議事の約束」の行と同じ（D159）。

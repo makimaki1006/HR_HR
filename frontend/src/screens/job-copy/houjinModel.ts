@@ -110,11 +110,16 @@ export interface CustomerData {
     deal_id: string;
     date: string;
     risk: string;
+    /** text_hidden のときは null（画面は読まない）。 */
     todo: string;
     concern: string;
     positive: string;
     next: string;
     extracted: boolean;
+    /** 議事の文を、担当と管理者でないため外した（D275）。 */
+    text_hidden?: boolean;
+    /** 約束の件数。 */
+    promises?: number;
   }[];
   focus: {
     n_display: number;

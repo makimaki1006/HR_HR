@@ -8548,3 +8548,94 @@ fn deal_detail_many_bench() {
         sh.deal.rows.len(),
     );
 }
+
+/// 議事の約束・発言の引用・電話の要約は、返してよくない人には中身を外し、件数だけを残す（D275）。
+/// リスクの区分・件名・電話の長さなど、約束でない値はそのまま。返してよい人には何も外さない。
+#[test]
+fn 案件の詳細は担当でない人に約束の文と電話の要約を返さず件数だけを出す() {
+    let detail = || {
+        serde_json::json!({"meta": {}, "deal": {"deal_id": "1"}, "events": [
+            {"kind": "mtg", "subject": "見本の会議", "risk": "中", "todo": "架空の約束A、架空の約束B",
+             "concern": "架空の懸念", "positive": "架空の前向きな話", "risk_reason": "架空の理由",
+             "next": "架空の次回", "promises": [{"task": "架空の約束A"}, {"task": "架空の約束B"}],
+             "decided": [{"point": "架空の打ち手", "quote": "架空の発言"}]},
+            {"kind": "mtg", "subject": "見本の会議2", "todo": "架空の約束C", "promises": []},
+            {"kind": "mtg", "subject": "未抽出", "todo": "", "promises": []},
+            {"kind": "call", "duration_sec": 120, "summary": {"summary": "架空の要約",
+             "next_action": "架空の資料を送る。架空の日程を決める。", "concern": "架空の懸念", "transcript": null}},
+            {"kind": "call", "duration_sec": 30, "summary": null},
+        ]})
+    };
+    let mut full = detail();
+    super::deal_detail::gate_promises(&mut full, true);
+    assert_eq!(full["meta"]["promise_access"], "full");
+    let mut expected = detail();
+    expected["meta"]["promise_access"] = "full".into();
+    assert_eq!(full, expected);
+
+    let mut v = detail();
+    super::deal_detail::gate_promises(&mut v, false);
+    let text = v.to_string();
+    assert!(!text.contains("架空の"), "{text}");
+    assert_eq!(v["meta"]["promise_access"], "limited");
+    assert_eq!(v["meta"]["hidden_promises"], 2 + 1 + 2);
+    let e = &v["events"];
+    assert_eq!(e[0]["hidden_promises"], 2);
+    assert_eq!(e[0]["text_hidden"], true);
+    assert_eq!(e[0]["risk"], "中");
+    assert_eq!(e[0]["subject"], "見本の会議");
+    assert_eq!(e[0]["promises"], serde_json::json!([]));
+    assert_eq!(e[1]["hidden_promises"], 1);
+    // 中身の無い議事には印を付けない（「未抽出」を「隠した」と見せない）。
+    assert!(e[2].get("text_hidden").is_none());
+    assert_eq!(e[3]["summary"]["hidden_promises"], 2);
+    assert_eq!(e[3]["summary"]["text_hidden"], true);
+    assert_eq!(e[3]["duration_sec"], 120);
+    assert!(e[4]["summary"].is_null());
+}
+
+/// 法人の詳細の MTG の履歴も、返してよい取引だけ中身を残す。ほかの取引は件数とリスクの区分だけ（D275）。
+#[test]
+fn 法人の詳細のmtgは返してよい取引だけ中身を残す() {
+    use crate::handlers::job_copy_live::deal_access::PromiseScope;
+    let body = || {
+        serde_json::json!({"mtgs": [
+            {"deal_id": "1", "risk": "高", "todo": "架空の約束A", "concern": "架空の懸念",
+             "positive": "", "next": "架空の次回", "extracted": true, "promises": 1},
+            {"deal_id": "2", "risk": "低", "todo": "架空の約束B、架空の約束C", "concern": "",
+             "positive": "架空の前向きな話", "next": "", "extracted": true, "promises": 2},
+            {"deal_id": "", "risk": "", "todo": "架空の約束D", "concern": "", "positive": "",
+             "next": "", "extracted": true, "promises": 1},
+        ]})
+    };
+    let mut v = body();
+    super::routes::gate_customer_mtgs(&mut v, &PromiseScope::All);
+    assert!(v.to_string().contains("架空の約束D"));
+    assert_eq!(v["hidden_promises"], 0);
+
+    let mut v = body();
+    super::routes::gate_customer_mtgs(&mut v, &PromiseScope::Deals(["1".to_string()].into()));
+    assert_eq!(v["mtgs"][0]["todo"], "架空の約束A");
+    let hidden = serde_json::json!([v["mtgs"][1].clone(), v["mtgs"][2].clone()]).to_string();
+    assert!(!hidden.contains("架空の"), "{hidden}");
+    assert_eq!(v["mtgs"][1]["risk"], "低");
+    assert_eq!(v["mtgs"][1]["text_hidden"], true);
+    assert_eq!(v["hidden_promises"], 3);
+
+    let mut v = body();
+    super::routes::gate_customer_mtgs(&mut v, &PromiseScope::default());
+    assert!(!v.to_string().contains("架空の"));
+    assert_eq!(v["hidden_promises"], 4);
+}
+
+/// 法人の詳細が返す約束の件数は、議事の「次回までの約束」の数（無ければ「やること」を読点で分けた数）。
+#[test]
+fn 約束の件数は次回までの約束の数で数える() {
+    let extracted = r#"{"yakusoku":[{"task":"架空の一"},{"task":"架空の二"},{"task":""}]}"#;
+    assert_eq!(super::deal_detail::promise_count(extracted, "ちがう数"), 2);
+    assert_eq!(
+        super::deal_detail::promise_count("", "架空の一、架空の二、"),
+        2
+    );
+    assert_eq!(super::deal_detail::promise_count("", ""), 0);
+}

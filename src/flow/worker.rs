@@ -2485,6 +2485,17 @@ impl FlowState {
                 continue;
             }
             let mut out = detect(rule, &records, &ctx);
+            // 数える分が 0 件で行が出ないときも、線より前の件数は残す (D273)
+            let stale_only = records
+                .iter()
+                .filter(|r| r.weight == Some(0))
+                .find_map(|r| {
+                    let n = r.prop(read::STALE_LEFT_OUT)?.parse().ok()?;
+                    super::detect::stale_note(rule, n)
+                });
+            if let Some(note) = stale_only {
+                problems.push(format!("「{}」: {note}", rule.rule.label));
+            }
             if rule.rule.aggregate == Some(Aggregate::UnitLead) {
                 match &units {
                     Some(units) => {

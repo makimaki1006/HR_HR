@@ -18,7 +18,7 @@ use super::read::{plan, read_rule, ReadStats};
 use super::rules::{resolve, Aggregate, Condition, FlowConfig, Pipelines, ResolvedRule};
 use super::worker::is_carried;
 use super::FlowTask;
-use crate::hubspot::{deep_link, HubSpotClient, RecordType};
+use crate::hubspot::HubSpotClient;
 
 /// 並べる件数
 pub const SHOWN: usize = 50;
@@ -346,19 +346,22 @@ async fn search(
     if lo > hi {
         return Ok(out);
     }
-    let title = one.rule.object.title_property().unwrap_or("dealname");
+    let object = one.rule.object;
+    let title = object.title_property();
     for sp in &p.searches {
         for g in &sp.groups {
-            let mut filters = sp.base.clone();
-            filters.extend(g.extra.iter().cloned());
-            let n = filters.len();
-            filters.extend(super::read::time_window(&g.time_prop, lo, hi, n));
+            // 件数と同じまとまり (古い分を数えない線も同じ。D273)
+            let groups = super::read::counted_groups(one, now.date_naive(), sp, g, lo, hi);
+            if groups.is_empty() {
+                continue;
+            }
+            let props: Vec<&str> = title.into_iter().chain([g.time_prop.as_str()]).collect();
             let v = client
                 .search(
-                    one.rule.object.api_name(),
+                    object.api_name(),
                     json!({
-                        "filterGroups": [{ "filters": filters }],
-                        "properties": [title, g.time_prop],
+                        "filterGroups": groups,
+                        "properties": props,
                         "sorts": [{ "propertyName": g.time_prop, "direction": "ASCENDING" }],
                         "limit": SHOWN,
                     }),
@@ -381,14 +384,15 @@ async fn search(
                 };
                 out.items.push(FlowMember {
                     id: id.to_string(),
-                    title: match prop(title).trim() {
-                        "" => format!("取引 {id}"),
-                        t => t.to_string(),
+                    title: match (object, title.map(prop).unwrap_or_default().trim()) {
+                        (super::rules::ObjectKind::Applicant, _) => format!("応募 {id}"),
+                        (_, "") => format!("取引 {id}"),
+                        (_, t) => t.to_string(),
                     },
                     since: parse_hubspot_time(prop(&g.time_prop))
                         .map(|t| t.with_timezone(&jst()).format("%Y-%m-%d").to_string())
                         .unwrap_or_default(),
-                    hubspot_url: deep_link::record_url(portal_id, RecordType::Deal, id),
+                    hubspot_url: super::detect::hubspot_url(object, id, portal_id),
                     note: String::new(),
                 });
             }
