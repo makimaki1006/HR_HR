@@ -27,7 +27,6 @@ use super::rules::{
 use super::{FlowObjectType, FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
 use crate::db::turso_http::ToSqlTurso;
-
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
 /// パイプライン定義を読み直す間隔
@@ -2233,8 +2232,12 @@ impl FlowState {
                     .collect();
                 // まだ数えていない人を先に、次に数えたのが古い人
                 todo.sort();
+                // 前に数えた件数のまま行が出ている分 (0 件の人は行が無いので入れない)
                 let old_counts: Vec<String> = (todo.iter())
-                    .filter(|(at, _)| at.is_some())
+                    .filter(|(_, id)| {
+                        let shown = |r: &FlowRecord| r.weight != Some(0);
+                        counts.get(id).is_some_and(|(r, _)| r.iter().any(shown))
+                    })
                     .map(|(_, id)| id.clone())
                     .collect();
                 if todo.is_empty() {
@@ -3095,7 +3098,7 @@ fn old_counts_note(label: &str, ids: &[String]) -> Option<String> {
     }
     (!who.is_empty()).then(|| {
         format!(
-            "「{label}」: {}は前の日の件数です（数え直しが時間内に終わりませんでした。続きを数え、次の周回で出します）",
+            "「{label}」: {}は、前に数えた件数のままです（数え直しが時間内に終わりませんでした。続きを数え、次の周回で出します）",
             who.join("と、")
         )
     })
