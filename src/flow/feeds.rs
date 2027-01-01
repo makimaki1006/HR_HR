@@ -495,7 +495,12 @@ async fn after_mtg(
             (Ok(deals), RecordSource::MtgDone) => {
                 let plans = Plans::read(audit, flow, now, cal).await;
                 let last = flow.mtg_dates();
-                Ok(mtg_done(deals, &plans, last.as_deref(), from, today))
+                // MTG の日に「継続済」へ移した契約も、まとめは送る (D258)
+                let mut deals = deals.clone();
+                if let Some(service) = deal_access::registered() {
+                    deals.extend(flow_feed::renewed(&service).await.unwrap_or_default());
+                }
+                Ok(mtg_done(&deals, &plans, last.as_deref(), from, today))
             }
             (Ok(deals), RecordSource::NewLive) => match deal_access::registered() {
                 Some(service) => flow_feed::live_since(&service, deals, from).await.map(|l| {
@@ -589,6 +594,8 @@ fn mtg_done(
             .into_iter()
             .flatten()
             .filter(|day| (from..=today).contains(day))
+            // 「継続済」へ移した後の MTG は、次の契約の分
+            .filter(|day| d.renewed_on.is_none_or(|moved| *day <= moved))
             .max()
         else {
             continue;

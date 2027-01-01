@@ -34,6 +34,9 @@ pub(crate) const MAYBE_MISSING: &str = "HubSpot に入っていない応募が�
 /// 応募が無いとみなす日数 (回の日を含む)
 const QUIET_DAYS: i64 = 7;
 
+/// 納品管理の「継続済」
+const RENEWED: &str = "66848546";
+
 /// 見張り役の記録にする案件 1 件
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FeedDeal {
@@ -45,6 +48,8 @@ pub(crate) struct FeedDeal {
     pub(crate) owner: String,
     /// 契約開始日・契約満了日 (HubSpot の値のまま)
     pub(crate) term: (String, String),
+    /// 「継続済」へ移した日 (日本時間。継続済の契約だけ)
+    pub(crate) renewed_on: Option<NaiveDate>,
 }
 
 /// 求人 1 件
@@ -303,6 +308,22 @@ pub(crate) async fn operating(
         .map(|(id, d)| (feed_deal(id, d), d))
         .filter(|(deal, d)| is_operating(deal, d, today))
         .map(|(deal, _)| (deal.id.clone(), deal))
+        .collect())
+}
+
+/// 「継続済」へ移した契約 (D258)。移した日が分からないもの・紹介料・オプションは除く
+pub(crate) async fn renewed(
+    service: &JobReadService,
+) -> Result<BTreeMap<String, FeedDeal>, String> {
+    let (_, snapshot) = owner_todo::held(service)
+        .await
+        .ok_or("取引の一覧がまだ読めていません")?;
+    Ok(snapshot
+        .deals
+        .iter()
+        .filter(|(_, d)| listings::is_delivery(d.record.value("pipeline")))
+        .map(|(id, d)| (id.clone(), feed_deal(id, d)))
+        .filter(|(_, d)| d.renewed_on.is_some() && !cs::is_excluded_deal(&d.name, &d.stage))
         .collect())
 }
 
@@ -578,6 +599,11 @@ fn feed_deal(id: &str, d: &owner_todo::WorkDeal) -> FeedDeal {
         consultant: d.assignment.consultant.clone().unwrap_or_default(),
         owner: d.assignment.hubspot_owner_id.clone().unwrap_or_default(),
         term: (v("contract_start_date"), v("contract_expiration_date")),
+        renewed_on: (d.record.value("dealstage") == Some(RENEWED))
+            .then(|| d.record.value(owner_todo::STAGE_ENTERED))
+            .flatten()
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.with_timezone(&crate::flow::detect::jst()).date_naive()),
     }
 }
 

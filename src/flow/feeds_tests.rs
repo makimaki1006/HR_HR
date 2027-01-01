@@ -134,7 +134,7 @@ fn deal(id: &str) -> FeedDeal {
         stage: "s".into(),
         consultant: "201".into(),
         owner: "101".into(),
-        term: Default::default(),
+        ..Default::default()
     }
 }
 
@@ -479,6 +479,36 @@ fn mtgの行は当日は予定で_翌日からは記録がある分だけ残す(
     // 記録を読めなければ、読めていないと書く
     let (_, notes) = mtg_done(&deals(), &none, None, from, day("2027-01-06"));
     assert!(notes[0].contains("MTG の記録を読めていない"), "{notes:?}");
+}
+
+/// D258: MTG の日に「継続済」へ移した契約でも、その MTG のまとめは出す
+#[test]
+fn 継続済へ移した日までのmtgは_まとめの行を残す() {
+    let from = day("2027-01-04");
+    let rows = |held: &str, moved: &str, today: &str| {
+        let d = FeedDeal {
+            renewed_on: Some(day(moved)),
+            ..deal("1")
+        };
+        let last = [("1".to_string(), day(held))].into();
+        let deals = [("1".to_string(), d)].into();
+        let (rows, _) = mtg_done(&deals, &Plans::default(), Some(&last), from, day(today));
+        (rows.iter())
+            .map(|r| r.prop("mtg_done_on").unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    // MTG の日に移した・MTG の後に移した (金曜の MTG が、休みをまたいでも残る)
+    assert_eq!(
+        rows("2027-01-08", "2027-01-08", "2027-01-12"),
+        ["2027-01-08"]
+    );
+    assert_eq!(
+        rows("2027-01-06", "2027-01-08", "2027-01-08"),
+        ["2027-01-06"]
+    );
+    // 移した後の MTG は次の契約の分。動かし始める日より前の MTG も出さない
+    assert!(rows("2027-01-12", "2027-01-08", "2027-01-12").is_empty());
+    assert!(rows("2026-12-28", "2026-12-28", "2027-01-05").is_empty());
 }
 
 #[test]
