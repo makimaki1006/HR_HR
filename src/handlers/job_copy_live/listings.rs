@@ -323,19 +323,29 @@ struct SpareDates {
     /// 終了した求人の、状態が終了に変わった日。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ended_since: Option<String>,
+    /// 掲載中の求人が、掲載中になった日時（公開を顧客に知らせる行 J20e 用）。開始日が入っていても持つ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_since: Option<String>,
 }
 fn spare_dates(record: &Record, status: Option<&str>) -> SpareDates {
     let day = |k| super::listing_status::day(record.value(k));
-    match status {
+    let dates = match status {
         Some("掲載中") if day("koukai_kaishi_nichiji").is_none() => SpareDates {
             created_on: day(CREATED).map(|d| day(STATUS_SINCE).map_or(d.clone(), |s| s.max(d))),
-            ended_since: None,
+            ..Default::default()
         },
         Some("掲載終了") if day("keisaishuuryounichi").is_none() => SpareDates {
             created_on: day(CREATED),
             ended_since: day(STATUS_SINCE),
+            ..Default::default()
         },
         _ => SpareDates::default(),
+    };
+    SpareDates {
+        live_since: (record.value(STATUS_SINCE))
+            .filter(|_| status == Some("掲載中"))
+            .map(str::to_owned),
+        ..dates
     }
 }
 #[derive(Default, Clone, Deserialize)]
@@ -1073,8 +1083,8 @@ async fn skip_startup_build(cache: &Cache, hs: crate::hubspot::HubSpotClient) ->
         let mut state = cache.state.write().await;
         let index = state.snapshot.clone()?;
         let wait = restored_wait(&index.built_at, chrono::Utc::now())?;
-        // 直近 52 週の合計などを持つ前に作った控えは、出したまま作り直す。
-        if !tools::has_tool_columns(&index) {
+        // 直近 52 週の合計・掲載中になった日時などを持つ前に作った控えは、出したまま作り直す。
+        if !tools::has_tool_columns(&index) || !tools::has_live_since(&index) {
             return None;
         }
         state.refreshing = false;

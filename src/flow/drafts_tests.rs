@@ -1173,23 +1173,23 @@ fn 記録を日付の元にした決まりが始まり_記録とステージで�
         records::attach(&mut recs, &own, &Default::default());
         rules
             .iter()
-            .filter(|r| r.rule.id.starts_with("J19"))
+            .filter(|r| ["J19", "J19b"].contains(&r.rule.id.as_str()))
             .flat_map(|r| detect(r, &recs, &ctx).tasks)
             .map(|t| (t.junction, t.started_at[..10].to_string()))
             .collect()
     };
     let one = |j: &str, d: &str| vec![(j.to_string(), d.to_string())];
     // 記録が無い間は契約開始日から
-    assert_eq!(run("52016153", None), one("J19", "2026-12-16"));
-    // 予定日 (火) の翌営業日 = 今日に始まり、契約開始日の方は消える
+    assert_eq!(run("52016153", None), one("J19", "2026-12-15"));
+    // 予定日 (火) に始まり、契約開始日の方は消える
     assert_eq!(
         run("52016153", Some("2026-12-15")),
-        one("J19b", "2026-12-16")
+        one("J19b", "2026-12-15")
     );
     // 予定日を直せば、始まりも新しい日に合う
     assert_eq!(
         run("52016153", Some("2026-12-14")),
-        one("J19b", "2026-12-15")
+        one("J19b", "2026-12-14")
     );
     // まだ来ていない予定日なら、どちらも出ない
     assert!(run("52016153", Some("2026-12-18")).is_empty());

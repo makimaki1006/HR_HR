@@ -69,7 +69,7 @@ enum Renews {
 }
 
 /// リクロジ_納品管理の運用MTG実施前
-const BEFORE_FIRST_MTG: &str = "52016153";
+pub(crate) const BEFORE_FIRST_MTG: &str = "52016153";
 /// ステージに入る少し前に入れた記録は、今の契約のものとみなす (仮)
 const SAME_CONTRACT_DAYS: i64 = 14;
 

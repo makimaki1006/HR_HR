@@ -350,3 +350,38 @@ fn 番号に下書きが付いている() {
         assert!(has_draft(j), "{j}");
     }
 }
+
+/// D216: MTG の当日の行 (J20d) は、議事が無くても空欄の型で出し、宿題の期限と掲載の予定日の欄を置く
+#[test]
+fn 当日のまとめは議事が無くても空欄の型で出す() {
+    let mut t = task();
+    t.junction = "J20d".into();
+    t.started_at = "2026-12-17T00:00:00+09:00".into();
+    let make = |events: &[Value]| mtg_summary::draft_for_test(&t, events, today(), &customer());
+    // 議事が無い・前の回の議事しか無い: 空欄の型
+    for events in [vec![], vec![mtg("2026-12-10", true)]] {
+        let d = make(&events);
+        let body = d.body_text.clone().unwrap();
+        for want in [
+            "12月17日 はお打ち合わせ",
+            "■ 貴社にお願いしたいこと\n・（　　　）（期限：　月　日）",
+            "■ 掲載の予定日\n・　月　日",
+        ] {
+            assert!(body.contains(want), "{want} が無い: {body}");
+        }
+        assert!(
+            !body.contains("給与の下限"),
+            "前の回で代わりにしない: {body}"
+        );
+        assert!(d.mail.is_some());
+        assert!(d.warnings[0].contains("議事がまだ無い"), "{:?}", d.warnings);
+    }
+    // その日の議事があれば中身を入れ、期限の無いお願いに期限の欄を付ける
+    let body = make(&[mtg("2026-12-17", true)]).body_text.unwrap();
+    assert!(
+        body.contains("・写真を用意する（期限：　月　日）"),
+        "{body}"
+    );
+    assert!(body.contains("（期限：来週）"), "{body}");
+    assert!(body.contains("■ 掲載の予定日"), "{body}");
+}

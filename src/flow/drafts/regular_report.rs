@@ -432,6 +432,15 @@ fn body_text(
 ) -> String {
     let mut out = String::new();
     out.push_str("定期 MTG の報告書の下書き\n\n");
+    out.push_str("■ MTG で聞くこと（採用の数と、面接・採用の結果）\n");
+    out.push_str(&format!(
+        "□ 採用は何名になったか（取引の記録は {}）\n",
+        count_text(facts, "syoudaku", facts.hires)
+    ));
+    out.push_str(&format!(
+        "□ 面接した人の結果（取引の記録は面接 {}）\n□ 採用した人の入社日と、いまの様子\n□ 見送った人の理由\n\n",
+        count_text(facts, "mensetu", facts.interviews)
+    ));
     out.push_str(&format!(
         "■ 期間\n今回: {} 〜 {}\n前回: {} 〜 {}\n\n",
         periods.from, periods.to, periods.previous_from, periods.previous_to

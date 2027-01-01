@@ -137,6 +137,7 @@ mod tests {
             from_minutes: true,
             evidence: Some("12/11 に電話をかけた記録があります（60 秒）".into()),
             event: false,
+            due_next_mtg: false,
             old: false,
             mark: "abc".into(),
             quote: Some("直しておきます".into()),

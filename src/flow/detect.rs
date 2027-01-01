@@ -80,6 +80,11 @@ impl BusinessCalendar {
         x
     }
 
+    /// その日 (休みなら前の営業日)
+    pub fn on_or_before(&self, d: NaiveDate) -> NaiveDate {
+        self.sub(d + Duration::days(1), 1)
+    }
+
     /// その日が、その週の最初の営業日か (月曜が休みなら、次の営業日)
     pub fn is_first_of_week(&self, d: NaiveDate) -> bool {
         let monday = d - Duration::days(d.weekday().num_days_from_monday() as i64);
@@ -366,6 +371,10 @@ fn in_scope(rule: &ResolvedRule, r: &FlowRecord, owners: &HashMap<String, OwnerI
     {
         return false;
     }
+    // MTG の記録があれば出さない決まり (読めなければ印が無いので出る)
+    if (rule.rule.mtg_held.as_ref()).is_some_and(|m| m.hide) && r.prop(MTG_HELD).is_some() {
+        return false;
+    }
     // 記録の入った取引には出さない (周回は、記録を読めたときだけ記録を付ける。読めなければ付かないので出る)
     if rule
         .rule
@@ -553,8 +562,9 @@ fn time_conditions_hold(
             pipeline,
             ended_stage_ids,
             not_stage_ids,
+            gap_days,
         } => {
-            let is = is_renewal(r, pipeline, ended_stage_ids, not_stage_ids);
+            let is = is_renewal(r, pipeline, ended_stage_ids, not_stage_ids, *gap_days);
             is.unwrap_or(false) == *renewal
         }
         Condition::NoBookingDeal => r.prop(BOOKING_DEAL) == Some("no"),
@@ -617,6 +627,7 @@ fn is_renewal(
     pipeline: &str,
     ended: &[String],
     not_stage_ids: &[String],
+    gap_days: u32,
 ) -> Option<bool> {
     if many_company_deals(r) {
         return None;
@@ -626,7 +637,8 @@ fn is_renewal(
         d.pipeline == pipeline
             && !ended.contains(&d.stage)
             && !not_stage_ids.contains(&d.stage)
-            && d.contract_end.and_then(|e| e.succ_opt()) == Some(start)
+            && (d.contract_end)
+                .is_some_and(|e| (1..=i64::from(gap_days)).contains(&(start - e).num_days()))
     }))
 }
 
@@ -772,6 +784,26 @@ fn start_of(rule: &ResolvedRule, r: &FlowRecord, ctx: &DetectCtx) -> Option<Date
     start_with(rule, r, ctx.cal)
 }
 
+/// `date_offset` の元の日からずらした日
+fn offset_day(rule: &ResolvedRule, base: NaiveDate, cal: &BusinessCalendar) -> Option<NaiveDate> {
+    let off = rule.rule.offset?;
+    Some(match (off.business, off.days) {
+        (true, n @ 0..) => cal.add(base, n as u32),
+        (true, n) => cal.sub(base, n.unsigned_abs()),
+        (false, n) => base + Duration::days(n.into()),
+    })
+}
+
+/// 「〜まで」の期限の日。休みなら前の営業日に寄せる (D233)。寄せると動かし始める日より前になり、後ろなら当日以降に
+/// なる日 (年末年始の休みに満了した契約など) は、畳まれて見えなくならないよう後の営業日にする (D183)
+fn deadline(d: NaiveDate, ctx: &DetectCtx) -> NaiveDate {
+    let (back, next) = (ctx.cal.on_or_before(d), ctx.cal.on_or_after(d));
+    match ctx.go_live {
+        Some(g) if back < g && next >= g => next,
+        _ => back,
+    }
+}
+
 /// 始まりの日時 (読み取り側も使う。暦だけで決まる)
 pub fn start_with(
     rule: &ResolvedRule,
@@ -787,18 +819,11 @@ pub fn start_with(
     match rule.rule.kind {
         RuleKind::InStage => Some(base),
         RuleKind::DateOffset => {
-            let base = base.date_naive();
-            let off = rule.rule.offset?;
-            let d = if off.business {
-                if off.days >= 0 {
-                    cal.add(base, off.days as u32)
-                } else {
-                    cal.sub(base, off.days.unsigned_abs())
-                }
-            } else {
-                base + Duration::days(off.days as i64)
-            };
-            Some(midnight(d))
+            let d = offset_day(rule, base.date_naive(), cal)?;
+            Some(midnight(match rule.rule.lead_business_days {
+                Some(n) => cal.sub(cal.on_or_before(d), n),
+                None => d,
+            }))
         }
         RuleKind::Calendar => None,
     }
@@ -974,9 +999,16 @@ fn due_of(
         .and_then(|p| r?.prop(p))
         .and_then(parse_hubspot_time)
     {
-        // 期限の日が休みなら次の営業日 (年末年始に満了した契約など。D183)。
-        // 期限の日が出す日より前なら、出す日を期限にする (満了日を過ぎてから出る契約など。D180)
-        return ctx.cal.on_or_after(d.date_naive()).max(visible);
+        // 期限の日が出す日より前なら、出す日を期限にする (D180)
+        return deadline(d.date_naive(), ctx).max(visible);
+    }
+    if rule.rule.lead_business_days.is_some() {
+        let day = (rule.rule.date_source())
+            .and_then(|s| read_date(&s, r?))
+            .and_then(|b| offset_day(rule, b.date_naive(), ctx.cal));
+        if let Some(d) = day {
+            return deadline(d, ctx).max(ctx.cal.on_or_after(visible));
+        }
     }
     if let Some(w) = &rule.rule.due.month_window {
         let end = window_end(w, visible, ctx.cal);

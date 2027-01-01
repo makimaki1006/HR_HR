@@ -81,6 +81,9 @@ pub mod listing_status;
 
 // 6-2 コンサル側の抜け (顧客あての便り・掲載 0 件・MTG のまとめ)
 mod cs_facts;
+pub mod first_prep;
+pub mod homework;
+pub mod live_notice;
 pub mod mtg_summary;
 pub mod no_live_listing;
 pub mod quiet_week;
@@ -178,6 +181,9 @@ static ALL: &[&dyn Drafter] = &[
     &quiet_week::DRAFTER,
     &no_live_listing::DRAFTER,
     &mtg_summary::DRAFTER,
+    &first_prep::DRAFTER,
+    &live_notice::DRAFTER,
+    &homework::DRAFTER,
     // 2-10 応募者の報告
     &applicant_report::DRAFTER,
     // 2-11 定期の報告書

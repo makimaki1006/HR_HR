@@ -105,6 +105,7 @@ const NO_DRAFT: &[(&str, &str)] = &[
     ("J04e", "日を入れるのは架電の画面。足す材料は無い"),
     ("J04d", "日を入れるのは架電の画面。足す材料は無い"),
     ("J24d", "件数の行を開くと取引が並ぶ。足す材料は無い"),
+    ("J19f", "担当に聞く行。初回 MTG の下書きは担当の行に付く"),
     (
         "J16",
         "会計ソフトのファイルは、取引ごとでなく月の J16b で出す",
@@ -123,6 +124,7 @@ const DRAFT_ELSEWHERE: &[(&str, &str)] = &[
     ("mtg_promise", "案件管理が読んだ議事から作る"),
     ("mtg_summary", "コンサルKPI のシートの議事から作る"),
     ("applicant_report", "案件管理の応募の集計から作る"),
+    ("homework", "案件管理が読んだ議事から作る"),
 ];
 
 /// 偽の HubSpot にある項目。決まりの表から作らず、ここに固定で書く (打ち間違いを見つけるため)。
@@ -1483,8 +1485,29 @@ async fn to_listing(c: &mut Chain) {
     c.step("引き継ぎ、初回 MTG の日を決めた", "2027-05-12T10:00", &[])
         .await;
     // 初回 MTG は 5/21 と記録してあるので、契約開始日からは出ない (記録が無い・過ぎた話は late_first_mtg)
-    c.step("契約開始から 3 営業日", "2027-05-20T10:00", &[])
-        .await;
+    // 予定日の 2 営業日前から準備 (D214)、契約開始の 3 営業日目を過ぎたらマネージャーにも (D215)
+    c.step(
+        "初回 MTG の 2 営業日前",
+        "2027-05-19T10:00",
+        &[("J19d", "cs1", "2027-05-20")],
+    )
+    .await;
+    c.done("J19d");
+    c.step(
+        "契約開始から 3 営業日目を過ぎた",
+        "2027-05-20T10:00",
+        &[("J19f", "manager", "2027-05-20")],
+    )
+    .await;
+    c.done("J19f");
+    // 当日の朝: まとめの行は、初回 MTG の行に 1 行にまとめる (D215・D216)
+    c.feed_cs(RecordSource::MtgDone, "2027-05-21", &[]);
+    c.step(
+        "初回 MTG の当日",
+        "2027-05-21T10:00",
+        &[("J19b", "cs1", "2027-05-21")],
+    )
+    .await;
     let t = "2027-05-21T15:00";
     c.stage(NOU_DEAL, t, NOU, "52016154");
     c.with(|w| {
@@ -1505,18 +1528,43 @@ async fn to_listing(c: &mut Chain) {
             listing,
             ("J20b", "cs1", "2027-05-28"),
             (external::JUNCTION, "cs1", "2027-05-25"),
+            ("J20d", "cs1", "2027-05-21"),
         ],
     )
     .await;
+    c.done("J20d");
     c.done(external::JUNCTION);
+    c.fed.clear();
+    c.feed_cs(RecordSource::CustomerHomework, "2027-05-26", &[]);
+    c.step(
+        "顧客の宿題の期限が過ぎた",
+        "2027-05-26T10:00",
+        &[
+            listing,
+            ("J20b", "cs1", "2027-05-28"),
+            ("J20f", "cs1", "2027-05-26"),
+        ],
+    )
+    .await;
+    c.done("J20f");
+    c.fed.clear();
     c.record(NOU_DEAL, "prepublish_ok", LISTING, "2027-05-27")
         .await;
     c.step("掲載前の確認をした", "2027-05-27T10:00", &[listing])
         .await;
     let t = "2027-06-01T10:00";
     c.stage(NOU_DEAL, t, NOU, "52016155");
-    c.with(|w| w.set("0-420", LISTING, &utc(t), &[("kyuujin_status", "公開中")]));
-    c.step("掲載した", t, &[]).await;
+    let live = [
+        ("kyuujin_status", "公開中"),
+        ("hs_v2_date_entered_current_stage", &utc(t)),
+    ];
+    c.with(|w| w.set("0-420", LISTING, &utc(t), &live));
+    c.feed_cs(RecordSource::NewLive, "2027-06-01", &[]);
+    c.step("掲載した", t, &[("J20e", "cs1", "2027-06-02")])
+        .await;
+    c.done("J20e");
+    c.fed.clear();
+    c.step("掲載を知らせた", "2027-06-02T10:00", &[]).await;
 }
 
 fn promise(due: &str) -> ExternalPromise {
@@ -1530,6 +1578,7 @@ fn promise(due: &str) -> ExternalPromise {
         from_minutes: true,
         evidence: None,
         event: false,
+        due_next_mtg: false,
         old: false,
         mark: "abc123".into(),
         quote: None,
@@ -1695,7 +1744,13 @@ async fn renewal(c: &mut Chain) {
         .await;
     let t = "2027-09-13T10:00";
     c.stage(NOU_DEAL, t, NOU, "164378752");
-    c.step("3 回目の定期 MTG をした", t, &[]).await;
+    // 60 日前 (9/17) の 5 営業日前から出す (D233)
+    c.step(
+        "3 回目の定期 MTG をした",
+        t,
+        &[("J24", "cs1", "2027-09-17")],
+    )
+    .await;
     c.step(
         "満了の 60 日前",
         "2027-09-17T10:00",
@@ -1705,12 +1760,11 @@ async fn renewal(c: &mut Chain) {
     let t = "2027-09-21T10:00";
     c.stage(NOU_DEAL, t, NOU, "1216616082");
     c.step("継続のヨミを入れた", t, &[]).await;
-    c.step("満了 15 日前、ヨミのまま", "2027-11-01T09:00", &[])
-        .await;
-    // D174: 継続のヨミのままなら満了 14 日前から「続け方を決める」が出て、満了日を過ぎても出し続ける。期限は満了日 (D180)
+    c.step("満了 11 営業日前", "2027-10-29T09:00", &[]).await;
+    // D232: 満了の 10 営業日前から「続け方を決める」が出て、満了日を過ぎても出し続ける。期限は満了日 (D180)
     c.step(
-        "満了 14 日前、ヨミのまま (D174)",
-        "2027-11-02T09:00",
+        "満了 10 営業日前",
+        "2027-11-01T09:00",
         &[("J24b", "cs1", "2027-11-16")],
     )
     .await;
@@ -2290,20 +2344,37 @@ async fn late_first_mtg(c: &mut Chain) {
     )
     .await;
     c.done("J18");
+    // 日を決める行が出たら、案内の行は譲る。2 営業日後からは初回 MTG の行に移る (D215)
     c.step(
-        "契約開始から 3 営業日、日が決まらない",
+        "契約開始日",
+        "2027-05-17T10:00",
+        &[("J19e", "cs1", "2027-05-17")],
+    )
+    .await;
+    c.step(
+        "契約開始から 3 営業日目、日が決まらない",
+        "2027-05-19T10:00",
+        &[("J19", "cs1", "2027-05-19")],
+    )
+    .await;
+    let late = ("J19f", "manager", "2027-05-20");
+    c.step(
+        "3 営業日目を過ぎた",
         "2027-05-20T10:00",
-        // 初回 MTG の行が出たら、案内の行は譲る
-        &[("J19", "cs1", "2027-05-20")],
+        &[("J19", "cs1", "2027-05-19"), late],
     )
     .await;
     c.record(NOU_DEAL, "first_mtg_date", "", "2027-05-24").await;
-    c.step("初回 MTG の日を決めた", "2027-05-21T10:00", &[])
-        .await;
+    c.step(
+        "初回 MTG の日を決めた",
+        "2027-05-21T10:00",
+        &[("J19d", "cs1", "2027-05-21"), late],
+    )
+    .await;
     c.step(
         "決めた日を過ぎた",
         "2027-05-25T10:00",
-        &[("J19b", "cs1", "2027-05-25")],
+        &[("J19b", "cs1", "2027-05-24"), late],
     )
     .await;
 }
@@ -2908,7 +2979,7 @@ async fn next_contract(c: &mut Chain) {
             ("contract_expiration_date", "2028-05-16"),
         ],
     );
-    // 前の契約は継続のヨミのまま満了 14 日前を過ぎているので、継続済へ移すまで「続け方を決める」が出る (D174・D180)
+    // 前の契約は満了の 10 営業日前を過ぎているので、継続済へ移すまで「続け方を決める」が出る (D174・D180)
     let decide = ("J24b", "cs1", "2027-11-16");
     c.step(
         "次の契約の取引を A ヨミに作った",
@@ -3219,7 +3290,7 @@ async fn 範囲を過ぎた成約へ移す_キャンセル_続きの契約は件
         ("contract_expiration_date", "2027-02-16"),
     ];
     c.deal(NOU_DEAL, t, NOU, "66848546", &old);
-    for (id, start) in [(NEXT_DEAL, "2027-02-17"), ("1006", "2027-03-17")] {
+    for (id, start) in [(NEXT_DEAL, "2027-02-17"), ("1006", "2027-03-20")] {
         let new = [cs, ("contract_start_date", start)];
         c.deal(id, t, NOU, "52016153", &new);
     }

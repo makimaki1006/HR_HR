@@ -85,6 +85,15 @@ pub(super) fn has_tool_columns(index: &Index) -> bool {
     (all == 0 || with * 10 >= all) && dated.count() * 10 >= index.records.len()
 }
 
+/// 掲載中になった日時（公開を知らせる行 J20e 用）を持っている索引か。足す前の控えなら false（起動時に作り直す）。
+/// 見方は [`has_tool_columns`] と同じ。
+pub(super) fn has_live_since(index: &Index) -> bool {
+    let live = |r: &&Listing| r.publication_status.as_deref() == Some("掲載中");
+    let since = |r: &&Listing| (r.spare_dates.as_ref()).is_some_and(|s| s.live_since.is_some());
+    let all = index.records.iter().filter(live).count();
+    index.records.iter().filter(live).filter(since).count() * 10 >= all
+}
+
 /// 道具が答えを出せない理由。画面にそのまま出せる文を持つ。
 #[derive(Debug)]
 pub(crate) enum ToolError {

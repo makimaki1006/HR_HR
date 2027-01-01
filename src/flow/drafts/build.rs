@@ -246,7 +246,24 @@ impl Drafts {
     ) -> Entry {
         let dc = self.draft_ctx(state, task, hubspot).await;
         let built_at = dc.now.to_rfc3339_opts(SecondsFormat::Millis, false);
-        let mut groups = futures::future::join_all(for_junction(&task.junction).map(|d| {
+        // この行にまとまっている行の部品も並べる (D215。商談の前日の確認は、部品が自分で受け取り・案内の分も作る)。
+        // 部品には、消えた行の番号と始まりを付けた「やること」を渡す
+        let mut parts: Vec<(FlowTask, &'static dyn Drafter)> = (for_junction(&task.junction))
+            .map(|d| (task.clone(), d))
+            .collect();
+        if task.junction != crate::flow::worker::INVITE_PARTNER {
+            for f in FlowState::global().folded_rows(&task.key) {
+                for d in for_junction(&f.rule) {
+                    if parts.iter().all(|(_, x)| x.id() != d.id()) {
+                        let mut t = task.clone();
+                        t.junction = f.rule.clone();
+                        t.started_at = f.started_at.clone();
+                        parts.push((t, d));
+                    }
+                }
+            }
+        }
+        let mut groups = futures::future::join_all(parts.iter().map(|(task, d)| {
             let (dc, built_at) = (&dc, &built_at);
             async move {
                 let mut g = FlowDraftGroup {

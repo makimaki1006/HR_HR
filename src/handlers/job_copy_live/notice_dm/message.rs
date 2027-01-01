@@ -889,6 +889,7 @@ fn todo(c: &DealCard, prep: bool) -> Vec<String> {
     let mut lines = Vec::new();
     if prep {
         lines.push("定期 MTG の準備が、まだ「済み」になっていません".to_string());
+        lines.push("終わったら、まとめと宿題を今日中に送る".to_string());
     }
     if !ours.is_empty() {
         let late = ours.iter().filter(|i| i.overdue).count();
