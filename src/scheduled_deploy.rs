@@ -433,7 +433,9 @@ fn from_env(audit: Option<AuditDb>) -> Option<Result<Deployer, String>> {
             .ok_or(format!(
                 "{ENV_HOOK} が Render の deploy hook の形ではありません"
             ))?;
-        let own = env("RENDER_GIT_COMMIT").ok_or("動いている版が分かりません")?;
+        let own = crate::app_commit::get()
+            .ok_or("動いている版が分からないので、自動では出しません")?
+            .to_string();
         let repo = env("RENDER_GIT_REPO_SLUG")
             .filter(|r| crate::flow::watch::valid_repo(r))
             .ok_or("リポジトリが分かりません")?;

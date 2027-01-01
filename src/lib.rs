@@ -1,5 +1,6 @@
 // json! マクロの深いネスト (journey の prepare スキーマ) が既定の上限を超えるため引き上げる
 #![recursion_limit = "256"]
+pub mod app_commit;
 pub mod audit;
 pub mod auth;
 pub mod bg_retry;
@@ -2061,14 +2062,13 @@ async fn health_check(
         "degraded"
     };
 
-    // 2026-08-04: デプロイ監視用にコミットSHAを載せる。Render はビルド時に
-    // RENDER_GIT_COMMIT を設定する。ローカル実行では "dev"。
+    // 2026-08-04: デプロイ監視用にコミットSHAを載せる。画像に書いてある番号 (`app_commit`)。
+    // 手元や、番号の無い画像では "unknown"。
     // push→デプロイ完了の検証を「/health の commit が一致するまで待つ」で
     // 自動化できるようにする (認証不要の既存公開エンドポイントのため追加リスクなし)。
-    let commit = std::env::var("RENDER_GIT_COMMIT").unwrap_or_else(|_| "dev".to_string());
     axum::response::Json(serde_json::json!({
         "status": status,
-        "commit": commit,
+        "commit": app_commit::label(),
         "db_connected": db_ok,
         "db_enabled": state.config.hellowork_db_enabled,
         "db_rows": db_rows,
@@ -2122,13 +2122,13 @@ async fn api_status(State(state): State<Arc<AppState>>) -> axum::response::Json<
 /// `/static` は `Cache-Control: immutable` で配信しているため、URL が変わらない限り
 /// ブラウザは更新を取りに来ない。デプロイごとに変わる値をクエリに付けて破棄させる。
 ///
-/// - Render: `RENDER_GIT_COMMIT` の先頭 12 文字（デプロイ単位で変わる）
-/// - ローカル: プロセス起動時刻の秒（再起動すれば変わるので開発中も詰まらない）
+/// - 本番: 動いている版 (`app_commit`) の先頭 12 文字（デプロイ単位で変わる）
+/// - ローカル (版が分からないとき): プロセス起動時刻の秒（再起動すれば変わるので開発中も詰まらない）
 pub fn asset_version() -> &'static str {
     static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    V.get_or_init(|| match std::env::var("RENDER_GIT_COMMIT") {
-        Ok(sha) if !sha.is_empty() => sha.chars().take(12).collect(),
-        _ => std::time::SystemTime::now()
+    V.get_or_init(|| match app_commit::get() {
+        Some(sha) => sha.chars().take(12).collect(),
+        None => std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs().to_string())
             .unwrap_or_else(|_| "dev".to_string()),
