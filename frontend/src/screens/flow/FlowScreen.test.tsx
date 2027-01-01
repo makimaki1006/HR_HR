@@ -632,7 +632,7 @@ describe("API を読む", () => {
     expect(reads.at(-1)).toContain("owner=me");
   });
 
-  it("件数の行には、開く一覧が件数と合わない理由を書く。一覧に出ない分は J03 だけに足す（J04 は行の文にある）", async () => {
+  it("件数の行には、開く一覧が件数と合わない理由を書く。「一覧に出ない分がある」とは書かない（D276）", async () => {
     setUrl("");
     const list = (junction: string): FlowTask => ({
       ...row(1, junction, "2099-01-01"),
@@ -647,7 +647,7 @@ describe("API を読む", () => {
     render(<FlowScreen />);
     const notes = await screen.findAllByText(/対象でない取引も入ります。.*「取引を並べる」/);
     expect(notes).toHaveLength(3);
-    expect(notes.map((note) => note.textContent.includes("新しい「未済」"))).toEqual([true, false, false]);
+    expect(screen.queryByText(/架電一覧には出ません/)).toBeNull();
   });
 
   it("今週の見直しへ行ける", async () => {

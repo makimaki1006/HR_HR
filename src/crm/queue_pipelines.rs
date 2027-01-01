@@ -171,8 +171,11 @@ pub const QUEUE_PIPELINES: &[QueuePipeline] = &[
         id: "681393283",
         fallback_name: "リクロジエージェント",
         stages: &[
-            ("1016664325", All),     // TEL_未済
-            ("1025335864", All),     // TEL_未済(30名未満)
+            ("1016664325", All), // TEL_未済
+            ("1025335864", All), // TEL_未済(30名未満)
+            // 未済 (新しいステージ)。オーナーが 2027-01-01 に足すと決めた (D276)。足すのはこの 1 つだけ。
+            // ほかの新しいステージ (未済＿エリア外・担当者不在・不通など) は、オーナーが決めるまで入れない
+            ("4766234337", All),
             ("1025314204", Exclude), // TEL_架電禁止先
             ("1025314205", Due),     // TEL_不通
             ("1025346953", Exclude), // TEL_本社一括
@@ -340,13 +343,38 @@ mod tests {
                 .iter()
                 .filter(|(_, r)| *r == All)
                 .count(),
-            2
+            3
         );
         assert!(find_pipeline("62583420")
             .unwrap()
             .stages
             .iter()
             .all(|(_, r)| *r != All));
+    }
+
+    /// 電話してよいステージはオーナーだけが決める。足したもの・変えたものは、だれがいつ決めたかと一緒にここに書く。
+    /// それ以外の変更 (ステージの追加・削除・決まりの変更) は、表の要約値が変わるのでここで止まる
+    #[test]
+    fn オーナーが決めたステージのほかは変わっていない() {
+        use sha2::{Digest, Sha256};
+        // オーナーが 2027-01-01 に足すと決めた、リクロジエージェントの新しい「未済」(D276)
+        const ADDED: (&str, &str) = ("681393283", "4766234337");
+        assert_eq!(find_pipeline(ADDED.0).unwrap().rule(ADDED.1), Some(All));
+        let rest: String = QUEUE_PIPELINES
+            .iter()
+            .flat_map(|p| p.stages.iter().map(move |(s, r)| (p.id, *s, *r)))
+            .filter(|(p, s, _)| (*p, *s) != ADDED)
+            .map(|(p, s, r)| format!("{p}/{s}={}\n", r.as_str()))
+            .collect();
+        assert_eq!(rest.lines().count(), 92);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(rest.as_bytes())),
+            "d6dcdcb3cf1743bc86531d533cb3faea5e46d4ca93059cda33b060f103639d00"
+        );
+        // 同じパイプラインのほかの新しいステージは入れない
+        for s in ["4766234338", "4766327521", "4766373576", "4766327520"] {
+            assert_eq!(find_pipeline(ADDED.0).unwrap().rule(s), None, "{s}");
+        }
     }
 
     #[test]

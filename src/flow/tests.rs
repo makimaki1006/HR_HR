@@ -965,7 +965,7 @@ fn j04_付け替えから5営業日たって架電の無い取引を担当ごと
     assert_eq!(
         urlencoding::decode(url).unwrap(),
         concat!(
-            "/app/crm?pipelines=753186575,default&stage=1095387442&stage=appointmentscheduled&owner=301",
+            "/app/crm?pipelines=681393283,753186575,default&stage=4766234337&stage=1095387442&stage=appointmentscheduled&owner=301",
             r#"&conditions=[{"property":"bpo_20","operator":"NOT_HAS_PROPERTY","values":[]},"#,
             r#"{"property":"risuto_kadennbi","operator":"NOT_HAS_PROPERTY","values":[]}]"#,
             "&sort=contact_score_desc"
@@ -976,6 +976,34 @@ fn j04_付け替えから5営業日たって架電の無い取引を担当ごと
         "J04",
         &[unworked("1", "301", "2026-12-07T01:00:00Z", "2026-12-15")],
     );
+}
+
+/// D276: J04 が数えるステージは、全部、架電一覧にいつも出る (開いた一覧に出ないステージが無い)。
+/// リクロジエージェントの「未済」も一覧に入り、「一部は架電一覧に出ない」の注意は要らない
+#[test]
+fn j04の数えるステージは全部_架電一覧に出る() {
+    use crate::crm::queue_pipelines::{find_pipeline, StageRule};
+    let run = Run::new();
+    let rule = run.rule("J04");
+    assert!(rule
+        .stages
+        .iter()
+        .any(|(p, s)| p == "681393283" && s == "4766234337"));
+    for (p, s) in &rule.stages {
+        assert_eq!(
+            find_pipeline(p).unwrap().rule(s),
+            Some(StageRule::All),
+            "{p}/{s}"
+        );
+    }
+    let recs = [unworked("1", "301", "2026-12-07T01:00:00Z", "")];
+    let t = run.run("J04", &recs).tasks.remove(0);
+    let url = t.app_url.unwrap();
+    assert!(
+        url.contains("681393283") && url.contains("&stage=4766234337"),
+        "{url}"
+    );
+    assert!(!rule.rule.action.contains("エージェント"));
 }
 
 fn bpo_apo(id: &str, owner: &str, getter: &str) -> FlowRecord {

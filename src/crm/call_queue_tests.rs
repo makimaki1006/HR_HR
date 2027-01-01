@@ -2930,8 +2930,8 @@ async fn 常に出すステージが無いパイプラインは次回日が来�
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn 常に出すステージが二つなら_in_でまとめる() {
-    // リクロジエージェント: TEL_未済 と TEL_未済(30名未満)
+async fn 常に出すステージが二つ以上なら_in_でまとめる() {
+    // リクロジエージェント: TEL_未済・TEL_未済(30名未満)・新しい「未済」(D276)
     let e = env(FakeHs::new()).await;
     let (s, _) = e.admin_get("?pipeline=681393283").await;
     assert_eq!(s, StatusCode::OK);
@@ -2940,7 +2940,7 @@ async fn 常に出すステージが二つなら_in_でまとめる() {
     for body in &b[1..] {
         for g in groups(body) {
             assert_eq!(flt(&g, "dealstage").unwrap()["operator"], "IN");
-            assert_eq!(stage_values(&g), ["1016664325", "1025335864"]);
+            assert_eq!(stage_values(&g), ["1016664325", "1025335864", "4766234337"]);
         }
     }
 }
@@ -3036,7 +3036,7 @@ async fn 総数はパイプラインごとに残りの段階も数える() {
     assert_eq!(counts.len(), 2);
     for c in &counts {
         for g in groups(c) {
-            assert_eq!(stage_values(&g), ["1016664325", "1025335864"]);
+            assert_eq!(stage_values(&g), ["1016664325", "1025335864", "4766234337"]);
         }
     }
 }
@@ -4643,6 +4643,42 @@ async fn 再架電日の並びは通話を読めなければ確かめられて�
         json!(["かけたかを確かめられていません"])
     );
     assert_eq!(v["partial"]["failed"], json!(["calls"]));
+}
+
+/// D276: リクロジエージェントの新しい「未済」も、架電禁止・ブロックの理由・架電禁止先の印・電話番号なしを
+/// ほかのステージと同じに外す。同じパイプラインの「未済＿エリア外」は出さない
+#[tokio::test(flavor = "multi_thread")]
+async fn エージェントの新しい未済も停止の理由があれば出さない() {
+    const NEW: &str = "4766234337";
+    let d = |id: &str, stage: &str| Deal::new(id, stage).p("pipeline", "681393283");
+    let mut f = FakeHs::new();
+    with_relations(&mut f, &["1", "2", "3", "4", "5"]);
+    let page = Page::new(vec![
+        d("1", NEW),
+        d("2", NEW).p("bpo_3", "x"),
+        d("3", NEW).p("bpo_4", "本部一括"),
+        d("4", NEW).p("forbidden_destination_of_call", "はい"),
+        d("5", "4766234338"),
+        d("6", NEW).p("bpo_29", ""), // 電話番号が無い
+    ]);
+    // 1 段階目 (次回日が来た分) は 0 件で、いつも出す分が 2 段階目に出る
+    let e = env(f.pages(vec![Page::new(vec![]), page, Page::new(vec![])])).await;
+    let (s, v) = e.admin_get("?pipeline=681393283").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ids(&v), ["1"]);
+    assert_eq!(v["partial"]["excluded"]["stop_reason"], 3);
+    assert_eq!(v["partial"]["excluded"]["out_of_scope"], 1);
+    assert_eq!(v["partial"]["excluded"]["no_phone"], 1);
+    // 検索でも外している (HubSpot に返させない)
+    for body in e.searches() {
+        for g in groups(&body) {
+            if stage_values(&g).contains(&NEW.to_string()) {
+                for p in ["bpo_3", "bpo_4"] {
+                    assert_eq!(flt(&g, p).unwrap()["operator"], "NOT_HAS_PROPERTY");
+                }
+            }
+        }
+    }
 }
 
 /// D201: 架電禁止先の印が付いた取引は、架電一覧にも出さない (検索で外せないときも読んだ後に外す)
