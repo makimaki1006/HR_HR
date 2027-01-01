@@ -68,6 +68,8 @@ use crate::hubspot::deep_link::hubspot_portal_id;
 use crate::hubspot::{AssociationRef, HubSpotClient, HubSpotRecord};
 use crate::job_gen::auto::{MiniMax, Think};
 
+pub mod prewarm;
+
 // ---------------------------------------------------------------------------
 // 設定と上限 (値は仮)
 // ---------------------------------------------------------------------------
@@ -1015,17 +1017,14 @@ async fn fetch_first(
     Err(last)
 }
 
-/// 読めたのが、最初の候補か、前の候補と `www` の有無しか違わない宛先か。
+/// 読めたのが、最初の候補か、最初の候補と `www` の有無しか違わない宛先か。
 /// ほかの候補 (人が書く取引のホームページの欄など) は別の会社のことがあるので、会社名がページにあるときだけ使う
 fn same_as_first(urls: &[reqwest::Url], used: usize) -> bool {
     used == 0
-        || urls
-            .get(used)
-            .zip(urls.get(used - 1))
-            .is_some_and(|(a, b)| {
-                strip_www(a.host_str().unwrap_or_default())
-                    == strip_www(b.host_str().unwrap_or_default())
-            })
+        || urls.get(used).zip(urls.first()).is_some_and(|(a, b)| {
+            strip_www(a.host_str().unwrap_or_default())
+                == strip_www(b.host_str().unwrap_or_default())
+        })
 }
 
 /// 会社名の中心 (法人の種類・空白・記号を外し、全角半角をそろえたもの)。
@@ -1326,6 +1325,16 @@ struct Materials {
     warnings: Vec<String>,
     /// 取引に付いた会社の番号 (Indeed の一覧を会社で引き継ぐため)
     company_ids: Vec<String>,
+    /// 取引を読めたか
+    deal_read: bool,
+    /// 会社 (関連・主の会社) を読めなかった
+    company_failed: bool,
+    /// 会社 (関連・主の会社) を読み終えた (読めなかったときと、時間切れで読む前に止まったときは false)
+    company_checked: bool,
+    /// 主の会社の番号
+    primary_company: Option<String>,
+    /// アポの電話の番号
+    call_id: Option<String>,
 }
 
 impl Materials {
@@ -1517,6 +1526,7 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str, m: &mut Materials) {
             return;
         }
     };
+    m.deal_read = true;
     m.company = vprop(&deal, "company_name");
     m.meeting_at = vprop(&deal, "scheduled_business_meeting_date");
     m.person = vprop(&deal, "name_of_person_in_charge");
@@ -1561,6 +1571,7 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str, m: &mut Materials) {
             m.company_ids.dedup();
             match primary_company(&refs) {
                 Ok(Some(cid)) => {
+                    m.primary_company = Some(cid.clone());
                     match hs
                         .batch_read("companies", &[cid], &["name", "domain", "website"])
                         .await
@@ -1577,6 +1588,7 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str, m: &mut Materials) {
                             m.companies_read = true;
                         }
                         Err(_) => {
+                            m.company_failed = true;
                             m.warnings.push("会社を読めませんでした".into());
                             m.site_note =
                                 Some("会社を読めなかったため、会社のサイトは読んでいません".into());
@@ -1598,10 +1610,12 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str, m: &mut Materials) {
             }
         }
         Err(_) => {
+            m.company_failed = true;
             m.warnings.push("会社の関連を読めませんでした".into());
             m.site_note = Some("会社の関連を読めなかったため、会社のサイトは読んでいません".into());
         }
     }
+    m.company_checked = !m.company_failed;
 
     // コンタクト (先方の担当者が取引に無いときの控え)
     let mut contact_ids = Vec::new();
@@ -1720,9 +1734,12 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str, m: &mut Materials) {
         }
     }
     let picked = match pick_apo_call(&candidates, apo_ms, meeting_ms) {
-        ApoCall::Found(c) => Some(CallSummary::Found {
-            at: c.at_text.clone(),
-            transcript: c.transcript.clone(),
+        ApoCall::Found(c) => Some({
+            m.call_id = Some(c.id.clone());
+            CallSummary::Found {
+                at: c.at_text.clone(),
+                transcript: c.transcript.clone(),
+            }
         }),
         // 読めなかった電話の中にあるかもしれないので「見つかりません」とは書かない
         _ if !calls_ok => None,
@@ -1819,28 +1836,37 @@ pub struct Verified {
 }
 
 /// 比べるための形。空白・改行は抜く (ページの改行の位置と、AI が写した文の改行の位置は合わないことがある)。
-/// ただし両側が数字か英字の空白は 1 つ残す (隣の欄の「3」と「20」をつないで「320」と読まないため)
+/// ただし両側が数字 (全角も。「3.」「1,」のように数字の後の点・読点を含む) どうしか、英字どうしの空白は 1 つ残す
+/// (隣の欄の「3」と「20」をつないで「320」と読まないため)。数字と単位の間 (「4 t」「100 kg」) は抜く
 fn squeeze(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    fn digit(c: char) -> bool {
+        c.is_ascii_digit() || ('０'..='９').contains(&c)
+    }
+    fn letter(c: char) -> bool {
+        c.is_ascii_alphabetic() || ('Ａ'..='Ｚ').contains(&c) || ('ａ'..='ｚ').contains(&c)
+    }
+    let mut out: Vec<char> = Vec::with_capacity(s.len());
     let mut gap = false;
     for c in s.chars() {
         if c.is_whitespace() {
             gap = true;
             continue;
         }
-        if gap
-            && c.is_ascii_alphanumeric()
-            && out
-                .chars()
-                .next_back()
-                .is_some_and(|p| p.is_ascii_alphanumeric())
-        {
-            out.push(' ');
+        if gap {
+            let n = out.len();
+            let prev = out.last().copied();
+            let numeric = |p: char| {
+                digit(p) || (matches!(p, '.' | ',' | '．' | '，') && n >= 2 && digit(out[n - 2]))
+            };
+            let keep = prev.is_some_and(|p| (numeric(p) && digit(c)) || (letter(p) && letter(c)));
+            if keep {
+                out.push(' ');
+            }
         }
         gap = false;
         out.push(c);
     }
-    out
+    out.into_iter().collect()
 }
 
 /// 引用のかたまりの前後の記号
@@ -1885,21 +1911,39 @@ fn find_all(hay: &[char], needle: &[char]) -> Vec<usize> {
         .collect()
 }
 
+/// 話し手の印 (「営業:」「先方:」)
+const MARKS: [&str; 4] = ["営業:", "先方:", "営業：", "先方："];
+
+fn mark_at(hay: &[char], pos: usize) -> Option<usize> {
+    MARKS.iter().find_map(|m| {
+        let m: Vec<char> = m.chars().collect();
+        (hay.get(pos..pos + m.len()) == Some(&m[..])).then_some(m.len())
+    })
+}
+
+/// 短い引用が、発言か文の終わりで終わっているか (「そうではないです」の「そう」、「13時」の「1」を通さない)
+fn ends_cleanly(hay: &[char], part: &[char], end: usize) -> bool {
+    const STOPS: &[char] = &[
+        '。', '、', '？', '！', '?', '!', '.', ',', '…', '」', '）', ')',
+    ];
+    part.len() >= MIN_QUOTE_CHARS
+        || part.last().is_some_and(|c| STOPS.contains(c))
+        || end >= hay.len()
+        || STOPS.contains(&hay[end])
+        || hay[end] == ' '
+        || mark_at(hay, end).is_some()
+}
+
 /// `pos` から、話し手の印 (「営業:」「先方:」) と空白だけを飛ばして行ける位置
 fn after_marks(hay: &[char], mut pos: usize) -> Vec<usize> {
-    const MARKS: [&str; 4] = ["営業:", "先方:", "営業：", "先方："];
     let mut out = vec![pos];
     loop {
         while hay.get(pos) == Some(&' ') {
             pos += 1;
         }
-        let mark = MARKS.iter().find(|m| {
-            let m: Vec<char> = m.chars().collect();
-            hay.get(pos..pos + m.len()) == Some(&m[..])
-        });
         out.push(pos);
-        match mark {
-            Some(m) => pos += m.chars().count(),
+        match mark_at(hay, pos) {
+            Some(n) => pos += n,
             None => break,
         }
     }
@@ -1916,22 +1960,28 @@ pub fn quote_fit(source: &str, quote: &str) -> Option<QuoteFit> {
         .iter()
         .map(|p| squeeze(p).chars().collect())
         .collect();
+    // 元の文の中の終わりの位置 (短い引用は、発言か文の終わりで終わるものだけ)
+    let ends_of = |p: &[char]| -> Vec<usize> {
+        find_all(&src, p)
+            .into_iter()
+            .map(|i| i + p.len())
+            .filter(|&e| ends_cleanly(&src, p, e))
+            .collect()
+    };
     if parts.is_empty()
         || parts.iter().all(|p| p.len() < MIN_QUOTE_CHARS)
-        || parts.iter().any(|p| find_all(&src, p).is_empty())
+        || parts.iter().any(|p| ends_of(p).is_empty())
     {
         return None;
     }
-    let mut ends: Vec<usize> = find_all(&src, &parts[0])
-        .into_iter()
-        .map(|i| i + parts[0].len())
-        .collect();
+    let mut ends: Vec<usize> = ends_of(&parts[0]);
     for p in &parts[1..] {
         let mut next: Vec<usize> = ends
             .iter()
             .flat_map(|&e| after_marks(&src, e))
             .filter(|&q| src.get(q..q + p.len()) == Some(&p[..]))
             .map(|q| q + p.len())
+            .filter(|&e| ends_cleanly(&src, p, e))
             .collect();
         next.sort_unstable();
         next.dedup();
@@ -2171,6 +2221,114 @@ pub fn build_prompt(
 // 1 枚にまとめる
 // ---------------------------------------------------------------------------
 
+/// 文字起こしのだれの発言か
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Who {
+    /// 相手の会社の人 (「先方:」)
+    Them,
+    /// 当社 (「営業:」)
+    Us,
+    /// 行の頭に話した人が無い
+    Unknown,
+}
+
+/// 行の頭の「営業:」「先方:」(全角のコロンも)。話した人と、残りの文
+fn line_speaker(line: &str) -> (Option<Who>, &str, &str) {
+    let t = line.trim_start();
+    for (head, who) in [("営業", Who::Us), ("先方", Who::Them)] {
+        if let Some(rest) = t.strip_prefix(head) {
+            for colon in [":", "："] {
+                if let Some(body) = rest.strip_prefix(colon) {
+                    return (Some(who), &t[..t.len() - body.len()], body);
+                }
+            }
+        }
+    }
+    (None, "", t)
+}
+
+/// 行の途中 (頭の印の後) に「営業:」「先方:」がある
+fn mid_line_speaker(body: &str) -> bool {
+    ["営業", "先方"].iter().any(|h| {
+        body.match_indices(h).any(|(i, _)| {
+            [":", "："]
+                .iter()
+                .any(|c| body[i + h.len()..].starts_with(c))
+        })
+    })
+}
+
+/// 引用が文字起こしのだれの発言か。引用が 2 か所以上に合い、話した人が食い違うときと、
+/// 行の頭に話した人が無いときは「不明」(推測しない)
+fn quote_speakers(transcript: &str, quote: &str) -> std::collections::BTreeSet<Who> {
+    // 空白を除いた字と、その字を話した人 (行の頭の「営業:」などは None)
+    let mut chars: Vec<char> = Vec::new();
+    let mut who: Vec<Option<Who>> = Vec::new();
+    for line in transcript.lines() {
+        let (mut w, head, body) = line_speaker(line);
+        // 行の途中にも話した人の印がある (改行が消えて 2 人の発言が 1 行になった) 行は、だれの発言か決めない
+        if mid_line_speaker(body) {
+            w = None;
+        }
+        for c in head.chars().filter(|c| !c.is_whitespace()) {
+            chars.push(c);
+            who.push(None);
+        }
+        for c in body.chars().filter(|c| !c.is_whitespace()) {
+            chars.push(c);
+            who.push(Some(w.unwrap_or(Who::Unknown)));
+        }
+    }
+    let mut all = std::collections::BTreeSet::new();
+    for part in quote_parts(quote) {
+        let p: Vec<char> = part.chars().filter(|c| !c.is_whitespace()).collect();
+        if p.is_empty() || p.len() > chars.len() {
+            all.insert(Who::Unknown);
+            continue;
+        }
+        let mut seen: Option<std::collections::BTreeSet<Who>> = None;
+        let mut differ = false;
+        for i in 0..=chars.len() - p.len() {
+            if chars[i..i + p.len()] != p[..] {
+                continue;
+            }
+            let set: std::collections::BTreeSet<Who> =
+                who[i..i + p.len()].iter().flatten().copied().collect();
+            match &seen {
+                None => seen = Some(set),
+                Some(s) if *s != set => differ = true,
+                _ => {}
+            }
+        }
+        match seen {
+            Some(set) if !differ && !set.is_empty() => all.extend(set),
+            _ => {
+                all.insert(Who::Unknown);
+            }
+        }
+    }
+    all
+}
+
+/// 引用の前に出す、出どころとだれの発言か
+fn said_by(src: &SourceText, quote: &str) -> String {
+    if src.label != SRC_CALL {
+        // 会社のサイト・求人 (人の発言ではない)
+        return src.label.clone();
+    }
+    let w = quote_speakers(&src.text, quote);
+    let who = if w.contains(&Who::Unknown) || w.is_empty() {
+        "話した人は不明"
+    } else if w.len() > 1 {
+        "先方と当社の発言"
+    } else if w.contains(&Who::Us) {
+        "当社の発言"
+    } else {
+        "先方の発言"
+    };
+    format!("{}・{who}", src.label)
+}
+
 fn render_body(
     m: &Materials,
     texts: &[SourceText],
@@ -2178,6 +2336,7 @@ fn render_body(
     questions: &[Verified],
     indeed_section: &str,
     ai_note: Option<&str>,
+    ai_made: Option<&str>,
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -2201,12 +2360,17 @@ fn render_body(
     if let Some(note) = ai_note {
         out.push_str(&format!("\n■ 会社の事業・質問の案\n{note}\n"));
     }
+    if let Some(made) = ai_made.filter(|_| !business.is_empty() || !questions.is_empty()) {
+        out.push_str(&format!("\n{made}\n"));
+    }
     if !business.is_empty() {
         out.push_str("\n■ 会社の事業\n");
         for v in business {
             out.push_str(&format!(
                 "・{}（{}: 「{}」）\n",
-                v.text, texts[v.source].label, v.quote
+                v.text,
+                said_by(&texts[v.source], &v.quote),
+                v.quote
             ));
         }
     }
@@ -2217,7 +2381,7 @@ fn render_body(
                 "{}. {}（{}: 「{}」）\n",
                 i + 1,
                 v.text,
-                texts[v.source].label,
+                said_by(&texts[v.source], &v.quote),
                 v.quote
             ));
         }
@@ -2322,12 +2486,131 @@ impl Ai for MiniMaxAi {
 
 /// AI に裏で答えさせる時間の上限 (部品の 40 秒とは別。過ぎたら捨てる)
 const AI_BG_LIMIT: Duration = Duration::from_secs(420);
-/// 答えを覚えておく時間 (下書きの控えと同じ 30 分)
+/// 答えを覚えておく時間 (下書きの控えと同じ 30 分)。開く前に作っておいた答えは、その日の終わりまで覚える
 const AI_KEEP: Duration = Duration::from_secs(30 * 60);
-/// 覚えておく答えの件数
+/// 覚えておく答えの件数 (開く前に作った分を先に残す)
 const AI_KEEP_MAX: usize = 200;
 
 type SharedAnswer = futures::future::Shared<Asked>;
+
+/// 答えを何のために聞くか
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AskFor {
+    /// 画面で開いた
+    Open,
+    /// 画面の「作り直す」。覚えてから 30 分を過ぎた答えは使わず、聞き直す (開く前に作った分でも、これまでどおり)
+    Fresh,
+    /// 朝に、開く前に作っておく ([`prewarm`])。その日の終わりまで覚える
+    Ahead,
+}
+
+/// 裏の依頼の進み具合 (だれも待っていなくても、終わったら変わる)
+const RUNNING: u8 = 0;
+const ANSWERED: u8 = 1;
+const FAILED: u8 = 2;
+
+/// 答えを作った材料の印。開いたときにこれが違えば、覚えている答えを使わず聞き直す。
+/// サイトの文そのもの (来訪者の数など、開くたびに変わる所) は入れないので、その違いでは聞き直さない
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Stamp {
+    /// 使ったアポの電話の番号
+    call: Option<String>,
+    /// その電話に文字起こしがあったか
+    transcript: bool,
+    /// 主の会社の番号
+    company: Option<String>,
+    /// 会社のサイトを読めて AI に渡したか
+    site: bool,
+    /// 欠けなく読めたか (電話・会社を読めた、文字起こしがある、サイトが時間切れでない)。
+    /// 欠けがあれば、開く前に作った答えでも 30 分だけ覚える
+    complete: bool,
+    /// 電話を読めたか (読めなかったときは、電話と文字起こしを比べない)
+    call_read: bool,
+    /// 会社を読めたか (読めなかったときは、会社を比べない)
+    company_read: bool,
+}
+
+impl Stamp {
+    /// `before` (覚えている答えの材料) の後で、材料が変わったか。
+    /// 比べるのは今回読めた所だけ。今回読めなかった所 (電話・会社の読み取り失敗、サイトの時間切れ) は
+    /// 前と同じとみなす。前に読めなかった所が今回読めて違えば、変わったとみなす。
+    /// サイトは、前に渡せず今回渡せたときだけ見る (今回渡せなくても変わったとはみなさない)
+    fn changed_from(&self, before: &Stamp) -> bool {
+        (self.call_read && (&self.call, self.transcript) != (&before.call, before.transcript))
+            || (self.company_read && self.company != before.company)
+            || (self.site && !before.site)
+    }
+}
+
+/// 覚えている答え 1 つ
+#[derive(Clone)]
+struct AiRun {
+    at: Instant,
+    /// [`RUNNING`] / [`ANSWERED`] / [`FAILED`]。`Shared::peek` はだれかが受け取るまで空なので、別に持つ
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// 聞いた時刻 (画面に出す)
+    asked: chrono::DateTime<chrono::FixedOffset>,
+    /// この日の終わりまで覚える (材料に欠けの無い、開く前に作った答えと、それを作り直した答え)
+    until: Option<chrono::NaiveDate>,
+    /// 朝に、開く前に作った答え (人が作り直した答えは false)
+    made_ahead: bool,
+    /// 答えを作った材料
+    stamp: Stamp,
+    answer: SharedAnswer,
+    /// 作り直しの前の答え (材料が同じもの)。この依頼が失敗したら、これに戻す
+    /// (枠切れの「作り直す」を何度押しても、前の答えが出るように)
+    back: Option<Box<AiRun>>,
+}
+
+impl AiRun {
+    fn state(&self) -> u8 {
+        self.state.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn keep(&self, today: chrono::NaiveDate) -> bool {
+        self.state() != FAILED && (self.at.elapsed() < AI_KEEP || self.until == Some(today))
+    }
+    fn prev(&self) -> Prev {
+        Prev {
+            answer: self.answer.clone(),
+            asked: self.asked,
+            ahead: self.made_ahead,
+        }
+    }
+}
+
+/// 作り直しに失敗したときに出す、前の答え (材料が同じときだけ)
+struct Prev {
+    answer: SharedAnswer,
+    asked: chrono::DateTime<chrono::FixedOffset>,
+    ahead: bool,
+}
+
+/// 使う答えと、それを聞いた時刻
+struct Answer {
+    answer: SharedAnswer,
+    asked: chrono::DateTime<chrono::FixedOffset>,
+    /// 開く前に作っておいた答え
+    ahead: bool,
+    /// 前に作った答えの後で材料 (電話など) が変わったので、聞き直した。
+    /// 前の答えが開く前に作ったものなら true
+    changed: Option<bool>,
+    /// 作り直し (材料は同じ) のときの、前の答え
+    fallback: Option<Prev>,
+}
+
+/// 裏の依頼が終わらずに消えた (途中で落ちた・止められた) ときも、印を「失敗」にする
+struct FailOnDrop(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl Drop for FailOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.compare_exchange(
+            RUNNING,
+            FAILED,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    }
+}
 
 /// 依頼文ごとの AI の答え (プロセス内)。部品が 36 秒で返しても AI は裏で答え続け、
 /// 次に開いた・作り直したときにその答えを使う (同じ依頼文で MiniMax を 2 度呼ばない)。単一インスタンス前提。
@@ -2343,7 +2626,7 @@ struct AiRuns {
 
 #[derive(Default)]
 struct AiMap {
-    by_prompt: std::collections::HashMap<u64, (Instant, SharedAnswer)>,
+    by_prompt: std::collections::HashMap<u64, AiRun>,
     /// 取引 → その取引の最後の依頼文
     by_deal: std::collections::HashMap<String, u64>,
 }
@@ -2355,43 +2638,112 @@ impl AiRuns {
     }
 
     /// 答え (走っている途中のものも)。同じ取引の依頼が走っていればそれを、
-    /// 30 分以内の答えがあれば (作り直しでなければ) それを、同じ依頼文の答えがあればそれを使い、
-    /// どれも無ければ裏で聞き始める。
-    fn answer(&self, prompt: &str, ai: &dyn Ai, deal: &str, fresh: bool) -> SharedAnswer {
+    /// 覚えている答えがあれば (作り直しでなければ) それを、同じ依頼文の答えがあればそれを使い、
+    /// どれも無ければ裏で聞き始める。開く前に作った答えは、材料に欠けが無ければその日の終わりまで取引ごとに使う。
+    /// 取引ごとの答えでも、材料の印 ([`Stamp`]) が違えば使わずに聞き直す
+    fn answer(
+        &self,
+        prompt: &str,
+        ai: &dyn Ai,
+        deal: &str,
+        now: chrono::DateTime<chrono::FixedOffset>,
+        why: AskFor,
+        stamp: &Stamp,
+    ) -> Answer {
         use futures::FutureExt;
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         prompt.hash(&mut h);
         let key = h.finish();
+        let today = now.date_naive();
         let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let AiMap { by_prompt, by_deal } = &mut *g;
-        by_prompt.retain(|_, (at, f)| at.elapsed() < AI_KEEP && !matches!(f.peek(), Some(Err(_))));
-        by_deal.retain(|_, k| by_prompt.contains_key(k));
-        if let Some((_, f)) = by_deal.get(deal).and_then(|k| by_prompt.get(k)) {
-            // 走っている途中なら、作り直しでも待つ (同じ取引で MiniMax を重ねて呼ばない)
-            if f.peek().is_none() || !fresh {
-                return f.clone();
+        // 失敗した作り直しは、前の答えに戻す
+        for r in by_prompt.values_mut() {
+            if r.state() == FAILED {
+                if let Some(b) = r.back.take() {
+                    *r = *b;
+                }
             }
         }
-        if let Some((_, f)) = by_prompt.get(&key) {
-            let f = f.clone();
-            by_deal.insert(deal.to_string(), key);
-            return f;
+        by_prompt.retain(|_, r| r.keep(today));
+        by_deal.retain(|_, k| by_prompt.contains_key(k));
+        // 欠けのある材料の答えは、開く前に作っても 30 分だけ覚える
+        let mut until = (why == AskFor::Ahead && stamp.complete).then_some(today);
+        let mut changed = None;
+        let mut fallback: Option<AiRun> = None;
+        let back_of = |r: &AiRun| AiRun {
+            back: None,
+            ..r.clone()
+        };
+        let found = |r: &mut AiRun| {
+            if why == AskFor::Ahead && r.stamp.complete {
+                r.until = Some(today);
+            }
+            Answer {
+                answer: r.answer.clone(),
+                asked: r.asked,
+                ahead: r.made_ahead,
+                changed: None,
+                fallback: None,
+            }
+        };
+        if let Some(k) = by_deal.get(deal).copied() {
+            if let Some(r) = by_prompt.get_mut(&k) {
+                if stamp.changed_from(&r.stamp) {
+                    // 前の答えの後で電話などが変わった。走っている途中でも、新しい材料で聞き直す
+                    changed = Some(r.made_ahead);
+                } else if r.state() == RUNNING || why != AskFor::Fresh {
+                    // 走っている途中なら、作り直しでも待つ (同じ取引で MiniMax を重ねて呼ばない)
+                    return found(r);
+                } else {
+                    // 作り直しで聞き直す。失敗したら前の答えを出す
+                    if r.state() == ANSWERED {
+                        fallback = Some(back_of(r));
+                    }
+                }
+                // 開く前に作った答えを作り直したなら、新しい答えもその日の終わりまで覚える
+                if stamp.complete {
+                    until = until.or(r.until);
+                }
+            }
+        }
+        if let Some(r) = by_prompt.get_mut(&key) {
+            let stale = why == AskFor::Fresh && r.at.elapsed() >= AI_KEEP;
+            if !stale {
+                let a = found(r);
+                by_deal.insert(deal.to_string(), key);
+                return a;
+            }
+            if fallback.is_none() && r.state() == ANSWERED && !stamp.changed_from(&r.stamp) {
+                fallback = Some(back_of(r));
+            }
+            if stamp.complete {
+                until = until.or(r.until);
+            }
         }
         if by_prompt.len() >= AI_KEEP_MAX {
-            if let Some(oldest) = by_prompt
-                .iter()
-                .min_by_key(|(_, (at, _))| *at)
-                .map(|(k, _)| *k)
-            {
-                by_prompt.remove(&oldest);
+            let oldest = |ahead: bool| {
+                by_prompt
+                    .iter()
+                    .filter(|(_, r)| r.until.is_some() == ahead)
+                    .min_by_key(|(_, r)| r.at)
+                    .map(|(k, _)| *k)
+            };
+            if let Some(k) = oldest(false).or_else(|| oldest(true)) {
+                by_prompt.remove(&k);
             }
         }
         let ask = ai.ask(prompt.to_string());
+        let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(RUNNING));
+        let mark = FailOnDrop(state.clone());
         let handle = tokio::spawn(async move {
-            tokio::time::timeout(AI_BG_LIMIT, ask)
+            let got = tokio::time::timeout(AI_BG_LIMIT, ask)
                 .await
-                .unwrap_or_else(|_| Err("AI の答えが時間内に返りませんでした".into()))
+                .unwrap_or_else(|_| Err("AI の答えが時間内に返りませんでした".into()));
+            let done = if got.is_ok() { ANSWERED } else { FAILED };
+            mark.0.store(done, std::sync::atomic::Ordering::Release);
+            got
         });
         let shared: SharedAnswer = (Box::pin(async move {
             handle
@@ -2399,9 +2751,39 @@ impl AiRuns {
                 .unwrap_or_else(|_| Err("AI に聞く途中で止まりました".into()))
         }) as Asked)
             .shared();
-        by_prompt.insert(key, (Instant::now(), shared.clone()));
+        let made_ahead = why == AskFor::Ahead;
+        by_prompt.insert(
+            key,
+            AiRun {
+                at: Instant::now(),
+                state,
+                asked: now,
+                until,
+                made_ahead,
+                stamp: stamp.clone(),
+                answer: shared.clone(),
+                back: fallback.clone().map(Box::new),
+            },
+        );
         by_deal.insert(deal.to_string(), key);
-        shared
+        Answer {
+            answer: shared,
+            asked: now,
+            ahead: made_ahead,
+            changed,
+            fallback: fallback.as_ref().map(AiRun::prev),
+        }
+    }
+
+    /// 試験用: 覚えてから時間がたったことにする
+    #[cfg(test)]
+    fn age(&self, by: Duration) {
+        for r in self.map.lock().unwrap().by_prompt.values_mut() {
+            r.at -= by;
+            if let Some(b) = r.back.as_mut() {
+                b.at -= by;
+            }
+        }
     }
 }
 
@@ -2412,6 +2794,8 @@ struct Budgets {
     site: Duration,
     part: Duration,
     ai_min: Duration,
+    /// 朝に、開く前に作っておく (AI の答えを、その日の終わりまで覚える)
+    ahead: bool,
 }
 
 const BUDGETS: Budgets = Budgets {
@@ -2419,7 +2803,22 @@ const BUDGETS: Budgets = Budgets {
     site: SITE_BUDGET,
     part: PART_BUDGET,
     ai_min: AI_MIN_TIME,
+    ahead: false,
 };
+
+/// AI の段がどうなったか (朝に先に作るときに、失敗が続いたかを数える)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AiOutcome {
+    /// 聞いていない (止めている・鍵が無い・材料が無い)
+    NotAsked,
+    Answered,
+    /// 聞いたが答えを読めなかった (枠切れ・通信の失敗を含む)
+    Failed,
+    /// 時間内に返らなかった (裏で答え続けている)
+    Waiting,
+    /// HubSpot (取引・会社・電話) を読めなかった。AI に聞いたかによらず、作れたとはみなさない
+    Unread,
+}
 
 /// 1 枚を作る。AI・サイトの口と時間の上限を外から渡す (試験で偽物を使うため)。
 async fn build_sheet(
@@ -2431,17 +2830,34 @@ async fn build_sheet(
     fetcher: &dyn Fetcher,
     budgets: Budgets,
 ) -> Result<Vec<FlowDraft>, DraftError> {
+    build_sheet_out(task, ctx, mode, ai, runs, fetcher, budgets)
+        .await
+        .map(|(d, _)| d)
+}
+
+/// [`build_sheet`] と同じ。AI の段がどうなったかも返す
+async fn build_sheet_out(
+    task: &FlowTask,
+    ctx: &DraftCtx,
+    mode: FlowSwitchMode,
+    ai: Option<&dyn Ai>,
+    runs: &AiRuns,
+    fetcher: &dyn Fetcher,
+    budgets: Budgets,
+) -> Result<(Vec<FlowDraft>, AiOutcome), DraftError> {
     let started = Instant::now();
     let left = |cap: Duration| cap.min(budgets.part.saturating_sub(started.elapsed()));
     let hs = ctx.hubspot()?;
     let mut m = Materials::default();
-    if tokio::time::timeout(
+    let materials_late = tokio::time::timeout(
         left(budgets.materials),
         read_materials(hs, &task.object_id, &mut m),
     )
     .await
-    .is_err()
-    {
+    .is_err();
+    // HubSpot を読めなかった (読めた所だけで作る)
+    let unread = materials_late || !m.deal_read || !m.calls_read || m.company_failed;
+    if materials_late {
         m.warnings
             .push("HubSpot の読み取りが間に合いませんでした。読めた所だけを出しています".into());
     }
@@ -2543,6 +2959,11 @@ async fn build_sheet(
     let mut site_field: String;
     // AI の答えを裏で待っている (共通の口に長く覚えさせない)
     let mut ai_pending = false;
+    let mut outcome = AiOutcome::NotAsked;
+    // AI に聞いた時刻 (画面に出す)
+    let mut ai_made: Option<String> = None;
+    // サイトの読み取りが時間切れだった
+    let mut site_late = false;
     if mode == FlowSwitchMode::Off {
         ai_note = Some(
             "AI は止めています。材料（会社名・商談予定・アポの電話・今の求人）だけを出しています"
@@ -2573,6 +2994,7 @@ async fn build_sheet(
                 let budget = left(budgets.site);
                 match tokio::time::timeout(budget, fetch_first(&urls, &blocked, fetcher)).await {
                     Err(_) => {
+                        site_late = true;
                         site_field = "間に合いませんでした".into();
                         warnings.push(
                             "会社のサイトの読み取りが間に合いませんでした（残りは出しています）"
@@ -2670,21 +3092,81 @@ async fn build_sheet(
                 );
                 // 裏で聞き始め (同じ依頼文の答えがあればそれを使い)、部品の残りの時間だけ待つ。
                 // 間に合わなくても AI は答え続け、次に開いた・作り直したときに使う。
-                let answer = runs.answer(&prompt, ai, &task.object_id, ctx.fresh);
+                let why = if budgets.ahead {
+                    AskFor::Ahead
+                } else if ctx.fresh {
+                    AskFor::Fresh
+                } else {
+                    AskFor::Open
+                };
+                let stamp = Stamp {
+                    call: m.call_id.clone(),
+                    transcript: m.transcript().is_some(),
+                    company: m.primary_company.clone(),
+                    site: site_text.is_some(),
+                    call_read: m.calls_read,
+                    company_read: m.company_checked,
+                    complete: !unread
+                        && !site_late
+                        && !matches!(
+                            m.call,
+                            Some(CallSummary::Found {
+                                transcript: None,
+                                ..
+                            })
+                        ),
+                };
+                let got = runs.answer(&prompt, ai, &task.object_id, ctx.now, why, &stamp);
                 let wait = if remaining < budgets.ai_min {
                     Duration::ZERO
                 } else {
                     remaining
                 };
-                match tokio::time::timeout(wait, answer).await {
+                let mut res = tokio::time::timeout(wait, got.answer).await;
+                let (mut asked, mut ahead) = (got.asked, got.ahead);
+                // 作り直しに失敗した (材料は同じ): 前の答えを、作った時刻と一緒に出す
+                let mut retry_failed = false;
+                if matches!(res, Ok(Err(_))) {
+                    if let Some(p) = got.fallback {
+                        if let Ok(a) = p.answer.await {
+                            res = Ok(Ok(a));
+                            (asked, ahead, retry_failed) = (p.asked, p.ahead, true);
+                        }
+                    }
+                }
+                if let Some(was_ahead) = got.changed {
+                    let before = if was_ahead { "朝に" } else { "前に" };
+                    warnings.push(match &res {
+                        Ok(Ok(_)) => format!("{before}作った後で電話などが変わったので、作り直しました"),
+                        Ok(Err(_)) => format!(
+                            "{before}作った後で電話などが変わったので作り直しましたが、答えを読めませんでした"
+                        ),
+                        Err(_) => format!("{before}作った後で電話などが変わったので、作り直しています"),
+                    });
+                }
+                match res {
                     Ok(Ok(answer)) => {
+                        outcome = if retry_failed {
+                            AiOutcome::Failed
+                        } else {
+                            AiOutcome::Answered
+                        };
+                        let mut made = made_note(asked, ahead);
+                        if retry_failed {
+                            made.push_str("。作り直しに失敗しました");
+                            warnings.push(format!(
+                                "作り直しに失敗したため、前に作った答え（{}）を出しています",
+                                made_at(asked)
+                            ));
+                        }
+                        ai_made = Some(made);
                         let (kept, notes) = verify(parse_answer(&answer), &texts, max_questions);
                         warnings.extend(notes);
                         for v in &kept {
                             let s = &texts[v.source];
                             if sources.len() < MAX_SOURCES {
                                 sources.push(FlowDraftSource {
-                                    label: format!("{}（{}）", s.label, v.text),
+                                    label: format!("{}（{}）", said_by(s, &v.quote), v.text),
                                     url: s.url.clone(),
                                     quote: Some(v.quote.clone()),
                                     at: s.at.clone(),
@@ -2702,11 +3184,23 @@ async fn build_sheet(
                             .filter(|v| v.kind == ItemKind::Question)
                             .cloned()
                             .collect();
+                        let ours = questions
+                            .iter()
+                            .filter(|v| {
+                                said_by(&texts[v.source], &v.quote).ends_with("・当社の発言")
+                            })
+                            .count();
+                        if ours > 0 {
+                            warnings.push(format!(
+                                "質問の案のうち {ours} 件は、根拠が当社の発言だけです（先方が認めたとは限りません）"
+                            ));
+                        }
                         ai_note = (business.is_empty() && questions.is_empty()).then(|| {
                             "AI の答えに、元の文で確かめられるものがありませんでした".into()
                         });
                     }
                     Ok(Err(_)) => {
+                        outcome = AiOutcome::Failed;
                         ai_note = Some("AI の答えを読めませんでした".into());
                         warnings.push(
                             "MiniMax の応答を読めませんでした。会社の事業と質問の案は作りません"
@@ -2714,6 +3208,7 @@ async fn build_sheet(
                         );
                     }
                     Err(_) => {
+                        outcome = AiOutcome::Waiting;
                         ai_pending = true;
                         ai_note = Some(
                             "AI の答えが間に合いませんでした。裏で作り続けているので、2〜5 分後に作り直すと出ます"
@@ -2738,24 +3233,58 @@ async fn build_sheet(
         source: "取引の主の会社のドメイン → 会社のウェブサイトの欄 → 取引のホームページの欄の順に、宛先を引けなかったときだけ次を試した 1 ページ。最初の宛先と www の有無だけが違う宛先のほかは、会社名がページにあるときだけ AI に渡す".into(),
     });
 
-    Ok(vec![FlowDraft {
-        id: "sheet".into(),
-        kind: FlowDraftKind::Doc,
-        title: "商談の下調べ".into(),
-        body_text: Some(render_body(
-            &m,
-            &texts,
-            &business,
-            &questions,
-            &indeed_section,
-            ai_note.as_deref(),
-        )),
-        fields,
-        sources,
-        warnings,
-        pending: ai_pending,
-        ..Default::default()
-    }])
+    if let Some(made) = &ai_made {
+        fields.push(FlowDraftField {
+            label: "AI の答えを作った時刻".into(),
+            current: Some(made.clone()),
+            proposed: None,
+            source: "AI に聞いた時刻。同じ材料なら、覚えている答えを使います".into(),
+        });
+    }
+
+    if unread {
+        outcome = AiOutcome::Unread;
+    }
+    Ok((
+        vec![FlowDraft {
+            id: "sheet".into(),
+            kind: FlowDraftKind::Doc,
+            title: "商談の下調べ".into(),
+            body_text: Some(render_body(
+                &m,
+                &texts,
+                &business,
+                &questions,
+                &indeed_section,
+                ai_note.as_deref(),
+                ai_made.as_deref(),
+            )),
+            fields,
+            sources,
+            warnings,
+            pending: ai_pending,
+            ..Default::default()
+        }],
+        outcome,
+    ))
+}
+
+/// 画面に出す、AI に聞いた時刻
+fn made_note(asked: chrono::DateTime<chrono::FixedOffset>, ahead: bool) -> String {
+    let at = made_at(asked);
+    if ahead {
+        format!("AI の答え: {at} の材料で作成（開く前に作っておいたもの）")
+    } else {
+        format!("AI の答え: {at} の材料で作成")
+    }
+}
+
+/// AI に聞いた時刻 (M/D HH:MM)
+fn made_at(asked: chrono::DateTime<chrono::FixedOffset>) -> String {
+    asked
+        .with_timezone(&super::super::detect::jst())
+        .format("%-m/%-d %H:%M")
+        .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -2824,6 +3353,14 @@ mod tests {
     use super::*;
     use crate::flow::drafts_tests::task;
     use crate::hubspot::ClientOptions;
+
+    /// 欠けの無い材料の印 (試験用)
+    fn full() -> Stamp {
+        Stamp {
+            complete: true,
+            ..Stamp::default()
+        }
+    }
 
     fn ms(s: &str) -> i64 {
         crate::flow::detect::parse_hubspot_time(s)
@@ -3766,28 +4303,921 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rebuilding_after_the_answer_finished_in_the_background_asks_again_at_once() {
+        // だれも待たないうちに裏で答えが出て、材料が変わってから「作り直す」: 1 回目から新しい材料で聞き直す
+        let runs = AiRuns::default();
+        let ai = FakeAi::new(ANSWER, Duration::from_millis(100));
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-15T10:00:00+09:00").unwrap();
+        let first = runs.answer("サイトだけ", &ai, "7001", now, AskFor::Open, &full());
+        let _ = tokio::time::timeout(Duration::from_millis(5), first.answer).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = runs
+            .answer("サイトと電話", &ai, "7001", now, AskFor::Fresh, &full())
+            .answer
+            .await;
+        assert_eq!(ai.asked(), ["サイトだけ", "サイトと電話"]);
+        // 開き直しは、今までどおり前の答えを使う (画面に、いつの材料かを出す)
+        let again = runs.answer("サイトと電話 2", &ai, "7001", now, AskFor::Open, &full());
+        assert_eq!(again.asked, now);
+        let _ = again.answer.await;
+        assert_eq!(ai.asked().len(), 2);
+    }
+
+    #[test]
+    fn the_www_exception_compares_with_the_first_candidate() {
+        let blocked = host_list(&json!(DEFAULT_BLOCKED_SITES.join("\n")));
+        let m = Materials {
+            sites: vec![
+                "example.co.jp".into(),
+                "https://other.co.jp/".into(),
+                "https://www.other.co.jp/".into(),
+            ],
+            companies_read: true,
+            ..Default::default()
+        };
+        let c = choose_sites(&m, &blocked).expect("候補");
+        // 3 つ目は 2 つ目 (別の会社) の www 付き。最初の候補とは違うので、会社名が要る
+        assert!(!same_as_first(&c, 2));
+        let u = |v: &[&str]| -> Vec<reqwest::Url> {
+            v.iter().map(|x| reqwest::Url::parse(x).unwrap()).collect()
+        };
+        assert!(same_as_first(
+            &u(&[
+                "https://example.co.jp/",
+                "https://other.co.jp/",
+                "https://www.example.co.jp/"
+            ]),
+            2
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_www_page_of_another_company_is_not_given_to_ai() {
+        let other = "<html><body><p>架空運輸は別の会社です。</p></body></html>";
+        let mut h = hs(false);
+        h.deal["website_url"] = json!("https://www.other.co.jp/");
+        h.company_records[0]["properties"]["website"] = json!("https://other.co.jp/");
+        let client = fake_hubspot(h).await;
+        let ctx = DraftCtx::for_test(Some(client), None);
+        let net = FakeNet::new(vec![
+            ("https://example.co.jp/robots.txt", 0, None, None, vec![]),
+            ("https://other.co.jp/robots.txt", 0, None, None, vec![]),
+            (
+                "https://www.other.co.jp/robots.txt",
+                404,
+                None,
+                None,
+                vec![],
+            ),
+            (
+                "https://www.other.co.jp/",
+                200,
+                Some(HTML),
+                None,
+                page(other),
+            ),
+        ]);
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        let _ = build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &AiRuns::default(),
+            &net,
+            BUDGETS,
+        )
+        .await
+        .expect("下書き");
+        assert!(!ai.asked()[0].contains("架空運輸は別の会社です"));
+    }
+
+    #[test]
+    fn numbers_and_reply_heads_are_compared_strictly() {
+        // 全角の数字・点の後の数字はつなげない
+        assert_eq!(
+            quote_fit(
+                "拠点の数は全国 ３\n２０ 代が活躍しています",
+                "拠点の数は全国３２０"
+            ),
+            None
+        );
+        assert_eq!(
+            quote_fit("売上は 3.\n5 億円の会社です", "売上は3.5億円の会社"),
+            None
+        );
+        assert_eq!(
+            quote_fit("従業員数 1,000\n200 拠点の会社です", "従業員数1,000200拠点"),
+            None
+        );
+        // 数字と単位の間の空白の違いでは落とさない
+        for (src, q) in [
+            (
+                "4 t 車のドライバーを募集しています",
+                "4t車のドライバーを募集",
+            ),
+            ("平均 100 kg の荷物を運びます", "平均100kgの荷物を運びます"),
+            ("2024 年に創業した会社です", "2024年に創業した会社"),
+        ] {
+            assert_eq!(quote_fit(src, q), Some(QuoteFit::Joined), "{q}");
+        }
+        // 返事の頭だけを切り取った短い引用は通さない
+        let call = "営業: 予算は月80万円でいけそうですか？\n先方: そうではないですね。\n\
+                    営業: 面接は13時からでよろしいですか？\n先方: 13時からなら大丈夫です。\n\
+                    営業: 寮の用意はありますか？\n先方: はい。";
+        for q in [
+            "「予算は月80万円でいけそうですか？」「そう」",
+            "「面接は13時からでよろしいですか？」「1」",
+        ] {
+            assert_eq!(quote_fit(call, q), None, "{q}");
+        }
+        // 発言の終わりまでの短い返事は通す
+        assert_eq!(
+            quote_fit(call, "「寮の用意はありますか？」「はい」"),
+            Some(QuoteFit::Joined)
+        );
+    }
+
+    #[tokio::test]
+    async fn answers_made_ahead_are_kept_until_the_end_of_the_day() {
+        let runs = AiRuns::default();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+        let morning = at("2027-01-05T08:10:00+09:00");
+        let later = at("2027-01-05T15:00:00+09:00");
+        let a = runs.answer("朝の依頼", &ai, "7001", morning, AskFor::Ahead, &full());
+        assert!(a.ahead);
+        a.answer.await.unwrap();
+        // 30 分を過ぎても、その日のうちは取引ごとに使う (サイトの文が変わって依頼文が違っても)
+        runs.age(Duration::from_secs(3 * 3600));
+        let b = runs.answer("昼の依頼", &ai, "7001", later, AskFor::Open, &full());
+        assert!(b.ahead);
+        assert_eq!(b.asked, morning);
+        assert_eq!(ai.asked().len(), 1);
+        // 「作り直す」は、30 分を過ぎた答えを使わずに聞き直す。新しい答えもその日の終わりまで覚えるが、
+        // 人が作り直した答えなので「開く前に作っておいたもの」とは出さない
+        let c = runs.answer("朝の依頼", &ai, "7001", later, AskFor::Fresh, &full());
+        c.answer.await.unwrap();
+        assert_eq!(ai.asked().len(), 2);
+        assert!(!c.ahead);
+        runs.age(Duration::from_secs(3 * 3600));
+        let c2 = runs.answer("夕方の依頼", &ai, "7001", later, AskFor::Open, &full());
+        assert_eq!(ai.asked().len(), 2);
+        assert!(!c2.ahead);
+        // 次の日は使わない
+        let next = at("2027-01-06T08:10:00+09:00");
+        runs.age(Duration::from_secs(3600));
+        let d = runs.answer("朝の依頼", &ai, "7001", next, AskFor::Open, &full());
+        d.answer.await.unwrap();
+        assert_eq!(ai.asked().len(), 3);
+        assert!(!d.ahead);
+        // 開いたときに作った答えは、今までどおり 30 分
+        let e = runs.answer("別の依頼", &ai, "7002", next, AskFor::Open, &full());
+        e.answer.await.unwrap();
+        runs.age(Duration::from_secs(31 * 60));
+        let _ = runs.answer("別の依頼", &ai, "7002", next, AskFor::Open, &full());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(ai.asked().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_sheet_made_ahead_is_shown_at_once_when_opened() {
+        let client = fake_hubspot(hs(false)).await;
+        let ctx = DraftCtx::for_test(Some(client), None);
+        let runs = AiRuns::default();
+        let net = site();
+        let ai = FakeAi::new(ANSWER, Duration::from_millis(400));
+        // 朝に、答えが返るまで待って作る
+        let (_, outcome) = build_sheet_out(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &runs,
+            &net,
+            Budgets {
+                part: Duration::from_secs(5),
+                ai_min: Duration::from_millis(10),
+                ahead: true,
+                ..BUDGETS
+            },
+        )
+        .await
+        .expect("下書き");
+        assert_eq!(outcome, AiOutcome::Answered);
+        // 開いたときは、AI を待たずに出る
+        let opened = Instant::now();
+        let d = &build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &runs,
+            &net,
+            Budgets {
+                part: Duration::from_millis(300),
+                ai_min: Duration::from_millis(10),
+                ..BUDGETS
+            },
+        )
+        .await
+        .expect("下書き")[0];
+        assert!(opened.elapsed() < Duration::from_millis(300));
+        let body = d.body_text.as_deref().unwrap_or_default();
+        assert!(body.contains("■ 質問の案\n1. 募集人数を確かめる"), "{body}");
+        assert!(
+            body.contains("AI の答え: 12/15 10:00 の材料で作成（開く前に作っておいたもの）"),
+            "{body}"
+        );
+        assert!(!d.pending);
+        assert_eq!(ai.asked().len(), 1);
+        assert_eq!(
+            field(d, "AI の答えを作った時刻"),
+            Some("AI の答え: 12/15 10:00 の材料で作成（開く前に作っておいたもの）")
+        );
+    }
+
+    /// 答えられない AI (枠切れの代わり)
+    struct FailAi(Arc<Mutex<usize>>);
+
+    impl Ai for FailAi {
+        fn ask(&self, _prompt: String) -> Asked {
+            let n = self.0.clone();
+            Box::pin(async move {
+                *n.lock().expect("ロック") += 1;
+                Err("枠切れ".into())
+            })
+        }
+    }
+
+    /// 聞く途中で落ちる AI
+    struct PanicAi(Arc<Mutex<usize>>);
+
+    impl Ai for PanicAi {
+        fn ask(&self, _prompt: String) -> Asked {
+            let n = self.0.clone();
+            Box::pin(async move {
+                *n.lock().expect("ロック") += 1;
+                panic!("試験: 途中で落ちる");
+            })
+        }
+    }
+
+    fn stamp(call: Option<&str>, transcript: bool, company: Option<&str>, site: bool) -> Stamp {
+        Stamp {
+            call: call.map(str::to_string),
+            transcript,
+            company: company.map(str::to_string),
+            site,
+            complete: call.is_some() && transcript && company.is_some(),
+            call_read: true,
+            company_read: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_are_asked_again_when_the_materials_change() {
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+        let morning = at("2027-01-05T08:10:00+09:00");
+        let later = at("2027-01-05T14:10:00+09:00");
+        let both = stamp(Some("8001"), true, Some("9001"), true);
+
+        // a: 朝は電話を読めなかった (欠けあり) → 30 分だけ覚える
+        let runs = AiRuns::default();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        let no_call = Stamp {
+            complete: false,
+            ..stamp(None, false, Some("9001"), true)
+        };
+        let a = runs.answer("朝の依頼", &ai, "7001", morning, AskFor::Ahead, &no_call);
+        a.answer.await.unwrap();
+        runs.age(Duration::from_secs(31 * 60));
+        let b = runs.answer("朝の依頼", &ai, "7001", later, AskFor::Open, &no_call);
+        b.answer.await.unwrap();
+        assert_eq!(ai.asked().len(), 2, "欠けのある朝の答えは 30 分で消える");
+        // 30 分のうちに電話を読めたら、電話が変わったとして聞き直す
+        let c = runs.answer("昼の依頼", &ai, "7001", later, AskFor::Open, &both);
+        assert_eq!(c.changed, Some(false));
+        c.answer.await.unwrap();
+        assert_eq!(ai.asked().len(), 3);
+
+        // b: 朝は文字起こしが無かった → 昼に付いたら聞き直す (朝に作った答えと分かる)
+        let runs = AiRuns::default();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        let no_text = Stamp {
+            complete: false,
+            ..stamp(Some("8001"), false, Some("9001"), true)
+        };
+        runs.answer("朝の依頼", &ai, "7001", morning, AskFor::Ahead, &no_text)
+            .answer
+            .await
+            .unwrap();
+        let d = runs.answer("昼の依頼", &ai, "7001", later, AskFor::Open, &both);
+        assert_eq!(d.changed, Some(true));
+        assert!(!d.ahead);
+        d.answer.await.unwrap();
+        assert_eq!(ai.asked().len(), 2);
+
+        // c: 朝の後に電話で商談日を変え、読む電話が替わった
+        let runs = AiRuns::default();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        runs.answer("朝の依頼", &ai, "7001", morning, AskFor::Ahead, &both)
+            .answer
+            .await
+            .unwrap();
+        runs.age(Duration::from_secs(3 * 3600));
+        let other = stamp(Some("8002"), true, Some("9001"), true);
+        let e = runs.answer("昼の依頼", &ai, "7001", later, AskFor::Open, &other);
+        assert_eq!(e.changed, Some(true));
+        e.answer.await.unwrap();
+        assert_eq!(ai.asked().len(), 2);
+
+        // 来訪者の数のような文の違い (依頼文だけが違い、材料の印は同じ) では聞き直さない
+        let runs = AiRuns::default();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        runs.answer(
+            "朝の依頼 来訪者 12",
+            &ai,
+            "7001",
+            morning,
+            AskFor::Ahead,
+            &both,
+        )
+        .answer
+        .await
+        .unwrap();
+        runs.age(Duration::from_secs(3 * 3600));
+        let f = runs.answer(
+            "昼の依頼 来訪者 13",
+            &ai,
+            "7001",
+            later,
+            AskFor::Open,
+            &both,
+        );
+        assert_eq!(f.changed, None);
+        assert!(f.ahead);
+        assert_eq!(ai.asked().len(), 1);
+        // 主の会社が替わった・サイトを読めるようになったときも聞き直す
+        let g = runs.answer(
+            "昼の依頼",
+            &ai,
+            "7001",
+            later,
+            AskFor::Open,
+            &stamp(Some("8001"), true, Some("9002"), true),
+        );
+        assert_eq!(g.changed, Some(true));
+        g.answer.await.unwrap();
+        assert_eq!(ai.asked().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn what_could_not_be_read_this_time_is_not_compared() {
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+        let morning = at("2027-01-05T08:10:00+09:00");
+        let later = at("2027-01-05T14:10:00+09:00");
+        let both = stamp(Some("8001"), true, Some("9001"), true);
+        let runs = AiRuns::default();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        runs.answer("朝の依頼", &ai, "7001", morning, AskFor::Ahead, &both)
+            .answer
+            .await
+            .unwrap();
+        runs.age(Duration::from_secs(3 * 3600));
+        // a: サイトだけが時間切れ
+        let site_late = Stamp {
+            site: false,
+            complete: false,
+            ..both.clone()
+        };
+        // b: 電話の読み取りが一時的に失敗
+        let call_unread = Stamp {
+            call: None,
+            transcript: false,
+            call_read: false,
+            complete: false,
+            ..both.clone()
+        };
+        // 会社の読み取りが一時的に失敗 (サイトも読まない)
+        let company_unread = Stamp {
+            company: None,
+            company_read: false,
+            site: false,
+            complete: false,
+            ..both.clone()
+        };
+        // c: 読めたり読めなかったりが続いても、朝の答えを使い続ける
+        for (i, st) in [&site_late, &call_unread, &company_unread, &both, &site_late]
+            .into_iter()
+            .enumerate()
+        {
+            let a = runs.answer(
+                &format!("昼の依頼 {i}"),
+                &ai,
+                "7001",
+                later,
+                AskFor::Open,
+                st,
+            );
+            assert_eq!(a.changed, None, "{i}");
+            assert!(a.ahead, "{i}");
+            assert_eq!(a.asked, morning, "{i}");
+        }
+        assert_eq!(ai.asked().len(), 1);
+        // 人が「作り直す」を押したときは、今回読めなかった所があっても聞き直す
+        let f = runs.answer(
+            "昼の依頼 f",
+            &ai,
+            "7001",
+            later,
+            AskFor::Fresh,
+            &call_unread,
+        );
+        f.answer.await.unwrap();
+        assert_eq!(ai.asked().len(), 2);
+
+        // 朝に読めなかった所が今回読めたときは聞き直す (サイトは 読めなかった → 読めた のときだけ)
+        let runs = AiRuns::default();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        runs.answer("朝の依頼", &ai, "7001", morning, AskFor::Ahead, &site_late)
+            .answer
+            .await
+            .unwrap();
+        let g = runs.answer("昼の依頼", &ai, "7001", later, AskFor::Open, &both);
+        assert_eq!(g.changed, Some(true));
+        g.answer.await.unwrap();
+        assert_eq!(ai.asked().len(), 2);
+        let runs = AiRuns::default();
+        runs.answer(
+            "朝の依頼",
+            &ai,
+            "7001",
+            morning,
+            AskFor::Ahead,
+            &call_unread,
+        )
+        .answer
+        .await
+        .unwrap();
+        let h = runs.answer("昼の依頼", &ai, "7001", later, AskFor::Open, &both);
+        assert_eq!(h.changed, Some(true));
+    }
+
+    #[tokio::test]
+    async fn opening_while_calls_are_unreadable_shows_the_morning_answer() {
+        let good = fake_hubspot(hs(false)).await;
+        let bad = {
+            let mut h = hs(false);
+            h.calls_fail = true;
+            fake_hubspot(h).await
+        };
+        let runs = AiRuns::default();
+        let net = site();
+        let ai = FakeAi::new(ANSWER, Duration::from_millis(300));
+        let mut ctx = DraftCtx::for_test(Some(good), None);
+        ctx.now = chrono::DateTime::parse_from_rfc3339("2026-12-15T08:10:00+09:00").unwrap();
+        build_sheet_out(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &runs,
+            &net,
+            Budgets {
+                part: Duration::from_secs(5),
+                ai_min: Duration::from_millis(10),
+                ahead: true,
+                ..BUDGETS
+            },
+        )
+        .await
+        .expect("下書き");
+        runs.age(Duration::from_secs(6 * 3600));
+        // 14:10 に開いたら、電話だけ読めなかった
+        let mut ctx = DraftCtx::for_test(Some(bad), None);
+        ctx.now = chrono::DateTime::parse_from_rfc3339("2026-12-15T14:10:00+09:00").unwrap();
+        let d = &build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &runs,
+            &net,
+            Budgets {
+                part: Duration::from_millis(200),
+                ai_min: Duration::from_millis(10),
+                ..BUDGETS
+            },
+        )
+        .await
+        .expect("下書き")[0];
+        assert_eq!(ai.asked().len(), 1);
+        assert!(!d.pending);
+        let body = d.body_text.as_deref().unwrap_or_default();
+        assert!(body.contains("架空市の運送会社"), "{body}");
+        assert!(body.contains("（開く前に作っておいたもの）"), "{body}");
+        assert!(
+            d.warnings
+                .iter()
+                .any(|w| w.contains("電話の関連を読めませんでした")),
+            "{:?}",
+            d.warnings
+        );
+        assert!(
+            !d.warnings.iter().any(|w| w.contains("電話などが変わった")),
+            "{:?}",
+            d.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn pressing_rebuild_twice_while_out_of_quota_keeps_the_morning_answer() {
+        let now = chrono::DateTime::parse_from_rfc3339("2027-01-05T15:00:00+09:00").unwrap();
+        let runs = AiRuns::default();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        runs.answer("朝の依頼", &ai, "7001", now, AskFor::Ahead, &full())
+            .answer
+            .await
+            .unwrap();
+        runs.age(Duration::from_secs(3 * 3600));
+        let fail = FailAi(Arc::new(Mutex::new(0)));
+        for i in 0..3 {
+            let a = runs.answer("朝の依頼", &fail, "7001", now, AskFor::Fresh, &full());
+            assert!(a.answer.await.is_err(), "{i}");
+            let p = a.fallback.expect("前の答え");
+            assert!(p.ahead, "{i}");
+            assert!(p.answer.await.is_ok(), "{i}");
+        }
+        assert_eq!(*fail.0.lock().unwrap(), 3);
+        // その後にただ開けば、朝の答えを使う (聞き直さない)
+        let b = runs.answer("朝の依頼 2", &fail, "7001", now, AskFor::Open, &full());
+        assert!(b.ahead);
+        assert!(b.answer.await.is_ok());
+        assert_eq!(*fail.0.lock().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_ask_that_crashed_is_asked_again() {
+        let runs = AiRuns::default();
+        let n = Arc::new(Mutex::new(0));
+        let ai = PanicAi(n.clone());
+        let now = chrono::DateTime::parse_from_rfc3339("2027-01-05T08:10:00+09:00").unwrap();
+        let a = runs.answer("朝の依頼", &ai, "7001", now, AskFor::Ahead, &full());
+        assert!(a.answer.await.is_err());
+        // 1 時間後に開いても、「作り直す」を押しても、落ちた答えを返し続けず聞き直す
+        runs.age(Duration::from_secs(3600));
+        let b = runs.answer("昼の依頼", &ai, "7001", now, AskFor::Open, &full());
+        assert!(b.answer.await.is_err());
+        assert_eq!(*n.lock().unwrap(), 2);
+        let c = runs.answer("昼の依頼", &ai, "7001", now, AskFor::Fresh, &full());
+        assert!(c.answer.await.is_err());
+        assert_eq!(*n.lock().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failed_rebuild_falls_back_only_with_the_same_materials() {
+        let now = chrono::DateTime::parse_from_rfc3339("2027-01-05T15:00:00+09:00").unwrap();
+        let runs = AiRuns::default();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        runs.answer("朝の依頼", &ai, "7001", now, AskFor::Ahead, &full())
+            .answer
+            .await
+            .unwrap();
+        runs.age(Duration::from_secs(3 * 3600));
+        let fail = FailAi(Arc::new(Mutex::new(0)));
+        let a = runs.answer("朝の依頼", &fail, "7001", now, AskFor::Fresh, &full());
+        let p = a.fallback.expect("前の答え");
+        assert!(p.ahead);
+        assert!(p.answer.await.is_ok());
+        // 材料が変わっていれば、前の答えは出さない
+        let runs = AiRuns::default();
+        runs.answer("朝の依頼", &ai, "7001", now, AskFor::Ahead, &full())
+            .answer
+            .await
+            .unwrap();
+        runs.age(Duration::from_secs(3 * 3600));
+        let changed = stamp(Some("8002"), true, Some("9001"), true);
+        let b = runs.answer("朝の依頼 2", &fail, "7001", now, AskFor::Fresh, &changed);
+        assert!(b.fallback.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_sheet_made_while_calls_were_unreadable_is_rebuilt_when_opened() {
+        let bad = {
+            let mut h = hs(false);
+            h.calls_fail = true;
+            fake_hubspot(h).await
+        };
+        let good = fake_hubspot(hs(false)).await;
+        let runs = AiRuns::default();
+        let net = site();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        let ahead = Budgets {
+            part: Duration::from_secs(5),
+            ai_min: Duration::from_millis(10),
+            ahead: true,
+            ..BUDGETS
+        };
+        // 朝 (08:10): 電話を読めない。サイトだけで答え、読めなかった印を返す
+        let mut ctx = DraftCtx::for_test(Some(bad), None);
+        ctx.now = chrono::DateTime::parse_from_rfc3339("2026-12-15T08:10:00+09:00").unwrap();
+        let (_, outcome) = build_sheet_out(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &runs,
+            &net,
+            ahead,
+        )
+        .await
+        .expect("下書き");
+        assert_eq!(outcome, AiOutcome::Unread);
+        // 14:10 に開く: 電話を読めたので、朝の答えを使わずに聞き直し、そう出す
+        runs.age(Duration::from_secs(20 * 60));
+        let mut ctx = DraftCtx::for_test(Some(good), None);
+        ctx.now = chrono::DateTime::parse_from_rfc3339("2026-12-15T14:10:00+09:00").unwrap();
+        let d = &build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &runs,
+            &net,
+            Budgets {
+                part: Duration::from_secs(5),
+                ai_min: Duration::from_millis(10),
+                ..BUDGETS
+            },
+        )
+        .await
+        .expect("下書き")[0];
+        assert_eq!(ai.asked().len(), 2);
+        assert!(
+            d.warnings
+                .iter()
+                .any(|w| w == "朝に作った後で電話などが変わったので、作り直しました"),
+            "{:?}",
+            d.warnings
+        );
+        let body = d.body_text.as_deref().unwrap_or_default();
+        assert!(body.contains("■ 質問の案\n1. 募集人数を確かめる"), "{body}");
+        assert!(!body.contains("開く前に作っておいたもの"), "{body}");
+        // AI の答えが間に合わないときは「作り直しています」と出す
+        let runs2 = AiRuns::default();
+        let bad = {
+            let mut h = hs(false);
+            h.calls_fail = true;
+            fake_hubspot(h).await
+        };
+        let mut ctx = DraftCtx::for_test(Some(bad), None);
+        ctx.now = chrono::DateTime::parse_from_rfc3339("2026-12-15T08:10:00+09:00").unwrap();
+        build_sheet_out(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &runs2,
+            &net,
+            ahead,
+        )
+        .await
+        .expect("下書き");
+        let slow = FakeAi::new(ANSWER, Duration::from_secs(2));
+        let good = fake_hubspot(hs(false)).await;
+        let ctx = DraftCtx::for_test(Some(good), None);
+        let d = &build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&slow),
+            &runs2,
+            &net,
+            Budgets {
+                part: Duration::from_millis(500),
+                ai_min: Duration::from_millis(10),
+                ..BUDGETS
+            },
+        )
+        .await
+        .expect("下書き")[0];
+        assert!(
+            d.warnings
+                .iter()
+                .any(|w| w == "朝に作った後で電話などが変わったので、作り直しています"),
+            "{:?}",
+            d.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_rebuild_shows_the_morning_answer_with_its_time() {
+        let client = fake_hubspot(hs(false)).await;
+        let runs = AiRuns::default();
+        let net = site();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        let ctx = DraftCtx::for_test(Some(client), None);
+        build_sheet_out(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &runs,
+            &net,
+            Budgets {
+                part: Duration::from_secs(5),
+                ai_min: Duration::from_millis(10),
+                ahead: true,
+                ..BUDGETS
+            },
+        )
+        .await
+        .expect("下書き");
+        runs.age(Duration::from_secs(3 * 3600));
+        // 「作り直す」を押したが、AI が答えられない (枠切れ)
+        let mut ctx = ctx;
+        ctx.fresh = true;
+        let fail = FailAi(Arc::new(Mutex::new(0)));
+        let d = &build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&fail),
+            &runs,
+            &net,
+            Budgets {
+                part: Duration::from_secs(5),
+                ai_min: Duration::from_millis(10),
+                ..BUDGETS
+            },
+        )
+        .await
+        .expect("下書き")[0];
+        assert_eq!(*fail.0.lock().unwrap(), 1);
+        let body = d.body_text.as_deref().unwrap_or_default();
+        assert!(body.contains("■ 質問の案\n1. 募集人数を確かめる"), "{body}");
+        assert_eq!(
+            field(d, "AI の答えを作った時刻"),
+            Some("AI の答え: 12/15 10:00 の材料で作成（開く前に作っておいたもの）。作り直しに失敗しました")
+        );
+        assert!(
+            d.warnings
+                .iter()
+                .any(|w| w == "作り直しに失敗したため、前に作った答え（12/15 10:00）を出しています"),
+            "{:?}",
+            d.warnings
+        );
+    }
+
+    #[test]
+    fn a_line_with_two_speakers_is_unknown() {
+        let call = SourceText {
+            label: SRC_CALL.into(),
+            text: "営業: ご予算はおいくらですか 先方: 月30万円までなら出せます\n\
+                   先方: 寮はありますか\n営業：はい 先方：助かります"
+                .into(),
+            url: None,
+            at: None,
+        };
+        assert_eq!(
+            said_by(&call, "月30万円までなら出せます"),
+            "アポの電話・話した人は不明"
+        );
+        assert_eq!(
+            said_by(&call, "ご予算はおいくらですか"),
+            "アポの電話・話した人は不明"
+        );
+        assert_eq!(said_by(&call, "寮はありますか"), "アポの電話・先方の発言");
+        assert_eq!(said_by(&call, "助かります"), "アポの電話・話した人は不明");
+    }
+
+    #[test]
+    fn quotes_say_who_said_them() {
+        let call = SourceText {
+            label: SRC_CALL.into(),
+            text: "営業: 募集人数は何名ですか\n先方: 3 名ほど考えています\n営業: 承知しました\n\
+                   先方: 承知しました\n話の途中で切れた行です"
+                .into(),
+            url: None,
+            at: None,
+        };
+        assert_eq!(
+            said_by(&call, "募集人数は何名ですか"),
+            "アポの電話・当社の発言"
+        );
+        assert_eq!(
+            said_by(&call, "3 名ほど考えています"),
+            "アポの電話・先方の発言"
+        );
+        assert_eq!(
+            said_by(&call, "先方: 3 名ほど考えています"),
+            "アポの電話・先方の発言"
+        );
+        // 続いたやり取り (問いと返事)
+        assert_eq!(
+            said_by(&call, "募集人数は何名ですか」「3 名ほど考えています"),
+            "アポの電話・先方と当社の発言"
+        );
+        // 両方が同じことを言った・行の頭に話した人が無いときは、推測しない
+        assert_eq!(said_by(&call, "承知しました"), "アポの電話・話した人は不明");
+        assert_eq!(
+            said_by(&call, "話の途中で切れた行です"),
+            "アポの電話・話した人は不明"
+        );
+        let site = SourceText {
+            label: SRC_SITE.into(),
+            text: "当社は架空市の運送会社です。".into(),
+            url: None,
+            at: None,
+        };
+        assert_eq!(said_by(&site, "当社は架空市の運送会社です"), "会社のサイト");
+    }
+
+    #[tokio::test]
+    async fn questions_resting_only_on_our_words_are_kept_and_marked() {
+        let client = fake_hubspot(hs(false)).await;
+        let ctx = DraftCtx::for_test(Some(client), None);
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        let d = &build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &AiRuns::default(),
+            &site(),
+            BUDGETS,
+        )
+        .await
+        .expect("下書き")[0];
+        let body = d.body_text.as_deref().unwrap_or_default();
+        assert!(
+            body.contains(
+                "1. 募集人数を確かめる（アポの電話・当社の発言: 「営業: 募集人数は何名ですか」）"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains("・架空市の運送会社（会社のサイト: 「当社は架空市の運送会社です」）"),
+            "{body}"
+        );
+        assert!(
+            d.warnings
+                .iter()
+                .any(|w| w.contains("1 件は、根拠が当社の発言だけです")),
+            "{:?}",
+            d.warnings
+        );
+        assert!(d
+            .sources
+            .iter()
+            .any(|s| s.label == "アポの電話・当社の発言（募集人数を確かめる）"));
+    }
+
+    #[tokio::test]
     async fn one_deal_waits_for_its_running_answer_even_if_the_prompt_changed() {
         // 開くたびに文が変わるサイトでも、同じ取引では MiniMax を重ねて呼ばない (確かめの反例)
         let runs = AiRuns::default();
         let ai = FakeAi::new(ANSWER, Duration::from_millis(300));
-        let a = runs.answer("依頼 1", &ai, "7001", false);
-        let b = runs.answer("依頼 2", &ai, "7001", false);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-15T10:00:00+09:00").unwrap();
+        let a = runs
+            .answer("依頼 1", &ai, "7001", now, AskFor::Open, &full())
+            .answer;
+        let b = runs
+            .answer("依頼 2", &ai, "7001", now, AskFor::Open, &full())
+            .answer;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(ai.asked().len(), 1);
         assert_eq!(a.await.unwrap(), b.await.unwrap());
         // できた答えも 30 分は取引ごとに使う
-        let _ = runs.answer("依頼 3", &ai, "7001", false).await;
-        let _ = runs.answer("依頼 4", &ai, "7001", false).await;
+        let _ = runs
+            .answer("依頼 3", &ai, "7001", now, AskFor::Open, &full())
+            .answer
+            .await;
+        let _ = runs
+            .answer("依頼 4", &ai, "7001", now, AskFor::Open, &full())
+            .answer
+            .await;
         assert_eq!(ai.asked().len(), 1);
         // 「作り直す」は聞き直す (走っている途中なら待つ)
-        let c = runs.answer("依頼 5", &ai, "7001", true);
-        let d = runs.answer("依頼 6", &ai, "7001", true);
+        let c = runs
+            .answer("依頼 5", &ai, "7001", now, AskFor::Fresh, &full())
+            .answer;
+        let d = runs
+            .answer("依頼 6", &ai, "7001", now, AskFor::Fresh, &full())
+            .answer;
         let _ = (c.await, d.await);
         assert_eq!(ai.asked().len(), 2);
         // 別の取引は、同じ依頼文の答えだけを使う
-        let _ = runs.answer("依頼 5", &ai, "7002", false).await;
+        let _ = runs
+            .answer("依頼 5", &ai, "7002", now, AskFor::Open, &full())
+            .answer
+            .await;
         assert_eq!(ai.asked().len(), 2);
-        let _ = runs.answer("依頼 7", &ai, "7003", false).await;
+        let _ = runs
+            .answer("依頼 7", &ai, "7003", now, AskFor::Open, &full())
+            .answer
+            .await;
         assert_eq!(ai.asked().len(), 3);
     }
 
@@ -4764,6 +6194,7 @@ mod tests {
             site: Duration::from_millis(300),
             part: Duration::from_secs(2),
             ai_min: Duration::from_millis(10),
+            ahead: false,
         };
         // AI が遅い
         let net = site();
