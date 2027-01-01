@@ -288,7 +288,11 @@ fn 定期mtgは済みにしてステージを動かさなくても次の31日で
     let t = run.one("J22", &[r.clone()]);
     assert!(t.junction_label.ends_with("（結果を入れる）"));
     assert!(t.can_mark_done);
-    assert_eq!(&t.started_at[..10], "2026-12-03", "期限は元の行のまま");
+    assert_eq!(
+        (t.due_on.as_str(), t.overdue_days),
+        ("2026-12-15", 1),
+        "期限は MTG の翌営業日"
+    );
     let done = [(t.key.as_str(), "2026-12-16")];
     assert!(rows_done(&run, "J22", "2027-01-13", &r, &done).is_empty());
     let next = rows_done(&run, "J22", "2027-01-14", &r, &done);
@@ -302,6 +306,35 @@ fn 定期mtgは済みにしてステージを動かさなくても次の31日で
     let again = rows_done(&run, "J22", "2027-01-18", &r, &done);
     assert_eq!(again.len(), 1);
     assert!(again[0].key.ends_with(":held:2027-01-15"));
+}
+
+/// 動かし始めた後に開いた定期 MTG の結果は、ステージに入ったのが前でも「前から残っているもの」に畳まない
+#[test]
+fn 動かし始めた後の定期mtgの結果は畳まない() {
+    let mut run = Run::new();
+    run.go_live = Some(d("2027-01-04"));
+    let row = |held: &str, day: &str| {
+        let r = running(&run, "J22", held);
+        let mut got = rows_done(&run, "J22", day, &r, &[]);
+        got.retain(|t| t.key.contains(":held:"));
+        assert_eq!(got.len(), 1, "{held}");
+        got.remove(0)
+    };
+    // (MTG の日, 見る日, 期限, 過ぎた営業日, 畳むか)
+    for (held, day, due, late, carried) in [
+        ("2027-01-14", "2027-01-15", "2027-01-15", 0, false),
+        // 金曜の MTG は月曜まで
+        ("2027-01-15", "2027-01-19", "2027-01-18", 1, false),
+        // 休みの前の日の MTG は、休み明け (動かし始める日) が期限
+        ("2026-12-28", "2027-01-05", "2027-01-04", 1, false),
+        // 期限が動かし始める日より前の分だけは畳む
+        ("2026-12-24", "2027-01-05", "2026-12-25", 0, true),
+    ] {
+        let t = row(held, day);
+        assert_eq!((t.due_on.as_str(), t.overdue_days), (due, late), "{held}");
+        let folded = super::super::worker::is_carried(&t, run.go_live);
+        assert_eq!(folded, carried, "{held}");
+    }
 }
 
 /// D256: 初回 MTG の結果を済みにしても、ステージが前のままなら 5 営業日で出し直す

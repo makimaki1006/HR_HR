@@ -1117,6 +1117,14 @@ fn due_of(
     visible: NaiveDate,
     ctx: &DetectCtx,
 ) -> NaiveDate {
+    // 定期 MTG の「結果を入れる」行は、その MTG の翌営業日。ステージを動かさない取引で、最初の回の期限のままに
+    // なり、「前から残っているもの」に畳まれないように
+    if let Some(d) = r
+        .filter(|_| from_last_mtg(rule))
+        .and_then(|r| day_of(r, MTG_HELD))
+    {
+        return ctx.cal.on_or_after(d + Duration::days(1));
+    }
     if let Some(d) = rule
         .rule
         .due
