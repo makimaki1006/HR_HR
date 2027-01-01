@@ -168,6 +168,10 @@ pub(super) fn pipelines() -> Pipelines {
                 &[
                     ("1388087372", "再アプローチの必要なし"),
                     ("1387986832", "担当者到達 提案未実施"),
+                    ("1388087375", "担当者到達 提案済"),
+                    ("1388087376", "担当者価値合意"),
+                    ("1388087377", "決裁者到達"),
+                    ("1388087378", "決裁者の価値合意"),
                 ],
             ),
             pipe(
@@ -418,7 +422,7 @@ fn 既定の表の済みと範囲() {
 }
 
 #[test]
-fn 既定の決まりの表は形の検査を通り78行ある() {
+fn 既定の決まりの表は形の検査を通り79行ある() {
     let cfg = FlowConfig::default_rules();
     cfg.validate().unwrap();
     let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
@@ -426,13 +430,13 @@ fn 既定の決まりの表は形の検査を通り78行ある() {
         ids,
         [
             "J01", "J01c", "J01b", "J03", "J03c", "J04", "J04c", "J04f", "J04g", "J04d", "J04e",
-            "J04h", "J04j", "J04i", "J05b", "J05c", "J06", "J06b", "J06c", "J06d", "J07", "J07b",
-            "J07c", "J07d", "J08", "J08b", "J08c", "J08e", "J08f", "J08d", "J09", "J09b", "J09c",
-            "J10", "J10c", "J13", "J13c", "J11", "J11b", "J14b", "J14c", "J15", "J15b", "J15c",
-            "J15d", "J15e", "J16", "J16b", "J16c", "J16d", "J16e", "J16f", "J17", "J17b", "J18",
-            "J19", "J19b", "J19d", "J19e", "J19f", "J19c", "J20b", "J20", "J20d", "J20e", "J20f",
-            "J21", "J21b", "J22", "J22b", "J22c", "J22d", "J23", "J24", "J24b", "J24c", "J24d",
-            "J25"
+            "J04h", "J04j", "J04k", "J04i", "J05b", "J05c", "J06", "J06b", "J06c", "J06d", "J07",
+            "J07b", "J07c", "J07d", "J08", "J08b", "J08c", "J08e", "J08f", "J08d", "J09", "J09b",
+            "J09c", "J10", "J10c", "J13", "J13c", "J11", "J11b", "J14b", "J14c", "J15", "J15b",
+            "J15c", "J15d", "J15e", "J16", "J16b", "J16c", "J16d", "J16e", "J16f", "J17", "J17b",
+            "J18", "J19", "J19b", "J19d", "J19e", "J19f", "J19c", "J20b", "J20", "J20d", "J20e",
+            "J20f", "J21", "J21b", "J22", "J22b", "J22c", "J22d", "J23", "J24", "J24b", "J24c",
+            "J24d", "J25"
         ]
     );
     // 役割は空 (誰が SV かを推測で埋めない)、fallback も空 (社員のアドレスを公開リポジトリに書かない)
@@ -463,7 +467,7 @@ fn 前に保存された表に架電禁止のステージが無ければ既定�
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 84);
+    assert_eq!(rules.len(), 85);
     assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
@@ -481,7 +485,7 @@ fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに�
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 82);
+    assert_eq!(rules.len(), 83);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
     // 番号 (J16) は出さず、やることの名前で書く
@@ -4872,6 +4876,75 @@ fn j06d_差戻は90日を過ぎても残る() {
     }
 }
 
+/// D265: 失注の 90 日目以降に電話し、次の日付が無い取引を担当に出す。それより前の電話は J11・J11b に出るので数えない
+#[test]
+fn j04k_失注の後に電話して次の日付が無い取引は_失注の一覧と入れ替わりに出る() {
+    let run = Run::new();
+    // 失注に入った日は 9/10。90 日目は 12/9
+    let lost = |stage: (&str, &str), props: &[(&str, &str)]| {
+        let mut all = vec![("hubspot_owner_id", "102")];
+        all.extend(props);
+        let r = staged("60", stage.0, stage.1, "2026-09-10T01:00:00Z", &all);
+        winback(r, "show")
+    };
+    let a = ("62583420", "155012224");
+    let shown = |now: &str, r: &FlowRecord| -> Vec<&str> {
+        (["J11", "J11b", "J04k"].into_iter())
+            .filter(|id| !run.at(id, now, std::slice::from_ref(r)).tasks.is_empty())
+            .collect()
+    };
+    let now = "2026-12-16T10:00:00+09:00";
+    for (props, want) in [
+        (vec![], "J11"),
+        (vec![("risuto_kadennbi", "2026-12-08")], "J11"),
+        (vec![("risuto_kadennbi", "2026-12-09")], "J04k"),
+        (vec![("bpo_20", "2026-12-16")], "J04k"),
+        // 新しい方の電話で見る
+        (
+            vec![("bpo_20", "2026-09-20"), ("risuto_kadennbi", "2026-12-14")],
+            "J04k",
+        ),
+    ] {
+        assert_eq!(shown(now, &lost(a, &props)), [want], "{props:?}");
+    }
+    // 次の日付がどれか 1 つでも入っていれば出さない (過ぎた日付は数えない。数は調べて別に決める)
+    for next in ["risuto_saikadennbi", "bpo_13", "date_of_next_action"] {
+        for day in ["2027-01-20", "2026-12-15"] {
+            let r = lost(a, &[("risuto_kadennbi", "2026-12-14"), (next, day)]);
+            assert!(shown(now, &r).is_empty(), "{next} {day}");
+        }
+    }
+    let called = [("risuto_kadennbi", "2026-12-14")];
+    // ターゲット外・再アプローチの必要なしは外す。新　商談実施済リードも見る
+    for (stage, n) in [
+        (("62583420", "155012220"), 0),
+        (("913508269", "1388087372"), 0),
+        (("913508269", "1388087377"), 1),
+    ] {
+        assert_eq!(shown(now, &lost(stage, &called)).len(), n, "{stage:?}");
+    }
+    // 架電禁止・契約が続いている会社は J11 と同じに外す
+    for v in ["blocked", "contracted", "newer", "pending"] {
+        let r = winback(lost(a, &called), v);
+        assert!(shown(now, &r).is_empty(), "{v}");
+    }
+    // 電話した日から、翌営業日の期限で担当ごとに件数で。年末の休みをまたいでも期限は営業日
+    let t = run.one("J04k", &[lost(a, &called)]);
+    assert_eq!(t.assignee_email.as_deref(), Some("fs2@example.com"));
+    assert_eq!((t.count, t.due_on.as_str()), (Some(1), "2026-12-15"));
+    assert!(!t.can_mark_done);
+    let r = lost(a, &[("risuto_kadennbi", "2026-12-28")]);
+    let out = run.at("J04k", "2027-01-04T10:00:00+09:00", &[r]);
+    let due = run.cal.add(d("2026-12-28"), 1).to_string();
+    assert_eq!(out.tasks[0].due_on, due);
+    // 何年たっても、次の日付が入るまで残る
+    let years = "2029-06-14T10:00:00+09:00";
+    assert_eq!(shown(years, &lost(a, &called)), ["J04k"]);
+    // 担当が空なら、担当の付け直し
+    let t = run.one("J04k", &[lost(a, &[called[0], ("hubspot_owner_id", "")])]);
+    assert_eq!(t.assignee_email.as_deref(), Some("head@example.com"));
+}
+
 /// D230: アポ前のかけ直すステージで再架電日が空の取引を、担当ごとに数える。「要らない」先のステージは入れない
 #[test]
 fn j04e_次の日付が空の取引のステージと条件() {
@@ -5014,20 +5087,28 @@ fn 短い契約の初回の次の定期mtgに継続の情報を聞くことを�
     assert!(!asks("2027-02-09", "2027-01-14"), "2 回目の定期 MTG");
     assert!(!asks("2027-05-09", "2026-12-14"), "長い契約は満了 90 日前");
     assert!(!asks("", "2026-12-14"));
-    // 予定日の分からない取引 (J22) も同じ。初回 11/12 の次は 12/13、その次は 1/15
-    let regular = |held: &str| {
+    // 予定日の分からない取引 (J22) は準備の行が出ないので、契約の長さによらず準備の文を書く (D266)
+    let regular = |end: &str, held: &str| {
         let props = [
             ("contract_start_date", "2026-11-10"),
-            ("contract_expiration_date", "2027-02-09"),
+            ("contract_expiration_date", end),
             ("consultant", "201"),
         ];
         let r = staged("92", NOU, "52016155", "2026-11-13T01:00:00Z", &props);
         let r = with_mtg(&run, "J22", r, held);
         let out = run.at("J22", "2027-01-20T10:00:00+09:00", &[r]);
-        out.tasks[0].action.contains("継続の情報")
+        out.tasks[0].action.clone()
     };
-    assert!(regular("2026-11-12"));
-    assert!(!regular("2026-12-15"));
+    for (end, held) in [
+        ("2027-02-09", "2026-11-12"),
+        ("2027-02-09", "2026-12-10"),
+        ("2027-11-09", "2026-12-10"),
+    ] {
+        let action = regular(end, held);
+        for want in ["報告書を直し", "成果", "採用の結果", "継続の情報"] {
+            assert!(action.contains(want), "{end} {held}: {action}");
+        }
+    }
 }
 
 /// D239: 範囲より前の件数は判定を通さないので、直に置かれたステージの分を数えない

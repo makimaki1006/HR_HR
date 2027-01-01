@@ -465,6 +465,7 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         | Condition::ContractNotCancelled { .. }
         | Condition::NoNextContract { .. }
         | Condition::Renewal { .. }
+        | Condition::DaysAfterStage { .. }
         | Condition::NoNewerCompanyDeal
         | Condition::NoBookingDeal
         | Condition::WinbackClear
@@ -509,8 +510,15 @@ pub(crate) fn fails_before_winback(
             .prop(property)
             .and_then(parse_hubspot_time)
             .is_some_and(|d| d.date_naive() >= today),
+        Condition::DaysAfterStage { days } => !days_after_stage(r, start, *days),
         _ => false,
     })
+}
+
+/// 始まりの日が、今のステージに入った日の `days` 日後以降か
+fn days_after_stage(r: &FlowRecord, start: DateTime<FixedOffset>, days: u32) -> bool {
+    current_stage_entered(r)
+        .is_some_and(|e| start.date_naive() >= e.date_naive() + Duration::days(i64::from(days)))
 }
 
 /// 始まりが決まってから見る条件
@@ -557,6 +565,7 @@ fn time_conditions_hold(
                     (false, Some(d)) => d <= start,
                 })
         }
+        Condition::DaysAfterStage { days } => days_after_stage(r, start, *days),
         Condition::NoNewerCompanyDeal => {
             many_company_deals(r) || r.newer_company_deal != Some(true)
         }

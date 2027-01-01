@@ -118,6 +118,7 @@ const NO_DRAFT: &[(&str, &str)] = &[
     ),
     ("J04e", "日を入れるのは架電の画面。足す材料は無い"),
     ("J04d", "日を入れるのは架電の画面。足す材料は無い"),
+    ("J04k", "日を入れるのは架電の画面。足す材料は無い"),
     ("J24d", "件数の行を開くと取引が並ぶ。足す材料は無い"),
     ("J19f", "担当に聞く行。初回 MTG の下書きは担当の行に付く"),
     (
@@ -244,6 +245,8 @@ struct World {
     unknown: Vec<String>,
     /// 読むように頼まれた、一覧に無い項目 (本物は黙って落とすので、打ち間違えても値が空になるだけ)
     unlisted: BTreeSet<String>,
+    /// 退職した人の担当者 ID (無効になり、archived=true の一覧にだけ出る)
+    retired: BTreeSet<String>,
     /// 債権管理の検索だけ失敗させる
     receivables_down: bool,
 }
@@ -564,8 +567,12 @@ impl World {
                 let archived = query.contains("archived=true");
                 let rows: Vec<Value> = OWNERS
                     .iter()
-                    .filter(|_| !archived)
-                    .map(owner_json)
+                    .filter(|o| self.retired.contains(o.0) == archived)
+                    .map(|o| {
+                        let mut v = owner_json(o);
+                        v["archived"] = json!(archived);
+                        v
+                    })
                     .collect();
                 json!({ "results": rows })
             }
@@ -659,6 +666,7 @@ const OWNERS: &[(&str, &str, &str)] = &[
     ("101", "fs1", "新規営業"),
     ("102", "fs2", "新規営業"),
     ("201", "cs1", "コンサル"),
+    ("202", "cs2", "コンサル"),
     ("301", "bpo1", "BPO_リクロジ"),
     // 取り込んだリストを配る前に持つ人
     ("901", "holder", "管理"),
@@ -2180,7 +2188,19 @@ async fn lost(c: &mut Chain) {
         "2027-07-27T09:00",
         &[("risuto_kadennbi", "2027-07-27")],
     );
-    c.step("架電した", "2027-07-27T10:00", &[]).await;
+    // 次の日付が無いので、担当の「次にかける日を入れる」に出る (D265)
+    c.step(
+        "架電したが、次の日付が無い",
+        "2027-07-27T10:00",
+        &[("J04k", "fs1", "2027-07-28")],
+    )
+    .await;
+    c.set(
+        FS_DEAL,
+        "2027-07-27T11:00",
+        &[("risuto_saikadennbi", "2027-12-01")],
+    );
+    c.step("次の日付を入れた", "2027-07-28T10:00", &[]).await;
     // 失注に入って 90 日目以降に架電した取引は J11 で済んでいるので、181 日を過ぎても J11b に数えない
     c.step(
         "失注から 181 日、90 日目以降に架電した",
@@ -2207,7 +2227,86 @@ async fn lost(c: &mut Chain) {
         "2027-10-26T09:00",
         &[("risuto_kadennbi", "2027-10-26")],
     );
-    c.step("また架電した", "2027-10-26T10:00", &[]).await;
+    // 担当が空なので、担当の付け直しに入る (D265)
+    c.step(
+        "また架電したが、担当も次の日付も無い",
+        "2027-10-26T10:00",
+        &[("J04", "head", "2027-10-27")],
+    )
+    .await;
+}
+
+/// 分かれ道: 工程の途中で担当が退職した。代わりの人に「担当の付け直し」が出て、付け直すと新しい担当の行になる (D193)。
+/// 営業 (商談の日がある行は 1 件ずつ。D257)・架電の件数の行 (1 行にまとめる。D248)・CS の 3 つ
+async fn owner_left(c: &mut Chain) {
+    let t = "2027-04-15T10:00";
+    let fs = [("hubspot_owner_id", "101"), MEETING[0], MEETING[1]];
+    c.deal(FS_DEAL, t, SHO, "52035886", &fs);
+    c.deal(BPO_DEAL, t, "default", "qualifiedtobuy", &fs[..1]);
+    c.deal(
+        NOU_DEAL,
+        t,
+        NOU,
+        "52016153",
+        &[
+            ("consultant", "201"),
+            ("hubspot_owner_id", "102"),
+            ("contract_start_date", "2027-04-16"),
+        ],
+    );
+    c.step(
+        "3 人がそれぞれ持っている",
+        "2027-04-16T10:00",
+        &[
+            ("J06c", "fs1", "2027-04-15"),
+            ("J04e", "fs1", "2027-04-16"),
+            ("J18", "fs2", "2027-04-16"),
+            ("J19e", "cs1", "2027-04-16"),
+        ],
+    )
+    .await;
+    c.done("J18");
+    c.with(|w| w.retired.extend(["101".into(), "201".into()]));
+    c.step(
+        "営業と CS の担当が退職した",
+        "2027-04-19T10:00",
+        &[
+            ("J06c", "head", "2027-04-15"),
+            ("J04", "head", "2027-04-16"),
+            ("J19e", "manager", "2027-04-16"),
+        ],
+    )
+    .await;
+    // 代わりの人は付け直すだけ。「済み」にして消せない
+    for t in &c.flow.snapshot().tasks {
+        if ["J06c", "J04", "J19e"].contains(&t.junction.as_str())
+            && (t.can_mark_done || !t.junction_label.contains("付け直し"))
+        {
+            c.errors.push(format!("付け直しの行でない: {}", t.key));
+        }
+    }
+    let t = "2027-04-19T11:00";
+    c.set(FS_DEAL, t, &[("hubspot_owner_id", "102")]);
+    c.set(BPO_DEAL, t, &[("hubspot_owner_id", "102")]);
+    c.set(NOU_DEAL, t, &[("consultant", "202")]);
+    c.step(
+        "付け直した",
+        "2027-04-20T10:00",
+        &[
+            ("J06c", "fs2", "2027-04-15"),
+            ("J04e", "fs2", "2027-04-16"),
+            ("J19", "cs2", "2027-04-20"),
+        ],
+    )
+    .await;
+    // 新しい担当が済みにすると消える
+    c.done("J06c");
+    c.step(
+        "新しい担当が済みにした",
+        "2027-04-20T11:00",
+        &[("J04e", "fs2", "2027-04-16"), ("J19", "cs2", "2027-04-20")],
+    )
+    .await;
 }
 
 /// 分かれ道: 再架電日が来た (J04c。D195) と、日程確保のまま次回架電日が空 (J04d。D195・D205)
@@ -3824,7 +3923,7 @@ async fn all_stories() {
             })
         };
     }
-    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, aa) = futures::join!(
+    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, aa, ab) = futures::join!(
         Box::pin(main(true)),
         Box::pin(main(false)),
         branch!("未実施", not_held),
@@ -3852,9 +3951,10 @@ async fn all_stories() {
         branch!("古い継続済", old_renewal),
         branch!("再架電日の数えない取引", recall_excluded),
         branch!("止めている先と前からの分", parked),
+        branch!("担当が退職した", owner_left),
     );
     for c in [
-        a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, aa,
+        a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, aa, ab,
     ] {
         c.end(&mut seen, &mut made, &mut errors);
     }

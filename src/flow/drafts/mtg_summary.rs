@@ -299,7 +299,7 @@ fn latest(
 /// 期限の欄 (人が日付を入れる)
 const DUE_BLANK: &str = "（期限：　月　日）";
 
-/// `form` は、MTG の当日の行の MTG の日。その日の議事が無ければ空欄の型で出し、宿題の期限と掲載の予定日の欄を置く
+/// `form` は、MTG の当日の行の MTG の日。その日の議事が無ければ空欄の型で出し、宿題の期限・直す求人 (D267)・掲載の予定日の欄を置く
 fn assemble(
     task: &FlowTask,
     minutes: &Result<Minutes, String>,
@@ -371,9 +371,10 @@ fn assemble(
         }
     }
     if form.is_some() {
+        parts.push("■ 直す求人\n・（求人名：　　　）（直す所：　　　）".into());
         parts.push("■ 掲載の予定日\n・　月　日".into());
         draft.warnings.push(
-            "空欄（期限・掲載の予定日など）を埋めてから送ってください。要らない欄は消してください。"
+            "空欄（期限・直す求人・掲載の予定日など）を埋めてから送ってください。要らない欄は消してください。"
                 .into(),
         );
     }
