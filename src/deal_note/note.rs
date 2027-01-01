@@ -646,8 +646,10 @@ static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z]+").unwr
 
 // 日本の字だけで書かれた中国語の語
 static ZH_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"公司|或是|搭理|没有|以及|而且|如果|可以|之后|流程|情况|制造|其他|并且|因此|你")
-        .unwrap()
+    Regex::new(
+        r"公司|或是|搭理|没有|以及|而且|如果|可以|之后|流程|情况|制造|其他|并且|因此|渠道|你",
+    )
+    .unwrap()
 });
 // 「〜是」。直後が 正・非・認 なら日本語 (是正・是非・是認)
 static ZH_SHI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[不都的就也但而]是").unwrap());

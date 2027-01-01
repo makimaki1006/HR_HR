@@ -734,17 +734,22 @@ async fn ai_text(key: &str, m: &Material, mode: FlowSwitchMode) -> &'static str 
     });
     let _ = tokio::time::timeout(AI_WAIT, work).await;
     match slot.get() {
-        None => "AI のまとめを作っています。しばらくたってから作り直すと出ます",
+        None => AI_MAKING,
         Some(None) => "AI のまとめを作れませんでした",
         Some(Some(t)) if t.is_empty() => "AI の答えが確かめを通らなかったため、出していません",
         Some(Some(_)) => "",
     }
 }
 
+/// AI の答えを作っている途中の文 (共通の口に長く覚えさせない印にも使う)
+const AI_MAKING: &str = "AI のまとめを作っています。しばらくたってから作り直すと出ます";
+
 fn slot_of(key: &str, owner: &str) -> AiSlot {
     let mut g = AI_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-    // 前の回の分は捨てる
-    g.retain(|(k, _), _| k == key);
+    // 前の回の分は捨てる。同じ回のほかのユニットの分は残す (鍵の最後が回の日)
+    let day = |k: &str| k.rsplit(':').next().unwrap_or_default().to_string();
+    let today = day(key);
+    g.retain(|(k, _), _| day(k) == today);
     g.entry((key.to_string(), owner.to_string()))
         .or_default()
         .clone()
@@ -959,6 +964,7 @@ impl Drafter for OneOnOne {
             }];
             for (m, note) in people.iter().zip(ai) {
                 let mut d = sheet(m, won.as_ref(), w);
+                d.pending = note == AI_MAKING;
                 let body = d.body_text.get_or_insert_with(String::new);
                 body.push_str("\n話すとよいこと（AI）\n");
                 if note.is_empty() {
@@ -988,6 +994,16 @@ mod tests {
     use axum::{routing::any, Json, Router};
 
     const KEY: &str = "J05b:cal:第1:2026-12-18";
+
+    #[test]
+    fn answers_for_other_units_of_the_same_day_are_kept() {
+        // ほかのユニットの下書きを開いても、先に作った答えを捨てない (捨てると同じ人をまた聞く)
+        let a = slot_of("J05b:cal:試しA:2026-12-18", "o-a");
+        let _ = a.set(Some(vec!["架空の話題".into()]));
+        let _ = slot_of("J05b:cal:試しB:2026-12-18", "o-b");
+        let again = slot_of("J05b:cal:試しA:2026-12-18", "o-a");
+        assert_eq!(again.get(), Some(&Some(vec!["架空の話題".to_string()])));
+    }
 
     fn task(source: AssigneeSource) -> FlowTask {
         FlowTask {

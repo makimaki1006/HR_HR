@@ -308,6 +308,10 @@ const DEFAULT_PROMPT: &str = "\
 1. 会社の事業を一文でまとめる。
 2. 商談で確かめたいことを質問の形で作る。
 どちらも、資料にそのままある文を引用として付ける。資料にないことは書かない。
+アポの電話の「営業:」は当社（商談をする側）、「先方:」は相手の会社の人の発言です。
+質問は、商談で相手に確かめることにする。当社のサービス・料金・プランのことは質問にしない。
+引用は資料の 1 か所を、一字も変えずに写す（言い換えない。離れた文をつながない）。
+日本語だけで書く。
 
 # 答えの形
 1 行に 1 件。必ず 3 つを | で区切る。見出しや説明は付けない。
@@ -777,6 +781,9 @@ struct Raw {
     bytes: Vec<u8>,
 }
 
+/// 宛先 (ホスト名) を引けなかったときの文。このときだけ、次に登録されている宛先を試す
+const NO_HOST: &str = "宛先を引けませんでした";
+
 /// 1 回だけ取りに行く (転送はたどらない)。宛先の検査と、大きさ・時間の上限を付ける。
 async fn fetch_raw(url: &reqwest::Url, max_bytes: usize) -> Result<Raw, String> {
     check_url(url)?;
@@ -790,10 +797,10 @@ async fn fetch_raw(url: &reqwest::Url, max_bytes: usize) -> Result<Raw, String> 
         .ok_or_else(|| "宛先のポートが読めません".to_string())?;
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
         .await
-        .map_err(|_| "宛先を引けませんでした".to_string())?
+        .map_err(|_| NO_HOST.to_string())?
         .collect();
     if addrs.is_empty() {
-        return Err("宛先を引けませんでした".into());
+        return Err(NO_HOST.into());
     }
     // 1 つでも社内の IP につながるなら読まない
     if !addrs.iter().all(|a| is_public_ip(a.ip())) {
@@ -987,6 +994,23 @@ async fn fetch_page(
         });
     }
     Err("転送が多すぎます".into())
+}
+
+/// 候補の順に読み、宛先を引けなかったときだけ次の候補を試す (会社のドメインは引けないが、
+/// 会社のウェブサイトの欄の `www` 付きなら引ける、など)。
+async fn fetch_first(
+    urls: &[reqwest::Url],
+    blocked: &[String],
+    f: &dyn Fetcher,
+) -> Result<Page, String> {
+    let mut last = NO_HOST.to_string();
+    for url in urls {
+        match fetch_page(url, blocked, f).await {
+            Err(e) if e == NO_HOST => last = e,
+            other => return other,
+        }
+    }
+    Err(last)
 }
 
 /// 会社名の中心 (法人の種類・空白・記号を外し、全角半角をそろえたもの)。
@@ -1523,7 +1547,7 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str, m: &mut Materials) {
             match primary_company(&refs) {
                 Ok(Some(cid)) => {
                     match hs
-                        .batch_read("companies", &[cid], &["name", "domain"])
+                        .batch_read("companies", &[cid], &["name", "domain", "website"])
                         .await
                     {
                         Ok(recs) => {
@@ -1532,6 +1556,7 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str, m: &mut Materials) {
                                     m.company = prop(r, "name");
                                 }
                                 m.sites.extend(prop(r, "domain"));
+                                m.sites.extend(prop(r, "website"));
                             }
                             m.sites.extend(website);
                             m.companies_read = true;
@@ -1778,19 +1803,39 @@ pub struct Verified {
     pub quote: String,
 }
 
+/// 空白を全部抜く (ページの改行の位置と、AI が写した文の改行の位置は合わないことがある)
 fn squeeze(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    s.split_whitespace().collect()
 }
 
-/// 引用が元の文にそのままあるか (空白の連なりだけはそろえて比べる)。
+/// 引用のかたまりの前後の記号
+fn trim_marks(s: &str) -> &str {
+    s.trim_matches(|c: char| matches!(c, '「' | '」' | '『' | '』' | '"' | '“' | '”' | '・'))
+}
+
+/// 引用を 1 つずつに分ける (空白の連なりは 1 つにそろえる)。AI は 1 件に「…」「…」と引用を並べることがある
+pub fn quote_parts(quote: &str) -> Vec<String> {
+    quote
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("」 「", "」「")
+        .split("」「")
+        .map(|p| trim_marks(p).to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// 引用が元の文にそのままあるか (空白は抜いて比べる)。並んだ引用は 1 つずつ確かめ、全部が元の文にあり、
+/// どれか 1 つが短すぎないときだけ通す。
 pub fn quote_in(source: &str, quote: &str) -> bool {
-    let q = squeeze(quote);
-    let q =
-        q.trim_matches(|c: char| matches!(c, '「' | '」' | '『' | '』' | '"' | '“' | '”' | '・'));
-    if q.chars().count() < MIN_QUOTE_CHARS {
-        return false;
-    }
-    squeeze(source).contains(q)
+    let parts = quote_parts(quote);
+    let src = squeeze(source);
+    !parts.is_empty()
+        && parts
+            .iter()
+            .any(|p| squeeze(p).chars().count() >= MIN_QUOTE_CHARS)
+        && parts.iter().all(|p| src.contains(squeeze(p).as_str()))
 }
 
 /// 頭の番号 (`1.` `2)` `3、` など) だけを外す。「1990 年」のような文の数字は残す。
@@ -1926,7 +1971,11 @@ pub fn verify(
             no_number += 1;
             continue;
         }
-        if crate::crm::talk_review::lang::find_foreign(&it.text, &sources[si].text).is_some() {
+        if crate::crm::talk_review::lang::find_foreign(&it.text, &sources[si].text).is_some()
+            || crate::deal_note::note::mixed_words(&it.text, &sources[si].text)
+                .iter()
+                .any(|m| m.sure)
+        {
             foreign += 1;
             continue;
         }
@@ -1934,7 +1983,8 @@ pub fn verify(
             kind: it.kind,
             text: it.text,
             source: si,
-            quote: it.quote,
+            // 前後の「」を外して持つ (本文は「」で囲んで出す)。並んだ引用は「」でつなぐ
+            quote: quote_parts(&it.quote).join("」「"),
         });
     }
     let mut warnings = Vec::new();
@@ -2099,8 +2149,9 @@ fn indeed_sections(
     (fields, warnings, indeed::body(read))
 }
 
-/// 読む会社のサイトを決める (純粋)。読まないときは理由の文。
-fn choose_site(m: &Materials, blocked: &[String]) -> Result<reqwest::Url, String> {
+/// 読む会社のサイトの候補を、登録の順に決める (純粋)。読まないときは理由の文。
+/// 読むのは 1 ページだけで、前の候補の宛先を引けなかったときだけ次を試す
+fn choose_sites(m: &Materials, blocked: &[String]) -> Result<Vec<reqwest::Url>, String> {
     if let Some(note) = &m.site_note {
         return Err(note.clone());
     }
@@ -2109,12 +2160,20 @@ fn choose_site(m: &Materials, blocked: &[String]) -> Result<reqwest::Url, String
         return Err("会社を読めなかったため、会社のサイトは読んでいません".into());
     }
     let (mut bad, mut media) = (false, false);
+    let mut out: Vec<reqwest::Url> = Vec::new();
     for v in &m.sites {
         match site_url_from(v) {
             None => bad = true,
             Some(u) if blocked_host(u.host_str().unwrap_or_default(), blocked) => media = true,
-            Some(u) => return Ok(u),
+            Some(u) => {
+                if !out.iter().any(|o| o.host_str() == u.host_str()) {
+                    out.push(u);
+                }
+            }
         }
+    }
+    if !out.is_empty() {
+        return Ok(out);
     }
     Err(if media {
         "会社のサイトが登録されていません（ホームページの欄が求人媒体・SNS・地図などのため読みません）"
@@ -2146,7 +2205,7 @@ impl Ai for MiniMaxAi {
 }
 
 /// AI に裏で答えさせる時間の上限 (部品の 40 秒とは別。過ぎたら捨てる)
-const AI_BG_LIMIT: Duration = Duration::from_secs(180);
+const AI_BG_LIMIT: Duration = Duration::from_secs(420);
 /// 答えを覚えておく時間 (下書きの控えと同じ 30 分)
 const AI_KEEP: Duration = Duration::from_secs(30 * 60);
 /// 覚えておく答えの件数
@@ -2337,6 +2396,8 @@ async fn build_sheet(
     let mut texts: Vec<SourceText> = Vec::new();
     let ai_note: Option<String>;
     let site_field: String;
+    // AI の答えを裏で待っている (共通の口に長く覚えさせない)
+    let mut ai_pending = false;
     if mode == FlowSwitchMode::Off {
         ai_note = Some(
             "AI は止めています。材料（会社名・商談予定・アポの電話・今の求人）だけを出しています"
@@ -2362,10 +2423,10 @@ async fn build_sheet(
                 at: m.call_at(),
             });
         }
-        match choose_site(&m, &blocked) {
-            Ok(url) => {
+        match choose_sites(&m, &blocked) {
+            Ok(urls) => {
                 let budget = left(budgets.site);
-                match tokio::time::timeout(budget, fetch_page(&url, &blocked, fetcher)).await {
+                match tokio::time::timeout(budget, fetch_first(&urls, &blocked, fetcher)).await {
                     Err(_) => {
                         site_field = "間に合いませんでした".into();
                         warnings.push(
@@ -2492,12 +2553,13 @@ async fn build_sheet(
                         );
                     }
                     Err(_) => {
+                        ai_pending = true;
                         ai_note = Some(
-                            "AI の答えが間に合いませんでした。裏で作り続けているので、1〜3 分後に作り直すと出ます"
+                            "AI の答えが間に合いませんでした。裏で作り続けているので、2〜5 分後に作り直すと出ます"
                                 .into(),
                         );
                         warnings.push(
-                            "AI の答えが間に合いませんでした。会社の事業と質問の案は、1〜3 分後に作り直すと出ます（残りは出しています）"
+                            "AI の答えが間に合いませんでした。会社の事業と質問の案は、2〜5 分後に作り直すと出ます（残りは出しています）"
                                 .into(),
                         );
                     }
@@ -2530,6 +2592,7 @@ async fn build_sheet(
         fields,
         sources,
         warnings,
+        pending: ai_pending,
         ..Default::default()
     }])
 }
@@ -3187,6 +3250,92 @@ mod tests {
         assert!(name_on_page("株式会社A", "何でも"));
     }
 
+    #[tokio::test]
+    async fn the_next_site_is_tried_only_when_the_host_is_not_found() {
+        let blocked = host_list(&json!(DEFAULT_BLOCKED_SITES.join("\n")));
+        let urls = |v: &[&str]| -> Vec<reqwest::Url> {
+            v.iter()
+                .map(|u| reqwest::Url::parse(u).expect("URL"))
+                .collect()
+        };
+        let html = || {
+            b"<html><body>\xe6\x9e\xb6\xe7\xa9\xba\xe3\x81\xae\xe4\xbc\x9a\xe7\xa4\xbe\xe3\x81\xae\xe3\x83\x9a\xe3\x83\xbc\xe3\x82\xb8</body></html>".to_vec()
+        };
+        // 会社のドメインは引けないが、ウェブサイトの欄の www 付きなら読める
+        let net = FakeNet::new(vec![
+            ("https://example.co.jp/robots.txt", 0, None, None, vec![]),
+            (
+                "https://www.example.co.jp/robots.txt",
+                404,
+                None,
+                None,
+                vec![],
+            ),
+            (
+                "https://www.example.co.jp/",
+                200,
+                Some("text/html; charset=utf-8"),
+                None,
+                html(),
+            ),
+        ]);
+        let page = fetch_first(
+            &urls(&["https://example.co.jp/", "https://www.example.co.jp/"]),
+            &blocked,
+            &net,
+        )
+        .await
+        .expect("読める");
+        assert_eq!(page.url, "https://www.example.co.jp/");
+        // ほかの失敗 (HTTP 500 など) では次を試さない (別の会社のサイトを読まないため)
+        let net = FakeNet::new(vec![
+            ("https://example.co.jp/robots.txt", 404, None, None, vec![]),
+            ("https://example.co.jp/", 500, None, None, vec![]),
+            (
+                "https://www.example.co.jp/robots.txt",
+                404,
+                None,
+                None,
+                vec![],
+            ),
+            (
+                "https://www.example.co.jp/",
+                200,
+                Some("text/html; charset=utf-8"),
+                None,
+                html(),
+            ),
+        ]);
+        let got = fetch_first(
+            &urls(&["https://example.co.jp/", "https://www.example.co.jp/"]),
+            &blocked,
+            &net,
+        )
+        .await;
+        assert_eq!(got.err().as_deref(), Some("HTTP 500 が返りました"));
+        assert!(!net
+            .hits
+            .lock()
+            .expect("ロック")
+            .iter()
+            .any(|h| h.contains("www.")));
+        // どれも引けなければ、その理由
+        let net = FakeNet::new(vec![(
+            "https://example.co.jp/robots.txt",
+            0,
+            None,
+            None,
+            vec![],
+        )]);
+        assert_eq!(
+            fetch_first(&urls(&["https://example.co.jp/"]), &blocked, &net)
+                .await
+                .err()
+                .as_deref(),
+            Some(NO_HOST)
+        );
+    }
+
     #[test]
     fn choose_site_skips_media_and_ambiguous_companies() {
         let blocked = host_list(&json!(DEFAULT_BLOCKED_SITES.join("\n")));
@@ -3198,35 +3347,52 @@ mod tests {
         };
         // 会社を読み終える前 (取引を読めなかった・時間切れ) は「登録されていません」と言わない
         assert_eq!(
-            choose_site(&Materials::default(), &blocked).expect_err("読まない"),
+            choose_sites(&Materials::default(), &blocked).expect_err("読まない"),
             "会社を読めなかったため、会社のサイトは読んでいません"
         );
         assert_eq!(
-            choose_site(&m(&["example.co.jp"], None), &blocked)
-                .expect("URL")
-                .as_str(),
+            choose_sites(&m(&["example.co.jp"], None), &blocked).expect("URL")[0].as_str(),
             "https://example.co.jp/"
         );
         // 会社のドメインが媒体なら、取引のホームページを使う
         assert_eq!(
-            choose_site(
+            choose_sites(
                 &m(&["jp.indeed.com", "https://example.co.jp/"], None),
                 &blocked
             )
-            .expect("URL")
-            .as_str(),
+            .expect("URL")[0]
+                .as_str(),
             "https://example.co.jp/"
         );
+        // 会社のドメイン・ウェブサイトの欄・取引のホームページを登録の順に残す (同じ宛先は 1 つ)
         assert_eq!(
-            choose_site(&m(&["https://jp.indeed.com/cmp/test"], None), &blocked)
+            choose_sites(
+                &m(
+                    &[
+                        "example.co.jp",
+                        "https://www.example.co.jp/",
+                        "https://example.co.jp/about"
+                    ],
+                    None
+                ),
+                &blocked
+            )
+            .expect("URL")
+            .iter()
+            .map(|u| u.as_str().to_string())
+            .collect::<Vec<_>>(),
+            ["https://example.co.jp/", "https://www.example.co.jp/"]
+        );
+        assert_eq!(
+            choose_sites(&m(&["https://jp.indeed.com/cmp/test"], None), &blocked)
                 .expect_err("読まない"),
             "会社のサイトが登録されていません（ホームページの欄が求人媒体・SNS・地図などのため読みません）"
         );
         assert_eq!(
-            choose_site(&m(&[], None), &blocked).expect_err("無い"),
+            choose_sites(&m(&[], None), &blocked).expect_err("無い"),
             "会社のサイトが登録されていません"
         );
-        assert!(choose_site(
+        assert!(choose_sites(
             &m(
                 &["example.co.jp"],
                 Some("会社が 2 つあるため読んでいません")
@@ -3286,6 +3452,68 @@ mod tests {
             kept.iter().filter(|v| v.kind == ItemKind::Question).count(),
             1
         );
+    }
+
+    #[test]
+    fn quotes_listed_side_by_side_are_checked_one_by_one() {
+        // AI は 1 件に「…」「…」と引用を並べることがある。並べた引用が全部元の文にあれば通し、
+        // 「」が二重にならないように持つ
+        let answer = "\
+質問: 応募は面接につながっていますか | アポの電話 | 「面接にはつながってない感じですか？」「そうですね。」
+質問: 片方だけ元の文にある | アポの電話 | 「面接にはつながってない感じですか？」「作った文です」
+";
+        let srcs = vec![SourceText {
+            label: SRC_CALL.into(),
+            text: "営業: 面接にはつながってない感じですか？\n先方: そうですね。".into(),
+            url: None,
+            at: None,
+        }];
+        let (kept, warnings) = verify(parse_answer(answer), &srcs, 8);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(
+            kept[0].quote,
+            "面接にはつながってない感じですか？」「そうですね。"
+        );
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("引用が元の文に見つからなかったため 1 件")));
+    }
+
+    #[test]
+    fn quote_in_ignores_line_breaks_in_the_page() {
+        // ページは文の途中で改行していることがある。AI が改行を抜いて写した引用も通す
+        let src = "楽しい旅行のお手伝いをさせていただいております他、\n各種支援学校のスクールバス";
+        assert!(quote_in(
+            src,
+            "させていただいております他、各種支援学校のスクールバス"
+        ));
+        // 一字でも違えば通さない
+        assert!(!quote_in(
+            src,
+            "させていただいている他、各種支援学校のスクールバス"
+        ));
+    }
+
+    #[test]
+    fn questions_with_chinese_words_are_dropped() {
+        // 日本の字だけで書いた中国語 (「流程」「渠道」) は、字の検査では見つからないので語で落とす
+        let answer = "\
+質問: 最終決裁の流程はどうですか | アポの電話 | 最終的に決済が社長さんとかになってくるんですかね
+質問: 使っている採用の渠道は何ですか | アポの電話 | 何か使われてるものとかございますか
+質問: 最終決裁の流れはどうですか | アポの電話 | 最終的に決済が社長さんとかになってくるんですかね
+";
+        let srcs = vec![SourceText {
+            label: SRC_CALL.into(),
+            text: "営業: 最終的に決済が社長さんとかになってくるんですかね？\n営業: 何か使われてるものとかございますか。".into(),
+            url: None,
+            at: None,
+        }];
+        let (kept, warnings) = verify(parse_answer(answer), &srcs, 8);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].text, "最終決裁の流れはどうですか");
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("日本語以外が混ざるため 2 件")));
     }
 
     #[test]
@@ -3863,6 +4091,8 @@ mod tests {
                     tokio::time::sleep(d).await;
                 }
                 match self.pages.iter().find(|p| p.0 == url.as_str()) {
+                    // 状態 0 は「宛先を引けない」の代わり
+                    Some((_, 0, ..)) => Err(NO_HOST.to_string()),
                     Some((_, status, ct, loc, body)) => Ok(Raw {
                         status: *status,
                         content_type: ct.map(String::from),
@@ -4356,7 +4586,9 @@ mod tests {
             .body_text
             .as_deref()
             .unwrap_or_default()
-            .contains("1〜3 分後に作り直すと出ます"));
+            .contains("2〜5 分後に作り直すと出ます"));
+        // 答えを待っている下書きは、共通の口に長く覚えさせない
+        assert!(first.pending);
         // 部品が返った後も AI は答え続ける。作り直すと、その答えを使う (2 度は聞かない)
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         let again = &build_sheet(
@@ -4372,6 +4604,7 @@ mod tests {
         .expect("下書き")[0];
         let body = again.body_text.as_deref().unwrap_or_default();
         assert!(body.contains("■ 質問の案\n1. 募集人数を確かめる"), "{body}");
+        assert!(!again.pending);
         assert_eq!(ai.asked().len(), 1);
     }
 }
