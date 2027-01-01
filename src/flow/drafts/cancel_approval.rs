@@ -64,6 +64,9 @@ fn assemble(task: &FlowTask, record: Option<&FlowRecordValue>, unread: bool) -> 
             row("理由", a.reason),
         ],
     };
+    if record.is_some_and(|r| r.sub_id == crate::flow::cancel::FROM_REQUEST) {
+        warnings.push("案件の「キャンセルの相談」で入った承認です。ここで入れ直さなくて大丈夫です。直すときは、納品管理の案件の記録で直します。".into());
+    }
     FlowDraft {
         id: "approval".into(),
         kind: FlowDraftKind::Fields,

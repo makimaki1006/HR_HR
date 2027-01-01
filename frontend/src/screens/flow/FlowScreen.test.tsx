@@ -152,7 +152,7 @@ describe("見本（?mode=fixture）", () => {
     // 見本だと分かる文面を出す（本物のデータと取り違えない）
     expect(screen.getByText(/架空の 10 行で表示しています/)).toBeTruthy();
 
-    // 工程の順（表に無い番号 J26 は最後の「そのほか」）
+    // 工程の順（表に無い番号 J99 は最後の「そのほか」）
     expect(stageLabels()).toEqual(STAGE_ORDER);
 
     // 行数が少ない（仮: 20 行まで）ので、畳んだ工程も全部開く

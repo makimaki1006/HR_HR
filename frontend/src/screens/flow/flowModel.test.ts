@@ -111,15 +111,16 @@ describe("工程の順", () => {
       "応募",
       "運用",
       "継続",
+      "キャンセル",
       "再契約",
       "そのほか",
     ]);
     expect(STAGES[STAGES.length - 1]?.id).toBe("other");
   });
 
-  it("J01〜J25 と J15b はすべて工程が決まる（そのほかに落ちない）", () => {
+  it("J01〜J26 と J15b はすべて工程が決まる（そのほかに落ちない）", () => {
     const numbers = [
-      ...Array.from({ length: 25 }, (_, index) => `J${String(index + 1).padStart(2, "0")}`),
+      ...Array.from({ length: 26 }, (_, index) => `J${String(index + 1).padStart(2, "0")}`),
       "J15b",
     ];
     for (const junction of numbers) {
@@ -146,7 +147,7 @@ describe("工程の順", () => {
   });
 
   it("知らない番号は「そのほか」に出る（落とさない）", () => {
-    for (const junction of ["J26", "J27", "J99", "J0", "J1", "j06", "J06 ", " J06", "", "J15z", "X01"]) {
+    for (const junction of ["J27", "J99", "J0", "J1", "j06", "J06 ", " J06", "", "J15z", "X01"]) {
       expect(stageOf(junction), junction).toBe("other");
     }
   });
@@ -258,10 +259,10 @@ describe("見本（架空の 10 行）", () => {
     ]);
     const total = groups.reduce((sum, group) => sum + group.tasks.length, 0);
     expect(total).toBe(fixture.tasks.length);
-    // 表に無い番号（J26）は最後の「そのほか」に出る
+    // 表に無い番号（J99）は最後の「そのほか」に出る
     const other = groups[groups.length - 1];
     expect(other?.stage).toBe("other");
-    expect(other?.tasks.map((t) => t.junction)).toEqual(["J26"]);
+    expect(other?.tasks.map((t) => t.junction)).toEqual(["J99"]);
   });
 
   it("どの工程でも、期限を過ぎた行が先頭に来る", () => {

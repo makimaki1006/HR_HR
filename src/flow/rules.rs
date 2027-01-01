@@ -677,6 +677,21 @@ pub enum RecordSource {
     RecallCalled,
     /// 再架電日が 30 日より前で、まだかけていない取引 (全部で 1 行)
     RecallOld,
+    /// 契約のキャンセルの相談から作る行 (D286。[`super::cancel`])。始まりは、前の段が済んだ日時。
+    /// CS マネージャーの承認待ち
+    CancelManager,
+    /// 事業部長の承認待ち (返金があるときだけ)
+    CancelHead,
+    /// 解除合意書をまだ送っていない
+    CancelDoc,
+    /// 合意書を送って 5 営業日、返っていない
+    CancelReply,
+    /// 合意書が返ったのに、計上にキャンセルの取引が無い
+    CancelBook,
+    /// キャンセル計上済なのに、返金していない
+    CancelRefund,
+    /// キャンセル計上済なのに、納品管理が続いている
+    CancelClose,
 }
 
 /// [`RecordSource::ApplicantReports`] の始まりの項目
@@ -685,10 +700,18 @@ pub const UNREPORTED_SINCE: &str = "unreported_since";
 /// 「前から残っているもの」に畳むかを、これで決める (D210)
 pub const NEWEST_REPORT_ON: &str = "newest_report_on";
 
+/// 契約のキャンセルの相談から作る行の、始まりの項目
+const CANCEL_STEP_ON: &str = "cancel_step_on";
+
 impl RecordSource {
     /// 再架電日が来た取引を分けた決まりか (D247)
     pub fn is_recall(self) -> bool {
         matches!(self, Self::RecallDue | Self::RecallCalled | Self::RecallOld)
+    }
+
+    /// 契約のキャンセルの相談から作る決まりか (D286)
+    pub fn is_cancel(self) -> bool {
+        self.start_property() == CANCEL_STEP_ON
     }
 
     /// 渡す記録の、始まりの項目の名前 (決まりの表の `start_property`)
@@ -706,6 +729,13 @@ impl RecordSource {
             Self::WaitingReceivables => "receivable_due_on",
             Self::DuplicateCompanies => "counted_on",
             Self::RecallDue | Self::RecallCalled | Self::RecallOld => "risuto_saikadennbi",
+            Self::CancelManager
+            | Self::CancelHead
+            | Self::CancelDoc
+            | Self::CancelReply
+            | Self::CancelBook
+            | Self::CancelRefund
+            | Self::CancelClose => CANCEL_STEP_ON,
         }
     }
 }
@@ -966,6 +996,10 @@ pub struct Rule {
     /// 「前から残っているもの」に畳まずに出し、期限は動かし始める日に直して見せる (D131)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_as_count: Option<String>,
+    /// 契約のキャンセルの相談が入っている間は出さない (D286。見送り・取り消し・契約し直しで戻る)。
+    /// 相談の記録を読めないときは今までどおり出す
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_on_cancel: bool,
     /// この決まりが、ほかの決まり (番号) の見る範囲より前の分を数える (D198。J11b → J11、J24d → J24c)。
     /// 書くと、その決まりの「範囲より前から止まっている」の注意は出さない (同じ取引を 2 か所で知らせない)
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1293,6 +1327,20 @@ impl FlowConfig {
         };
         let found = self.rules.iter().filter(old);
         found.map(|r| r.label.as_str()).collect()
+    }
+
+    /// 保存された表に、後から既定に足した「キャンセルの相談の間は止める」(D286) が無い決まりの見出し
+    pub fn rules_without_cancel_hold(&self) -> Vec<&str> {
+        let default = Self::default_rules();
+        self.rules
+            .iter()
+            .filter(|r| {
+                r.enabled
+                    && !r.hold_on_cancel
+                    && (default.rules.iter()).any(|d| d.id == r.id && d.hold_on_cancel)
+            })
+            .map(|r| r.label.as_str())
+            .collect()
     }
 
     /// 保存された表に、後から既定に足した量の決まり (D245〜D249: 分けて出す・1 日の件数・1 行にまとめる・
@@ -2066,6 +2114,15 @@ impl Rule {
                     e.push(p("calendar の担当は役割で書いてください".into()));
                 }
             }
+        }
+        if self.hold_on_cancel
+            && (self.object != ObjectKind::Deal
+                || self.kind == RuleKind::Calendar
+                || self.aggregate.is_some())
+        {
+            e.push(p(
+                "hold_on_cancel は、取引を 1 件ずつ出す決まりにだけ書けます".into(),
+            ));
         }
         if let Some(source) = self.source {
             let start = source.start_property();

@@ -11,6 +11,7 @@ import { safeHref } from "./draftParts";
 import { formatCount } from "./flowModel";
 import { dealRecordsUrl, parseDealId } from "./dealRecordsUrl";
 import CancelApproval from "./drafts/CancelApproval";
+import { cancelValueText, DecisionForm, RefundedForm, RequestForm } from "./drafts/cancelForms";
 import "./drafts.css";
 
 function errorText(error: ApiError, fallback: string): string {
@@ -26,6 +27,8 @@ function valueText(kind: FlowRecordKind | undefined, value: string): string {
   if (value === "") return "（なし）";
   if (kind?.input === "payment") return value === "paid" ? "確かめた" : "まだ入っていない";
   if (kind?.input === "date_time") return value.replace("T", " ");
+  const cancel = cancelValueText(kind?.input ?? "", value);
+  if (cancel !== null) return cancel;
   if (kind?.input === "approval") {
     try {
       const v = JSON.parse(value) as Record<string, unknown>;
@@ -110,6 +113,16 @@ function KindSection({
   const history = data.history.filter((c) => c.kind === kind.kind);
   // 入金の印は計上の取引だけ。無い案件には欄を出さない
   if (kind.input === "payment" && records.length + history.length === 0) return null;
+  // キャンセルの相談の無い案件に、その先の欄を並べない
+  if (
+    kind.kind.startsWith("cancel_") &&
+    kind.kind !== "cancel_request" &&
+    kind.kind !== "cancel_approval" &&
+    records.length + history.length === 0 &&
+    !data.records.some((r) => r.kind === "cancel_request")
+  ) {
+    return null;
+  }
   const listing = (id: string) => data.listing_names[id] ?? `求人 ${id}`;
   // 取り消した求人も、入れ直せるように残す
   const subs = kind.per_listing
@@ -148,6 +161,12 @@ function KindSection({
                 settle={() => Promise.resolve()}
                 saveRecord={save}
               />
+            ) : kind.input === "cancel_request" ? (
+              <RequestForm key={now?.at ?? ""} records={data.records} busy={busy} save={save} />
+            ) : kind.input === "cancel_decision" ? (
+              <DecisionForm key={now?.at ?? ""} records={data.records} busy={busy} save={save} kind={kind.kind} />
+            ) : kind.input === "cancel_refunded" ? (
+              <RefundedForm key={now?.at ?? ""} records={data.records} busy={busy} save={save} />
             ) : (
               <DateField
                 // 保存した後・読み直した後は、今の値から始める

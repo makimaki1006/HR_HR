@@ -641,8 +641,59 @@ const PAYMENT_ROW: &str = "J16d";
 /// 記録を見てよい・入れてよい範囲
 struct MayRecord {
     deal_name: String,
+    /// 納品管理の取引か (キャンセルの相談は、ここだけに入れる)
+    delivery: bool,
     /// この種類だけ。None なら全部
-    only: Option<&'static str>,
+    only: Option<Vec<&'static str>>,
+}
+
+/// キャンセルの流れの記録を入れてよい役割と、その「やること」の番号 (D286)。相談は案件の担当が入れるので None
+fn cancel_writers(kind: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    Some(match kind {
+        records::CANCEL_OK_MANAGER => (&["マネージャー"], &["J26"]),
+        records::CANCEL_OK_HEAD => (&["事業部長"], &["J26b"]),
+        records::CANCEL_DOC_SENT | records::CANCEL_DOC_RETURNED | records::CANCEL_REFUND_DUE => {
+            (&["業務管理部"], &["J26c", "J26d", "J26e"])
+        }
+        records::CANCEL_REFUNDED => (&["経理"], &["J26f"]),
+        _ => return None,
+    })
+}
+
+/// キャンセルの流れのこの記録を入れてよいか (見てよいかは [`may_record`] が先に確かめる)。
+/// 承認を、相談を入れた担当が自分で入れられないようにする
+async fn may_write_cancel(
+    state: &Arc<AppState>,
+    ctx: &Ctx,
+    v: &Viewer,
+    deal_id: &str,
+    kind: &str,
+) -> bool {
+    let Some((roles, rows)) = cancel_writers(kind) else {
+        return true;
+    };
+    if v.admin {
+        return true;
+    }
+    // 役割が決まるまでの代わりの宛先の人は、その行の担当として入れられる
+    let row = (ctx.flow.snapshot().tasks.iter()).any(|t| {
+        t.object_id == deal_id
+            && rows.contains(&t.junction.as_str())
+            && access::assignee_is(t, &v.email)
+    });
+    if row {
+        return true;
+    }
+    for role in roles {
+        if ctx
+            .flow
+            .has_role_now(state.audit.as_ref(), role, &v.email)
+            .await
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// 「申込書が返った日」を、いつでも入れられる役割 (D189)
@@ -664,7 +715,11 @@ async fn may_record(
         return Err(unreadable(&HubSpotError::NotConfigured));
     };
     let deal = match client
-        .get_object("deals", deal_id, &["hubspot_owner_id", "dealname"])
+        .get_object(
+            "deals",
+            deal_id,
+            &["hubspot_owner_id", "dealname", "pipeline"],
+        )
         .await
     {
         Ok(d) => d,
@@ -701,13 +756,32 @@ async fn may_record(
     if !allowed {
         allowed = access::consultant_of(state, deal_id, &v.email).await;
     }
+    let delivery = (deal.properties.get("pipeline").and_then(Option::as_deref))
+        .is_some_and(crate::flow::cancel::is_delivery);
     let mut only = None;
     if !allowed {
         let audit = state.audit.as_ref();
-        if !ctx.flow.has_role_now(audit, RETURNED_ROLE, &v.email).await {
+        let mut kinds: Vec<&'static str> = vec![];
+        if ctx.flow.has_role_now(audit, RETURNED_ROLE, &v.email).await {
+            kinds.push(records::ORDER_RETURNED);
+        }
+        if delivery {
+            // キャンセルの流れに関わる役割の人は、その流れの記録を見られる (D286)
+            let mut part = !kinds.is_empty();
+            for role in ["マネージャー", "事業部長", "経理"] {
+                part = part || ctx.flow.has_role_now(audit, role, &v.email).await;
+            }
+            if part {
+                kinds.extend(
+                    (records::kinds().iter().map(|k| k.kind))
+                        .filter(|k| records::is_cancel_kind(k)),
+                );
+            }
+        }
+        if kinds.is_empty() {
             return Err(owner_only());
         }
-        only = Some(records::ORDER_RETURNED);
+        only = Some(kinds);
     }
     if !sub_id.is_empty() {
         let linked = client
@@ -728,6 +802,7 @@ async fn may_record(
     let name = deal.properties.get("dealname").cloned().flatten();
     Ok(MayRecord {
         deal_name: name.unwrap_or_default(),
+        delivery,
         only,
     })
 }
@@ -890,10 +965,15 @@ async fn get_records(
         None => Err("audit".into()),
     };
     match body {
-        Ok(b) => ok(match may.only {
-            Some(kind) => b.only(kind),
-            None => b,
-        }),
+        Ok(mut b) => {
+            if !may.delivery {
+                b.kinds.retain(|k| !records::is_cancel_kind(&k.kind));
+            }
+            ok(match may.only {
+                Some(kinds) => b.only(|k| kinds.contains(&k)),
+                None => b,
+            })
+        }
         Err(_) => err(
             StatusCode::SERVICE_UNAVAILABLE,
             "records_unavailable",
@@ -980,10 +1060,28 @@ async fn put_record(
         may_mark_payment(&state, &ctx, &v, std::slice::from_ref(&deal_id)).await
     } else {
         let r = may_record(&state, &ctx, &v, &deal_id, &body.sub_id).await;
-        r.and_then(|m| match m.only {
-            Some(k) if k != kind => Err(owner_only()),
-            _ => Ok(()),
-        })
+        let cancel = records::is_cancel_kind(&kind);
+        match r {
+            Err(r) => Err(r),
+            Ok(m) if m.only.as_ref().is_some_and(|k| !k.contains(&kind.as_str())) => {
+                Err(owner_only())
+            }
+            Ok(m) if cancel && !m.delivery => Err(err(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "キャンセルの相談は、納品管理の案件にだけ入れられます。何も変わっていません",
+            )),
+            // 役割だけで見られる人は、相談そのものは入れられない
+            Ok(m) if kind == records::CANCEL_REQUEST && m.only.is_some() => Err(owner_only()),
+            Ok(_) if cancel && !may_write_cancel(&state, &ctx, &v, &deal_id, &kind).await => {
+                Err(err(
+                    StatusCode::FORBIDDEN,
+                    "role_only",
+                    "この記録は、決まった担当（承認は CS マネージャーか事業部長、合意書は業務管理部、返金は経理）と管理者だけが入れられます。何も変わっていません",
+                ))
+            }
+            Ok(_) => Ok(()),
+        }
     };
     if let Err(r) = allowed {
         return r;
@@ -991,9 +1089,18 @@ async fn put_record(
     let who = records::Who::of(&session, &v.email).await;
     // 前の契約で入れた記録は画面に出していないので、残っていても入れ直せるようにする
     let previous = match records::of_deal(&audit, &deal_id).await {
-        Ok(own) => (own.into_iter())
-            .find(|r| r.kind == kind && r.sub_id == body.sub_id && ctx.flow.is_previous_contract(r))
-            .map(|r| r.at),
+        Ok(own) => {
+            if let Some(m) = crate::flow::cancel::refuse(&own, &kind, body.value.trim()) {
+                return err(StatusCode::CONFLICT, "record_changed", m);
+            }
+            // 相談が直されて効かなくなった承認・日付も、同じ値で入れ直せるようにする (D286)
+            (own.iter())
+                .find(|r| r.kind == kind && r.sub_id == body.sub_id)
+                .filter(|r| {
+                    ctx.flow.is_previous_contract(r) || crate::flow::cancel::is_stale(&own, r)
+                })
+                .map(|r| r.at.clone())
+        }
         Err(_) => return unavailable(),
     };
     let saved = records::save_over(

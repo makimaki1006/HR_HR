@@ -1842,6 +1842,8 @@ fn many_companies(deals_of: &HashMap<String, Vec<String>>) -> BTreeSet<&str> {
 /// 取引 1 件の、同じ会社のほかの取引
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DealCompanies {
+    /// 取引に付いた会社
+    pub companies: Vec<String>,
     /// 同じ会社のほかの取引。確かめられなければ None
     pub deals: Option<std::sync::Arc<Vec<CompanyDeal>>>,
     /// 会社のどれかに取引が多く付いている (別の契約を見分けない。D134)
@@ -1889,11 +1891,14 @@ pub async fn company_deals(
     if !others.is_empty() {
         stats.other_calls += others.len().div_ceil(100) as u32;
         let props = [
+            "dealname",
             "pipeline",
             "dealstage",
             "createdate",
             CONTRACT_START,
             CONTRACT_END,
+            super::rules::CONTRACT_TYPE,
+            CURRENT_STAGE_ENTERED,
         ];
         for r in client.batch_read("deals", &others, &props).await? {
             let get = |k: &str| {
@@ -1908,6 +1913,9 @@ pub async fn company_deals(
                 id: r.id.clone(),
                 pipeline: get("pipeline"),
                 stage: get("dealstage"),
+                title: get("dealname"),
+                contract_type: get(super::rules::CONTRACT_TYPE),
+                stage_entered: parse_hubspot_time(&get(CURRENT_STAGE_ENTERED)),
                 created_ms: parse_hubspot_time(&get("createdate"))
                     .map(|t| t.timestamp_millis())
                     .unwrap_or(0),
@@ -1923,6 +1931,7 @@ pub async fn company_deals(
             let mine = companies.get(id).filter(|c| !c.is_empty());
             if mine.is_some_and(|c| c.iter().any(|c| many.contains(c.as_str()))) {
                 let v = DealCompanies {
+                    companies: mine.cloned().unwrap_or_default(),
                     many: true,
                     ..Default::default()
                 };
@@ -1946,6 +1955,7 @@ pub async fn company_deals(
                 std::sync::Arc::new(got.into_values().collect())
             });
             let v = DealCompanies {
+                companies: mine.cloned().unwrap_or_default(),
                 unverified,
                 partial,
                 deals: list.map(|l| std::sync::Arc::new(l.into_values().collect())),

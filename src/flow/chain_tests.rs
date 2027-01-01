@@ -55,10 +55,9 @@ const NO_ROW: &[(&str, &str)] = &[
         "ステージの移し忘れは取引の項目から分からない。移した後は J06・J07 で見る",
     ),
     ("J12", "申込書を送るのは J10、返事の確かめは J10c で見る"),
-    ("J14", "成約の後の取引はワークフローが作る。無いときは J14b で見る"),
     (
-        "J26",
-        "キャンセルの承認は J15b の行で見る。だれが・いつ・理由は、J15b の下書きから HR_HR に残す (D102)",
+        "J14",
+        "成約の後の取引はワークフローが作る。無いときは J14b で見る",
     ),
     ("J27", "毎朝の数は朝の知らせで送る。取引のやることではない"),
 ];
@@ -2520,6 +2519,73 @@ async fn cancelled(c: &mut Chain) {
     c.step("承認を記録した", "2027-05-13T10:00", &[]).await;
 }
 
+/// 分かれ道: お客様からキャンセルの申し出 (D286)。相談が入ると、初回の案内などの行は出ない
+async fn cancel_asked(c: &mut Chain) {
+    let props = [
+        ("consultant", "201"),
+        ("hubspot_owner_id", "101"),
+        ("contract_start_date", "2027-05-17"),
+        ("contract_expiration_date", "2027-11-16"),
+    ];
+    c.deal(NOU_DEAL, "2027-05-07T10:00", NOU, "52016153", &props);
+    let ask =
+        r#"{"reason":"架空の理由","refund":true,"amount":50000,"asked_on":"2027-05-07","wish":""}"#;
+    c.record_at(NOU_DEAL, "cancel_request", ask, "2027-05-10T09:00")
+        .await;
+    let (boss, head) = (
+        ("J26", "manager", "2027-05-11"),
+        ("J26b", "head", "2027-05-11"),
+    );
+    c.step("キャンセルの相談", "2027-05-10T10:00", &[boss, head])
+        .await;
+    let ok =
+        r#"{"decision":"approve","note":"","asked_on":"2027-05-07","refund":true,"amount":50000}"#;
+    c.record_at(NOU_DEAL, "cancel_ok_manager", ok, "2027-05-11T09:00")
+        .await;
+    c.step("1 人だけ承認した", "2027-05-11T10:00", &[head])
+        .await;
+    c.record_at(NOU_DEAL, "cancel_ok_head", ok, "2027-05-12T09:00")
+        .await;
+    let send = ("J26c", "ops", "2027-05-14");
+    c.step("2 人とも承認した", "2027-05-12T10:00", &[send])
+        .await;
+    let t = "2027-05-13T09:00";
+    c.record_at(NOU_DEAL, "cancel_doc_sent", "2027-05-13", t)
+        .await;
+    c.step("合意書を送った", "2027-05-13T10:00", &[]).await;
+    let ask = ("J26d", "ops", "2027-05-20");
+    c.step("5 営業日たった", "2027-05-20T10:00", &[ask]).await;
+    let t = "2027-05-21T09:00";
+    c.record_at(NOU_DEAL, "cancel_doc_returned", "2027-05-21", t)
+        .await;
+    let book = ("J26e", "ops", "2027-05-24");
+    c.step("合意書が返った", "2027-05-21T10:00", &[book]).await;
+    let t = "2027-05-24T10:00";
+    let props = [
+        ("dealname", "架空商事 キャンセル計上用"),
+        ("hubspot_owner_id", "101"),
+        ("contract_start_date", "2027-05-17"),
+    ];
+    c.deal(KEI_DEAL, t, KEI, "53282375", &props);
+    c.step("計上の取引を作った", t, &[("J15", "ops", "2027-05-25")])
+        .await;
+    let t = "2027-05-25T10:00";
+    c.stage(KEI_DEAL, t, KEI, "53282380");
+    // 承認は相談で入っているので、J15b では聞かない
+    let rows = [
+        ("J26f", "acct", "2027-06-24"),
+        ("J26g", "cs1", "2027-05-26"),
+    ];
+    c.step("キャンセルを計上した", t, &rows).await;
+    c.stage(NOU_DEAL, "2027-05-26T09:00", NOU, "52016158");
+    c.step("納品管理を閉じた", "2027-05-26T10:00", &rows[..1])
+        .await;
+    let paid = r#"{"on":"2027-06-01","how":"refunded"}"#;
+    c.record_at(NOU_DEAL, "cancel_refunded", paid, "2027-06-01T09:00")
+        .await;
+    c.step("返金した", "2027-06-01T10:00", &[]).await;
+}
+
 /// 分かれ道: 初回 MTG の日が決まらず、決めた日も過ぎた
 async fn late_first_mtg(c: &mut Chain) {
     c.deal(
@@ -3968,7 +4034,7 @@ async fn all_stories() {
             })
         };
     }
-    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, aa, ab) = futures::join!(
+    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, aa, ab, ac) = futures::join!(
         Box::pin(main(true)),
         Box::pin(main(false)),
         branch!("未実施", not_held),
@@ -3997,9 +4063,10 @@ async fn all_stories() {
         branch!("再架電日の数えない取引", recall_excluded),
         branch!("止めている先と前からの分", parked),
         branch!("担当が退職した", owner_left),
+        branch!("キャンセルの相談", cancel_asked),
     );
     for c in [
-        a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, aa, ab,
+        a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, aa, ab, ac,
     ] {
         c.end(&mut seen, &mut made, &mut errors);
     }

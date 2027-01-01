@@ -43,9 +43,8 @@ pub struct FlowDealRecords {
 }
 
 impl FlowDealRecords {
-    /// 1 つの種類だけにする (担当ではないが、その記録だけは入れられる人に見せる分)
-    pub fn only(self, kind: &str) -> Self {
-        let keep = |k: &str| k == kind;
+    /// `keep` の種類だけにする (担当ではないが、その記録だけは入れられる人に見せる分)
+    pub fn only(self, keep: impl Fn(&str) -> bool) -> Self {
         Self {
             deal_id: self.deal_id,
             deal_name: self.deal_name,
@@ -80,6 +79,12 @@ pub enum FlowRecordInput {
     DateTime,
     /// 承認した人・日・理由
     Approval,
+    /// キャンセルの相談 (理由・返金・申し出の日・希望)
+    CancelRequest,
+    /// 相談への答え (承認・見送り)
+    CancelDecision,
+    /// 返金したか相殺したかと、その日
+    CancelRefunded,
     /// 入金を確かめたか (計上の取引だけ。入れるのは入金の確かめの行から)
     Payment,
 }
@@ -121,6 +126,19 @@ fn view_of(k: &records::RecordKind) -> FlowRecordKind {
         records::PAYMENT_CHECK => ("入金の印", FlowRecordInput::Payment),
         records::PREPUBLISH_OK => ("掲載前の確認をした日", FlowRecordInput::Date),
         CANCEL_APPROVAL => ("キャンセルの承認", FlowRecordInput::Approval),
+        records::CANCEL_REQUEST => ("キャンセルの相談", FlowRecordInput::CancelRequest),
+        records::CANCEL_OK_MANAGER => (
+            "キャンセルの承認（CS マネージャー）",
+            FlowRecordInput::CancelDecision,
+        ),
+        records::CANCEL_OK_HEAD => (
+            "キャンセルの承認（事業部長。返金ありのとき）",
+            FlowRecordInput::CancelDecision,
+        ),
+        records::CANCEL_DOC_SENT => ("解除合意書を送った日", FlowRecordInput::Date),
+        records::CANCEL_DOC_RETURNED => ("解除合意書が返った日", FlowRecordInput::Date),
+        records::CANCEL_REFUND_DUE => ("合意書に書いた返金日", FlowRecordInput::Date),
+        records::CANCEL_REFUNDED => ("キャンセルの返金・相殺", FlowRecordInput::CancelRefunded),
         other => (other, FlowRecordInput::Date),
     };
     FlowRecordKind {
@@ -257,6 +275,15 @@ pub async fn load(
     if let (Some(at), Some(day), true) = (at, find(records::FIRST_MTG_DATE), same_contract) {
         if !at.starts_with(day) {
             problems.push("初回 MTG の日時と予定日の日が違います。どちらかを直してください".into());
+        }
+    }
+    // 相談を直した・承認をやり直した後に残っている前の答えと日付 (D286)
+    for r in &values {
+        if super::cancel::is_stale(&values, r) {
+            let label = records::kind(&r.kind).map_or(String::new(), |k| view_of(k).label);
+            problems.push(format!(
+                "「{label}」は、キャンセルの相談か承認が変わる前の記録なので使っていません。入れ直してください"
+            ));
         }
     }
     let list = match made {

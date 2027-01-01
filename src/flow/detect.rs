@@ -209,9 +209,13 @@ pub struct CompanyDeal {
     pub id: String,
     pub pipeline: String,
     pub stage: String,
+    pub title: String,
     pub created_ms: i64,
     pub contract_start: Option<NaiveDate>,
     pub contract_end: Option<NaiveDate>,
+    pub contract_type: String,
+    /// 今のステージに入った日時
+    pub stage_entered: Option<DateTime<FixedOffset>>,
 }
 
 impl FlowRecord {

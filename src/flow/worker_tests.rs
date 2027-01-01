@@ -2978,7 +2978,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 80);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 87);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(
@@ -4243,4 +4243,127 @@ async fn 定期mtgは周回で渡されたmtgの記録から数え_読めない�
     flow.set_mtg_dates(None);
     flow.run_cycle(&client, None, t2, "1234").await;
     assert_eq!(shown(t2), 0);
+}
+
+/// D286: 相談が入ると承認の行が出て、担当決めの行が止まる。役割がまだ無くても代わりの宛先に出る。
+/// Search の回数は変わらない。相談で承認したキャンセルの計上は、J15b で聞かれない
+#[tokio::test(flavor = "multi_thread")]
+async fn キャンセルの相談で行が入れ替わり_役割が無くても代わりの宛先に出る() {
+    let now = at("2027-01-20T10:00:00+09:00");
+    let booked = |id: &str| {
+        json!({"id": id, "properties": {
+            "dealname": format!("架空取引{id} キャンセル"), "pipeline": "22417753", "dealstage": "53282380",
+            "createdate": "2027-01-12T01:00:00Z", "contract_start_date": "2027-02-20",
+            "hs_v2_date_entered_current_stage": "2027-01-12T01:00:00Z"
+        }})
+    };
+    let contract = json!({
+        "dealname": "架空取引90", "pipeline": "21596025", "dealstage": "52016153",
+        "contract_start_date": "2026-12-20", "contract_expiration_date": "2027-06-19",
+        "hs_v2_date_entered_current_stage": "2026-12-18T01:00:00Z"
+    });
+    let (client, st) = start_fake(Fake {
+        results: vec![
+            (
+                "52016153".into(),
+                json!({"id": "90", "properties": contract}),
+            ),
+            ("53282380".into(), booked("51")),
+            ("53282380".into(), booked("52")),
+        ],
+        links: vec![
+            link("deals", "companies", "90", &[700]),
+            link("deals", "companies", "51", &[700]),
+            link("deals", "companies", "52", &[800]),
+            link("companies", "deals", "700", &[90, 51]),
+            link("companies", "deals", "800", &[52]),
+        ],
+        objects: vec![
+            (("deals".into(), "90".into()), contract.clone()),
+            (
+                ("deals".into(), "51".into()),
+                booked("51")["properties"].clone(),
+            ),
+            (
+                ("deals".into(), "52".into()),
+                booked("52")["properties"].clone(),
+            ),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let mut cfg = config();
+    cfg.roles.values_mut().for_each(String::clear);
+    cfg.fallback_email = "desk@example.com".into();
+    for r in &mut cfg.rules {
+        r.enabled = r.id.starts_with("J26") || matches!(r.id.as_str(), "J17" | "J15b");
+    }
+    let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let put = |kind: &str, value: String, at: &str| {
+        conn.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO flow_records (deal_id, kind, sub_id, value, by_email, at) VALUES ('90', ?1, '', ?2, 'cs@example.com', ?3)",
+                [kind, &value, at],
+            )
+            .unwrap();
+    };
+    let cycle = |cfg: FlowConfig| {
+        let (client, audit) = (client.clone(), audit.clone());
+        async move {
+            let flow = Arc::new(FlowState::new(true));
+            flow.set_settings(StoredSettings {
+                config: Some(cfg),
+                ..Default::default()
+            })
+            .await;
+            flow.run_cycle(&client, Some(&audit), now, "1234").await;
+            flow
+        }
+    };
+    let rows = |flow: &FlowState| -> Vec<String> {
+        let mut v: Vec<String> = (flow.response(now, |_| true).tasks.iter())
+            .map(|t| {
+                let who = t.assignee_email.clone().unwrap_or_default();
+                format!(
+                    "{} {} {who} {}",
+                    t.junction, t.object_id, t.assignee_missing
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let desk = |s: &str| format!("{s} desk@example.com true");
+    let flow = cycle(cfg.clone()).await;
+    assert_eq!(
+        rows(&flow),
+        [desk("J15b 51"), desk("J15b 52"), desk("J17 90")]
+    );
+    let before = searches(&st);
+
+    let q = json!({"reason": "架空の理由", "refund": false, "amount": null, "asked_on": "2027-01-05", "wish": ""});
+    put("cancel_request", q.to_string(), "2027-01-05T01:00:00Z");
+    let flow = cycle(cfg.clone()).await;
+    assert_eq!(
+        rows(&flow),
+        [desk("J15b 51"), desk("J15b 52"), desk("J26 90")]
+    );
+    assert_eq!(searches(&st), before * 2, "Search は増えない");
+    let title = |flow: &FlowState, id: &str| {
+        let tasks = flow.response(now, |_| true).tasks;
+        tasks.into_iter().find(|t| t.object_id == id).unwrap().title
+    };
+    assert!(title(&flow, "51").contains("承認を待っています"));
+    assert!(title(&flow, "52").contains("元の契約が見つかりません"));
+
+    // 承認された: 相談の付いた計上は J15b から消え、下書きに承認が写る。相談の無い計上は今までどおり出る
+    let a = json!({"decision": "approve", "note": "", "asked_on": "2027-01-05", "refund": false, "amount": null});
+    put("cancel_ok_manager", a.to_string(), "2027-01-06T01:00:00Z");
+    let flow = cycle(cfg).await;
+    assert_eq!(
+        rows(&flow),
+        [desk("J15b 52"), desk("J26c 90"), desk("J26g 90")]
+    );
+    assert!(flow.cancel_approval_of("51").is_some() && flow.cancel_approval_of("52").is_none());
 }

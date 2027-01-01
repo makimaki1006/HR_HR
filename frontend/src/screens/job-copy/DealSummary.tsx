@@ -10,6 +10,7 @@ import { DealNextTodo } from './NextTodo';
 import { DealContract } from './DealContract';
 import { DealFirstGoals } from './DealFirstGoals';
 import { DealDrafts } from './DealDrafts';
+import { DealCancel } from './DealCancel';
 import { dealRecordsUrl } from '../flow/dealRecordsUrl';
 import { OutLink } from './Pressable';
 import { useConsultingTester } from '../../shell/consultingTester';
@@ -109,7 +110,7 @@ export function DealSummary({ deal, billingByJob, onOpenListing, onOpenCompany, 
     setSource({ status: 'ready', datas: [{ ...single, company: read.company, companyLookupFailed: read.companyLookupFailed === true || deals?.ok === false }] });
   };
   // 上段：左に契約・成果、右に次の予定と初回MTGの目標（常に見るものをまとめて上に置く）。
-  return <><div className="nt-contract-grid ds-top"><DealContract key={deal.id} dealId={deal.id} onSaved={saved} onQueued={saved} onDetail={onDetail} /><div className="ds-side"><DealNextTodo key={`todo-${deal.id}`} dealId={deal.id} onSaved={saved} /><DealFirstGoals key={`goals-${deal.id}`} dealId={deal.id} />{tester && <DealDrafts key={`drafts-${deal.id}`} dealId={deal.id} />}{tester && <p><OutLink href={dealRecordsUrl(deal.id)} label="初回 MTG の日時などの記録を開く" name="この案件の記録を開く（新しいタブ）" /></p>}</div></div>
+  return <><div className="nt-contract-grid ds-top"><DealContract key={deal.id} dealId={deal.id} onSaved={saved} onQueued={saved} onDetail={onDetail} /><div className="ds-side"><DealNextTodo key={`todo-${deal.id}`} dealId={deal.id} onSaved={saved} /><DealFirstGoals key={`goals-${deal.id}`} dealId={deal.id} />{tester && <DealDrafts key={`drafts-${deal.id}`} dealId={deal.id} />}{tester && <DealCancel key={`cancel-${deal.id}`} dealId={deal.id} />}{tester && <p><OutLink href={dealRecordsUrl(deal.id)} label="初回 MTG の日時などの記録を開く" name="この案件の記録を開く（新しいタブ）" /></p>}</div></div>
     {single?.applicationsFailed ? <div role="alert" className="jc-load-band"><span>応募を読み込めませんでした。表の「—」は応募なしではありません。</span><button type="button" className="jc-button" onClick={retry}>もう一度読み込む</button></div>
       : single?.companyLookupFailed && <div role="status" className="jc-load-band"><span>この案件の事業所を確かめられませんでした。求人と応募は表示しています。</span><button type="button" className="jc-button" disabled={retryingCompany} onClick={() => { void retryCompany(); }}>{retryingCompany ? '事業所を読み込んでいます…' : '事業所を再取得'}</button></div>}
     <SummaryView scope="deal" dealId={deal.id} wide={wide} dealInfo={info} source={source} billingByJob={billingByJob} onOpenListing={onOpenListing} onRetry={retry} {...(onOpenCompany ? { onOpenCompany } : {})} /></>;

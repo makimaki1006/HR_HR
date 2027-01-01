@@ -203,6 +203,10 @@ impl Drafts {
                 }
             }
         }
+        // 計上のキャンセルの取引には、キャンセルの相談で入った承認を写す (入れ直させない。D286)
+        if !own.iter().any(|r| r.kind == records::CANCEL_APPROVAL) {
+            own.extend(FlowState::global().cancel_approval_of(&task.object_id));
+        }
         DraftCtx {
             state: state.clone(),
             hubspot,

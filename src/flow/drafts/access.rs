@@ -3,7 +3,7 @@
 //! - 管理者: 全部
 //! - コンサル側の行 (J19・J20・J22〜J24 と、番号の分からない行): 案件管理の「自分の担当」と同じ判定
 //!   (`deal_access`、ADR-046。取引のコンサル担当。取引の担当者 (営業) は入らない)
-//! - 営業側の行 (J01〜J18・J25) と、取引が 1 件に決まらない行・応募の行: その「やること」の担当と、
+//! - 営業側の行 (J01〜J18・J25・J26) と、取引が 1 件に決まらない行・応募の行: その「やること」の担当と、
 //!   取引の HubSpot の担当 (`hubspot_owner_id`)
 //! - ユニットごとの行 (J05b): **今の**そのユニットのユニット長だけ。一覧や覚えている下書きが前の人のままでも、
 //!   見せる直前に保存された役割を読んで確かめる
@@ -41,7 +41,7 @@ fn sales_side(junction: &str) -> bool {
         .chars()
         .take_while(char::is_ascii_digit)
         .collect();
-    matches!(n.parse::<u32>(), Ok(1..=18 | 25))
+    matches!(n.parse::<u32>(), Ok(1..=18 | 25 | 26))
 }
 
 fn same(a: Option<&str>, email: &str) -> bool {
@@ -49,7 +49,7 @@ fn same(a: Option<&str>, email: &str) -> bool {
 }
 
 /// 「やること」の担当か。役割の候補 (まだ確かめていない人) と、担当が退職・空のため代わりに受けた人 (D194) は担当とみなさない
-fn assignee_is(task: &FlowTask, email: &str) -> bool {
+pub(super) fn assignee_is(task: &FlowTask, email: &str) -> bool {
     !matches!(
         task.assignee_source,
         AssigneeSource::Candidate | AssigneeSource::Instead

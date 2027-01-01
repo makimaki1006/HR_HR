@@ -78,7 +78,7 @@ export const FIXTURE_ROWS = 10;
 /**
  * 架空の 10 行の応答を作る。`today` を渡すと期限がその日基準で決まる（テストで日付を固定する）。
  * 内訳: 期限を過ぎた 3 件・今日 3 件・あと 4 件。工程は 架電・アポ・受注・初回・応募・引き継ぎ・
- * 継続・再契約・そのほか（1-1 の表に無い番号 J26）に散らばる。
+ * 継続・再契約・そのほか（1-1 の表に無い番号 J99）に散らばる。
  */
 export function buildFixtureResponse(today: string = todayJst()): FlowTasksResponse {
   const a = { name: "合成担当A", email: "synthetic-a@example.test" };
@@ -236,10 +236,10 @@ export function buildFixtureResponse(today: string = todayJst()): FlowTasksRespo
     }),
     deal(today, {
       // 1-1 の決まりの表に無い番号の例（画面では最後の「そのほか」に出る）。
-      junction: "J26",
-      junction_label: "キャンセルの承認",
-      step_from: "キャンセルのステージに入った",
-      action: "承認の段を 1 つ進める",
+      junction: "J99",
+      junction_label: "番号の無い決まり",
+      step_from: "前の段が済んだ",
+      action: "次の段を 1 つ進める",
       assignee: b,
       title: "合成案件 110（合成会社ケ）",
       id: "900010",

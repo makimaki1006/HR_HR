@@ -245,6 +245,8 @@ struct Inner {
     owner_failed: HashSet<String>,
     /// 直近に数えたとき、数え残した担当者の人数 (決まりID → 人数。ログに出す)
     owner_left: HashMap<String, usize>,
+    /// キャンセルの相談のある取引の今の値 (最後に読めたもの。D286)
+    cancel_deals: HashMap<String, FlowRecord>,
     /// 再架電日が来た取引を分けた結果 (1 日 1 回、周回のあとで読む。D247)
     recall: super::recall::Recall,
     /// 周回のあとで `recall` を読む仕事
@@ -525,6 +527,8 @@ pub struct FlowState {
     promises: std::sync::Mutex<Promises>,
     /// 次の周回で使う、HR_HR の中の計算から受け取った記録 ([`FlowState::feed`])
     fed: std::sync::Mutex<HashMap<RecordSource, Fed>>,
+    /// 計上のキャンセルの取引 → 相談で入った承認 (J15b の下書きに写す。D286)
+    cancel_approved: std::sync::RwLock<HashMap<String, FlowRecordValue>>,
     /// 最後に読めた MTG の記録 ([`FlowState::set_mtg_dates`])
     mtg_dates: std::sync::Mutex<Option<Arc<MtgDates>>>,
     /// 「済み」の印を監査 DB から読めた (読めるまで周回ごとに読み直す)
@@ -546,6 +550,7 @@ impl FlowState {
             cycle: Mutex::new(()),
             promises: std::sync::Mutex::new(Promises::default()),
             fed: std::sync::Mutex::new(HashMap::new()),
+            cancel_approved: std::sync::RwLock::default(),
             mtg_dates: std::sync::Mutex::new(None),
             domains: std::sync::RwLock::new(Vec::new()),
         }
@@ -684,6 +689,11 @@ impl FlowState {
                 .get(&v.deal_id)
                 .is_some_and(|from| records::is_previous_contract(v, from))
         })
+    }
+
+    /// 計上のキャンセルの取引に、キャンセルの相談で入った承認 (最後の周回の分。D286)
+    pub fn cancel_approval_of(&self, deal_id: &str) -> Option<FlowRecordValue> {
+        self.cancel_approved.read().ok()?.get(deal_id).cloned()
     }
 
     pub fn is_done(&self, key: &str) -> bool {
@@ -1222,6 +1232,16 @@ impl FlowState {
                 "「{label}」: 保存した決まりの表に架電禁止の会社を外す新しい条件が無いので、架電禁止の会社も出しています（決まりの表に条件を足して保存し直すと直ります）"
             ));
         }
+        for label in settings
+            .config
+            .iter()
+            .filter(|c| !c.is_outdated())
+            .flat_map(FlowConfig::rules_without_cancel_hold)
+        {
+            problems.push(format!(
+                "「{label}」: 保存した決まりの表が古く、キャンセルの相談が入っている取引にも出しています（決まりの表に新しい欄を足して保存し直すと直ります）"
+            ));
+        }
         if settings.roles_unreadable {
             problems.push(
                 "確かめた役割（担当の対応表）が読めないので、決まりの表の役割を使っています"
@@ -1736,8 +1756,12 @@ impl FlowState {
             let Some(source) = rule.rule.source else {
                 continue;
             };
-            // 債権管理から作る決まり (下の「入金の行」で入れる) と、周回のあとで読む決まり (再架電日)
-            if source == RecordSource::WaitingReceivables || source.is_recall() {
+            // 債権管理から作る決まり (下の「入金の行」で入れる)・キャンセルの相談から作る決まり (下で入れる) と、
+            // 周回のあとで読む決まり (再架電日)
+            if source == RecordSource::WaitingReceivables
+                || source.is_recall()
+                || source.is_cancel()
+            {
                 continue;
             }
             // 「済み」の後に出す決まり (J13c) の担当にも、計算の注意を見せる。注意は決まりの名前で担当を決めるので、名前ごとに書く
@@ -1805,7 +1829,14 @@ impl FlowState {
         // 記録が入った取引を外すだけの決まり (`hide_when_recorded`) は、読めなければ外さずに出すので失敗にしない
         let marks = |r: &ResolvedRule| super::hand::takes_marks(r.rule.source);
         let need_records = rules.iter().any(|r| r.uses_records());
-        if need_records || (rules.iter()).any(|r| r.rule.hide_when_recorded.is_some() || marks(r)) {
+        let cancel_rule = |r: &ResolvedRule| {
+            r.rule.hold_on_cancel || r.rule.source.is_some_and(|s| s.is_cancel())
+        };
+        let use_cancel = rules.iter().any(cancel_rule);
+        if need_records
+            || use_cancel
+            || (rules.iter()).any(|r| r.rule.hide_when_recorded.is_some() || marks(r))
+        {
             match audit {
                 Some(a) => match records::all(a).await {
                     Ok(v) => inner.own_records = Some(v),
@@ -2098,9 +2129,44 @@ impl FlowState {
             inner.records.remove(id);
         }
 
+        // キャンセルの相談のある取引 (D286)。相談があるときだけ、番号でまとめて読む (Search は使わない)
+        let own = inner.own_records.clone().filter(|_| use_cancel);
+        let cancel_ids = own
+            .as_deref()
+            .map(super::cancel::deal_ids)
+            .unwrap_or_default();
+        if use_cancel && own.is_none() {
+            problems.push("キャンセルの相談の記録を読めないので、キャンセルの行は出していません。相談が入っている取引にも、ふだんの行が出ています".to_string());
+        } else if !cancel_ids.is_empty() {
+            let mut s = ReadStats::default();
+            match super::cancel::read_deals(client, &cancel_ids, &mut s).await {
+                Ok(v) => inner.cancel_deals = v,
+                Err(e) => {
+                    failed = true;
+                    tracing::warn!(
+                        error_kind = e.error_kind(),
+                        "flow: キャンセルの相談のある取引を読めませんでした"
+                    );
+                    problems.push("キャンセルの相談のある取引を HubSpot で読めなかったので、前に読めた内容で出しています".to_string());
+                }
+            }
+            stats.add(s);
+        }
+        // 計上のキャンセルの取引 (J15b が読んだもの)。動かし始める日より前に計上が済んだものは見ない
+        let cancel_booked: Vec<FlowRecord> = (rules.iter())
+            .filter(|r| use_cancel && r.rule.id == super::cancel::BOOKED_RULE)
+            .filter_map(|r| inner.records.get(&r.rule.id))
+            .flat_map(|r| r.records.iter())
+            .filter(|r| super::cancel::still_open(r, cfg.go_live_date))
+            .cloned()
+            .collect();
+
         // 同じ会社の取引 (キャンセル・次の契約を見る決まりが、今読んでいる取引の分だけ)。
         // 決まりをまたいで 1 回にまとめ、COMPANY_DEALS_TTL おきに読み直す (Search は使わない)
-        if rules.iter().any(|r| r.uses_company_deals()) {
+        if rules.iter().any(|r| r.uses_company_deals())
+            || !cancel_ids.is_empty()
+            || !cancel_booked.is_empty()
+        {
             let mut ids: Vec<String> = rules
                 .iter()
                 .filter(|r| r.uses_company_deals())
@@ -2111,6 +2177,8 @@ impl FlowState {
                         .chain(old.into_iter().flat_map(|(r, _)| r))
                 })
                 .map(|x| x.id.clone())
+                .chain(cancel_ids.iter().cloned())
+                .chain(cancel_booked.iter().map(|r| r.id.clone()))
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect();
@@ -2161,6 +2229,53 @@ impl FlowState {
                     }
                 }
                 stats.add(s);
+            }
+        }
+
+        // キャンセルの行と、止める行・J15b に添えるもの (D286)
+        let mut cancel = super::cancel::Cancel::default();
+        if let Some(own) = &own {
+            let companies = |id: &str| {
+                let e = inner.company_deals.get(id)?;
+                if !e.latest.unverified {
+                    return Some(&e.latest);
+                }
+                (e.verified.as_ref())
+                    .filter(|(_, at)| age(now, *at) <= COMPANY_CARRY_LIMIT)
+                    .map(|(d, _)| d)
+            };
+            let refunded = pipelines.as_ref().and_then(super::cancel::refunded_stage);
+            cancel = super::cancel::judge(
+                own,
+                &inner.cancel_deals,
+                companies,
+                &cancel_booked,
+                refunded.as_deref(),
+                &cal,
+            );
+            problems.append(&mut cancel.problems);
+            if let Ok(mut m) = self.cancel_approved.write() {
+                *m = cancel.approved.clone();
+            }
+        }
+        for rule in &rules {
+            let Some(source) = rule.rule.source.filter(|s| s.is_cancel()) else {
+                continue;
+            };
+            inner.records.remove(&rule.rule.id);
+            if own.is_some() {
+                inner.records.insert(
+                    rule.rule.id.clone(),
+                    RuleRecords {
+                        at: now,
+                        read: now,
+                        records: Arc::new(cancel.rows.remove(&source).unwrap_or_default()),
+                        truncated: false,
+                        problems: vec![],
+                        winback: WinbackCounts::default(),
+                        searches: 0,
+                    },
+                );
             }
         }
 
@@ -2351,6 +2466,10 @@ impl FlowState {
             if let Some((old, _)) = inner.old.get(&rule.rule.id).filter(|(r, _)| !r.is_empty()) {
                 Arc::make_mut(&mut records).extend(old.iter().cloned());
             }
+            // キャンセルの相談が入っている取引には出さない (D286)
+            if rule.rule.hold_on_cancel && records.iter().any(|r| cancel.hold.contains(&r.id)) {
+                Arc::make_mut(&mut records).retain(|r| !cancel.hold.contains(&r.id));
+            }
             for r in Arc::make_mut(&mut records).iter_mut() {
                 if let Some(at) = closed_at(&r.id) {
                     r.props
@@ -2429,6 +2548,9 @@ impl FlowState {
                     None if !rule.judges_without_records() => continue,
                     None => {}
                 }
+            }
+            if rule.rule.id == super::cancel::BOOKED_RULE && !cancel.notes.is_empty() {
+                super::cancel::annotate(Arc::make_mut(&mut records).as_mut_slice(), &cancel);
             }
             if rule.uses_company_deals() {
                 // 一度も確かめられていない取引は出さない (確かめずに出すと、キャンセル・次の契約のある取引まで出る。D136)

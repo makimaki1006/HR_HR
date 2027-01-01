@@ -920,8 +920,9 @@ async fn 行が消えた後でも案件の記録を開いて直せ_直した人�
         d["problems"],
         json!(["前の会議が残っています（2099-12-20 14:00）。要らなければ Zoom で消してください"])
     );
-    // 記録の種類は全部並ぶ
-    assert_eq!(d["kinds"].as_array().unwrap().len(), records::kinds().len());
+    // 記録の種類は全部並ぶ (キャンセルの相談は納品管理の取引だけ)
+    let want = (records::kinds().iter()).filter(|k| !records::is_cancel_kind(k.kind));
+    assert_eq!(d["kinds"].as_array().unwrap().len(), want.count());
 
     // 担当でないテスターには、何も見せない。無い取引・番号でないものも断る
     let (s, r) = e.send("GET", &uri, Some(&b), false, Value::Null).await;
@@ -2089,4 +2090,43 @@ fn 求人ごとの確認は対象の全部にそろったときだけ取引に�
     assert_eq!(recs[0].prop("record:prepublish_ok"), None);
     records::attach(&mut recs, &own, &["90".to_string()].into());
     assert_eq!(recs[0].prop("record:prepublish_ok"), Some("2026-12-16"));
+}
+
+/// D286: 相談は案件の担当が入れ、承認はその役割の行の担当か管理者だけが入れる。納品管理でない取引には入れられない
+#[tokio::test(flavor = "multi_thread")]
+async fn キャンセルの相談は担当が入れ_自分では承認できない() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    // TESTER2 は取引の担当。TESTER は承認の行の担当
+    let mut row = task(DEAL);
+    row.junction = "J26".into();
+    e.flow.set_tasks_for_test(vec![row]);
+    e.flow.set_deal_owner_for_test(KEY, TESTER2);
+    let (cs, boss) = (e.login(TESTER2).await, e.login(TESTER).await);
+    let put = |who: String, kind: &'static str, v: Value| {
+        let uri = format!("/api/flow/records/{DEAL}/{kind}");
+        let e = &e;
+        async move {
+            let body = json!({"value": v.to_string(), "base": ""});
+            let (s, r) = e.send("PUT", &uri, Some(&who), true, body).await;
+            (s, r["code"].as_str().unwrap_or_default().to_string())
+        }
+    };
+    let ask = json!({"reason": "架空の理由", "refund": false, "amount": null, "asked_on": "2026-12-10", "wish": ""});
+    let ok = json!({"decision": "approve", "note": "", "asked_on": "2026-12-10", "refund": false, "amount": null});
+    e.hs.lock().unwrap().pipeline = Some("21724969".into());
+    let (s, _) = put(cs.clone(), "cancel_request", ask.clone()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    e.hs.lock().unwrap().pipeline = Some("21596025".into());
+    let (s, _) = put(boss.clone(), "cancel_ok_manager", ok.clone()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "相談の無い承認");
+    let (s, c) = put(cs.clone(), "cancel_request", ask).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    let (s, c) = put(cs.clone(), "cancel_ok_manager", ok.clone()).await;
+    assert_eq!((s, c.as_str()), (StatusCode::FORBIDDEN, "role_only"));
+    let (s, c) = put(boss, "cancel_ok_manager", ok).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    let uri = format!("/api/flow/records/{DEAL}");
+    let (_, r) = e.send("GET", &uri, Some(&cs), false, json!({})).await;
+    assert_eq!(r["records"].as_array().unwrap().len(), 2, "{r}");
 }
