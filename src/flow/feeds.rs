@@ -58,6 +58,7 @@ pub(crate) async fn feed_all(flow: &Arc<FlowState>, state: &Arc<AppState>) {
     let cal = flow.calendar(audit).await;
     let now = Utc::now().with_timezone(&jst());
     let today = now.date_naive();
+    flow.set_mtg_dates(crate::handlers::job_copy_live::recorded_mtg_dates().await);
     let (zero, quiet) = (RecordSource::ZeroLive, RecordSource::QuietWeek);
     let (use_zero, use_quiet) = (flow.uses(zero, audit).await, flow.uses(quiet, audit).await);
     if use_zero || use_quiet {
@@ -456,6 +457,11 @@ pub(crate) const HOMEWORK: &str = "J20f";
 /// 初回 MTG の前のステージ (ここを出ていれば、初回 MTG は済んでいる)
 const BEFORE_FIRST_MTG: &str = super::records::BEFORE_FIRST_MTG;
 
+/// MTG のまとめ・掲載の知らせ・催促を見始める日。動かし始める日から後の分は、済むまで残す (D252)
+fn after_from(go_live: Option<NaiveDate>, today: NaiveDate) -> NaiveDate {
+    go_live.unwrap_or_else(|| today - chrono::Duration::days(AFTER_DAYS))
+}
+
 async fn after_mtg(
     flow: &Arc<FlowState>,
     state: &Arc<AppState>,
@@ -478,9 +484,7 @@ async fn after_mtg(
         return;
     }
     let today = now.date_naive();
-    // 動かし始める日から後の分は、済むまで残す (D252)
-    let from =
-        (flow.go_live(audit).await).unwrap_or_else(|| today - chrono::Duration::days(AFTER_DAYS));
+    let from = after_from(flow.go_live(audit).await, today);
     let deals = match deal_access::registered() {
         Some(service) => flow_feed::operating(&service).await,
         None => Err("HubSpot の鍵がありません".into()),
@@ -490,8 +494,8 @@ async fn after_mtg(
             (Err(why), _) => Err(why.clone()),
             (Ok(deals), RecordSource::MtgDone) => {
                 let plans = Plans::read(audit, flow, now, cal).await;
-                let last = crate::handlers::job_copy_live::recorded_mtg_dates().await;
-                Ok(mtg_done(deals, &plans, last.as_ref(), from, today))
+                let last = flow.mtg_dates();
+                Ok(mtg_done(deals, &plans, last.as_deref(), from, today))
             }
             (Ok(deals), RecordSource::NewLive) => match deal_access::registered() {
                 Some(service) => flow_feed::live_since(&service, deals, from).await.map(|l| {

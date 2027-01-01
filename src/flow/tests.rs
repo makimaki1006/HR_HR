@@ -4732,6 +4732,43 @@ fn 契約種別が新規なら30日以内に続いていても新しい契約と
     }
 }
 
+/// D254: 契約種別が「継続契約」なら、前の契約が見つからない・読めないときも続きの契約とする
+#[test]
+fn 契約種別が継続契約なら前の契約が無くても続きの契約とする() {
+    let run = Run::new();
+    for deals in [None, Some(std::sync::Arc::new(vec![]))] {
+        let shown = |id: &str, kind: &str| {
+            let mut r = first_mtg_deal("2026-12-11", "");
+            r.props.insert("contract_type".into(), kind.into());
+            r.company_deals = deals.clone();
+            !run.at(id, "2026-12-11T10:00:00+09:00", &[r])
+                .tasks
+                .is_empty()
+        };
+        for id in ["J17b", "J18", "J19e"] {
+            assert!(!shown(id, "継続契約"), "{id}");
+            assert!(shown(id, "再契約") && shown(id, ""), "{id}");
+        }
+        assert!(shown("J19c", "継続契約") && !shown("J19c", "再契約"));
+    }
+}
+
+/// D252: まとめ・掲載の知らせ・宿題の行は、90 日を過ぎても残る
+#[test]
+fn mtgと掲載の後の行は90日を過ぎても残る() {
+    let run = Run::new();
+    for (id, prop) in [
+        ("J20d", "mtg_done_on"),
+        ("J20e", "new_live_on"),
+        ("J20f", "homework_remind_on"),
+    ] {
+        let props = [(prop, "2026-12-14"), ("consultant", "201")];
+        let r = rec("90", NOU, "52016155", &props);
+        let out = run.at(id, "2027-06-14T10:00:00+09:00", &[r]);
+        assert_eq!(out.tasks.len(), 1, "{id}");
+    }
+}
+
 /// 準備の行は予定日の当日に初回 MTG の行へ譲り、遅れの行は担当が同じなら初回 MTG の行にまとめる
 #[test]
 fn 初回mtgの行があれば準備は譲り_同じ担当の遅れの行はまとめる() {

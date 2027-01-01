@@ -580,13 +580,18 @@ fn time_conditions_hold(
             not_stage_ids,
             gap_days,
             new_types,
+            renewal_types,
         } => {
-            let new = r
-                .prop(super::rules::CONTRACT_TYPE)
-                .is_some_and(|t| new_types.iter().any(|n| n == t));
-            let is = is_renewal(r, pipeline, ended_stage_ids, not_stage_ids, *gap_days)
-                .map(|is| is && !new);
-            is.unwrap_or(false) == *renewal
+            // 種別が入っていれば種別で決め、どちらでもなければ前の契約からの日数で決める
+            let kind = r.prop(super::rules::CONTRACT_TYPE).unwrap_or_default();
+            let is = if new_types.iter().any(|t| t == kind) {
+                false
+            } else {
+                renewal_types.iter().any(|t| t == kind)
+                    || is_renewal(r, pipeline, ended_stage_ids, not_stage_ids, *gap_days)
+                        .unwrap_or(false)
+            };
+            is == *renewal
         }
         Condition::NoBookingDeal => r.prop(BOOKING_DEAL) == Some("no"),
         Condition::WinbackClear | Condition::NoCallClear { .. } => r.prop(WINBACK) == Some("show"),
