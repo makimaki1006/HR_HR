@@ -2025,8 +2025,9 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
         ("2026-12-17T06:50:00+09:00", 0),
         // 次の日は、担当ごとに数える決まり (J04・J04d・J04e) を 3 回ずつと、再架電日が来た取引のまとめ読み 1 回 (D247)、
         // 全部で 1 行の決まり (J04h・J04j は 1 回ずつ、J04i は空の分と日付が過ぎた分を、ほかのステージ・電話済みの未済 (項目 2 つ) ごとに 6 回、
-        // 応募と会計ソフトへの計上の前から残っている分は 1 回ずつ)
-        ("2026-12-17T07:05:00+09:00", 20),
+        // 応募と会計ソフトへの計上の前から残っている分は 1 回ずつ)。会計ソフトへの計上のほかは、
+        // 半年より前の件数も出すので 2 倍 (9 回増える。D273)
+        ("2026-12-17T07:05:00+09:00", 29),
     ] {
         flow.run_cycle(&client, None, at(next), "1234").await;
         assert_eq!(
@@ -2143,8 +2144,8 @@ async fn 退職した人と担当が空の取引をj04と同じ条件で数え�
     // 退職した人の分は、見る範囲より前と後に分けて数える (範囲より前の件数から外すため)
     assert_eq!(
         bodies.len(),
-        5,
-        "退職した人を 100 人ずつ 2 回 × 範囲の前後 + 担当が空 1 回"
+        4,
+        "退職した人の 1 回目は 0 件なので 1 回だけ + 2 回目は範囲の前後 + 担当が空 1 回"
     );
     // 担当が空の分は、担当が付いたことの無い取引も数えるので、始まりを作成日にする (判定には始まりの項目で渡す)
     assert_eq!(
@@ -3732,7 +3733,7 @@ async fn 古い応募は件数の1行で残す() {
     let r = flow.response(at(NOW), |_| true);
     assert_eq!((r.tasks.len(), r.carried.len()), (1, 0));
     assert!(waits(&r), "{:?}", r.problems);
-    // 数えられたら、次の周回で同じ担当に 1 行。検索は 1 回だけで、応募の中身は読まない
+    // 数えられたら、次の周回で同じ担当に 1 行。応募の中身は読まない
     {
         let mut f = st.lock().unwrap();
         f.fail = None;
@@ -3740,7 +3741,8 @@ async fn 古い応募は件数の1行で残す() {
     }
     let later = at("2026-12-16T10:15:00+09:00");
     flow.run_cycle(&client, None, later, "1234").await;
-    assert_eq!(flow.count_owners(&client, later).await.searches, 1);
+    // 全部の件数と、半年より前を除いた件数 (D273)
+    assert_eq!(flow.count_owners(&client, later).await.searches, 2);
     let later = at("2026-12-16T10:30:00+09:00");
     flow.run_cycle(&client, None, later, "1234").await;
     let r = flow.response(later, |_| true);
@@ -3758,6 +3760,89 @@ async fn 古い応募は件数の1行で残す() {
         .requests
         .iter()
         .any(|(_, _, b)| b.contains("\"limit\":1}") && b.contains(&end)));
+}
+
+/// D273: 最後の動きが半年より前の分は件数に入れず、外した件数を行に書く。開いた一覧も同じ条件で読む
+#[tokio::test]
+async fn 半年より前の不通は数えず_一覧も同じ条件で読む() {
+    let deal = json!({"id": "700", "properties": {
+        "dealname": "架空取引700", "pipeline": "753186575", "dealstage": "1095387443",
+        "hs_v2_date_entered_current_stage": "2026-12-01T01:00:00Z"
+    }});
+    // 線の条件が入った検索
+    let line = at("2026-06-16T00:00:00+09:00")
+        .timestamp_millis()
+        .to_string();
+    let (client, st) = start_fake(Fake {
+        results: vec![("1095387443".into(), deal)],
+        totals: vec![(line.clone(), 40), ("\"limit\":1}".into(), 1240)],
+        ..Default::default()
+    })
+    .await;
+    let flow = Arc::new(FlowState::new(true));
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = r.id == "J04j";
+    }
+    flow.set_settings(StoredSettings {
+        config: Some(cfg.clone()),
+        ..Default::default()
+    })
+    .await;
+    let read = |t: &'static str| {
+        let (flow, client) = (flow.clone(), client.clone());
+        async move {
+            flow.run_cycle(&client, None, at(t), "1234").await;
+            let s = flow.count_owners(&client, at(t)).await.searches;
+            (s, flow.response(at(t), |_| true))
+        }
+    };
+    assert_eq!(read(NOW).await.0, 2);
+    // 1 日 1 回なので、次の周回では数え直さない
+    let (searches, r) = read("2026-12-16T10:15:00+09:00").await;
+    assert_eq!((searches, r.tasks.len()), (0, 1));
+    let t = &r.tasks[0];
+    assert_eq!(t.count, Some(40));
+    let note = "最後の動きが半年より前の 1,200 件は数えていません";
+    assert!(t.action.contains(note), "{}", t.action);
+
+    let groups = |limit: &str| -> Value {
+        let f = st.lock().unwrap();
+        let (_, _, b) = (f.requests.iter().rev())
+            .find(|(_, p, b)| p.ends_with("/search") && b.contains(limit) && b.contains(&line))
+            .expect("検索");
+        serde_json::from_str::<Value>(b).unwrap()["filterGroups"].clone()
+    };
+    let counted = groups("\"limit\":1}");
+    let list = super::members::read(
+        &client,
+        &cfg,
+        &real_like(),
+        &t.key,
+        "1234",
+        at("2026-12-16T10:15:00+09:00"),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!((list.total, list.items.len()), (40, 1));
+    let shown = format!("\"limit\":{}", super::members::SHOWN);
+    assert_eq!(groups(&shown), counted);
+
+    // 全部が半年より前になったら行は出さず、外した件数だけを知らせる
+    let next = at("2026-06-17T00:00:00+09:00").timestamp_millis();
+    st.lock().unwrap().totals[0] = (next.to_string(), 0);
+    read("2026-12-17T10:00:00+09:00").await;
+    let (_, r) = read("2026-12-17T10:15:00+09:00").await;
+    assert!(r.tasks.is_empty(), "{:?}", r.tasks);
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("最後の動きが半年より前の 1,240 件は数えていません")),
+        "{:?}",
+        r.problems
+    );
 }
 
 #[test]

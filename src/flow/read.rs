@@ -576,17 +576,95 @@ fn body(
     limit: usize,
     after: Option<&str>,
 ) -> Value {
-    let groups: Vec<Value> = sp
-        .groups
-        .iter()
-        .map(|g| {
-            let mut filters = sp.base.clone();
-            filters.extend(g.extra.iter().cloned());
-            let n = filters.len();
-            filters.extend(time_window(&g.time_prop, lo, hi, n));
-            json!({ "filters": filters })
-        })
+    let groups = sp.groups.iter().map(|g| group_filters(sp, g, lo, hi));
+    body_of(groups.collect(), props, limit, after)
+}
+
+fn group_filters(sp: &SearchPlan, g: &GroupSpec, lo: i64, hi: i64) -> Value {
+    let mut filters = sp.base.clone();
+    filters.extend(g.extra.iter().cloned());
+    let n = filters.len();
+    filters.extend(time_window(&g.time_prop, lo, hi, n));
+    json!({ "filters": filters })
+}
+
+/// 件数だけを出す行 (と、開いた一覧) の検索のまとまり。古い分を数えない線 ([`super::rules::StaleSpec`]) があれば、
+/// 最後の動きが線より前のものを外す: 「項目 (`keep_if_recent` も) のどれかが線の日以降」か「`properties` がどれも空で、始まりが線の日以降」。
+/// まとまりは 1 回の検索の中の OR なので、2 つに当てはまる取引も 1 件と数えられる。空なら 1 件も当てはまらない
+pub(super) fn counted_groups(
+    rule: &ResolvedRule,
+    today: NaiveDate,
+    sp: &SearchPlan,
+    g: &GroupSpec,
+    lo: i64,
+    hi: i64,
+) -> Vec<Value> {
+    let Some(s) = &rule.rule.stale else {
+        return vec![group_filters(sp, g, lo, hi)];
+    };
+    let line = day_start_ms(s.line(today));
+    let arm = |more: Vec<Value>, lo: i64| {
+        if lo > hi {
+            return None;
+        }
+        let all = sp.base.iter().chain(&g.extra).cloned().chain(more);
+        let mut filters = tidy(all.collect())?;
+        // まとまりが多いので、窓はいつも 1 つの条件にする (1 回の検索は全部で 18 個まで)
+        filters.extend(time_window(&g.time_prop, lo, hi, MAX_FILTERS_PER_GROUP));
+        Some(json!({ "filters": filters }))
+    };
+    let moved = (s.properties.iter().chain(&s.keep_if_recent))
+        .map(|p| arm(vec![f(p, "GTE", line.to_string())], lo));
+    let blank = s.properties.iter().map(|p| f_has(p, false)).collect();
+    (moved.chain([arm(blank, lo.max(line))]))
+        .flatten()
+        .collect()
+}
+
+/// 1 まとまりの条件の重なりを除く (HubSpot は 1 まとまり 6 個まで)。両立しない条件があれば None
+fn tidy(filters: Vec<Value>) -> Option<Vec<Value>> {
+    let mut out: Vec<Value> = Vec::new();
+    for x in filters {
+        let (name, op) = (x["propertyName"].clone(), x["operator"].clone());
+        if out.contains(&x) {
+            continue;
+        }
+        let same = (out.iter_mut())
+            .find(|y| op == "IN" && y["propertyName"] == name && y["operator"] == "IN");
+        match same {
+            // 同じ項目の「どれか」は、両方に入っている値だけにする
+            Some(y) => {
+                let both: Vec<Value> = (y["values"].as_array().into_iter().flatten())
+                    .filter(|v| x["values"].as_array().is_some_and(|w| w.contains(v)))
+                    .cloned()
+                    .collect();
+                if both.is_empty() {
+                    return None;
+                }
+                y["values"] = Value::Array(both);
+            }
+            None => out.push(x),
+        }
+    }
+    let is = |x: &Value, name: &Value, op: &str| x["propertyName"] == *name && x["operator"] == op;
+    let needs_value =
+        |x: &Value| x["operator"] != "NOT_HAS_PROPERTY" && x["operator"] != "HAS_PROPERTY";
+    let blank_and_set = (out.iter()).any(|x| {
+        x["operator"] != "NOT_HAS_PROPERTY"
+            && (out.iter()).any(|y| is(y, &x["propertyName"], "NOT_HAS_PROPERTY"))
+    });
+    if blank_and_set {
+        return None;
+    }
+    // 日付で絞っている項目に「空でない」は要らない
+    let valued: Vec<Value> = (out.iter().filter(|x| needs_value(x)))
+        .map(|x| x["propertyName"].clone())
         .collect();
+    out.retain(|x| x["operator"] != "HAS_PROPERTY" || !valued.contains(&x["propertyName"]));
+    Some(out)
+}
+
+fn body_of(groups: Vec<Value>, props: &[String], limit: usize, after: Option<&str>) -> Value {
     let mut b = json!({
         "filterGroups": groups,
         "properties": props,
@@ -634,11 +712,19 @@ pub fn search_limit_problems(
                     .flat_map(|sp| sp.groups.iter().map(move |g| for_owner(sp, g, owner, "0")))
                     .collect();
             }
+            let counted = rule.rule.stale.is_some()
+                && rule.rule.aggregate == Some(Aggregate::CountTotal);
+            let bodies = searches.iter().flat_map(|sp| {
+                let mut v = vec![body(sp, 0, i64::MAX, &[], 1, None)];
+                let lines = sp.groups.iter().filter(|_| counted);
+                v.extend(lines.map(|g| {
+                    body_of(counted_groups(rule, today, sp, g, 0, i64::MAX), &[], 1, None)
+                }));
+                v
+            });
             // (まとまりの数, 1 まとまりの条件の数, 全部の条件の数) の一番大きい値
-            let (groups, per_group, all) = searches
-                .iter()
-                .map(|sp| {
-                    let b = body(sp, 0, 0, &[], 1, None);
+            let (groups, per_group, all) = bodies
+                .map(|b| {
                     let n: Vec<usize> = b["filterGroups"]
                         .as_array()
                         .into_iter()
@@ -1369,12 +1455,70 @@ pub async fn count_total(
     let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
         return Ok(Vec::new());
     };
-    let whole = |sp: &SearchPlan, g: &GroupSpec| SearchPlan {
-        base: sp.base.clone(),
-        groups: vec![g.clone()],
-    };
-    let (all, fresh, split) = count_by(client, rule, &p, None, stats, whole).await?;
-    Ok(weighed(all, fresh, split))
+    let props = rule.properties();
+    let (mut all, mut kept) = (Count::default(), Count::default());
+    for sp in &p.searches {
+        for g in &sp.groups {
+            let plain = vec![group_filters(sp, g, p.lo_ms, p.hi_ms)];
+            all.add(count_once(client, rule, plain, &g.time_prop, &props, stats).await?);
+            if rule.rule.stale.is_some() {
+                let groups = counted_groups(rule, today, sp, g, p.lo_ms, p.hi_ms);
+                if !groups.is_empty() {
+                    kept.add(count_once(client, rule, groups, &g.time_prop, &props, stats).await?);
+                }
+            }
+        }
+    }
+    if rule.rule.stale.is_none() {
+        return Ok(weighed(all, Count::default(), None));
+    }
+    // 線より前の分は件数だけを添える (D273)。数える分が 0 件でも、外した件数は残す
+    let left_out = all.n.saturating_sub(kept.n);
+    let n = kept.n.min(u32::MAX as u64) as u32;
+    let first = kept.first.or(all.first.filter(|_| left_out > 0));
+    Ok(first
+        .map(|(_, mut r)| {
+            r.weight = Some(n);
+            r.props.insert(STALE_LEFT_OUT.into(), left_out.to_string());
+            r
+        })
+        .into_iter()
+        .collect())
+}
+
+/// 古い分を数えない線 (D273) で外した件数を、件数の代表の記録に入れる印
+pub const STALE_LEFT_OUT: &str = "flow_stale_left_out";
+
+/// 1 回の検索の件数と、一番早い始まりの 1 件
+async fn count_once(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    groups: Vec<Value>,
+    time_prop: &str,
+    props: &[String],
+    stats: &mut ReadStats,
+) -> Result<Count, HubSpotError> {
+    let mut props = props.to_vec();
+    if !props.iter().any(|p| p == time_prop) {
+        props.push(time_prop.to_string());
+    }
+    let mut b = body_of(groups, &props, 1, None);
+    // 一番早い始まりの 1 件を返させる (期限はそこから数える)
+    b["sorts"] = json!([{ "propertyName": time_prop, "direction": "ASCENDING" }]);
+    stats.searches += 1;
+    let v = client.search(rule.rule.object.api_name(), b).await?;
+    let r = (v.get("results").and_then(Value::as_array))
+        .and_then(|a| a.first())
+        .and_then(|r| record_of(rule, r));
+    Ok(Count {
+        n: total_of(&v),
+        first: r.map(|r| {
+            let t = (r.props.get(time_prop))
+                .and_then(|s| parse_hubspot_time(s))
+                .map_or(i64::MAX, |t| t.timestamp_millis());
+            (t, r)
+        }),
+    })
 }
 
 /// 退職した人の名前のまま・担当が空の取引 (D193) の記録に付ける印。値は [`ORPHAN_RETIRED`] か [`ORPHAN_EMPTY`]
@@ -1483,8 +1627,7 @@ async fn count_by(
     stats: &mut ReadStats,
     one: impl Fn(&SearchPlan, &GroupSpec) -> SearchPlan,
 ) -> Result<(Count, Count, Option<i64>), HubSpotError> {
-    let object = rule.rule.object.api_name();
-    let mut props = rule.properties();
+    let props = rule.properties();
     let split_ms = split
         .map(day_start_ms)
         .filter(|g| *g > p.lo_ms && *g <= p.hi_ms);
@@ -1495,32 +1638,17 @@ async fn count_by(
             let shaped = one(sp, g);
             // 組み直しで時刻の項目を変えたら (担当が空の取引の作成日)、その項目で並べて読む
             let g = shaped.groups.first().unwrap_or(g);
-            if !props.contains(&g.time_prop) {
-                props.push(g.time_prop.clone());
-            }
+            let mut none = false;
             for (lo, into) in [(Some(p.lo_ms), &mut all), (split_ms, &mut fresh)] {
                 let Some(lo) = lo else { continue };
-                let mut b = body(&shaped, lo, p.hi_ms, &props, 1, None);
-                // 一番早い始まりの 1 件を返させる (期限はそこから数える)
-                b["sorts"] = json!([{ "propertyName": g.time_prop, "direction": "ASCENDING" }]);
-                stats.searches += 1;
-                let v = client.search(object, b).await?;
-                let r = v
-                    .get("results")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-                    .and_then(|r| record_of(rule, r));
-                let t = r.as_ref().map(|r| {
-                    r.props
-                        .get(&g.time_prop)
-                        .and_then(|s| parse_hubspot_time(s))
-                        .map(|t| t.timestamp_millis())
-                        .unwrap_or(i64::MAX)
-                });
-                into.add(Count {
-                    n: total_of(&v),
-                    first: r.map(|r| (t.unwrap_or(i64::MAX), r)),
-                });
+                // 全部が 0 件なら、境目より後も 0 件
+                if none {
+                    continue;
+                }
+                let groups = vec![group_filters(&shaped, g, lo, p.hi_ms)];
+                let c = count_once(client, rule, groups, &g.time_prop, &props, stats).await?;
+                none = c.n == 0;
+                into.add(c);
             }
         }
     }
