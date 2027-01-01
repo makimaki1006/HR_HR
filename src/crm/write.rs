@@ -84,6 +84,8 @@ pub struct WriteConfig {
     pub lock_wait: Duration,
     /// 操作の状態の表 (本番は要求側・再送 worker・照会で同じもの。`Default` は個別)
     pub statuses: Arc<OpStatusCache>,
+    /// 同じ会社の注意の控え (再送で書けたときに、その会社の分を捨てる。本番は架電一覧と同じもの)
+    pub notices: Arc<super::call_queue::NoticeCache>,
     /// 1 回の PATCH 要求を待つ最長 (超えたとき、台帳に記録済みなら 202、未記録なら 504)
     pub deadline: Duration,
     /// コンサル担当が本人の取引に書いてよいもの (D274・D282)。既定はどちらも閉じていて、
@@ -149,6 +151,7 @@ impl WriteConfig {
             locks: record_lock::shared(),
             lock_wait: record_lock::DEFAULT_LOCK_WAIT,
             statuses: op_status::shared(),
+            notices: super::call_queue::NoticeCache::shared(),
             deadline: CRM_REQUEST_DEADLINE,
             consultant: ConsultantWrites::from_env(),
         }
@@ -171,6 +174,7 @@ impl Default for WriteConfig {
             locks: Arc::new(RecordLocks::default()),
             lock_wait: record_lock::DEFAULT_LOCK_WAIT,
             statuses: Arc::new(OpStatusCache::default()),
+            notices: Arc::default(),
             deadline: CRM_REQUEST_DEADLINE,
             consultant: ConsultantWrites::default(),
         }
@@ -2794,6 +2798,8 @@ pub async fn process_op(
             break;
         }
     }
+    // 送った結果によらず (一部だけ・届いたか不明のときも) 捨てる。画面が「保存済み」を見て読み直すより前に済ませる
+    write.notices.forget_deal(&row.deal_id);
     // 最後の試行でも曖昧な失敗なら、「失敗」と断定する前に HubSpot を読み直して確かめる
     // (書けていれば保存済み。確かめられなければ失敗にせず、次の周期でもう一度)
     let mut unverified = false;

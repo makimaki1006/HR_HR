@@ -11,11 +11,11 @@ function kindsOf(n: CompanyNotice): string {
 
 /** 行のボタンの中に出す文（リンクは入れない） */
 export function CompanyNoticeText({ state }: { state: NoticeState }) {
-  if (state.failed) return <span className="cq-row-notice">⚠ {NOTICE_FAILED}</span>;
-  if (state.data === null) return <span className="cq-row-notice is-loading">{NOTICE_LOADING}</span>;
   const n = state.data;
-  return <>{n.notices.map((text, i) => <span key={text} className={`cq-row-notice${n.blocked && i === 0 ? ' is-strong' : ''}`}>
-    ⚠ {text}{n.blocked && i === 0 && `（${kindsOf(n)}）`}</span>)}</>;
+  return <>{n?.notices.map((text, i) => <span key={text} className={`cq-row-notice${n.blocked && i === 0 ? ' is-strong' : ''}`}>
+    ⚠ {text}{n.blocked && i === 0 && `（${kindsOf(n)}）`}</span>)}
+    {state.failed && n?.read !== false && <span className="cq-row-notice">⚠ {NOTICE_FAILED}</span>}
+    {state.checking && !n?.blocked && <span className="cq-row-notice is-loading">{NOTICE_LOADING}</span>}</>;
 }
 
 /** 印のある取引（名前・印の種類・HubSpot で開くリンク）。名前を見られない人には種類だけ */
@@ -34,8 +34,8 @@ export function CompanyNoticeDeals({ state, max = 5 }: { state: NoticeState; max
 
 /** 開いた取引の、発信ボタンのそばに出す。発信は止めない */
 export function CompanyNoticeBox({ state, onRetry }: { state: NoticeState; onRetry?: (() => void) | undefined }) {
-  if (state.data !== null && state.data.notices.length === 0) return null;
-  const unread = state.failed || state.data?.read === false;
+  if (!state.checking && !state.failed && state.data?.notices.length === 0) return null;
+  const unread = !state.checking && (state.failed || state.data?.read === false);
   return <div className={`wd-company-notice${state.data?.blocked ? ' is-strong' : ''}`} role="status" data-testid="company-notice">
     <CompanyNoticeText state={state} />
     <CompanyNoticeDeals state={state} />

@@ -100,7 +100,7 @@ pub use list_segments::ListSegmentsResponse;
 #[path = "company_notice.rs"]
 mod company_notice;
 pub(super) use company_notice::get_company_notices;
-pub use company_notice::{CompanyNotice, CompanyNoticeDeal, CompanyNoticesResponse};
+pub use company_notice::{CompanyNotice, CompanyNoticeDeal, CompanyNoticesResponse, NoticeCache};
 #[path = "winback_queue.rs"]
 mod winback_queue;
 pub(super) use winback_queue::get_winback_list;
@@ -188,14 +188,17 @@ pub struct CallQueueState {
     #[allow(clippy::type_complexity)]
     recall: TtlCache<(i64, String, bool, u32, winback_queue::WinbackMark), Arc<RecallListResponse>>,
     /// 行に添える、同じ会社の取引の注意 (会社ごとに 10 分)
-    notices: company_notice::NoticeCache,
+    notices: Arc<NoticeCache>,
 }
 
 impl CallQueueState {
     pub fn new() -> Self {
         let mut key = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut key);
-        Self::build(key, None)
+        let mut s = Self::build(key, None);
+        // 再送 worker と同じ控えを使う (`WriteConfig::notices`)
+        s.notices = NoticeCache::shared();
+        s
     }
 
     #[cfg(test)]
@@ -217,7 +220,7 @@ impl CallQueueState {
             segments: list_segments::SegmentStore::new(),
             winback: TtlCache::new(winback_queue::WINBACK_TTL, winback_queue::WINBACK_MAX),
             recall: TtlCache::new(recall_queue::RECALL_TTL, recall_queue::RECALL_MAX),
-            notices: company_notice::NoticeCache::new(),
+            notices: Arc::default(),
         }
     }
 

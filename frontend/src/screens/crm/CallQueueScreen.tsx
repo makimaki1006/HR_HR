@@ -832,9 +832,12 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   const catalogIndexForDrop = catalog.state.phase === 'ready' ? catalog.state.index : null;
   const itemsRef = useRef(rawState.items);
   useEffect(() => { itemsRef.current = rawState.items; });
-  function onWrittenDeal(req: SaveRequest) {
-    // 架電禁止・ブロックの印やステージを変えたら、同じ会社のほかの行の注意も読み直す
+  /** 架電禁止・ブロックの印やステージを変えたら、同じ会社のほかの行の注意も読み直す */
+  function refreshNotices(req: SaveRequest) {
     if (req.stage || req.changes.some(c => NOTICE_PROPS.has(c.name))) companyNotices.refresh();
+  }
+  function onWrittenDeal(req: SaveRequest) {
+    refreshNotices(req);
     const item = itemsRef.current.find(i => i.deal_id === req.dealId);
     if (!item || winback || recall) return;
     const props: Record<string, string | null> = {};
@@ -854,7 +857,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   const crmWrite = useCrmWrite({
     dealId: detailId, api: effectiveWriteApi, pollIntervalMs: writePollMs,
     onSaved: id => { if (id === detailId) detail.refresh(); },
-    onWritten: onWrittenDeal,
+    onWritten: onWrittenDeal, onReflected: refreshNotices,
   });
   const loadWriteValues = useCallback(async (id: string, defs: readonly FieldDef[]) => {
     const names = (o: FieldDef['object']) => defs.filter(d => d.object === o).map(d => d.name);

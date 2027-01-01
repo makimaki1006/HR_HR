@@ -91,7 +91,8 @@ pub(super) struct CompanyMarks {
     failed: bool,
 }
 
-pub(super) struct NoticeCache {
+/// 会社ごとの答えの控え。架電一覧と、書き込みの再送 worker が同じものを使う
+pub struct NoticeCache {
     /// 取引 → 会社
     companies: TtlCache<String, Arc<Vec<String>>>,
     marks: TtlCache<String, Arc<CompanyMarks>>,
@@ -99,19 +100,42 @@ pub(super) struct NoticeCache {
     generation: AtomicU64,
 }
 
-impl NoticeCache {
-    pub(super) fn new() -> Self {
+impl Default for NoticeCache {
+    fn default() -> Self {
         Self {
             companies: TtlCache::new(NOTICE_TTL, NOTICE_MAX),
             marks: TtlCache::new(NOTICE_TTL, NOTICE_MAX),
             generation: AtomicU64::new(0),
         }
     }
+}
+
+impl NoticeCache {
+    /// 本番で共有する 1 つ (プロセス内)
+    pub fn shared() -> Arc<Self> {
+        static SHARED: std::sync::OnceLock<Arc<NoticeCache>> = std::sync::OnceLock::new();
+        SHARED.get_or_init(Arc::default).clone()
+    }
 
     /// この取引が付いた会社の控えを捨てる (書き込みの後)
-    pub(super) fn forget_deal(&self, deal: &str) {
+    pub(crate) fn forget_deal(&self, deal: &str) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.marks.remove_if(|m| m.deals.contains(deal));
+    }
+
+    /// 取引 `deals` が付いた会社の控えを入れる
+    #[cfg(test)]
+    pub(crate) fn put_for_test(&self, company: &str, deals: &[&str]) {
+        let m = CompanyMarks {
+            deals: deals.iter().map(|d| d.to_string()).collect(),
+            ..CompanyMarks::default()
+        };
+        self.marks.insert(company.into(), Arc::new(m));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_for_test(&self, company: &str) -> bool {
+        self.marks.get(&company.to_string()).is_some()
     }
 }
 
@@ -495,17 +519,12 @@ mod tests {
 
     #[test]
     fn 書き込んだ取引の会社だけを捨てる() {
-        let c = NoticeCache::new();
-        for (company, deal) in [("60", "1"), ("61", "2")] {
-            let m = CompanyMarks {
-                deals: HashSet::from([deal.to_string()]),
-                ..CompanyMarks::default()
-            };
-            c.marks.insert(company.into(), Arc::new(m));
-        }
+        let c = NoticeCache::default();
+        c.put_for_test("60", &["1"]);
+        c.put_for_test("61", &["2"]);
         c.forget_deal("1");
-        assert!(c.marks.get(&"60".to_string()).is_none());
-        assert!(c.marks.get(&"61".to_string()).is_some());
+        assert!(!c.has_for_test("60"));
+        assert!(c.has_for_test("61"));
         assert_eq!(c.generation.load(Ordering::Acquire), 1);
     }
 

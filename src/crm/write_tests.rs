@@ -984,7 +984,9 @@ async fn 一時障害は_202_で台帳に積み_worker_が再送して保存す�
     write::run_due(&e.audit, &e.client, &e.write).await;
     assert_eq!(e.ledger("op-retry-0001").0, "pending");
     assert_eq!(e.calls("PATCH"), 1);
-    // 期限が来たら再送 → 保存
+    // 期限が来たら再送 → 保存。その取引の会社の注意の控えも捨て、ほかの人の次の読み直しに出るようにする
+    e.write.notices.put_for_test("60", &[DEAL]);
+    e.write.notices.put_for_test("61", &["999999"]);
     e.make_due("op-retry-0001");
     write::run_due(&e.audit, &e.client, &e.write).await;
     assert_eq!(e.ledger("op-retry-0001").0, "saved");
@@ -1003,6 +1005,8 @@ async fn 一時障害は_202_で台帳に積み_worker_が再送して保存す�
         .map(|m| m["outcome"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(outcomes, vec!["queued", "saved_by_retry"]);
+    assert!(!e.write.notices.has_for_test("60"));
+    assert!(e.write.notices.has_for_test("61"), "ほかの会社の控えは残す");
 }
 
 #[tokio::test(flavor = "multi_thread")]

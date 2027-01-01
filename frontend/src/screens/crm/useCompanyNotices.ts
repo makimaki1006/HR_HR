@@ -31,27 +31,33 @@ export const fixtureNoticesFetch: NoticesFetch = async ids => {
 
 /** 1 回に聞く件数（サーバの上限は 50） */
 const BATCH = 25;
-/** これより古い答えは、一覧・取引を開き直したときに読み直す */
-const STALE_MS = 10 * 60_000;
+/** これより古い答えは信用しない。「注意なし」なら、読み直すまで「確かめています」に戻す */
+export const STALE_MS = 10 * 60_000;
+/** 取引を開いたとき・一覧を読み直したときは、これより古ければ聞き直す（サーバに控えがあれば HubSpot は読まない） */
+export const ASK_AGAIN_MS = 60_000;
 /** 失敗したときに、間をあけてもう一度聞く（サーバは読み取りを続けていることがある） */
 const RETRY_MS = [4_000, 15_000];
 
-/** 行・取引に渡す状態。`data` が無い間は、`failed` なら確かめられていない、そうでなければ確かめている途中 */
-export interface NoticeState { data: CompanyNotice | null; failed: boolean }
+/**
+ * 行・取引に渡す状態。`checking` = 確かめている途中、`failed` = 確かめられていない。
+ * `data` はその間も残した前の注意（古くても、注意があったものは消さない。「注意なし」は残さない）
+ */
+export interface NoticeState { data: CompanyNotice | null; checking: boolean; failed: boolean }
+const PENDING: NoticeState = { data: null, checking: true, failed: false };
+/** 前の答えのうち、古くなっても残すもの */
+const kept = (s: NoticeState | undefined) => (s?.data && s.data.notices.length > 0 ? s.data : null);
 /** await の後に読み直す（型の絞り込みを避ける） */
 const isAborted = (s: AbortSignal) => s.aborted;
-const PENDING: NoticeState = { data: null, failed: false };
-const FAILED: NoticeState = { data: null, failed: true };
 
-/** 読んだ時刻と、もう読み直さなくてよいか */
-interface Meta { at: number; loading: boolean; ok: boolean; shown: boolean }
+/** `at`・`seq` は最後に受け取った答えの時刻と、その要求の番号（無ければ 0） */
+interface Meta { at: number; seq: number; read: boolean; inflight: number }
 
 export interface CompanyNotices {
   /** 聞いていない取引（架電一覧の外など）も「確かめている途中」として返す */
   of: (id: string) => NoticeState;
   /** もう一度読む（控えを使わない） */
   retry: (id: string) => void;
-  /** 保存した後など、持っている答えを古いものとして読み直す */
+  /** 保存した後に、持っている答えを全部読み直す（読んでいる途中のものは、終わったらもう一度読む） */
   refresh: () => void;
 }
 
@@ -65,6 +71,8 @@ export function useCompanyNotices(rowIds: readonly string[], openId: string | nu
   // 鍵にモードを入れる（実データと架空サンプルを混ぜない）
   const [view, setView] = useState<ReadonlyMap<string, NoticeState>>(new Map());
   const metaRef = useRef(new Map<string, Meta>());
+  /** 要求の番号。`changed` より前の番号の答えは、保存の前に読み始めたもの */
+  const seqRef = useRef({ last: 0, changed: 0 });
   const [epoch, setEpoch] = useState(0);
   const alive = useRef<AbortController | null>(null);
   useEffect(() => {
@@ -78,10 +86,22 @@ export function useCompanyNotices(rowIds: readonly string[], openId: string | nu
     const ctl = alive.current;
     if (ctl === null || ids.length === 0) return;
     const meta = metaRef.current;
+    const seqs = seqRef.current;
     const key = (id: string) => `${mode}|${id}`;
-    // 読み直しの間も、前に読めた答えは出したままにする
-    for (const id of ids) meta.set(key(id), { at: 0, ok: false, shown: false, ...meta.get(key(id)), loading: true });
+    const metaOf = (id: string): Meta => meta.get(key(id)) ?? { at: 0, seq: 0, read: false, inflight: 0 };
+    const old = new Set<string>();
+    for (const id of ids) {
+      const m = metaOf(id);
+      if (fresh || Date.now() - m.at > STALE_MS) old.add(id);
+      meta.set(key(id), { ...m, inflight: m.inflight + 1 });
+    }
+    setView(prev => {
+      const next = new Map(prev);
+      for (const id of old) next.set(key(id), { data: kept(prev.get(key(id))), checking: true, failed: false });
+      return next;
+    });
     const attempt = async (n: number): Promise<void> => {
+      const seq = ++seqs.last;
       const r = await fetchRef.current(ids, fresh, ctl.signal);
       if (isAborted(ctl.signal)) return;
       const wait = RETRY_MS[n];
@@ -90,52 +110,55 @@ export function useCompanyNotices(rowIds: readonly string[], openId: string | nu
         if (!isAborted(ctl.signal)) await attempt(n + 1);
         return;
       }
-      const got = new Map<string, CompanyNotice | null>(r.ok ? r.data.items.map(x => [x.deal_id, x]) : []);
+      const got = new Map(r.ok ? r.data.items.map(x => [x.deal_id, x]) : []);
+      const changes = new Map<string, CompanyNotice | null>();
       for (const id of ids) {
         const data = got.get(id);
-        const m = meta.get(key(id));
-        // 別の要求で読めていれば、この要求の失敗では消さない
-        if (!data && m?.ok === true) { got.set(id, null); m.loading = false; continue; }
-        meta.set(key(id), { at: Date.now(), loading: false, ok: data?.read === true, shown: true });
+        const m = metaOf(id);
+        const inflight = m.inflight - 1;
+        // 後から始めた要求の答えがあれば、そちらを残す。失敗なら、まだ古くない答えを残す
+        const keep = m.seq > seq || (!data && m.read && m.seq > seqs.changed && Date.now() - m.at <= STALE_MS);
+        if (keep) { meta.set(key(id), { ...m, inflight }); continue; }
+        meta.set(key(id), { at: Date.now(), seq, read: data?.read === true, inflight });
+        changes.set(id, data ?? null);
       }
       setView(prev => {
         const next = new Map(prev);
-        for (const id of ids) {
-          const data = got.get(id);
-          if (data === null) continue;
-          next.set(key(id), data ? { data, failed: false } : FAILED);
+        for (const [id, data] of changes) {
+          next.set(key(id), data ? { data, checking: false, failed: false } : { data: kept(prev.get(key(id))), checking: false, failed: true });
         }
         return next;
       });
+      // 読んでいる途中に保存した: 保存の前の答えかもしれないので、もう一度読む
+      if (seq < seqs.changed) setEpoch(e => e + 1);
     };
     void attempt(0);
   }, [mode]);
 
-  /** 無い・古い・読めなかったもの（読んでいる途中は除く） */
-  const due = useCallback((id: string) => {
+  /** 無い・`maxAge` より古い・読めなかった・保存の前に読んだもの */
+  const needs = useCallback((id: string, maxAge: number) => {
     const m = metaRef.current.get(`${mode}|${id}`);
-    return m === undefined || (!m.loading && (!m.ok || Date.now() - m.at > STALE_MS));
+    return m === undefined || !m.read || m.seq < seqRef.current.changed || Date.now() - m.at > maxAge;
   }, [mode]);
 
   useEffect(() => {
-    if (openId === null) return;
     // 一覧の分としてまだ読んでいる途中でも、開いた取引は待たせずに読む
-    const m = metaRef.current.get(`${mode}|${openId}`);
-    if (due(openId) || m?.shown === false) load([openId], false);
-  }, [openId, mode, epoch, due, load]);
+    if (openId !== null && needs(openId, ASK_AGAIN_MS)) load([openId], false);
+  }, [openId, epoch, needs, load]);
   const rowKey = rowIds.join(',');
+  const seenList = useRef(listKey);
   useEffect(() => {
-    const ids = rowKey === '' ? [] : rowKey.split(',').filter(due);
+    const maxAge = seenList.current === listKey ? STALE_MS : ASK_AGAIN_MS;
+    seenList.current = listKey;
+    const ids = (rowKey === '' ? [] : rowKey.split(','))
+      .filter(id => (metaRef.current.get(`${mode}|${id}`)?.inflight ?? 0) === 0 && needs(id, maxAge));
     for (let i = 0; i < ids.length; i += BATCH) load(ids.slice(i, i + BATCH), false);
-  }, [rowKey, listKey, epoch, due, load]);
+  }, [rowKey, listKey, mode, epoch, needs, load]);
 
   const of = useCallback((id: string) => view.get(`${mode}|${id}`) ?? PENDING, [view, mode]);
-  const retry = useCallback((id: string) => {
-    setView(prev => new Map(prev).set(`${mode}|${id}`, PENDING));
-    load([id], true);
-  }, [mode, load]);
+  const retry = useCallback((id: string) => { load([id], true); }, [load]);
   const refresh = useCallback(() => {
-    for (const m of metaRef.current.values()) m.ok = false;
+    seqRef.current.changed = ++seqRef.current.last;
     setEpoch(e => e + 1);
   }, []);
   return { of, retry, refresh };
