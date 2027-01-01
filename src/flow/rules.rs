@@ -857,6 +857,8 @@ pub struct Rule {
     pub overdue_people: bool,
     /// 見る範囲 (`lookback_days`・`rows_since`) より前の分を、同じ担当に「前から残っている分」の 1 行で出す (D236)。
     /// 担当の項目がある決まりは担当ごと、役割だけの決まりは全部で 1 行。[`ResolvedRule::old_part`] が決まりを作る
+    /// 「済み」でしか消えない、HR_HR の中の計算から作る行 (J20d〜J20f) は、数えずに 1 件ずつのまま、
+    /// 名前に [`OLD_LABEL`] を付けて期限を外す。画面が 1 行にたたみ、開くと 1 件ずつ「済み」を押せる (D252)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub old_rows: bool,
     /// この日付の当日は、行の名前とやることを変えて残す (D242)
@@ -1716,13 +1718,13 @@ impl Rule {
         }
         if self.old_rows
             && (self.aggregate.is_some()
-                || self.source.is_some()
+                || (self.source.is_some() && !self.can_mark_done)
                 || self.count_old
                 || self.kind == RuleKind::Calendar
                 || self.uses_record_properties())
         {
             e.push(p(
-                "old_rows は、HubSpot を検索して 1 件ずつ出す、HR_HR の記録を使わない決まりにだけ書けます"
+                "old_rows は、HubSpot を検索して 1 件ずつ出す、HR_HR の記録を使わない決まりか、計算から渡す「済み」を押せる決まりにだけ書けます"
                     .into(),
             ));
         }
@@ -2192,6 +2194,13 @@ impl ResolvedRule {
         Some(since.map_or(day, |s| s.max(day)))
     }
 
+    /// 計算から渡す 1 件ずつの行が、「前から残っている分」になる境目 (始まりがこの日より前。[`Rule::old_rows`])
+    pub fn old_row_before(&self, today: NaiveDate, default_lookback: u32) -> Option<NaiveDate> {
+        let days = i64::from(self.rule.lookback_days.unwrap_or(default_lookback));
+        (self.rule.old_rows && self.rule.source.is_some())
+            .then(|| today - chrono::Duration::days(days))
+    }
+
     /// 行のつなぎ目の番号 (「前から残っている分」の行は、元の決まりの番号)
     pub fn junction(&self) -> &str {
         match (&self.old_of, &self.rule.older_of) {
@@ -2202,8 +2211,11 @@ impl ResolvedRule {
 
     /// 1 件ずつ出す一番古い始まりの日 (これより前は件数だけ)
     pub fn cutoff(&self, today: NaiveDate, default_lookback: u32) -> NaiveDate {
-        let days = i64::from(self.rule.lookback_days.unwrap_or(default_lookback));
-        let day = today - chrono::Duration::days(days);
+        let days = match self.old_row_before(today, default_lookback) {
+            Some(_) => WHOLE_DAYS,
+            None => self.rule.lookback_days.unwrap_or(default_lookback),
+        };
+        let day = today - chrono::Duration::days(i64::from(days));
         self.rule.rows_since.map_or(day, |s| s.max(day))
     }
 
@@ -2487,7 +2499,7 @@ pub fn resolve(cfg: &FlowConfig, pipelines: &Pipelines) -> (Vec<ResolvedRule>, V
                 entered_stages,
                 old_of: None,
             };
-            let old = rule.old_rows.then(|| one.old_part());
+            let old = (rule.old_rows && rule.source.is_none()).then(|| one.old_part());
             out.push(one);
             out.extend(old);
         } else {

@@ -391,6 +391,17 @@ describe("foldTasks", () => {
   };
   const meetings = ["2027-01-20", undefined, "2027-01-06", "2027-01-13", "2027-01-05"];
 
+  it("前から残っている分は 2 件から 1 行にたたみ、新しい分とは混ぜない", () => {
+    const old = (index: number): FlowTask => ({
+      ...apo(index, undefined),
+      junction_label: "見出し（前から残っている分）",
+      due_on: "",
+    });
+    const kinds = (tasks: FlowTask[]) => foldTasks(tasks, TODAY_).map((line) => line.kind);
+    expect(kinds([old(1)])).toEqual(["task"]);
+    expect(kinds([apo(0, undefined), old(1), old(2)])).toEqual(["task", "fold"]);
+  });
+
   it("同じ人・同じ番号が 5 件までは 1 件ずつ、6 件からたたみ、商談の近い順に並べる", () => {
     const five = meetings.map((m, i) => apo(i, m));
     expect(foldTasks(five, TODAY_).map((line) => line.kind)).toEqual(Array(5).fill("task"));
