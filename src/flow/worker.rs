@@ -584,6 +584,9 @@ impl FlowState {
                     tokio::spawn(async move { flow.build_promises_once(phone).await })
                 };
                 let ended = one.await;
+                // 結果を入れている最中 (鍵を持ったまま) に落ちると、鍵に壊れた印が残り、
+                // 次に始める所がすぐ戻ってしまう。中身は入れ直すので、印を消す
+                flow.promises.clear_poison();
                 let mut p = flow
                     .promises
                     .lock()
@@ -2334,9 +2337,15 @@ impl FlowState {
                 "まだ出せていません"
             };
             if p.building && p.read_at.is_none() {
-                // 一度も組み立て終わっていない間だけ出す (組み立て直しの最中は、前に読めた分で足りる)
+                // 一度も組み立て終わっていない間だけ出す (組み立て直しの最中は、前に読めた分で足りる)。
+                // 前の回が失敗していれば、その理由も添える (上限で毎回失敗しているときに理由が隠れないように)
+                let before = p
+                    .problem
+                    .as_ref()
+                    .map(|why| format!("前の回: {why}。"))
+                    .unwrap_or_default();
                 problems.push(format!(
-                    "「{}」: 案件の記録を組み立てています（{old}）",
+                    "「{}」: 案件の記録を組み立てています（{before}{old}）",
                     external::LABEL
                 ));
             } else if let Some(why) = &p.problem {
