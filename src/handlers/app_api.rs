@@ -122,6 +122,8 @@ mod tests {
             .expect("StageBreakdownResponse の TS 型を書き出せない");
         crate::crm::call_queue::WinbackListResponse::export_all(&cfg)
             .expect("WinbackListResponse の書き出し");
+        crate::crm::call_queue::CompanyNoticesResponse::export_all(&cfg)
+            .expect("CompanyNoticesResponse の書き出し");
         crate::crm::call_queue::RecallListResponse::export_all(&cfg)
             .expect("RecallListResponse の書き出し");
         crate::crm::call_queue::ListSegmentsResponse::export_all(&cfg)

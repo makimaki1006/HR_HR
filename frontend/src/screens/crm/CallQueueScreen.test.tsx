@@ -106,19 +106,6 @@ describe('CallQueueScreen', () => {
       .toEqual(['架電キューの設定に無いステージが HubSpot に 2 個あり、架電対象外として扱っています(管理者に連絡してください)']);
   });
 
-  it('会社でも確かめた行に文を添え、外した件数を出す', async () => {
-    const { calls, fetcher } = deferredFetcher();
-    render(<CallQueueScreen catalogFetcher={okCatalogFetch} userFetcher={okUserFetch} fetcher={fetcher} initialSearch="?view=queue" />);
-    const note = '同じ会社の別の取引が「本社一括」です。かける前に確かめる';
-    const partial = { missing_contacts: 0, missing_companies: 0, failed: [], excluded: { no_phone: 0, stop_reason: 0, out_of_scope: 0 }, unknown_stages: 0, company_check: { blocked: 2, unread: 1 } };
-    await act(async () => { if (calls[0]) calls[0].resolve({ ok: true, data: makeResponse(calls[0].filters, [makeItem('1', { company_notices: [note] }), makeItem('2')], { partial }) }); await Promise.resolve(); });
-    expect(screen.getAllByText(`⚠ ${note}`)).toHaveLength(1);
-    expect(partialNotes(partial)).toEqual([
-      '同じ会社の別の取引に架電禁止・ブロックの印があるため 2 件を除きました',
-      '同じ会社の取引を確かめられなかったため 1 件を除きました(読み直すと出ることがあります)',
-    ]);
-  });
-
   it('error: shows the kind-specific message and retries from the first page; it does not show fixture rows', async () => {
     const { calls, fetcher } = deferredFetcher();
     render(<CallQueueScreen catalogFetcher={okCatalogFetch} userFetcher={okUserFetch} fetcher={fetcher} initialSearch="?view=queue" />);
@@ -275,7 +262,8 @@ describe('calling cockpit layout', () => {
     })]);
     await waitFor(() => { expect(screen.getByText('架空 担当')).toBeTruthy(); });
     const row = within(screen.getByRole('list', { name: '架電キュー' })).getByRole('button');
-    const lines = Array.from(row.children).map(el => el.textContent);
+    // 4 行目は同じ会社の注意 (後から付く)
+    const lines = Array.from(row.children).slice(0, 3).map(el => el.textContent);
     expect(lines).toEqual([
       '架空会社1不通チェック不在',
       '架空 太郎1 ほか2人·03-0000-0005',
@@ -283,7 +271,7 @@ describe('calling cockpit layout', () => {
     ]);
     // 案件名と年つきの日付は title で見られる
     expect(row.getAttribute('title')).toBe('架空案件1');
-    expect(row.lastElementChild?.getAttribute('title')).toBe('次回架電 2026/10/05 / 最終架電 2026/10/01');
+    expect(row.querySelector('.cq-row-l3')?.getAttribute('title')).toBe('次回架電 2026/10/05 / 最終架電 2026/10/01');
   });
 
   it('while owner names are not loaded (or failed), a row says 担当あり and keeps the HubSpot owner ID out of the text (tooltip only)', async () => {
@@ -292,11 +280,11 @@ describe('calling cockpit layout', () => {
     render(<CallQueueScreen catalogFetcher={okCatalogFetch} userFetcher={okUserFetch} fetcher={fetcher} ownersFetcher={failingOwners} initialSearch="" />);
     await ready(calls, [makeItem('1'), makeItem('2', { owner_id: null })]);
     const rows = within(screen.getByRole('list', { name: '架電キュー' })).getAllByRole('button');
-    const last1 = rows[0]?.lastElementChild;
+    const last1 = rows[0]?.querySelector('.cq-row-l3');
     expect(last1?.textContent).toBe('次回 なし最終 未架電担当 担当あり');
     expect(last1?.textContent).not.toContain('9001');
     expect(screen.getByText('担当あり').getAttribute('title')).toBe('HubSpot の所有者 ID: 9001');
-    expect(rows[1]?.lastElementChild?.textContent).toBe('次回 なし最終 未架電担当 なし');
+    expect(rows[1]?.querySelector('.cq-row-l3')?.textContent).toBe('次回 なし最終 未架電担当 なし');
   });
 
   it('there is no dark top bar in live mode: no title row, no data-type badge, no layout-reset / mode buttons outside the 「…」 menu', async () => {

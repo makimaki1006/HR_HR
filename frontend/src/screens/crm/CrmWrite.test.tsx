@@ -19,7 +19,9 @@ import type { EditSchema, EditableProp, OperationStatus } from './writeTypes';
 
 /** 保存に成功したときに useCrmWrite が知らせる内容 (一覧から外す判定に使う) */
 const written = vi.fn();
-afterEach(() => { cleanup(); vi.useRealTimers(); written.mockClear(); });
+/** 反映待ち・一部だけの保存が、後で HubSpot に入ったときの知らせ (同じ会社の注意の読み直しに使う) */
+const reflected = vi.fn();
+afterEach(() => { cleanup(); vi.useRealTimers(); written.mockClear(); reflected.mockClear(); });
 
 const DEAL = 'f-5';
 const index = catalogIndex(FIXTURE_CATALOG);
@@ -68,7 +70,7 @@ const savedOut = (values: Record<string, string | null>): PatchOutcome => ({ kin
 let ids = 0;
 function Harness({ api, onSaved, pollMs = 5_000 }: { api: WriteApi; onSaved: (id: string) => void; pollMs?: number }) {
   const data = useMemo(() => fixtureDetail(DEAL, SELECTION), []);
-  const write = useCrmWrite({ dealId: DEAL, api, onSaved, onWritten: written, pollIntervalMs: pollMs, newId: () => `op-${String(++ids)}` });
+  const write = useCrmWrite({ dealId: DEAL, api, onSaved, onWritten: written, onReflected: reflected, pollIntervalMs: pollMs, newId: () => `op-${String(++ids)}` });
   const b = useWriteBindings({
     write, dealId: DEAL, data, index, ownerNames: new Map(),
     loadValues: (_id, defs) => Promise.resolve(Object.fromEntries(defs.map(d => [d.name, d.name === BIKOU ? 'メモ原文' : null]))),
@@ -312,6 +314,7 @@ describe('反映待ち (202)', () => {
     expect(operation).toHaveBeenCalledTimes(1);
     expect(operation).toHaveBeenCalledWith('op-q');
     expect(screen.getByText(/反映待ち/).getAttribute('data-state')).toBe('queued');
+    expect(reflected).not.toHaveBeenCalled();
     state = 'saved';
     await act(async () => { await vi.advanceTimersByTimeAsync(9_999); });
     expect(operation).toHaveBeenCalledTimes(1);
@@ -319,6 +322,7 @@ describe('反映待ち (202)', () => {
     expect(operation).toHaveBeenCalledTimes(2);
     expect(screen.getByText('✓ 保存済み').getAttribute('data-state')).toBe('saved');
     expect(onSaved).toHaveBeenCalledWith(DEAL);
+    expect(reflected).toHaveBeenCalledTimes(1);
   });
 
   it('確認の間隔は 5, 10, 20, 40 秒と倍々に延び、最大 60 秒', async () => {
@@ -542,6 +546,8 @@ describe('途中まで書けた保存 (partial)', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存' }));
     expect((await screen.findByText('✓ 保存済み')).getAttribute('data-state')).toBe('saved');
     expect(onSaved).toHaveBeenCalledWith(DEAL);
+    expect(reflected).toHaveBeenCalledTimes(1);
+    expect((reflected.mock.calls[0]?.[0] as { changes: { name: string }[] }).changes.map(c => c.name)).toEqual(['syokusyu_risuto']);
   });
 
   it('項目のエラーのキー: 案件は項目名、担当者・会社は contact.x / company.x、全体は _ (どれも画面に出る)', () => {
