@@ -4245,7 +4245,7 @@ async fn 定期mtgは周回で渡されたmtgの記録から数え_読めない�
     assert_eq!(shown(t2), 0);
 }
 
-/// PR #889 の続き: 「閉じない」と入れた契約だけ、計上のキャンセルで隠れていたふだんの行が戻る
+/// PR #889 の続き: 「閉じない」と入れたか、続きの契約が計上にある契約だけ、計上のキャンセルで隠れていたふだんの行が戻る
 #[tokio::test(flavor = "multi_thread")]
 async fn 閉じないと入れれば続きの計上が無くてもふだんの行が戻る() {
     let now = at("2027-01-20T10:00:00+09:00");
@@ -4259,8 +4259,17 @@ async fn 閉じないと入れれば続きの計上が無くてもふだんの�
         "createdate": "2027-01-12T01:00:00Z", "contract_start_date": "2026-12-20",
         "hs_v2_date_entered_current_stage": "2027-01-12T01:00:00Z"
     });
+    // 92 は、開始日の違う「継続契約」が計上にある
+    let next = json!({
+        "dealname": "架空取引 続き", "pipeline": "22417753", "dealstage": "53282375",
+        "createdate": "2027-01-15T01:00:00Z", "contract_start_date": "2027-03-01",
+        "contract_type": "継続契約"
+    });
     // 90 と 91 は別の会社の、同じ形の契約。「閉じない」と入れるのは 90 だけ
     let all = [
+        ("92", &contract),
+        ("53", &booked),
+        ("60", &next),
         ("90", &contract),
         ("91", &contract),
         ("51", &booked),
@@ -4278,6 +4287,9 @@ async fn 閉じないと入れれば続きの計上が無くてもふだんの�
             link("deals", "companies", "51", &[700]),
             link("deals", "companies", "91", &[800]),
             link("deals", "companies", "52", &[800]),
+            link("deals", "companies", "92", &[900]),
+            link("deals", "companies", "53", &[900]),
+            link("companies", "deals", "900", &[92, 53, 60]),
             link("companies", "deals", "700", &[90, 51]),
             link("companies", "deals", "800", &[91, 52]),
         ],
@@ -4330,6 +4342,15 @@ async fn 閉じないと入れれば続きの計上が無くてもふだんの�
     assert_eq!(rows().await, ["J26g 90"]);
     put("cancel_kept", "架空の続き".into(), "2027-01-18T01:00:00Z");
     assert_eq!(rows().await, ["J17 90"]);
+    // 92 も同じ相談をする。続きの計上があるので、「閉じない」を入れなくても戻る
+    conn.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO flow_records (deal_id, kind, sub_id, value, by_email, at) SELECT '92', kind, sub_id, value, by_email, at FROM flow_records WHERE kind <> 'cancel_kept'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(rows().await, ["J17 90", "J17 92"]);
 }
 
 /// D286: 相談が入ると承認の行が出て、担当決めの行が止まる。役割がまだ無くても代わりの宛先に出る。

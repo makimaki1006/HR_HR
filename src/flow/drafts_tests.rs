@@ -2239,6 +2239,14 @@ async fn 閉じないは入れた本人が取り消せ_番号の入れ間違い�
         assert!(notice.contains(part), "{notice}");
     }
 
+    // 1 件でも見つからなければ、その番号を名指しする
+    let (_, r) = put(admin.clone(), "cancel_booking", "51,77".into(), "52").await;
+    let notice = r["notice"].as_str().unwrap();
+    assert!(
+        notice.contains("番号 77 の取引") && !notice.contains("51"),
+        "{notice}"
+    );
+
     // 行の担当 (TESTER) が入れる。行が消えた後、ほかの人は取り消せず、入れた本人は取り消せる
     row("J26g");
     let (s, r) = put(boss.clone(), "cancel_kept", "契約し直した".into(), "").await;

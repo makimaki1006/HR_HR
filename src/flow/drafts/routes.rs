@@ -727,10 +727,7 @@ async fn booking_notice(
                 error_kind = e.error_kind(),
                 "flow: 入れた計上を照らせませんでした"
             );
-            Some(
-                "入れた計上がこの契約の分かは、いま確かめられませんでした。番号を見直してください"
-                    .into(),
-            )
+            Some(crate::flow::cancel::UNCHECKED.into())
         }
     }
 }

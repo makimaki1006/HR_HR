@@ -58,6 +58,9 @@ const REPLY_AFTER: u32 = 5;
 const END_NEAR: u32 = 10;
 /// どの契約のキャンセルかが 1 つに決まらないときに添える文
 const WHICH: &str = "同じ会社に別の契約があります。どの契約の分かを確かめる";
+/// 入れた番号を照らせなかったときの注意
+pub(super) const UNCHECKED: &str =
+    "入れた計上がこの契約の分かは、いま確かめられませんでした。番号を見直してください";
 /// 合意書に返金日が無いときの返金の期限 (計上からの日数。仮)
 const REFUND_DAYS: i64 = 30;
 /// 返金の期限を記録に入れる所 (決まりの表の `due.property`)
@@ -215,6 +218,10 @@ struct Link {
     refunded: bool,
     /// 人が入れた番号の計上が、この契約の分でないかもしれないときの、理由付きの注意
     doubt: Option<String>,
+    /// 人が入れた番号のうち、使えないものを名指しする文。あれば、見つかった分だけで先へ進めない
+    missing: Option<String>,
+    /// `missing` のときの、見つかった方の計上の取引
+    found: Vec<String>,
 }
 
 fn day_of(r: &FlowRecord, p: &str) -> Option<NaiveDate> {
@@ -320,7 +327,7 @@ fn link(
         over.is_none_or(|o| since(d) <= o) || first.is_some_and(|f| day(f) == day(since(d)))
     });
     let chosen = |d: &CompanyDeal| picked.contains_key(d.id.as_str());
-    let mine: Vec<&CompanyDeal> = if log.booking.is_empty() {
+    let mut mine: Vec<&CompanyDeal> = if log.booking.is_empty() {
         (cancels.iter().copied())
             .filter(|d| !many && rivals(d, since(d)).is_none_or(|r| Some(r) > near(d)))
             .collect()
@@ -330,6 +337,28 @@ fn link(
             .filter(|d| picked.get(d.id.as_str()) == Some(&deal.id.as_str()))
             .collect()
     };
+    let (twice, none): (Vec<&String>, Vec<&String>) = (log.booking.iter())
+        .filter(|b| !mine.iter().any(|d| d.id == **b))
+        .partition(|b| picked.get(b.as_str()) == Some(&""));
+    let names = |v: &[&String]| v.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("・");
+    let mut lacks = vec![];
+    if !none.is_empty() {
+        lacks.push(format!(
+            "入れた番号 {} の取引が、同じ会社の計上のキャンセルに見つかりません",
+            names(&none)
+        ));
+    }
+    if !twice.is_empty() {
+        lacks.push(format!(
+            "入れた番号 {} は、ほかの相談にも入れてあります",
+            names(&twice)
+        ));
+    }
+    let missing = (!lacks.is_empty()).then(|| lacks.join("。"));
+    let mut found = vec![];
+    if missing.is_some() {
+        found = mine.drain(..).map(|d| d.id.clone()).collect();
+    }
     let ids: Vec<String> = mine.iter().map(|d| d.id.clone()).collect();
     let last = mine.iter().map(|d| since(d)).max();
     // 続きと言い切れるのは、種別が続きの契約で、別の契約の続きでなく、キャンセルした分そのものでもないとき
@@ -359,6 +388,8 @@ fn link(
     Link {
         doubt: (!doubts.is_empty())
             .then(|| format!("{}。この契約の分か確かめてください", doubts.join("。"))),
+        missing,
+        found,
         booked: (mine.iter().filter_map(|d| d.stage_entered).max()).filter(|_| all_booked),
         stuck: (mine.iter().map(|d| &d.stage))
             .find(|s| !stages.shown.contains(*s))
@@ -387,7 +418,7 @@ pub(super) struct Cancel {
     pub rows: HashMap<RecordSource, Vec<FlowRecord>>,
     /// 行を止める取引
     pub hold: HashSet<String>,
-    /// 「閉じない」と入れた取引。計上がキャンセルでも、ふだんの行を出す
+    /// 「閉じない」と入れたか、続きの契約が計上にあると言い切れた取引。計上がキャンセルでも、ふだんの行を出す
     pub kept: HashSet<String>,
     /// 計上のキャンセルの取引 → 相談で入った承認
     pub approved: HashMap<String, FlowRecordValue>,
@@ -588,11 +619,15 @@ pub(super) fn judge<'a>(
         let l = found.clone().unwrap_or_default();
         unsure.extend(l.unsure.iter().cloned());
         let goes_on = l.continued || log.kept.is_some();
-        if !goes_on {
-            out.hold.insert(id.clone());
-        }
-        if log.kept.is_some() {
-            out.kept.insert(id.clone());
+        let moved = if goes_on {
+            &mut out.kept
+        } else {
+            &mut out.hold
+        };
+        moved.insert(id.clone());
+        if let Some(m) = &l.missing {
+            let note = format!("相談に{m}。番号がそろうと、相談の承認が入ります");
+            doubts.extend(l.found.iter().map(|f| (f.clone(), note.clone())));
         }
         let doubt = l.doubt.as_ref().map_or(String::new(), |d| format!("。{d}"));
         let closed = is_closed(&deal.stage);
@@ -649,8 +684,8 @@ pub(super) fn judge<'a>(
                 } else if no_company || day_of(deal, CONTRACT_START).is_none() {
                     "。この案件に会社か契約開始日が無いので、作っても見分けられません。先に直す"
                         .into()
-                } else if !log.booking.is_empty() {
-                    "。入れた番号の取引が、同じ会社の計上のキャンセルに見つかりません。番号を確かめる".into()
+                } else if let Some(m) = &l.missing {
+                    format!("。{m}。番号を確かめる（作ったばかりなら、最大 1 時間ほど待つ）")
                 } else if !l.unsure.is_empty() && near.is_some_and(|c| c.many) {
                     "。同じ会社の取引が多く、どの契約の分かを見分けられません。この契約の分があれば、その番号を入れる".into()
                 } else if !l.unsure.is_empty() {
@@ -756,6 +791,7 @@ pub(super) async fn booking_notice(
         return Ok(None);
     };
     let near = near.get(deal_id).cloned().unwrap_or_default();
+    let partly = near.unverified;
     let deals = match near.deals.or(near.partial) {
         Some(d) => d.to_vec(),
         // 取引の多い会社は全部を読まないので、入れた番号の計上だけを見る
@@ -768,7 +804,13 @@ pub(super) async fn booking_notice(
         .map(|b| (b.as_str(), deal_id))
         .collect();
     let (asking, stages) = (ids.into(), Stages::default());
-    Ok(link(&deal, &log, &deals, near.many, &picked, &asking, &stages).doubt)
+    let l = link(&deal, &log, &deals, near.many, &picked, &asking, &stages);
+    // 同じ会社の取引の一部が返らなかった回は、見つからないと言い切らない
+    Ok(match l.missing {
+        Some(_) if partly => Some(UNCHECKED.into()),
+        Some(m) => Some(format!("{m}。番号を直すまで先へ進みません")),
+        None => l.doubt,
+    })
 }
 
 /// キャンセルの計上の取引に、元の契約 (納品管理) が見つかるか。取引の多い会社は見分けないので、あるとみなす

@@ -469,7 +469,7 @@ export function BookingForm({ records, busy, save }: FormProps) {
           type="button"
           className="jc-button"
           disabled={busy || value === "" || ids.length !== parts.length || value === current?.value}
-          onClick={() => void send(value, "入れました。次の更新（最大 15 分）で先へ進みます。")}
+          onClick={() => void send(value, "入れました。番号が全部見つかれば、次の更新（最大 15 分）で先へ進みます。")}
         >
           この契約の分として入れる
         </button>{" "}

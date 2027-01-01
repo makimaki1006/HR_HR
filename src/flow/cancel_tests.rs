@@ -368,6 +368,11 @@ fn 別の会社に付いた計上は見つからないままにし_計上の側�
     own.push(rec(CANCEL_BOOKING, "51,52", "2027-01-13"));
     let day = date("2027-01-20").unwrap();
     let c = judge(&own, &deals, of, &rows, &stages(), &cal, day);
+    assert_eq!(steps(&c), [CancelBook]);
+    assert!(c.rows[&CancelBook][0].title.contains("番号 52 の取引"));
+    own.pop();
+    own.push(rec(CANCEL_BOOKING, "51", "2027-01-13"));
+    let c = judge(&own, &deals, of, &rows, &stages(), &cal, day);
     assert_eq!(steps(&c), [CancelClose]);
     assert!(c.approved.contains_key("51") && !c.approved.contains_key("52"));
     assert!(c.notes["51"].contains("入れ直しは要りません"));
@@ -583,6 +588,9 @@ fn 同じ会社に契約が二つあれば決めずに残し_番号を入れれ�
     // 2 つの相談に同じ計上を入れても、両方には使わない
     own.extend(of_b(vec![rec(CANCEL_BOOKING, "51", "2027-01-14")]));
     let c = on(&own);
+    assert!(c.rows[&CancelBook][0]
+        .title
+        .contains("番号 51 は、ほかの相談にも"));
     assert_eq!(
         (steps(&c), c.rows[&CancelBook].len()),
         (vec![CancelBook], 2)
@@ -728,6 +736,34 @@ fn 閉じないと入れた契約だけに印を付け_合わない番号には�
             assert!(!no.iter().any(|t| title.contains(t)), "{title}");
         }
     }
+    // 1 件でも見つからなければ、その番号を名指しして、見つかった分だけでは進めない
+    own.pop();
+    own.push(rec(CANCEL_BOOKING, "51,52", "2027-01-13"));
+    let c = on(&own, vec![mine()]);
+    assert_eq!(steps(&c), [CancelBook]);
+    let title = &c.rows[&CancelBook][0].title;
+    assert!(
+        title.contains("番号 52 の取引") && !title.contains("51"),
+        "{title}"
+    );
+    assert!(c.approved.is_empty() && c.hold.contains(DEAL));
+    assert!(j15b(&c).contains("番号 52 の取引"));
+    let second = CompanyDeal {
+        id: "52".into(),
+        ..cancel("2027-03-01", "2027-01-12")
+    };
+    let c = on(&own, vec![mine(), second]);
+    assert_eq!(steps(&c), [CancelClose]);
+    assert!(c.approved.contains_key("51") && c.approved.contains_key("52"));
+
+    // 続きの契約と言い切れれば、「閉じない」を入れなくても同じ印が付く。言い切れなければ付かない
+    let next = |kind: &str| booking("60", kind, CHECKING, "2027-02-01", "2027-01-15");
+    let own = approved(0);
+    let c = on(&own, vec![mine(), next("継続契約")]);
+    assert!(c.kept.contains(DEAL) && c.hold.is_empty() && steps(&c).is_empty());
+    let c = on(&own, vec![mine(), next("新規契約")]);
+    assert!(c.kept.is_empty() && c.hold.contains(DEAL));
+    let mut own = own;
     own.push(rec(CANCEL_KEPT, "契約し直した", "2027-01-18"));
     let c = on(&own, vec![mine()]);
     assert!(c.kept.contains(DEAL) && c.hold.is_empty());

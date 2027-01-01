@@ -670,7 +670,7 @@ fn contract_start(r: &FlowRecord) -> Option<NaiveDate> {
 /// キャンセルは、元の計上を残したまま別の取引で足される。計上し直した契約と、同じ日に始まる契約がほかに続いている会社は、
 /// キャンセルとみなさない (どの契約のキャンセルかは分からないので、出しておく)
 ///
-/// 人が「閉じない（続きの契約がある）」と入れた契約は、計上の様子によらずキャンセルとみなさない
+/// 人が「閉じない（続きの契約がある）」と入れた契約と、続きの契約が計上にあると言い切れた契約は、計上の様子によらずキャンセルとみなさない
 fn cancelled(r: &FlowRecord, pipeline: &str, stage_ids: &[String]) -> bool {
     if many_company_deals(r) || r.prop(CONTRACT_KEPT) == Some("yes") {
         return false;
@@ -734,7 +734,7 @@ fn is_renewal(
 /// `"yes"` = 計上の取引が関連にある、`"no"` = 無い。調べられなかった取引には入れない
 pub const BOOKING_DEAL: &str = "flow_booking_deal";
 
-/// キャンセルの相談の後で「閉じない（続きの契約がある）」と入れた契約の印 (`"yes"`)。周回が記録に入れる
+/// キャンセルの相談の後で「閉じない（続きの契約がある）」と入れたか、続きの契約が計上にあると言い切れた契約の印 (`"yes"`)。周回が記録に入れる
 pub const CONTRACT_KEPT: &str = "flow_contract_kept";
 
 /// 取引が多く付いた会社 (D134)。この件数以上の取引が付いた会社では、「別の契約がある」の見分けを使わない (仮)。

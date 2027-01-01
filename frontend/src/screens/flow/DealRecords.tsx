@@ -102,11 +102,14 @@ function KindSection({
   kind,
   data,
   busy,
+  caution,
   save,
 }: {
   kind: FlowRecordKind;
   data: FlowDealRecords;
   busy: boolean;
+  /** この欄に入れた値への注意。無ければ空 */
+  caution: string;
   save: Save;
 }) {
   const records = data.records.filter((r) => r.kind === kind.kind);
@@ -186,6 +189,11 @@ function KindSection({
           </div>
         );
       })}
+      {caution !== "" && (
+        <p className="flow-warnings" role="alert">
+          ▲ {caution}
+        </p>
+      )}
       {kind.kind === "first_mtg_at" && (
         <p>日時を変えると、記録済みの予定日も同じ日に直します。顧客への案内と会議は変わりません。</p>
       )}
@@ -289,6 +297,8 @@ function Deal({ dealId }: { dealId: string }) {
   const [data, setData] = useState<FlowDealRecords | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  // 入れた値への注意は、画面の上でなく、入れた欄のそばに出す
+  const [caution, setCaution] = useState({ kind: "", text: "" });
   const [busy, setBusy] = useState(false);
   const base = `/api/flow/records/${encodeURIComponent(dealId)}`;
 
@@ -319,6 +329,7 @@ function Deal({ dealId }: { dealId: string }) {
   const save: Save = async (kind, value, subId = "") => {
     setBusy(true);
     setNotice("");
+    setCaution({ kind: "", text: "" });
     const res = await apiPut<{ notice?: string | null }>(`${base}/${encodeURIComponent(kind)}`, {
       value,
       sub_id: subId,
@@ -329,11 +340,10 @@ function Deal({ dealId }: { dealId: string }) {
       res.ok
         ? value === ""
           ? "記録を取り消しました。"
-          : res.data.notice
-            ? `記録を直しました。▲ ${res.data.notice}`
-            : "記録を直しました。"
+          : "記録を直しました。"
         : errorText(res.error, "記録を残せたか確かめられませんでした。下の値を確かめてください。"),
     );
+    if (res.ok) setCaution({ kind, text: res.data.notice ?? "" });
     apply(await fetchRecords());
     setBusy(false);
     return res.ok;
@@ -358,7 +368,14 @@ function Deal({ dealId }: { dealId: string }) {
             </ul>
           )}
           {data.kinds.map((kind) => (
-            <KindSection key={kind.kind} kind={kind} data={data} busy={busy} save={save} />
+            <KindSection
+              key={kind.kind}
+              kind={kind}
+              data={data}
+              busy={busy}
+              caution={caution.kind === kind.kind ? caution.text : ""}
+              save={save}
+            />
           ))}
           <Meetings data={data} />
         </>

@@ -2471,7 +2471,7 @@ impl FlowState {
             if rule.rule.hold_on_cancel && records.iter().any(|r| cancel.hold.contains(&r.id)) {
                 Arc::make_mut(&mut records).retain(|r| !cancel.hold.contains(&r.id));
             }
-            // 「閉じない」と入れた契約は、計上のキャンセルを理由に外さない
+            // 「閉じない」と入れた契約と、続きの契約が計上にある契約は、計上のキャンセルを理由に外さない
             if records.iter().any(|r| cancel.kept.contains(&r.id)) {
                 for r in Arc::make_mut(&mut records).iter_mut() {
                     if cancel.kept.contains(&r.id) {
