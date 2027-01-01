@@ -2627,7 +2627,9 @@ impl FlowState {
         let _guard = self.cycle.lock().await;
         let started = Instant::now();
         let mut stats = ReadStats::default();
-        let jobs = std::mem::take(&mut self.inner.lock().await.owner_jobs);
+        let mut jobs = std::mem::take(&mut self.inner.lock().await.owner_jobs);
+        // 全部で 1 行の件数は検索 1〜2 回で済むので、時間の上限に掛からないよう先に数える
+        jobs.sort_by_key(|j| j.rule.rule.aggregate != Some(super::rules::Aggregate::CountTotal));
         let mut left = HashMap::new();
         for job in jobs {
             let mut counted = Vec::new();

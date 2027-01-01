@@ -3278,9 +3278,10 @@ async fn redo_first_notice() -> Chain {
     c
 }
 
-/// D192: 範囲 (90 日) を過ぎて出なくなった分は、条件に合うものだけを数えて注意に出す
+/// D236: 成約へ移す・キャンセルの計上は、90 日を過ぎても出し続ける。
+/// D192: 続きの契約の条件は、範囲 (90 日) を過ぎて出なくなった分のうち、条件に合うものだけを数えて注意に出す
 #[tokio::test]
-async fn 範囲を過ぎた成約へ移す_キャンセル_続きの契約は件数が出る() {
+async fn 範囲を過ぎた成約へ移す_キャンセルは残り_続きの契約は件数が出る() {
     let mut c = Chain::new("範囲の外の件数").await;
     let t = "2027-01-20T10:00";
     let cs = ("consultant", "201");
@@ -3322,18 +3323,20 @@ async fn 範囲を過ぎた成約へ移す_キャンセル_続きの契約は件
             .await;
     }
     let r = c.flow.response(now, |_| true);
-    for (junction, label) in [
-        ("J13c", "成約へ移す"),
-        ("J15b", "キャンセルの計上と承認の記録"),
-        ("J19c", "続きの契約の条件を確かめる"),
+    for (junction, label, shown) in [
+        ("J13c", "成約へ移す", true),
+        ("J15b", "キャンセルの計上と承認の記録", true),
+        ("J19c", "続きの契約の条件を確かめる", false),
     ] {
         let line = format!("「{label}」: 90 日より前から止まっている取引が全社で 1 件あります");
-        assert!(
+        assert_eq!(
             r.problems.iter().any(|p| p.starts_with(&line)),
+            !shown,
             "{line}: {:?}",
             r.problems
         );
-        assert!(!r.tasks.iter().any(|t| t.junction == junction));
+        let n = r.tasks.iter().filter(|t| t.junction == junction).count();
+        assert_eq!(n, usize::from(shown), "{junction}");
     }
 }
 

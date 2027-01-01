@@ -386,7 +386,16 @@ fn 既定の表の済みと範囲() {
         .filter(|r| r.count_old)
         .map(|r| r.id.as_str())
         .collect();
-    assert_eq!(counted, ["J07c", "J13c", "J15b", "J19c"]);
+    assert_eq!(counted, ["J19c"]);
+    // 仕事が残っている間は消さない (D236)
+    for id in ["J07c", "J10", "J13c", "J15", "J15b", "J15c"] {
+        assert_eq!(rule(id).lookback_days, Some(3650), "{id}");
+    }
+    let old: Vec<&str> = (cfg.rules.iter())
+        .filter(|r| r.old_rows)
+        .map(|r| r.id.as_str())
+        .collect();
+    assert_eq!(old, ["J07b", "J08", "J09", "J09c", "J16", "J21"]);
     // 保存した表が古いままなら、管理者に知らせる
     assert!(cfg.rules_without_redo().is_empty());
     let mut old = cfg.clone();
@@ -445,7 +454,7 @@ fn 前に保存された表に架電禁止のステージが無ければ既定�
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 80);
+    assert_eq!(rules.len(), 81);
     assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
@@ -1563,7 +1572,10 @@ fn j25は再契約の先の決まりで出してよい取引だけ出す() {
 
 #[test]
 fn 範囲より前の始まりはやることにせず数だけ返す() {
-    let run = Run::new();
+    let mut run = Run::new();
+    for r in run.rules.iter_mut().filter(|r| r.rule.id == "J10") {
+        r.rule.lookback_days = None;
+    }
     // 何年も前に A ヨミに入ったまま
     let recs = [
         staged("1", SHO, "52035891", "2023-01-10T01:00:00Z", &[]),

@@ -1709,7 +1709,7 @@ async fn 範囲より前の件数は普段とは別の枠で数え_429ならそ�
     // 記録を読んで数える決まりは、枠で止めたら「途中まで」と出す
     let r = flow.response(at(NOW), |_| true);
     let cut = |p: &String| p.contains("古い取引は件数が多く") && p.contains("途中まで");
-    let label = "今回の商談日を入れる（リクロジエージェント）";
+    let label = "続きの契約の条件を確かめる";
     // 次の周回からは、ほかの決まりが枠を使い終わっているので、枠の全部で読む
     let mut told = r.problems.iter().any(|p| cut(p));
     for i in 1..8 {
@@ -1907,8 +1907,8 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
     for (next, searches) in [
         ("2026-12-17T06:50:00+09:00", 0),
         // 次の日は、担当ごとに数える決まり (J04・J04c・J04d・J04e) を 3 回ずつと、
-        // 全部で 1 行の決まり (J04h・J04i・応募の前から残っている分) を 1 回ずつ
-        ("2026-12-17T07:05:00+09:00", 15),
+        // 全部で 1 行の決まり (J04h・J04i・応募と会計ソフトへの計上の前から残っている分) を 1 回ずつ
+        ("2026-12-17T07:05:00+09:00", 16),
     ] {
         flow.run_cycle(&client, None, at(next), "1234").await;
         assert_eq!(
@@ -2344,7 +2344,10 @@ async fn 一度の条件で10000件を超えたら窓を割って読む_割れ�
         ..Default::default()
     })
     .await;
-    let cfg = config();
+    let mut cfg = config();
+    for r in cfg.rules.iter_mut().filter(|r| r.id == "J10") {
+        r.lookback_days = Some(90);
+    }
     let (rules, _) = resolve(&cfg, &real_like());
     let j10 = rules.iter().find(|r| r.rule.id == "J10").unwrap();
     let (d, y) = cfg.holiday_set();
