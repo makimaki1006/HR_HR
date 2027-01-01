@@ -118,6 +118,13 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
         g.insert(key, (Instant::now(), seq, value));
     }
 
+    /// 条件に当たるものだけを捨てる
+    pub fn remove_if(&self, mut hit: impl FnMut(&V) -> bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.retain(|_, (_, _, v)| !hit(v));
+        }
+    }
+
     /// 全部捨てる (書き込みの後。案件を特定して捨てるキーが無いため)
     pub fn clear(&self) {
         if let Ok(mut g) = self.inner.lock() {

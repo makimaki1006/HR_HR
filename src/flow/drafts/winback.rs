@@ -107,14 +107,20 @@ pub(crate) fn blocked_reason(
         })
 }
 
+/// 「かけるな」ではないブロックの理由なら、その名前
+pub(crate) fn soft_block_name(reason: &str) -> Option<&'static str> {
+    ["本部一括", "リスト被り"]
+        .into_iter()
+        .find(|x| *x == reason.trim())
+}
+
 /// 付いている印が、「かけるな」ではないブロックの理由だけなら、その理由
 /// (別の拠点でまとめて話す・リストの重なり。D204)
 pub(crate) fn soft_block_reason(
     props: &BTreeMap<String, Option<String>>,
     no_call: &[NoCallStage],
 ) -> Option<&'static str> {
-    let v = props.get("bpo_4")?.as_deref()?.trim();
-    let soft = ["本部一括", "リスト被り"].into_iter().find(|x| *x == v)?;
+    let soft = soft_block_name(props.get("bpo_4")?.as_deref()?)?;
     let mut rest = props.clone();
     rest.remove("bpo_4");
     blocked_reason(&rest, no_call).is_none().then_some(soft)

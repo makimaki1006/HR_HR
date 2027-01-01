@@ -54,6 +54,9 @@ import { ZoomPhonePanel } from './ZoomPhonePanel';
 import { fixtureDetailFetch, liveDetailFetch, useDealDetail, useDetailPrefetch } from './useDealDetail';
 import { dropDealEverywhere } from './detailCache';
 import { RowPreview } from './RowPreview';
+import { CompanyNoticeDeals, CompanyNoticeText } from './CompanyNotice';
+import { useCompanyNotices } from './useCompanyNotices';
+import type { NoticesFetch, NoticeState } from './useCompanyNotices';
 import type { DetailFetch } from './useDealDetail';
 import { useZoomPhone } from './useZoomPhone';
 import type { ZoomOptions } from './useZoomPhone';
@@ -157,9 +160,6 @@ export function partialNotes(p: CallQueuePartial | null): string[] {
   if (p.failed.length > 0) notes.push(`取得に失敗した部分: ${[...new Set(p.failed.map(f => PARTIAL_LABELS[f] ?? 'その他の情報'))].join('、')}(関連情報を表示できない行があります)`);
   if (p.excluded.no_phone > 0) notes.push(`電話番号がどこにも無いため ${String(p.excluded.no_phone)} 件を除きました`);
   if (p.excluded.stop_reason > 0) notes.push(`架電禁止・ブロック理由があるため ${String(p.excluded.stop_reason)} 件を除きました`);
-  const company = p.company_check;
-  if (company && company.blocked > 0) notes.push(`同じ会社の別の取引に架電禁止・ブロックの印があるため ${String(company.blocked)} 件を除きました`);
-  if (company && company.unread > 0) notes.push(`同じ会社の取引を確かめられなかったため ${String(company.unread)} 件を除きました(読み直すと出ることがあります)`);
   if (p.excluded.out_of_scope > 0) notes.push(`対象外(別パイプライン・対象外ステージ・アーカイブ)の ${String(p.excluded.out_of_scope)} 件を除きました`);
   if (p.unknown_stages > 0) notes.push(`架電キューの設定に無いステージが HubSpot に ${String(p.unknown_stages)} 個あり、架電対象外として扱っています(管理者に連絡してください)`);
   return notes;
@@ -247,7 +247,9 @@ function scoreNote(s: NonNullable<CallQueueItem['contact_score']>): string {
   return `${cell}。件数が少ないので${wide} (${String(s.prior_dials)} 件中 ${String(s.prior_contacts)} 件) ${how}`;
 }
 
-const QueueRow = memo(function QueueRow({ item, ownerName, selected, focusable, recorded, leaving, unsaved, stopLabel, onSelect, onHoverStart, onHoverEnd, catalogIndex }: {
+const QueueRow = memo(function QueueRow({ item, ownerName, selected, focusable, recorded, leaving, unsaved, stopLabel, onSelect, onHoverStart, onHoverEnd, catalogIndex, notice = null }: {
+  /** 同じ会社の取引の注意 (後から付く)。出さない一覧では null */
+  notice?: NoticeState | null;
   /** ポインタ・フォーカスを置いた (先読みの合図) / 離れた */
   onHoverStart?: ((id: string) => void) | undefined; onHoverEnd?: (() => void) | undefined;
   catalogIndex: Record<CatalogObject, Map<string, CatalogEntry>> | null;
@@ -302,18 +304,24 @@ const QueueRow = memo(function QueueRow({ item, ownerName, selected, focusable, 
         再架電 <span className="cq-row-extra-v">{ymd(item.recall.recall_on) ?? '日付なし'}{item.recall.recall_time && ` ${item.recall.recall_time}時`}</span>
         {item.recall.called_on && <> <span className="cq-sep" aria-hidden="true">·</span> 再架電日以降の連絡 <span className="cq-row-extra-v">{ymd(item.recall.called_on)}</span></>}</span>}
       {item.recall?.notices.map(n => <span key={n} className="cq-row-notice">⚠ {n}</span>)}
-      {item.company_notices?.map(n => <span key={n} className="cq-row-notice">⚠ {n}</span>)}
+      {notice && <CompanyNoticeText state={notice} />}
       {extra.length > 0 && <span className="cq-row-extra" title={extraLine(extra)} data-testid="queue-row-extra">
         {extra.map((x, i) => <span key={x.label}>{i > 0 && <span className="cq-sep" aria-hidden="true"> · </span>}{x.label} <span className="cq-row-extra-v">{x.text}</span></span>)}
       </span>}
     </button>
+    {/* リンクはボタンの中に置けないので、行の下に出す */}
+    {notice && <CompanyNoticeDeals state={notice} max={2} />}
   </li>;
 });
 
+/** 変えたら、同じ会社の注意が変わる項目 (架電禁止理由・ブロック理由・架電禁止先) */
+const NOTICE_PROPS: ReadonlySet<string> = new Set(['bpo_3', 'bpo_4', 'forbidden_destination_of_call']);
 const EMPTY_IDS: ReadonlySet<string> = new Set();
 const REOPEN_PANEL_KEY = 'hrhr.crm.reopenAdvancedPanel';
 
-export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadataFetcher, userFetcher, pipelinesFetcher, catalogFetcher, writeApi, writePollMs, zoomOptions, initialSearch, now, winback = false, recall = false }: {
+export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadataFetcher, userFetcher, pipelinesFetcher, catalogFetcher, writeApi, writePollMs, zoomOptions, initialSearch, now, winback = false, recall = false, noticesFetcher }: {
+  /** 同じ会社の取引の注意 (省略すると、実データは /api/crm、架空サンプルは架空の値) */
+  noticesFetcher?: NoticesFetch;
   /** 「再契約の先」の一覧 (絞り込みなし。ステージ・担当は変えない) */
   winback?: boolean;
   /** 「再架電日が来た」の並び (担当だけ選べる。架電結果は入れられる) */
@@ -402,6 +410,12 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   const [detailSel, setDetailSel] = useState<{ id: string; mode: QueueMode } | null>(linked);
   const detailId = detailSel !== null && detailSel.mode === mode ? detailSel.id : null;
   const keyTimer = useRef<number | null>(null);
+  // 同じ会社の取引の注意。一覧は待たせず、行が出てから読む。「再契約の先」の行は、印のある会社を外してあるので読まない
+  const noticeRows = useMemo(() => winback ? [] : state.items.map(i => i.deal_id), [winback, state.items]);
+  const companyNotices = useCompanyNotices(noticeRows, detailId, state.reqId, mode, noticesFetcher);
+  const openNotice = detailId === null ? null : companyNotices.of(detailId);
+  const retryOpenNotice = companyNotices.retry;
+  const retryNotice = useCallback(() => { if (detailId !== null) retryOpenNotice(detailId); }, [detailId, retryOpenNotice]);
   // パネルの配置 (このブラウザに残す。変えても HubSpot は呼ばない)
   // 以前の版の配置だけが残っていたら新しい既定の配置にして、1 回だけ案内を出す (新しい配置を残せたら以前の配置は消す)
   const [initialLayout] = useState(() => loadLayoutWithNotice(localStorageOrNull()));
@@ -819,6 +833,8 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   const itemsRef = useRef(rawState.items);
   useEffect(() => { itemsRef.current = rawState.items; });
   function onWrittenDeal(req: SaveRequest) {
+    // 架電禁止・ブロックの印やステージを変えたら、同じ会社のほかの行の注意も読み直す
+    if (req.stage || req.changes.some(c => NOTICE_PROPS.has(c.name))) companyNotices.refresh();
     const item = itemsRef.current.find(i => i.deal_id === req.dealId);
     if (!item || winback || recall) return;
     const props: Record<string, string | null> = {};
@@ -953,7 +969,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
                   && <li className="cq-section-head" data-testid="recall-section">{RECALL_SECTION_LABELS[head]}</li>}<QueueRow item={item}
                   selected={item.deal_id === selectedId} focusable={anyFocusable ? item.deal_id === selectedId : i === 0}
                   recorded={isRecorded(item.deal_id)} leaving={item.deal_id === leavingId} unsaved={persistFailed} stopLabel={stopLabel}
-                  onSelect={selectByClick} onHoverStart={hoverStart} onHoverEnd={hoverEnd} catalogIndex={catalog.state.phase === 'ready' ? catalog.state.index : null} ownerName={item.owner_id ? ownerNames.get(item.owner_id) : undefined} /></Fragment>; })}</ul>}
+                  onSelect={selectByClick} onHoverStart={hoverStart} onHoverEnd={hoverEnd} notice={winback ? null : companyNotices.of(item.deal_id)} catalogIndex={catalog.state.phase === 'ready' ? catalog.state.index : null} ownerName={item.owner_id ? ownerNames.get(item.owner_id) : undefined} /></Fragment>; })}</ul>}
               {/* 続きの自動読み込みの目印 (下端の手前に入ったら読む) */}
               {state.nextCursor && <div ref={sentinelRef} className="cq-load-sentinel" aria-hidden="true" data-testid="queue-load-sentinel" />}
               {state.loadingMore && <p role="status" className="cq-more-status">読み込み中…</p>}
@@ -972,7 +988,8 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
     overview: <section className="cq-col cq-detail" aria-label="選んだ架電先の詳細">
       {waitingKey ? <div className="cq-detail-scroll">{previewItem ? <RowPreview item={previewItem} ownerName={previewOwner} /> : <p role="status" className="cq-loading">詳細を読み込み中…</p>}</div>
         : <DealOverview onOpenActivity={openActivity} state={detailState} reload={detail.reload} refresh={detail.refresh} zoom={zoomForDetail} stopLabel={stopLabel}
-          callBar={callBar} onOpenZoom={mode === 'live' ? openZoom : undefined} density={density} stageMove={winback ? null : writeBindings.stage} sample={mode === 'fixture'} previewItem={previewItem} previewOwner={previewOwner} />}
+          callBar={callBar} onOpenZoom={mode === 'live' ? openZoom : undefined} density={density} stageMove={winback ? null : writeBindings.stage} sample={mode === 'fixture'} previewItem={previewItem} previewOwner={previewOwner}
+          companyNotice={openNotice} onRetryNotice={retryNotice} />}
     </section>,
     activity: <ActivityLog data={shownData} placeholder={placeholder} ownerNames={ownerNames} sample={mode === 'fixture'} />,
     // 架電結果の入力欄。案件を選んでいるときだけ出す。「記録して次へ」で HubSpot に保存する

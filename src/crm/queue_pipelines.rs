@@ -282,10 +282,6 @@ pub const WRITE_ONLY_PIPELINES: &[QueuePipeline] = &[
 /// オーナーが決めたのは一覧に出すことだけなので、HubSpot に書ける範囲は広げない (D279)
 pub const LIST_ONLY_STAGES: &[(&str, &str)] = &[("681393283", "4766234337")];
 
-/// 同じ会社の別の取引に架電禁止・ブロックの印があるときも、架電一覧に出さないステージ (D278)。
-/// ほかのステージは、その取引の印だけで外す
-pub const COMPANY_CHECKED_STAGES: &[&str] = &["4766234337"];
-
 /// CRM からこのステージへ移してよいか (表にあり、一覧に出すだけのステージでない)
 pub fn can_move_to(pipeline: &str, stage: &str) -> bool {
     !LIST_ONLY_STAGES.contains(&(pipeline, stage))
