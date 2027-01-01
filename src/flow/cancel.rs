@@ -14,7 +14,8 @@
 //!   決まらないときは J26e も J15b も残し、業務管理部がこの契約の分の番号を入れれば決まる
 //! - 契約し直した・閉じないと決めた・閉じた相談は、そこで終わり。後のキャンセルには結び付けない
 //! - 合意書を出さないときは、業務管理部が理由を入れれば J26c・J26d を飛ばして J26e へ進む (D290)
-//! - 相談が入っている間は、`hold_on_cancel` の決まりの行を止める。見送り・取り消し・契約し直しで戻る
+//! - 相談が入っている間は、`hold_on_cancel` の決まりの行を止める。見送り・取り消し・契約し直しで戻る。
+//!   次の期間の分だけのキャンセルと決まれば、今の契約が満了するまで止めない
 //! - 止めている間に契約の満了が来ても黙って過ぎないよう、満了の 10 営業日前から、出ている行に満了の日を添える (D291)
 //! - 相談の無いまま計上にキャンセルが出たものは、今までどおり J15b で気づける
 
@@ -670,12 +671,13 @@ pub(super) fn judge<'a>(
         let l = found.clone().unwrap_or_default();
         unsure.extend(l.unsure.iter().cloned());
         let goes_on = l.continued || log.kept.is_some();
-        let list = if goes_on {
-            &mut out.kept
-        } else {
-            &mut out.hold
-        };
-        list.insert(id.clone());
+        // キャンセルしたのが次の期間の分だけなら、今の契約は満了まで続くので、行を止めない
+        let runs = !l.ids.is_empty() && l.runs_until.is_some_and(|e| today <= e);
+        if goes_on {
+            out.kept.insert(id.clone());
+        } else if !runs {
+            out.hold.insert(id.clone());
+        }
         if let Some(m) = &l.missing {
             let note = format!("相談に{m}。番号がそろうと、相談の承認が入ります");
             doubts.extend(l.found.iter().map(|f| (f.clone(), note.clone())));

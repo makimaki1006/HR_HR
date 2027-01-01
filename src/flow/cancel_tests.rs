@@ -769,7 +769,7 @@ fn 閉じないと入れた契約だけに印を付け_合わない番号には�
     assert!(c.kept.contains(DEAL) && c.hold.is_empty());
 }
 
-/// PR #890 のレビューの 21 場面と、続きの契約の納品管理の見分け。
+/// PR #890 のレビューの 22 場面と、続きの契約の納品管理の見分け。
 /// 左から: 出る段・承認が写る計上・ふだんの行が戻るか・行の題に入る文
 #[test]
 fn 番号と続きの契約の場面ごとに_出る行と戻る行が決まる() {
@@ -1052,4 +1052,64 @@ fn 番号と続きの契約の場面ごとに_出る行と戻る行が決まる(
     own.push(rec(CANCEL_KEPT, "この取引で続ける", "2027-01-18"));
     let c = run(&own, vec![a(), again(), own_place()]);
     check("閉じないと入れた", c, &[], &one, true, "");
+}
+
+/// PR #890 のレビュー A2: 次の期間の分だけのキャンセルなら、今の契約が満了するまで、ふだんの行を止めない
+#[test]
+fn 次の期間だけのキャンセルなら満了の日まで行を止めない() {
+    let on = |own: &[FlowRecordValue], deals: Vec<CompanyDeal>, day: &str| {
+        let near = company(deals);
+        let all = HashMap::from([(DEAL.to_string(), contract(RUNNING))]);
+        let cal = BusinessCalendar::default();
+        let day = date(day).unwrap();
+        judge(own, &all, |_| Some(&near), &[], &stages(), &cal, day)
+    };
+    let c = |id: &str, start: &str| booking(id, "キャンセル", BOOKED, start, "2027-01-12");
+    let again = || booking("60", "継続契約", CHECKING, "2027-06-01", "2027-01-15");
+    let place = || CompanyDeal {
+        contract_start: date("2027-06-01"),
+        contract_end: date("2027-11-30"),
+        created_ms: at("2027-01-16").timestamp_millis(),
+        id: "9500".into(),
+        ..site_b()
+    };
+    let own = approved(0);
+    let next = || c("51", "2027-06-01");
+    for (name, deals) in [
+        (
+            "計上し直して、次の納品管理もある",
+            vec![next(), again(), place()],
+        ),
+        ("計上し直しが無い", vec![next()]),
+    ] {
+        for (day, hold) in [
+            ("2027-01-20", false),
+            ("2027-05-31", false),
+            ("2027-06-01", true),
+        ] {
+            let c = on(&own, deals.clone(), day);
+            // 閉じる行は、今までどおり満了の日から
+            assert_eq!(steps(&c), [CancelClose], "{name} {day}");
+            assert_eq!(start(&c, CancelClose), date("2027-05-31").unwrap());
+            assert_eq!(c.hold.contains(DEAL), hold, "{name} {day}");
+            assert!(c.kept.is_empty(), "{name} {day}");
+        }
+    }
+    // 今の期間もやめる・どちらの分かまだ分からない・番号が見つからないときは止める
+    let mut missing = approved(0);
+    missing.push(rec(CANCEL_BOOKING, "51,99", "2027-01-13"));
+    for (name, own, deals) in [
+        (
+            "今の期間と次の期間",
+            &own,
+            vec![c("50", "2027-02-01"), next(), again(), place()],
+        ),
+        ("計上がまだ", &own, vec![]),
+        ("番号が見つからない", &missing, vec![next()]),
+    ] {
+        assert!(on(own, deals, "2027-01-20").hold.contains(DEAL), "{name}");
+    }
+    // この取引のまま次の期間を続けるなら、今までどおり戻る
+    let c = on(&own, vec![next(), again()], "2027-01-20");
+    assert!(c.kept.contains(DEAL) && c.hold.is_empty() && steps(&c).is_empty());
 }
