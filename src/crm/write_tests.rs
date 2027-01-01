@@ -2837,6 +2837,34 @@ async fn 納品管理をまたぐ移動は両方向422_架電同士の移動は�
     assert_eq!(v["values"]["dealstage"], "appointmentscheduled");
 }
 
+/// D279: 架電一覧に出すことにしたリクロジエージェントの「未済」へは、API を直接呼んでも移せない
+#[tokio::test(flavor = "multi_thread")]
+async fn 一覧に出すだけのステージへは移せず_そこからは移せる() {
+    const AGENT: &str = "681393283";
+    for (from, stage) in [(PIPELINE, UNPROCESSED), (AGENT, "1016664325")] {
+        let e = env_with(delivery_fake(from, stage), open(), true).await;
+        let (status, v) = e
+            .patch(
+                json!({"operation_id": "op-list-only", "base": {}, "set": {},
+            "stage": {"pipeline_id": AGENT, "stage_id": "4766234337"}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{from}: {v}");
+        assert_eq!(v["errors"]["stage"], "移動先のステージが許可されていません");
+        assert_eq!(e.calls("PATCH"), 0);
+        assert_eq!(e.ledger_count(), 0);
+    }
+    let e = env_with(delivery_fake(AGENT, "4766234337"), open(), true).await;
+    let (status, v) = e
+        .patch(
+            json!({"operation_id": "op-list-only-out", "base": {}, "set": {},
+        "stage": {"pipeline_id": "default", "stage_id": "appointmentscheduled"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["values"]["dealstage"], "appointmentscheduled");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn 納品管理の_edit_schema_は現在のパイプラインだけを返す() {
     for (pid, sid, expected) in [

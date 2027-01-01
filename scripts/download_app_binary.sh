@@ -2,6 +2,8 @@
 # GitHub Actions が作った実行ファイルを、コミットの番号で取ってくる (画像を作る途中で使う)。
 # 使い方: download_app_binary.sh <実行ファイルの名前> <コミット (40 桁)> <置く場所>
 #
+# 隣に <置く場所>.commit (コミットの番号) も書く。アプリはこれで動いている版を見分ける (src/app_commit.rs)。
+#
 # このコミットの物が無い・sha256 が合わないときは必ず失敗する。別のコミットの物は入れない。
 # main に入れた直後は Actions がまだ作っている途中のことがあるので、BINARY_WAIT_SECS まで待つ。
 set -euo pipefail
@@ -53,4 +55,5 @@ if ldd "$tmp/bin" | grep "not found"; then
     exit 1
 fi
 mv "$tmp/bin" "$dest"
+echo "$commit" > "$dest.commit"
 echo "${name}: ${commit} の実行ファイルを入れました ($(stat -c%s "$dest") バイト)"

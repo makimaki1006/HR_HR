@@ -212,7 +212,7 @@ pub async fn check_winback(
             let v = match if contracts {
                 judge(d, *entered, &others, no_call, soft)
             } else {
-                judge_no_call(d, &others, no_call)
+                judge_no_call(d, &others, no_call, false)
             } {
                 Verdict::Show(n) => WinbackVerdict::Show(n),
                 Verdict::Blocked => WinbackVerdict::Blocked,
@@ -246,8 +246,14 @@ struct Others<'a> {
 }
 
 /// 架電禁止だけを見る。その取引か同じ会社のほかの取引に付いていれば `Blocked` (同じ会社のほかの取引の
-/// 本部一括・リスト被りだけなら `CompanySoft`)
-fn judge_no_call(deal: &HubSpotRecord, others: &Others<'_>, no_call: &[NoCallStage]) -> Verdict {
+/// 本部一括・リスト被りだけなら `CompanySoft`)。`hq` が真なら、本社一括のステージにいる取引も、本部一括と同じに
+/// 名前を書いて添える (架電一覧。D278)
+fn judge_no_call(
+    deal: &HubSpotRecord,
+    others: &Others<'_>,
+    no_call: &[NoCallStage],
+    hq: bool,
+) -> Verdict {
     if blocked_reason(&deal.properties, no_call).is_some() {
         return Verdict::Blocked;
     }
@@ -256,6 +262,9 @@ fn judge_no_call(deal: &HubSpotRecord, others: &Others<'_>, no_call: &[NoCallSta
     };
     let mut soft: BTreeSet<&str> = BTreeSet::new();
     for r in rows {
+        if hq && nz(r, "dealstage").is_some_and(|s| HQ_STAGES.contains(&s.as_str())) {
+            soft.insert("本社一括");
+        }
         if blocked_reason(&r.properties, no_call).is_none() {
             continue;
         }
@@ -272,8 +281,12 @@ fn judge_no_call(deal: &HubSpotRecord, others: &Others<'_>, no_call: &[NoCallSta
     }
     if others.no_company {
         notices.push(
-            "取引に会社が付いていないので、同じ会社の取引が架電禁止でないかは確かめていません"
-                .into(),
+            if hq {
+                "会社では確かめられていない（取引に会社が付いていません）"
+            } else {
+                "取引に会社が付いていないので、同じ会社の取引が架電禁止でないかは確かめていません"
+            }
+            .into(),
         );
     }
     if others.cut {
@@ -292,6 +305,57 @@ fn judge_no_call(deal: &HubSpotRecord, others: &Others<'_>, no_call: &[NoCallSta
     Verdict::Show(notices)
 }
 
+/// 本社でまとめて話しているステージ (アポ前の本社一括管理・リクロジエージェントの本社一括 2 つ・BPO の管理の本社一括)
+const HQ_STAGES: &[&str] = &["973220404", "4766373578", "1025346953", "1095544634"];
+
+/// 架電一覧のうち、会社でも確かめるステージの答え (D278)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CompanyCheck {
+    /// 出してよい。中身は行に添える文
+    Show(Vec<String>),
+    /// 同じ会社の別の取引に、架電禁止・ブロックの印がある
+    Blocked,
+    /// 同じ会社の取引を確かめられなかった (架電禁止が無いと言えないので出さない)
+    Unread,
+}
+
+/// 取引ごとに、同じ会社の別の取引の架電禁止・ブロックの印を確かめる。読めなければ全部 `Unread`
+pub(super) async fn check_company_no_call(
+    client: &HubSpotClient,
+    deals: &[&HubSpotRecord],
+    no_call: &[NoCallStage],
+) -> HashMap<String, CompanyCheck> {
+    if deals.is_empty() {
+        return HashMap::new();
+    }
+    let ids: Vec<String> = deals.iter().map(|d| d.id.clone()).collect();
+    let company_deals = match read_company_deals(client, &ids).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                error_kind = e.error_kind(),
+                "call queue: company check unavailable"
+            );
+            return ids
+                .into_iter()
+                .map(|id| (id, CompanyCheck::Unread))
+                .collect();
+        }
+    };
+    deals
+        .iter()
+        .map(|d| {
+            let others = company_deals.others(&d.id);
+            let check = match judge_no_call(d, &others, no_call, true) {
+                Verdict::Show(n) | Verdict::CompanySoft(n) => CompanyCheck::Show(n),
+                Verdict::Unread => CompanyCheck::Unread,
+                _ => CompanyCheck::Blocked,
+            };
+            (d.id.clone(), check)
+        })
+        .collect()
+}
+
 /// 1 件を出すか。`entered` は解約済に入った時刻 (ミリ秒)
 fn judge(
     deal: &HubSpotRecord,
@@ -300,7 +364,7 @@ fn judge(
     no_call: &[NoCallStage],
     soft: bool,
 ) -> Verdict {
-    let (cautions, is_soft) = match judge_no_call(deal, others, no_call) {
+    let (cautions, is_soft) = match judge_no_call(deal, others, no_call, false) {
         Verdict::Show(n) => (n, false),
         Verdict::CompanySoft(n) if soft => (n, true),
         // 再契約の先では、本部一括・リスト被りの会社も外す

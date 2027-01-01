@@ -405,7 +405,7 @@ impl WatchConfig {
 }
 
 /// `持ち主/名前` の形か (英数字・`-`・`_`・`.` だけ)
-pub(super) fn valid_repo(r: &str) -> bool {
+pub(crate) fn valid_repo(r: &str) -> bool {
     let ok = |s: &str| {
         !s.is_empty()
             && s.len() <= 100
@@ -464,6 +464,7 @@ pub fn bg_rows(tasks: &[BgTaskStatus], now: DateTime<FixedOffset>) -> Vec<WatchR
                 last_at: t(&task.last_ok_at).map(iso),
                 stopped_days: stuck.then(|| since.map(|s| days_since(s, now)).unwrap_or(0)),
                 note: match task.state.as_str() {
+                    "stuck" if !task.detail.is_empty() => task.detail.clone(),
                     "stuck" => format!("{} 回続けて失敗しています", task.failures),
                     "retrying" => "起動時の読み取りに失敗して、やり直しています".into(),
                     _ => "起動時の読み取りが済んだかだけを見ています".into(),
