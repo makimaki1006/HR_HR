@@ -1,0 +1,112 @@
+# 毎朝の数の実行ファイル (rikurozi_ops) を作って、GitHub の Release (rikurozi-ops-binary) に置く。
+# 使うのは Dockerfile.rikurozi-night (Render の cron) だけ。アプリの Release binary とは別で、
+# ここが失敗しても、アプリの公開・前のコミットの作り直しには関係しない。
+#
+# 動くのは手での Run workflow だけ (main の画面から)。cron を出し直す前に 1 回動かす。
+name: Rikurozi ops binary
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: '作るコミット (40 桁。main に入っているものだけ。空なら main の先頭)'
+        required: false
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: rikurozi-ops-binary-${{ inputs.commit || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          # main に入っているコミットかを確かめるときだけ、履歴が要る
+          fetch-depth: ${{ inputs.commit && '0' || '1' }}
+          persist-credentials: false
+      - name: main に入っているコミットかを確かめる
+        id: commit
+        env:
+          WANTED: ${{ inputs.commit || github.sha }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          [ "$commit" = "$WANTED" ] || { echo "::error::コミットは 40 桁で入れてください"; exit 1; }
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            git merge-base --is-ancestor "$commit" origin/main \
+              || { echo "::error::main に入っていないコミットです"; exit 1; }
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      # 画像 (debian:bookworm-slim) と glibc をそろえるため、bookworm の rust で作る
+      - name: 作る
+        env:
+          RUST_IMAGE: rust:1.98-slim-bookworm
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/out:/out" \
+            "$RUST_IMAGE" bash /src/scripts/build_rikurozi_ops_binary.sh
+
+      - name: 本番と同じ土台で動くことを確かめる
+        run: |
+          docker run --rm -v "$RUNNER_TEMP/out:/out:ro" debian:bookworm-slim bash -euc '
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends libssl3 >/dev/null
+            if ldd /out/rikurozi_ops | grep "not found"; then exit 1; fi
+            /out/rikurozi_ops init-db --db /tmp/ops.db'
+
+      - name: 圧縮して sha256 を付ける
+        env:
+          COMMIT: ${{ steps.commit.outputs.commit }}
+        run: |
+          mkdir publish
+          gzip -9nc "$RUNNER_TEMP/out/rikurozi_ops" > "publish/rikurozi_ops-$COMMIT.gz"
+          (cd publish && sha256sum "rikurozi_ops-$COMMIT.gz" > "SHA256SUMS-$COMMIT.txt" && cat "SHA256SUMS-$COMMIT.txt")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: publish
+          path: publish
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # 書けるのはこの job だけ。リポジトリのコードは動かさない
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: publish
+          path: publish
+      - name: Release に置く
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: rikurozi-ops-binary
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          # 「最新の Release」は DB のものなので、こちらは最新にしない
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease --latest=false \
+            --title '毎朝の数の実行ファイル' \
+            --notes 'GitHub Actions の Rikurozi ops binary が置く。Render の cron の画像はここから取る。手で変えない。'
+          # SHA256SUMS は最後に置く。もうあれば触らない (取っている途中の画像と食い違うため)
+          if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qxF "SHA256SUMS-$COMMIT.txt"; then
+            echo "$COMMIT はもう置いてあります"
+            exit 0
+          fi
+          gh release upload "$TAG" "publish/rikurozi_ops-$COMMIT.gz" --clobber
+          gh release upload "$TAG" "publish/SHA256SUMS-$COMMIT.txt" --clobber
+          echo "$COMMIT を置きました"

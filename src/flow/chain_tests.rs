@@ -33,7 +33,7 @@ use super::drafts::{self, DraftCtx, FlowDraft};
 use super::external::{self, ExternalPromise, ExternalWho, PhoneRead, PromiseRead};
 use super::records::{self, Who};
 use super::rules::{
-    role_key, FlowConfig, PipelineDef, Pipelines, RecordSource, FIRST_CONTACT, UNIT_LEAD,
+    role_key, FlowConfig, PipelineDef, Pipelines, RecordSource, FIRST_CONTACT, HOLDER, UNIT_LEAD,
 };
 use super::tests::{at, config, pipelines};
 use super::worker::{FlowState, StoredSettings};
@@ -675,6 +675,9 @@ const OWNERS: &[(&str, &str, &str)] = &[
     ("901", "holder", "管理"),
 ];
 
+/// 預かり役に選んである人 (D287)
+const HOLDS: &str = "holder@example.com";
+
 fn owner_json(o: &(&str, &str, &str)) -> Value {
     json!({"id": o.0, "email": format!("{}@example.com", o.1), "lastName": "架空", "firstName": o.1,
            "archived": false, "teams": [{"id": "1", "name": o.2, "primary": true}]})
@@ -909,6 +912,7 @@ impl Chain {
         self.flow
             .set_settings(StoredSettings {
                 config: Some(table()),
+                confirmed_roles: Some([(role_key(HOLDER, HOLDS), HOLDS.to_string())].into()),
                 // 新規営業の人は「第1」ユニット
                 unit_members: (OWNERS.iter())
                     .filter(|o| o.2 == "新規営業")
@@ -1183,7 +1187,7 @@ async fn list_to_call(
         ],
     );
     c.with(|w| {
-        w.totals.insert("901".into(), 1500);
+        w.totals.insert("901".into(), 150);
     });
     let hand_out = [("J03", "head", "2027-04-13")];
     c.step("取り込んだ", "2027-04-05T10:00", &hand_out).await;

@@ -702,6 +702,8 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 
 `RIKUROZI_OPS_DB_PATH`・`RIKUROZI_OPS_SHEET_COPY`・`RIKUROZI_OPS_SHEET_REAL`・`RIKUROZI_OPS_SHEET_ID_MIN_LEN`・`RIKUROZI_OPS_ALLOW_REAL_SHEET` の 5 つ。道具 (`src/bin/rikurozi_ops.rs`) が読む。`RIKUROZI_OPS_DB_PATH` だけは、アプリの目標の案と 1on1 の材料も読む (読むだけ。無ければ「材料が無い」と出し、数を推測しない)。意味と手順は [`rikurozi_ops/night-machine.md`](rikurozi_ops/night-machine.md) 2 章。
 
+`RIKUROZI_NIGHT_*` は、毎朝の数を動かす Render の cron (アプリとは別のサービス) だけが読む。一覧は [`rikurozi_ops/night-cron.md`](rikurozi_ops/night-cron.md) 2 章。
+
 ## 流れの見張り役 (ADR-051)
 
 どれも既定では、HubSpot への書き込み・会議の作成・投稿・AI の呼び出しをしない。変更後は再起動。
@@ -724,8 +726,8 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `FLOW_WRITE_REPORT_DRAFT` | `button` | 定期 MTG の報告書の下書きを取引に保存するボタン | `CRM_WRITES_ENABLED` | `src/flow/drafts/regular_report.rs` |
 | `FLOW_ZOOM_CREATE` | `button` | アポの引き継ぎで Zoom の会議を作るボタン | `ZOOM_ACCOUNT_ID`・`ZOOM_CLIENT_ID`・`ZOOM_CLIENT_SECRET` と、Zoom のアプリに会議を作る・予定を読む権限 | `src/flow/drafts/apo_handover.rs` |
 | `FLOW_ZOOM_CREATE_FIRST_MTG` | `button` | 初回 MTG の Zoom の会議を作るボタン | `FLOW_ZOOM_CREATE` と同じ | `src/flow/drafts/first_meeting.rs` |
-| `FLOW_MAEKAKU_SLACK` | `button`・`auto` | 前日確認のまとめの投稿 | `FLOW_ENABLED=1`・監査 DB・Bot のトークン・投稿先のチャンネル (Bot を入れておく)。`auto` で、営業日の朝に 1 日 1 通送る (時刻は設定 `maekaku.slack_time`、既定 08:00) | `src/flow/drafts/premeeting.rs` |
-| `FLOW_MAEKAKU_AI` | `auto` (`button` では呼ばない) | 前日確認の判定に MiniMax を使う。呼ぶのは、人が下書きを開いたときと、`FLOW_MAEKAKU_SLACK=auto` の朝のまとめを作るとき | `MINIMAX_API_KEY` | `src/flow/drafts/premeeting.rs` |
+| `FLOW_MAEKAKU_SLACK` | `button`・`auto` | 前日確認のまとめの投稿 | `FLOW_ENABLED=1`・監査 DB・Bot のトークン・投稿先のチャンネル (Bot を入れておく)。`auto` で、営業日の朝に今日と翌営業日の商談を、夕方に翌営業日の商談を 1 通ずつ送る (時刻は設定 `maekaku.slack_time` 既定 08:00 と `maekaku.evening_time` 既定 16:00。夕方は空にすると送らない)。「送れた」と言えない日 (出ていない・届いたか分からない・始められない) は、理由を付けて管理者の「土台の止まりの見張り」とオーナーの朝の知らせに出る | `src/flow/drafts/premeeting.rs` |
+| `FLOW_MAEKAKU_AI` | `auto` (`button` では呼ばない) | 前日確認の判定に MiniMax を使う。通話の文字起こしが HubSpot に残っていなければ Zoom から取る (HubSpot には書かない)。呼ぶのは、人が下書きを開いたときと、`FLOW_MAEKAKU_SLACK=auto` のまとめを作るとき。1 通話につき 1〜2 回 | `MINIMAX_API_KEY`・`ZOOM_ACCOUNT_ID`・`ZOOM_CLIENT_ID`・`ZOOM_CLIENT_SECRET` (Zoom が無いと、多くの取引が「要確認」になる) | `src/flow/drafts/premeeting.rs` |
 | `FLOW_MEETING_PREP_AI` | `button`・`auto` | 商談の下調べの 1 枚に MiniMax を使い、会社のサイトも読む | `MINIMAX_API_KEY` | `src/flow/drafts/meeting_prep.rs` |
 | `FLOW_ONE_ON_ONE_AI` | `auto` (`button` では呼ばない) | 1on1 の材料に MiniMax のまとめを足す | `MINIMAX_API_KEY` | `src/flow/drafts/one_on_one.rs` |
 | `FLOW_WRITE_OWNER` | なし (何を書いても `off`) | 取引の担当は書かない。案を見せるだけで、人が HubSpot で直す | - | `src/flow/drafts/apo_handover.rs` |
@@ -776,7 +778,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 
 ### on にする順 (案)
 
-段 1 → 2 → 3 の順。1 行ずつ入れて再起動し、「確かめること」を見てから次へ進む。段 4 (AI) は、再開が決まるまで入れない。
+段 1 → 2 → 3 の順。1 行ずつ入れて再起動し、「確かめること」を見てから次へ進む。段 4 (AI) は、MiniMax の再開が決まった (2027-01-01) ので入れてよい。前日確認の `FLOW_MAEKAKU_AI` は 2-4 と一緒に入れる。
 
 **共通の戻し方**: 値を外して再起動する。監査 DB の表は残っても害は無い。HubSpot に書いた値・作った会議・送った知らせは、設定を外しても戻らない。
 
@@ -803,7 +805,7 @@ HubSpot・シート・CloudSign・GitHub を読むだけ。この段で新しく
 | 2-1 | `NOTICE_DM_ENABLED=1`・`NOTICE_DM_OWNER_EMAIL` | もう入っていないかを見る (入っていれば、1-1 を入れた時点で「やること」の欄が増える)。Slack の Bot・宛先の表・`GOOGLE_SA_KEY_B64` (§1 の 15e〜15h) | 次の平日の朝、オーナーに 1 通だけ届く。件数が `/app/flow` と合う | 共通。欄だけ止めるなら `NOTICE_DM_FLOW_SECTION=0` |
 | 2-2 | `NOTICE_DM_RECIPIENTS` と `NOTICE_DM_DRY_RUN_RECIPIENTS=1` を同時に | 全員が `CONSULTING_TESTER_EMAILS` に入っている。役割の書き方 (`cs` / `manager`) | オーナーの 1 通に、だれに何件届くかが出る。書き方の誤りの行が無い | 共通 |
 | 2-3 | `NOTICE_DM_DRY_RUN_RECIPIENTS` を外す | 2-2 の件数と人が合っている | 次の平日の朝、本人に自分の分だけが届く | `NOTICE_DM_DRY_RUN_RECIPIENTS=1` に戻す。止めるなら `NOTICE_DM_RECIPIENTS` も外す |
-| 2-4 | `FLOW_MAEKAKU_SLACK=auto`・`FLOW_MAEKAKU_SLACK_CHANNEL` | **先に、別の仕組みで動いている前日確認の知らせを止める** (止めないと 2 通届く)。Bot をチャンネルに入れる。画面でまとめの文を読む | 次の営業日の朝、チャンネルに 1 通だけ届く | 共通。前の仕組みを動かし直す |
+| 2-4 | `FLOW_MAEKAKU_SLACK=auto`・`FLOW_MAEKAKU_SLACK_CHANNEL` | **先に、別の仕組みで動いている前日確認の知らせを止める** (止めないと 2 通届く)。Bot をチャンネルに入れる。画面でまとめの文を読む。`FLOW_MAEKAKU_AI=auto` も一緒に入れる (入れないと「前確済み」の判定は出ず、架電の記録がある取引は「要確認」になる) | 次の営業日の朝と夕方、チャンネルに 1 通ずつだけ届く。前の仕組みの投稿が無い | 共通。前の仕組みを動かし直す |
 
 #### 段 3: 書き込みと会議の作成
 
@@ -823,10 +825,10 @@ HubSpot・シート・CloudSign・GitHub を読むだけ。この段で新しく
 | 3-5 | `FLOW_ZOOM_CREATE=button` | Zoom のアプリに、会議を作る・予定を読む権限を足す | 試しに 1 件作り、日時・ホストが合い、もう一度押しても 2 つできない | 共通。作った会議は Zoom で消す |
 | 3-6 | `FLOW_ZOOM_CREATE_FIRST_MTG=button` | 3-5 が合っている | 同じ | 同じ |
 
-#### 段 4: AI (再開が決まるまで入れない)
+#### 段 4: AI
 
 | 順 | 入れる設定 | 入れる前に確かめること | 入れた後に確かめること | 戻し方 |
 |---|-----------|--------------------|--------------------|-------|
-| 4-1 | `FLOW_MEETING_PREP_AI=button`・`FLOW_MAEKAKU_AI=auto`・`FLOW_ONE_ON_ONE_AI=auto` を 1 つずつ | MiniMax の再開が決まっている。`MINIMAX_API_KEY` と枠の残り | 数件を元の文字起こしと読み比べ、引用が合う | 共通。材料だけを出す |
+| 4-1 | `FLOW_MEETING_PREP_AI=button`・`FLOW_ONE_ON_ONE_AI=auto` を 1 つずつ | `MINIMAX_API_KEY` と枠の残り | 数件を元の文字起こしと読み比べ、引用が合う | 共通。材料だけを出す |
 
 `FLOW_WRITE_OWNER`・`FLOW_WRITE_TARGETS` は、何を入れても動かない。

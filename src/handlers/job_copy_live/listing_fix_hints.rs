@@ -10,6 +10,10 @@
 //! 結果は巡回のシートのタブ「やり取りからの直し方」に置き、アプリの修正箇所の一覧（`/api/listing-check/fixes`）が読む。
 //! 求人票・HubSpot には書かない（「求人票の修正などはリアルでは行わない」）。毎朝 9 時以降に 1 回、
 //! 指摘の内容と元のやり取りの最新日が前回と同じ行は、前回の結果を使い MiniMax を呼ばない。単一インスタンス前提。
+//!
+//! 見せる範囲（D281・D275）: シートは今までどおり引用と要約も書く（開けるのはオーナーとサービスアカウントだけ）。
+//! アプリの口は、シートから読んだ引用と要約を、その行の取引の担当（取引の担当・コンサル担当）と管理者にだけ返す
+//! （[`gate_hint`]）。ほかの人には、根拠とやり取りの日付と種類だけを返す。
 use super::listing_checks::{self as checks, key_of_list_row, Key};
 use super::listing_fix_list::{self as fix, LIST_TAB};
 use super::JobReadService;
@@ -959,10 +963,15 @@ pub(super) fn start_worker(service: &Arc<JobReadService>) {
 }
 
 /// アプリの一覧に付ける形（鍵 → hint）。タブが無い・読めないときは空。
+/// 引用と要約は内側の項目（`_basis`・`_related`）に入れて返す。人に返す前に必ず [`gate_hint`] を通す。
 pub(super) async fn read_hints(sa: &GoogleSa, sheet: &str) -> HashMap<Key, Value> {
     let Ok(v) = fix::read_values(sa, sheet, TAB).await else {
         return HashMap::new();
     };
+    hints_from(&v)
+}
+
+fn hints_from(v: &[Vec<String>]) -> HashMap<Key, Value> {
     let head = v.first().cloned().unwrap_or_default();
     v.iter()
         .skip(1)
@@ -972,24 +981,138 @@ pub(super) async fn read_hints(sa: &GoogleSa, sheet: &str) -> HashMap<Key, Value
             if key.0.is_empty() || key.1.is_empty() {
                 return None;
             }
-            let related: Value =
-                serde_json::from_str(&c("関係するやり取り")).unwrap_or_else(|_| json!([]));
             let basis: Vec<String> = c("根拠")
                 .lines()
                 .filter(|l| !l.trim().is_empty())
                 .map(|l| l.trim().to_string())
                 .collect();
+            let related: Value =
+                serde_json::from_str(&c("関係するやり取り")).unwrap_or_else(|_| json!([]));
             // 前に作った行にも同じ抑えをかける（作り直しを待たない）
             let (confidence, value) = capped(&key.2, &c("確度"), &c("正しい値"), &basis);
+            let deals: Vec<String> = c("取引")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
             Some((
                 key,
                 json!({
                     "detail": c("直すところ（内容）"),
                     "confidence": confidence, "how": c("直し方"), "value": value,
-                    "basis": basis, "related": related, "made": c("作った日時"),
-                    "has_deal": !c("取引").is_empty(),
+                    "made": c("作った日時"),
+                    "has_deal": !deals.is_empty(),
+                    "_deals": deals, "_basis": basis, "_related": related,
                 }),
             ))
         })
         .collect()
 }
+
+/// 根拠の行に付ける種類（件名と引用を除いた形）。[`basis_text`] がシートに書く形と同じ。
+const BASIS_KINDS: [&str; 6] = [
+    "電話（要約）",
+    "メール（要約）",
+    "MTG（要約）",
+    "メール（顧客から届いた）",
+    "メール（弊社が送った）",
+    "メモ（弊社のメモ）",
+];
+
+/// 「2030-01-05」の形の日付だけを返す。
+fn plain_date(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    let ok = b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            _ => c.is_ascii_digit(),
+        });
+    ok.then_some(s)
+}
+
+/// 根拠の 1 行（「日付 種類（…・件名「…」）「引用」」）から、日付と種類だけを残す。件名も外す。
+/// 行の頭から見て、日付と決まった種類の後が件名・引用・行の終わりのどれかのときだけ返す。件名と引用の中身は見ないので、
+/// 中にかぎ括弧があっても漏れない。ほかの形の行（引用が改行で分かれた続き・日付の無い行など）は何も返さない。
+fn basis_head(line: &str) -> Option<String> {
+    let date = plain_date(line.get(..10)?)?;
+    let rest = line[10..].strip_prefix(' ')?;
+    BASIS_KINDS
+        .iter()
+        .find(|kind| {
+            let quoted = rest
+                .strip_prefix(**kind)
+                .is_some_and(|r| r.is_empty() || r.starts_with('「'));
+            let with_subject = kind
+                .strip_suffix('）')
+                .and_then(|k| rest.strip_prefix(k))
+                .is_some_and(|r| r.starts_with("・件名「"));
+            quoted || with_subject
+        })
+        .map(|kind| format!("{date} {kind}"))
+}
+
+/// 関係するやり取りの 1 件から、日付と種類だけを残す。知らない形の値は空にする。
+fn related_head(x: &Value) -> Value {
+    let date = x["date"].as_str().and_then(plain_date).unwrap_or("");
+    let kind = x["kind"]
+        .as_str()
+        .filter(|k| matches!(*k, "電話" | "メール" | "MTG"))
+        .unwrap_or("");
+    json!({"date": date, "kind": kind, "line": ""})
+}
+
+/// その行を見られない人に、「直し方」「正しい値」の代わりに出す文。
+const ASK_OWNER: &str = "担当に確かめる";
+
+/// 見る人ごとに、引用と要約を外す（D281）。その行の取引の担当（取引の担当・コンサル担当）と管理者だけが文を見られ、
+/// ほかの人には根拠の日付と種類、関係するやり取りの日付と種類だけを返す。取引が 2 つ以上の行は、全部を見られる人だけ
+/// （シートの行はどの取引のやり取りかを持たないため）。見られない人には、引用や要約の有無によらず、
+/// AI がやり取りを読んで書いた「直し方」と「正しい値」も、空でなければいつも [`ASK_OWNER`] に替える（言い回しや人の名前が
+/// 写ることがあるため）。内側の項目（`_deals`・`_basis`・`_related`）は必ず消す。
+pub(super) fn gate_hint(hint: &mut Value, scope: &super::deal_access::PromiseScope) {
+    let Some(map) = hint.as_object_mut() else {
+        return;
+    };
+    let deals: Vec<String> = map
+        .remove("_deals")
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let basis: Vec<String> = map
+        .remove("_basis")
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let related: Vec<Value> = map
+        .remove("_related")
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let full = !deals.is_empty() && deals.iter().all(|d| scope.allows(d));
+    let (basis, related, hidden) = if full {
+        (basis, related, false)
+    } else {
+        let short: Vec<String> = basis.iter().filter_map(|l| basis_head(l)).collect();
+        let hidden = short != basis
+            || related
+                .iter()
+                .any(|x| x["line"].as_str().is_some_and(|l| !l.is_empty()));
+        let related = related.iter().map(related_head).collect();
+        (short, related, hidden)
+    };
+    if !full {
+        for k in ["how", "value"] {
+            if map
+                .get(k)
+                .is_some_and(|v| v.as_str().is_none_or(|s| !s.trim().is_empty()))
+            {
+                map.insert(k.into(), json!(ASK_OWNER));
+            }
+        }
+    }
+    map.insert("basis".into(), json!(basis));
+    map.insert("related".into(), json!(related));
+    map.insert("text_hidden".into(), json!(hidden));
+}
+
+#[cfg(test)]
+#[path = "listing_fix_hints_tests.rs"]
+mod tests;

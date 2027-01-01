@@ -80,6 +80,8 @@ const REPORTS_WAIT: Duration = Duration::from_secs(45);
 pub const SETTINGS_KEY: &str = "config";
 /// 担当の対応表 (3-2) が確かめた役割を入れる鍵 (JSON: 役割名 → メール)
 pub const ROLES_KEY: &str = "roles";
+/// 配る前の預かり役を入れる鍵 (D287)。この役割を知らない前の版に戻しても、`roles` がそのまま読めるよう分ける
+pub const HOLDERS_KEY: &str = "holders";
 
 /// `FLOW_ENABLED` が `1` / `true` / `on` / `yes` か
 /// `now` から見た経過時間 (時計が戻ったときは 0)。周回の時刻を引数で受けるので、試験でも同じに動く
@@ -113,6 +115,8 @@ pub struct StoredSettings {
     pub confirmed_roles: Option<BTreeMap<String, String>>,
     /// 鍵 `roles` があるが読めなかった (決まりの表の roles を使っている)
     pub roles_unreadable: bool,
+    /// 鍵 `holders` (預かり役) があるが読めなかった。ほかの確かめた役割はそのまま使う
+    pub holders_unreadable: bool,
     /// 名前の分かっているユニット (確かめた所属と、担当の対応表の候補から)
     pub units: BTreeSet<String>,
     /// 確かめたユニットの所属 (鍵 `unit_members`)。使うときは `units::load` を通す
@@ -627,13 +631,14 @@ impl FlowState {
         p.read_at.is_some().then(|| p.list.clone())
     }
 
-    /// 配る前の預かりの人の見分け方 (J03 の決まり。無ければ既定)
-    pub(crate) async fn holding(&self, audit: Option<&AuditDb>) -> HoldingSpec {
-        Self::effective(&self.settings(audit).await)
-            .rules
-            .into_iter()
-            .find_map(|r| r.holding)
-            .unwrap_or_default()
+    /// 配る前の預かりの人の見分け方 (J03 の決まり。無ければ既定) と、役割 → メールの表
+    pub(crate) async fn holding(
+        &self,
+        audit: Option<&AuditDb>,
+    ) -> (HoldingSpec, BTreeMap<String, String>) {
+        let cfg = Self::effective(&self.settings(audit).await);
+        let spec = (cfg.rules.into_iter()).find_map(|r| r.holding);
+        (spec.unwrap_or_default(), cfg.roles)
     }
 
     /// プロセスに 1 つの状態 (`FLOW_ENABLED` は最初に読んだ値)
@@ -1158,6 +1163,9 @@ impl FlowState {
             }
         }
         let settings = self.settings(audit).await;
+        // 預かり役をまだ読めていない (形が違う・起動してから一度も設定を読めていない)
+        let holders_unread = settings.holders_unreadable
+            || (audit.is_some() && self.settings.lock().is_ok_and(|g| g.is_none()));
         if settings.unreadable {
             problems
                 .push("保存された決まりの表が読めないので、既定の決まりを使っています".to_string());
@@ -2847,6 +2855,7 @@ impl FlowState {
             .filter(|r| r.rule.aggregate == Some(Aggregate::Holding))
         {
             super::detect::apply_holding(rule, &mut tasks, &ctx);
+            problems.extend(super::detect::holders_note(rule, &ctx, holders_unread));
         }
         // 済みにした行には、ほかの決まりは譲らない
         let (hidden, mut tasks): (Vec<FlowTask>, Vec<FlowTask>) =
@@ -3806,9 +3815,10 @@ pub(super) fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
     let rows = audit
         .turso()
         .query(
-            "SELECT key, value, updated_by, updated_at FROM flow_settings WHERE key IN (?1, ?2, ?3, ?4)",
+            "SELECT key, value, updated_by, updated_at FROM flow_settings WHERE key IN (?1, ?2, ?3, ?4, ?5)",
             &[
                 &SETTINGS_KEY,
+                &HOLDERS_KEY,
                 &ROLES_KEY,
                 &super::roles::KEY_ROLE_CANDIDATES,
                 &super::units::KEY,
@@ -3832,10 +3842,17 @@ pub(super) fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
                 out.updated_at = s("updated_at");
             }
             ROLES_KEY => match parse_confirmed_roles(&s("value")) {
-                Ok(m) => out.confirmed_roles = Some(m),
+                Ok(m) => out.confirmed_roles.get_or_insert_default().extend(m),
                 Err(e) => {
                     tracing::warn!(reason = %e, "flow: 確かめた役割を読めませんでした");
                     out.roles_unreadable = true;
+                }
+            },
+            HOLDERS_KEY => match super::rules::parse_holders(&s("value")) {
+                Ok(m) => out.confirmed_roles.get_or_insert_default().extend(m),
+                Err(e) => {
+                    tracing::warn!(reason = %e, "flow: 預かり役を読めませんでした");
+                    out.holders_unreadable = true;
                 }
             },
             super::units::KEY => {

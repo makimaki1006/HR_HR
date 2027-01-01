@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 /// 既定の決まりの表 (値はすべて仮)。
 pub const DEFAULT_RULES_JSON: &str = include_str!("default_rules.json");
 
-/// 役割の名前 (この 8 つだけ。書き間違いを検査で止めるため)。
-pub const KNOWN_ROLES: [&str; 8] = [
+/// 役割の名前 (この 9 つだけ。書き間違いを検査で止めるため)。
+pub const KNOWN_ROLES: [&str; 9] = [
     "事業部長",
     "マネージャー",
     "SV",
@@ -29,19 +29,36 @@ pub const KNOWN_ROLES: [&str; 8] = [
     "管理",
     "ユニット長",
     FIRST_CONTACT,
+    HOLDER,
 ];
 
 /// 応募の一次対応をする人 (D245)。何人でも選べる役割で、役割 → メールの表では
 /// 「一次対応の担当:メール」を鍵にする (1 人に 1 行)
 pub const FIRST_CONTACT: &str = "一次対応の担当";
 
+/// 配る前のリストを持つ人 (D287)。何人でも選べる (鍵の形は [`FIRST_CONTACT`] と同じ)。
+/// 「まだ架電していない取引」の数え方の印だけで、「やること」の受け取り手にはしない。
+/// 保存は、ほかの確かめた役割とは別の鍵 (`worker::HOLDERS_KEY`)。この役割を知らない前の版は、
+/// 知らない役割が 1 つでも混じると全部を読めないものとするので、`roles`・`config` には書かない
+pub const HOLDER: &str = "預かり役";
+
+/// 何人でも選べる役割か (表の鍵の後ろは、その人のメール)
+pub fn is_many(role: &str) -> bool {
+    [FIRST_CONTACT, HOLDER].contains(&role)
+}
+
+/// 「やること」の担当にできる役割か
+fn can_receive(role: &str) -> bool {
+    KNOWN_ROLES.contains(&role) && role != HOLDER
+}
+
 /// ユニットごとに 1 人の役割。役割 → メールの表では「ユニット長:ユニットの名前」を鍵にする ([`role_key`])。
 /// ほかの役割は役割ごとに 1 人
 pub const UNIT_LEAD: &str = "ユニット長";
 
-/// 役割 → メールの表の鍵 (ユニット長はユニットの名前、一次対応の担当はその人のメールを `unit` に入れる)
+/// 役割 → メールの表の鍵 (ユニット長はユニットの名前、何人でも選べる役割はその人のメールを `unit` に入れる)
 pub fn role_key(role: &str, unit: &str) -> String {
-    if role == FIRST_CONTACT {
+    if is_many(role) {
         format!("{role}:{}", unit.trim().to_ascii_lowercase())
     } else if role == UNIT_LEAD {
         format!("{role}:{}", unit.trim())
@@ -63,16 +80,16 @@ pub fn role_label(role: &str, unit: &str) -> String {
 pub fn split_role_key(key: &str) -> (&str, &str) {
     match key.split_once(':') {
         Some((UNIT_LEAD, unit)) => (UNIT_LEAD, unit),
-        Some((FIRST_CONTACT, email)) => (FIRST_CONTACT, email),
+        Some((role, email)) if is_many(role) => (role, email),
         _ => (key, ""),
     }
 }
 
-/// 使える鍵か (ユニット長にはユニットの名前、一次対応の担当にはメールが要る)
+/// 使える鍵か (ユニット長にはユニットの名前、何人でも選べる役割にはメールが要る)
 pub fn known_role_key(key: &str) -> bool {
     let (role, unit) = split_role_key(key);
     KNOWN_ROLES.contains(&role)
-        && (![UNIT_LEAD, FIRST_CONTACT].contains(&role) || !unit.trim().is_empty())
+        && (!(role == UNIT_LEAD || is_many(role)) || !unit.trim().is_empty())
 }
 
 /// ユニット長の鍵なら、ユニットの名前 (ほかの役割の鍵の後ろは、ユニットとして読まない)
@@ -601,7 +618,7 @@ pub enum Aggregate {
     Owner,
     /// 担当ごとに 1 行にまとめる (記録は普通に読み、判定してから担当で分ける)。件数の多い決まり用
     OwnerRows,
-    /// 配る前の預かり: `holding.from` の担当ごとの件数が `holding.threshold` 以上の人を 1 行ずつ出す
+    /// 配る前の預かり: `holding.from` の担当ごとの件数のうち、預かり役の人の分を 1 行ずつ出す
     /// (HubSpot は読まない)。その人の分は `from` の決まりから外す
     Holding,
     /// 全部で 1 行。記録は読まず Search の total だけで数える (数千件ある決まり用。数え方は [`Self::Owner`] と同じく周回の外)
@@ -750,15 +767,9 @@ fn d_holding_threshold() -> u32 {
 pub struct HoldingSpec {
     /// 件数をもらう決まり (担当ごとの件数 `aggregate: "owner"` の決まり)
     pub from: String,
-    /// この件数以上を持つ人を預かりと見る (仮)
+    /// 預かり役 ([`HOLDER`]) を 1 人も使えない間だけ、この件数以上を持つ人を仮に預かりと見る (D287)
     #[serde(default = "d_holding_threshold")]
     pub threshold: u32,
-    /// 件数によらず預かりと見る人 (担当者 ID かメール)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub include: Vec<String>,
-    /// 件数によらず預かりと見ない人 (担当者 ID かメール)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub exclude: Vec<String>,
     /// 人ごとに分けず、配る人の 1 回の作業として 1 行にする (D248)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub one_row: bool,
@@ -769,26 +780,8 @@ impl Default for HoldingSpec {
         Self {
             from: String::new(),
             threshold: d_holding_threshold(),
-            include: vec![],
-            exclude: vec![],
             one_row: false,
         }
-    }
-}
-
-impl HoldingSpec {
-    /// この人 (担当者 ID・メール) を預かりと見るか
-    pub fn holds(&self, owner_id: &str, email: &str, count: u32) -> bool {
-        let hit = |list: &[String]| {
-            list.iter().any(|x| {
-                let x = x.trim();
-                !x.is_empty() && (x == owner_id || x.eq_ignore_ascii_case(email.trim()))
-            })
-        };
-        if hit(&self.exclude) {
-            return false;
-        }
-        hit(&self.include) || count >= self.threshold
     }
 }
 
@@ -1455,8 +1448,13 @@ impl FlowConfig {
             }
         }
         for (role, email) in self.roles.iter().chain(&self.role_candidates) {
+            // 決まりの表に書くと、この役割を知らない前の版が表の全部を読めなくなる
+            if split_role_key(role).0 == HOLDER {
+                e.push(format!(
+                    "「{HOLDER}」は決まりの表に書けません。役割の画面で選んでください"
+                ));
             // 表に役割の名前だけを並べておく書き方 (人は空) も許す
-            if !known_role_key(role) && !(role == FIRST_CONTACT && email.is_empty()) {
+            } else if !known_role_key(role) && !(role == FIRST_CONTACT && email.is_empty()) {
                 e.push(format!("役割「{role}」は決まった名前ではありません（ユニット長は「ユニット長:ユニットの名前」、一次対応の担当は「一次対応の担当:メール」）"));
             }
             if !email.is_empty() && !looks_like_email(email) {
@@ -1769,12 +1767,12 @@ impl Rule {
                     props.push(x)
                 }
                 Assignee::Role(r) => {
-                    if !KNOWN_ROLES.contains(&r.as_str()) {
+                    if !can_receive(r) {
                         e.push(p(format!("役割「{r}」は決まった名前ではありません")));
                     }
                 }
                 Assignee::RoleWhile(w) => {
-                    if !KNOWN_ROLES.contains(&w.role.as_str())
+                    if !can_receive(&w.role)
                         || w.pipeline.trim().is_empty()
                         || w.note.trim().is_empty()
                         || w.conditions.is_empty()
@@ -1796,7 +1794,7 @@ impl Rule {
                     }
                 }
                 Assignee::Instead(r) => {
-                    if !KNOWN_ROLES.contains(&r.as_str()) || r == UNIT_LEAD {
+                    if !can_receive(r) || r == UNIT_LEAD {
                         e.push(p(format!("役割「{r}」は決まった名前ではありません")));
                     }
                     if !owner_seen {
@@ -2237,6 +2235,22 @@ pub fn parse_confirmed_roles(json: &str) -> Result<BTreeMap<String, String>, Str
         }
     }
     Ok(m)
+}
+
+/// 鍵 `holders` に入れる預かり役 (「預かり役:メール」→ メール)。ほかの役割が混じれば全体を読めないものとする
+pub fn parse_holders(json: &str) -> Result<BTreeMap<String, String>, String> {
+    let m = parse_confirmed_roles(json)?;
+    match m.keys().find(|k| split_role_key(k).0 != HOLDER) {
+        Some(_) => Err(format!("{HOLDER}でない役割が入っています")),
+        None => Ok(m),
+    }
+}
+
+/// 確かめた役割を、鍵 `roles` に書く分と、鍵 `holders` に書く預かり役に分ける
+pub fn split_holders(
+    all: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    (all.clone().into_iter()).partition(|(k, _)| split_role_key(k).0 != HOLDER)
 }
 
 fn looks_like_email(s: &str) -> bool {

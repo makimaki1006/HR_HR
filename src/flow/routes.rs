@@ -815,6 +815,7 @@ async fn put_rules(
         Ok(Ok(mut s)) => {
             s.confirmed_roles = prev.confirmed_roles;
             s.roles_unreadable = prev.roles_unreadable;
+            s.holders_unreadable = prev.holders_unreadable;
             s.units = prev.units;
             ctx.flow.set_settings(s).await;
             (

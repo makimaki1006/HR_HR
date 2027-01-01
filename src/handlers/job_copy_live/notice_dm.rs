@@ -81,9 +81,6 @@ const WINDOW_MIN: i64 = 75;
 const STUCK_MIN: i64 = 10;
 /// Slack がはっきり断ったとき (届いていないと分かるとき) だけ、この回数まで送る。
 const ATTEMPTS: u32 = 3;
-/// `ok:false` でも、Slack の説明では「一部が成功したかもしれない」もの。届いたか分からないとする。
-/// (`chat_post` のほかの使い手の動きは変えない)
-const PARTIAL: [&str; 2] = ["slack error: internal_error", "slack error: fatal_error"];
 const POLL: Duration = Duration::from_secs(60);
 /// 応募が急に減った案件の結果を受け取る上限 (計算そのものは裏で走る)。
 const DROPS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1781,7 +1778,11 @@ impl Worker {
         for attempt in 1..=ATTEMPTS {
             match slack_bot::chat_post(&self.http, &self.cfg.api, &self.cfg.token, body).await {
                 Ok(_) => return (store::SENT, String::new()),
-                Err(e) if e.maybe_sent || PARTIAL.contains(&e.reason.as_str()) => {
+                Err(e)
+                    if e.maybe_sent
+                        || crate::crm::talk_review::slack_bot::MAYBE_POSTED
+                            .contains(&e.reason.as_str()) =>
+                {
                     tracing::error!(error = %e.reason, "知らせの DM: 届いたか分かりません。送り直しません");
                     return (store::UNKNOWN, e.reason);
                 }

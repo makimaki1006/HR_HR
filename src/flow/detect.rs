@@ -2152,9 +2152,57 @@ pub fn sort_tasks(tasks: &mut [FlowTask]) {
     });
 }
 
+/// 名指しした預かり役の担当者 ID と、担当者の一覧に見つからない人の数 (D287)。
+/// 退職した人も見つかったうちに入れる (その人の取引は担当の付け直しに出る)
+pub(super) fn named_holders(
+    roles: &BTreeMap<String, String>,
+    owners: &HashMap<String, OwnerInfo>,
+) -> (HashSet<String>, usize) {
+    let named = super::rules::people_of_role(roles, super::rules::HOLDER);
+    let mut ids = HashSet::new();
+    let mut missing = 0;
+    for email in named {
+        let before = ids.len();
+        ids.extend(
+            (owners.iter())
+                .filter(|(_, o)| o.email.trim().eq_ignore_ascii_case(&email))
+                .map(|(id, _)| id.clone()),
+        );
+        missing += usize::from(ids.len() == before);
+    }
+    (ids, missing)
+}
+
+/// 預かり役を使えないとき・一部が見つからないときに、画面に出す文 (`unread`: 確かめた役割を読めていない)
+pub(super) fn holders_note(rule: &ResolvedRule, ctx: &DetectCtx, unread: bool) -> Option<String> {
+    let spec = rule.rule.holding.as_ref()?;
+    // 担当者の一覧を読めていない間は、見つからないとは言えない (件数もまだ出ていない)
+    if ctx.owners.is_empty() {
+        return None;
+    }
+    let (ids, missing) = named_holders(ctx.roles, ctx.owners);
+    let label = &rule.rule.label;
+    if !ids.is_empty() {
+        return (missing > 0).then(|| {
+            format!("「{label}」: 預かり役のうち {missing} 人が HubSpot の担当者に見つかりません（役割の画面で確かめてください）")
+        });
+    }
+    let why = match (missing > 0, unread) {
+        (true, _) => "選んだ預かり役が HubSpot の担当者に見つかりません",
+        (false, true) => "預かり役をまだ読めていません",
+        (false, false) => "預かり役が選ばれていません（役割の画面で選べます）",
+    };
+    Some(format!(
+        "「{label}」: {why}。それまでは、まだ架電していない取引を {} 件以上持つ人を、仮に配る前の預かりと見ています",
+        spec.threshold
+    ))
+}
+
 /// 配る前の預かり (`aggregate: "holding"`): `holding.from` の担当ごとの件数の行のうち、
-/// 預かりと見る人の行を外し、その人ごとに 1 行ずつこの決まりの「やること」にする。
-/// 同じ人の新しい分と前から残っている分 (`:before`) は、件数を足して決め、それぞれの行を移す
+/// 預かり役の人の行を外し、その人ごとに 1 行ずつこの決まりの「やること」にする。
+/// 同じ人の新しい分と前から残っている分 (`:before`) は、それぞれの行を移す。
+/// 預かり役を 1 人も使えない間だけ、件数 (2 つの合計) が `holding.threshold` 以上の人を仮に預かりと見る。
+/// 選ぶ前に架電の件数が急に膨らんだり、預かりが黙って 0 件になったりしないようにするため (D287)
 pub fn apply_holding(rule: &ResolvedRule, tasks: &mut Vec<FlowTask>, ctx: &DetectCtx) {
     let Some(spec) = rule.rule.holding.as_ref() else {
         return;
@@ -2176,6 +2224,7 @@ pub fn apply_holding(rule: &ResolvedRule, tasks: &mut Vec<FlowTask>, ctx: &Detec
             *total.entry(id).or_default() += t.count.unwrap_or(0);
         }
     }
+    let (named, _) = named_holders(ctx.roles, ctx.owners);
     let holders: HashSet<String> = total
         .into_iter()
         .filter(|(id, n)| {
@@ -2183,8 +2232,11 @@ pub fn apply_holding(rule: &ResolvedRule, tasks: &mut Vec<FlowTask>, ctx: &Detec
             if id == "none" {
                 return false;
             }
-            let email = ctx.owners.get(id).map(|o| o.email.as_str()).unwrap_or("");
-            spec.holds(id, email, *n)
+            if named.is_empty() {
+                *n >= spec.threshold
+            } else {
+                named.contains(id)
+            }
         })
         .map(|(id, _)| id)
         .collect();
