@@ -85,10 +85,13 @@ def heartbeat(name):
     say(f'heartbeat failed name={name} reason={reason}')
 
 
-def month_cost(minutes, sent):
-    """この回が 31 日続いたときの月の費用 (ドル) の上の見込み。
+def month_cost(runs):
+    """直近の日の平均が 31 日続いたときの、月の費用 (ドル) の上の見込み。runs = [日, 分, 送った量]。
+    全体を送る日と変わった分だけの日があるので、1 回でなく平均で見る。
     cron は 1 分 0.00058 ドル (最低 1 ドル)、送る量は込みの分を全部使い切っているとして 1GB 0.15 ドル。"""
-    return max(1.0, minutes * 31 * 0.00058) + sent / 1e9 * 31 * 0.15
+    days = len({r[0] for r in runs})
+    return (max(1.0, sum(r[1] for r in runs) / days * 31 * 0.00058)
+            + sum(r[2] for r in runs) / days / 1e9 * 31 * 0.15)
 
 
 class Night:
@@ -142,21 +145,27 @@ class Night:
     # --- DB を下ろす・軽くする ---
 
     def restore(self, r2, box, versions):
-        """新しい版から順に試し、確かめの通った最初の版を使う。"""
+        """新しい版から順に試し、確かめの通った最初の版と、その DB のページの控えを返す。"""
         for v in versions:
-            need = v['bytes'] + v['db_bytes'] * 1.3 + 2 * GIB
+            need = max(x['bytes'] for x in v['parts']) + v['db_bytes'] * 1.3 + 2 * GIB
             if shutil.disk_usage(self.work).free < need:
                 raise Failed('disk')
             packed = os.path.join(self.work, 'prev.zst.age')
             try:
-                if r2.get_file(v['key'], packed) != (v['bytes'], v['sha256']):
-                    raise store.StoreError('下ろした物が違います')
-                with open(self.db, 'wb') as f:
-                    box.unpack(packed, f)
-                if store.file_sha256(self.db) != v['db_sha256']:
+                for i, part in enumerate(v['parts']):  # 全体を 1 つ、そのあと変わった分を順に重ねる
+                    if r2.get_file(part['key'], packed) != (part['bytes'], part['sha256']):
+                        raise store.StoreError('下ろした物が違います')
+                    if i:
+                        box.apply_changes(packed, self.db)
+                    else:
+                        with open(self.db, 'wb') as f:
+                            box.unpack(packed, f)
+                os.truncate(self.db, v['db_bytes'])
+                sha, pages = store.scan(self.db)
+                if sha != v['db_sha256']:
                     raise store.StoreError('ほどいた DB が違います')
-                say(f'step=restore ok until={v["until"]} db_gib={v["db_bytes"] / GIB:.2f}')
-                return v
+                say(f'step=restore ok until={v["until"]} db_gib={v["db_bytes"] / GIB:.2f} parts={len(v["parts"])}')
+                return v, pages
             except store.StoreError as e:
                 say(f'step=restore bad until={v["until"]} reason={e}')
                 self.warnings.append('restore_older')
@@ -358,7 +367,7 @@ def main():
         versions = [v for v in versions if v['until'] < until]
         say(f'start until={until} versions={len(versions)}')
         night = Night(work, until, a.handoff)
-        previous = night.restore(r2, box, versions)
+        previous, pages = night.restore(r2, box, versions)
         versions = versions[versions.index(previous):]  # 使えなかった新しい版は残さない
         store.trim(night.db, say)
         meetings = night.read(deadline)
@@ -371,15 +380,17 @@ def main():
         peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
         say(f'size work_gib={used / GIB:.2f} child_peak_mib={peak:.0f}')
         numbers = night.pack_numbers(box)
-        kept = store.publish(r2, box, night.db, until, work, versions, night.warnings, say)
-        say(f'step=publish ok versions={len(kept)}')
+        current = store.publish(r2, box, night.db, until, work, versions, (previous, pages), night.warnings,
+                                current.get('runs', []), lambda: (time.monotonic() - T0) / 60,
+                                os.path.getsize(numbers[0]), say)
+        say(f'step=publish ok versions={len(current["versions"])}')
         night.put_numbers(r2, *numbers)
         try:
-            say(f'step=prune removed={store.prune(r2, kept)}')
+            say(f'step=prune removed={store.prune(r2, current['versions'])}')
         except store.StoreError as e:
             say(f'step=prune warn reason={e}')
         minutes = (time.monotonic() - T0) / 60
-        month = month_cost(minutes, r2.sent)
+        month = month_cost(current['runs'])
         say(f'cost minutes={minutes:.0f} sent_mb={r2.sent / 1e6:.0f} month_usd_max={month:.2f} '
             f'limit={COST_LIMIT} over={"yes" if month > COST_LIMIT else "no"}')
         say(f'RESULT ok until={until} warnings={",".join(night.warnings) or "none"} elapsed={minutes * 60:.0f}s')

@@ -1,13 +1,18 @@
 """毎朝の数の DB を、暗号化して Cloudflare R2 に置く・下ろす・切り替える (docs/rikurozi_ops/night-cron.md)。
 
 置き場の中:
-  current.json                        いまの版の目印。版は新しい順に 3 つまで。秘密も顧客の情報も入れない
-  db/<日>-<時刻>.zst.age              DB (zstd で圧縮し、age で暗号化)
+  current.json                        いまの版の目印。版は新しい順。秘密も顧客の情報も入れない
+  db/<日>-<時刻>.full.zst.age         DB の全体 (zstd で圧縮し、age で暗号化)
+  db/<日>-<時刻>.part.zst.age         前の版から変わったページだけ (同じく圧縮と暗号化)
   numbers/<日>-<時刻>.tar.zst.age     その日に作った数 (Mac の分と比べる用)
+
+送る量 (費用) を抑えるため、毎日送るのは変わったページだけで、全体は 7 回に 1 回。1 つの版は「全体 1 つ + その後の
+変わった分を順に」で表し (parts)、どの版からも、その日の DB がそのまま戻る。
 
 新しい版は別の名前で置き、下ろし直して中身が同じと確かめてから、最後に current.json を書き換える。
 途中で落ちても、current.json は前の版を指したまま残る。鍵・接続先・中身は、ログにも失敗の文にも出さない。
 """
+import contextlib
 import datetime
 import hashlib
 import hmac
@@ -23,6 +28,10 @@ import xml.etree.ElementTree as ET
 
 CHUNK = 1 << 22
 KEEP = 3
+PAGE = 4096
+MAX_PARTS = 7  # 1 つの版をつなぐ数の上限。これに届いたら全体を置き直す
+PART_RATE = 0.6  # 変わった分が全体のこの割合を超えるなら、全体を置き直す
+RUNS = 14  # 費用の見込みに使う、直近の日の数
 CURRENT = 'current.json'
 EMPTY = hashlib.sha256(b'').hexdigest()
 # 窓を広げる (--long) と、-3 より 1 割あまり小さくなる。戻すときも同じ窓が要る
@@ -167,6 +176,7 @@ class R2:
 def trim(path, say=print):
     """使わない控え (ops_raw_links。書くだけで、どこからも読まない) を空にする。空きが大きければ詰め直す。"""
     db = sqlite3.connect(path, isolation_level=None)
+    db.execute('PRAGMA secure_delete = ON')  # 空いた所を 0 で埋める (古い中身を送らない・よく縮む)
     db.execute('DELETE FROM ops_raw_links')
     free, page = (db.execute(f'PRAGMA {p}').fetchone()[0] for p in ('freelist_count', 'page_size'))
     small = path + '.small' if free * page > 2**29 else None
@@ -178,6 +188,27 @@ def trim(path, say=print):
         say(f'step=compact ok db_gib={os.path.getsize(path) / 2**30:.2f}')
 
 
+def page_hash(page):
+    return hashlib.blake2b(page, digest_size=16).digest()
+
+
+def scan(path, before=None, out=None):
+    """DB を 1 回読み、SHA-256 と、ページごとの控え (16 バイトずつ) を返す。
+    before (前の控え) を渡すと、前と違うページを「番号 4 バイト + 中身」の形で out に流す。"""
+    h, pages, i = hashlib.sha256(), bytearray(), 0
+    with open(path, 'rb') as f:
+        while block := f.read(CHUNK):
+            h.update(block)
+            for at in range(0, len(block), PAGE):
+                page = block[at:at + PAGE]
+                mark = page_hash(page)
+                pages += mark
+                if before is not None and mark != before[i * 16:i * 16 + 16]:
+                    out(i.to_bytes(4, 'big') + page)
+                i += 1
+    return h.hexdigest(), pages
+
+
 def file_sha256(path):
     h = hashlib.sha256()
     with open(path, 'rb') as f:
@@ -186,36 +217,57 @@ def file_sha256(path):
     return h.hexdigest()
 
 
-def run_pipe(commands, out, first_input=None):
-    """コマンドをつないで流し、最後の出力を out (書けるファイルか、かたまりを受け取る関数) に渡す。
-    first_input はかたまりを順に出す物で、先頭のコマンドに流し込む。"""
+@contextlib.contextmanager
+def pipe_in(commands, out):
+    """コマンドをつないで始め、先頭に流し込む関数を渡す。終わりに、どれか 1 つでも失敗していれば止める。"""
     procs = []
-    sink = callable(out)
     try:
         for i, c in enumerate(commands):
-            stdin = procs[-1].stdout if procs else (subprocess.PIPE if first_input else subprocess.DEVNULL)
-            stdout = subprocess.PIPE if sink or i < len(commands) - 1 else out
-            procs.append(subprocess.Popen(c, stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL))
+            procs.append(subprocess.Popen(c, stdin=procs[-1].stdout if procs else subprocess.PIPE,
+                                          stdout=subprocess.PIPE if i < len(commands) - 1 else out,
+                                          stderr=subprocess.DEVNULL))
             if len(procs) > 1:
                 procs[-2].stdout.close()
-        if first_input:
-            try:
-                for block in first_input:
-                    procs[0].stdin.write(block)
-                procs[0].stdin.close()
-            except BrokenPipeError:
-                pass
-        if sink:
+        try:
+            yield procs[0].stdin.write
+            procs[0].stdin.close()
+        except BrokenPipeError:
+            pass
+        check(procs)
+    finally:
+        kill(procs)
+
+
+def pipe_out(commands, out):
+    """コマンドをつないで流し、最後の出力を out (書けるファイルか、かたまりを受け取る関数) に渡す。"""
+    procs = []
+    try:
+        for i, c in enumerate(commands):
+            last = i == len(commands) - 1
+            procs.append(subprocess.Popen(c, stdin=procs[-1].stdout if procs else subprocess.DEVNULL,
+                                          stdout=out if last and not callable(out) else subprocess.PIPE,
+                                          stderr=subprocess.DEVNULL))
+            if len(procs) > 1:
+                procs[-2].stdout.close()
+        if callable(out):
             while block := procs[-1].stdout.read(CHUNK):
                 out(block)
-        failed = [p.args[0] for p in procs if p.wait() != 0]
+        check(procs)
     finally:
-        for p in procs:
-            if p.poll() is None:
-                p.kill()
-                p.wait()
+        kill(procs)
+
+
+def check(procs):
+    failed = [p.args[0] for p in procs if p.wait() != 0]
     if failed:
         raise StoreError(f'失敗した道具: {",".join(failed)}')
+
+
+def kill(procs):
+    for p in procs:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
 
 
 class Box:
@@ -236,54 +288,96 @@ class Box:
     def pack(self, path, dest):
         """圧縮して暗号化する。元と、できた物の SHA-256 を返す。"""
         h = hashlib.sha256()
-
-        def blocks():
-            with open(path, 'rb') as f:
+        with open(path, 'rb') as f, open(dest, 'wb') as out:
+            with pipe_in([ZSTD, ['age', '-r', self.public]], out) as write:
                 while block := f.read(CHUNK):
                     h.update(block)
-                    yield block
-        with open(dest, 'wb') as out:
-            run_pipe([ZSTD, ['age', '-r', self.public]], out, first_input=blocks())
+                    write(block)
         return h.hexdigest(), file_sha256(dest)
 
+    def pack_changes(self, path, before, dest):
+        """前の控えと違うページだけを、圧縮して暗号化する。(DB の SHA-256, できた物の SHA-256, 中身の SHA-256)"""
+        plain = hashlib.sha256()
+        with open(dest, 'wb') as f:
+            with pipe_in([ZSTD, ['age', '-r', self.public]], f) as write:
+                def out(block):
+                    plain.update(block)
+                    write(block)
+                sha, _ = scan(path, before, out)
+        return sha, file_sha256(dest), plain.hexdigest()
+
+    def apply_changes(self, path, db):
+        """変わったページを DB のファイルに書き戻す。"""
+        rest, size = bytearray(), PAGE + 4
+        with open(db, 'r+b') as f:
+            def write(block):
+                rest.extend(block)
+                whole = len(rest) // size * size
+                for at in range(0, whole, size):
+                    f.seek(int.from_bytes(rest[at:at + 4], 'big') * PAGE)
+                    f.write(rest[at + 4:at + size])
+                del rest[:whole]
+            self.unpack(path, write)
+        if rest:
+            raise StoreError('変わった分の形が違います')
+
     def unpack(self, path, out):
-        run_pipe([['age', '-d', '-i', self.identity, path], UNZSTD], out)
+        pipe_out([['age', '-d', '-i', self.identity, path], UNZSTD], out)
 
 
-def publish(r2, box, db, until, work, previous, warnings=(), say=print):
-    """DB を新しい版として置き、下ろし直して同じと確かめてから current.json を切り替える。"""
+def publish(r2, box, db, until, work, previous, before=None, warnings=(), runs=(), minutes=None, extra=0, say=print):
+    """DB を新しい版として置き、下ろし直して同じと確かめてから current.json を切り替える。新しい目印の中身を返す。
+
+    before = (元にした版, その DB のページの控え)。あれば、変わったページだけを送る。無い・つなぎすぎ・変わりすぎなら全体。
+    runs = 前までの回の [日, 分, 送った量]。extra = この後に送る量 (費用の見込みに入れる)。
+    minutes = ここまでの分を返す関数。無ければ (最初に置くとき) 費用に数えない。"""
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-    key = f'db/{until}-{stamp}.zst.age'
     packed = os.path.join(work, 'new.zst.age')
-    plain_sha, packed_sha = box.pack(db, packed)
+    parts = []
+    if before and len(before[0]['parts']) < MAX_PARTS:
+        db_sha, packed_sha, plain_sha = box.pack_changes(db, before[1], packed)
+        if os.path.getsize(packed) <= before[0]['parts'][0]['bytes'] * PART_RATE:
+            parts = before[0]['parts']
+    if not parts:
+        plain_sha, packed_sha = box.pack(db, packed)
+        db_sha = plain_sha
     size = os.path.getsize(packed)
-    say(f'packed db_gib={os.path.getsize(db) / 2**30:.2f} packed_mib={size / 2**20:.0f}')
+    key = f'db/{until}-{stamp}.{"part" if parts else "full"}.zst.age'
+    say(f'packed kind={"part" if parts else "full"} db_gib={os.path.getsize(db) / 2**30:.2f} '
+        f'packed_mib={size / 2**20:.0f} parts={len(parts) + 1}')
     r2.put_file(key, packed, packed_sha)
     os.remove(packed)
-    # 置いた物を下ろし直し、ほどいて、元の DB と同じかを見る
+    # 置いた物を下ろし直し、ほどいて、送る前と同じかを見る
     back = os.path.join(work, 'back.zst.age')
-    got = r2.get_file(key, back)
-    if got != (size, packed_sha):
+    if r2.get_file(key, back) != (size, packed_sha):
         raise StoreError('置いた物が、送った物と違います')
-    if box.identity:
-        h = hashlib.sha256()
-        box.unpack(back, h.update)
-        if h.hexdigest() != plain_sha:
-            raise StoreError('置いた物をほどくと、元の DB と違います')
+    h = hashlib.sha256()
+    box.unpack(back, h.update)
     os.remove(back)
-    version = {'until': until, 'key': key, 'bytes': size, 'sha256': packed_sha,
-               'db_bytes': os.path.getsize(db), 'db_sha256': plain_sha, 'at': stamp, 'warnings': list(warnings)}
+    if h.hexdigest() != plain_sha:
+        raise StoreError('置いた物をほどくと、元と違います')
+    version = {'until': until, 'parts': [*parts, {'key': key, 'bytes': size, 'sha256': packed_sha}],
+               'db_bytes': os.path.getsize(db), 'db_sha256': db_sha, 'at': stamp, 'warnings': list(warnings)}
     # 同じ日を作り直したら、前に作った同じ日の版と入れ替える
-    versions = ([version] + [v for v in previous if v['until'] < until])[:KEEP]
-    r2.call('PUT', CURRENT, data=json.dumps({'format': 1, 'versions': versions}).encode())
-    if (r2.current() or {}).get('versions') != versions:
+    older = [v for v in previous if v['until'] < until]
+    versions = [version, *older[:KEEP - 1]]
+    # つないだ先の全体が壊れても戻れるよう、別の全体から始まる版も 1 つ残す
+    if all(v['parts'][0] == version['parts'][0] for v in versions):
+        versions += [v for v in older[KEEP - 1:] if v['parts'][0] != version['parts'][0]][:1]
+    runs = list(runs)
+    if minutes:
+        days = sorted({r[0] for r in runs} | {until})[-RUNS:]
+        runs = [r for r in runs if r[0] in days] + [[until, round(minutes(), 1), r2.sent + extra]]
+    current = {'format': 1, 'versions': versions, 'runs': runs}
+    r2.call('PUT', CURRENT, data=json.dumps(current).encode())
+    if r2.current() != current:
         raise StoreError('切り替えを確かめられません')
-    return versions
+    return current
 
 
 def prune(r2, versions, numbers_keep=14):
     """どの版からも指されていない DB と、古い数を消す。消した数を返す。"""
-    keep = {v['key'] for v in versions}
+    keep = {p['key'] for v in versions for p in v['parts']}
     old = [k for k in r2.keys('db/') if k not in keep]
     old += sorted(r2.keys('numbers/'), reverse=True)[numbers_keep:]
     for k in old:
