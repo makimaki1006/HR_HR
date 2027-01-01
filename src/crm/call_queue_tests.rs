@@ -2930,8 +2930,8 @@ async fn 常に出すステージが無いパイプラインは次回日が来�
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn 常に出すステージが二つなら_in_でまとめる() {
-    // リクロジエージェント: TEL_未済 と TEL_未済(30名未満)
+async fn 常に出すステージが二つ以上なら_in_でまとめる() {
+    // リクロジエージェント: TEL_未済・TEL_未済(30名未満)・新しい「未済」(D276)
     let e = env(FakeHs::new()).await;
     let (s, _) = e.admin_get("?pipeline=681393283").await;
     assert_eq!(s, StatusCode::OK);
@@ -2940,7 +2940,7 @@ async fn 常に出すステージが二つなら_in_でまとめる() {
     for body in &b[1..] {
         for g in groups(body) {
             assert_eq!(flt(&g, "dealstage").unwrap()["operator"], "IN");
-            assert_eq!(stage_values(&g), ["1016664325", "1025335864"]);
+            assert_eq!(stage_values(&g), ["1016664325", "1025335864", "4766234337"]);
         }
     }
 }
@@ -3036,7 +3036,7 @@ async fn 総数はパイプラインごとに残りの段階も数える() {
     assert_eq!(counts.len(), 2);
     for c in &counts {
         for g in groups(c) {
-            assert_eq!(stage_values(&g), ["1016664325", "1025335864"]);
+            assert_eq!(stage_values(&g), ["1016664325", "1025335864", "4766234337"]);
         }
     }
 }
@@ -4643,6 +4643,160 @@ async fn 再架電日の並びは通話を読めなければ確かめられて�
         json!(["かけたかを確かめられていません"])
     );
     assert_eq!(v["partial"]["failed"], json!(["calls"]));
+}
+
+/// D276: リクロジエージェントの新しい「未済」も、架電禁止・ブロックの理由・架電禁止先の印・電話番号なしを
+/// ほかのステージと同じに外す。同じパイプラインの「未済＿エリア外」は出さない
+#[tokio::test(flavor = "multi_thread")]
+async fn エージェントの新しい未済も停止の理由があれば出さない() {
+    const NEW: &str = "4766234337";
+    let d = |id: &str, stage: &str| Deal::new(id, stage).p("pipeline", "681393283");
+    let mut f = FakeHs::new();
+    with_relations(&mut f, &["1", "2", "3", "4", "5"]);
+    let page = Page::new(vec![
+        d("1", NEW),
+        d("2", NEW).p("bpo_3", "x"),
+        d("3", NEW).p("bpo_4", "本部一括"),
+        d("4", NEW).p("forbidden_destination_of_call", "はい"),
+        d("5", "4766234338"),
+        d("6", NEW).p("bpo_29", ""), // 電話番号が無い
+    ]);
+    // 1 段階目 (次回日が来た分) は 0 件で、いつも出す分が 2 段階目に出る
+    let e = env(f.pages(vec![Page::new(vec![]), page, Page::new(vec![])])).await;
+    let (s, v) = e.admin_get("?pipeline=681393283").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ids(&v), ["1"]);
+    assert_eq!(v["partial"]["excluded"]["stop_reason"], 3);
+    assert_eq!(v["partial"]["excluded"]["out_of_scope"], 1);
+    assert_eq!(v["partial"]["excluded"]["no_phone"], 1);
+    // 検索でも外している (HubSpot に返させない)
+    for body in e.searches() {
+        for g in groups(&body) {
+            if stage_values(&g).contains(&NEW.to_string()) {
+                for p in ["bpo_3", "bpo_4"] {
+                    assert_eq!(flt(&g, p).unwrap()["operator"], "NOT_HAS_PROPERTY");
+                }
+            }
+        }
+    }
+}
+
+/// 会社 60n に、取引 n と 90n が付いている
+fn link_company(f: &mut FakeHs, n: u64, other: &[(&str, &str)]) {
+    let company = format!("60{n}");
+    f.link(&n.to_string(), "companies", &[(600 + n, None)]);
+    f.company(&company, &[("name", "架空会社")]);
+    f.assocs.insert(
+        ("companies".into(), "deals".into(), company),
+        vec![(n, None), (900 + n, None)],
+    );
+    if !other.is_empty() {
+        f.put("deals", &format!("90{n}"), other);
+    }
+}
+
+/// D278: リクロジエージェントの新しい「未済」は、同じ会社の別の取引に架電禁止・ブロックの印があれば出さない。
+/// 本社一括・本部一括・リスト被りだけなら文を添えて出し、会社が無ければ確かめられていないと添えて出す
+#[tokio::test(flavor = "multi_thread")]
+async fn エージェントの新しい未済は同じ会社の架電禁止でも外す() {
+    let agent = |stage: &str, all: bool| -> FakeHs {
+        let deals = (1..=9)
+            .map(|i| Deal::new(&i.to_string(), stage).p("pipeline", "681393283"))
+            .collect();
+        let mut f = FakeHs::new();
+        // すべての取引は、HubSpot のステージの定義が要る
+        f.extra_pipelines = vec![json!({
+            "id": "681393283", "label": "エージェント", "displayOrder": 1,
+            "stages": [{"id": stage, "label": "未済", "displayOrder": 0}]
+        })];
+        link_company(&mut f, 1, &[("dealstage", "1095387442")]); // 印なし
+        link_company(&mut f, 2, &[("bpo_3", "架空の理由")]);
+        link_company(&mut f, 3, &[("bpo_4", "架空の理由")]);
+        link_company(&mut f, 4, &[("forbidden_destination_of_call", "はい")]);
+        link_company(&mut f, 5, &[("dealstage", "89363529")]); // 架電禁止のステージ
+        link_company(&mut f, 6, &[("bpo_4", "本部一括")]);
+        link_company(&mut f, 7, &[("dealstage", "973220404")]); // 本社一括のステージ
+        link_company(&mut f, 8, &[]); // 別の取引が返らない
+                                      // 9 は会社が付いていない
+        let mut pages = vec![Page::new(deals), Page::new(vec![])];
+        if !all {
+            // 1 段階目 (次回日が来た分) は 0 件
+            pages.insert(0, Page::new(vec![]));
+        }
+        f.pages(pages)
+    };
+    let note = |v: &Value, i: usize| v["items"][i]["company_notices"].clone();
+
+    let e = env(agent("4766234337", false)).await;
+    let (s, v) = e.admin_get("?pipeline=681393283").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ids(&v), ["1", "6", "7", "9"]);
+    assert_eq!(
+        v["partial"]["company_check"],
+        json!({"blocked": 4, "unread": 1})
+    );
+    assert!(note(&v, 0).is_null());
+    assert_eq!(
+        note(&v, 1),
+        json!(["同じ会社の別の取引が「本部一括」です。かける前に確かめる"])
+    );
+    assert_eq!(
+        note(&v, 2),
+        json!(["同じ会社の別の取引が「本社一括」です。かける前に確かめる"])
+    );
+    assert_eq!(
+        note(&v, 3),
+        json!(["会社では確かめられていない（取引に会社が付いていません）"])
+    );
+
+    // すべての取引では外さず、文だけを添える
+    let e = env(agent("4766234337", true)).await;
+    let (s, v) = e.admin_get("?pipeline=681393283&scope=all").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 9);
+    assert_eq!(
+        note(&v, 1),
+        json!(["同じ会社の別の取引に、架電禁止・ブロックの印があります"])
+    );
+    assert!(v["partial"]["company_check"].is_null());
+
+    // ほかのステージの外し方は変えない。会社の取引も読まない
+    let e = env(agent("1016664325", false)).await;
+    let (s, v) = e.admin_get("?pipeline=681393283").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 9);
+    assert!((0..9).all(|i| note(&v, i).is_null()));
+    assert!(v["partial"]["company_check"].is_null());
+    assert!(!e.calls().iter().any(|c| c.contains("companies/deals")));
+}
+
+/// 同じ会社の取引を読めなければ、その取引は出さずに件数を返し、次の要求で読み直す
+#[tokio::test(flavor = "multi_thread")]
+async fn 会社を確かめられなければ出さず覚えない() {
+    let mut f = FakeHs::new();
+    link_company(&mut f, 1, &[("dealstage", "1095387442")]);
+    f.batch_fail.insert("deals".into(), 500);
+    let d = |id: &str, stage: &str| Deal::new(id, stage).p("pipeline", "681393283");
+    let page = || {
+        vec![
+            Page::new(vec![]),
+            Page::new(vec![d("1", "4766234337"), d("2", "1016664325")]),
+            Page::new(vec![]),
+        ]
+    };
+    let mut pages = page();
+    pages.extend(page());
+    let e = env(f.pages(pages)).await;
+    for _ in 0..2 {
+        let (s, v) = e.admin_get("?pipeline=681393283").await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(ids(&v), ["2"], "ほかのステージは今までどおり出す");
+        assert_eq!(
+            v["partial"]["company_check"],
+            json!({"blocked": 0, "unread": 1})
+        );
+    }
+    assert!(e.searches().len() > 3, "2 回目も読み直す");
 }
 
 /// D201: 架電禁止先の印が付いた取引は、架電一覧にも出さない (検索で外せないときも読んだ後に外す)
