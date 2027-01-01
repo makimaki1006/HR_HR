@@ -100,6 +100,14 @@ pub struct NoticeCache {
     generation: AtomicU64,
 }
 
+impl std::fmt::Debug for NoticeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NoticeCache")
+            .field("companies", &self.marks.len())
+            .finish()
+    }
+}
+
 impl Default for NoticeCache {
     fn default() -> Self {
         Self {
