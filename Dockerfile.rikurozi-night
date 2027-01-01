@@ -1,0 +1,27 @@
+# ===== 毎朝の数 (rikurozi_ops) を動かすイメージ (Render の cron job 用。docs/rikurozi_ops/night-cron.md) =====
+# いまは、置き場とメモリが足りるかを 1 回だけ測る命令 (probe.py) だけが入っている。鍵は要らない。
+#
+# 道具: zstd = DB の圧縮、age = 置く前の暗号化、python3 = 手順、sqlite3 は Python に付いている物を使う。
+
+FROM debian:bookworm-slim
+
+# 証明書の束は Dockerfile と同じ版以上にする (2026-10-23 の eMudhra への対策)。
+ARG CA_REFRESH=2026-10-23
+RUN echo "ca-certificates refresh: ${CA_REFRESH}" && apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    python3 \
+    zstd \
+    age \
+    && rm -rf /var/lib/apt/lists/* \
+    && v="$(dpkg-query -W -f='${Version}' ca-certificates)" && echo "ca-certificates ${v}" \
+    && dpkg --compare-versions "${v}" ge "20250419~deb12u2"
+
+# 大きいファイルの置き場。/tmp は使わない (Render では /tmp にだけ 2GB の上限が付いているという報告がある)
+RUN mkdir -p /work
+ENV SQLITE_TMPDIR=/work
+
+WORKDIR /app
+COPY scripts/rikurozi_night/ scripts/rikurozi_night/
+
+# 中で 25 分で終わる。それでも終わらなければ 30 分で外から止める
+CMD ["timeout", "--kill-after=30", "1800", "python3", "-I", "scripts/rikurozi_night/probe.py"]
