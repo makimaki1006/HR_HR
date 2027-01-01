@@ -746,6 +746,12 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 
 文面・件数・しきい値は環境変数ではなく、管理者が画面で変える設定 (監査 Turso の `flow_settings`) に置く。一覧は `GET /api/flow/draft-settings`。
 
+### 決まった時刻の反映 (`src/scheduled_deploy.rs`)
+
+| 変数 | デフォルト | 用途 | 未設定時影響 |
+|------|----------|------|-------------|
+| `SCHEDULED_DEPLOY_HOOK_URL` | - | Render の deploy hook の URL (秘密)。入れると 12:30 と 19:00 に、出す物があれば 1 回呼ぶ。入れるときは Render の Auto-Deploy を Off にする。手順は `docs/scheduled_deploy.md` | 何もしない |
+
 ### 土台の止まりの見張り (`src/flow/watch.rs`・`heartbeat.rs`)
 
 止まっている背景の処理・毎朝の回・GAS・GitHub Actions を、朝の知らせ (オーナー) に出す。読むだけ。

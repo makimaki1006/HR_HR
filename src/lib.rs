@@ -31,6 +31,7 @@ pub mod models;
 pub mod portal;
 pub mod rikurozi_ops;
 pub mod sales_kpi_sync;
+pub mod scheduled_deploy;
 pub mod scout;
 pub mod startup_queue;
 pub mod text_util;
