@@ -76,7 +76,10 @@ mod listings;
 // 5-5 の下書き（質問の画面と同じ計算）と、3-4 の議事の約束が使う
 pub(crate) use listings::tools::{
     flow_feed,
-    mtg_reminder::{promises as mtg_promises, refresh_promise_sources, PromiseStamp},
+    mtg_reminder::{
+        promise_source_days, promises as mtg_promises, refresh_promise_sources, PromiseStamp,
+        SourceDays,
+    },
     similar, ToolError,
 };
 
