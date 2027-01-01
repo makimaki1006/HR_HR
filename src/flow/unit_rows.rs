@@ -171,6 +171,7 @@ pub(crate) fn attend_rows(
             overdue_days: ctx.cal.between(due, today),
             count: Some(n as u32),
             meeting_on: None,
+            ends_on: None,
             can_mark_done: rule.rule.can_mark_done,
             ..for_lead(first, units.lead(&unit).unwrap_or_default())
         });

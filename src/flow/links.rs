@@ -45,17 +45,18 @@ pub fn app_url(rule: &ResolvedRule, key: &str, id: &str) -> String {
     if rule.rule.aggregate.is_some() && rule.rule.checks_no_call() {
         return row_url(key);
     }
-    if rule.rule.app_url.as_deref() == Some(RECALL_LIST) {
+    if let Some(list) = (rule.rule.app_url.as_deref()).filter(|u| u.starts_with(RECALL_LIST)) {
         // 「前から残っているもの」の行は古い分が多いので、30 日より前の並びを開く (開いた先から 30 日以内にも戻れる)
         return match parse_key(key) {
             Some((_, owner, carried)) => {
                 let old = if carried { "&old=1" } else { "" };
                 match owner {
-                    "none" => format!("{RECALL_LIST}{old}"),
-                    o => format!("{RECALL_LIST}&owner={o}{old}"),
+                    // 全部で 1 行の決まりは、行き先に担当も書いてある (D247)
+                    "none" | super::detect::TOTAL_KEY => format!("{list}{old}"),
+                    o => format!("{list}&owner={o}{old}"),
                 }
             }
-            None => RECALL_LIST.to_string(),
+            None => list.to_string(),
         };
     }
     if let Some(url) = owner_list(rule, key) {

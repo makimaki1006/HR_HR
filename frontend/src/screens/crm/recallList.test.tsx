@@ -26,7 +26,7 @@ it('URL を見分け、取引へ移ると外れる。担当と 30 日より前�
 it('応答を架電一覧の形に直し、担当・続き・30 日より前を渡す', async () => {
   const body: RecallListResponse = {
     items: [recalled('1', 'not_called')], next_after: 0, next_mark: 'called', owner: '9001',
-    partial: { ...partial, recall: { called: 2, unverified: 1, no_phone: 0, stopped: 1, older: 5 } },
+    partial: { ...partial, recall: { called: 2, unverified: 1, no_phone: 0, stopped: 1, older: 5, daily_limit: null } },
     generated_at: '2026-10-05T03:00:00Z',
   };
   const urls: string[] = [];
@@ -40,19 +40,22 @@ it('応答を架電一覧の形に直し、担当・続き・30 日より前を�
   expect(r.data.next_cursor).toBe('0:called');
   expect(scopeMatches(r.data.scope, { ...DEFAULT_FILTERS, owner: '9001' })).toBe(true);
   // 30 日より前の件数は 1 ページ目の値を残す
-  expect(addRecall({ called: 1, unverified: 0, no_phone: 0, stopped: 0, older: 5 }, { called: 2, unverified: 1, no_phone: 1, stopped: 0, older: null }))
-    .toEqual({ called: 3, unverified: 1, no_phone: 1, stopped: 0, older: 5 });
+  expect(addRecall({ called: 1, unverified: 0, no_phone: 0, stopped: 0, older: 5, daily_limit: null }, { called: 2, unverified: 1, no_phone: 1, stopped: 0, older: null, daily_limit: null }))
+    .toEqual({ called: 3, unverified: 1, no_phone: 1, stopped: 0, older: 5, daily_limit: null });
 });
 
 it('まだかけていない分とかけた分の前に区切りを出し、かけた分には入れ直しの文を出す', async () => {
   const items = [recalled('1', 'not_called'), recalled('2', 'unverified', ['かけたかを確かめられていません']),
     recalled('3', 'called', ['再架電日の当日以降（10/04）に連絡の記録があります。次の日付を入れ直してください'])];
   expect(items.map((_, i) => recallHeadAt(items, i))).toEqual(['open', null, 'called']);
+  // 1 日の件数の所でも区切る (かけた分の中では区切らない)
+  expect(items.map((_, i) => recallHeadAt(items, i, 1))).toEqual(['open', 'rest', 'called']);
+  expect(recallHeadAt(items, 2, 2)).toBe('called');
   const { calls, fetcher } = deferredFetcher();
   render(<CallQueueScreen recall catalogFetcher={okCatalogFetch} metadataFetcher={okMetadataFetch} userFetcher={okUserFetch} fetcher={fetcher} initialSearch="?list=recall" />);
   await act(async () => {
     calls[0]?.resolve({ ok: true, data: makeResponse(calls[0].filters, items, { total: null,
-      partial: { ...partial, recall: { called: 1, unverified: 1, no_phone: 0, stopped: 0, older: 4 } } }) });
+      partial: { ...partial, recall: { called: 1, unverified: 1, no_phone: 0, stopped: 0, older: 4, daily_limit: null } } }) });
     await Promise.resolve();
   });
   expect(screen.getAllByTestId('recall-section').map(e => e.textContent)).toEqual([RECALL_SECTION_LABELS.open, RECALL_SECTION_LABELS.called]);

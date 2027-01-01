@@ -34,6 +34,10 @@ pub struct FlowMembersResponse {
     pub items: Vec<FlowMember>,
     /// 架電禁止の会社でないかを確かめられなかった取引の数 (並べず、`total` にも入れない。D152)
     pub unverified: u32,
+    /// 1 行にまとめた行の中のまとまり (リストを預かっている人ごと・決まりごと)。無ければ欄ごと省く
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<super::volume::FlowMemberPart>>")]
+    pub parts: Vec<super::volume::FlowMemberPart>,
 }
 
 /// 件数の行に入っている取引 1 件
@@ -56,6 +60,8 @@ pub fn parse_key(key: &str) -> Option<(&str, &str, bool)> {
     let (rule, rest) = key
         .split_once(":owner:")
         .or_else(|| key.split_once(":holding:"))?;
+    // 月に 1 回の行は、key に月が付く (D248)
+    let rest = rest.split(super::detect::MONTH_ON).next().unwrap_or(rest);
     let (owner, carried) = match rest.strip_suffix(CARRIED_SUFFIX) {
         Some(o) => (o, true),
         None => (rest, false),
@@ -198,8 +204,15 @@ pub async fn read(
         go_live: cfg.go_live_date,
     };
     let mut rows: Vec<FlowTask> = detect(&one, &read.records, &ctx).tasks;
-    rows.retain(|t| is_carried(t, cfg.go_live_date) == carried);
+    // 毎日・毎月数え直す行は「前から残っているもの」に分けていない (D247・D248)
+    let recall = rule.rule.source.filter(|s| s.is_recall());
+    if recall.is_none() && rule.rule.month_from_day.is_none() {
+        rows.retain(|t| is_carried(t, cfg.go_live_date) == carried);
+    }
     rows.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+    if recall == Some(super::rules::RecordSource::RecallDue) {
+        rows.reverse();
+    }
     Ok(FlowMembersResponse {
         total: rows.len() as u32,
         truncated: read.truncated,
@@ -215,6 +228,7 @@ pub async fn read(
                 hubspot_url: t.hubspot_url,
             })
             .collect(),
+        ..Default::default()
     })
 }
 

@@ -321,12 +321,27 @@ async fn members(
             );
         }
     }
-    if !ctx.flow.enabled || !snap.tasks.iter().any(|t| shown(&t)) {
+    // 1 行にまとめた行の中のまとまりは、その行を見られる人だけ (D248)
+    let inside = (snap.parts.iter())
+        .find(|(_, parts)| parts.iter().any(|p| p.key == key))
+        .map(|(parent, _)| parent.clone());
+    let listed = |t: &FlowTask| {
+        shown(&t) || (inside.as_ref() == Some(&t.key) && (w.admin || is_mine(t, &w.email)))
+    };
+    if !ctx.flow.enabled || !snap.tasks.iter().any(listed) {
         return err(
             StatusCode::NOT_FOUND,
             "not_found",
             "そのやることは今の一覧にありません",
         );
+    }
+    if let Some(parts) = snap.parts.get(&key) {
+        let body = super::members::FlowMembersResponse {
+            total: parts.iter().map(|p| p.count).sum(),
+            parts: parts.clone(),
+            ..Default::default()
+        };
+        return ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response();
     }
     // 周回で並べてある行 (ユニット長ごとの商談) は、HubSpot を読まない
     if let Some(items) = snap.lists.get(&key) {

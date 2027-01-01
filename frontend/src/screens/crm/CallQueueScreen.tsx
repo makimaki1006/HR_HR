@@ -945,7 +945,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
                     : (state.partial?.winback?.unread ?? 0) > 0 ? <><strong>{WINBACK_UNREAD_EMPTY}</strong> <button type="button" className="cq-btn" onClick={reload}>読み直す</button></>
                     : <><strong>{winback ? '再契約の先はありません' : recall ? RECALL_EMPTY : 'いま架電キューに出ている架電先はありません'}</strong></>}</div>}
               {state.items.length > 0 && <ul className="cq-list" aria-label="架電キュー" ref={listRef} onKeyDown={onListKey}>
-                {state.items.map((item, i) => { const head = recall ? recallHeadAt(state.items, i) : null; return <Fragment key={item.deal_id}>{head !== null
+                {state.items.map((item, i) => { const head = recall ? recallHeadAt(state.items, i, recallSummary?.daily_limit ?? null) : null; return <Fragment key={item.deal_id}>{head !== null
                   && <li className="cq-section-head" data-testid="recall-section">{RECALL_SECTION_LABELS[head]}</li>}<QueueRow item={item}
                   selected={item.deal_id === selectedId} focusable={anyFocusable ? item.deal_id === selectedId : i === 0}
                   recorded={isRecorded(item.deal_id)} leaving={item.deal_id === leavingId} unsaved={persistFailed} stopLabel={stopLabel}

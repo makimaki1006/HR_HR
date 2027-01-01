@@ -917,6 +917,7 @@ mod tests {
             count: None,
             carried_count: None,
             meeting_on: None,
+            ends_on: None,
             can_mark_done: false,
             hubspot_url: "https://app.hubspot.com/contacts/1/record/0-3/101".into(),
             app_url: Some("/app/job-copy?deal=101".into()),
@@ -1066,7 +1067,7 @@ mod tests {
             ),
             task(
                 "J19",
-                "初回 MTG（済み・ステージを進める）",
+                "初回 MTG（結果を入れる）",
                 "架空の倉庫",
                 DAY,
                 0,
@@ -1077,8 +1078,7 @@ mod tests {
         let out = lines(&input(&tasks, Role::Cs, ME));
         assert!(out.iter().any(|l| l == "初回 MTG（1 件）"), "{out:?}");
         assert!(
-            out.iter()
-                .any(|l| l == "初回 MTG（済み・ステージを進める）（1 件）"),
+            out.iter().any(|l| l == "初回 MTG（結果を入れる）（1 件）"),
             "{out:?}"
         );
     }

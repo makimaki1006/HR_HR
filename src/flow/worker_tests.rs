@@ -301,6 +301,7 @@ fn count_row(key: &str, junction: &str, email: &str) -> super::FlowTask {
         count: Some(120),
         carried_count: Some(0),
         meeting_on: None,
+        ends_on: None,
         can_mark_done: false,
         hubspot_url: String::new(),
         app_url: None,
@@ -1887,7 +1888,7 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
     );
     // 全員を 1 回で数え、次の周回で出る (担当者 2 人と、退職した人の名前のまま・担当が空の取引の分。
     // 偽物に退職した人はいないので、担当が空の分の 1 回だけ。D193)。
-    // 前の回で読めなかったのは J04 だけ (J04c〜J04e は数え終えている) なので、J04 の 3 回
+    // 前の回で読めなかったのは J04 だけ (ほかは数え終えている) なので、J04 の 3 回
     assert_eq!(flow.count_owners(&client, t).await.searches, 3);
     t += chrono::Duration::minutes(15);
     flow.run_cycle(&client, None, t, "1234").await;
@@ -1904,8 +1905,8 @@ async fn 担当ごとの件数は周回のあとに全員をまとめて数え_�
     assert_eq!(flow.count_owners(&client, t).await.searches, 0);
     for (next, searches) in [
         ("2026-12-17T06:50:00+09:00", 0),
-        // 次の日は、担当ごとに数える決まり (J04・J04c・J04d・J04e) を 3 回ずつ
-        ("2026-12-17T07:05:00+09:00", 12),
+        // 次の日は、担当ごとに数える決まり (J04・J04d・J04e) を 3 回ずつと、再架電日が来た取引のまとめ読み 1 回 (D247)
+        ("2026-12-17T07:05:00+09:00", 10),
     ] {
         flow.run_cycle(&client, None, at(next), "1234").await;
         assert_eq!(
@@ -2853,7 +2854,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 72);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 74);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(

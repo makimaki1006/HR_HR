@@ -19,6 +19,7 @@ import {
   unassignedOnly,
   unconfirmedKinds,
   formatCount,
+  splitEnding,
 } from "./flowModel";
 import type { FlowTask } from "../../generated/FlowTask";
 
@@ -53,12 +54,40 @@ function task(over: Partial<FlowTask> & { junction: string }): FlowTask {
 
 describe("件数だけの行から開く並びの説明", () => {
   const recall = (key: string, app_url: string) => listNote(task({ junction: "J04c", key, app_url }));
-  it("再架電日の並びを開く行には、開く範囲を添える", () => {
-    expect(recall("J04c:owner:301", "/app/crm?list=recall&owner=301")).toContain("30 日以内の分です");
-    expect(recall("J04c:owner:301:before", "/app/crm?list=recall&owner=301&old=1")).toContain("30 日より前の分です");
+  it("再架電日の並びを開く行には、件数が少し違うことがあると添える", () => {
+    expect(recall("J04c:owner:301", "/app/crm?list=recall&owner=301")).toContain("数が少し違うことがあります");
+    expect(recall("J04g:owner:all", "/app/crm?list=recall&owner=all&old=1")).toContain("数が少し違うことがあります");
   });
   it("担当の付け直しの行は並びを開かないので、添えない", () => {
     expect(recall("J04c:owner:none", "/app/flow?task=J04c%3Aowner%3Anone")).toBeNull();
+  });
+});
+
+describe("1 人がさばける量にする並び", () => {
+  it("前から残っているものは、満了まで 30 日以内を近い順に先へ分ける", () => {
+    const carried = (object_id: string, ends_on?: string) => ({
+      ...task({ junction: "J22", key: `J22:${object_id}`, object_id }),
+      ...(ends_on === undefined ? {} : { ends_on }),
+    });
+    const { ending, rest } = splitEnding(
+      [carried("1", "2027-02-04"), carried("2", "2027-02-03"), carried("3"), carried("4", "2026-12-20")],
+      "2027-01-04",
+    );
+    expect(ending.map((t) => t.object_id)).toEqual(["4", "2"]);
+    expect(rest.map((t) => t.object_id)).toEqual(["1", "3"]);
+  });
+  it("応募は新しい順に並べる", () => {
+    const applicant = (object_id: string, started_at: string) =>
+      task({ junction: "J21", key: `J21:${object_id}`, object_id, object_type: "applicant", started_at });
+    const rows = [
+      applicant("1", "2026-12-28T09:00:00+09:00"),
+      applicant("2", "2027-01-04T09:00:00+09:00"),
+      applicant("3", "2027-01-03T09:00:00+09:00"),
+    ];
+    expect(rows.sort((a, b) => compareTasks(a, b, TODAY)).map((t) => t.object_id)).toEqual(["2", "3", "1"]);
+  });
+  it("1 回の作業としてまとめた行は開ける", () => {
+    expect(hasMembers(task({ junction: "J03", key: "J03:batch", count: null }))).toBe(true);
   });
 });
 
@@ -324,7 +353,7 @@ describe("groupCarried", () => {
       count: null,
       ...over,
     });
-    const held = "定期 MTG（済み・ステージを進める）";
+    const held = "定期 MTG（結果を入れる）";
     const rows = [
       row({ key: "a", junction_label: held }),
       row({ key: "b", junction_label: "定期 MTG" }),
@@ -386,7 +415,7 @@ describe("foldTasks", () => {
   it("MTG が済んでいる行とまだの行は、同じ人・同じ番号でも別にたたむ（D181）", () => {
     const held = (index: number): FlowTask => ({
       ...apo(index, undefined),
-      junction_label: `${apo(index, undefined).junction_label}（済み・ステージを進める）`,
+      junction_label: `${apo(index, undefined).junction_label}（結果を入れる）`,
     });
     const notYet = Array.from({ length: 7 }, (_, i) => apo(i, undefined));
     const lines = foldTasks([held(50), ...notYet], TODAY_);

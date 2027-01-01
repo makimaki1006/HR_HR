@@ -19,4 +19,8 @@ stopped: number,
 /**
  * 30 日より前の再架電日の件数 (1 ページ目だけ。かけた分も含む。数えられなければ null)
  */
-older: number | null, };
+older: number | null, 
+/**
+ * 1 日にかける数の目安 (「やること」の決まりの表と同じ。担当 1 人の、30 日以内の並びの 1 ページ目だけ。D247)
+ */
+daily_limit: number | null, };

@@ -583,6 +583,14 @@ pub fn purge_old_activity(audit: &AuditDb) -> Result<(), String> {
         "DELETE FROM flow_indeed_links WHERE set_key NOT IN (SELECT set_key FROM flow_indeed_sets)",
         &[],
     )?;
+    let assigned_cutoff = (chrono::Utc::now()
+        - chrono::Duration::days(crate::flow::volume::KEEP_DAYS))
+    .date_naive()
+    .to_string();
+    audit.turso().execute(
+        "DELETE FROM flow_applicant_assignees WHERE day < ?1",
+        &[&assigned_cutoff],
+    )?;
     let marks_cutoff = (chrono::Utc::now()
         - chrono::Duration::days(crate::flow::worker::MARK_KEEP_DAYS))
     .to_rfc3339();

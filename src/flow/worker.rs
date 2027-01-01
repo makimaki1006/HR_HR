@@ -21,7 +21,7 @@ use super::external::{self, ExternalPromise, PhoneRead, PromiseRead};
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
 use super::rules::{
-    check_properties, parse_confirmed_roles, resolve, split_role_key, Aggregate, Condition,
+    check_properties, parse_confirmed_roles, resolve, unit_of_lead, Aggregate, Condition,
     FlowConfig, HoldingSpec, ObjectProperties, Pipelines, RecordSource, ResolvedRule, RuleKind,
 };
 use super::{FlowObjectType, FlowTask, FlowTasksResponse};
@@ -245,6 +245,14 @@ struct Inner {
     owner_failed: HashSet<String>,
     /// 直近に数えたとき、数え残した担当者の人数 (決まりID → 人数。ログに出す)
     owner_left: HashMap<String, usize>,
+    /// 再架電日が来た取引を分けた結果 (1 日 1 回、周回のあとで読む。D247)
+    recall: super::recall::Recall,
+    /// 周回のあとで `recall` を読む仕事
+    recall_job: Option<RecallJob>,
+    /// 直近に読めなかった時刻。1 時間あけて読み直す
+    recall_failed: Option<DateTime<FixedOffset>>,
+    /// 応募の一次対応を分けた相手 (D245)
+    assigned: super::volume::Assignments,
     /// 決まりの表が変わった (次の周回は全部読み直す)
     dirty: bool,
     /// 全部の決まりを一度は読もうとした (それまでは応答の as_of を空にし、「0 件」と読ませない)
@@ -285,6 +293,146 @@ struct OwnerJob {
     retired: Vec<String>,
 }
 
+impl Inner {
+    /// 再架電日が来た取引の 3 つの決まりに、前に読んだ結果を入れる (D247)。件数が多いので、読むのは 1 日 1 回、
+    /// 周回のあと (`count_owners`)。読めていなければ true
+    #[allow(clippy::too_many_arguments)]
+    fn place_recall(
+        &mut self,
+        rules: &[ResolvedRule],
+        pipelines: Option<&Pipelines>,
+        owners: &Owners,
+        cal: &BusinessCalendar,
+        cfg: &FlowConfig,
+        now: DateTime<FixedOffset>,
+        dirty: bool,
+    ) -> bool {
+        self.recall_job = None;
+        if dirty {
+            self.recall = Default::default();
+            self.recall_failed = None;
+        }
+        let due = (rules.iter()).find(|r| r.rule.source == Some(RecordSource::RecallDue));
+        if let (Some(p), Some(rule)) = (pipelines, due) {
+            let stale = match (self.recall.at, rule.rule.daily_read_time()) {
+                (None, _) => true,
+                (Some(at), Some(t)) => daily_read_due(at, now, t),
+                (Some(at), None) => age(now, at) >= Duration::from_secs(24 * 3600),
+            };
+            // 読めなかったら、周回のたびに全部を読み直さず 1 時間あける
+            let wait =
+                (self.recall_failed).is_some_and(|t| age(now, t) < Duration::from_secs(3600));
+            if (stale || self.recall_failed.is_some()) && !wait && !owners.is_empty() {
+                self.recall_job = Some(RecallJob {
+                    rule: rule.clone(),
+                    pipelines: p.clone(),
+                    cal: cal.clone(),
+                    lookback: cfg.lookback_days,
+                    owners: owners.clone(),
+                });
+            }
+        }
+        let mut failed = false;
+        for rule in rules {
+            let Some(source) = rule.rule.source.filter(|s| s.is_recall()) else {
+                continue;
+            };
+            let label = &rule.rule.label;
+            let mut problems = Vec::new();
+            if self.recall_failed.is_some() {
+                failed = true;
+                problems.push(format!(
+                    "「{label}」: HubSpot を読めなかったので、前に数えた件数を出しています（まだ数えていなければ出していません）"
+                ));
+            } else if self.recall.at.is_none() {
+                problems.push(format!(
+                    "「{label}」: {NOT_COUNTED}（これから数え、次の周回で出します）"
+                ));
+            }
+            let records = RuleRecords {
+                at: self.recall.at.unwrap_or(now),
+                read: self.recall.at.unwrap_or(now),
+                records: Arc::new(self.recall.of(source).to_vec()),
+                truncated: self.recall.truncated,
+                problems,
+                winback: WinbackCounts::default(),
+                searches: 0,
+            };
+            self.records.insert(rule.rule.id.clone(), records);
+        }
+        failed
+    }
+
+    /// 前から残っている分をほかの行にまとめ (D249)、事業部長の行をまとめ (D248)、応募を人に分ける (D245)
+    #[allow(clippy::too_many_arguments)]
+    async fn fit_volume(
+        &mut self,
+        audit: Option<&AuditDb>,
+        rules: &[ResolvedRule],
+        cfg: &FlowConfig,
+        owners: &Owners,
+        cal: &BusinessCalendar,
+        today: chrono::NaiveDate,
+        done: &HashMap<String, DateTime<FixedOffset>>,
+        tasks: &mut Vec<FlowTask>,
+        lists: &mut super::volume::Lists,
+        problems: &mut Vec<String>,
+    ) -> super::volume::Parts {
+        let mut parts = super::volume::Parts::new();
+        for rule in rules {
+            let Some(spec) = &rule.rule.fold_carried_into else {
+                continue;
+            };
+            let waiting = (self.records.get(&spec.wait_for).into_iter())
+                .flat_map(|r| r.records.iter().map(|r| r.id.clone()))
+                .collect();
+            let prefix = format!("{}:", spec.wait_for);
+            let prepared = (done.keys())
+                .filter_map(|k| Some(k.strip_prefix(&prefix)?.split(':').next()?.to_string()))
+                .collect();
+            let hidden =
+                super::volume::fold_carried(rule, tasks, cfg.go_live_date, &waiting, &prepared);
+            if hidden > 0 {
+                problems.push(format!(
+                    "「{}」: 前から残っている {hidden} 件は、次の MTG の準備の行が出るまで待っています（準備の行が出たら、そこに添えます）",
+                    rule.rule.label
+                ));
+            }
+        }
+        super::volume::batch(
+            rules,
+            tasks,
+            cfg.go_live_date,
+            cal,
+            today,
+            &mut parts,
+            lists,
+        );
+        for rule in rules.iter().filter(|r| r.rule.spread.is_some()) {
+            let mut people = super::volume::people(rule, &cfg.roles, owners);
+            let mut why = "一次対応の担当がまだ選ばれていない";
+            if !people.is_empty() && !self.assigned.load(audit, today).await {
+                people.clear();
+                why = "前に分けた相手をまだ読めていない";
+                problems.push(format!("「{}」: {why}{SPREAD_LATER}", rule.rule.label));
+            }
+            let assigned = &mut self.assigned;
+            super::volume::spread(rule, tasks, &people, why, assigned, owners, today, lists);
+            self.assigned.save(audit).await;
+        }
+        parts
+    }
+}
+
+/// 再架電日が来た取引をまとめて読む仕事 (周回が作る)
+struct RecallJob {
+    rule: ResolvedRule,
+    pipelines: Pipelines,
+    cal: BusinessCalendar,
+    lookback: u32,
+    owners: Owners,
+}
+
 /// 担当ごとの件数 (J04) で、退職した人の名前のまま・担当が空の取引をまとめて数える分の鍵 (D193)。
 /// 行の key の担当者 ID の代わりにも入る (担当が空の行と同じ)
 const ORPHANS: &str = "none";
@@ -311,6 +459,8 @@ pub const CUT_SHORT: &str = "読み取りの上限で途中までしか数えて
 pub const NOT_COUNTED: &str = "まだ数えていません";
 /// 同じ会社の取引を確かめられず、やることから外した取引がある (朝の知らせが拾う)
 pub const NOT_VERIFIED: &str = "まだ確かめられていない取引";
+/// 応募を分けた相手を読めない周回の注意の後ろ (D245)
+const SPREAD_LATER: &str = "ので、人に分けて出していません（次の周回で読み直します）";
 /// 読んでから決めた間隔の 2 倍を過ぎた決まりの注意 (D198 の 6)
 pub const STALE_NOTE: &str = "検索の多い周回が続き、読み直しが遅れています";
 /// 急がない読み取りを次の周回に回した、まだ一度も読んでいない決まりの注意 (D198 の 6)
@@ -349,7 +499,9 @@ pub struct Snapshot {
     /// 別の決まりの行をまとめた行 (まとめた先の key → まとめた決まりの ID。`fold_into`)
     pub(crate) folded: HashMap<String, Vec<FoldedRow>>,
     /// 行の key → 並べる取引 (ユニット長ごとの「同席するか決める」。開いたときに HubSpot を読まない)
-    pub lists: HashMap<String, Vec<super::members::FlowMember>>,
+    pub lists: super::volume::Lists,
+    /// 1 行にまとめた行の key → 中のまとまり (D248)
+    pub parts: super::volume::Parts,
     /// ログに出す、周回の中身 ([`super::cycle_log`])
     pub diag: super::cycle_log::CycleDiag,
 }
@@ -430,6 +582,13 @@ impl FlowState {
             .rules
             .iter()
             .any(|r| r.enabled && r.source == Some(source))
+    }
+
+    /// 再架電日が来た取引を、1 人に 1 日に出す件数 (D247)。架電一覧の並びも同じ数で区切る
+    pub(crate) async fn recall_daily_limit(&self, audit: Option<&AuditDb>) -> Option<u32> {
+        (Self::effective(&self.settings(audit).await).rules.iter())
+            .filter(|r| r.enabled)
+            .find_map(|r| r.daily_limit)
     }
 
     /// 動かし始める日
@@ -1026,6 +1185,16 @@ impl FlowState {
             .config
             .iter()
             .filter(|c| !c.is_outdated())
+            .flat_map(FlowConfig::rules_without_volume)
+        {
+            problems.push(format!(
+                "「{label}」: 保存した決まりの表が古く、1 人の量を減らす分け方・まとめ方が効いていません（決まりの表に新しい欄を足して保存し直すと直ります）"
+            ));
+        }
+        for label in settings
+            .config
+            .iter()
+            .filter(|c| !c.is_outdated())
             .flat_map(FlowConfig::rules_without_redo)
         {
             problems.push(format!(
@@ -1338,7 +1507,7 @@ impl FlowState {
                             )
                         {
                             if let Some(last) = &mtg_dates {
-                                super::detect::mark_mtg_held(rule, &mut r.records, last);
+                                super::detect::mark_mtg_held(rule, &mut r.records, last, &cal);
                             }
                         }
                         // 「再契約の先」の一覧と同じ決まりで外す (D150)。前の答えを 24 時間使い、1 周の上限まで確かめる
@@ -1555,8 +1724,8 @@ impl FlowState {
             let Some(source) = rule.rule.source else {
                 continue;
             };
-            // 債権管理から作る決まり (下の「入金の行」で入れる)
-            if source == RecordSource::WaitingReceivables {
+            // 債権管理から作る決まり (下の「入金の行」で入れる) と、周回のあとで読む決まり (再架電日)
+            if source == RecordSource::WaitingReceivables || source.is_recall() {
                 continue;
             }
             // 「済み」の後に出す決まり (J13c) の担当にも、計算の注意を見せる。注意は決まりの名前で担当を決めるので、名前ごとに書く
@@ -1983,6 +2152,9 @@ impl FlowState {
             }
         }
 
+        // 再架電日が来た取引 (D247)
+        failed |= inner.place_recall(&rules, pipelines.as_ref(), &owners, &cal, &cfg, now, dirty);
+
         // 担当ごとの件数 (J04)。記録を全部読むと多すぎるので、担当者 1 人ずつ Search の total で数える。
         // 担当者の人数だけ Search が要るので、数えるのは周回のあと (`count_owners`)。周回は前に数えた値を使う
         inner.owner_jobs.clear();
@@ -2304,6 +2476,9 @@ impl FlowState {
                     )),
                 }
             }
+            if let Some(source) = rule.rule.source.filter(|s| s.is_recall()) {
+                inner.recall.annotate(source, &mut out.tasks);
+            }
             // 始めるかを決めていない決まりは、行を出さず件数だけを知らせる (D203)
             if rule.rule.count_only {
                 let n: u32 = out.tasks.drain(..).map(|t| t.count.unwrap_or(1)).sum();
@@ -2520,6 +2695,20 @@ impl FlowState {
         let folded = (folded.into_iter())
             .map(|(k, f)| (k, f.into_iter().map(FoldedRow::from).collect()))
             .collect();
+        // 1 人がさばける量にする (D245・D248・D249)。周回の関数を大きくしないよう、別の関数で行う
+        let parts = Box::pin(inner.fit_volume(
+            audit,
+            &rules,
+            &cfg,
+            &owners,
+            &cal,
+            today,
+            &done,
+            &mut tasks,
+            &mut lists,
+            &mut problems,
+        ))
+        .await;
         super::unit_rows::mention(&rules, &deal_owners, cfg.go_live_date, &mut tasks);
         let names = owners
             .values()
@@ -2603,6 +2792,7 @@ impl FlowState {
             owners,
             folded,
             lists,
+            parts,
             diag,
         };
         if let Ok(mut r) = self.redo.write() {
@@ -2625,6 +2815,38 @@ impl FlowState {
         let _guard = self.cycle.lock().await;
         let started = Instant::now();
         let mut stats = ReadStats::default();
+        let recall = self.inner.lock().await.recall_job.take();
+        if let Some(job) = recall {
+            let mut s = ReadStats::default();
+            let got = super::recall::read(
+                client,
+                &job.rule,
+                &job.pipelines,
+                &job.owners,
+                now,
+                &job.cal,
+                job.lookback,
+                &mut s,
+            )
+            .await;
+            tracing::info!(
+                searches = s.searches,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "flow: 再架電日が来た取引を読みました"
+            );
+            stats.add(s);
+            let mut inner = self.inner.lock().await;
+            inner.recall_failed = got.is_err().then_some(now);
+            match got {
+                Ok(r) => inner.recall = r,
+                Err(e) => {
+                    tracing::warn!(
+                        error_kind = e.error_kind(),
+                        "flow: 再架電日が来た取引を読めませんでした"
+                    )
+                }
+            }
+        }
         let jobs = std::mem::take(&mut self.inner.lock().await.owner_jobs);
         let mut left = HashMap::new();
         for job in jobs {
@@ -3431,11 +3653,8 @@ pub(super) fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
             super::roles::KEY_ROLE_CANDIDATES => {
                 let m: BTreeMap<String, String> =
                     serde_json::from_str(&s("value")).unwrap_or_default();
-                out.units.extend(
-                    m.keys()
-                        .map(|k| split_role_key(k).1.trim().to_string())
-                        .filter(|u| !u.is_empty()),
-                );
+                out.units
+                    .extend(m.keys().filter_map(|k| unit_of_lead(k)).map(String::from));
             }
             _ => {}
         }
@@ -3458,8 +3677,7 @@ pub fn unconfirmed_units(s: &StoredSettings) -> Vec<String> {
         .roles
         .iter()
         .filter(|(_, email)| !email.trim().is_empty())
-        .map(|(k, _)| split_role_key(k).1)
-        .filter(|u| !u.is_empty())
+        .filter_map(|(k, _)| unit_of_lead(k))
         .collect();
     let how = "担当の対応表で確かめると出ます";
     if led.is_empty() && s.units.is_empty() {

@@ -56,6 +56,8 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J04: "call", // 配った → 架電を始める
   J04c: "call", // 再架電日を入れた → 再架電日が来たら架電する
   J04e: "call", // アポ前のかけ直すステージ → 次にかける日を入れる
+  J04f: "call", // 再架電日のあとに電話した → 再架電日を直す
+  J04g: "call", // 再架電日から 30 日を過ぎた → 戻すか決める
   J04d: "call", // 日程確保・SV依頼・番号検索 → 次回架電日を入れる
   J05: "call", // 架電 → アポ日確定
   J05b: "call", // 毎週: ユニット長の 1on1 の材料
@@ -191,6 +193,12 @@ function compareMeeting(a: FlowTask, b: FlowTask): number {
   return left === right ? 0 : left < right ? -1 : 1;
 }
 
+/** 応募は新しい順（今日・昨日の応募を先に。D245）。応募でない行は並べ替えない。 */
+function compareNewApplicant(a: FlowTask, b: FlowTask): number {
+  if (a.object_type !== "applicant" || b.object_type !== "applicant") return 0;
+  return a.started_at === b.started_at ? 0 : a.started_at > b.started_at ? -1 : 1;
+}
+
 /**
  * 行の並び。期限を過ぎた行を先頭に、その後は期限の日の順、同じ日はつなぎ目の番号順、
  * 同じ番号は商談の近い順。
@@ -202,7 +210,7 @@ export function compareTasks(a: FlowTask, b: FlowTask, today: string): number {
   const rank = junctionRank(a.junction) - junctionRank(b.junction);
   if (rank !== 0) return rank;
   if (a.junction !== b.junction) return a.junction < b.junction ? -1 : 1;
-  const meeting = compareMeeting(a, b);
+  const meeting = compareMeeting(a, b) || compareNewApplicant(a, b);
   if (meeting !== 0) return meeting;
   if (a.key !== b.key) return a.key < b.key ? -1 : 1;
   return 0;
@@ -267,6 +275,8 @@ export function arrangeTasks(tasks: readonly FlowTask[], today: string): TaskGro
 
 /** 件数だけの行（中に入っている取引を、開いて並べられる）か。key の形は見張り役が決めている。 */
 export function hasMembers(task: FlowTask): boolean {
+  // 1 回の作業としてまとめた行（リストの配り直し・担当の付け直し。D248）は、開くと中のまとまりが並ぶ
+  if (task.key.endsWith(":batch")) return true;
   return task.count !== null && /:(owner|holding|unit):/.test(task.key);
 }
 
@@ -318,13 +328,9 @@ export function taskLinks(task: FlowTask, isAdmin: boolean): TaskLink[] {
  * 一覧には日数・次の予定の条件が付かない。架電一覧の表に無いステージの取引は、開いても出ない（D176。J04 は行の文に書いてあるので、ここでは重ねない）。
  */
 export function listNote(task: FlowTask): string | null {
-  // 再架電日が来た取引 (J04c) の並びは、件数と同じ取引を再架電日で分けて出す。
-  // 担当の付け直しの行は並びを開かない（「取引を並べる」で全部が並ぶ）ので、添えない
-  if (task.junction === "J04c") {
-    if (!task.app_url?.startsWith(`${CRM_TOP}?list=recall`)) return null;
-    return task.key.endsWith(":before")
-      ? "開いた並びは、再架電日が 30 日より前の分です。30 日以内の分は、並びの上のリンクから開きます。"
-      : "開いた並びは、再架電日が 30 日以内の分です。それより前の分は、並びの上のリンクから開きます。";
+  // 再架電日が来た取引 (J04c・J04f・J04g) の並びは、担当者への通話も見て「かけた」を分けるので、件数が少し違う (D247)
+  if (task.app_url?.startsWith(`${CRM_TOP}?list=recall`)) {
+    return "件数は取引に残った電話の記録で数えています。開いた並びは担当者への通話も見るので、数が少し違うことがあります。";
   }
   if (!hasMembers(task) || !task.app_url?.startsWith(`${CRM_TOP}?`)) return null;
   const more =
@@ -382,7 +388,7 @@ export type TaskLine = { kind: "task"; task: FlowTask } | { kind: "fold"; fold: 
  * たたんだ行は、その中で一番上だった行の所に出す。行は落とさない。
  */
 export function foldTasks(sorted: readonly FlowTask[], today: string): TaskLine[] {
-  // 種類の名前も鍵に入れる（MTG が済んでいる行「…（済み・ステージを進める）」とまだの行を 1 行に混ぜない。D181）
+  // 種類の名前も鍵に入れる（MTG を開いた行「…（結果を入れる）」とまだの行を 1 行に混ぜない。D181）
   const foldKey = (task: FlowTask) =>
     `${task.junction}\u0000${task.junction_label}\u0000${task.assignee_email ?? ""}`;
   const byKey = new Map<string, FlowTask[]>();
@@ -402,7 +408,7 @@ export function foldTasks(sorted: readonly FlowTask[], today: string): TaskLine[
     }
     if (placed.has(key)) continue;
     placed.add(key);
-    const tasks = [...same].sort(compareMeeting);
+    const tasks = [...same].sort((a, b) => compareMeeting(a, b) || compareNewApplicant(a, b));
     const summary = summarize(tasks, today);
     lines.push({
       kind: "fold",
@@ -486,12 +492,40 @@ export function groupCarried(carried: readonly FlowTask[], byPerson = true): Car
     }
   }
   const stageRank = (junction: string) => STAGES.findIndex((s) => s.id === stageOf(junction));
+  // 中は、契約の満了が近い順（満了日の無い行は後ろ。D249）
+  const ends = (task: FlowTask) => task.ends_on ?? "9999";
+  for (const group of byKey.values()) {
+    group.tasks.sort((a, b) => (ends(a) === ends(b) ? 0 : ends(a) < ends(b) ? -1 : 1));
+  }
   return [...byKey.values()].sort(
     (a, b) =>
       stageRank(a.junction) - stageRank(b.junction) ||
       junctionRank(a.junction) - junctionRank(b.junction) ||
       a.assignee.localeCompare(b.assignee, "ja"),
   );
+}
+
+/** 満了がこの日数以内の「前から残っているもの」を、先に出す（D249） */
+export const ENDING_DAYS = 30;
+
+/**
+ * 「前から残っているもの」を、契約の満了まで 30 日以内の分（満了の近い順）と、ほかに分ける。
+ * 満了日を過ぎた分も、30 日以内の側に入れる。
+ */
+export function splitEnding(
+  carried: readonly FlowTask[],
+  today: string,
+): { ending: FlowTask[]; rest: FlowTask[] } {
+  const last = new Date(Date.parse(`${today}T00:00:00Z`) + ENDING_DAYS * 86_400_000)
+    .toISOString()
+    .slice(0, 10);
+  const soon = (task: FlowTask) => task.ends_on !== undefined && task.ends_on <= last;
+  return {
+    ending: carried
+      .filter(soon)
+      .sort((a, b) => ((a.ends_on ?? "") < (b.ends_on ?? "") ? -1 : a.ends_on === b.ends_on ? 0 : 1)),
+    rest: carried.filter((task) => !soon(task)),
+  };
 }
 
 /** 読めたうえで書いている注意。確かめられていないものには数えない。 */
@@ -503,6 +537,7 @@ const CONFIRMED_NOTES = [
   /作成日から数えています/,
   /保存された決まりの表が読めないので/,
   /「済み」の印をまだ読めていません/,
+  /1 人の量を減らす分け方・まとめ方が効いていません/,
 ];
 
 /**

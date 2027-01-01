@@ -4,13 +4,14 @@
 //! 今出す「やること」と、範囲の外で出さなかった件数を返す。状態が進んだ記録は条件に合わないので、
 //! 返す一覧に入らない (= 消える)。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, TimeZone, Weekday};
 use sha2::{Digest, Sha256};
 
 use super::rules::{
-    parse_weekday, split_role_key, Aggregate, Assignee, CalendarSpec, Condition, DateSource,
+    parse_weekday, unit_of_lead, Aggregate, Assignee, CalendarSpec, Condition, DateSource,
     MonthWindow, ObjectKind, ResolvedRule, RuleKind, UNIT_LEAD,
 };
 use super::{AssigneeSource, FlowObjectType, FlowTask};
@@ -748,12 +749,16 @@ fn last_mtg_day(start: &str, r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
     last.max(from).map(midnight)
 }
 
+/// MTG の記録がある行の key で、MTG の日の前に付ける印。「済み」は MTG ごとに覚える (D246)
+pub const HELD_ON: &str = ":held:";
+
 /// MTG の記録 (取引 → 最後の MTG の日) から、`mtg_held` の決まりの取引に [`MTG_HELD`] を入れる (D154)。
 /// 記録が無い・始まりの日より前の記録だけの取引には入れない
 pub(crate) fn mark_mtg_held(
     rule: &ResolvedRule,
     records: &mut [FlowRecord],
     last: &HashMap<String, NaiveDate>,
+    cal: &BusinessCalendar,
 ) {
     for r in records.iter_mut() {
         r.props.insert(MTG_READ.into(), "yes".into());
@@ -767,16 +772,82 @@ pub(crate) fn mark_mtg_held(
     };
     for r in records.iter_mut() {
         r.props.remove(MTG_HELD);
-        let since = read_date(&spec.since, r).map(|t| t.date_naive());
+        let since = match &spec.since {
+            Some(src) => read_date(src, r).map(|t| t.date_naive()),
+            // 行が出た日から (D246)
+            None => start_with(rule, r, cal)
+                .map(|t| t.date_naive())
+                .map(|d| held_until(rule, r, cal).map_or(d, |h| h.max(d))),
+        };
         // 今のステージに入った日が元のとき (定期 MTG) は、その日より後の記録だけを数える。
         // 同じ日の MTG は、そのステージに移すきっかけになった MTG のため (D181)
-        let after = matches!(spec.since, DateSource::CurrentStageEntered);
+        let after = matches!(spec.since, Some(DateSource::CurrentStageEntered));
+        // 前の MTG から数える決まり (定期 MTG) は、行が出た日からの記録だけを見る (D246)
+        if from_last_mtg(rule) {
+            let shown = start_with(rule, &without(r, LAST_MTG), cal).map(|t| t.date_naive());
+            if !shown.zip(last.get(&r.id)).is_some_and(|(s, d)| *d >= s) {
+                continue;
+            }
+        }
         if let (Some(since), Some(day)) = (since, last.get(&r.id)) {
             if *day > since || (!after && *day == since) {
                 r.props.insert(MTG_HELD.into(), day.to_string());
             }
         }
     }
+}
+
+/// 前の MTG の日から数える決まり (定期 MTG。D238)
+fn from_last_mtg(rule: &ResolvedRule) -> bool {
+    matches!(rule.rule.date, Some(DateSource::LastMtg { .. }))
+}
+
+fn without(r: &FlowRecord, prop: &str) -> FlowRecord {
+    let mut r = r.clone();
+    r.props.remove(prop);
+    r
+}
+
+/// MTG の記録がある取引の見方を決める (D246・D256)。
+/// - 定期 MTG: 「結果を入れる」行 (元の番号のまま) と、その MTG から数えた次の行に分ける。済みにしても次の MTG は消さない
+/// - 継続 MTG・定期 MTG: ほかの決まりで済みにした MTG は、記録が無いものとみなす (同じ MTG を 2 回聞かず、行は残す)
+/// - 初回 MTG: そのまま
+fn held_views<'a>(
+    rule: &ResolvedRule,
+    records: &'a [FlowRecord],
+    marked: &HashMap<String, DateTime<FixedOffset>>,
+) -> Vec<Cow<'a, FlowRecord>> {
+    let all = || records.iter().map(Cow::Borrowed).collect();
+    let Some(spec) = rule.rule.mtg_held.as_ref().filter(|m| !m.hide) else {
+        return all();
+    };
+    if matches!(spec.since, Some(DateSource::Property { .. })) {
+        return all();
+    }
+    let elsewhere: HashSet<(&str, &str)> = (marked.keys())
+        .filter_map(|k| {
+            let (head, day) = k.split_once(HELD_ON)?;
+            let mut parts = head.split(':');
+            (parts.next()? != rule.rule.id).then_some((parts.next()?, day))
+        })
+        .collect();
+    let mut out = Vec::with_capacity(records.len());
+    for r in records {
+        let Some(day) = r.prop(MTG_HELD) else {
+            out.push(Cow::Borrowed(r));
+            continue;
+        };
+        let done = elsewhere.contains(&(r.id.as_str(), day));
+        if !done && from_last_mtg(rule) {
+            out.push(Cow::Owned(without(r, LAST_MTG)));
+        }
+        out.push(if done || from_last_mtg(rule) {
+            Cow::Owned(without(r, MTG_HELD))
+        } else {
+            Cow::Borrowed(r)
+        });
+    }
+    out
 }
 
 /// [`MANY_COMPANY_DEALS`] の取引の行に添える注意
@@ -1178,6 +1249,8 @@ fn assignee_of(
 pub const INSTEAD_ACTION: &str = "担当が退職・空です。HubSpot で担当を付け直してください";
 /// 代わりに受けた行の種類の名前の後ろに付ける文字 (D193)
 pub const INSTEAD_LABEL: &str = "（担当の付け直し）";
+/// MTG の記録がある行の種類の名前の後ろに付ける文字 (D246)
+pub const HELD_LABEL: &str = "（結果を入れる）";
 
 fn hubspot_url(object: ObjectKind, id: &str, portal: &str) -> String {
     if id.is_empty() {
@@ -1335,6 +1408,7 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         _ => due,
     };
     let carried = kept.is_none() && is_carried(b.start, due, ctx);
+    let held = (rule.rule.mtg_held.as_ref()).and(one.and_then(|r| r.prop(MTG_HELD)));
     FlowTask {
         // 代わりに受けた行は、その行を開く (HubSpot へは「HubSpot で開く」1 つ。朝の知らせの「開く」も、この行に行く)
         app_url: Some(match &instead {
@@ -1343,12 +1417,14 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         }),
         key: b.key,
         junction: rule.rule.id.clone(),
-        // MTG の記録があってステージが前のままの行は、種類の名前でも分ける (朝の知らせは名前で束ねる。D181)
+        // MTG の記録がある行 (結果がまだ) は、種類の名前でも分ける (朝の知らせは名前で束ねる。D181・D246)
         // 担当が退職・空のため代わりに受けた行も、種類の名前で分ける (朝の知らせで付け直しの行と分かるように)
-        junction_label: match (&rule.rule.mtg_held, one.and_then(|r| r.prop(MTG_HELD))) {
-            _ if instead.is_some() => format!("{}{INSTEAD_LABEL}", rule.rule.label),
-            (Some(_), Some(_)) => format!("{}（済み・ステージを進める）", rule.rule.label),
-            _ => rule.rule.label.clone(),
+        junction_label: if instead.is_some() {
+            format!("{}{INSTEAD_LABEL}", rule.rule.label)
+        } else if held.is_some() {
+            format!("{}{HELD_LABEL}", rule.rule.label)
+        } else {
+            rule.rule.label.clone()
         },
         step_from: rule.rule.step_from.clone(),
         // 担当が退職・空のため代わりに受けた行は、担当を付け直してもらうだけ (D194)。
@@ -1392,7 +1468,11 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         meeting_on: one
             .and_then(|r| day_of(r, MEETING_DATE))
             .map(|d| d.to_string()),
-        can_mark_done: instead.is_none() && rule.rule.can_mark_done,
+        ends_on: one
+            .filter(|_| rule.for_consultant())
+            .and_then(|r| day_of(r, super::rules::CONTRACT_END))
+            .map(|d| d.to_string()),
+        can_mark_done: instead.is_none() && (rule.rule.can_mark_done || held.is_some()),
     }
 }
 
@@ -1414,7 +1494,7 @@ fn row_action(rule: &ResolvedRule, r: Option<&FlowRecord>) -> String {
             })
         })
         .map(|s| s.action.as_str());
-    // MTG の記録があるのにステージが前のまま (D154)
+    // MTG の記録があるのに、結果 (ステージ・ヨミ) がまだ (D154・D246)
     let held = (rule.rule.mtg_held.as_ref())
         .zip(r.and_then(|r| r.prop(MTG_HELD)))
         .map(|(m, day)| format!("{}（{day} の MTG の記録があります）", m.action));
@@ -1459,6 +1539,16 @@ fn record_title(rule: &ResolvedRule, r: &FlowRecord) -> String {
 /// 始まりが動いても「済み」を保ち、新しい分が来たときだけ別の行にする (応募の報告。D210)
 pub const KEY_DAY: &str = "flow_key_day";
 
+/// 月に 1 回の集計の行 (`month_from_day`) の key で、月の前に付ける印 (D248)
+pub const MONTH_ON: &str = ":month:";
+
+/// `month_from_day` の決まりの、今月の出す日。その日より前なら None
+fn month_start(rule: &ResolvedRule, ctx: &DetectCtx) -> Option<NaiveDate> {
+    let day = rule.rule.month_from_day?;
+    let from = ctx.cal.on_or_after(ctx.today().with_day(day)?);
+    (ctx.today() >= from).then_some(from)
+}
+
 /// もう一度出した行の題に添える文 (D191)
 pub const REDO_NOTE: &str = "前に済みにしたが、まだ動いていない";
 
@@ -1470,6 +1560,11 @@ fn redo_day(
     done_at: DateTime<FixedOffset>,
     cal: &BusinessCalendar,
 ) -> Option<NaiveDate> {
+    // MTG の結果を済みにしても、ステージが前のままの行 (D256)
+    if key.contains(HELD_ON) {
+        let days = rule.rule.mtg_held.as_ref()?.redo_business_days?;
+        return Some(cal.add(done_at.with_timezone(&jst()).date_naive(), days));
+    }
     let s = rule.rule.redo_after_done.as_ref()?;
     if !key.ends_with(&s.key_end) {
         return None;
@@ -1497,6 +1592,13 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
     ) {
         return out;
     }
+    // 月に 1 回の集計は、その日が来るまで出さない (D248)
+    let monthly = month_start(rule, ctx);
+    if rule.rule.month_from_day.is_some() && monthly.is_none() {
+        return out;
+    }
+    // 毎日数え直す行 (再架電日が来た取引。D247) は、今日の分として出す
+    let daily = rule.rule.source.is_some_and(|s| s.is_recall());
     // 集計: (分ける値, 動かし始める前からか) → (件数, 一番早い始まり, 一番早く出た日, 代表の記録,
     // かける前に確かめることのある件数, 退職した人の名前のまま・担当が空の取引ならそのうち退職した人の分の件数)
     #[allow(clippy::type_complexity)]
@@ -1522,8 +1624,15 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         }
     }
     let mut seen = HashSet::new();
-    for r in records {
-        if !seen.insert((r.id.as_str(), r.key_suffix.as_str())) || !in_scope(rule, r, ctx.owners) {
+    let views = held_views(rule, records, ctx.marked);
+    for r in &views {
+        let r = r.as_ref();
+        if !seen.insert((
+            r.id.as_str(),
+            r.key_suffix.as_str(),
+            r.prop(MTG_HELD).is_some(),
+        )) || !in_scope(rule, r, ctx.owners)
+        {
             continue;
         }
         let Some(start) = start_of(rule, r, ctx) else {
@@ -1574,6 +1683,11 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             // 退職・空の取引の行は、古い分も「前から残っているもの」に畳まず、事業部長の普通の件数の行にする (D193)。
             // 動かし始める日より前に始まった分は、動かし始める日に始まったものとして期限を決める
             let (start, visible) = match ctx.go_live.filter(|g| orphan && start.date_naive() < *g) {
+                _ if daily => (midnight(today), today),
+                _ if monthly.is_some() => {
+                    let from = monthly.unwrap_or(today);
+                    (midnight(from), from)
+                }
                 Some(g) => (midnight(g), visible.max(g)),
                 None => (start, visible),
             };
@@ -1642,6 +1756,10 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             Some(d) => format!("{key}{DONE_ON}{d}"),
             None => key,
         };
+        let key = match r.prop(MTG_HELD).filter(|_| rule.rule.mtg_held.is_some()) {
+            Some(day) => format!("{key}{HELD_ON}{day}"),
+            None => key,
+        };
         if ctx.done.contains(&key) {
             continue;
         }
@@ -1689,7 +1807,14 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         let carried_n = carried_of.get(&group).copied().unwrap_or(0);
         let (key, title) = match rule.rule.aggregate {
             Some(Aggregate::Total) => (
-                format!("{}:owner:{TOTAL_KEY}", rule.rule.id),
+                match monthly {
+                    Some(m) => format!(
+                        "{}:owner:{TOTAL_KEY}{MONTH_ON}{}",
+                        rule.rule.id,
+                        m.format("%Y-%m")
+                    ),
+                    None => format!("{}:owner:{TOTAL_KEY}", rule.rule.id),
+                },
                 "全員の分".to_string(),
             ),
             Some(Aggregate::Owner | Aggregate::OwnerRows | Aggregate::Holding) => {
@@ -1808,9 +1933,9 @@ fn calendar_tasks(rule: &ResolvedRule, ctx: &DetectCtx) -> Vec<FlowTask> {
     ctx.roles
         .iter()
         .filter_map(|(key, email)| {
-            let (_, unit) = split_role_key(key);
+            let unit = unit_of_lead(key)?;
             let email = email.trim();
-            if unit.trim().is_empty() || email.is_empty() {
+            if email.is_empty() {
                 return None;
             }
             Some(FlowTask {

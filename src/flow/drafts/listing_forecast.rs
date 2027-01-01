@@ -492,6 +492,7 @@ pub(crate) fn test_task(deal: &str) -> FlowTask {
         count: None,
         carried_count: None,
         meeting_on: None,
+        ends_on: None,
         can_mark_done: false,
         hubspot_url: format!("https://app.hubspot.com/contacts/0/record/0-3/{deal}/"),
         app_url: None,

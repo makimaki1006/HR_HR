@@ -33,6 +33,7 @@ pub mod maekaku;
 pub mod members;
 pub mod order;
 pub mod read;
+pub(crate) mod recall;
 pub(crate) mod receivables;
 pub mod records;
 pub mod roles;
@@ -41,6 +42,7 @@ pub mod routes;
 pub mod rules;
 pub(crate) mod unit_rows;
 pub mod units;
+pub(crate) mod volume;
 pub mod watch;
 mod watch_cron;
 pub mod watch_deploy;
@@ -141,6 +143,10 @@ pub struct FlowTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub meeting_on: Option<String>,
+    /// 契約の満了日 (YYYY-MM-DD、JST)。運用中の契約を CS の担当に出す 1 件ずつの行だけ。無ければ欄ごと省く
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ends_on: Option<String>,
     pub can_mark_done: bool,
     /// HubSpot で開く (portal ID とオブジェクト ID から作る。対象が 1 件に決まらないときは一覧)
     pub hubspot_url: String,

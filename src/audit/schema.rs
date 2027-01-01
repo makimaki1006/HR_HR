@@ -207,6 +207,10 @@ const TABLE_DDL: &[&str] = &[
         deal_id TEXT NOT NULL, kind TEXT NOT NULL, sub_id TEXT NOT NULL, value TEXT NOT NULL,
         by_email TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (deal_id, kind, sub_id)
     )"#,
+    // D245: 応募の一次対応を分けた相手 (途中で人が変わらないように)。応募の番号・社員のメール・応募の日だけを持つ (60 日で消す)
+    r#"CREATE TABLE IF NOT EXISTS flow_applicant_assignees (
+        applicant_id TEXT PRIMARY KEY, email TEXT NOT NULL, day TEXT NOT NULL, assigned_at TEXT NOT NULL
+    )"#,
     // D129: 商談で自社と先方が話した秒数 (1on1 の「話す割合」)。録画 1 本に 1 行。文字起こしの文・名前は持たない (1 年で消す)
     r#"CREATE TABLE IF NOT EXISTS deal_talk_shares (
         recording_uuid TEXT PRIMARY KEY, deal_id TEXT NOT NULL, met_at TEXT NOT NULL,

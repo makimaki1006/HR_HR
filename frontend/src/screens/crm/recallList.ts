@@ -87,6 +87,7 @@ export function addRecall(a: RecallSummary | undefined, b: RecallSummary | undef
     no_phone: a.no_phone + b.no_phone,
     stopped: a.stopped + b.stopped,
     older: a.older ?? b.older,
+    daily_limit: a.daily_limit ?? b.daily_limit,
   };
 }
 
@@ -103,15 +104,18 @@ export function recallSection(item: CallQueueItem): 'open' | 'called' | null {
   if (!item.recall) return null;
   return item.recall.status === 'called' ? 'called' : 'open';
 }
-/** i 番目の行の前に出す区切り (前の行と区切りが変わるときだけ) */
-export function recallHeadAt(items: readonly CallQueueItem[], i: number): 'open' | 'called' | null {
+/** i 番目の行の前に出す区切り (前の行と区切りが変わるとき。`limit` があれば、今日の分が終わる所にも出す。D247) */
+export function recallHeadAt(items: readonly CallQueueItem[], i: number, limit: number | null = null): 'open' | 'rest' | 'called' | null {
   const cur = items[i];
   if (!cur) return null;
+  // まだかけていない分は先頭にまとまっているので、i 番目がそのまま何件目か
+  if (limit !== null && i === limit && recallSection(cur) === 'open') return 'rest';
   const now = recallSection(cur);
   const prev = i > 0 ? items[i - 1] : undefined;
   return now !== null && (prev === undefined || recallSection(prev) !== now) ? now : null;
 }
 export const RECALL_SECTION_LABELS = {
   open: 'まだかけていない',
+  rest: '今日の分はここまで。この下は残りの分',
   called: 'かけたが、日付が古いまま（次の日付を入れ直す）',
 } as const;

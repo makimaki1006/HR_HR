@@ -316,6 +316,7 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
         count: None,
         carried_count: None,
         meeting_on: None,
+        ends_on: None,
         // 「済み」は人が押す (代わりに受けた人は、担当を付け直すまで押さない。D194)
         can_mark_done: !substitute,
         hubspot_url: crate::hubspot::deep_link::record_url(
