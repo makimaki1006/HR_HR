@@ -307,6 +307,11 @@ pub(crate) struct ChatPostError {
     pub maybe_sent: bool,
 }
 
+/// `ok:false` でも、Slack の説明では「一部が成功したかもしれない」もの。送り直すと 2 通になりうるので、
+/// 1 通だけ送る所 (毎朝の知らせ・前日の確認のまとめ) は「届いたか分からない」とする
+pub(crate) const MAYBE_POSTED: [&str; 2] =
+    ["slack error: internal_error", "slack error: fatal_error"];
+
 /// Bot のトークンで `chat.postMessage` を 1 回呼ぶ。成功なら投稿の ts。再試行はしない
 /// (新規営業のアポ通知・応募の折り返しの知らせ `applicant_callback.rs`・毎朝の知らせ `job_copy_live::notice_dm` が使う)
 pub(crate) async fn chat_post(

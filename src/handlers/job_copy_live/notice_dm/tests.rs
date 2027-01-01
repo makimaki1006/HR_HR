@@ -3579,6 +3579,24 @@ async fn stopped_foundations_lead_the_owner_message_only() {
     assert!(!owner.contains("notice"), "{owner}");
 }
 
+/// 前日の確認のまとめは、どの日の 1 通がどうなったかだけを書く (届いたか分からない日を「失敗しました」と言わない)。
+#[test]
+fn the_morning_post_is_reported_in_its_own_words() {
+    use crate::flow::watch::{WatchState, MAEKAKU_MORNING};
+    let note = "12/25 の 1 通は、出たか分かりません";
+    let Read::Daily { items, .. } = watch_section::read(&watch_answer(vec![watch_row(
+        "HR_HR",
+        MAEKAKU_MORNING,
+        WatchState::Failed,
+        None,
+        None,
+        note,
+    )])) else {
+        panic!()
+    };
+    assert_eq!(items, [format!("• HR＿HR「{MAEKAKU_MORNING}」: {note}")]);
+}
+
 /// 止まっているものも見られなかったものも無い日は、欄を出さない (設定が無いだけでは毎日知らせない)。
 #[test]
 fn quiet_foundations_are_not_shown() {

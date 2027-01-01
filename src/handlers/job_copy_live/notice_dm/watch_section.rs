@@ -63,6 +63,10 @@ pub(super) fn read(w: &WatchResponse) -> Read {
                 r.stopped_days.unwrap_or(0),
                 esc(&r.note)
             )),
+            // 何が起きたかを説明に全部書いてある (届いたか分からない日もあるので「失敗しました」と言わない)
+            WatchState::Failed if r.name == crate::flow::watch::MAEKAKU_MORNING => {
+                items.push(format!("• {name}: {}", esc(&r.note)))
+            }
             WatchState::Failed => items.push(format!(
                 "• {name}: 最後の実行（{}）が失敗しました。{}",
                 when(&r.last_at),
