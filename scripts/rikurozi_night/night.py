@@ -386,7 +386,7 @@ def main():
         say(f'step=publish ok versions={len(current["versions"])}')
         night.put_numbers(r2, *numbers)
         try:
-            say(f'step=prune removed={store.prune(r2, current['versions'])}')
+            say(f'step=prune removed={store.prune(r2, current["versions"])}')
         except store.StoreError as e:
             say(f'step=prune warn reason={e}')
         minutes = (time.monotonic() - T0) / 60
