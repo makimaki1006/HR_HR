@@ -15,7 +15,7 @@ fn listing(state: State) -> One {
         id: N
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .to_string(),
-        no_list: false,
+        media: "airwork",
         state,
         started: Some(day("2027-05-01")),
         ended: (state == State::Ended).then(|| day("2027-06-10")),
@@ -260,13 +260,23 @@ fn 数え終えた求人と_始めた日が空の求人と_リクロジは確か
     assert_eq!(one(no_start("2027-06-05")), (1, 0));
     assert_eq!(one(no_start("2027-06-06")), (0, 0));
     // 一覧の取り込みが無い媒体は、見た日が無くてよい。ほかの媒体は止まっていれば確かめられない
-    let unseen = |no_list| One {
-        no_list,
-        seen: None,
-        ..listing(Live)
-    };
-    assert_eq!(one(unseen(true)), (1, 0));
-    assert_eq!(one(unseen(false)), (0, 1));
+    // (HRハッカーは 7 日、ほかは 3 日を超えたら止まっているとみなす。今日は 6/15)
+    for (media, seen, want) in [
+        ("reclogi", None, (1, 0)),
+        ("airwork", None, (0, 1)),
+        ("airwork", Some("2027-06-12"), (1, 0)),
+        ("airwork", Some("2027-06-11"), (0, 1)),
+        ("hrh", None, (0, 1)),
+        ("hrh", Some("2027-06-08"), (1, 0)),
+        ("hrh", Some("2027-06-07"), (0, 1)),
+    ] {
+        let l = One {
+            media,
+            seen: seen.map(day),
+            ..listing(Live)
+        };
+        assert_eq!(one(l), want, "{media} {seen:?}");
+    }
     // 集計の無い契約の掲載中の求人が、全部この案件にも付いていれば、応募は見てある
     let (x, y) = (listing(Live), listing(Live));
     let over = |l: Vec<One>| {

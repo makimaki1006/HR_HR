@@ -17,8 +17,6 @@ const OLD: chrono::Duration = chrono::Duration::hours(3);
 /// 求人の索引がこれより古ければ、いつの分かを添える。索引は 6 時間ごとに作り直す作りなので、
 /// 応募の集計と同じ 3 時間で見ると、何も止まっていなくても毎回後半の 3 時間に注意が出る (仮)
 const INDEX_OLD: chrono::Duration = chrono::Duration::hours(7);
-/// 媒体の一覧で見た日がこれを超えて前なら、取り込みが止まっているとみなす (「掲載の動き」と同じ)
-const SOURCE_STOP_DAYS: i64 = 3;
 /// 掲載が終わった日からこの日数がたつまで出さない (終了が後で取り消されることがある。48 時間)
 const CONFIRM_DAYS: i64 = 2;
 /// HubSpot の求人の段階に、入った日時が残り始めた日。終了した求人に日時が無ければ、この日までに終わっている
@@ -26,6 +24,8 @@ const STAGE_DATES_FROM: NaiveDate = match NaiveDate::from_ymd_opt(2026, 11, 20) 
     Some(d) => d,
     None => unreachable!(),
 };
+/// 取り込みが止まっているか (案件管理の「掲載の動き」と同じ。便りの下書きもこれを使う)
+pub(crate) use super::listing_status::{import_stopped, stop_days};
 /// 応募があるかもしれない案件の、行の題に添える文の頭 (便りの下書きもこれで見分ける)
 pub(crate) const MAYBE_MISSING: &str = "HubSpot に入っていない応募があるかもしれません";
 /// 応募が無いとみなす日数 (回の日を含む)
@@ -46,8 +46,7 @@ pub(crate) struct FeedDeal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct One {
     id: String,
-    /// 媒体の一覧を取り込んでいない媒体 (リクロジ)。一覧で見た日が無くてよい
-    no_list: bool,
+    media: &'static str,
     state: State,
     started: Option<NaiveDate>,
     ended: Option<NaiveDate>,
@@ -194,7 +193,7 @@ pub(crate) async fn works(service: &JobReadService) -> Result<Works, String> {
         let spare = l.spare_dates.as_ref();
         let one = One {
             id: l.id.clone(),
-            no_list: l.media == "reclogi",
+            media: l.media,
             state: match l.publication_status.as_deref() {
                 Some("掲載中") => State::Live,
                 Some("掲載終了") => State::Ended,
@@ -426,11 +425,7 @@ fn zero_live(works: &[Work], today: NaiveDate) -> Found {
 fn quiet_week(works: &[Work], on: NaiveDate, today: NaiveDate) -> Found {
     let from = on - chrono::Duration::days(QUIET_DAYS - 1);
     let recent = |w: &Work| (w.apps.as_ref()).is_some_and(|a| a.days.iter().any(|d| *d >= from));
-    let unseen = |l: &One| {
-        !l.no_list
-            && l.seen
-                .is_none_or(|d| (today - d).num_days() > SOURCE_STOP_DAYS)
-    };
+    let unseen = |l: &One| listing_status::import_stopped(l.media, l.seen, today);
     let by_company = companies(works);
     let mut out = Found::default();
     for w in works.iter().filter(|w| w.operating) {

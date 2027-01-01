@@ -300,6 +300,28 @@ fn a_stopped_airwork_account_is_unknown_even_while_other_accounts_are_fetched() 
     );
 }
 
+/// HRハッカーは、変わった求人が無い間は見た日が進まないので、7 日までは止まったと言わない。今日は 10/20。
+#[test]
+fn hrhacker_is_stopped_only_after_seven_days() {
+    for (media, at, seen, state, end) in [
+        (HRH, 0, "2026-10-13", "ok", ListingEndState::Pending),
+        (HRH, 0, "2026-10-12", "stopped", ListingEndState::Unknown),
+        (AW, 1, "2026-10-17", "ok", ListingEndState::Confirmed),
+        (AW, 1, "2026-10-16", "stopped", ListingEndState::Confirmed),
+    ] {
+        let records = rows(&[
+            ("1", media, "公開終了", seen, "A"),
+            ("2", media, "公開中", seen, "A"),
+        ]);
+        let logs = [log("1", LONG_LIVE, &[("10-15T00", "公開終了")])];
+        let map = companies();
+        let moves = case(&records, &logs, &map).run();
+        assert_eq!(moves.sources[at].state, state, "{media} {seen}");
+        assert_eq!(moves.zero_unknown, state == "stopped", "{media} {seen}");
+        assert_eq!(moves.ended[0].end_state, Some(end), "{media} {seen}");
+    }
+}
+
 #[test]
 fn a_stop_counts_for_an_active_deal_without_live_listings() {
     let state = |deal: &str, seen: &str| {

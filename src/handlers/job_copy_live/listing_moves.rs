@@ -25,9 +25,6 @@ use chrono::{DateTime, NaiveDate, Utc};
 pub(super) const CONFIRM_HOURS: i64 = 48;
 /// 終了から公開中までがこの日数以内なら「公開中に戻った」、それより空いていれば「再び公開」として新しく公開に入れる。
 const RETURN_DAYS: i64 = 14;
-/// 媒体の一覧でどの求人も見ていない日数がこれを超えたら、その媒体の取得は止まっているとみなす。
-/// 取り込み側は差の無い回に「最後に見た日」を進めないことがあるため、1〜2 日では止まったと言わない。
-const SOURCE_STOP_DAYS: i64 = 3;
 /// 公開中の求人を一覧で見ていない日数がこれ以上なら「確かめられていない」と数える。
 const UNSEEN_DAYS: i64 = 7;
 /// 公開中の求人が残っていないアカウントの取得が止まってからこの日数を過ぎたら、もう使っていないとみなして知らせない。
@@ -208,10 +205,13 @@ fn last_seen(records: &[Listing]) -> BTreeMap<Group<'_>, NaiveDate> {
     }
     out
 }
-fn stopped(last: Option<&NaiveDate>, today: NaiveDate) -> bool {
-    last.is_none_or(|day| (today - *day).num_days() > SOURCE_STOP_DAYS)
+/// 取得が止まっているか。日数は `listing_status::stop_days`（媒体ごと）。
+/// 取り込み側は差の無い回に「最後に見た日」を進めないことがあるため、1〜2 日では止まったと言わない。
+fn stopped(media: &str, last: Option<&NaiveDate>, today: NaiveDate) -> bool {
+    super::listing_status::import_stopped(media, last.copied(), today)
 }
 fn end_state(
+    media: &str,
     ended_at: DateTime<Utc>,
     last: Option<&NaiveDate>,
     now: DateTime<Utc>,
@@ -224,7 +224,7 @@ fn end_state(
     match last {
         Some(day) if *day > ended_on => ListingEndState::Confirmed,
         // 取り込みが動いていても、差の無い回は「最後に見た日」が進まない。止まったと言える日数までは待つ。
-        Some(day) if !stopped(Some(day), owner_todo::today(now)) => ListingEndState::Pending,
+        Some(day) if !stopped(media, Some(day), owner_todo::today(now)) => ListingEndState::Pending,
         _ => ListingEndState::Unknown,
     }
 }
@@ -635,7 +635,7 @@ pub(super) fn compute(input: &Input, in_scope: impl Fn(&str) -> bool) -> Listing
             Kind::Ended(at) | Kind::Left(at) => {
                 let replaced = replaced(row, at);
                 let state = if log.vanished != Some(false) {
-                    end_state(at, last.get(&group(row)), now)
+                    end_state(row.media, at, last.get(&group(row)), now)
                 } else if replaced.is_none() && at > input.index_at {
                     // 載せ替えた求人は、一覧（索引）を作り直すまで見えない。
                     ListingEndState::Pending
@@ -756,7 +756,7 @@ pub(super) fn compute(input: &Input, in_scope: impl Fn(&str) -> bool) -> Listing
             .collect();
         let halted_groups: BTreeSet<&Group> = groups
             .iter()
-            .filter(|g| stopped(last.get(g), today))
+            .filter(|g| stopped(media, last.get(g), today))
             .collect();
         let halted: Vec<Option<&NaiveDate>> = halted_groups.iter().map(|g| last.get(g)).collect();
         let stopped_companies: BTreeSet<String> = mine
@@ -771,7 +771,8 @@ pub(super) fn compute(input: &Input, in_scope: impl Fn(&str) -> bool) -> Listing
             .map(|(_, day)| day)
             .max();
         let seen = groups.iter().filter_map(|g| last.get(g)).max().or(whole);
-        let all = stopped(whole, today) || (!groups.is_empty() && halted.len() == groups.len());
+        let all =
+            stopped(media, whole, today) || (!groups.is_empty() && halted.len() == groups.len());
         zero_unknown |= all || !halted.is_empty();
         sources.push(ListingSource {
             last_seen: seen.map(NaiveDate::to_string),
@@ -1156,7 +1157,7 @@ fn sheet_media(
         .filter(|r| !fetched(r))
         .filter_map(|r| cell(r, 1))
         .collect();
-    let state = if !any || stopped(last.as_ref(), today) {
+    let state = if !any || stopped(media, last.as_ref(), today) {
         "stopped"
     } else {
         "not_tracked"

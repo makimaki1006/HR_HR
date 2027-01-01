@@ -12,7 +12,7 @@ use super::cs_facts::{self, jp_day, Applications, Customer, Listing, LIVE};
 use super::listing_status::listing_label;
 use super::settings::{check_text, fill, SettingSpec};
 use super::*;
-use crate::handlers::job_copy_live::flow_feed::MAYBE_MISSING;
+use crate::handlers::job_copy_live::flow_feed::{stop_days, MAYBE_MISSING};
 
 /// 応募が無いとみなす日数 (今日を含む)
 const QUIET_DAYS: i64 = 7;
@@ -178,7 +178,9 @@ fn judge(listings: &[Listing], apps: &Applications, today: NaiveDate) -> State {
     let unseen = cs_facts::unseen(listings.iter(), today);
     if unseen > 0 {
         return no(format!(
-            "媒体からの取り込みを確かめられません（掲載中の求人のうち {unseen} 件は、媒体の一覧で最後に見た日が無いか、3 日より前です）。応募が 0 件かどうか分からないので、便りの文は作っていません。"
+            "媒体からの取り込みを確かめられません（掲載中の求人のうち {unseen} 件は、媒体の一覧で最後に見た日が無いか、{} 日（HRハッカーは {} 日）より前です）。応募が 0 件かどうか分からないので、便りの文は作っていません。",
+            stop_days("airwork").unwrap_or_default(),
+            stop_days("hrh").unwrap_or_default(),
         ));
     }
     let young = live

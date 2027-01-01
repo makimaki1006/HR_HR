@@ -9,6 +9,7 @@ use super::cs_assigned::{contact_emails, first_company, owner_name_of, parse_day
 use super::listing_status::ListingRow;
 use super::*;
 use crate::flow::FlowObjectType;
+use crate::handlers::job_copy_live::flow_feed::import_stopped;
 use crate::hubspot::{deep_link, HubSpotRecord, RecordType};
 
 const LISTING: &str = "0-420";
@@ -18,8 +19,6 @@ pub const LIVE: &str = "公開中";
 pub const ENDED: &str = "公開終了";
 /// 最後に媒体の一覧で見た日
 const LAST_SEEN: &str = "saishuu_csv_kenshutsu_bi";
-/// これを超えて見ていなければ、取り込みが止まっているとみなす (案件管理の「掲載の動き」と同じ値)
-const SOURCE_STOP_DAYS: i64 = 3;
 /// 1 案件で読む上限。超えたら読まずに失敗にする (一部だけで「0 件」と言わない)
 const MAX_LISTINGS: usize = 1000;
 const MAX_APPLICATIONS: usize = 5000;
@@ -48,8 +47,8 @@ pub fn check_deal(task: &FlowTask) -> Result<(), DraftError> {
 pub struct Listing {
     pub row: ListingRow,
     pub seen: Option<NaiveDate>,
-    /// 媒体の一覧を取り込んでいない媒体 (リクロジ) だけの求人。見た日は無くてよい
-    pub no_list: bool,
+    /// 媒体 (`hrh` / `airwork` / `reclogi`。番号が 1 つに決まらなければ空)
+    pub media: &'static str,
 }
 
 impl std::ops::Deref for Listing {
@@ -59,14 +58,10 @@ impl std::ops::Deref for Listing {
     }
 }
 
-/// 媒体からの取り込みを確かめられない、掲載中の求人の数 (最後に見た日が無いか、3 日を超えて古い)
+/// 媒体からの取り込みを確かめられない、掲載中の求人の数 (最後に見た日が無いか、媒体ごとの日数を超えて古い)
 pub fn unseen<'a>(listings: impl Iterator<Item = &'a Listing>, today: NaiveDate) -> usize {
     listings
-        .filter(|l| l.status == LIVE && !l.no_list)
-        .filter(|l| {
-            l.seen
-                .is_none_or(|d| (today - d).num_days() > SOURCE_STOP_DAYS)
-        })
+        .filter(|l| l.status == LIVE && import_stopped(l.media, l.seen, today))
         .count()
 }
 
@@ -154,9 +149,12 @@ async fn listings_of(ctx: &DraftCtx, deals: &[String]) -> Result<Vec<Listing>, D
                 entered_at: prop(r, "hs_v2_date_entered_current_stage").unwrap_or_default(),
             },
             seen: prop(r, LAST_SEEN).and_then(|v| parse_day(&v)),
-            no_list: prop(r, "id_reclogi").is_some()
-                && prop(r, "id_hrhakkaa").is_none()
-                && prop(r, "id_airwork").is_none(),
+            media: match ["id_hrhakkaa", "id_airwork", "id_reclogi"].map(|k| prop(r, k).is_some()) {
+                [true, false, false] => "hrh",
+                [false, true, false] => "airwork",
+                [false, false, true] => "reclogi",
+                _ => "",
+            },
         })
         .collect();
     if rows.len() != ids.len() {
