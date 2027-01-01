@@ -702,6 +702,86 @@ async fn かけ直す行は架電禁止の会社を出さず件数だけを知�
     }
 }
 
+/// D272: 失注の後に電話した取引 (J04k) は、同じ会社の別の取引の本部一括・リスト被りだけなら、理由を添えて出す。
+/// ほかの理由・その取引自身の理由・契約が続いている会社は外す。J11c は J11 と同じで、本部一括でも外す
+#[tokio::test]
+async fn 失注の後に電話した取引は_別の取引の本部一括だけなら添えて出す() {
+    for (rule, next, shown, marker) in [
+        ("J04k", "", 2, "155012224"),
+        ("J11c", "2026-10-01", 1, "62583420"),
+    ] {
+        let deal = |id: &str, extra: Value| {
+            let mut p = json!({
+                "hs_v2_date_entered_current_stage": "2026-01-10T01:00:00Z",
+                "risuto_kadennbi": "2026-09-16", "risuto_saikadennbi": next
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            (marker.to_string(), lost_deal(id, "101", p))
+        };
+        let other = |id: &str, props: Value| (("deals".to_string(), id.to_string()), props);
+        let (client, _st) = start_fake(Fake {
+            results: vec![
+                deal("1", json!({})),
+                deal("2", json!({})),
+                deal("3", json!({})),
+                deal("4", json!({})),
+                deal("5", json!({"bpo_4": "本部一括"})),
+            ],
+            links: (1..=5)
+                .flat_map(|n: i64| {
+                    let (id, company) = (n.to_string(), 900 + n);
+                    [
+                        link("deals", "companies", &id, &[company]),
+                        link("companies", "deals", &company.to_string(), &[n, 10 + n]),
+                    ]
+                })
+                .collect(),
+            objects: vec![
+                other("11", json!({})),
+                other("12", json!({"bpo_4": "本部一括"})),
+                other("13", json!({"bpo_4": "対象外企業"})),
+                // 本部一括の取引が、契約中
+                other(
+                    "14",
+                    json!({"bpo_4": "本部一括", "pipeline": "21596025", "dealstage": "52016155"}),
+                ),
+                other("15", json!({})),
+            ],
+            ..Default::default()
+        })
+        .await;
+        let flow = only(rule).await;
+        let now = at("2026-12-21T10:00:00+09:00");
+        flow.run_cycle(&client, None, now, "1234").await;
+        let r = flow.response(now, |_| true);
+        assert_eq!(r.tasks.len(), 1, "{rule}: {:?}", r.problems);
+        let t = &r.tasks[0];
+        assert_eq!(t.count, Some(shown), "{rule}");
+        let noted = t.action.contains("うち 1 件は、かける前に確かめる");
+        assert_eq!(noted, rule == "J04k", "{rule}: {}", t.action);
+        // 行を開いた一覧にも理由が出る
+        let m = super::members::read(
+            &client,
+            &config(),
+            &flow.pipelines().await.unwrap(),
+            &t.key,
+            "1234",
+            now,
+            flow.rule_records(rule),
+            &[],
+        )
+        .await
+        .unwrap();
+        let notes: Vec<(&str, bool)> = (m.items.iter())
+            .map(|i| (i.id.as_str(), i.note.contains("「本部一括」です")))
+            .collect();
+        let want = [("1", false), ("2", true)];
+        assert_eq!(notes, want[..shown as usize], "{rule}");
+    }
+}
+
 /// D203: 始めていない決まり (J14c) は行を出さず、当てはまる件数だけを知らせる
 #[tokio::test]
 async fn 始めていない決まりは件数だけを知らせる() {
@@ -2860,7 +2940,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 79);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 80);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(

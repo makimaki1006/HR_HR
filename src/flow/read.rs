@@ -538,6 +538,18 @@ pub fn plan(
             }
             chunk(b, groups)
         }
+        // 項目ごとの窓のまとまりを OR で (どれが一番新しいかは判定で見る)
+        (DateSource::LatestOf { properties }, _) => {
+            let mut b = base;
+            stage_in(&mut b);
+            let groups = (properties.iter())
+                .map(|p| GroupSpec {
+                    extra: vec![],
+                    time_prop: p.clone(),
+                })
+                .collect();
+            chunk(b, groups)
+        }
         // 上で、今のステージに入った日に直してある
         (DateSource::NextAction { .. } | DateSource::LastMtg { .. }, _) => return None,
         // ステージに入った時刻: ステージごとのまとまり

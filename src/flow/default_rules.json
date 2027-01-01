@@ -656,7 +656,7 @@
   },
   {
    "id": "J04k",
-   "note": "D265（仮）。商談済リード・新　商談実施済リード（T_ターゲット外案件・再アプローチの必要なしを除く）で、今のステージに入って 90 日目以降に電話し（bpo_20・risuto_kadennbi の新しい方）、次の日付（再架電日・次回架電日・FS次回アクション日）が 3 つとも空の取引。電話した日から出す。担当ごとに数え、同じ担当の J04e の行に足す。90 日目より前の電話は、90 日目に J11 に出るので数えない（J11・J11b と同じ物差し）。架電禁止・担当者ブロック・契約が続いている会社は J11 と同じ決まりで外す。次の日付を入れるか、ステージが変わると消える",
+   "note": "D265（仮）。商談済リード・新　商談実施済リード（T_ターゲット外案件・再アプローチの必要なしを除く）で、今のステージに入って 90 日目以降に電話し（bpo_20・risuto_kadennbi の新しい方）、次の日付（再架電日・次回架電日・FS次回アクション日）が 3 つとも空の取引。電話した日から出す。担当ごとに数え、同じ担当の J04e の行に足す。90 日目より前の電話は、90 日目に J11 に出るので数えない（J11・J11b と同じ物差し）。架電禁止・担当者ブロック・契約が続いている会社は J11 と同じ決まりで外す。ただし、理由が同じ会社の別の取引の「本部一括」「リスト被り」だけなら、外さず「かける前に確かめる」と添える (D272)。次の日付を入れるか、ステージが変わると消える",
    "label": "次にかける日を入れる（失注の後に電話した取引）",
    "step_from": "失注の後に電話した",
    "action": "次の日付が無いので、次にかける日を入れる",
@@ -732,7 +732,8 @@
      "property": "date_of_next_action"
     },
     {
-     "op": "winback_clear"
+     "op": "winback_clear",
+     "company_soft": true
     }
    ],
    "due": {
@@ -2065,6 +2066,99 @@
     }
    ],
    "aggregate": "owner_rows"
+  },
+  {
+   "id": "J11c",
+   "note": "D271（仮）。商談済リード・新　商談実施済リード（T_ターゲット外案件・再アプローチの必要なしを除く）で、今のステージに入って 90 日目以降に電話し、入れた次の日付（再架電日・次回架電日・FS次回アクション日）が過ぎた取引。最後の電話の日（bpo_20・risuto_kadennbi の新しい方）から 90 日で、同じ担当の J11 の行に足す。次の日付がその後なら、その翌日から。90 日目より前の電話は J11・J11b に、次の日付が 3 つとも空の取引は J04k に出るので数えない。架電禁止・担当者ブロック・契約が続いている会社は J11 と同じ決まりで外す。電話するか、先の日付を入れると消える。見る範囲は 3650 日（電話するまで残す）。読む件数が多いので、読むのは 1 日 1 回",
+   "label": "失注から期間を空けて架電に戻す（前の電話から 90 日）",
+   "step_from": "失注の後に電話した",
+   "action": "前の電話から期間が空き、入れた次の日付も過ぎたので、架電する",
+   "kind": "date_offset",
+   "pipelines": [
+    "62583420",
+    "913508269"
+   ],
+   "date": {
+    "from": "latest_of",
+    "properties": [
+     "bpo_20",
+     "risuto_kadennbi"
+    ]
+   },
+   "offset": {
+    "days": 90,
+    "business": false
+   },
+   "conditions": [
+    {
+     "op": "days_after_stage",
+     "days": 90
+    },
+    {
+     "op": "any_of",
+     "conditions": [
+      {
+       "op": "not_empty",
+       "property": "risuto_saikadennbi"
+      },
+      {
+       "op": "not_empty",
+       "property": "bpo_13"
+      },
+      {
+       "op": "not_empty",
+       "property": "date_of_next_action"
+      }
+     ]
+    },
+    {
+     "op": "winback_clear"
+    },
+    {
+     "op": "days_passed_since",
+     "property": "risuto_saikadennbi",
+     "days": 1
+    },
+    {
+     "op": "days_passed_since",
+     "property": "bpo_13",
+     "days": 1
+    },
+    {
+     "op": "days_passed_since",
+     "property": "date_of_next_action",
+     "days": 1
+    }
+   ],
+   "due": {
+    "business_days": 5
+   },
+   "assignee": [
+    {
+     "owner_property": "hubspot_owner_id"
+    },
+    {
+     "role": "事業部長"
+    }
+   ],
+   "read_daily_at": "07:00",
+   "app_url": "/app/crm",
+   "not_stages": [
+    {
+     "pipeline": "62583420",
+     "stage": "T_ターゲット外案件"
+    },
+    {
+     "pipeline": "913508269",
+     "stage": "再アプローチの必要なし"
+    }
+   ],
+   "aggregate": "owner_rows",
+   "lookback_days": 3650,
+   "add_count_to": {
+    "rule": "J11",
+    "note": "前の電話から 90 日たち、入れた次の日付も過ぎた取引"
+   }
   },
   {
    "id": "J11b",

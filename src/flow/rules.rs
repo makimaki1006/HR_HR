@@ -279,7 +279,7 @@ pub enum Condition {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before_start_days: Option<u32>,
     },
-    /// 始まりの日が、今のステージに入った日の `days` 日後以降 (どちらかが空なら成り立たない)。
+    /// 日付の元 (`date`。ずらす前の日) が、今のステージに入った日の `days` 日後以降 (どちらかが空なら成り立たない)。
     /// 例: 失注の 90 日目以降に電話した取引だけ。それより前の電話は、90 日目に J11 に出る (D265)
     DaysAfterStage { days: u32 },
     /// 同じ会社に、始まりの元の日 (解約) より後に作られた取引が無い。読み取り側が調べて渡す
@@ -362,7 +362,11 @@ pub enum Condition {
     /// 「再契約の先」の一覧と同じ決まりで外れない: この取引と同じ会社のほかの取引が架電禁止・担当者ブロック・着信拒否でなく、
     /// 同じ会社の契約が続いておらず、解約のあとに同じ会社の取引ができていない (D150)。周回が同じ関数で調べて渡す。
     /// まだ確かめていない・確かめられなかった取引は出さない (件数を `problems` に出す)
-    WinbackClear,
+    /// `company_soft` が真なら、同じ会社の別の取引の「本部一括」「リスト被り」だけでは外さず、理由を添えて出す (D272)
+    WinbackClear {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        company_soft: bool,
+    },
     /// 架電禁止・ブロックの理由、架電禁止先の印、架電禁止のステージが、この取引にも、同じ会社のほかの取引にも無い (D202)。
     /// `company_note` が真なら、同じ会社のほかの取引だけに付いているときは外さず、かける前に確かめるよう添える。
     /// 確かめ方は [`Condition::WinbackClear`] と同じ関数。まだ確かめていない・確かめられなかった取引は出さない
@@ -410,7 +414,7 @@ impl Condition {
             | Condition::Renewal { .. }
             | Condition::NoBookingDeal
             | Condition::NoteOnStartDay
-            | Condition::WinbackClear
+            | Condition::WinbackClear { .. }
             | Condition::NoCallClear { .. }
             | Condition::FilledIn { .. }
             | Condition::AnyOf { .. }
@@ -433,7 +437,7 @@ impl Condition {
                 ..
             } => out.push(other),
             // 一覧と同じ判定に、この取引の架電禁止の項目と解約に入った時刻を使う
-            Condition::WinbackClear | Condition::NoCallClear { .. } => out.extend([
+            Condition::WinbackClear { .. } | Condition::NoCallClear { .. } => out.extend([
                 "bpo_3",
                 "bpo_4",
                 "forbidden_destination_of_call",
@@ -512,6 +516,8 @@ pub enum DateSource {
     /// 前の MTG の日 (D238)。契約の始まり (`start`) と、その後の MTG の記録・今のステージに入った日から決める
     /// (決め方は `detect::last_mtg_day`)。日付では絞って読めないので、`stages` にいる取引を全部読む
     LastMtg { start: String },
+    /// 日付の項目のうち一番新しい日 (最後の電話の日など)。どれも空なら無し。どれかの項目が窓に入る取引を読む (D271)
+    LatestOf { properties: Vec<String> },
 }
 
 /// 契約開始日 (同じ会社の取引と、契約どうしを照らす)
@@ -968,8 +974,12 @@ impl Rule {
 
     /// 同じ会社の取引に架電禁止が無いかを確かめてから出す決まりか
     pub fn checks_no_call(&self) -> bool {
-        (self.conditions.iter())
-            .any(|c| matches!(c, Condition::WinbackClear | Condition::NoCallClear { .. }))
+        (self.conditions.iter()).any(|c| {
+            matches!(
+                c,
+                Condition::WinbackClear { .. } | Condition::NoCallClear { .. }
+            )
+        })
     }
 
     /// HR_HR の記録 (`record:...`) を、条件か日付の元に使うか
@@ -1194,15 +1204,12 @@ impl FlowConfig {
     /// 保存された表に、後から既定に足した「再契約の先」の決まりで外す条件 (`winback_clear`。D150) が無い決まりの見出し
     pub fn rules_without_winback_clear(&self) -> Vec<&str> {
         let default = Self::default_rules();
+        let has =
+            |r: &Rule| (r.conditions.iter()).any(|c| matches!(c, Condition::WinbackClear { .. }));
         self.rules
             .iter()
             .filter(|r| {
-                r.enabled
-                    && !r.conditions.contains(&Condition::WinbackClear)
-                    && default
-                        .rules
-                        .iter()
-                        .any(|d| d.id == r.id && d.conditions.contains(&Condition::WinbackClear))
+                r.enabled && !has(r) && default.rules.iter().any(|d| d.id == r.id && has(d))
             })
             .map(|r| r.label.as_str())
             .collect()
@@ -1660,6 +1667,15 @@ impl Rule {
                 props.push(start);
                 if self.stages.is_empty() {
                     e.push(p("last_mtg にはステージを書いてください".into()));
+                }
+            }
+            Some(DateSource::LatestOf { properties }) => {
+                props.extend(properties.iter().map(String::as_str));
+                if properties.is_empty() || (self.stages.is_empty() && self.pipelines.is_empty()) {
+                    e.push(p(
+                        "latest_of には日付の項目 (properties) と、ステージかパイプラインを書いてください"
+                            .into(),
+                    ));
                 }
             }
             _ => {}
@@ -2303,6 +2319,10 @@ impl ResolvedRule {
             }
             Some(DateSource::NextAction { next, idle, .. }) => {
                 out.extend(next.iter().chain(idle).cloned());
+                out.insert(CURRENT_STAGE_ENTERED.into());
+            }
+            Some(DateSource::LatestOf { properties }) => {
+                out.extend(properties.iter().cloned());
                 out.insert(CURRENT_STAGE_ENTERED.into());
             }
             Some(DateSource::LastMtg { start }) => {

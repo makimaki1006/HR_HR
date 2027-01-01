@@ -3223,6 +3223,7 @@ pub(crate) async fn apply_winback(
         Condition::NoCallClear { company_note } => Some(*company_note),
         _ => None,
     });
+    let soft = (rule.rule.conditions).contains(&Condition::WinbackClear { company_soft: true });
     let cutoff = rule.cutoff(today, lookback);
     // (始まり, 位置): 答えの無い取引と、確かめ直す取引 (確かめた時刻)
     let mut need: Vec<(chrono::NaiveDate, usize)> = Vec::new();
@@ -3311,7 +3312,8 @@ pub(crate) async fn apply_winback(
             .collect();
         stats.other_calls += 3;
         let answers =
-            crate::crm::call_queue::check_winback(client, &list, no_call, note.is_none()).await;
+            crate::crm::call_queue::check_winback(client, &list, no_call, note.is_none(), soft)
+                .await;
         if let Err(e) = &answers {
             tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 再契約の先の決まりで確かめられませんでした");
         }

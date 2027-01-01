@@ -473,13 +473,24 @@ pub(crate) fn add_counts(
             };
             let inside = vec![named(into), named(&t)];
             let n = t.count.unwrap_or(0);
-            into.key = format!("{}{JOINED}", into.key);
+            let key = format!("{}{JOINED}", into.key);
+            // 行を開いた形へ飛ぶ行は、新しい番号の行を開く
+            if into.app_url.as_deref() == Some(super::links::row_url(&into.key).as_str()) {
+                into.app_url = Some(super::links::row_url(&key));
+            }
+            into.key = key;
             into.count = Some(into.count.unwrap_or(0) + n);
             into.carried_count = match (into.carried_count, t.carried_count) {
                 (None, None) => None,
                 (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
             };
-            into.action = format!("{}（うち {n} 件は、{}）", into.action, spec.note);
+            // かける前に確かめる件数など、足す行に添えてある文も移す
+            let added = t.action.strip_prefix(&rule.rule.action).unwrap_or("");
+            let added = match added.strip_prefix("（うち ") {
+                Some(rest) => format!("。その中の {rest}"),
+                None => format!("）{added}"),
+            };
+            into.action = format!("{}（うち {n} 件は、{}{added}", into.action, spec.note);
             // 始まりと期限は早い方
             if t.started_at < into.started_at {
                 into.started_at = t.started_at;
