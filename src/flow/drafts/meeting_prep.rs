@@ -18,7 +18,9 @@
 //! 「文字起こしがありません」と書く。窓に電話が無ければ「見つかりません（探した期間）」と書く。
 //!
 //! ## 会社のサイト (1 ページだけ)
-//! 取引の主の会社のドメイン (無ければ取引の「ホームページ」) の 1 ページだけを読む。
+//! 取引の主の会社のドメイン → 会社の「ウェブサイト」の欄 → 取引の「ホームページ」の欄の順に、1 ページだけを読む。
+//! 次の候補を試すのは、宛先を引けなかったときだけ。最初の候補と `www` の有無しか違わない宛先のほかは、
+//! 別の会社のことがあるので、会社名がページにあるときだけ AI に渡す
 //! - 会社が 2 つ以上付いていて主が決まらないときは読まない
 //! - 求人媒体・SNS・無料メール・企業データ・地図のサイトは読まない (設定 `meeting_prep.blocked_sites`。
 //!   Indeed は設定によらず読まない)。転送先にも当てる
@@ -997,20 +999,33 @@ async fn fetch_page(
 }
 
 /// 候補の順に読み、宛先を引けなかったときだけ次の候補を試す (会社のドメインは引けないが、
-/// 会社のウェブサイトの欄の `www` 付きなら引ける、など)。
+/// 会社のウェブサイトの欄の `www` 付きなら引ける、など)。読めた候補の番号も返す
 async fn fetch_first(
     urls: &[reqwest::Url],
     blocked: &[String],
     f: &dyn Fetcher,
-) -> Result<Page, String> {
+) -> Result<(Page, usize), String> {
     let mut last = NO_HOST.to_string();
-    for url in urls {
+    for (i, url) in urls.iter().enumerate() {
         match fetch_page(url, blocked, f).await {
             Err(e) if e == NO_HOST => last = e,
-            other => return other,
+            other => return other.map(|p| (p, i)),
         }
     }
     Err(last)
+}
+
+/// 読めたのが、最初の候補か、前の候補と `www` の有無しか違わない宛先か。
+/// ほかの候補 (人が書く取引のホームページの欄など) は別の会社のことがあるので、会社名がページにあるときだけ使う
+fn same_as_first(urls: &[reqwest::Url], used: usize) -> bool {
+    used == 0
+        || urls
+            .get(used)
+            .zip(urls.get(used - 1))
+            .is_some_and(|(a, b)| {
+                strip_www(a.host_str().unwrap_or_default())
+                    == strip_www(b.host_str().unwrap_or_default())
+            })
 }
 
 /// 会社名の中心 (法人の種類・空白・記号を外し、全角半角をそろえたもの)。
@@ -1287,7 +1302,7 @@ fn jobs_rest(list: &JobList, not_read: usize) -> Option<String> {
 #[derive(Debug, Clone, Default)]
 struct Materials {
     company: Option<String>,
-    /// 読む候補 (主の会社のドメイン、取引の「ホームページ」の順)
+    /// 読む候補 (主の会社のドメイン、会社の「ウェブサイト」、取引の「ホームページ」の順)
     sites: Vec<String>,
     /// 会社のサイトを読まない理由 (会社が 2 つある など)
     site_note: Option<String>,
@@ -1803,9 +1818,29 @@ pub struct Verified {
     pub quote: String,
 }
 
-/// 空白を全部抜く (ページの改行の位置と、AI が写した文の改行の位置は合わないことがある)
+/// 比べるための形。空白・改行は抜く (ページの改行の位置と、AI が写した文の改行の位置は合わないことがある)。
+/// ただし両側が数字か英字の空白は 1 つ残す (隣の欄の「3」と「20」をつないで「320」と読まないため)
 fn squeeze(s: &str) -> String {
-    s.split_whitespace().collect()
+    let mut out = String::with_capacity(s.len());
+    let mut gap = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            gap = true;
+            continue;
+        }
+        if gap
+            && c.is_ascii_alphanumeric()
+            && out
+                .chars()
+                .next_back()
+                .is_some_and(|p| p.is_ascii_alphanumeric())
+        {
+            out.push(' ');
+        }
+        gap = false;
+        out.push(c);
+    }
+    out
 }
 
 /// 引用のかたまりの前後の記号
@@ -1813,29 +1848,107 @@ fn trim_marks(s: &str) -> &str {
     s.trim_matches(|c: char| matches!(c, '「' | '」' | '『' | '』' | '"' | '“' | '”' | '・'))
 }
 
+/// 続いたやり取りの引用をつなぐ印と、離れた所の引用を並べる印 (本文では「」で囲んで出す)
+const JOINED: &str = "」「";
+const APART: &str = "」…「";
+
 /// 引用を 1 つずつに分ける (空白の連なりは 1 つにそろえる)。AI は 1 件に「…」「…」と引用を並べることがある
 pub fn quote_parts(quote: &str) -> Vec<String> {
     quote
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .replace("」 「", "」「")
-        .split("」「")
+        .replace("」 「", JOINED)
+        .replace(APART, JOINED)
+        .split(JOINED)
         .map(|p| trim_marks(p).to_string())
         .filter(|p| !p.is_empty())
         .collect()
 }
 
-/// 引用が元の文にそのままあるか (空白は抜いて比べる)。並んだ引用は 1 つずつ確かめ、全部が元の文にあり、
-/// どれか 1 つが短すぎないときだけ通す。
-pub fn quote_in(source: &str, quote: &str) -> bool {
-    let parts = quote_parts(quote);
-    let src = squeeze(source);
-    !parts.is_empty()
-        && parts
+/// 並んだ引用の並び方
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteFit {
+    /// 引用が 1 つか、前の引用のすぐ後に続いている (間は話し手の印と改行だけ)
+    Joined,
+    /// 離れた所にある引用を並べた (どれも 8 字以上)。本文では別々の引用として出す
+    Apart,
+}
+
+/// 元の文の中の、引用の始まりの位置 (字の番号) の全部
+fn find_all(hay: &[char], needle: &[char]) -> Vec<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return Vec::new();
+    }
+    (0..=hay.len() - needle.len())
+        .filter(|&i| hay[i..i + needle.len()] == needle[..])
+        .collect()
+}
+
+/// `pos` から、話し手の印 (「営業:」「先方:」) と空白だけを飛ばして行ける位置
+fn after_marks(hay: &[char], mut pos: usize) -> Vec<usize> {
+    const MARKS: [&str; 4] = ["営業:", "先方:", "営業：", "先方："];
+    let mut out = vec![pos];
+    loop {
+        while hay.get(pos) == Some(&' ') {
+            pos += 1;
+        }
+        let mark = MARKS.iter().find(|m| {
+            let m: Vec<char> = m.chars().collect();
+            hay.get(pos..pos + m.len()) == Some(&m[..])
+        });
+        out.push(pos);
+        match mark {
+            Some(m) => pos += m.chars().count(),
+            None => break,
+        }
+    }
+    out
+}
+
+/// 引用が元の文にそのままあるか。並んだ引用は 1 つずつ確かめ、全部が元の文にあり、どれか 1 つが短すぎないときだけ通す。
+/// 2 つ目からは、前の引用のすぐ後に続いているときだけ 1 つのやり取りとして通す。
+/// 離れた所にあるなら、どれも 8 字以上のときだけ、別々の引用として通す
+/// (別の問いへの「そうですね」「はい」を、つながった返事に見せないため)
+pub fn quote_fit(source: &str, quote: &str) -> Option<QuoteFit> {
+    let src: Vec<char> = squeeze(source).chars().collect();
+    let parts: Vec<Vec<char>> = quote_parts(quote)
+        .iter()
+        .map(|p| squeeze(p).chars().collect())
+        .collect();
+    if parts.is_empty()
+        || parts.iter().all(|p| p.len() < MIN_QUOTE_CHARS)
+        || parts.iter().any(|p| find_all(&src, p).is_empty())
+    {
+        return None;
+    }
+    let mut ends: Vec<usize> = find_all(&src, &parts[0])
+        .into_iter()
+        .map(|i| i + parts[0].len())
+        .collect();
+    for p in &parts[1..] {
+        let mut next: Vec<usize> = ends
             .iter()
-            .any(|p| squeeze(p).chars().count() >= MIN_QUOTE_CHARS)
-        && parts.iter().all(|p| src.contains(squeeze(p).as_str()))
+            .flat_map(|&e| after_marks(&src, e))
+            .filter(|&q| src.get(q..q + p.len()) == Some(&p[..]))
+            .map(|q| q + p.len())
+            .collect();
+        next.sort_unstable();
+        next.dedup();
+        ends = next;
+    }
+    if !ends.is_empty() {
+        Some(QuoteFit::Joined)
+    } else if parts.iter().all(|p| p.len() >= MIN_QUOTE_CHARS) {
+        Some(QuoteFit::Apart)
+    } else {
+        None
+    }
+}
+
+/// [`quote_fit`] が通すか
+pub fn quote_in(source: &str, quote: &str) -> bool {
+    quote_fit(source, quote).is_some()
 }
 
 /// 頭の番号 (`1.` `2)` `3、` など) だけを外す。「1990 年」のような文の数字は残す。
@@ -1959,10 +2072,10 @@ pub fn verify(
             no_source += 1;
             continue;
         };
-        if !quote_in(&sources[si].text, &it.quote) {
+        let Some(fit) = quote_fit(&sources[si].text, &it.quote) else {
             no_quote += 1;
             continue;
-        }
+        };
         if instruction_like(&it.quote) {
             instruction += 1;
             continue;
@@ -1984,7 +2097,10 @@ pub fn verify(
             text: it.text,
             source: si,
             // 前後の「」を外して持つ (本文は「」で囲んで出す)。並んだ引用は「」でつなぐ
-            quote: quote_parts(&it.quote).join("」「"),
+            quote: quote_parts(&it.quote).join(match fit {
+                QuoteFit::Joined => JOINED,
+                QuoteFit::Apart => APART,
+            }),
         });
     }
     let mut warnings = Vec::new();
@@ -2215,9 +2331,21 @@ type SharedAnswer = futures::future::Shared<Asked>;
 
 /// 依頼文ごとの AI の答え (プロセス内)。部品が 36 秒で返しても AI は裏で答え続け、
 /// 次に開いた・作り直したときにその答えを使う (同じ依頼文で MiniMax を 2 度呼ばない)。単一インスタンス前提。
+///
+/// 依頼文にはサイトの文が入るので、開くたびに文が変わるサイト (来訪者の数・入れ替わる文) や、
+/// 読めたり読めなかったりするサイトでは、依頼文が毎回違う。そのため取引ごとにも覚え、
+/// 取引の依頼が走っていれば依頼文が違ってもそれを待ち、できた答えも 30 分は取引ごとに使う
+/// (「作り直す」のときは、取引ごとの答えは使わず、依頼文が違えば聞き直す)。
 #[derive(Default)]
 struct AiRuns {
-    map: std::sync::Mutex<std::collections::HashMap<u64, (Instant, SharedAnswer)>>,
+    map: std::sync::Mutex<AiMap>,
+}
+
+#[derive(Default)]
+struct AiMap {
+    by_prompt: std::collections::HashMap<u64, (Instant, SharedAnswer)>,
+    /// 取引 → その取引の最後の依頼文
+    by_deal: std::collections::HashMap<String, u64>,
 }
 
 impl AiRuns {
@@ -2226,21 +2354,37 @@ impl AiRuns {
         G.get_or_init(AiRuns::default)
     }
 
-    /// 同じ依頼文の答え (走っている途中のものも) があればそれを、無ければ裏で聞き始める。
-    fn answer(&self, prompt: &str, ai: &dyn Ai) -> SharedAnswer {
+    /// 答え (走っている途中のものも)。同じ取引の依頼が走っていればそれを、
+    /// 30 分以内の答えがあれば (作り直しでなければ) それを、同じ依頼文の答えがあればそれを使い、
+    /// どれも無ければ裏で聞き始める。
+    fn answer(&self, prompt: &str, ai: &dyn Ai, deal: &str, fresh: bool) -> SharedAnswer {
         use futures::FutureExt;
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         prompt.hash(&mut h);
         let key = h.finish();
-        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, (at, f)| at.elapsed() < AI_KEEP && !matches!(f.peek(), Some(Err(_))));
-        if let Some((_, f)) = map.get(&key) {
-            return f.clone();
+        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let AiMap { by_prompt, by_deal } = &mut *g;
+        by_prompt.retain(|_, (at, f)| at.elapsed() < AI_KEEP && !matches!(f.peek(), Some(Err(_))));
+        by_deal.retain(|_, k| by_prompt.contains_key(k));
+        if let Some((_, f)) = by_deal.get(deal).and_then(|k| by_prompt.get(k)) {
+            // 走っている途中なら、作り直しでも待つ (同じ取引で MiniMax を重ねて呼ばない)
+            if f.peek().is_none() || !fresh {
+                return f.clone();
+            }
         }
-        if map.len() >= AI_KEEP_MAX {
-            if let Some(oldest) = map.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| *k) {
-                map.remove(&oldest);
+        if let Some((_, f)) = by_prompt.get(&key) {
+            let f = f.clone();
+            by_deal.insert(deal.to_string(), key);
+            return f;
+        }
+        if by_prompt.len() >= AI_KEEP_MAX {
+            if let Some(oldest) = by_prompt
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| *k)
+            {
+                by_prompt.remove(&oldest);
             }
         }
         let ask = ai.ask(prompt.to_string());
@@ -2255,7 +2399,8 @@ impl AiRuns {
                 .unwrap_or_else(|_| Err("AI に聞く途中で止まりました".into()))
         }) as Asked)
             .shared();
-        map.insert(key, (Instant::now(), shared.clone()));
+        by_prompt.insert(key, (Instant::now(), shared.clone()));
+        by_deal.insert(deal.to_string(), key);
         shared
     }
 }
@@ -2395,7 +2540,7 @@ async fn build_sheet(
     let mut questions: Vec<Verified> = Vec::new();
     let mut texts: Vec<SourceText> = Vec::new();
     let ai_note: Option<String>;
-    let site_field: String;
+    let mut site_field: String;
     // AI の答えを裏で待っている (共通の口に長く覚えさせない)
     let mut ai_pending = false;
     if mode == FlowSwitchMode::Off {
@@ -2434,15 +2579,19 @@ async fn build_sheet(
                                 .into(),
                         );
                     }
-                    Ok(Ok(page)) if !page.text.trim().is_empty() => {
+                    Ok(Ok((page, used))) if !page.text.trim().is_empty() => {
                         let read_at = format!(
                             "{} に読んだ（ページの日付ではありません）",
                             ctx.now
                                 .with_timezone(&super::super::detect::jst())
                                 .format("%Y-%m-%d %H:%M")
                         );
-                        if let Some(c) = m.company.as_deref() {
-                            if !name_on_page(c, &page.text) {
+                        let named = m
+                            .company
+                            .as_deref()
+                            .is_some_and(|c| name_on_page(c, &page.text));
+                        if !named {
+                            if let Some(c) = m.company.as_deref() {
                                 warnings.push(format!(
                                     "読んだページに会社名「{c}」が見つかりません（別の会社のサイトかもしれません）"
                                 ));
@@ -2458,12 +2607,24 @@ async fn build_sheet(
                                 audience: FlowAudience::Owner,
                             });
                         }
-                        texts.push(SourceText {
-                            label: SRC_SITE.into(),
-                            text: cut_chars(&page.text, max_site).to_string(),
-                            url: Some(page.url),
-                            at: Some(read_at),
-                        });
+                        if named || same_as_first(&urls, used) {
+                            texts.push(SourceText {
+                                label: SRC_SITE.into(),
+                                text: cut_chars(&page.text, max_site).to_string(),
+                                url: Some(page.url),
+                                at: Some(read_at),
+                            });
+                        } else {
+                            // 会社のドメインが引けず、別の欄の宛先を読んだ。別の会社のサイトかもしれないので AI に渡さない
+                            site_field = format!(
+                                "{}（会社名が見つからないため、AI には渡していません）",
+                                page.url
+                            );
+                            warnings.push(
+                                "会社のドメインを引けず、ほかの欄のサイトを読みましたが、会社名が見つからないため AI には渡していません"
+                                    .into(),
+                            );
+                        }
                     }
                     Ok(Ok(_)) => {
                         site_field = "文字がありませんでした".into();
@@ -2509,7 +2670,7 @@ async fn build_sheet(
                 );
                 // 裏で聞き始め (同じ依頼文の答えがあればそれを使い)、部品の残りの時間だけ待つ。
                 // 間に合わなくても AI は答え続け、次に開いた・作り直したときに使う。
-                let answer = runs.answer(&prompt, ai);
+                let answer = runs.answer(&prompt, ai, &task.object_id, ctx.fresh);
                 let wait = if remaining < budgets.ai_min {
                     Duration::ZERO
                 } else {
@@ -2574,7 +2735,7 @@ async fn build_sheet(
         label: "会社のサイト".into(),
         current: Some(site_field),
         proposed: None,
-        source: "取引の主の会社のドメイン（無ければ取引のホームページ）の 1 ページ".into(),
+        source: "取引の主の会社のドメイン → 会社のウェブサイトの欄 → 取引のホームページの欄の順に、宛先を引けなかったときだけ次を試した 1 ページ。最初の宛先と www の有無だけが違う宛先のほかは、会社名がページにあるときだけ AI に渡す".into(),
     });
 
     Ok(vec![FlowDraft {
@@ -3286,7 +3447,17 @@ mod tests {
         )
         .await
         .expect("読める");
-        assert_eq!(page.url, "https://www.example.co.jp/");
+        assert_eq!(page.0.url, "https://www.example.co.jp/");
+        // 2 つ目の候補を読んだ (前の候補と www の有無だけが違うので、会社名が無くても AI に渡す)
+        assert_eq!(page.1, 1);
+        assert!(same_as_first(
+            &urls(&["https://example.co.jp/", "https://www.example.co.jp/"]),
+            1
+        ));
+        assert!(!same_as_first(
+            &urls(&["https://example.co.jp/", "https://other.co.jp/"]),
+            1
+        ));
         // ほかの失敗 (HTTP 500 など) では次を試さない (別の会社のサイトを読まないため)
         let net = FakeNet::new(vec![
             ("https://example.co.jp/robots.txt", 404, None, None, vec![]),
@@ -3514,6 +3685,110 @@ mod tests {
         assert!(warnings
             .iter()
             .any(|w| w.contains("日本語以外が混ざるため 2 件")));
+    }
+
+    #[test]
+    fn quotes_far_apart_are_not_shown_as_one_exchange() {
+        // 別の問いへの短い返事をつないで、実際と逆の根拠にしない (確かめの反例)
+        let call = "営業: 採用の予算は月50万円くらいですか？\n先方: いえ、そこまでは出せないです。\n\
+                    営業: 勤務地は本社の近くですか？\n先方: そうですね。\n先方: 13時からなら大丈夫です。";
+        for q in [
+            "「採用の予算は月50万円くらいですか？」「そうですね。」",
+            "「採用の予算は月50万円くらいですか？」「はい」",
+            "「勤務地は本社の近くですか？」「3」",
+        ] {
+            assert_eq!(quote_fit(call, q), None, "{q}");
+        }
+        // すぐ後の返事 (間は話し手の印と改行だけ) は、続いたやり取りとして通す
+        assert_eq!(
+            quote_fit(call, "「勤務地は本社の近くですか？」「そうですね。」"),
+            Some(QuoteFit::Joined)
+        );
+        assert_eq!(
+            quote_fit(call, "「勤務地は本社の近くですか？」「先方: そうですね。」"),
+            Some(QuoteFit::Joined)
+        );
+        // 離れていても、どれも 8 字以上なら、別々の引用として通す
+        assert_eq!(
+            quote_fit(
+                call,
+                "「採用の予算は月50万円くらいですか？」「勤務地は本社の近くですか？」"
+            ),
+            Some(QuoteFit::Apart)
+        );
+        let answer = "\
+質問: 予算と勤務地を確かめる | アポの電話 | 「採用の予算は月50万円くらいですか？」「勤務地は本社の近くですか？」
+質問: 募集は3名ですか | アポの電話 | 「勤務地は本社の近くですか？」「3」
+";
+        let srcs = vec![SourceText {
+            label: SRC_CALL.into(),
+            text: call.into(),
+            url: None,
+            at: None,
+        }];
+        let (kept, _) = verify(parse_answer(answer), &srcs, 8);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(
+            kept[0].quote,
+            "採用の予算は月50万円くらいですか？」…「勤務地は本社の近くですか？"
+        );
+    }
+
+    #[test]
+    fn numbers_on_both_sides_of_a_break_are_not_joined() {
+        // 隣の欄の数字をつないだ引用は通さない (確かめの反例)
+        assert!(!quote_in(
+            "拠点の数は全国 3\n20 代が活躍しています",
+            "拠点の数は全国320"
+        ));
+        assert!(!quote_in(
+            "従業員数 10\n5 拠点を運営しています",
+            "従業員数105拠点を運営しています"
+        ));
+        // 数字と日本語の間の空白・改行は、今までどおり抜いて比べる
+        assert!(quote_in(
+            "拠点の数は全国 3\n20 代が活躍しています",
+            "拠点の数は全国3"
+        ));
+        assert!(quote_in(
+            "募集は 3 名ほどの予定です",
+            "募集は3名ほどの予定です"
+        ));
+        // 英字どうしの空白は 1 つにそろえる
+        assert!(!quote_in(
+            "Web カタログ と Smart\n  Drive を載せています",
+            "SmartDrive"
+        ));
+        assert!(quote_in(
+            "Web カタログ と Smart\n  Drive を載せています",
+            "Smart Drive を載せています"
+        ));
+    }
+
+    #[tokio::test]
+    async fn one_deal_waits_for_its_running_answer_even_if_the_prompt_changed() {
+        // 開くたびに文が変わるサイトでも、同じ取引では MiniMax を重ねて呼ばない (確かめの反例)
+        let runs = AiRuns::default();
+        let ai = FakeAi::new(ANSWER, Duration::from_millis(300));
+        let a = runs.answer("依頼 1", &ai, "7001", false);
+        let b = runs.answer("依頼 2", &ai, "7001", false);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(ai.asked().len(), 1);
+        assert_eq!(a.await.unwrap(), b.await.unwrap());
+        // できた答えも 30 分は取引ごとに使う
+        let _ = runs.answer("依頼 3", &ai, "7001", false).await;
+        let _ = runs.answer("依頼 4", &ai, "7001", false).await;
+        assert_eq!(ai.asked().len(), 1);
+        // 「作り直す」は聞き直す (走っている途中なら待つ)
+        let c = runs.answer("依頼 5", &ai, "7001", true);
+        let d = runs.answer("依頼 6", &ai, "7001", true);
+        let _ = (c.await, d.await);
+        assert_eq!(ai.asked().len(), 2);
+        // 別の取引は、同じ依頼文の答えだけを使う
+        let _ = runs.answer("依頼 5", &ai, "7002", false).await;
+        assert_eq!(ai.asked().len(), 2);
+        let _ = runs.answer("依頼 7", &ai, "7003", false).await;
+        assert_eq!(ai.asked().len(), 3);
     }
 
     #[test]
@@ -4196,6 +4471,87 @@ mod tests {
         // AI には求人の並びを渡す
         let asked = ai.asked();
         assert!(asked[0].contains("・配送ドライバー（公開中・公開開始 2026-12-01）"));
+    }
+
+    /// 会社のドメインは引けず、ほかの欄の宛先を読んだときに、AI に渡した依頼文
+    async fn prompt_when_domain_is_not_found(
+        website: Option<&str>,
+        homepage: &str,
+        pages: Vec<(&'static str, &'static str)>,
+    ) -> (FlowDraft, String) {
+        let mut h = hs(false);
+        h.deal["website_url"] = json!(homepage);
+        if let Some(w) = website {
+            h.company_records[0]["properties"]["website"] = json!(w);
+        }
+        let client = fake_hubspot(h).await;
+        let ctx = DraftCtx::for_test(Some(client), None);
+        let mut list: Vec<(
+            &'static str,
+            u16,
+            Option<&'static str>,
+            Option<&'static str>,
+            Vec<u8>,
+        )> = vec![("https://example.co.jp/robots.txt", 0, None, None, vec![])];
+        for (url, body) in pages {
+            let robots: &'static str = Box::leak(format!("{}robots.txt", url).into_boxed_str());
+            list.push((robots, 404, None, None, vec![]));
+            list.push((url, 200, Some(HTML), None, page(body)));
+        }
+        let net = FakeNet::new(list);
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        let d = build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &AiRuns::default(),
+            &net,
+            BUDGETS,
+        )
+        .await
+        .expect("下書き")
+        .remove(0);
+        (d, ai.asked().first().cloned().unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn another_sites_page_is_given_to_ai_only_with_the_company_name() {
+        // 取引のホームページの欄が別の会社: 会社名が無いので AI に渡さない
+        let other = "<html><body><p>架空運輸は別の会社です。</p></body></html>";
+        let (d, prompt) = prompt_when_domain_is_not_found(
+            None,
+            "https://other.co.jp/",
+            vec![("https://other.co.jp/", other)],
+        )
+        .await;
+        assert!(!prompt.contains("架空運輸は別の会社です"), "{prompt}");
+        assert!(
+            d.warnings
+                .iter()
+                .any(|w| w.contains("AI には渡していません")),
+            "{:?}",
+            d.warnings
+        );
+        // 会社名があれば渡す
+        let named =
+            "<html><body><h1>株式会社テスト興業</h1><p>架空市の運送会社です。</p></body></html>";
+        let (_, prompt) = prompt_when_domain_is_not_found(
+            None,
+            "https://other.co.jp/",
+            vec![("https://other.co.jp/", named)],
+        )
+        .await;
+        assert!(prompt.contains("架空市の運送会社です"), "{prompt}");
+        // 会社のウェブサイトの欄の www 付きは、会社名が無くても渡す (前の候補と www の有無だけが違う)
+        let bare = "<html><body><p>架空市で運送をしています。</p></body></html>";
+        let (_, prompt) = prompt_when_domain_is_not_found(
+            Some("https://www.example.co.jp/"),
+            "",
+            vec![("https://www.example.co.jp/", bare)],
+        )
+        .await;
+        assert!(prompt.contains("架空市で運送をしています"), "{prompt}");
     }
 
     #[tokio::test]

@@ -223,6 +223,7 @@ impl Drafts {
             unread,
             folded_from: FlowState::global().folded_from(&task.key),
             sent_urls: Arc::default(),
+            fresh: false,
         }
     }
 
@@ -241,7 +242,7 @@ impl Drafts {
         {
             return e.body.clone();
         }
-        let e = self.build(state, task, state.crm_hubspot()).await;
+        let e = self.build(state, task, state.crm_hubspot(), fresh).await;
         let body = e.body.clone();
         *entry = Some(e);
         body
@@ -252,8 +253,10 @@ impl Drafts {
         state: &Arc<AppState>,
         task: &FlowTask,
         hubspot: Option<Arc<HubSpotClient>>,
+        fresh: bool,
     ) -> Entry {
-        let dc = self.draft_ctx(state, task, hubspot).await;
+        let mut dc = self.draft_ctx(state, task, hubspot).await;
+        dc.fresh = fresh;
         let built_at = dc.now.to_rfc3339_opts(SecondsFormat::Millis, false);
         // この行にまとまっている行の部品も並べる (D215。商談の前日の確認は、部品が自分で受け取り・案内の分も作る)。
         // 部品には、消えた行の番号と始まりを付けた「やること」を渡す
@@ -412,7 +415,9 @@ impl Drafts {
             let budget = client.background().with_budget(left);
             let slot = self.slot(&t.key);
             let mut entry = slot.lock().await;
-            let e = self.build(state, t, Some(Arc::new(budget.clone()))).await;
+            let e = self
+                .build(state, t, Some(Arc::new(budget.clone())), false)
+                .await;
             let used = budget.budget_used().min(left);
             stats.calls += used;
             if budget.budget_exceeded() && left < limit {

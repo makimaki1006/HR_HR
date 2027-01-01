@@ -651,7 +651,23 @@ static ZH_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
-// 「〜是」。直後が 正・非・認 なら日本語 (是正・是非・是認)
+// 上の語を含む日本語の並び (「許可以外」の「可以」、「物流程度」の「流程」など)。先に外してから探す
+const JA_AROUND_ZH: &[&str] = &[
+    "許可以外",
+    "許可以前",
+    "許可以上",
+    "許可以降",
+    "認可以外",
+    "認可以前",
+    "認可以上",
+    "認可以降",
+    "物流程度",
+    "交流程度",
+    "合流程度",
+    "体制造",
+    "暗渠道",
+];
+// 「〜是」。直後が 正・非・認・政 なら日本語 (是正・是非・是認・是政)
 static ZH_SHI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[不都的就也但而]是").unwrap());
 
 /// 混ざった語。sure = 日本語の文には出ない字・語 (作り直しても同じなら載せない)。
@@ -704,14 +720,17 @@ pub fn mixed_words(text: &str, source: &str) -> Vec<Mixed> {
         }
     }
     // c. 日本の字だけで書かれた中国語の語
-    for m in ZH_WORD_RE.find_iter(&t) {
+    let t_zh = JA_AROUND_ZH
+        .iter()
+        .fold(t.clone(), |acc, w| acc.replace(w, "　"));
+    for m in ZH_WORD_RE.find_iter(&t_zh) {
         if !src.contains(m.as_str()) {
             add_mixed(&mut out, m.as_str(), true);
         }
     }
-    for m in ZH_SHI_RE.find_iter(&t) {
-        let after = t.get(m.end()..).unwrap_or("");
-        if matches!(after.chars().next(), Some('正' | '非' | '認')) {
+    for m in ZH_SHI_RE.find_iter(&t_zh) {
+        let after = t_zh.get(m.end()..).unwrap_or("");
+        if matches!(after.chars().next(), Some('正' | '非' | '認' | '政')) {
             continue;
         }
         if !src.contains(m.as_str()) {
@@ -1206,6 +1225,23 @@ mod tests {
     fn 混ざっていない文は見つけられない() {
         assert!(mixed_words("IndeedとnoteとZoomを利用", "").is_empty());
         assert!(mixed_words("東京都是正の指導", "").is_empty());
+        // 日本語の並びに中国語の語の字が入っているもの (確かめの反例)
+        for ok in [
+            "建設業の許可以外に",
+            "認可以前の手続き",
+            "許可以上の",
+            "認可以降は",
+            "物流程度の規模",
+            "交流程度です",
+            "体制造りを進める",
+            "東京都是政の営業所",
+            "暗渠道路の工事",
+        ] {
+            assert!(mixed_words(ok, "").is_empty(), "{ok}");
+        }
+        // 中国語の語そのものは、今までどおり見つける
+        assert_eq!(mixed_words("可以使用", ""), vec![sure("可以")]);
+        assert_eq!(mixed_words("採用流程", ""), vec![sure("流程")]);
         assert!(mixed_words("目的是認", "").is_empty());
         assert!(mixed_words("髙橋様・山﨑様", "").is_empty());
         assert!(mixed_words("Kazamidori社の案件", "文字起こしに kazamidori がある").is_empty());

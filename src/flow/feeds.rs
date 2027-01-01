@@ -738,6 +738,7 @@ async fn draft_ctx(state: &Arc<AppState>, hs: &HubSpotClient) -> Result<drafts::
         stored_settings: Arc::new(stored),
         folded_from: None,
         sent_urls: Arc::default(),
+        fresh: false,
     })
 }
 
