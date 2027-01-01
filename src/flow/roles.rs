@@ -7,6 +7,7 @@
 //!   まだ読まない (口だけ用意してある)。
 //! - 保存 (監査 Turso の `flow_settings`。**人が押したときだけ** 書く):
 //!   - `roles`: 確かめた役割 → メール。1-1 が設定全体 (`config`) より優先して読む
+//!   - `holders`: 確かめた預かり役 (`roles` と同じ形。前の版に戻しても `roles` が読めるよう分ける。D287)
 //!   - `role_candidates`: 表示用の候補 (確かめていない。1-1 の表示だけに使う)
 //!   - `roles_decisions`: 行ごとの決定の記録 (確かめた・外した・戻した・確かめを外した)
 //!   - `roles_snapshot`: 人が押した時点の候補の表 (変わった所の印の基準)
@@ -36,10 +37,10 @@ use super::roles_guess::{
     HISTORY_CONSULTANT, HISTORY_OWNER, TARGET_ROLES,
 };
 use super::rules::{
-    known_role_key, role_key, role_label, split_role_key, FlowConfig, PipelineDef, Pipelines,
-    FIRST_CONTACT, KNOWN_ROLES,
+    is_many, known_role_key, parse_holders, role_key, role_label, split_holders, split_role_key,
+    FlowConfig, PipelineDef, Pipelines, KNOWN_ROLES,
 };
-use super::worker::{ROLES_KEY, SETTINGS_KEY};
+use super::worker::{HOLDERS_KEY, ROLES_KEY, SETTINGS_KEY};
 use crate::audit::AuditDb;
 use crate::crm::rbac::{self, CrmAccess};
 use crate::db::turso_http::ToSqlTurso;
@@ -307,10 +308,13 @@ pub fn apply_decision(
         return Err(DecideError::BadEmail);
     }
     let mut next = state.clone();
-    // 一次対応の担当は何人でも選べるので、鍵はその人のメール (D245)
-    let unit_of = |role: &str, unit: &str, email: &str| match role {
-        FIRST_CONTACT => email.trim().to_ascii_lowercase(),
-        _ => unit.trim().to_string(),
+    // 一次対応の担当・預かり役は何人でも選べるので、鍵はその人のメール (D245・D287)
+    let unit_of = |role: &str, unit: &str, email: &str| {
+        if is_many(role) {
+            email.trim().to_ascii_lowercase()
+        } else {
+            unit.trim().to_string()
+        }
     };
     let unit = unit_of(&role, &req.unit, &email);
     let unit = unit.as_str();
@@ -496,8 +500,8 @@ fn confirmed_views(state: &RolesState, rows: &[CandidateRow]) -> Vec<FlowRoleCon
                 role: role.to_string(),
                 email: email.clone(),
                 name: row.map(|r| r.name.clone()).unwrap_or_default(),
-                // 一次対応の担当の鍵はメールなので、ユニットとして出さない
-                unit: if role == FIRST_CONTACT {
+                // 何人でも選べる役割の鍵はメールなので、ユニットとして出さない
+                unit: if is_many(role) {
                     String::new()
                 } else if unit.is_empty() {
                     d.map(|d| d.unit.clone()).unwrap_or_default()
@@ -523,9 +527,10 @@ fn read_all(audit: &AuditDb) -> Result<Stored, String> {
     let rows = audit
         .turso()
         .query(
-            "SELECT key, value, updated_at FROM flow_settings WHERE key IN (?1, ?2, ?3, ?4, ?5)",
+            "SELECT key, value, updated_at FROM flow_settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6)",
             &[
                 &ROLES_KEY,
+                &HOLDERS_KEY,
                 &KEY_DECISIONS,
                 &KEY_SNAPSHOT,
                 &KEY_CONFIG,
@@ -547,7 +552,11 @@ fn read_all(audit: &AuditDb) -> Result<Stored, String> {
 
 /// 確かめた対応と決定の記録を読む。形が違った所は問題として返す (**問題があれば保存しない**。
 /// 読めなかった分を消してしまうため)。
-pub fn parse_state(roles: Option<&str>, decisions: Option<&str>) -> (RolesState, Vec<String>) {
+pub fn parse_state(
+    roles: Option<&str>,
+    holders: Option<&str>,
+    decisions: Option<&str>,
+) -> (RolesState, Vec<String>) {
     let mut problems = Vec::new();
     let mut confirmed = BTreeMap::new();
     if let Some(raw) = roles {
@@ -567,6 +576,12 @@ pub fn parse_state(roles: Option<&str>, decisions: Option<&str>) -> (RolesState,
                 }
             }
             Err(_) => problems.push("確かめた対応 (roles) の形が読めませんでした".to_string()),
+        }
+    }
+    if let Some(raw) = holders {
+        match parse_holders(raw) {
+            Ok(m) => confirmed.extend(m),
+            Err(_) => problems.push("預かり役 (holders) の形が読めませんでした".to_string()),
         }
     }
     let decisions = decisions.map_or_else(Vec::new, |raw| {
@@ -1285,7 +1300,8 @@ struct Loaded {
 
 fn loaded_of(stored: &Stored) -> Loaded {
     let value = |key: &str| stored.get(key).map(|(v, _)| v.as_str());
-    let (state, mut problems) = parse_state(value(ROLES_KEY), value(KEY_DECISIONS));
+    let (state, mut problems) =
+        parse_state(value(ROLES_KEY), value(HOLDERS_KEY), value(KEY_DECISIONS));
     let broken = !problems.is_empty();
     if broken {
         problems.push(
@@ -1523,8 +1539,11 @@ fn values_to_save(
     next: &Loaded,
     now: &Now,
 ) -> Result<Vec<(&'static str, String)>, serde_json::Error> {
+    // 全員外したときも空で書き、前の預かり役を残さない
+    let (roles, holders) = split_holders(&next.state.confirmed);
     let mut values = vec![
-        (ROLES_KEY, serde_json::to_string(&next.state.confirmed)?),
+        (ROLES_KEY, serde_json::to_string(&roles)?),
+        (HOLDERS_KEY, serde_json::to_string(&holders)?),
         (KEY_DECISIONS, serde_json::to_string(&next.state.decisions)?),
     ];
     // 欠けた読み取りの結果を、次に比べる元・表示用の候補にしない
@@ -1738,7 +1757,7 @@ pub(crate) fn export_ts(cfg: &ts_rs::Config) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::rules::UNIT_LEAD;
+    use super::super::rules::{FIRST_CONTACT, HOLDER, UNIT_LEAD};
     use super::*;
     use crate::flow::roles_guess::{Confidence, Evidence, EvidenceSource};
 
@@ -2297,6 +2316,97 @@ mod tests {
         .expect("join");
     }
 
+    /// 預かり役を知らない前の版の読み方の写し (役割 8 つだけ。知らない役割が 1 つでもあれば全体を読めないものとする)。
+    /// 前の版が読む鍵は config・roles・role_candidates・unit_members と、画面の記録だけ。
+    /// 出したときの版と同じであることが大事なので、今の決まりに合わせて直さない
+    fn old_version_reads(json: &str) -> Result<BTreeMap<String, String>, String> {
+        const OLD: [&str; 8] = [
+            "事業部長",
+            "マネージャー",
+            "SV",
+            "業務管理部",
+            "経理",
+            "管理",
+            "ユニット長",
+            "一次対応の担当",
+        ];
+        let m: BTreeMap<String, String> = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        for k in m.keys() {
+            let (role, unit) = match k.split_once(':') {
+                Some((r @ ("ユニット長" | "一次対応の担当"), unit)) => (r, unit),
+                _ => (k.as_str(), ""),
+            };
+            let needs_unit = ["ユニット長", "一次対応の担当"].contains(&role);
+            if !OLD.contains(&role) || (needs_unit && unit.trim().is_empty()) {
+                return Err(format!("役割「{role}」は決まった名前ではありません"));
+            }
+        }
+        Ok(m)
+    }
+
+    #[tokio::test]
+    async fn 預かり役を選んでも_前の版はほかの確かめた役割をそのまま読める() {
+        let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+        tokio::task::spawn_blocking(move || {
+            let save = |r: FlowRoleDecisionRequest| {
+                let mut l = loaded_of(&read_all(&audit).unwrap());
+                l.state = apply_decision(&l.state, &r, "o", "t", &[]).expect("通る");
+                let values = values_to_save(&l, &now(Some(computed()))).unwrap();
+                assert!(save_decision(&audit, &values, &l.version, "o").unwrap());
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            let settings = || super::super::worker::load_settings(&audit).unwrap();
+            let raw = |key: &str| read_all(&audit).unwrap()[key].0.clone();
+            save(req("SV", "sv@example.com", "confirm"));
+            save(lead("第1", "lead@example.com", "confirm"));
+            save(req(FIRST_CONTACT, "first@example.com", "confirm"));
+            save(req(HOLDER, "h1@example.com", "confirm"));
+            save(req(HOLDER, "h2@example.com", "confirm"));
+            // 前の版: 預かり役は見えず、ほかの 3 つはそのまま
+            let old = old_version_reads(&raw(ROLES_KEY)).expect("前の版でも読める");
+            assert_eq!(old.len(), 3);
+            assert_eq!(old["SV"], "sv@example.com");
+            // 混ぜて書くと前の版が読めなくなること (この試験が見分けられること) も確かめる
+            assert!(old_version_reads(&raw(HOLDERS_KEY)).is_err());
+            // 今の版: 周回も画面も、5 つとも読む
+            let s = settings();
+            assert_eq!(s.confirmed_roles.unwrap().len(), 5);
+            assert!(!s.roles_unreadable && !s.holders_unreadable);
+            let l = loaded_of(&read_all(&audit).unwrap());
+            assert!(!l.broken);
+            assert_eq!(l.state.confirmed.len(), 5);
+            // 前の版で役割を直しても (鍵 `roles` だけを書く)、預かり役は残る
+            let at = "2027-01-01T00:00:00Z";
+            let by_old = r#"{"SV":"sv2@example.com"}"#;
+            let put = |key: &str, value: &str| {
+                audit
+                    .turso()
+                    .execute(
+                        "UPDATE flow_settings SET value = ?1, updated_at = ?2 WHERE key = ?3",
+                        &[&value, &at, &key],
+                    )
+                    .unwrap();
+            };
+            put(ROLES_KEY, by_old);
+            assert_eq!(settings().confirmed_roles.unwrap().len(), 3);
+            // 預かり役だけが読めないとき: ほかの役割は使い続け、画面の保存は止める
+            put(HOLDERS_KEY, "{broken");
+            let s = settings();
+            assert!(s.holders_unreadable && !s.roles_unreadable);
+            assert_eq!(s.confirmed_roles.unwrap().len(), 1);
+            assert!(loaded_of(&read_all(&audit).unwrap()).broken);
+            // 全員外したら残らない
+            put(
+                HOLDERS_KEY,
+                r#"{"預かり役:h1@example.com":"h1@example.com"}"#,
+            );
+            save(req(HOLDER, "h1@example.com", "unconfirm"));
+            assert_eq!(raw(HOLDERS_KEY), "{}");
+        })
+        .await
+        .expect("join");
+    }
+
     #[test]
     fn 読めない保存があれば保存を止める() {
         let l = stored(&[(ROLES_KEY, r#"{"SV":"a@example.com","経理":"not-an-email"}"#)]);
@@ -2326,14 +2436,20 @@ mod tests {
         };
         assert_eq!(
             keys(computed()),
-            vec![ROLES_KEY, KEY_DECISIONS, KEY_SNAPSHOT, KEY_ROLE_CANDIDATES]
+            vec![
+                ROLES_KEY,
+                HOLDERS_KEY,
+                KEY_DECISIONS,
+                KEY_SNAPSHOT,
+                KEY_ROLE_CANDIDATES
+            ]
         );
         let mut c = computed();
         c.input.owner_history = None;
-        assert_eq!(keys(c), vec![ROLES_KEY, KEY_DECISIONS]);
+        assert_eq!(keys(c), vec![ROLES_KEY, HOLDERS_KEY, KEY_DECISIONS]);
         let values = values_to_save(&next, &now(Some(computed()))).unwrap();
-        assert!(values[2].1.contains("a@example.com"));
-        assert!(!values[2].1.contains("old@example.com"), "退職者は残さない");
+        assert!(values[3].1.contains("a@example.com"));
+        assert!(!values[3].1.contains("old@example.com"), "退職者は残さない");
     }
 
     #[test]

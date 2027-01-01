@@ -414,19 +414,23 @@ async fn fake_owners(req: axum::extract::Request) -> axum::Json<Value> {
 }
 
 #[tokio::test]
-async fn 配る前の預かりの人を_j03と同じ件数の線と名指しで見分ける() {
+async fn 配る前の預かりの人は預かり役だけ_選ばれていなければ件数の線で見分ける() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
     let app = axum::Router::new().fallback(fake_owners);
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     let hs = HubSpotClient::new("fake-key".into(), &base, Default::default()).unwrap();
     let stages: BTreeMap<String, String> = [("f1".to_string(), FS.to_string())].into();
-    let mut spec = HoldingSpec::default();
-    let got = holders(&hs, &spec, &stages).await.unwrap();
+    let spec = HoldingSpec::default();
+    let mut roles = BTreeMap::new();
+    let got = holders(&hs, (&spec, &roles), &stages).await.unwrap();
     assert_eq!(got.iter().collect::<Vec<_>>(), ["301"]);
-    spec.exclude = vec!["301".into()];
-    spec.include = vec!["302@example.com".into()];
-    let got = holders(&hs, &spec, &stages).await.unwrap();
+    let email = "302@example.com";
+    roles.insert(
+        crate::flow::rules::role_key(crate::flow::rules::HOLDER, email),
+        email.to_string(),
+    );
+    let got = holders(&hs, (&spec, &roles), &stages).await.unwrap();
     assert_eq!(got.iter().collect::<Vec<_>>(), ["302"]);
     // 退職した人は担当に使わない
     let owners = owners(&hs).await.unwrap();

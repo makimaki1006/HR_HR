@@ -145,8 +145,8 @@ async fn calculate(
         RecordSource::OrderReturned => order_returned(state).await,
         RecordSource::DuplicateCompanies => {
             let today = Utc::now().with_timezone(&jst()).date_naive();
-            let spec = flow.holding(state.audit.as_ref()).await;
-            duplicates(&hubspot(state)?, &spec, today, cal).await
+            let (spec, roles) = flow.holding(state.audit.as_ref()).await;
+            duplicates(&hubspot(state)?, (&spec, &roles), today, cal).await
         }
         _ => Err("朝の計算ではありません".into()),
     }
@@ -1092,7 +1092,7 @@ const MAX_DEALS: usize = 9_800;
 /// 0 社なら何も出さない。配る前の預かりの人 (J03 と同じ見分け) に付いた取引は数えない (D128)
 async fn duplicates(
     hs: &HubSpotClient,
-    spec: &HoldingSpec,
+    holding: (&HoldingSpec, &BTreeMap<String, String>),
     today: NaiveDate,
     cal: &BusinessCalendar,
 ) -> Fed {
@@ -1105,7 +1105,7 @@ async fn duplicates(
         .and_hms_opt(0, 0, 0)
         .and_then(|t| t.and_local_timezone(jst()).single())
         .ok_or("日付を読めません")?;
-    let holders = holders(hs, spec, &stages).await?;
+    let holders = holders(hs, holding, &stages).await?;
     let mut filters = json!([
         {"propertyName": "pipeline", "operator": "IN", "values": [FS, BPO]},
         {"propertyName": "dealstage", "operator": "IN", "values": stages.keys().collect::<Vec<_>>()},
@@ -1172,18 +1172,26 @@ async fn duplicates(
     Ok((duplicate_record(both.len(), &names, today), vec![]))
 }
 
-/// 配る前の預かりの人。担当者ごとに、まだ架電していない未済の取引を Search の件数だけで数え、J03 の決まりで見分ける。
+/// 配る前の預かりの人 (J03 と同じ見分け)。預かり役がいればその人だけで、件数は数えない (D287)。
+/// 預かり役を 1 人も使えない間だけ、担当者ごとに、まだ架電していない未済の取引を Search の件数で数えて見分ける。
 /// J04 の件数は担当が付いて 5 営業日たった分だけなので、配った次の日に見分けられるよう数え直す
 async fn holders(
     hs: &HubSpotClient,
-    spec: &HoldingSpec,
+    (spec, roles): (&HoldingSpec, &BTreeMap<String, String>),
     stages: &BTreeMap<String, String>,
 ) -> Result<BTreeSet<String>, String> {
     let owners = owners(hs).await?;
-    let mut active: Vec<(&String, &OwnerInfo)> = owners.iter().filter(|(_, o)| o.active).collect();
-    active.sort_by_key(|(id, _)| *id);
+    let (named, _) = super::detect::named_holders(roles, &owners);
+    if !named.is_empty() {
+        return Ok(named.into_iter().collect());
+    }
+    let mut active: Vec<&String> = (owners.iter())
+        .filter(|(_, o)| o.active)
+        .map(|(id, _)| id)
+        .collect();
+    active.sort();
     let mut out = BTreeSet::new();
-    for (id, o) in active {
+    for id in active {
         let body = json!({
             "filterGroups": [{"filters": [
                 {"propertyName": "dealstage", "operator": "IN", "values": stages.keys().collect::<Vec<_>>()},
@@ -1196,7 +1204,7 @@ async fn holders(
         });
         let v = hs.search("deals", body).await.map_err(unread)?;
         let n = v["total"].as_u64().ok_or("HubSpot の応答を読めません")?;
-        if spec.holds(id, &o.email, n.min(u32::MAX as u64) as u32) {
+        if n >= u64::from(spec.threshold) {
             out.insert(id.clone());
         }
     }
