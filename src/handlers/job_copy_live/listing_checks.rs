@@ -463,12 +463,19 @@ pub(super) async fn read_fixes(
     Extension(access): Extension<Access>,
     session: Session,
 ) -> Result<Response, ReadError> {
-    authorized_user(&state, &access, &session).await?;
+    let email = authorized_user(&state, &access, &session).await?;
     let (sa, sheet) = patrol().ok_or(unavailable())?;
+    // 共有の控えには引用・要約も入っている。人ごとに外してから返す (D281)
+    let scope = super::deal_access::promise_scope(&state, &email).await;
+    let reply = |v: &Value| {
+        let mut v = v.clone();
+        gate_rows(&mut v, &scope);
+        ([(header::CACHE_CONTROL, "private, no-store")], Json(v)).into_response()
+    };
     let mut held = fixes_cache().lock().await;
     if let Some((at, v)) = held.as_ref() {
         if at.elapsed() < CACHE_TTL {
-            return Ok(([(header::CACHE_CONTROL, "no-store")], Json(v.clone())).into_response());
+            return Ok(reply(v));
         }
     }
     let guard = lock().lock().await;
@@ -525,8 +532,18 @@ pub(super) async fn read_fixes(
     let made = made.trim_start_matches("修正箇所の集計").trim();
     warnings.extend(old_list(made, &now_jst()));
     let v = json!({ "made": made, "rows": rows, "warnings": warnings });
-    *held = Some((Instant::now(), v.clone()));
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response())
+    let out = reply(&v);
+    *held = Some((Instant::now(), v));
+    Ok(out)
+}
+
+/// 一覧の行ごとに、やり取りの引用と要約を見る人の範囲に合わせて外す。
+fn gate_rows(v: &mut Value, scope: &super::deal_access::PromiseScope) {
+    for row in v["rows"].as_array_mut().into_iter().flatten() {
+        if row["hint"].is_object() {
+            super::listing_fix_hints::gate_hint(&mut row["hint"], scope);
+        }
+    }
 }
 
 fn fixes_cache() -> &'static Mutex<Option<(Instant, Value)>> {
