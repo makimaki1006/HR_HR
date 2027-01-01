@@ -439,3 +439,57 @@ fn 求人は今の契約か_一番新しい運用中の案件から知らせる(
     assert_eq!(owner_deal(&ids, Some("8"), &operating), Some("10"));
     assert_eq!(owner_deal(&ids[..1], None, &operating), None);
 }
+
+/// D253: 番号だけが変わった載せ替えは、初めての公開とみなさない
+#[test]
+fn 同じ題名と場所の求人が先に公開されていれば載せ替え() {
+    use super::super::tests::job;
+    let found = |old: &listings::Listing, new: &listings::Listing| {
+        !replaced(&[new.clone(), old.clone()]).is_empty()
+    };
+    let (mut old, mut new) = (
+        job("900", &["1"], "250000", 1, 0),
+        job("1000", &["2"], "250000", 1, 0),
+    );
+    (old.account_id, new.account_id) = (Some("a".into()), Some("a".into()));
+    assert_eq!(
+        replaced(&[new.clone(), old.clone()]),
+        BTreeSet::from(["1000"])
+    );
+    // 終わった求人の載せ替えも同じ。公開前のままの求人とは比べない
+    old.publication_status = Some("掲載終了".into());
+    assert!(found(&old, &new));
+    old.publication_status = Some("公開前".into());
+    assert!(!found(&old, &new));
+    old.publication_status = Some("掲載中".into());
+    // 場所・アカウントが違えば別の求人
+    let mut other = new.clone();
+    other.prefecture = Some("大阪府".into());
+    assert!(!found(&old, &other));
+    other = new.clone();
+    other.account_id = Some("b".into());
+    assert!(!found(&old, &other));
+    // アカウントの分からない媒体では、同じ案件の求人だけを見る
+    (old.account_id, new.account_id) = (None, None);
+    assert!(!found(&old, &new));
+    new.deal_ids = vec!["1".into()];
+    assert!(found(&old, &new));
+}
+
+/// D253: 止めた求人を出し直したものは、初めての公開とみなさない
+#[test]
+fn 公開中になったのが2回目なら出し直し() {
+    let again = |values: &[&str]| {
+        // HubSpot は新しい順に返す
+        let rows: Vec<Value> = (values.iter().enumerate().rev())
+            .map(|(i, v)| json!({"timestamp": format!("2027-01-{:02}T01:00:00Z", i + 1), "value": v}))
+            .collect();
+        was_live_before(&json!(rows))
+    };
+    assert!(!again(&["公開中"]));
+    assert!(!again(&["公開前", "公開中"]));
+    assert!(!again(&["公開前", "公開中", "公開中"]), "同じ値の書き直し");
+    assert!(again(&["公開中", "公開終了", "公開中"]));
+    assert!(again(&["公開中", "公開前", "公開中"]));
+    assert!(!was_live_before(&Value::Null));
+}

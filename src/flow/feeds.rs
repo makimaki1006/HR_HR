@@ -494,9 +494,9 @@ async fn after_mtg(
                 Ok(mtg_done(deals, &plans, last.as_ref(), from, today))
             }
             (Ok(deals), RecordSource::NewLive) => match deal_access::registered() {
-                Some(service) => flow_feed::live_since(&service, deals).await.map(|l| {
+                Some(service) => flow_feed::live_since(&service, deals, from).await.map(|l| {
                     let rows = new_live(deals, &l.by_deal, &flow.done_until(NEW_LIVE), from);
-                    (rows, l.note.into_iter().collect())
+                    (rows, l.notes)
                 }),
                 None => Err("HubSpot の鍵がありません".into()),
             },

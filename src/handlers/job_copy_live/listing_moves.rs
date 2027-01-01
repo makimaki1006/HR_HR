@@ -438,8 +438,8 @@ fn place(row: &Listing) -> Option<String> {
     (!place.is_empty()).then_some(place)
 }
 /// 番号違いの同じ求人を探す鍵: 媒体・アカウント（店舗）・題名・場所。題名が無ければ探さない。
-type SameKey<'a> = (&'static str, Option<&'a str>, String, String);
-fn same_key(row: &Listing) -> Option<SameKey<'_>> {
+pub(super) type SameKey<'a> = (&'static str, Option<&'a str>, String, String);
+pub(super) fn same_key(row: &Listing) -> Option<SameKey<'_>> {
     let title = normalize(row.title.as_deref()?);
     let place = place(row).unwrap_or_default();
     (!title.is_empty()).then(|| {
