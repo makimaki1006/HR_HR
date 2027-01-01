@@ -245,7 +245,9 @@ pub(super) async fn read(
     let email = authorized_user(&state, &access, &session).await?;
     query.owner.validate()?;
     let view = owner_todo::work_view(listings::service(&access)?).await;
-    let body = if let Some(snapshot) = view.snapshot.filter(|s| s.complete) {
+    // 議事の約束などは、その案件の担当と管理者だけに返す（D275。コンサルKPI の法人の詳細と同じ）。
+    let scope = super::deal_access::promise_scope(&state, &email).await;
+    let mut body = if let Some(snapshot) = view.snapshot.filter(|s| s.complete) {
         let cq = crate::handlers::call_quality::routes::cq_state()
             .map_err(|_| ReadError(StatusCode::SERVICE_UNAVAILABLE, "consulting_unavailable"))?;
         // コンサルKPI と同じシートを読むので「見ている」に数える (古ければ取り直す。画面は 120 秒待つので上限付きで待つ)
@@ -267,6 +269,9 @@ pub(super) async fn read(
     } else {
         json!({"status":if view.failed {"failed"} else {"preparing"}})
     };
+    if body["customer"].is_object() {
+        cs::routes::gate_customer_mtgs(&mut body["customer"], &scope);
+    }
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(body)))
 }
 

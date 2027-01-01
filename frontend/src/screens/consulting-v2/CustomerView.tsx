@@ -5,6 +5,7 @@ import { Async, CaseLink, Fresh, HubspotLink, Kpi, Section } from './parts';
 import type { Route } from './route';
 import type { CustomerResponse } from './types';
 import { useApi } from './useApi';
+import { hiddenPromises } from '../../shared/hiddenPromises';
 
 export function CustomerView({ route, go }: { route: Route; go: (r: Partial<Route>) => void }) {
   const [reload, setReload] = useState(0);
@@ -148,7 +149,11 @@ export function CustomerView({ route, go }: { route: Route; go: (r: Partial<Rout
                   {(d.mtgs ?? []).filter((m) => m.extracted === true).slice(0, 20).map((m) => (
                     <li key={`${m.deal_id}-${m.date ?? ''}`}>
                       <b>{m.date ?? DASH}</b> {m.risk ? <span className="cv2-tag">{m.risk}</span> : null}
-                      <p className="cv2-dim">約束: {orText(m.todo, '記載なし')} ／ 顧客の懸念: {orText(m.concern, '記載なし')}</p>
+                      {m.text_hidden === true ? (
+                        <p className="cv2-dim">{hiddenPromises(m.promises)}</p>
+                      ) : (
+                        <p className="cv2-dim">約束: {orText(m.todo, '記載なし')} ／ 顧客の懸念: {orText(m.concern, '記載なし')}</p>
+                      )}
                     </li>
                   ))}
                 </ul>

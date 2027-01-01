@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { apiGet } from "../../api/client";
+import { hiddenPromises } from "../../shared/hiddenPromises";
 import { ownerParams } from "./OwnerTodo";
 import { backoff, runWhenDue } from "../../shared/preparingRetry";
 import {
@@ -849,10 +850,18 @@ export function HoujinView() {
                                     </button>
                                   </th>
                                   <td>{m.risk || "—"}</td>
-                                  <td>{m.todo || "—"}</td>
-                                  <td>{m.concern || "—"}</td>
-                                  <td>{m.positive || "—"}</td>
-                                  <td>{m.next || "—"}</td>
+                                  {m.text_hidden === true ? (
+                                    <td colSpan={4}>
+                                      {hiddenPromises(m.promises)}
+                                    </td>
+                                  ) : (
+                                    <>
+                                      <td>{m.todo || "—"}</td>
+                                      <td>{m.concern || "—"}</td>
+                                      <td>{m.positive || "—"}</td>
+                                      <td>{m.next || "—"}</td>
+                                    </>
+                                  )}
                                   <td>{m.extracted ? "済" : "未"}</td>
                                 </tr>
                               ))}

@@ -141,3 +141,52 @@ async fn a_consultant_is_someone_with_a_running_contract() {
     );
     assert_eq!(consults(&snapshot, now, "hanako@example.test"), Some(false));
 }
+
+/// 議事の約束などを返してよい取引（D275）。コンサル担当・取引の担当者・管理者だけ。
+/// 担当でない人・担当の情報をまだ読めていないとき・メールが空のときは、どの取引も返さない。
+#[tokio::test(flavor = "multi_thread")]
+async fn promises_go_to_the_consultant_the_deal_owner_and_admins_only() {
+    const CONSULTANT_EMAIL: &str = "consultant@example.test";
+    const SALES: &str = "sales@example.test";
+    const MEMBER: &str = "member@example.test";
+    const ADMIN: &str = "admin@example.test";
+    let mut state = crate::handlers::job_copy_live::integration_tests::moc_state();
+    Arc::get_mut(&mut state).unwrap().config.admin_emails = vec![ADMIN.into()];
+    let service = JobReadService::for_test("http://127.0.0.1:1".into());
+    owner_todo::set_snapshot_for_test(
+        &service,
+        &[
+            ("11", "見本 花子", CONSULTANT_EMAIL),
+            ("12", "見本 太郎", SALES),
+            ("13", "見本 次郎", MEMBER),
+        ],
+        &[("100", "11"), ("200", "13")],
+    )
+    .await;
+    owner_todo::set_deal_owner_for_test(&service, "200", "12").await;
+    let scope = |email: &'static str| {
+        let state = state.clone();
+        let service = &service;
+        async move { promise_scope_with(&state, Some(service), email).await }
+    };
+    let deals = |ids: &[&str]| PromiseScope::Deals(ids.iter().map(|s| s.to_string()).collect());
+    assert_eq!(scope(CONSULTANT_EMAIL).await, deals(&["100"]));
+    // 取引の担当者（営業）は、その取引だけ。
+    assert_eq!(scope(SALES).await, deals(&["200"]));
+    assert_eq!(scope(MEMBER).await, deals(&["200"]));
+    assert_eq!(scope("nobody@example.test").await, deals(&[]));
+    assert_eq!(scope("").await, deals(&[]));
+    assert_eq!(scope(ADMIN).await, PromiseScope::All);
+    assert!(!deals(&["100"]).allows(""));
+    assert!(!deals(&["100"]).allows("200"));
+    assert!(deals(&["100"]).allows(" 100 "));
+    // 担当の情報をまだ読めていない。管理者だけ。
+    assert_eq!(
+        promise_scope_with(&state, None, CONSULTANT_EMAIL).await,
+        deals(&[])
+    );
+    assert_eq!(
+        promise_scope_with(&state, None, ADMIN).await,
+        PromiseScope::All
+    );
+}

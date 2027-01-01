@@ -426,10 +426,10 @@ struct CustomerQuery {
 
 /// 顧客1件の縦串。法人を指定しなければ、対象になりうる法人の一覧だけ返す。
 async fn customer_detail(
+    axum::extract::State(app): axum::extract::State<std::sync::Arc<AppState>>,
     Query(q): Query<CustomerQuery>,
     session: Session,
 ) -> Result<Response, CqError> {
-    let _ = session;
     let state = cq_state()?;
     let sheets = super::load_with_refresh(
         &state.client,
@@ -438,8 +438,16 @@ async fn customer_detail(
     )
     .await
     .map_err(|e| CqError::from_anyhow("consulting", e))?;
-    let v = build_customer(&sheets, q.houjin.as_deref(), today_jst());
-    Ok(Json(freshen(v, &sheets, today_jst())).into_response())
+    let mut v = build_customer(&sheets, q.houjin.as_deref(), today_jst());
+    if v.get("mtgs").is_some() {
+        let scope = promise_scope_of(&app, &session).await;
+        gate_customer_mtgs(&mut v, &scope);
+    }
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(freshen(v, &sheets, today_jst())),
+    )
+        .into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -508,12 +516,41 @@ pub(crate) async fn detail_reply(
     super::deal_detail::gate_transcripts(&mut v, access);
     // メールの件名も同じ相手だけに返す（応募者あてのメールの件名は担当と管理者だけ）。
     super::deal_detail::gate_subjects(&mut v, access);
+    // 議事の約束・発言の引用・電話の要約は、コンサル担当・取引の担当者・管理者だけ（D275）。ほかの人には件数だけ。
+    let allowed = promise_viewer_allows(app, session, v["deal"]["deal_id"].as_str()).await;
+    super::deal_detail::gate_promises(&mut v, allowed);
     // 顧客の話・名前を含むので、共用の端末で戻る操作をしても残さない。
     (
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],
         Json(freshen(v, sheets, today)),
     )
         .into_response()
+}
+
+/// 見ている人に、この案件の議事の約束などを返してよいか（D275）。ログインが無い・取引が無いときは返さない。
+pub(crate) async fn promise_viewer_allows(
+    app: &AppState,
+    session: &Session,
+    deal_id: Option<&str>,
+) -> bool {
+    match transcript_viewer(session, deal_id).await {
+        Some((deal, email)) => {
+            crate::handlers::job_copy_live::deal_access::promise_scope(app, &email)
+                .await
+                .allows(&deal)
+        }
+        None => false,
+    }
+}
+
+/// 見ている人の、議事の約束などを返してよい取引の集まり（D275）。ログインが無ければ、どの取引も返さない。
+pub(crate) async fn promise_scope_of(
+    app: &AppState,
+    session: &Session,
+) -> crate::handlers::job_copy_live::deal_access::PromiseScope {
+    let email: Option<String> = session.get(SESSION_USER_KEY).await.ok().flatten();
+    crate::handlers::job_copy_live::deal_access::promise_scope(app, email.as_deref().unwrap_or(""))
+        .await
 }
 
 /// 見ている人が、この案件の文字起こしの全文を読めるか。ログインが無い・取引が無いときは読めない側に倒す。
@@ -2843,6 +2880,32 @@ fn focus_shape(
     })
 }
 
+/// 法人の詳細の MTG の履歴から、返してはいけない取引の議事の文を外す（D275）。件数（`promises`）とリスクの区分は残す。
+pub(crate) fn gate_customer_mtgs(
+    v: &mut Value,
+    scope: &crate::handlers::job_copy_live::deal_access::PromiseScope,
+) {
+    let mut total = 0u64;
+    for m in v["mtgs"].as_array_mut().into_iter().flatten() {
+        if scope.allows(m["deal_id"].as_str().unwrap_or("")) {
+            continue;
+        }
+        let had = ["todo", "concern", "positive", "next"]
+            .iter()
+            .any(|k| m[*k].as_str().is_some_and(|t| !t.trim().is_empty()));
+        for k in ["todo", "concern", "positive", "next"] {
+            m[k] = Value::Null;
+        }
+        if had {
+            m["text_hidden"] = json!(true);
+            total += m["promises"].as_u64().unwrap_or(0);
+        }
+    }
+    if v.get("mtgs").is_some() {
+        v["hidden_promises"] = json!(total);
+    }
+}
+
 pub fn build_customer(sheets: &Sheets, houjin: Option<&str>, today: NaiveDate) -> Value {
     let deals = deals_of(&sheets.deal);
     let cust = customers_of(&sheets.customer);
@@ -2942,6 +3005,8 @@ pub fn build_customer(sheets: &Sheets, houjin: Option<&str>, today: NaiveDate) -
             "next": sheets.mtg.get(r, "次回予定"),
             // 🔴 中身が空なのは「まだ抽出していない」。記録が無いのとは違う
             "extracted": !sheets.mtg.get(r, "やること").trim().is_empty(),
+            // 約束の件数。中身を外したとき（[`gate_customer_mtgs`]）に残す
+            "promises": super::deal_detail::promise_count(sheets.mtg.get(r, "抽出"), sheets.mtg.get(r, "やること")),
         }));
     }
     mtgs.sort_by(|a, b| {

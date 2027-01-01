@@ -221,6 +221,9 @@ export interface DetailEvent {
   risk?: string | null;
   risk_reason?: string | null;
   next?: string | null;
+  /** 議事の文を、担当と管理者でないため外した（D275）。件数は hidden_promises。 */
+  text_hidden?: boolean;
+  hidden_promises?: number;
   link_certainty?: string | null;
   link_reason?: string | null;
   direction?: string | null;
@@ -242,6 +245,9 @@ export interface DetailEvent {
     transcript?: string | null;
     /** 全文があるが、この人には届かないときの一言（担当と管理者だけが読める） */
     transcript_note?: string | null;
+    /** 要約・次にやること・懸念を、担当と管理者でないため外した（D275）。件数は hidden_promises。 */
+    text_hidden?: boolean;
+    hidden_promises?: number;
     model?: string | null;
     generated_at?: string | null;
   } | null;
@@ -274,6 +280,9 @@ export interface DetailResponse {
     deal_id?: string | null;
     reason?: string | null;
     summary_sheet?: string;
+    /** 議事の約束・電話の要約を返したか（D275）。limited なら外した件数が hidden_promises。 */
+    promise_access?: 'full' | 'limited';
+    hidden_promises?: number;
   };
   deal?: {
     deal_id: string;
@@ -375,7 +384,7 @@ export interface CustomerResponse {
   customer?: CustomerIndexRow | null;
   deals?: CustomerDeal[];
   funnel?: { oubo?: number | null; mensetu?: number | null; syoudaku?: number | null };
-  mtgs?: { deal_id: string; date?: string; risk?: string; todo?: string; concern?: string; extracted?: boolean }[];
+  mtgs?: { deal_id: string; date?: string; risk?: string; todo?: string | null; concern?: string | null; extracted?: boolean; text_hidden?: boolean; promises?: number }[];
 }
 
 export interface MonthlyRetentionRow {
