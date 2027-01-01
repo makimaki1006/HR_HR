@@ -23,6 +23,7 @@
 //! | いつ作るか | 平日 8:00。「今日が営業日でなければ止める」「翌営業日」を祝日込みで計算 | J07 の「やること」が出た日 (商談日の前営業日。休みは 1-1 の設定) |
 //! | 通話が読めない | その取引を「要フォロー (判定失敗)」にして全体は続ける | その取引の下書きを作らない (誤って「未実施」にしない) |
 //! | Slack | その場で 1 通を投稿 (チャンネル ID の既定あり) | `would_send` で見せるだけ。スイッチ `FLOW_MAEKAKU_SLACK` (既定 off)。投稿先の既定は無し |
+//! | 1 日の回数 | 2 通 (16:00 に翌営業日の分、翌朝 8:00 に当日の分) | 朝の 1 通に、今日の分と翌営業日の分を並べる |
 //! | 予定日未入力・過去のまま残留の件数 | Slack の文に出す | 1 取引ごとの下書きでは出さない ([`summary_text`] の引数として朝の周回が渡す) |
 
 use std::collections::BTreeMap;
@@ -66,11 +67,17 @@ pub const MAX_CONTENT_CHARS: usize = 6000;
 
 const MAX_SUMMARY_CHARS: usize = 60;
 const MAX_QUOTE_CHARS: usize = 80;
-/// Slack のまとめの、区分 1 つ分の文字数の上限 (HSA と同じ)
-const MAX_GROUP_CHARS: usize = 2800;
+/// Slack のまとめの、区分 1 つ分の文字数の上限。1 行に取引へのリンク (70 字ほど) が入るので、HSA の 2800 より長い
+const MAX_GROUP_CHARS: usize = 6000;
 
 /// 判定の区分の説明 (Slack のまとめの末尾に出す)
-pub const RUBRIC: &str = "判定基準: 対象=BPO のアポ日確定で商談予定日が翌営業日の案件。アポ確定+30分以降の架電を新しい順に2本まで文字起こし/通話メモから判定。済み=前確が本人に伝わった / 要フォロー=架電したが本人未達または前確と確認できず / 未実施=架電なし";
+pub const RUBRIC: &str = "判定基準: 対象=BPO のアポ日確定で商談予定日が今日か翌営業日の案件。アポ確定+30分以降の架電を新しい順に2本まで文字起こし/通話メモから判定。済み=前確が本人に伝わった / 要フォロー=架電したが本人未達または前確と確認できず / 未実施=架電なし";
+
+/// AI を止めているときの、まとめの末尾の説明
+pub const RUBRIC_NO_AI: &str = "対象=BPO のアポ日確定で商談予定日が今日か翌営業日の案件。アポ確定+30分以降の架電の記録があるかだけを見ています。AI の判定を止めているので、前確が本人に伝わったかは分かりません";
+
+/// 未実施の行の終わりの言葉 (今日の商談の行では言い換える)
+const DO_TODAY: &str = "今日中に前確を";
 
 /// アポ日確定に入った時刻の項目名
 pub fn entered_prop() -> String {
@@ -484,7 +491,7 @@ pub fn decide(
         return build(
             Status::NotDone,
             format!(
-                "アポ確定（{}）以降、獲得架電を除く架電記録なし → 今日中に前確を",
+                "アポ確定（{}）以降、獲得架電を除く架電記録なし → {DO_TODAY}",
                 entered.date_naive().format("%Y-%m-%d")
             ),
             None,
@@ -542,40 +549,42 @@ fn group_text(label: &str, lines: &[&String]) -> String {
     format!("{label}\n{}", body.trim_end())
 }
 
-/// Slack のチャンネルへ出す「まとめの 1 通」の文 (HSA の `build_blocks` と同じ形)。
-/// `lines` は (区分, 1 行) の並び。`at` は集計時刻 (JST の `YYYY-MM-DD HH:MM`)
-pub fn summary_text(
-    target: NaiveDate,
-    lines: &[(Status, String)],
-    undated: usize,
-    stale: usize,
-    at: &str,
-) -> String {
-    let mut sorted: Vec<&(Status, String)> = lines.iter().collect();
-    sorted.sort_by_key(|(s, _)| s.order());
+/// AI を止めているときの 1 行。架電がある取引だけ返す (前確できたかは言わない)
+pub fn unjudged_reason(o: &Outcome) -> Option<String> {
+    let when = o.latest_at.as_deref().filter(|_| o.calls_after > 0)?;
+    Some(format!(
+        "{when}に架電{}件（最新{}秒）→ 前確できたか、記録を確かめてください",
+        o.calls_after,
+        o.latest_duration_sec.unwrap_or(0)
+    ))
+}
+
+/// 1 日分の商談の、件数と区分ごとの行。`title` は「前確チェック(12/16の商談」まで
+fn day_text(title: &str, lines: &[(Status, String)], ai: bool, red: &str) -> String {
     let count = |s: Status| lines.iter().filter(|(x, _)| *x == s).count();
     let (r, y, g) = (
         count(Status::NotDone),
         count(Status::Unverified),
         count(Status::Done),
     );
-    let mut out = format!(
-        "📞 前確チェック({}の商談 {}件)\n🔴 未実施 {r}件 / 🟡 要フォロー {y}件 / ✅ 前確済み {g}件",
-        target.format("%m/%d"),
-        lines.len()
-    );
-    if lines.is_empty() {
-        out.push_str("\n\n翌営業日に商談予定の案件はありません。");
-    }
+    let mut out = format!("{title} {}件)\n", lines.len());
+    // AI を止めている間は「済み」を出せない。0 件と書くと、だれも前確をしていないように読める
+    out.push_str(&if ai {
+        format!("🔴 未実施 {r}件 / 🟡 要フォロー {y}件 / ✅ 前確済み {g}件")
+    } else {
+        format!("🔴 未実施 {r}件 / 🟡 架電の記録あり・要確認 {y}件")
+    });
+    let yellow = if ai {
+        "🟡 要フォロー(本人未達 or 前確と確認できず)"
+    } else {
+        "🟡 要確認(前確できたかは判定していません。済んでいれば、かけ直しは要りません)"
+    };
     for (status, label) in [
-        (Status::NotDone, "🔴 未実施 — 今日中に前確を"),
-        (
-            Status::Unverified,
-            "🟡 要フォロー(本人未達 or 前確と確認できず)",
-        ),
+        (Status::NotDone, red),
+        (Status::Unverified, yellow),
         (Status::Done, "✅ 前確済み(本人に伝達)"),
     ] {
-        let group: Vec<&String> = sorted
+        let group: Vec<&String> = lines
             .iter()
             .filter(|(s, _)| *s == status)
             .map(|(_, l)| l)
@@ -585,19 +594,78 @@ pub fn summary_text(
             out.push_str(&group_text(label, &group));
         }
     }
+    out
+}
+
+/// Slack のチャンネルへ出す「まとめの 1 通」の材料
+pub struct Summary<'a> {
+    /// 送る日
+    pub today: NaiveDate,
+    /// 翌営業日
+    pub target: NaiveDate,
+    /// 今日の商談の (区分, 1 行)
+    pub today_lines: &'a [(Status, String)],
+    /// 翌営業日の商談の (区分, 1 行)
+    pub lines: &'a [(Status, String)],
+    pub undated: usize,
+    pub stale: usize,
+    /// 集計時刻 (JST の `YYYY-MM-DD HH:MM`)
+    pub at: &'a str,
+    /// AI で判定したか
+    pub ai: bool,
+}
+
+/// Slack のチャンネルへ出す「まとめの 1 通」の文。
+///
+/// 今日の商談を先に、翌営業日の商談を後に並べる。HSA は 1 日 2 通で、夕方に翌営業日の分、朝に今日の分を出していた
+/// (朝の回は UTC の日付で「翌営業日」を数えていたため、今日の商談になっていた)。1 通にまとめても、
+/// 前の日に済まなかった前確が当日の朝に残るようにする。
+pub fn summary_text(x: &Summary) -> String {
+    let mut out = String::new();
+    if !x.today_lines.is_empty() {
+        let today: Vec<(Status, String)> = x
+            .today_lines
+            .iter()
+            .map(|(s, l)| (*s, l.replace(DO_TODAY, "商談の前に前確を")))
+            .collect();
+        out.push_str(&day_text(
+            &format!("📅 今日の商談({}", x.today.format("%m/%d")),
+            &today,
+            x.ai,
+            "🔴 未実施 — 商談の前に前確を",
+        ));
+        out.push_str("\n\n");
+    }
+    out.push_str(&day_text(
+        &format!("📞 前確チェック({}の商談", x.target.format("%m/%d")),
+        x.lines,
+        x.ai,
+        "🔴 未実施 — 今日中に前確を",
+    ));
+    if x.lines.is_empty() {
+        out.push_str("\n\n翌営業日に商談予定の案件はありません。");
+    }
     let mut notes = Vec::new();
-    if undated > 0 {
+    if x.undated > 0 {
         notes.push(format!(
-            "商談予定日 未入力のアポ確定 {undated}件(入力を依頼)"
+            "商談予定日 未入力のアポ確定 {}件(入力を依頼)",
+            x.undated
         ));
     }
-    if stale > 0 {
-        notes.push(format!("予定日が過去のままステージ残留 {stale}件(要整理)"));
+    if x.stale > 0 {
+        notes.push(format!(
+            "予定日が過去のままステージ残留 {}件(要整理)",
+            x.stale
+        ));
     }
     if !notes.is_empty() {
         out.push_str(&format!("\n\n⚠️ {}", notes.join(" / ")));
     }
-    out.push_str(&format!("\n\n集計時刻 {at} JST\n{RUBRIC}"));
+    out.push_str(&format!(
+        "\n\n集計時刻 {} JST\n{}",
+        x.at,
+        if x.ai { RUBRIC } else { RUBRIC_NO_AI }
+    ));
     out
 }
 
@@ -914,12 +982,13 @@ mod tests {
         .await;
         assert_eq!(judged.len(), 2);
         assert!(judged.iter().all(|j| j.verdict.is_none()));
-        assert!(judged[0].failure.as_deref().unwrap().contains("失敗"));
-        assert!(judged[1]
-            .failure
-            .as_deref()
-            .unwrap()
-            .contains("引用が通話記録に見つかりません"));
+        // 2 本同時に呼ぶので、どちらの通話が先に偽の答えを受け取るかは決まらない
+        for want in ["失敗", "引用が通話記録に見つかりません"] {
+            let hit = judged
+                .iter()
+                .filter(|j| j.failure.as_deref().unwrap().contains(want));
+            assert_eq!(hit.count(), 1, "{want}");
+        }
     }
 
     #[test]
@@ -936,7 +1005,20 @@ mod tests {
                 "要フォロー取引 — 判定できず".to_string(),
             ),
         ];
-        let s = summary_text(target, &lines, 2, 1, "2026-12-15 08:00");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let text = |today_lines: &[(Status, String)], lines: &[(Status, String)], n, ai| {
+            summary_text(&Summary {
+                today,
+                target,
+                today_lines,
+                lines,
+                undated: 2 * n,
+                stale: n,
+                at: "2026-12-15 08:00",
+                ai,
+            })
+        };
+        let s = text(&[], &lines, 1, true);
         let head =
             "📞 前確チェック(12/16の商談 3件)\n🔴 未実施 1件 / 🟡 要フォロー 1件 / ✅ 前確済み 1件";
         assert!(s.starts_with(head), "{s}");
@@ -950,9 +1032,37 @@ mod tests {
         assert!(s.contains("集計時刻 2026-12-15 08:00 JST"));
         assert!(s.ends_with(RUBRIC));
 
-        let s = summary_text(target, &[], 0, 0, "2026-12-15 08:00");
+        let s = text(&[], &[], 0, true);
         assert!(s.contains("翌営業日に商談予定の案件はありません。"));
         assert!(!s.contains("⚠️"));
+
+        // 今日の商談が先。今日の分は「今日中に」でなく「商談の前に」
+        let red = [(
+            Status::NotDone,
+            format!("今日の取引 — 記録なし → {DO_TODAY}"),
+        )];
+        let s = text(&red, &lines, 0, true);
+        assert!(
+            s.starts_with("📅 今日の商談(12/15 1件)\n🔴 未実施 1件"),
+            "{s}"
+        );
+        assert!(
+            s.contains("今日の取引 — 記録なし → 商談の前に前確を"),
+            "{s}"
+        );
+        assert!(s.contains("\n\n📞 前確チェック(12/16の商談 3件)"), "{s}");
+
+        // AI を止めている間は「済み」の件数を出さず、判定していないと書く
+        let s = text(&[], &lines[1..], 0, false);
+        assert!(
+            s.contains("🔴 未実施 1件 / 🟡 架電の記録あり・要確認 1件\n"),
+            "{s}"
+        );
+        assert!(
+            !s.contains("前確済み") && s.contains("判定していません"),
+            "{s}"
+        );
+        assert!(s.ends_with(RUBRIC_NO_AI));
     }
 
     /// 答えるまで `delay` かかる偽の MiniMax。同時に走った最大の数も数える

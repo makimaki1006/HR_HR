@@ -722,7 +722,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `FLOW_WRITE_REPORT_DRAFT` | `button` | 定期 MTG の報告書の下書きを取引に保存するボタン | `CRM_WRITES_ENABLED` | `src/flow/drafts/regular_report.rs` |
 | `FLOW_ZOOM_CREATE` | `button` | アポの引き継ぎで Zoom の会議を作るボタン | `ZOOM_ACCOUNT_ID`・`ZOOM_CLIENT_ID`・`ZOOM_CLIENT_SECRET` と、Zoom のアプリに会議を作る・予定を読む権限 | `src/flow/drafts/apo_handover.rs` |
 | `FLOW_ZOOM_CREATE_FIRST_MTG` | `button` | 初回 MTG の Zoom の会議を作るボタン | `FLOW_ZOOM_CREATE` と同じ | `src/flow/drafts/first_meeting.rs` |
-| `FLOW_MAEKAKU_SLACK` | `button`・`auto` | 前日確認のまとめの投稿 | `FLOW_ENABLED=1`・監査 DB・Bot のトークン・投稿先のチャンネル (Bot を入れておく)。`auto` で、営業日の朝に 1 日 1 通送る (時刻は設定 `maekaku.slack_time`、既定 08:00) | `src/flow/drafts/premeeting.rs` |
+| `FLOW_MAEKAKU_SLACK` | `button`・`auto` | 前日確認のまとめの投稿 | `FLOW_ENABLED=1`・監査 DB・Bot のトークン・投稿先のチャンネル (Bot を入れておく)。`auto` で、営業日の朝に 1 日 1 通、今日と翌営業日の商談を送る (時刻は設定 `maekaku.slack_time`、既定 08:00)。送れずに終わると、管理者の「土台の止まりの見張り」に出る | `src/flow/drafts/premeeting.rs` |
 | `FLOW_MAEKAKU_AI` | `auto` (`button` では呼ばない) | 前日確認の判定に MiniMax を使う。呼ぶのは、人が下書きを開いたときと、`FLOW_MAEKAKU_SLACK=auto` の朝のまとめを作るとき | `MINIMAX_API_KEY` | `src/flow/drafts/premeeting.rs` |
 | `FLOW_MEETING_PREP_AI` | `button`・`auto` | 商談の下調べの 1 枚に MiniMax を使い、会社のサイトも読む | `MINIMAX_API_KEY` | `src/flow/drafts/meeting_prep.rs` |
 | `FLOW_ONE_ON_ONE_AI` | `auto` (`button` では呼ばない) | 1on1 の材料に MiniMax のまとめを足す | `MINIMAX_API_KEY` | `src/flow/drafts/one_on_one.rs` |
@@ -795,7 +795,7 @@ HubSpot・シート・CloudSign・GitHub を読むだけ。この段で新しく
 | 2-1 | `NOTICE_DM_ENABLED=1`・`NOTICE_DM_OWNER_EMAIL` | もう入っていないかを見る (入っていれば、1-1 を入れた時点で「やること」の欄が増える)。Slack の Bot・宛先の表・`GOOGLE_SA_KEY_B64` (§1 の 15e〜15h) | 次の平日の朝、オーナーに 1 通だけ届く。件数が `/app/flow` と合う | 共通。欄だけ止めるなら `NOTICE_DM_FLOW_SECTION=0` |
 | 2-2 | `NOTICE_DM_RECIPIENTS` と `NOTICE_DM_DRY_RUN_RECIPIENTS=1` を同時に | 全員が `CONSULTING_TESTER_EMAILS` に入っている。役割の書き方 (`cs` / `manager`) | オーナーの 1 通に、だれに何件届くかが出る。書き方の誤りの行が無い | 共通 |
 | 2-3 | `NOTICE_DM_DRY_RUN_RECIPIENTS` を外す | 2-2 の件数と人が合っている | 次の平日の朝、本人に自分の分だけが届く | `NOTICE_DM_DRY_RUN_RECIPIENTS=1` に戻す。止めるなら `NOTICE_DM_RECIPIENTS` も外す |
-| 2-4 | `FLOW_MAEKAKU_SLACK=auto`・`FLOW_MAEKAKU_SLACK_CHANNEL` | **先に、別の仕組みで動いている前日確認の知らせを止める** (止めないと 2 通届く)。Bot をチャンネルに入れる。画面でまとめの文を読む | 次の営業日の朝、チャンネルに 1 通だけ届く | 共通。前の仕組みを動かし直す |
+| 2-4 | `FLOW_MAEKAKU_SLACK=auto`・`FLOW_MAEKAKU_SLACK_CHANNEL` | **先に、別の仕組みで動いている前日確認の知らせを止める** (止めないと 2 通届く)。Bot をチャンネルに入れる。画面でまとめの文を読む。`FLOW_MAEKAKU_AI` を入れないと「前確済み」の判定は出ず、架電の記録がある取引は「要確認」になる | 次の営業日の朝、チャンネルに 1 通だけ届く。前の仕組みの投稿が無い | 共通。前の仕組みを動かし直す |
 
 #### 段 3: 書き込みと会議の作成
 

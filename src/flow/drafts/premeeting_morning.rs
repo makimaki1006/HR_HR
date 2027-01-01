@@ -2,12 +2,13 @@
 //!
 //! `FLOW_ENABLED=1` かつ `FLOW_MAEKAKU_SLACK=auto` のときだけ動く。どちらかが違えば HubSpot を 1 回も読まない。
 //!
-//! - 対象: BPO のアポ日確定にいて、商談予定日が翌営業日の取引 (HSA の `maekaku_check.py` と同じ)。
-//!   予定日が空・読めない・過ぎたまま・その前の休みの日の取引は、件数だけを添える
+//! - 対象: BPO のアポ日確定にいて、商談予定日が今日か翌営業日の取引。予定日が空・読めない・過ぎたまま・その前の休みの日の取引は、件数だけを添える
 //! - 時刻: 設定 `maekaku.slack_time` (既定 08:00)。再起動などで過ぎても 2 時間以内なら送る
 //! - 1 日 1 通: 送る前に `flow_actions` の行を取る ([`actions::once_auto`])。届いたか分からないときは送り直さない
 //! - 失敗は 10 分あけて 3 回まで。3 回目か、送る時間の最後の回でも HubSpot を読めなければ「作れませんでした」と
 //!   1 通送る (「対象なし」と読ませない)
+//! - その日の 1 通を送れずに終わったら、裏の処理の状態 ([`crate::bg_retry`]) に「止まっている」と残す
+//!   (管理者の見張りの表と、オーナーの朝の知らせに出る。HSA の見張りの代わり)
 //! - 1 つの取引の通話だけ読めないときは、その取引を「確かめられない」の行にして続ける
 
 use std::time::Duration as StdDuration;
@@ -17,7 +18,11 @@ use crate::crm::talk_review::slack_bot::{chat_post, escape, SLACK_API};
 use crate::flow::actions::{self, ActionId};
 use crate::flow::detect::BusinessCalendar;
 use crate::flow::worker::FlowState;
+use crate::hubspot::deep_link::{hubspot_portal_id, record_url};
+use crate::hubspot::types::RecordType;
 
+/// 裏の処理の状態の名前
+const TASK: &str = "flow.maekaku_morning";
 const TICK: StdDuration = StdDuration::from_secs(300);
 /// 送る時刻を過ぎても取り返す長さ (分)
 const CATCH_UP_MINUTES: i64 = 120;
@@ -141,11 +146,23 @@ async fn tick(
     if !due(now, at, &cal) || !today.take(now) {
         return;
     }
-    let _task = crate::mem_watch::task("flow.maekaku_morning");
+    let _task = crate::mem_watch::task(TASK);
     let last_try = today.tries >= ATTEMPTS || last_slot(now, at);
     match send_today(&ctx, audit, &cal, last_try).await {
-        Ok(done) => today.done = done,
-        Err(e) => tracing::warn!(error = %e, tries = today.tries, "前確のまとめ: 送れませんでした"),
+        Ok(done) => {
+            today.done = done;
+            crate::bg_retry::report(TASK, 0, 1, None, Some(chrono::Utc::now()));
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, tries = today.tries, "前確のまとめ: 送れませんでした");
+            if last_try {
+                crate::bg_retry::report(TASK, 1, 1, Some(chrono::Utc::now()), None);
+                crate::bg_retry::describe(
+                    TASK,
+                    format!("今日の前確のまとめを送れていません（{e}）"),
+                );
+            }
+        }
     }
 }
 
@@ -179,7 +196,7 @@ async fn send_today(
         Ok(t) => t,
         Err(e) if last_try => {
             tracing::warn!(error = %e.0, "前確のまとめ: 作れませんでした");
-            failed_text(target)
+            escape(&failed_text(target))
         }
         Err(e) => return Err(e.0),
     };
@@ -200,12 +217,12 @@ async fn send_today(
 
 fn failed_text(target: NaiveDate) -> String {
     format!(
-        "前確チェック（{}の商談）を作れませんでした。HubSpot の取引を読めていません。該当 0 件という意味ではありません。HubSpot で翌営業日の商談を確かめてください。",
+        "前確チェック（今日と{}の商談）を作れませんでした。HubSpot の取引を読めていません。該当 0 件という意味ではありません。HubSpot で今日と翌営業日の商談を確かめてください。",
         target.format("%m/%d")
     )
 }
 
-/// 投稿を 1 回だけする。届いたか分からないときは「分からない」(送り直さない)
+/// 投稿を 1 回だけする (`text` は [`escape`] 済み)。届いたか分からないときは「分からない」(送り直さない)
 async fn post(api: &str, token: &str, channel: &str, text: &str) -> SendOutcome {
     let http = match reqwest::Client::builder()
         .timeout(StdDuration::from_secs(20))
@@ -216,7 +233,7 @@ async fn post(api: &str, token: &str, channel: &str, text: &str) -> SendOutcome 
     };
     let body = json!({
         "channel": channel,
-        "text": escape(text),
+        "text": text,
         "unfurl_links": false,
         "unfurl_media": false
     });
@@ -289,7 +306,7 @@ async fn read_deals(hs: &HubSpotClient) -> Result<Vec<HubSpotRecord>, DraftError
     ))
 }
 
-/// まとめの 1 通の文を作る (読むだけ)
+/// まとめの 1 通の文を作る (読むだけ)。そのまま Slack に渡せる形 ([`escape`] 済み・取引へのリンクつき)
 async fn compose(
     drafter: &Premeeting,
     ctx: &DraftCtx,
@@ -298,6 +315,7 @@ async fn compose(
     let hs = ctx.hubspot()?;
     let today = ctx.now.date_naive();
     let (mut undated, mut unreadable, mut stale, mut holiday) = (0, 0, 0, 0);
+    // (取引, 商談の日)
     let mut targets = Vec::new();
     for d in read_deals(hs).await? {
         let written = maekaku::DATE_PROPS
@@ -307,14 +325,14 @@ async fn compose(
             None if written => unreadable += 1,
             None => undated += 1,
             Some(m) if m < today => stale += 1,
-            Some(m) if m == target => targets.push(d),
+            Some(m) if m == target || m == today => targets.push((d, m)),
             // 今日と翌営業日の間 (土日・祝日)
             Some(m) if m > today && m < target => holiday += 1,
             Some(_) => {}
         }
     }
 
-    let ids: Vec<String> = targets.iter().map(|d| d.id.clone()).collect();
+    let ids: Vec<String> = targets.iter().map(|(d, _)| d.id.clone()).collect();
     let (mut calls_of, mut contacts_of) = if ids.is_empty() {
         Default::default()
     } else {
@@ -329,8 +347,14 @@ async fn compose(
     let cutoff = setting_u64(ctx, &CUTOFF_MINUTES) as i64;
     let max_calls = setting_u64(ctx, &MAX_CALLS) as usize;
     let mut owners: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut lines = Vec::new();
-    for d in &targets {
+    let portal = hubspot_portal_id();
+    let (mut lines, mut today_lines) = (Vec::new(), Vec::new());
+    for (d, meeting) in &targets {
+        let out = if *meeting == today {
+            &mut today_lines
+        } else {
+            &mut lines
+        };
         let owner_id = text_of(&d.properties, "hubspot_owner_id");
         if !owners.contains_key(&owner_id) {
             owners.insert(owner_id.clone(), read_owner_name(hs, &owner_id).await);
@@ -341,15 +365,21 @@ async fn compose(
         } else {
             name
         };
+        // 取引へのリンク。「|」は Slack のリンクの区切りなので置き換える
+        let link = format!(
+            "<{}|{}>",
+            record_url(&portal, RecordType::Deal, &d.id),
+            escape(&name).replace('|', "｜")
+        );
         let base = match &owners[&owner_id] {
-            Some(o) => format!("{name}（担当: {o}）"),
-            None => format!("{name}（担当が分かりません）"),
+            Some(o) => format!("{link}（担当: {}）", escape(o)),
+            None => format!("{link}（担当が分かりません）"),
         };
         let direct = calls_of.remove(&d.id).unwrap_or_default();
         let contacts = contacts_of.remove(&d.id).unwrap_or_default();
         // 1 件の失敗で全体を止めない。「未実施」にもしない
         let Ok(calls) = read_calls(hs, direct, &contacts).await else {
-            lines.push((
+            out.push((
                 Status::Unverified,
                 format!("{base} — 通話の記録を読めませんでした → 記録を確かめてください"),
             ));
@@ -361,17 +391,32 @@ async fn compose(
         let judged = maekaku::judge_calls(
             judge.as_ref(),
             &drafter.memory,
-            target,
+            *meeting,
             &after,
             max_calls,
             drafter.judge_limit,
         )
         .await;
-        let o = maekaku::decide(entered, &after, &judged, untimed);
-        lines.push((o.status, o.line(&base)));
+        let mut o = maekaku::decide(entered, &after, &judged, untimed);
+        if judge.is_none() {
+            if let Some(r) = maekaku::unjudged_reason(&o) {
+                o.reason = r;
+            }
+        }
+        o.reason = escape(&o.reason);
+        out.push((o.status, o.line(&base)));
     }
     let at = ctx.now.format("%Y-%m-%d %H:%M").to_string();
-    let mut text = maekaku::summary_text(target, &lines, undated, stale, &at);
+    let mut text = maekaku::summary_text(&maekaku::Summary {
+        today,
+        target,
+        today_lines: &today_lines,
+        lines: &lines,
+        undated,
+        stale,
+        at: &at,
+        ai: judge.is_some(),
+    });
     if holiday > 0 {
         text.push_str(&format!(
             "\nその前の休みの日に商談予定の取引が {holiday} 件あります。対象に入れていません（日付が正しいか確かめてください）"
@@ -446,6 +491,7 @@ mod tests {
             deal("14", "読めない", "いつか"),
             deal("15", "過ぎた", "2026-12-01"),
             deal("16", "先の日", "2026-12-20"),
+            deal("17", "今日の<社|名>", "2026-12-15"),
         ]
     }
 
@@ -498,9 +544,9 @@ mod tests {
                 "/crm/v3/owners/9" => json!({"id": "9", "lastName": "担当", "firstName": "一号"}),
                 "/crm/v4/associations/deals/calls/batch/read" => json!({"results": [
                     {"from": {"id": "12"}, "to": [{"toObjectId": "501"}]}
-                ], "errors": none(&["11"])}),
+                ], "errors": none(&["11", "17"])}),
                 "/crm/v4/associations/deals/contacts/batch/read" => {
-                    json!({"results": [], "errors": none(&["11", "12"])})
+                    json!({"results": [], "errors": none(&["11", "12", "17"])})
                 }
                 // 形が違う応答 = 読めない
                 "/crm/v3/objects/calls/batch/read" => json!("壊れた応答"),
@@ -524,9 +570,19 @@ mod tests {
     async fn 翌営業日の商談だけを並べ_数えられないものは分けて出す() {
         let t = text_with(deals()).await.unwrap();
         assert!(t.contains("12/16の商談 2件"), "{t}");
-        assert!(t.contains("架空A & B（担当: 担当一号） — アポ確定"), "{t}");
+        // 今日の商談が先に並ぶ。取引名は HubSpot へのリンクで、Slack の記号は置き換える
+        assert!(t.starts_with("📅 今日の商談(12/15 1件)"), "{t}");
         assert!(
-            t.contains("架空C（担当: 担当一号） — 通話の記録を読めませんでした"),
+            t.contains("/record/0-3/17/|今日の&lt;社｜名&gt;>（担当: 担当一号） — アポ確定"),
+            "{t}"
+        );
+        assert!(t.contains("→ 商談の前に前確を"), "{t}");
+        assert!(
+            t.contains("/record/0-3/11/|架空A &amp; B>（担当: 担当一号） — アポ確定"),
+            "{t}"
+        );
+        assert!(
+            t.contains("|架空C>（担当: 担当一号） — 通話の記録を読めませんでした"),
             "{t}"
         );
         assert!(t.contains("未入力のアポ確定 1件"), "{t}");
@@ -555,13 +611,14 @@ mod tests {
     async fn 送った結果を分ける() {
         let ok = spawn_fake(Arc::new(|_: &str, _: &str, b: &Value| {
             assert_eq!(b["channel"], "C1");
-            assert_eq!(b["text"], "A &amp; B");
+            // 文は作る側で置き換え済み。リンクを壊さないよう、そのまま送る
+            assert_eq!(b["text"], "<https://x|A &amp; B>");
             json!({"ok": true, "ts": "1.2"})
         }))
         .await
         .0;
         assert!(matches!(
-            post(&ok, "t", "C1", "A & B").await,
+            post(&ok, "t", "C1", "<https://x|A &amp; B>").await,
             SendOutcome::Done(_)
         ));
         let ng = spawn_fake(Arc::new(
