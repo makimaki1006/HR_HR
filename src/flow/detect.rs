@@ -360,6 +360,22 @@ fn in_scope(rule: &ResolvedRule, r: &FlowRecord, owners: &HashMap<String, OwnerI
     {
         return false;
     }
+    // ステージを通らずに先へ置かれた契約 (D239): 通っていれば初回 MTG は済んだとみなし、通っていなければ MTG の記録で見る。
+    // 記録を読めない間は、済んだ契約まで並ばないよう出さない
+    if (rule.rule.skipped.as_ref()).is_some_and(|s| {
+        s.stage_ids.contains(&r.stage)
+            && (s.passed.iter().any(|p| r.prop(p).is_some())
+                || r.prop(MTG_HELD).is_some()
+                || r.prop(MTG_READ).is_none())
+    }) {
+        return false;
+    }
+    // 公開中の求人がある取引には出さない (D241。読めなければ印が無いので出る)
+    if (rule.rule.live_listing.as_ref()).is_some_and(|l| l.hide)
+        && r.prop(LIVE_LISTING) == Some("yes")
+    {
+        return false;
+    }
     // 公開中の求人があり、これから公開する求人が残っていない取引には出さない (D133。読めなければ印が無いので出る)
     if rule
         .rule
@@ -586,9 +602,19 @@ fn time_conditions_hold(
             ended_stage_ids,
             not_stage_ids,
             gap_days,
+            new_types,
+            renewal_types,
         } => {
-            let is = is_renewal(r, pipeline, ended_stage_ids, not_stage_ids, *gap_days);
-            is.unwrap_or(false) == *renewal
+            // 種別が入っていれば種別で決め、どちらでもなければ前の契約からの日数で決める
+            let kind = r.prop(super::rules::CONTRACT_TYPE).unwrap_or_default();
+            let is = if new_types.iter().any(|t| t == kind) {
+                false
+            } else {
+                renewal_types.iter().any(|t| t == kind)
+                    || is_renewal(r, pipeline, ended_stage_ids, not_stage_ids, *gap_days)
+                        .unwrap_or(false)
+            };
+            is == *renewal
         }
         Condition::NoBookingDeal => r.prop(BOOKING_DEAL) == Some("no"),
         Condition::WinbackClear | Condition::NoCallClear { .. } => r.prop(WINBACK) == Some("show"),
@@ -723,6 +749,27 @@ pub const WINBACK_CHECKED_AT: &str = "flow_winback_checked_at";
 pub const WINBACK_NOTES: &str = "flow_winback_notes";
 /// [`super::rules::Rule::mtg_held`] の決まりで、始まりの日以降に MTG の記録がある取引に、周回が入れる最後の MTG の日 (YYYY-MM-DD)
 pub const MTG_HELD: &str = "flow_mtg_held";
+/// MTG の記録を読めた周回の印 (読めて記録が無いのと、読めないのを分ける)
+pub const MTG_READ: &str = "flow_mtg_read";
+/// 周回が入れる、最後の MTG の日 ([`DateSource::LastMtg`])
+pub const LAST_MTG: &str = "flow_last_mtg";
+/// ステージに入ったのが最後の記録よりこの日数より後なら、記録の無い MTG が後にあったとみなす (仮)
+const UNRECORDED_AFTER_DAYS: i64 = 14;
+
+/// 前の MTG の日 (D238)。契約の始まりより後の記録があればその日、無ければ今のステージに入った日 (MTG の後に
+/// ステージを進めるため)。記録よりずっと後にステージが進んでいれば、記録の残らない MTG があったとみなして
+/// ステージに入った日にする。どれも契約の始まりより前にはしない
+fn last_mtg_day(start: &str, r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
+    let day = |p: &str| (r.prop(p).and_then(parse_hubspot_time)).map(|t| t.date_naive());
+    let from = day(start);
+    let held = day(LAST_MTG).filter(|d| from.is_none_or(|f| *d >= f));
+    let moved = current_stage_entered(r).map(|t| t.date_naive());
+    let last = match (held, moved) {
+        (Some(h), Some(m)) if m <= h + Duration::days(UNRECORDED_AFTER_DAYS) => Some(h),
+        (h, m) => h.max(m),
+    };
+    last.max(from).map(midnight)
+}
 
 /// MTG の記録 (取引 → 最後の MTG の日) から、`mtg_held` の決まりの取引に [`MTG_HELD`] を入れる (D154)。
 /// 記録が無い・始まりの日より前の記録だけの取引には入れない
@@ -731,6 +778,13 @@ pub(crate) fn mark_mtg_held(
     records: &mut [FlowRecord],
     last: &HashMap<String, NaiveDate>,
 ) {
+    for r in records.iter_mut() {
+        r.props.insert(MTG_READ.into(), "yes".into());
+        match last.get(&r.id) {
+            Some(day) => r.props.insert(LAST_MTG.into(), day.to_string()),
+            None => r.props.remove(LAST_MTG),
+        };
+    }
     let Some(spec) = &rule.rule.mtg_held else {
         return;
     };
@@ -947,6 +1001,7 @@ pub fn read_date(src: &DateSource, r: &FlowRecord) -> Option<DateTime<FixedOffse
     match src {
         DateSource::Property { property } => r.prop(property).and_then(parse_hubspot_time),
         DateSource::CurrentStageEntered => current_stage_entered(r),
+        DateSource::LastMtg { start } => last_mtg_day(start, r),
         DateSource::NextAction {
             next,
             idle,
@@ -1378,7 +1433,15 @@ fn row_action(rule: &ResolvedRule, r: Option<&FlowRecord>) -> String {
         .filter(|_| r.is_some_and(|r| r.prop(LIVE_LISTING) == Some("yes")));
     let short = (rule.rule.short_contract.as_ref())
         .filter(|s| {
-            r.is_some_and(|r| s.is_short(day_of(r, &s.property), day_of(r, &s.other)) == Some(true))
+            r.is_some_and(|r| {
+                let from = day_of(r, &s.property);
+                let near = s.within_days.is_none_or(|n| {
+                    // 行の始まり。営業日でずらす決まりでは休みの分だけ前後する
+                    from.zip(start_with(rule, r, &BusinessCalendar::default()))
+                        .is_some_and(|(f, at)| at.date_naive() <= f + Duration::days(n.into()))
+                });
+                near && s.is_short(from, day_of(r, &s.other)) == Some(true)
+            })
         })
         .map(|s| s.action.as_str());
     // MTG の記録があるのにステージが前のまま (D154)

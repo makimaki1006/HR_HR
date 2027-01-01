@@ -65,7 +65,7 @@ fn properties_json(object: super::rules::ObjectKind, missing: &[String]) -> Valu
 type Shared = Arc<Mutex<Fake>>;
 
 /// 偽の HubSpot が返すパイプライン定義 (試験の見本と同じ、本物の表示名)
-fn real_like() -> Pipelines {
+pub(super) fn real_like() -> Pipelines {
     pipelines()
 }
 
@@ -1624,7 +1624,7 @@ async fn 同じ会社の取引は取引の多い会社では読まずに印を�
     assert!(read.iter().all(|b| !b.contains("\"1000\"")), "{read:?}");
 }
 
-/// D133: J20 は結び付いた求人の公開の状態を読み、公開中の求人があれば「ステージを進める」にする。
+/// D133: J20 は結び付いた求人の公開の状態を読み、公開中の求人があれば出さない (D241)。
 /// 求人を読めなければ今の形のまま出し、画面に知らせる
 #[tokio::test]
 async fn j20は公開中の求人を読み_読めなければ今の形で出す() {
@@ -1654,14 +1654,13 @@ async fn j20は公開中の求人を読み_読めなければ今の形で出す(
     let t0 = at(NOW);
     flow.run_cycle(&client, None, t0, "1234").await;
     let (a, _) = action(t0);
-    assert_eq!(a.len(), 1);
-    assert!(a[0].contains("掲載中のステージへ進める"), "{a:?}");
+    assert!(a.is_empty(), "{a:?}");
     // 求人を読めない: 前に読めた状態で出す (揺れない)
     st.lock().unwrap().fail_links = Some("deals/0-420".into());
     let t1 = t0 + chrono::Duration::minutes(15);
     flow.run_cycle(&client, None, t1, "1234").await;
     let (a, problems) = action(t1);
-    assert!(a[0].contains("掲載中のステージへ進める"), "{a:?}");
+    assert!(a.is_empty(), "{a:?}");
     assert!(
         problems
             .iter()
@@ -3655,7 +3654,7 @@ fn 範囲の外はsearchに入れられる条件だけの決まりで数える()
     for id in ["J03", "J06", "J07", "J08c", "J09b", "J11", "J18", "J25"] {
         assert!(!counted.contains(&id), "{id}: {counted:?}");
     }
-    for id in ["J10", "J15", "J17", "J19", "J21", "J22"] {
+    for id in ["J10", "J15", "J17", "J19", "J21"] {
         assert!(counted.contains(&id), "{id}: {counted:?}");
     }
 }
@@ -4008,4 +4007,36 @@ fn source_days_note_after_three_business_days() {
         super::worker::source_days_note(&SourceDays::default(), &cal, d("2030-03-08")),
         None
     );
+}
+
+/// D238: 周回は MTG の記録を定期 MTG に渡し、読めない回は前に読めた記録を使い続ける
+#[tokio::test]
+async fn 定期mtgは周回で渡されたmtgの記録から数え_読めない回も前の記録を使う() {
+    let deal = json!({"id": "92", "properties": {
+        "dealname": "架空取引92", "pipeline": "21596025", "dealstage": "121846961",
+        "contract_start_date": "2026-10-01", "consultant": "201",
+        "hs_v2_date_entered_current_stage": "2026-11-11T01:00:00Z"
+    }});
+    let (client, _st) = start_fake(Fake {
+        results: vec![("121846961".into(), deal)],
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J22").await;
+    let shown = |t| flow.response(t, |_| true).tasks.len();
+    let held = |d: &str| Some([("92".to_string(), d.parse().unwrap())].into());
+    // 一度も読めていなければ、ステージに入った 11/11 から 31 日
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    assert_eq!(shown(t0), 1);
+    // 11/20 に MTG をしていれば、12/21 まで出ない
+    let t1 = t0 + chrono::Duration::minutes(15);
+    flow.set_mtg_dates(held("2026-11-20"));
+    flow.run_cycle(&client, None, t1, "1234").await;
+    assert_eq!(shown(t1), 0);
+    // 読めない回も同じ
+    let t2 = t1 + chrono::Duration::minutes(15);
+    flow.set_mtg_dates(None);
+    flow.run_cycle(&client, None, t2, "1234").await;
+    assert_eq!(shown(t2), 0);
 }
