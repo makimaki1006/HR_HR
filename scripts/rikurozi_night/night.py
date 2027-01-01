@@ -116,9 +116,13 @@ class Night:
         say(f'step={step} warn (数は続ける)')
 
     def step(self, name, *args, warn_only=False):
-        """rikurozi_ops の 1 段。"""
+        """rikurozi_ops の 1 段。
+
+        取り込みは 1 行ごとに確定するので、平日は 16 万回ほどディスクの書き終わりを待つ。ここの DB は使い捨ての写しで、
+        機械が落ちたら丸ごと捨てて前の版からやり直すので、待たない (libeatmydata が fsync を素通しする)。"""
         t = time.monotonic()
-        ok = subprocess.run([self.ops, *args], env=self.base, stdin=subprocess.DEVNULL).returncode == 0
+        env = self.base | ({'LD_PRELOAD': 'libeatmydata.so'} if sys.platform == 'linux' else {})
+        ok = subprocess.run([self.ops, *args], env=env, stdin=subprocess.DEVNULL).returncode == 0
         if ok:
             self.mark(name)
             say(f'step={name} ok {time.monotonic() - t:.0f}s')

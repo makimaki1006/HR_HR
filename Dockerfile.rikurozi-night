@@ -3,6 +3,7 @@
 # 置き場とメモリが足りるかを 1 回だけ測る命令 (probe.py) も入っている。
 #
 # 道具: zstd = DB の圧縮、age = 置く前の暗号化、python3 = 手順、sqlite3 は Python に付いている物を使う。
+# eatmydata = ディスクに書き終わるのを 1 行ごとに待たせない (night.py の step の説明を参照)。
 
 FROM debian:bookworm-slim
 
@@ -15,6 +16,7 @@ RUN echo "ca-certificates refresh: ${CA_REFRESH}" && apt-get update && apt-get i
     python3 \
     zstd \
     age \
+    eatmydata \
     && rm -rf /var/lib/apt/lists/* \
     && v="$(dpkg-query -W -f='${Version}' ca-certificates)" && echo "ca-certificates ${v}" \
     && dpkg --compare-versions "${v}" ge "20250419~deb12u2"
