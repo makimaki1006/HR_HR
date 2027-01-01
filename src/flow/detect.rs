@@ -446,6 +446,10 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
             teams,
             unless_teams,
         } => owner_in(r, property, teams, owners) && !owner_in(r, property, unless_teams, owners),
+        Condition::FilledIn {
+            stage_ids,
+            properties,
+        } => !stage_ids.contains(&r.stage) || properties.iter().any(|p| r.prop(p).is_some()),
         Condition::AnyOf { conditions } => conditions.iter().any(|c| scope_holds(c, r, owners)),
         Condition::NoneOf { conditions } => !conditions.iter().any(|c| scope_holds(c, r, owners)),
         // 時刻による条件は始まりが決まってから見る
@@ -1836,6 +1840,14 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             count: None,
         };
         let mut t = make_task(rule, base, Some(r), ctx);
+        // 「済み」でしか消えない行の古い分: 種類の名前だけを分ける (画面が 1 行にたたむ。D252)。
+        // 期限は残す: 同じ取引の新しい分がこの行に入ることがあり、外すと期限切れの件数と朝の知らせから落ちる
+        if rule
+            .old_row_before(today, ctx.default_lookback_days)
+            .is_some_and(|b| start_day < b)
+        {
+            t.junction_label = format!("{}{}", t.junction_label, super::rules::OLD_LABEL);
+        }
         // 済みにした後で日を決め直した行: 元の期限 (アポの日から数える) のままだと、出たとたんに期限切れになる
         if let Some(due) = done_day.filter(|_| again).map(|d| ctx.cal.sub(d, 1)) {
             if t.due_on < due.to_string() {

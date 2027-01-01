@@ -32,7 +32,7 @@ fn pipe(id: &str, label: &str, stages: &[(&str, &str)]) -> PipelineDef {
 }
 
 /// パイプライン定義の見本。表示名は本物の HubSpot と同じ (2026-12-30 に確かめた)。
-/// 公開の src に無い ID (エージェントの未済・計上済み・MF計上済み) は作った値
+/// 公開の src に無い ID (計上済み・MF計上済み) は作った値
 pub(super) fn pipelines() -> Pipelines {
     Pipelines {
         deals: vec![
@@ -88,7 +88,8 @@ pub(super) fn pipelines() -> Pipelines {
                 &[
                     ("1016664325", "旧ステージ　TEL_未済"),
                     ("1025335864", "旧ステージ　TEL_未済(30名未満)"),
-                    ("900003", "未済"),
+                    ("4766234337", "未済"),
+                    ("4766234338", "未済＿エリア外"),
                     ("4766327532", "開拓ヨミ"),
                     ("4766327533", "アポ確定"),
                     ("4766327534", "開拓合意"),
@@ -282,7 +283,7 @@ fn rec(id: &str, pipeline: &str, stage: &str, props: &[(&str, &str)]) -> FlowRec
     }
 }
 
-struct Run {
+pub(super) struct Run {
     /// 動かし始める日 (既定の試験では None)
     go_live: Option<NaiveDate>,
     cfg: FlowConfig,
@@ -294,7 +295,7 @@ struct Run {
 
 impl Run {
     /// 止めてある決まり (J04) も含めて全部の決まりを試す
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut cfg = config();
         for r in &mut cfg.rules {
             r.enabled = true;
@@ -315,7 +316,7 @@ impl Run {
             .find(|r| r.rule.id == id)
             .unwrap_or_else(|| panic!("{id}"))
     }
-    fn at(&self, id: &str, now: &str, records: &[FlowRecord]) -> RuleOutput {
+    pub(super) fn at(&self, id: &str, now: &str, records: &[FlowRecord]) -> RuleOutput {
         self.with_ctx(now, |ctx| detect(self.rule(id), records, ctx))
     }
     /// 配る前の預かり (J03) を J04 の行に当てる
@@ -399,7 +400,10 @@ fn 既定の表の済みと範囲() {
         .filter(|r| r.old_rows)
         .map(|r| r.id.as_str())
         .collect();
-    assert_eq!(old, ["J07b", "J08", "J09", "J09c", "J16", "J21"]);
+    assert_eq!(
+        old,
+        ["J07b", "J08", "J09", "J09c", "J16", "J20d", "J20e", "J20f", "J21"]
+    );
     // 保存した表が古いままなら、管理者に知らせる
     assert!(cfg.rules_without_redo().is_empty());
     let mut old = cfg.clone();
@@ -4516,7 +4520,7 @@ fn 架電と商談の行のステージと見る範囲() {
         ("J04j", &["1095387443"]),
         ("J04i", &["presentationscheduled", "closedwon", "1387263026", "1430705153", "1404735259",
                    "155012220", "4766327520", "4766223073", "4766223074", "4766223075", "4766327530",
-                   "4766327531", "4766373577", "973220404", "4766373578"]),
+                   "4766327531", "4766373577", "973220404", "4766373578", "4766234337", "4766234338"]),
         ("J08e", &["4766327532", "4766327534", "4766373573", "4766327521", "4766373576"]),
         ("J08f", &["1016664325", "1025335864", "1025314205", "1025346954", "1031941507", "1025314206",
                    "1016858793", "1031941510", "1031941511", "1053920383", "998359423", "998359424",
@@ -4572,6 +4576,64 @@ fn 止めている先は空と_一覧に出ないステージの過ぎた日付�
     assert_eq!(t.key, "J04i:owner:all:month:2026-12");
     assert_eq!(t.assignee_email.as_deref(), Some("head@example.com"));
     assert_eq!(t.due_on, "2026-12-08");
+}
+
+/// D264: リクロジエージェントの「未済」は、もう電話したものだけを見直しに入れる。「未済＿エリア外」は全部。
+/// 検索のまとまりは重ならない (件数はまとまりごとの合計を足すため)
+#[test]
+fn エージェントの電話済みの未済とエリア外は見直しに入る() {
+    let run = Run::new();
+    let deal = |id: &str, stage: &str, next: &str, fs: &str, bpo: &str| {
+        staged(
+            id,
+            "681393283",
+            stage,
+            "2026-01-10T01:00:00Z",
+            &[
+                ("risuto_saikadennbi", next),
+                ("risuto_kadennbi", fs),
+                ("bpo_20", bpo),
+            ],
+        )
+    };
+    let (new, out_of_area) = ("4766234337", "4766234338");
+    let count = |r: FlowRecord| {
+        run.at("J04i", "2026-12-16T10:00:00+09:00", &[r])
+            .tasks
+            .len()
+    };
+    for (next, fs, bpo, want) in [
+        ("", "", "", 0), // まだ電話していない分は J04
+        ("", "2026-06-01", "", 1),
+        ("", "", "2026-06-01", 1),
+        ("2026-12-01", "2026-06-01", "2026-06-01", 1),
+        ("2027-01-20", "2026-06-01", "", 0), // 先の日付がある
+    ] {
+        assert_eq!(
+            count(deal("1", new, next, fs, bpo)),
+            want,
+            "{next} {fs} {bpo}"
+        );
+    }
+    assert_eq!(count(deal("1", out_of_area, "", "", "")), 1);
+    assert_eq!(count(deal("1", out_of_area, "2027-01-20", "", "")), 0);
+
+    let today = "2026-12-16".parse().unwrap();
+    let plan =
+        super::read::plan(run.rule("J04i"), &pipelines(), today, &run.cal, 90, false).unwrap();
+    let groups: Vec<_> = plan.searches.iter().flat_map(|s| &s.groups).collect();
+    // ほかのステージ・架電日あり・架電日が空で最終架電日あり の 3 つ × 空・過ぎた の 2 つ
+    assert_eq!(groups.len(), 6);
+    let has = |g: &super::read::GroupSpec, p: &str, op: &str| {
+        (g.extra.iter()).any(|f| f["propertyName"] == p && f["operator"] == op)
+    };
+    for g in &groups {
+        // 窓を入れても 1 まとまり 6 個まで
+        assert!(g.extra.len() <= 5);
+        if has(g, "bpo_20", "HAS_PROPERTY") {
+            assert!(has(g, "risuto_kadennbi", "NOT_HAS_PROPERTY"));
+        }
+    }
 }
 
 /// D236・D263: 見る範囲を過ぎた分は、1 件ずつの行と二重にも抜けにもならず、担当ごとに 1 行。
@@ -5040,7 +5102,8 @@ fn 契約種別が継続契約なら前の契約が無くても続きの契約�
     }
 }
 
-/// D252: まとめ・掲載の知らせ・宿題の行は、90 日を過ぎても残る
+/// D252: まとめ・掲載の知らせ・宿題の行は、日数で消さない。14 日を過ぎたら名前だけを分け (画面が 1 行にたたむ)、期限は残す。
+/// 「済み」は 1 件ずつ押せ、番号は変わらない
 #[test]
 fn mtgと掲載の後の行は90日を過ぎても残る() {
     let run = Run::new();
@@ -5051,8 +5114,50 @@ fn mtgと掲載の後の行は90日を過ぎても残る() {
     ] {
         let props = [(prop, "2026-12-14"), ("consultant", "201")];
         let r = rec("90", NOU, "52016155", &props);
-        let out = run.at(id, "2027-06-14T10:00:00+09:00", &[r]);
-        assert_eq!(out.tasks.len(), 1, "{id}");
+        let at = |day: &str| {
+            let out = run.at(
+                id,
+                &format!("{day}T10:00:00+09:00"),
+                std::slice::from_ref(&r),
+            );
+            assert_eq!((out.tasks.len(), out.out_of_range), (1, 0), "{id} {day}");
+            out.tasks[0].clone()
+        };
+        let fresh = at("2026-12-28");
+        assert!(!fresh.due_on.is_empty() && !fresh.junction_label.contains("前から"));
+        // 2027-06-14 は 90 日の既定の範囲も過ぎている
+        for day in ["2026-12-29", "2027-06-14", "2028-06-14"] {
+            let old = at(day);
+            let label = format!("{}（前から残っている分）", fresh.junction_label);
+            assert_eq!(old.junction_label, label, "{id}");
+            assert_eq!(old.due_on, fresh.due_on, "{id}");
+            assert!(old.overdue_days > 0, "{id}");
+            assert!(old.can_mark_done && old.key == fresh.key, "{id}");
+        }
+    }
+}
+
+/// D252: 古いまとめの行が残る取引に、新しい掲載・宿題が来たら、その行にまとめ、期限切れのまま残す
+#[test]
+fn 古いまとめの行に新しい掲載と宿題が入っても期限が残る() {
+    let run = Run::new();
+    let now = "2027-01-26T10:00:00+09:00";
+    let row = |id: &str, prop: &str, day: &str| {
+        let r = rec("90", NOU, "52016155", &[(prop, day), ("consultant", "201")]);
+        run.at(id, now, &[r]).tasks.remove(0)
+    };
+    let old = row("J20d", "mtg_done_on", "2027-01-08");
+    assert!(old.junction_label.contains("前から残っている分"));
+    for new in [
+        row("J20e", "new_live_on", "2027-01-26"),
+        row("J20f", "homework_remind_on", "2027-01-26"),
+    ] {
+        assert!(!new.due_on.is_empty() && !new.junction_label.contains("前から"));
+        let mut tasks = vec![old.clone(), new];
+        super::worker::apply_fold_into(&run.rules, None, &mut tasks);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].due_on, "2027-01-08");
+        assert!(tasks[0].overdue_days > 0 && tasks[0].title != old.title);
     }
 }
 
