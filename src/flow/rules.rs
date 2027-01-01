@@ -273,6 +273,9 @@ pub enum Condition {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before_start_days: Option<u32>,
     },
+    /// 始まりの日が、今のステージに入った日の `days` 日後以降 (どちらかが空なら成り立たない)。
+    /// 例: 失注の 90 日目以降に電話した取引だけ。それより前の電話は、90 日目に J11 に出る (D265)
+    DaysAfterStage { days: u32 },
     /// 同じ会社に、始まりの元の日 (解約) より後に作られた取引が無い。読み取り側が調べて渡す
     NoNewerCompanyDeal,
     /// 2 つの日付の項目が同じ日でない (どちらかが空なら成り立つ)。例: 確かめた商談の日 = 今の商談日 なら消える。
@@ -394,7 +397,8 @@ impl Condition {
             | Condition::DaysPassedSince { property, .. }
             | Condition::WaitUnlessStage { property, .. }
             | Condition::OwnerInTeam { property, .. } => Some(property),
-            Condition::NoNewerCompanyDeal
+            Condition::DaysAfterStage { .. }
+            | Condition::NoNewerCompanyDeal
             | Condition::ContractNotCancelled { .. }
             | Condition::NoNextContract { .. }
             | Condition::Renewal { .. }
@@ -875,6 +879,9 @@ pub struct Rule {
     /// 「前から残っているもの」の行を、同じ取引に出ている別の決まりの行にまとめる (D249)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fold_carried_into: Option<FoldCarriedSpec>,
+    /// 担当ごとの件数を、同じ担当の別の決まりの件数の行に足す (D265)。相手の行が無ければ、この決まりの行のまま出す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_count_to: Option<FoldSpec>,
     /// 判定には使わず、行に出すためだけに読む HubSpot の項目。HubSpot に無くても決まりは止めない
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub show_properties: Vec<String>,
@@ -1425,6 +1432,19 @@ impl FlowConfig {
                 if !ok || r.aggregate.is_some() || x.note.trim().is_empty() {
                     e.push(format!(
                         "{}: mention_in「{}」は、担当ごとに 1 行 (owner_rows) のほかの決まりの ID にし、添える文も書いてください",
+                        r.id, x.rule
+                    ));
+                }
+            }
+            if let Some(x) = &r.add_count_to {
+                let per_owner = |a: Option<Aggregate>| {
+                    matches!(a, Some(Aggregate::Owner | Aggregate::OwnerRows))
+                };
+                let ok = (self.rules.iter())
+                    .any(|o| o.id == x.rule && o.id != r.id && per_owner(o.aggregate));
+                if !ok || !per_owner(r.aggregate) || !x.or.is_empty() || x.note.trim().is_empty() {
+                    e.push(format!(
+                        "{}: add_count_to「{}」は、担当ごとの件数どうしで、ほかの決まりの ID を 1 つと、添える文を書いてください",
                         r.id, x.rule
                     ));
                 }

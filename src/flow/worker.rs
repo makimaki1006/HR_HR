@@ -408,6 +408,7 @@ impl Inner {
             &mut parts,
             lists,
         );
+        super::volume::add_counts(rules, tasks, cfg.go_live_date, &mut parts);
         for rule in rules.iter().filter(|r| r.rule.spread.is_some()) {
             let mut people = super::volume::people(rule, &cfg.roles, owners);
             let mut why = "一次対応の担当がまだ選ばれていない";

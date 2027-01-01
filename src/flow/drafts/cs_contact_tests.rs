@@ -365,6 +365,7 @@ fn 当日のまとめは議事が無くても空欄の型で出す() {
         for want in [
             "12月17日 はお打ち合わせ",
             "■ 貴社にお願いしたいこと\n・（　　　）（期限：　月　日）",
+            "■ 直す求人\n・（求人名：　　　）（直す所：　　　）",
             "■ 掲載の予定日\n・　月　日",
         ] {
             assert!(body.contains(want), "{want} が無い: {body}");
@@ -383,5 +384,6 @@ fn 当日のまとめは議事が無くても空欄の型で出す() {
         "{body}"
     );
     assert!(body.contains("（期限：来週）"), "{body}");
+    assert!(body.contains("■ 直す求人"), "{body}");
     assert!(body.contains("■ 掲載の予定日"), "{body}");
 }

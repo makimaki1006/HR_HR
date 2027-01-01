@@ -22,6 +22,8 @@ use crate::db::turso_http::ToSqlTurso;
 
 /// まとめた行 (1 回の作業) の key の末尾
 const BATCH: &str = ":batch";
+/// ほかの決まりの件数を足した行の key の末尾 ([`add_counts`])
+const JOINED: &str = ":joined";
 /// 担当の付け直しを 1 行にまとめる役割 (D248)
 const REASSIGN_ROLE: &str = "事業部長";
 /// 付け直しの行の番号 (架電の工程に出す)
@@ -432,6 +434,63 @@ pub(crate) fn batch(
         ..first
     });
     parts.insert(key, inside);
+}
+
+/// 担当ごとの件数を、同じ担当の別の件数の行に足す ([`super::rules::Rule::add_count_to`])。開くと、決まりごとに分けて並ぶ。
+/// 相手の行が無い人 (まだ数えていない・1 件も無い)・「前から残っているもの」かが違う行・担当の付け直しの行は足さない
+pub(crate) fn add_counts(
+    rules: &[ResolvedRule],
+    tasks: &mut Vec<FlowTask>,
+    go_live: Option<NaiveDate>,
+    parts: &mut Parts,
+) {
+    for rule in rules {
+        let Some(spec) = &rule.rule.add_count_to else {
+            continue;
+        };
+        let plain = |t: &FlowTask, id: &str| {
+            t.junction == id
+                && t.count.is_some()
+                && t.assignee_email.is_some()
+                && t.assignee_source != AssigneeSource::Instead
+        };
+        let (own, rest): (Vec<FlowTask>, Vec<FlowTask>) =
+            (std::mem::take(tasks).into_iter()).partition(|t| plain(t, &rule.rule.id));
+        *tasks = rest;
+        for t in own {
+            let Some(into) = tasks.iter_mut().find(|p| {
+                plain(p, &spec.rule)
+                    && !p.key.ends_with(JOINED)
+                    && p.assignee_email == t.assignee_email
+                    && is_carried(p, go_live) == is_carried(&t, go_live)
+            }) else {
+                tasks.push(t);
+                continue;
+            };
+            let named = |t: &FlowTask| FlowMemberPart {
+                title: t.junction_label.clone(),
+                ..part(t, None)
+            };
+            let inside = vec![named(into), named(&t)];
+            let n = t.count.unwrap_or(0);
+            into.key = format!("{}{JOINED}", into.key);
+            into.count = Some(into.count.unwrap_or(0) + n);
+            into.carried_count = match (into.carried_count, t.carried_count) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+            };
+            into.action = format!("{}（うち {n} 件は、{}）", into.action, spec.note);
+            // 始まりと期限は早い方
+            if t.started_at < into.started_at {
+                into.started_at = t.started_at;
+            }
+            if t.due_on < into.due_on {
+                into.due_on = t.due_on;
+                into.overdue_days = t.overdue_days;
+            }
+            parts.insert(into.key.clone(), inside);
+        }
+    }
 }
 
 fn deals_list(url: &str) -> String {

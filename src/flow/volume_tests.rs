@@ -423,6 +423,94 @@ fn batch(run: &Run, tasks: &mut Vec<FlowTask>, now: &str) -> (Parts, Lists) {
     (parts, lists)
 }
 
+/// D265: 失注の後に電話した取引の件数は、同じ担当の「次にかける日を入れる」の行に足し、開くと分かれて並ぶ
+#[test]
+fn 失注の後に電話した取引は次にかける日を入れるの行に足す() {
+    let mut run = Run::new();
+    run.go_live = Some(d("2027-01-04"));
+    let now = "2027-01-12T10:00:00+09:00";
+    let empty = |owner: &str, entered: &str, n: u32| {
+        let owner = [("hubspot_owner_id", owner)];
+        let mut r = staged(
+            &format!("9{n}"),
+            "default",
+            "qualifiedtobuy",
+            entered,
+            &owner,
+        );
+        r.weight = Some(n);
+        r
+    };
+    let called = |id: &str, owner: &str, day: &str| {
+        let props = [("hubspot_owner_id", owner), ("risuto_kadennbi", day)];
+        let r = staged(id, "62583420", "155012224", "2026-09-10T01:00:00Z", &props);
+        winback(r, "show")
+    };
+    let mut tasks = run
+        .at(
+            "J04e",
+            now,
+            &[
+                empty("101", "2027-01-08T01:00:00Z", 20),
+                empty("101", "2026-12-07T01:00:00Z", 300),
+                empty("102", "2026-12-07T01:00:00Z", 7),
+            ],
+        )
+        .tasks;
+    tasks.extend(
+        run.at(
+            "J04k",
+            now,
+            &[
+                called("11", "101", "2027-01-07"),
+                called("12", "101", "2027-01-08"),
+                called("13", "101", "2026-12-14"),
+                called("14", "102", "2027-01-08"),
+            ],
+        )
+        .tasks,
+    );
+    let mut parts = Parts::new();
+    volume::add_counts(&run.rules, &mut tasks, run.go_live, &mut parts);
+    let mut rows: Vec<(&str, u32, &str)> = (tasks.iter())
+        .map(|t| (t.key.as_str(), t.count.unwrap(), t.due_on.as_str()))
+        .collect();
+    rows.sort();
+    // 1/11 は祝日。足した行の期限は早い方 (1/7 に電話した分の 1/8)。前からの分は前からの分にだけ足す
+    assert_eq!(
+        rows,
+        [
+            ("J04e:owner:101:before:joined", 301, "2026-12-08"),
+            ("J04e:owner:101:joined", 22, "2027-01-08"),
+            ("J04e:owner:102:before", 7, "2026-12-08"),
+            ("J04k:owner:102", 1, "2027-01-12"),
+        ]
+    );
+    let t = (tasks.iter())
+        .find(|t| t.key.ends_with("101:joined"))
+        .unwrap();
+    assert_eq!(t.junction, "J04e");
+    assert_eq!(t.carried_count, Some(301));
+    assert!(
+        t.action.contains("うち 2 件は、失注の後に電話した取引"),
+        "{}",
+        t.action
+    );
+    let inside: Vec<(&str, u32)> = (parts[&t.key].iter())
+        .map(|p| (p.key.as_str(), p.count))
+        .collect();
+    assert_eq!(inside, [("J04e:owner:101", 20), ("J04k:owner:101", 2)]);
+    assert!(parts[&t.key][1].title.contains("失注の後"));
+
+    // 相手は担当ごとの件数の決まりだけ
+    for to in ["J07", "J04k", "J99"] {
+        let mut c = FlowConfig::default_rules();
+        let r = c.rules.iter_mut().find(|r| r.id == "J04k").unwrap();
+        r.add_count_to.as_mut().unwrap().rule = to.into();
+        assert!(c.validate().is_err(), "{to}");
+    }
+}
+
 /// D248: 配り直しと担当の付け直しは、それぞれ 1 回の作業として 1 行
 #[test]
 fn リストの配り直しと担当の付け直しは1行ずつにまとめ_中は開いて見る() {
