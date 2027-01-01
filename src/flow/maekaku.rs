@@ -124,7 +124,7 @@ impl Status {
         match self {
             Status::NotDone => "未実施",
             Status::Unverified => "確かめられない",
-            Status::Unjudged => "要確認（判定できず）",
+            Status::Unjudged => "要確認",
             Status::Done => "済み",
         }
     }
@@ -307,9 +307,53 @@ pub struct Verdict {
     /// 根拠の発言 (資料にそのままあるもの)
     pub quote: String,
     /// 言い切れない理由 (`Reached::Unsure` のとき。人に見せる文)
-    pub doubt: Option<&'static str>,
-    /// 中止や変更の言葉がある (モデルが「変わっていない」と答えていても)
-    pub cancel_words: bool,
+    pub doubt: Option<Doubt>,
+    /// 日時か変更の話があり、今の商談の日時と合っているとは確かめられていない
+    /// (モデルが前確でない・変わっていないと答えていても)
+    pub other_plan: bool,
+}
+
+/// 本人に伝わったと言い切れない理由
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doubt {
+    /// 人に見せる文
+    Note(&'static str),
+    /// 電話で話した商談の日が違う
+    OtherDay(NaiveDate, Meeting),
+    /// 電話で話した商談の時刻 (0 時からの分) が違う
+    OtherTime(i64, i64),
+    /// 商談の日の話が見つからない
+    NoDay(Meeting),
+}
+
+impl Doubt {
+    /// 人に見せる 1 行。何を確かめればよいかまで書く
+    fn reason(self, called: Option<DateTime<FixedOffset>>, summary: &str) -> String {
+        let md = |d: NaiveDate| format!("{}/{}", d.month(), d.day());
+        let on = called.map_or_else(|| "?".into(), |t| md(t.date_naive()));
+        let fix = "どちらが正しいか確かめ、HubSpot が古ければ直してください";
+        match self {
+            Doubt::Note(why) => format!(
+                "{} 前確架電したが、本人に伝わったか言い切れません「{summary}」（{why}）→ 記録を確かめてください",
+                day_of(called)
+            ),
+            Doubt::OtherDay(said, m) => format!(
+                "{on} の電話では、商談の日を {} と話しています。HubSpot は {} です「{summary}」→ {fix}",
+                md(said),
+                md(m.day)
+            ),
+            Doubt::OtherTime(said, now) => format!(
+                "{on} の電話では、商談の時刻を {} と話しています。HubSpot は {} です「{summary}」→ {fix}",
+                clock(said),
+                clock(now)
+            ),
+            Doubt::NoDay(m) => format!(
+                "{on} に本人と話していますが、商談の日の話が見つかりません（HubSpot は {}{}）「{summary}」→ 記録を確かめてください",
+                md(m.day),
+                m.minutes.map(|t| format!(" {}", clock(t))).unwrap_or_default()
+            ),
+        }
+    }
 }
 
 /// 今の商談の日時 (取引の項目から)
@@ -412,11 +456,15 @@ fn numbered(content: &str) -> String {
         .join("\n")
 }
 
+fn clock(minutes: i64) -> String {
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
 /// 「2026-12-16(水) 14:00」
 fn day_and_time(day: NaiveDate, minutes: Option<i64>) -> String {
     let week = ["月", "火", "水", "木", "金", "土", "日"];
     let w = week[day.weekday().num_days_from_monday() as usize];
-    let time = minutes.map_or_else(String::new, |m| format!(" {:02}:{:02}", m / 60, m % 60));
+    let time = minutes.map_or_else(String::new, |m| format!(" {}", clock(m)));
     format!("{}({w}){time}", day.format("%Y-%m-%d"))
 }
 
@@ -478,7 +526,13 @@ fn voicemail(content: &str) -> bool {
 
 /// 中止・変更・欠席の言葉
 fn cancel_words(text: &str) -> bool {
-    re!("キャンセル|中止|延期|リスケ|取りやめ|取り止め|お断り|見送|日(程|時|にち)(を|の)?(変|改)|(参加|出席|対応)(が|は)?(でき(ない|ませ|なく)|難し)|(別|他|ほか)の日")
+    re!("キャンセル|中止|延期|リスケ|取りやめ|取り止め|お断り|見送|日(程|時|にち)(を|の)?(変|改)|(参加|出席|対応)(が|は)?(でき(ない|ませ|なく)|難し)|(別|他|ほか)の日|別日|時間(を|の|も)?(変|ずら)|(時|半|分|日|曜)(に|へ)(して|変え|変更|ずら)|ずらし|ずらせ|都合が(悪|つか)|行け(な|ませ)")
+        .is_match(text)
+}
+
+/// 日時の話があるか (かけ直しの日時も含む。商談の日時かどうかは言葉だけでは分からない)
+fn when_words(text: &str) -> bool {
+    re!("明後日|あさって|明日|あした|本日|今日|来週|翌週|次週|週明け|今週|[月火水木金土日]曜|[0-9０-９〇一二三四五六七八九十]+ *(時|日|月)")
         .is_match(text)
 }
 
@@ -539,14 +593,25 @@ fn says_day(sentence: &str, called: NaiveDate, day: NaiveDate) -> bool {
     })
 }
 
-/// 話に出た時刻が、今の商談の時刻と食い違うか (時刻が無ければ食い違いではない。「2時」は 14 時と同じとみなす)
-fn says_other_time(sentence: &str, minutes: i64) -> bool {
-    let hours: Vec<u32> = re!("([0-9０-９〇一二三四五六七八九十]+) *時(間)?")
+/// 話に出た時刻 (0 時からの分)。「2時間」は数えない
+fn spoken_times(sentence: &str) -> Vec<i64> {
+    re!("([0-9０-９〇一二三四五六七八九十]+) *時(間|半)?")
         .captures_iter(sentence)
-        .filter(|c| c.get(2).is_none())
-        .filter_map(|c| number(&c[1]))
-        .collect();
-    !hours.is_empty() && !hours.iter().any(|h| i64::from(h % 12) == minutes / 60 % 12)
+        .filter_map(|c| {
+            let after = c.get(2).map(|m| m.as_str());
+            let hour = number(&c[1]).filter(|h| *h < 24 && after != Some("間"))?;
+            Some(i64::from(hour) * 60 + if after == Some("半") { 30 } else { 0 })
+        })
+        .collect()
+}
+
+/// 「2:00」は 2 時か 14 時か。ふつうの商談の時間帯 (7〜20 時) と、今の商談の時刻に近い方を採る
+fn nearest_half_day(said: i64, now: i64) -> i64 {
+    let half = 12 * 60;
+    [said % half, said % half + half]
+        .into_iter()
+        .min_by_key(|t| (!(7 * 60..=20 * 60).contains(t), (t - now).abs()))
+        .unwrap_or(said)
 }
 
 /// かけ直し・折り返しの話か (商談の日時ではない)
@@ -562,23 +627,23 @@ fn why_not_told(
     (person, told): (usize, usize),
     called: Option<DateTime<FixedOffset>>,
     meeting: Meeting,
-) -> Option<&'static str> {
-    const NO_DAY: &str = "電話で話した商談の日が、商談予定日と同じか確かめられません";
-    const NO_TIME: &str = "電話で話した時刻が、取引の商談の時刻と違うようです";
+) -> Option<Doubt> {
     if voicemail(&lines.concat()) {
-        return Some("留守番電話の言葉があります");
+        return Some(Doubt::Note("留守番電話の言葉があります"));
     }
     let customer = |l: &&str| {
         l.strip_prefix("先方:")
             .is_some_and(|t| !t.trim().is_empty())
     };
     if !lines[told - 1..].iter().any(customer) {
-        return Some("日時を話した後に、先方の返事がありません");
+        return Some(Doubt::Note("日時を話した後に、先方の返事がありません"));
     }
     let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim();
     let said = NaiveDate::parse_from_str(text("told_date"), "%Y-%m-%d").ok();
-    let (Some(called), true) = (called, said == Some(meeting.day)) else {
-        return Some(NO_DAY);
+    let called = match (called, said) {
+        (Some(c), Some(d)) if d == meeting.day => c,
+        (_, Some(d)) if d != meeting.day => return Some(Doubt::OtherDay(d, meeting)),
+        _ => return Some(Doubt::NoDay(meeting)),
     };
     // 本人が出た後に、商談の日を言っている文
     let said: Vec<(usize, &str)> = lines
@@ -592,19 +657,27 @@ fn why_not_told(
         .filter(|(_, s)| !callback(s) && says_day(s, called.date_naive(), meeting.day))
         .collect();
     let Some((last, _)) = said.last() else {
-        return Some(NO_DAY);
+        return Some(Doubt::NoDay(meeting));
     };
     if let Some(m) = meeting.minutes {
         // モデルが答えた時刻 (「2:00」と「14:00」は同じとみなす) と、日と一緒に言った時刻の両方
-        let model = NaiveTime::parse_from_str(text("told_time"), "%H:%M").ok();
-        let other = |t: NaiveTime| (i64::from(t.hour() * 60 + t.minute()) - m) % (12 * 60) != 0;
-        let spoken: String = said.iter().map(|(_, s)| *s).collect();
-        if model.is_some_and(other) || says_other_time(&spoken, m) {
-            return Some(NO_TIME);
+        let model = NaiveTime::parse_from_str(text("told_time"), "%H:%M")
+            .ok()
+            .map(|t| i64::from(t.hour() * 60 + t.minute()))
+            .filter(|t| (t - m) % (12 * 60) != 0);
+        let spoken = spoken_times(&said.iter().map(|(_, s)| *s).collect::<String>());
+        // 文の方は「時」までを比べる
+        let same = spoken.iter().any(|t| t / 60 % 12 == m / 60 % 12);
+        let other = model.or_else(|| spoken.last().copied().filter(|_| !same));
+        if let Some(t) = other {
+            return Some(Doubt::OtherTime(nearest_half_day(t, m), m));
         }
     }
-    if cancel_words(&lines[last + 1..].concat()) {
-        return Some("日時を話した後に、中止や変更の言葉があります");
+    // 最後に日を言った行から後ろ
+    if cancel_words(&lines[*last..].concat()) {
+        return Some(Doubt::Note(
+            "日時の話と一緒か後に、中止や変更の言葉があります",
+        ));
     }
     None
 }
@@ -669,7 +742,8 @@ pub fn parse_verdict(
         ),
         quote: quote.map_or_else(String::new, |n| clip(lines[n - 1], MAX_QUOTE_CHARS)),
         doubt,
-        cancel_words: cancel_words(content),
+        // 伝わったと確かめた電話なら、日時は今の商談と合っている
+        other_plan: reached != Reached::Yes && (when_words(content) || cancel_words(content)),
     })
 }
 
@@ -692,7 +766,7 @@ async fn read_call(
     }
     let unsure = |why| Verdict {
         reached: Reached::Unsure,
-        doubt: Some(why),
+        doubt: Some(Doubt::Note(why)),
         ..first.clone()
     };
     if cut {
@@ -928,15 +1002,15 @@ pub fn decide(
     }
     // 新しい順に見る。後の電話を読めていなければ、前の電話だけで決めない
     let mut unread = false;
-    let mut canceled = false;
+    let mut other_plan = false;
     for j in judged {
         let Some(v) = &j.verdict else {
             unread = true;
             continue;
         };
-        // 中止・変更の話は、前確の電話でなくても見る
+        // 中止・変更や別の日時の話は、前確の電話でなくても見る
         if !v.is_maekaku && !v.moved {
-            canceled |= v.cancel_words;
+            other_plan |= v.other_plan;
             continue;
         }
         let when = day_of(j.at);
@@ -954,9 +1028,9 @@ pub fn decide(
             );
         }
         match v.reached {
-            Reached::Yes if unread || canceled || untimed > 0 => {
-                let why = if canceled {
-                    "その後の電話に、中止や変更の言葉があります"
+            Reached::Yes if unread || other_plan || untimed > 0 => {
+                let why = if other_plan {
+                    "その後の電話に、日時か変更の話があります"
                 } else {
                     "その後の電話は読めていません"
                 };
@@ -972,14 +1046,10 @@ pub fn decide(
                 return done(Status::Done, format!("{when} 前確済み「{}」", v.summary));
             }
             Reached::Unsure => {
-                return done(
-                    Status::Unjudged,
-                    format!(
-                        "{when} 前確架電したが、本人に伝わったか言い切れません「{}」{}→ 記録を確かめてください",
-                        v.summary,
-                        v.doubt.map(|d| format!("（{d}）")).unwrap_or_default()
-                    ),
-                );
+                let doubt = v
+                    .doubt
+                    .unwrap_or(Doubt::Note("本人が出た行か、日時を話した行が分かりません"));
+                return done(Status::Unjudged, doubt.reason(j.at, &v.summary));
             }
             // その後の電話を判定できていないなら、そちらで伝わったかもしれない
             Reached::No if unread => break,
@@ -1054,7 +1124,7 @@ fn day_text(title: &str, lines: &[(Status, String)], ai: bool, red: &str) -> Str
             (&[Unverified], "🟡 要フォロー(本人未達 or 前確と確認できず)"),
             (
                 &[Unjudged],
-                "❔ 要確認(AI が判定できませんでした。済んでいれば、かけ直しは要りません)",
+                "❔ 要確認(記録を見て確かめてください。済んでいれば、かけ直しは要りません)",
             ),
             (&[Done], "✅ 前確済み(本人に伝達)"),
         ]
@@ -1331,7 +1401,10 @@ mod tests {
                 v[*k] = x.clone();
             }
             let x = parse(&v, content).unwrap();
-            (x.reached, x.doubt.unwrap_or(""))
+            (
+                x.reached,
+                x.doubt.map(|d| d.reason(None, "")).unwrap_or_default(),
+            )
         };
         let machine = [("talked_to", json!("留守電")), ("person_line", json!(null))];
         for (pairs, content, want, why) in [
@@ -1360,38 +1433,51 @@ mod tests {
                 &[][..],
                 "営業: 架空様ですか。\n先方: 今忙しいので17時にかけ直して。\n営業: はい。\n先方: どうも。",
                 Reached::Unsure,
-                "同じか確かめられません",
+                "商談の日の話が見つかりません（HubSpot は 12/16 14:00）",
             ),
             (
                 &[][..],
                 "営業: 架空様ですか。\n先方: 明日の14時にかけ直してください。",
                 Reached::Unsure,
-                "同じか確かめられません",
+                "商談の日の話が見つかりません（HubSpot は 12/16 14:00）",
             ),
             // 別の日・別の時刻の話
             (
                 &[][..],
                 "営業: 18日14時のお打ち合わせの件です。\n先方: はい。",
                 Reached::Unsure,
-                "同じか確かめられません",
+                "商談の日の話が見つかりません（HubSpot は 12/16 14:00）",
             ),
             (
                 &[("told_date", json!("2026-12-18"))][..],
                 CONTENT,
                 Reached::Unsure,
-                "同じか確かめられません",
+                "商談の日を 12/18 と話しています。HubSpot は 12/16 です",
             ),
             (
                 &[("told_time", json!(null))][..],
                 "営業: 明日の10時のお打ち合わせの件です。\n先方: はい。",
                 Reached::Unsure,
-                "時刻と違う",
+                "商談の時刻を 10:00 と話しています。HubSpot は 14:00 です",
             ),
             (
                 &[("told_time", json!("15:00"))][..],
                 CONTENT,
                 Reached::Unsure,
-                "時刻と違う",
+                "商談の時刻を 15:00 と話しています。HubSpot は 14:00 です",
+            ),
+            (
+                &[("told_time", json!("3:30"))][..],
+                CONTENT,
+                Reached::Unsure,
+                "商談の時刻を 15:30 と",
+            ),
+            // 日を言った文の中で断られた
+            (
+                &[][..],
+                "営業: 明日14時のお打ち合わせの件です。\n先方: 明日は別日にお願いします。",
+                Reached::Unsure,
+                "中止や変更",
             ),
             // 話した後で断られた
             (
@@ -1443,14 +1529,24 @@ mod tests {
         let c1 = call("1", "2026-12-15T11:00:00+09:00", 60, "", Some(CONTENT));
         let c2 = call("2", "2026-12-15T09:00:00+09:00", 60, "", Some(CONTENT));
         let entered = Some(at("2026-12-14T10:00:00+09:00"));
-        let later = "先方: 明日の件、キャンセルでお願いします。";
+        let mail = "営業: 資料をお送りしました。\n先方: 届いています。";
         for (moved, content, want) in [
             (true, CONTENT, Status::Unverified),
-            (false, later, Status::Unjudged),
+            (false, "先方: 明日の件、キャンセルで。", Status::Unjudged),
+            (false, "先方: 15時にしてください。", Status::Unjudged),
+            (false, "先方: 別日にできますか。", Status::Unjudged),
+            // 一覧に無い言い方でも、日時の話があれば止める
+            (false, "先方: 木曜でもいいですか。", Status::Unjudged),
+            (false, "先方: 十六時の方が助かります。", Status::Unjudged),
+            // 今の商談の日時と合っている・日時の話が無い
             (false, CONTENT, Status::Done),
+            (false, mail, Status::Done),
         ] {
             // 後の電話は「前確の電話でない」と答えている
             let mut v = good();
+            if content != CONTENT {
+                v["talked_to"] = json!("分からない");
+            }
             v["is_maekaku"] = json!(false);
             v["moved"] = json!(moved);
             let j = |id: &str, verdict| JudgedCall {

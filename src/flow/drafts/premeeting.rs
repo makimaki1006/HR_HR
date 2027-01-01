@@ -1930,7 +1930,7 @@ mod tests {
         let drafter = drafter(Some(judge));
         let ctx = DraftCtx::for_test(Some(client(&base)), None);
         let drafts = drafter.build(&task(), &ctx).await.unwrap();
-        assert_eq!(drafts[0].title, "前確の判定：要確認（判定できず）");
+        assert_eq!(drafts[0].title, "前確の判定：要確認");
         let why = drafts[0].fields[5].proposed.as_deref().unwrap();
         assert!(why.contains("言い切れません"), "{why}");
         no_writes(&seen);
@@ -1949,7 +1949,7 @@ mod tests {
         // 判定の口が無い (AI を止めている) とき
         let drafter = drafter(None);
         let drafts = drafter.build(&task(), &ctx).await.unwrap();
-        assert_eq!(drafts[0].title, "前確の判定：要確認（判定できず）");
+        assert_eq!(drafts[0].title, "前確の判定：要確認");
         assert!(drafts[0]
             .warnings
             .iter()
@@ -2176,7 +2176,7 @@ mod tests {
         let task = task();
         let made = tokio::time::timeout(Duration::from_secs(10), d.build(&task, &ctx)).await;
         let drafts = made.expect("時間内に作る").unwrap();
-        assert_eq!(drafts[0].title, "前確の判定：要確認（判定できず）");
+        assert_eq!(drafts[0].title, "前確の判定：要確認");
         assert!(warned(&drafts[0], "判定に時間がかかっています"));
         assert!(drafts.iter().any(|d| d.id == "mail"));
     }
