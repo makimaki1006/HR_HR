@@ -217,8 +217,9 @@ pub(crate) fn spread(
     let Some(spec) = &rule.rule.spread else {
         return;
     };
-    let (mut own, rest): (Vec<FlowTask>, Vec<FlowTask>) =
-        (std::mem::take(tasks).into_iter()).partition(|t| t.junction == rule.rule.id);
+    let (mut own, rest): (Vec<FlowTask>, Vec<FlowTask>) = (std::mem::take(tasks).into_iter())
+        // 「前から残っている分」の件数の行 (同じ番号) は分けない (D236)
+        .partition(|t| t.junction == rule.rule.id && t.count.is_none());
     *tasks = rest;
     // 新しい応募が先
     own.sort_by(|a, b| (&b.started_at, &b.object_id).cmp(&(&a.started_at, &a.object_id)));

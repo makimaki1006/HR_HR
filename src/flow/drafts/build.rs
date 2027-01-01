@@ -251,8 +251,11 @@ impl Drafts {
         let mut parts: Vec<(FlowTask, &'static dyn Drafter)> = (for_junction(&task.junction))
             .map(|d| (task.clone(), d))
             .collect();
-        if task.junction != crate::flow::worker::INVITE_PARTNER {
-            for f in FlowState::global().folded_rows(&task.key) {
+        {
+            use crate::flow::worker::{HAND_OVER, INVITE_PARTNER};
+            let own = task.junction == INVITE_PARTNER;
+            let folded = FlowState::global().folded_rows(&task.key);
+            for f in folded.iter().filter(|f| !own || f.rule == HAND_OVER) {
                 for d in for_junction(&f.rule) {
                     if parts.iter().all(|(_, x)| x.id() != d.id()) {
                         let mut t = task.clone();

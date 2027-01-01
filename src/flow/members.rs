@@ -116,8 +116,28 @@ pub async fn read(
             _ => Some(r),
         })
         .ok_or(NO_LIST)?;
-    let counted = rule.rule.aggregate == Some(Aggregate::Owner);
-    let one = per_deal(rule, owner).ok_or(NO_LIST)?;
+    let counted = matches!(
+        rule.rule.aggregate,
+        Some(Aggregate::Owner | Aggregate::CountTotal)
+    );
+    // 前からの分を分けない行
+    let whole = rule.old_of.is_some();
+    let mut one = per_deal(rule, owner).ok_or(NO_LIST)?;
+    // 「前から残っている分」の担当が空の行には、退職した人の分も入っている (D263)
+    if rule.old_of.is_some() && owner == NO_OWNER {
+        if let (Some(empty), Some(property)) = (
+            one.rule.conditions.pop(),
+            rule.rule.aggregate_owner_property(),
+        ) {
+            let retired = Condition::In {
+                property: property.to_string(),
+                values: retired.to_vec(),
+            };
+            one.rule.conditions.push(Condition::AnyOf {
+                conditions: vec![empty, retired],
+            });
+        }
+    }
     let (days, yearly) = cfg.holiday_set();
     let cal = BusinessCalendar::new(days, yearly);
     let failed = |e: crate::hubspot::HubSpotError| {
@@ -206,7 +226,7 @@ pub async fn read(
     let mut rows: Vec<FlowTask> = detect(&one, &read.records, &ctx).tasks;
     // 毎日・毎月数え直す行は「前から残っているもの」に分けていない (D247・D248)
     let recall = rule.rule.source.filter(|s| s.is_recall());
-    if recall.is_none() && rule.rule.month_from_day.is_none() {
+    if !whole && recall.is_none() && rule.rule.month_from_day.is_none() {
         rows.retain(|t| is_carried(t, cfg.go_live_date) == carried);
     }
     rows.sort_by(|a, b| a.started_at.cmp(&b.started_at));
@@ -315,7 +335,9 @@ async fn search(
         return Ok(out);
     };
     // 件数を数えるときと同じ境目で、動かし始める前からの分と新しい分を分ける
-    let split = carry_split_day(one, cfg.go_live_date, cal).map(day_start_ms);
+    let split = carry_split_day(one, cfg.go_live_date, cal)
+        .filter(|_| one.old_of.is_none() && one.rule.month_from_day.is_none())
+        .map(day_start_ms);
     let (lo, hi) = match split {
         Some(s) if carried => (p.lo_ms, p.hi_ms.min(s - 1)),
         Some(s) => (p.lo_ms.max(s), p.hi_ms),
@@ -395,6 +417,14 @@ mod tests {
         );
         assert_eq!(parse_key("J11:owner:none"), Some(("J11", "none", false)));
         assert_eq!(parse_key("J06d:owner:all"), Some(("J06d", "all", false)));
+        assert_eq!(
+            parse_key("J04h:owner:all:month:2027-01"),
+            Some(("J04h", "all", false))
+        );
+        assert_eq!(
+            parse_key("J09cold:owner:101"),
+            Some(("J09cold", "101", false))
+        );
         assert_eq!(parse_key("J07:900:1"), None);
         assert_eq!(parse_key("J04:owner:x y"), None);
     }
