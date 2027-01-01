@@ -51,6 +51,8 @@ const FOLD_OVER: usize = 5;
 /// 今日 MTG がある案件なら「今日の MTG」の欄にまとめる行 (議事の約束・定期 MTG の準備)。
 const PROMISE: &str = crate::flow::external::JUNCTION;
 const PREPARE: &str = "J22d";
+/// ユニット長に出す「今日声をかける人」の行。同じ件数を、下の「ユニットの人の期限切れ」に書く。
+const PEOPLE: &str = "J05c";
 /// 応募の減りの行。名前を出した案件は「応募が急に減った案件」に並べない。
 const QUIET: [&str; 2] = ["J22b", "J22c"];
 /// 契約の満了の行。
@@ -647,6 +649,7 @@ fn lines_and_quiet(input: &Input) -> (Vec<String>, HashSet<String>) {
         .iter()
         .filter(|t| is_due(t, &today) && mine(t, input.role, input.email))
         .filter(|t| !input.moved.contains(&t.key))
+        .filter(|t| !(t.junction == PEOPLE && input.role == Role::Manager && input.units.is_some()))
         .partition(|t| is_late(t, &today));
     let (overdue, due_today) = (sorted(overdue), sorted(due_today));
     let mut emitted = 0usize;

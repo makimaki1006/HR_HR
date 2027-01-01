@@ -39,6 +39,7 @@ pub mod roles;
 pub mod roles_guess;
 pub mod routes;
 pub mod rules;
+pub(crate) mod unit_rows;
 pub mod units;
 pub mod watch;
 mod watch_cron;

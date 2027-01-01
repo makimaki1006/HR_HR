@@ -499,7 +499,10 @@ async fn after_mtg(
                 .ok_or_else(|| "議事の約束をまだ読めていません".to_string())
                 .map(|list| {
                     let done = flow.done_until(HOMEWORK);
-                    (customer_homework(deals, &list, &done, today, cal), vec![])
+                    (
+                        customer_homework(deals, &list, &done, from..=today, cal),
+                        vec![],
+                    )
                 }),
         };
         flow.feed(s, got);
@@ -655,17 +658,17 @@ fn new_live(
     out
 }
 
-/// 議事の「顧客の約束」が期限を過ぎた取引 (取引に 1 行)。約束の文は出さず、件数だけを題に書く
+/// 議事の「顧客の約束」が期限を過ぎた取引 (取引に 1 行)。催促する日が `window` の中の約束だけを見る
+/// (動かし始める日より前の分を混ぜると、古い日付の 1 行になり、新しい分まで「前から残っているもの」に畳まれる)。約束の文は出さず、件数だけを題に書く
 fn customer_homework(
     deals: &BTreeMap<String, FeedDeal>,
     promises: &[ExternalPromise],
     done: &HashMap<String, DateTime<FixedOffset>>,
-    today: NaiveDate,
+    window: std::ops::RangeInclusive<NaiveDate>,
     cal: &BusinessCalendar,
 ) -> Vec<FlowRecord> {
     let mut by_deal: BTreeMap<&str, BTreeSet<(NaiveDate, &str)>> = BTreeMap::new();
     for p in promises {
-        let window = today - chrono::Duration::days(AFTER_DAYS)..=today;
         if let Some(on) = p.remind_on(cal).filter(|d| window.contains(d)) {
             (by_deal.entry(&p.deal_id).or_default()).insert((on, &p.mark));
         }

@@ -4,13 +4,14 @@
 //! 金額・契約開始日・契約期間は **取引の値** を使う。商談メモの「提案内容」に違う数字・日付が
 //! 書かれていれば両方を warnings に並べる (どちらが正しいかは決めない)。
 //! 申込書そのものは作らない・送らない (GAS と人のまま)。ここに出すのはチェックリストと、
-//! 申込書セルフチェックの画面への入口 (URL は設定) だけ。
+//! 申込書セルフチェックの画面への入口 (URL は設定)、申込書に添えて送る文 (表示とコピーだけ) だけ。
 //!
 //! **AI は呼ばない**。メモの中の文は材料として読むだけ。
 
 use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
 
+use super::meeting_followup::contact_emails;
 use super::meeting_followup::meeting_note::{
     self, compare_note, months, prop, yen, ymd, DealValues,
 };
@@ -57,6 +58,80 @@ fn check_url(v: &Value) -> Result<(), String> {
     }
 }
 
+/// 文の中で差し替える印
+const COMPANY: &str = "{会社名}";
+
+static MAIL_SUBJECT: SettingSpec = SettingSpec {
+    key: "order_prep.mail_subject",
+    label: "申込書を送るメールの件名",
+    default: || json!("お申込書のご送付"),
+    check: |v| check_text(v, 100),
+};
+
+/// 担当は成約の後に決まるので、いつ知らせるかを先に書いておく (D226)
+static MAIL_BODY: SettingSpec = SettingSpec {
+    key: "order_prep.mail_body",
+    label: "申込書を送るメールの本文（{会社名} を差し替えます）",
+    default: || {
+        json!("{会社名}\nご担当者様\n\nお世話になっております。\nお申込書（電子契約）をお送りします。内容をご確認のうえ、お手続きをお願いいたします。\n\nご契約後の弊社の担当者は、お申込みの後、翌営業日までにお知らせします。\n\nご不明な点がございましたらお知らせください。\nどうぞよろしくお願いいたします。")
+    },
+    check: |v| check_text(v, 2000),
+};
+
+fn check_text(v: &Value, max: usize) -> Result<(), String> {
+    match v.as_str().map(str::trim) {
+        Some(s) if !s.is_empty() && s.chars().count() <= max => Ok(()),
+        _ => Err(format!("1〜{max} 文字の文にしてください")),
+    }
+}
+
+/// 申込書を送る文 (表示とコピーだけ。送るのは人)
+fn send_mail(
+    company: Option<&str>,
+    recipients: Result<Vec<String>, DraftError>,
+    subject: &str,
+    body: &str,
+) -> FlowDraft {
+    let mut warnings = Vec::new();
+    if company.is_none() {
+        warnings.push("会社名が分からないため、文の会社名は「（会社名）」のままです".to_string());
+    }
+    let to = match recipients {
+        Ok(list) if list.len() == 1 => list,
+        Ok(list) => {
+            warnings.push(if list.is_empty() {
+                "取引に紐づくコンタクトにメールアドレスがありません。宛先は申込書を送る相手を入れてください".to_string()
+            } else {
+                format!(
+                    "取引に紐づくコンタクトのメールが {} 件あります。宛先は申込書を送る相手を選んで入れてください",
+                    list.len()
+                )
+            });
+            Vec::new()
+        }
+        Err(e) => {
+            warnings.push(format!(
+                "コンタクトのメールを読めませんでした（{}）。宛先は申込書を送る相手を入れてください",
+                e.0
+            ));
+            Vec::new()
+        }
+    };
+    FlowDraft {
+        id: "mail".into(),
+        kind: FlowDraftKind::Mail,
+        title: "申込書を送る文".into(),
+        body_text: Some(body.replace(COMPANY, company.unwrap_or("（会社名）"))),
+        mail: Some(FlowMail {
+            to,
+            cc: vec![],
+            subject: subject.to_string(),
+        }),
+        warnings,
+        ..Default::default()
+    }
+}
+
 pub struct OrderPrep;
 
 impl Drafter for OrderPrep {
@@ -70,7 +145,7 @@ impl Drafter for OrderPrep {
         &["J10"]
     }
     fn settings(&self) -> Vec<&'static SettingSpec> {
-        vec![&SELFCHECK_URL]
+        vec![&SELFCHECK_URL, &MAIL_SUBJECT, &MAIL_BODY]
     }
     fn build<'a>(
         &'a self,
@@ -429,16 +504,27 @@ impl Drafter for OrderPrep {
                 );
             }
 
-            Ok(vec![FlowDraft {
-                id: "checklist".into(),
-                kind: FlowDraftKind::Checklist,
-                title: format!("申込書の準備（読んだ日 {read_on}）"),
-                body_text: Some(body),
-                fields,
-                sources,
-                warnings,
-                ..Default::default()
-            }])
+            let text = |spec: &SettingSpec| ctx.setting(spec).as_str().unwrap_or("").to_string();
+            let only = (companies.len() == 1).then(|| companies[0].as_str());
+            let mail = send_mail(
+                company_name.or(only),
+                contact_emails(ctx, &task.object_id).await,
+                &text(&MAIL_SUBJECT),
+                &text(&MAIL_BODY),
+            );
+            Ok(vec![
+                FlowDraft {
+                    id: "checklist".into(),
+                    kind: FlowDraftKind::Checklist,
+                    title: format!("申込書の準備（読んだ日 {read_on}）"),
+                    body_text: Some(body),
+                    fields,
+                    sources,
+                    warnings,
+                    ..Default::default()
+                },
+                mail,
+            ])
         })
     }
 }
@@ -520,9 +606,15 @@ impl SentRecord {
 fn sent_field(ctx: &DraftCtx) -> FlowDraftField {
     let rec = sent_record(ctx);
     let next = match rec {
-        SentRecord::Sent { .. } => "送り直したら、送った日を入れ直します。2 営業日返事が無ければ、確かめの「やること」が出ます",
-        SentRecord::None => "申込書を送ったら、下の欄で送った日を入れます（HR_HR の記録。HubSpot には書きません）",
-        SentRecord::Unread | SentRecord::Unreadable => "少し待ってから作り直し、記録を確かめてください",
+        SentRecord::Sent { .. } => {
+            "送り直したら、送った日を入れ直します。2 日返事が無ければ、確かめの「やること」が出ます"
+        }
+        SentRecord::None => {
+            "申込書を送ったら、下の欄で送った日を入れます（HR_HR の記録。HubSpot には書きません）"
+        }
+        SentRecord::Unread | SentRecord::Unreadable => {
+            "少し待ってから作り直し、記録を確かめてください"
+        }
     };
     FlowDraftField {
         label: "申込書を送った日".into(),
@@ -762,7 +854,17 @@ mod tests {
             )),
         ))
         .await;
-        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts.len(), 2);
+        // 申込書を送る文 (D226)。書き込みも送信も無い
+        let m = &drafts[1];
+        assert_eq!(m.kind, FlowDraftKind::Mail);
+        assert!(m.switch.is_none() && m.would_write.is_empty() && m.would_send.is_empty());
+        let body = m.body_text.as_deref().unwrap();
+        assert!(body.starts_with("株式会社サンプル物流\n"), "{body}");
+        assert!(
+            body.contains("担当者は、お申込みの後、翌営業日までにお知らせします"),
+            "{body}"
+        );
         let d = &drafts[0];
         assert_eq!(d.kind, FlowDraftKind::Checklist);
         assert!(d.switch.is_none());
@@ -806,6 +908,9 @@ mod tests {
                 "/crm/v3/objects/companies/batch/read".to_string(),
                 "/crm/v4/objects/deals/900/associations/notes".to_string(),
                 "/crm/v3/objects/notes/batch/read".to_string(),
+                "/crm/v4/objects/deals/900/associations/contacts"
+                    .to_string()
+                    .to_string(),
             ]
         );
     }

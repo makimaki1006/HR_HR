@@ -539,7 +539,9 @@ fn 顧客の宿題は期限の翌営業日に_取引に1行で催促する() {
         let done = (done.into_iter())
             .map(|d| ("1".to_string(), midnight(day(d))))
             .collect();
-        customer_homework(&deals(), list, &done, day(today), &c)
+        let from = day(today) - chrono::Duration::days(14);
+        let from = from.max(day("2027-01-04"));
+        customer_homework(&deals(), list, &done, from..=day(today), &c)
     };
     // 期限 12/28 (月) の翌営業日は、休みをまたいで 1/4
     let list = [p(Some("2026-12-28"), "2026-12-21", "a")];
@@ -552,6 +554,14 @@ fn 顧客の宿題は期限の翌営業日に_取引に1行で催促する() {
     let none = [p(None, "2027-01-05", "b")];
     assert!(rows(&none, None, "2027-01-12").is_empty());
     assert_eq!(rows(&none, None, "2027-01-13").len(), 1);
+    // 動かし始める日 (1/4) より前に期限を過ぎた分は混ぜず、新しい分だけの行にする
+    let old_and_new = [
+        p(Some("2026-12-24"), "2026-12-21", "a"),
+        p(Some("2027-01-05"), "2026-12-21", "b"),
+    ];
+    let r = rows(&old_and_new, None, "2027-01-06");
+    assert!(r[0].title.contains("1 件"), "{}", r[0].title);
+    assert_eq!(r[0].prop("homework_remind_on"), Some("2027-01-06"));
     // 2 つの約束でも 1 行。済みにした後は、後から期限が過ぎた分だけ
     let two = [
         p(Some("2027-01-05"), "2027-01-04", "a"),
