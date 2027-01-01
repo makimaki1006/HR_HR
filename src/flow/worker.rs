@@ -249,8 +249,8 @@ struct Inner {
     recall: super::recall::Recall,
     /// 周回のあとで `recall` を読む仕事
     recall_job: Option<RecallJob>,
-    /// 直近に読めなかった
-    recall_failed: bool,
+    /// 直近に読めなかった時刻。1 時間あけて読み直す
+    recall_failed: Option<DateTime<FixedOffset>>,
     /// 応募の一次対応を分けた相手 (D245)
     assigned: super::volume::Assignments,
     /// 決まりの表が変わった (次の周回は全部読み直す)
@@ -310,6 +310,7 @@ impl Inner {
         self.recall_job = None;
         if dirty {
             self.recall = Default::default();
+            self.recall_failed = None;
         }
         let due = (rules.iter()).find(|r| r.rule.source == Some(RecordSource::RecallDue));
         if let (Some(p), Some(rule)) = (pipelines, due) {
@@ -318,7 +319,9 @@ impl Inner {
                 (Some(at), Some(t)) => daily_read_due(at, now, t),
                 (Some(at), None) => age(now, at) >= Duration::from_secs(24 * 3600),
             };
-            if (stale || self.recall_failed) && !owners.is_empty() {
+            // 読めなかったら、周回のたびに全部を読み直さず 1 時間あける
+            let wait = (self.recall_failed).is_some_and(|t| age(now, t) < Duration::from_secs(3600));
+            if (stale || self.recall_failed.is_some()) && !wait && !owners.is_empty() {
                 self.recall_job = Some(RecallJob {
                     rule: rule.clone(),
                     pipelines: p.clone(),
@@ -335,7 +338,7 @@ impl Inner {
             };
             let label = &rule.rule.label;
             let mut problems = Vec::new();
-            if self.recall_failed {
+            if self.recall_failed.is_some() {
                 failed = true;
                 problems.push(format!(
                     "「{label}」: HubSpot を読めなかったので、前に数えた件数を出しています（まだ数えていなければ出していません）"
@@ -386,7 +389,14 @@ impl Inner {
             let prepared = (done.keys())
                 .filter_map(|k| Some(k.strip_prefix(&prefix)?.split(':').next()?.to_string()))
                 .collect();
-            super::volume::fold_carried(rule, tasks, cfg.go_live_date, &waiting, &prepared);
+            let hidden =
+                super::volume::fold_carried(rule, tasks, cfg.go_live_date, &waiting, &prepared);
+            if hidden > 0 {
+                problems.push(format!(
+                    "「{}」: 前から残っている {hidden} 件は、次の MTG の準備の行が出るまで待っています（準備の行が出たら、そこに添えます）",
+                    rule.rule.label
+                ));
+            }
         }
         super::volume::batch(
             rules,
@@ -486,7 +496,7 @@ pub struct Snapshot {
     /// 担当者の一覧と、それを読んだ時刻 (まだ読めていなければ None)
     pub owners: Option<(DateTime<FixedOffset>, Owners)>,
     /// 別の決まりの行をまとめた行 (まとめた先の key → まとめた決まりの ID。`fold_into`)
-    pub folded: HashMap<String, Vec<FoldedRow>>,
+    pub(crate) folded: HashMap<String, Vec<FoldedRow>>,
     /// 行の key → 並べる取引 (ユニット長ごとの「同席するか決める」。開いたときに HubSpot を読まない)
     pub lists: super::volume::Lists,
     /// 1 行にまとめた行の key → 中のまとまり (D248)
@@ -1470,7 +1480,12 @@ impl FlowState {
                             carry_listing_states(&mut r.records, prev);
                         }
                         // MTG が済んだかを、MTG の記録で見る (D154。読めなければ今の形のまま)
-                        if rule.rule.mtg_held.is_some() {
+                        if rule.rule.mtg_held.is_some()
+                            || matches!(
+                                rule.rule.date,
+                                Some(super::rules::DateSource::LastMtg { .. })
+                            )
+                        {
                             if mtg_dates.is_none() {
                                 mtg_dates = Some(
                                     crate::handlers::job_copy_live::recorded_mtg_dates().await,
@@ -2806,7 +2821,7 @@ impl FlowState {
             );
             stats.add(s);
             let mut inner = self.inner.lock().await;
-            inner.recall_failed = got.is_err();
+            inner.recall_failed = got.is_err().then_some(now);
             match got {
                 Ok(r) => inner.recall = r,
                 Err(e) => {

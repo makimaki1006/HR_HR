@@ -4,6 +4,7 @@
 //! 今出す「やること」と、範囲の外で出さなかった件数を返す。状態が進んだ記録は条件に合わないので、
 //! 返す一覧に入らない (= 消える)。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, TimeZone, Weekday};
@@ -360,6 +361,22 @@ fn in_scope(rule: &ResolvedRule, r: &FlowRecord, owners: &HashMap<String, OwnerI
     {
         return false;
     }
+    // ステージを通らずに先へ置かれた契約 (D239): 通っていれば初回 MTG は済んだとみなし、通っていなければ MTG の記録で見る。
+    // 記録を読めない間は、済んだ契約まで並ばないよう出さない
+    if (rule.rule.skipped.as_ref()).is_some_and(|s| {
+        s.stage_ids.contains(&r.stage)
+            && (s.passed.iter().any(|p| r.prop(p).is_some())
+                || r.prop(MTG_HELD).is_some()
+                || r.prop(MTG_READ).is_none())
+    }) {
+        return false;
+    }
+    // 公開中の求人がある取引には出さない (D241。読めなければ印が無いので出る)
+    if (rule.rule.live_listing.as_ref()).is_some_and(|l| l.hide)
+        && r.prop(LIVE_LISTING) == Some("yes")
+    {
+        return false;
+    }
     // 公開中の求人があり、これから公開する求人が残っていない取引には出さない (D133。読めなければ印が無いので出る)
     if rule
         .rule
@@ -563,8 +580,13 @@ fn time_conditions_hold(
             ended_stage_ids,
             not_stage_ids,
             gap_days,
+            new_types,
         } => {
-            let is = is_renewal(r, pipeline, ended_stage_ids, not_stage_ids, *gap_days);
+            let new = r
+                .prop(super::rules::CONTRACT_TYPE)
+                .is_some_and(|t| new_types.iter().any(|n| n == t));
+            let is = is_renewal(r, pipeline, ended_stage_ids, not_stage_ids, *gap_days)
+                .map(|is| is && !new);
             is.unwrap_or(false) == *renewal
         }
         Condition::NoBookingDeal => r.prop(BOOKING_DEAL) == Some("no"),
@@ -700,6 +722,27 @@ pub const WINBACK_CHECKED_AT: &str = "flow_winback_checked_at";
 pub const WINBACK_NOTES: &str = "flow_winback_notes";
 /// [`super::rules::Rule::mtg_held`] の決まりで、始まりの日以降に MTG の記録がある取引に、周回が入れる最後の MTG の日 (YYYY-MM-DD)
 pub const MTG_HELD: &str = "flow_mtg_held";
+/// MTG の記録を読めた周回の印 (読めて記録が無いのと、読めないのを分ける)
+pub const MTG_READ: &str = "flow_mtg_read";
+/// 周回が入れる、最後の MTG の日 ([`DateSource::LastMtg`])
+pub const LAST_MTG: &str = "flow_last_mtg";
+/// ステージに入ったのが最後の記録よりこの日数より後なら、記録の無い MTG が後にあったとみなす (仮)
+const UNRECORDED_AFTER_DAYS: i64 = 14;
+
+/// 前の MTG の日 (D238)。契約の始まりより後の記録があればその日、無ければ今のステージに入った日 (MTG の後に
+/// ステージを進めるため)。記録よりずっと後にステージが進んでいれば、記録の残らない MTG があったとみなして
+/// ステージに入った日にする。どれも契約の始まりより前にはしない
+fn last_mtg_day(start: &str, r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
+    let day = |p: &str| (r.prop(p).and_then(parse_hubspot_time)).map(|t| t.date_naive());
+    let from = day(start);
+    let held = day(LAST_MTG).filter(|d| from.is_none_or(|f| *d >= f));
+    let moved = current_stage_entered(r).map(|t| t.date_naive());
+    let last = match (held, moved) {
+        (Some(h), Some(m)) if m <= h + Duration::days(UNRECORDED_AFTER_DAYS) => Some(h),
+        (h, m) => h.max(m),
+    };
+    last.max(from).map(midnight)
+}
 
 /// MTG の記録がある行の key で、MTG の日の前に付ける印。「済み」は MTG ごとに覚える (D246)
 pub const HELD_ON: &str = ":held:";
@@ -712,6 +755,13 @@ pub(crate) fn mark_mtg_held(
     last: &HashMap<String, NaiveDate>,
     cal: &BusinessCalendar,
 ) {
+    for r in records.iter_mut() {
+        r.props.insert(MTG_READ.into(), "yes".into());
+        match last.get(&r.id) {
+            Some(day) => r.props.insert(LAST_MTG.into(), day.to_string()),
+            None => r.props.remove(LAST_MTG),
+        };
+    }
     let Some(spec) = &rule.rule.mtg_held else {
         return;
     };
@@ -727,12 +777,72 @@ pub(crate) fn mark_mtg_held(
         // 今のステージに入った日が元のとき (定期 MTG) は、その日より後の記録だけを数える。
         // 同じ日の MTG は、そのステージに移すきっかけになった MTG のため (D181)
         let after = matches!(spec.since, Some(DateSource::CurrentStageEntered));
+        // 前の MTG から数える決まり (定期 MTG) は、行が出た日からの記録だけを見る (D246)
+        if from_last_mtg(rule) {
+            let shown = start_with(rule, &without(r, LAST_MTG), cal).map(|t| t.date_naive());
+            if !shown.zip(last.get(&r.id)).is_some_and(|(s, d)| *d >= s) {
+                continue;
+            }
+        }
         if let (Some(since), Some(day)) = (since, last.get(&r.id)) {
             if *day > since || (!after && *day == since) {
                 r.props.insert(MTG_HELD.into(), day.to_string());
             }
         }
     }
+}
+
+/// 前の MTG の日から数える決まり (定期 MTG。D238)
+fn from_last_mtg(rule: &ResolvedRule) -> bool {
+    matches!(rule.rule.date, Some(DateSource::LastMtg { .. }))
+}
+
+fn without(r: &FlowRecord, prop: &str) -> FlowRecord {
+    let mut r = r.clone();
+    r.props.remove(prop);
+    r
+}
+
+/// MTG の記録がある取引の見方を決める (D246・D256)。
+/// - 定期 MTG: 「結果を入れる」行 (元の番号のまま) と、その MTG から数えた次の行に分ける。済みにしても次の MTG は消さない
+/// - 継続 MTG・定期 MTG: ほかの決まりで済みにした MTG は、記録が無いものとみなす (同じ MTG を 2 回聞かず、行は残す)
+/// - 初回 MTG: そのまま
+fn held_views<'a>(
+    rule: &ResolvedRule,
+    records: &'a [FlowRecord],
+    marked: &HashMap<String, DateTime<FixedOffset>>,
+) -> Vec<Cow<'a, FlowRecord>> {
+    let all = || records.iter().map(Cow::Borrowed).collect();
+    let Some(spec) = rule.rule.mtg_held.as_ref().filter(|m| !m.hide) else {
+        return all();
+    };
+    if matches!(spec.since, Some(DateSource::Property { .. })) {
+        return all();
+    }
+    let elsewhere: HashSet<(&str, &str)> = (marked.keys())
+        .filter_map(|k| {
+            let (head, day) = k.split_once(HELD_ON)?;
+            let mut parts = head.split(':');
+            (parts.next()? != rule.rule.id).then_some((parts.next()?, day))
+        })
+        .collect();
+    let mut out = Vec::with_capacity(records.len());
+    for r in records {
+        let Some(day) = r.prop(MTG_HELD) else {
+            out.push(Cow::Borrowed(r));
+            continue;
+        };
+        let done = elsewhere.contains(&(r.id.as_str(), day));
+        if !done && from_last_mtg(rule) {
+            out.push(Cow::Owned(without(r, LAST_MTG)));
+        }
+        out.push(if done || from_last_mtg(rule) {
+            Cow::Owned(without(r, MTG_HELD))
+        } else {
+            Cow::Borrowed(r)
+        });
+    }
+    out
 }
 
 /// [`MANY_COMPANY_DEALS`] の取引の行に添える注意
@@ -934,6 +1044,7 @@ pub fn read_date(src: &DateSource, r: &FlowRecord) -> Option<DateTime<FixedOffse
     match src {
         DateSource::Property { property } => r.prop(property).and_then(parse_hubspot_time),
         DateSource::CurrentStageEntered => current_stage_entered(r),
+        DateSource::LastMtg { start } => last_mtg_day(start, r),
         DateSource::NextAction {
             next,
             idle,
@@ -1367,7 +1478,15 @@ fn row_action(rule: &ResolvedRule, r: Option<&FlowRecord>) -> String {
         .filter(|_| r.is_some_and(|r| r.prop(LIVE_LISTING) == Some("yes")));
     let short = (rule.rule.short_contract.as_ref())
         .filter(|s| {
-            r.is_some_and(|r| s.is_short(day_of(r, &s.property), day_of(r, &s.other)) == Some(true))
+            r.is_some_and(|r| {
+                let from = day_of(r, &s.property);
+                let near = s.within_days.is_none_or(|n| {
+                    // 行の始まり。営業日でずらす決まりでは休みの分だけ前後する
+                    from.zip(start_with(rule, r, &BusinessCalendar::default()))
+                        .is_some_and(|(f, at)| at.date_naive() <= f + Duration::days(n.into()))
+                });
+                near && s.is_short(from, day_of(r, &s.other)) == Some(true)
+            })
         })
         .map(|s| s.action.as_str());
     // MTG の記録があるのに、結果 (ステージ・ヨミ) がまだ (D154・D246)
@@ -1436,6 +1555,11 @@ fn redo_day(
     done_at: DateTime<FixedOffset>,
     cal: &BusinessCalendar,
 ) -> Option<NaiveDate> {
+    // MTG の結果を済みにしても、ステージが前のままの行 (D256)
+    if key.contains(HELD_ON) {
+        let days = rule.rule.mtg_held.as_ref()?.redo_business_days?;
+        return Some(cal.add(done_at.with_timezone(&jst()).date_naive(), days));
+    }
     let s = rule.rule.redo_after_done.as_ref()?;
     if !key.ends_with(&s.key_end) {
         return None;
@@ -1494,18 +1618,11 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             done_dates.entry(base).or_default().push(on);
         }
     }
-    // ほかの決まりで「結果を入れた」と済みにした MTG (取引, 日)。同じ MTG を、決まりを替えて 2 回聞かない (D246)
-    let held_done: HashSet<(&str, &str)> = (ctx.marked.keys())
-        .filter(|_| rule.rule.mtg_held.is_some())
-        .filter_map(|k| {
-            let (head, day) = k.split_once(HELD_ON)?;
-            let mut parts = head.split(':');
-            (parts.next()? != rule.rule.id).then_some((parts.next()?, day))
-        })
-        .collect();
     let mut seen = HashSet::new();
-    for r in records {
-        if !seen.insert((r.id.as_str(), r.key_suffix.as_str())) || !in_scope(rule, r, ctx.owners) {
+    let views = held_views(rule, records, ctx.marked);
+    for r in &views {
+        let r = r.as_ref();
+        if !seen.insert((r.id.as_str(), r.key_suffix.as_str(), r.prop(MTG_HELD).is_some())) || !in_scope(rule, r, ctx.owners) {
             continue;
         }
         let Some(start) = start_of(rule, r, ctx) else {
@@ -1630,7 +1747,6 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             None => key,
         };
         let key = match r.prop(MTG_HELD).filter(|_| rule.rule.mtg_held.is_some()) {
-            Some(day) if held_done.contains(&(r.id.as_str(), day)) => continue,
             Some(day) => format!("{key}{HELD_ON}{day}"),
             None => key,
         };

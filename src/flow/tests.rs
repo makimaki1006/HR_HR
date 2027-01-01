@@ -1261,15 +1261,6 @@ fn mtgの記録があってステージが前のままなら_ステージを進�
             &[("contract_start_date", "2026-12-11"), ("consultant", "201")],
         )
     };
-    let regular = || {
-        staged(
-            "92",
-            NOU,
-            "121846961",
-            "2026-11-11T01:00:00Z",
-            &[("consultant", "201")],
-        )
-    };
     let mark = |id: &str, mut r: FlowRecord, day: &str| {
         let last: HashMap<String, NaiveDate> = [(
             r.id.clone(),
@@ -1288,25 +1279,15 @@ fn mtgの記録があってステージが前のままなら_ステージを進�
     // 契約開始より前の記録 (商談など) では済んだとみなさない
     let t = run.one("J19", &[mark("J19", first(), "2026-12-01")]);
     assert!(t.action.starts_with("初回 MTG を行う"), "{}", t.action);
-    // 定期: 今のステージに入った後の記録
-    let t = run.one("J22", &[mark("J22", regular(), "2026-12-01")]);
-    assert!(t.action.contains(" MTG の結果を入れる（"), "{}", t.action);
-    let t = run.one("J22", &[mark("J22", regular(), "2026-11-01")]);
-    assert_eq!(t.action, "次の定期 MTG を行う");
-    // 今のステージに入った日 (11/11) の MTG は、そのステージに移すきっかけの MTG なので数えない。翌日からは数える (D181)
-    let t = run.one("J22", &[mark("J22", regular(), "2026-11-11")]);
-    assert_eq!(t.action, "次の定期 MTG を行う");
-    assert_eq!(t.junction_label, "定期 MTG");
-    let t = run.one("J22", &[mark("J22", regular(), "2026-11-12")]);
-    assert!(t.action.contains(" MTG の結果を入れる（"), "{}", t.action);
     // 種類の名前でも分ける (朝の知らせは名前で束ねる)
-    assert_eq!(t.junction_label, "定期 MTG（結果を入れる）");
+    let t = run.one("J19", &[mark("J19", first(), "2026-12-14")]);
+    assert_eq!(t.junction_label, "初回 MTG（結果を入れる）");
     // 契約開始日が元の初回 MTG は、開始日の当日の記録も数える
     let t = run.one("J19", &[mark("J19", first(), "2026-12-11")]);
     assert!(t.action.contains(" MTG の結果を入れる（"), "{}", t.action);
     // 記録を読めなければ今の形のまま
-    let t = run.one("J22", &[regular()]);
-    assert_eq!(t.action, "次の定期 MTG を行う");
+    let t = run.one("J19", &[first()]);
+    assert!(t.action.starts_with("初回 MTG を行う"), "{}", t.action);
 }
 
 #[test]
@@ -1370,7 +1351,7 @@ fn j21_一次対応が要る未完了の応募_名前は出さない() {
 }
 
 #[test]
-fn j22_定期のステージに入ってから35日() {
+fn j22_mtgの記録が無ければステージに入ってから31日() {
     let run = Run::new();
     let t = run.one(
         "J22",
@@ -1382,7 +1363,7 @@ fn j22_定期のステージに入ってから35日() {
             &[("consultant", "201")],
         )],
     );
-    assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
+    assert_eq!(t.started_at, "2026-12-12T00:00:00+09:00");
     // 次の定期に入ったら始まりが変わり、前の key は消える
     let next = run.run(
         "J22",
@@ -2375,10 +2356,10 @@ fn j20b_掲載前の確認はそろうまで出て_j20より期限が先() {
     run.none("J20b", &[deal("2026-12-14")]);
 }
 
-/// D133: 公開中の求人がある取引は、J20 を「ステージを進める」にし、J20b はこれから公開する求人が残っているときだけ出す。
+/// D241・D133: 公開中の求人がある取引には J20 を出さず、J20b はこれから公開する求人が残っているときだけ出す。
 /// 求人を読めなかった (印が無い) ときは今の形のまま出す
 #[test]
-fn j20とj20bは公開中の求人があれば形を変え_読めなければ今のまま() {
+fn j20は公開中の求人があれば出さず_j20bは残りがあるときだけ_読めなければ今のまま() {
     use super::detect::{LIVE_LISTING, PENDING_LISTING};
     let run = Run::new();
     let deal = |live: Option<&str>, pending: Option<&str>| {
@@ -2396,24 +2377,10 @@ fn j20とj20bは公開中の求人があれば形を変え_読めなければ今
         }
         r
     };
-    let usual = run.rule("J20").rule.action.clone();
-    let live = run
-        .rule("J20")
-        .rule
-        .live_listing
-        .clone()
-        .unwrap()
-        .action
-        .unwrap();
-    assert!(live.contains("掲載中のステージへ進める"), "{live}");
-    for (l, p, want) in [
-        (Some("yes"), Some("no"), &live),
-        (Some("yes"), Some("yes"), &live),
-        (Some("no"), Some("yes"), &usual),
-        (None, None, &usual),
-    ] {
-        assert_eq!(&run.one("J20", &[deal(l, p)]).action, want, "{l:?} {p:?}");
-    }
+    run.none("J20", &[deal(Some("yes"), Some("no"))]);
+    run.none("J20", &[deal(Some("yes"), Some("yes"))]);
+    run.one("J20", &[deal(Some("no"), Some("yes"))]);
+    run.one("J20", &[deal(None, None)]);
     run.none("J20b", &[deal(Some("yes"), Some("no"))]);
     run.one("J20b", &[deal(Some("yes"), Some("yes"))]);
     run.one("J20b", &[deal(Some("no"), Some("no"))]);
@@ -3246,7 +3213,11 @@ fn 会議と案内は商談の日ごとに済みを覚え_日が空ならj07bに
     assert_eq!(tasks[0].assignee_email.as_deref(), Some("fs1@example.com"));
     run.none("J07b", &[apo("2026-12-21")]);
     // 継続 MTG・満了した契約の続け方の行がある取引には、定期 MTG の行を出さない (D172・D186)
-    assert_eq!(run.rule("J22").rule.yield_to, ["J24", "J24b"]);
+    assert!(run
+        .rule("J22")
+        .rule
+        .yield_to
+        .starts_with(&["J24".into(), "J24b".into()]));
     // 「済み」を押せない決まりには書けない
     let mut cfg = FlowConfig::default_rules();
     let r = cfg.rules.iter_mut().find(|r| r.id == "J07b").unwrap();
@@ -4591,6 +4562,201 @@ fn j04e_次の日付が空の取引のステージと条件() {
     assert_eq!(of("J04e"), want);
     assert_eq!(r.rule.due.business_days, 1);
     assert!(!r.rule.can_mark_done && r.rule.lookback_days == Some(3650));
+}
+
+// ---------------------------------------------------------------------------
+// ステージを通らない契約・定期 MTG の間隔・短い契約の継続の情報 (D238〜D241)
+// ---------------------------------------------------------------------------
+
+/// MTG の記録を読めた周回の印を付ける (`day` が空なら記録は無い)
+fn with_mtg(run: &Run, id: &str, mut r: FlowRecord, day: &str) -> FlowRecord {
+    let last = (day.parse::<NaiveDate>().ok())
+        .map(|d| (r.id.clone(), d))
+        .into_iter()
+        .collect();
+    super::detect::mark_mtg_held(run.rule(id), std::slice::from_mut(&mut r), &last, &run.cal);
+    r
+}
+
+/// D239: 「運用MTG実施前」を通らず「求人出稿完了」に直に置かれた新しい契約にも、引き継ぎ〜初回 MTG の行を出す
+#[test]
+fn ステージを通らずに置かれた新しい契約にも引き継ぎから初回mtgの行を出す() {
+    let run = Run::new();
+    let direct = |planned: &str| {
+        let mut r = first_mtg_deal("2026-12-11", planned);
+        r.stage = "52016155".into();
+        r
+    };
+    // (決まり, 出る日, 初回 MTG の予定日の記録)
+    let rows = [
+        ("J18", "2026-12-11", ""),
+        ("J17b", "2026-12-11", ""),
+        ("J19e", "2026-12-11", ""),
+        ("J19", "2026-12-15", ""),
+        ("J19f", "2026-12-16", ""),
+        ("J19d", "2026-12-14", "2026-12-16"),
+        ("J19b", "2026-12-16", "2026-12-16"),
+    ];
+    for (id, day, planned) in rows {
+        let now = format!("{day}T10:00:00+09:00");
+        let shown = |r: FlowRecord| run.at(id, &now, &[r]).tasks.len();
+        assert_eq!(shown(with_mtg(&run, id, direct(planned), "")), 1, "{id}");
+        // 契約の始まりより前の MTG (商談など) では消えない。後の MTG があれば消える
+        let before = with_mtg(&run, id, direct(planned), "2026-12-10");
+        assert_eq!(shown(before), 1, "{id}");
+        let after = with_mtg(&run, id, direct(planned), "2026-12-11");
+        assert_eq!(shown(after), 0, "{id}");
+        // ステージを通った契約は、MTG の記録が無くても済んだとみなす
+        for passed in ["hs_v2_date_entered_52016153", "hs_v2_date_entered_52016154"] {
+            let mut r = with_mtg(&run, id, direct(planned), "");
+            r.props.insert(passed.into(), "2026-12-09T01:00:00Z".into());
+            assert_eq!(shown(r), 0, "{id} {passed}");
+        }
+        // MTG の記録を読めない間は、済んだ契約まで並べない
+        assert_eq!(shown(direct(planned)), 0, "{id}");
+    }
+}
+
+/// D238: 定期 MTG は、契約の開始か前の MTG の遅い方から 31 日
+#[test]
+fn 定期mtgは契約の開始か前のmtgの遅い方から31日() {
+    let run = Run::new();
+    let due = |start: &str, moved: &str, held: &str| {
+        let props = [("contract_start_date", start), ("consultant", "201")];
+        let r = staged("92", NOU, "121846961", moved, &props);
+        let r = with_mtg(&run, "J22", r, held);
+        (run.at("J22", "2027-03-31T10:00:00+09:00", &[r]).tasks)
+            .first()
+            .map(|t| t.started_at[..10].to_string())
+    };
+    let day = |d: &str| Some(d.to_string());
+    // 前の MTG から。ステージに入った日が数日遅くても、MTG の日から数える
+    let got = due("2026-12-01", "2027-01-15T01:00:00Z", "2027-01-12");
+    assert_eq!(got, day("2027-02-12"));
+    // 開始より先にステージへ置いた契約は、開始日から
+    let got = due("2027-02-01", "2027-01-10T01:00:00Z", "");
+    assert_eq!(got, day("2027-03-04"));
+    // 開始より前の MTG は数えない
+    let got = due("2027-02-01", "2027-01-10T01:00:00Z", "2027-01-20");
+    assert_eq!(got, day("2027-03-04"));
+    // 記録の無い契約は、ステージに入った日を前の MTG とみなす
+    let got = due("2026-12-01", "2027-01-15T01:00:00Z", "");
+    assert_eq!(got, day("2027-02-15"));
+    // 記録から 14 日より後にステージが進んでいれば、記録の残らない MTG があったとみなす
+    let got = due("2026-12-01", "2027-02-10T01:00:00Z", "2027-01-12");
+    assert_eq!(got, day("2027-03-13"));
+    // 前の MTG から 31 日たっていなければ出ない
+    assert_eq!(
+        due("2026-12-01", "2027-01-15T01:00:00Z", "2027-03-02"),
+        None
+    );
+}
+
+/// D240: 120 日以下の契約の、初回の次の定期 MTG (開始から 45 日まで) にだけ、継続の情報を聞くことを書く
+#[test]
+fn 短い契約の初回の次の定期mtgに継続の情報を聞くことを添える() {
+    let run = Run::new();
+    let asks = |end: &str, prepare: &str| {
+        let props = [
+            ("contract_start_date", "2026-11-10"),
+            ("contract_expiration_date", end),
+            ("consultant", "201"),
+            ("mtg_prepare_on", prepare),
+            ("mtg_ready_by", prepare),
+        ];
+        let r = rec("92", NOU, "52016155", &props);
+        let out = run.at("J22d", &format!("{prepare}T10:00:00+09:00"), &[r]);
+        assert!(out.tasks[0].action.starts_with("報告書を直し"));
+        out.tasks[0].action.contains("継続の情報")
+    };
+    assert!(asks("2027-02-09", "2026-12-14"));
+    assert!(!asks("2027-02-09", "2027-01-14"), "2 回目の定期 MTG");
+    assert!(!asks("2027-05-09", "2026-12-14"), "長い契約は満了 90 日前");
+    assert!(!asks("", "2026-12-14"));
+    // 予定日の分からない取引 (J22) も同じ。初回 11/12 の次は 12/13、その次は 1/15
+    let regular = |held: &str| {
+        let props = [
+            ("contract_start_date", "2026-11-10"),
+            ("contract_expiration_date", "2027-02-09"),
+            ("consultant", "201"),
+        ];
+        let r = staged("92", NOU, "52016155", "2026-11-13T01:00:00Z", &props);
+        let r = with_mtg(&run, "J22", r, held);
+        let out = run.at("J22", "2027-01-20T10:00:00+09:00", &[r]);
+        out.tasks[0].action.contains("継続の情報")
+    };
+    assert!(regular("2026-11-12"));
+    assert!(!regular("2026-12-15"));
+}
+
+/// D239: 範囲より前の件数は判定を通さないので、直に置かれたステージの分を数えない
+#[test]
+fn 範囲より前の件数には直に置かれたステージの分を入れない() {
+    let run = Run::new();
+    let today = NaiveDate::from_ymd_opt(2027, 1, 4).unwrap();
+    let body = |old: bool| {
+        let (rule, defs) = (run.rule("J19"), super::worker_tests::real_like());
+        let p = super::read::plan(rule, &defs, today, &run.cal, 90, old);
+        serde_json::to_string(&p.unwrap().searches[0].base).unwrap()
+    };
+    assert!(body(false).contains("52016155"));
+    assert!(!body(true).contains("52016155") && body(true).contains("52016153"));
+}
+
+/// D251: 契約種別が「新規」なら、前の契約が 30 日以内に満了していても新しい契約とする (同じ会社の別の拠点)
+#[test]
+fn 契約種別が新規なら30日以内に続いていても新しい契約とする() {
+    let run = Run::new();
+    // (決まり, 続きの契約に出すか)
+    let ids = ["J17b", "J18", "J19", "J19b", "J19d", "J19e", "J19f", "J19c"];
+    for id in ids {
+        let (day, planned) = match id {
+            "J19" => ("2026-12-15", ""),
+            "J19f" => ("2026-12-16", ""),
+            "J19d" => ("2026-12-14", "2026-12-16"),
+            "J19b" => ("2026-12-16", "2026-12-16"),
+            _ => ("2026-12-11", ""),
+        };
+        let now = format!("{day}T10:00:00+09:00");
+        for (kind, renewal) in [
+            ("継続契約", true),
+            ("再契約", true),
+            ("", true),
+            ("新規契約", false),
+            ("CS - 新規契約深耕", false),
+            ("CS - 新規契約紹介", false),
+        ] {
+            let mut r = first_mtg_deal("2026-12-11", planned);
+            r.props.insert("contract_type".into(), kind.into());
+            r.company_deals = Some(std::sync::Arc::new(vec![super::detect::CompanyDeal {
+                pipeline: NOU.into(),
+                stage: "66848546".into(),
+                contract_end: NaiveDate::from_ymd_opt(2026, 12, 3),
+                ..Default::default()
+            }]));
+            let shown = !run.at(id, &now, &[r]).tasks.is_empty();
+            assert_eq!(shown, renewal == (id == "J19c"), "{id} {kind}");
+        }
+    }
+}
+
+/// 準備の行は予定日の当日に初回 MTG の行へ譲り、遅れの行は担当が同じなら初回 MTG の行にまとめる
+#[test]
+fn 初回mtgの行があれば準備は譲り_同じ担当の遅れの行はまとめる() {
+    let run = Run::new();
+    let deal = [first_mtg_deal("2026-12-11", "2026-12-16")];
+    let mut tasks = vec![run.one("J19d", &deal), run.one("J19b", &deal)];
+    super::worker::apply_yield_to(&run.rules, None, &mut tasks);
+    assert_eq!((tasks.len(), tasks[0].junction.as_str()), (1, "J19b"));
+    for (planned, main) in [("2026-12-16", "J19b"), ("", "J19")] {
+        let deal = [first_mtg_deal("2026-12-11", planned)];
+        let (first, mut late) = (run.one(main, &deal), run.one("J19f", &deal));
+        late.assignee_email = first.assignee_email.clone();
+        let mut tasks = vec![first, late];
+        super::worker::apply_fold_into(&run.rules, None, &mut tasks);
+        assert_eq!((tasks.len(), tasks[0].junction.as_str()), (1, main));
+        assert!(tasks[0].title.contains("3 営業日目を過ぎています"));
+    }
 }
 
 /// D245〜D249: 1 人がさばける量にする分け方・まとめ方

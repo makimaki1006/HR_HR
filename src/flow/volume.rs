@@ -266,13 +266,27 @@ pub(crate) fn spread(
         .filter_map(|t| Some((t.object_id.clone(), t.started_at.get(..10)?.parse().ok()?)))
         .collect();
     assigned.assign(&open, people);
+    let name_of = |email: &str| {
+        (owners.values())
+            .find(|o| o.email.trim().eq_ignore_ascii_case(email) && !o.name.trim().is_empty())
+            .map_or_else(|| spec.role.clone(), |o| o.name.clone())
+    };
+    // 休みの人の分が止まっていても気づけるように、残りの一番多い人を添える
+    let mut left: BTreeMap<&str, u32> = BTreeMap::new();
+    for t in &own {
+        if let Some(e) = assigned.email_of(&t.object_id) {
+            *left.entry(e).or_default() += 1;
+        }
+    }
+    let most = left.iter().max_by_key(|(e, n)| (**n, std::cmp::Reverse(**e)));
+    if let (Some((e, n)), Some(total)) = (most, tasks.last_mut()) {
+        total.action.push_str(&format!("（一番多く残っている人: {} {n} 件）", name_of(e)));
+    }
     for mut t in own {
         let Some(email) = assigned.email_of(&t.object_id) else {
             continue;
         };
-        let name = (owners.values())
-            .find(|o| o.email.trim().eq_ignore_ascii_case(email) && !o.name.trim().is_empty())
-            .map_or_else(|| spec.role.clone(), |o| o.name.clone());
+        let name = name_of(email);
         t.assignee_email = Some(email.to_string());
         t.assignee_name = Some(name);
         t.assignee_missing = false;
@@ -358,7 +372,9 @@ pub(crate) fn batch(
     // 担当の付け直し
     let (rows, rest): (Vec<FlowTask>, Vec<FlowTask>) = (std::mem::take(tasks).into_iter())
         .partition(|t| {
+            // 商談の日がある行は、件数に埋もれないよう 1 件ずつ残す (D257)
             t.assignee_source == AssigneeSource::Instead
+                && t.meeting_on.is_none()
                 && t.assignee_name.as_deref() == Some(REASSIGN_ROLE)
         });
     *tasks = rest;
@@ -454,16 +470,18 @@ pub(crate) fn fold_carried(
     go_live: Option<NaiveDate>,
     waiting: &HashSet<String>,
     done: &HashSet<String>,
-) {
+) -> usize {
     let Some(spec) = &rule.rule.fold_carried_into else {
-        return;
+        return 0;
     };
     let mut into: HashMap<String, String> = HashMap::new();
     let mut gone: HashSet<String> = HashSet::new();
+    let mut hidden = 0;
     for t in (tasks.iter()).filter(|t| t.junction == rule.rule.id && is_carried(t, go_live)) {
         let partner = spec.rules.iter().find_map(|id| {
             tasks.iter().find(|p| {
                 p.junction == *id
+                    && !p.key.contains(super::detect::HELD_ON)
                     && p.object_id == t.object_id
                     && p.assignee_email == t.assignee_email
             })
@@ -472,6 +490,8 @@ pub(crate) fn fold_carried(
             into.insert(p.key.clone(), t.key.clone());
         } else if !waiting.contains(&t.object_id) && !done.contains(&t.object_id) {
             continue;
+        } else if !done.contains(&t.object_id) {
+            hidden += 1;
         }
         gone.insert(t.key.clone());
     }
@@ -479,4 +499,5 @@ pub(crate) fn fold_carried(
     for t in tasks.iter_mut().filter(|t| into.contains_key(&t.key)) {
         t.title = format!("{}（{}）", t.title, spec.note);
     }
+    hidden
 }

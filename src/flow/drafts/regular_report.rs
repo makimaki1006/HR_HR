@@ -187,18 +187,27 @@ impl Drafter for RegularReport {
             }
             let switch = (!would_write.is_empty()).then(|| WRITE_DRAFT.read());
 
-            Ok(vec![FlowDraft {
-                id: "report".into(),
-                kind: FlowDraftKind::Doc,
-                title: "報告書の下書き".into(),
-                body_text: Some(body),
-                fields,
-                sources,
-                warnings,
-                would_write,
-                switch,
-                ..Default::default()
-            }])
+            Ok(vec![
+                FlowDraft {
+                    id: "ask".into(),
+                    kind: FlowDraftKind::Doc,
+                    title: "MTG で聞くこと（社内用。顧客に渡さない）".into(),
+                    body_text: Some(ask_text(&facts, task.action.contains("継続の情報"))),
+                    ..Default::default()
+                },
+                FlowDraft {
+                    id: "report".into(),
+                    kind: FlowDraftKind::Doc,
+                    title: "報告書の下書き".into(),
+                    body_text: Some(body),
+                    fields,
+                    sources,
+                    warnings,
+                    would_write,
+                    switch,
+                    ..Default::default()
+                },
+            ])
         })
     }
 }
@@ -421,6 +430,26 @@ fn count_text(facts: &DealFacts, property: &str, value: Option<f64>) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// MTG で聞くこと (D219)。報告書の本文とは別の枠に出し、顧客に渡す文に混ぜない (D252)。
+/// `renewal` は、短い契約の、初回の次の定期 MTG (D240)
+fn ask_text(facts: &DealFacts, renewal: bool) -> String {
+    let mut out = format!(
+        "□ 採用は何名になったか（取引の記録は {}）\n\
+         □ 面接した人の結果（取引の記録は面接 {}）\n\
+         □ 採用した人の入社日と、いまの様子\n\
+         □ 見送った人の理由",
+        count_text(facts, "syoudaku", facts.hires),
+        count_text(facts, "mensetu", facts.interviews)
+    );
+    if renewal {
+        out.push_str(
+            "\n\n継続の情報\n□ いまの満足度と、足りないと思っていること\n\
+             □ 契約を続ける気持ちと、決める人・決める時期\n□ 次の採用の予定（職種・人数・時期）",
+        );
+    }
+    out
+}
+
 fn body_text(
     facts: &DealFacts,
     periods: &Periods,
@@ -432,15 +461,6 @@ fn body_text(
 ) -> String {
     let mut out = String::new();
     out.push_str("定期 MTG の報告書の下書き\n\n");
-    out.push_str("■ MTG で聞くこと（採用の数と、面接・採用の結果）\n");
-    out.push_str(&format!(
-        "□ 採用は何名になったか（取引の記録は {}）\n",
-        count_text(facts, "syoudaku", facts.hires)
-    ));
-    out.push_str(&format!(
-        "□ 面接した人の結果（取引の記録は面接 {}）\n□ 採用した人の入社日と、いまの様子\n□ 見送った人の理由\n\n",
-        count_text(facts, "mensetu", facts.interviews)
-    ));
     out.push_str(&format!(
         "■ 期間\n今回: {} 〜 {}\n前回: {} 〜 {}\n\n",
         periods.from, periods.to, periods.previous_from, periods.previous_to
