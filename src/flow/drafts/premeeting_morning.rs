@@ -555,7 +555,7 @@ async fn read_deals(hs: &HubSpotClient) -> Result<Vec<HubSpotRecord>, DraftError
                     "sorts": [{"propertyName": "hs_object_id", "direction": "ASCENDING"}],
                     "properties": [
                         "dealname", "hubspot_owner_id",
-                        maekaku::DATE_PROPS[0], maekaku::DATE_PROPS[1], entered
+                        maekaku::DATE_PROPS[0], maekaku::DATE_PROPS[1], TIME_PROP, entered
                     ],
                     "limit": PAGE
                 }),
@@ -599,6 +599,8 @@ async fn read_deals(hs: &HubSpotClient) -> Result<Vec<HubSpotRecord>, DraftError
 /// 1 つの取引の、判定に使う分
 struct Target {
     meeting: NaiveDate,
+    /// 商談の時刻 (0 時からの分)。読めなければ None
+    minutes: Option<i64>,
     /// 取引へのリンクと担当
     base: String,
     entered: Option<DateTime<FixedOffset>>,
@@ -677,6 +679,7 @@ async fn compose(
         let contacts = contacts_of.remove(&d.id).unwrap_or_default();
         read.push(Target {
             meeting: *meeting,
+            minutes: parse_jikan(&text_of(&d.properties, TIME_PROP)),
             base,
             entered: maekaku::entered_at(&d.properties),
             // 1 件の失敗で全体を止めない
@@ -698,7 +701,11 @@ async fn compose(
         };
         let after = maekaku::calls_after_cutoff(t.entered, calls, cutoff);
         let untimed = calls.iter().filter(|c| c.at.is_none()).count();
-        let mut judged = maekaku::judge_calls(by, t.meeting, &after, max_calls).await;
+        let meeting = maekaku::Meeting {
+            day: t.meeting,
+            minutes: t.minutes,
+        };
+        let mut judged = maekaku::judge_calls(by, meeting, &after, max_calls).await;
         for j in &mut judged {
             // 下書きの画面向けの「作り直すと」は、送る文には合わない
             if j.failure.as_deref() == Some(maekaku::TOO_SLOW) {

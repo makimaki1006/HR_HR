@@ -130,7 +130,7 @@ const URL_OFF: &str = "案内メールから会議の URL を読む設定が止�
 /// 通話を読むコンタクトの人数 (HSA と同じ)
 const MAX_CONTACTS: usize = 5;
 /// 商談の時刻 (「14:00」「16時」など自由に書く項目)
-const TIME_PROP: &str = "jikan";
+pub(super) const TIME_PROP: &str = "jikan";
 /// アポ獲得者
 const APO_OWNER_PROP: &str = "bpo_26";
 
@@ -1069,6 +1069,9 @@ impl Drafter for Premeeting {
             let still_apo =
                 is_bpo && !owner_id.is_empty() && owner_id == text_of(props, APO_OWNER_PROP);
 
+            let raw_time = text_of(props, TIME_PROP);
+            let minutes = parse_jikan(&raw_time);
+
             // 判定を待つ間に、ほかの下書きに要るものを読む
             let (judged, (owner_name, zoom), emails, company, urls) = futures::join!(
                 maekaku::judge_calls(
@@ -1078,7 +1081,10 @@ impl Drafter for Premeeting {
                         memory: &self.memory,
                         limit: self.judge_limit,
                     },
-                    meeting,
+                    maekaku::Meeting {
+                        day: meeting,
+                        minutes,
+                    },
                     &after,
                     max_calls,
                 ),
@@ -1107,8 +1113,6 @@ impl Drafter for Premeeting {
                 },
             );
             let outcome = maekaku::decide(entered, &after, &judged, untimed);
-            let raw_time = text_of(props, TIME_PROP);
-            let minutes = parse_jikan(&raw_time);
             let when = meeting_text(meeting, minutes);
 
             let deal_name = {
@@ -1861,8 +1865,11 @@ mod tests {
                 Ok(json!({
                     "is_maekaku": true,
                     "talked_to": "本人",
-                    "person_line": 2,
-                    "told_line": 2,
+                    "person_line": 1,
+                    "told_line": 1,
+                    "told_date": "2026-12-16",
+                    "told_time": "14:00",
+                    "moved": false,
                     "summary": "明日14時の日時を本人に確認できた"
                 }));
                 2
@@ -1891,7 +1898,7 @@ mod tests {
             .expect("通話の根拠");
         assert_eq!(
             call_src.quote.as_deref(),
-            Some("先方: はい、その時間で大丈夫です。")
+            Some("営業: 明日14時のお打ち合わせの確認でお電話しました。")
         );
         assert_eq!(call_src.at.as_deref(), Some("2026-12-15 09:00"));
         assert_eq!(*judge.1.lock().unwrap(), 2, "済みは 2 回読んで決める");
@@ -1915,6 +1922,7 @@ mod tests {
                 "talked_to": "本人",
                 "person_line": 2,
                 "told_line": 9,
+                "moved": false,
                 "summary": "確認できた"
             }))]),
             Mutex::new(0),
