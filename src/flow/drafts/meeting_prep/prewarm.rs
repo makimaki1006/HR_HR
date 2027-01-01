@@ -5,11 +5,12 @@
 //! AI の答えをその日の終わりまで覚えておく ([`AskFor::Ahead`])。人が開いたときは、同じ材料なら覚えた答えを使う。
 //! 材料に欠けがある (電話・会社を読めない、文字起こしが無い、サイトが時間切れ) ときは 30 分だけ覚え、
 //! 開いたときに材料 (使った電話・文字起こしの有無・主の会社・サイト) が違えば聞き直す。
-//! HubSpot を読めなかった商談は作れたとみなさず、その朝のうちに 1 回だけ作り直す
+//! HubSpot を読めなかった商談は作れたとみなさず、その朝のうちに 1 回だけ作り直す。
+//! HubSpot を読めないことが続いて止めたときは、30 分後に 1 回だけ残りから始め直す (AI の失敗で止めたときは、その日は止める)
 //!
 //! - スイッチ `FLOW_MEETING_PREP_AHEAD` (既定 off。`auto` で動く)。`FLOW_MEETING_PREP_AI` が止まっていれば動かない
 //! - 商談 1 件につき 1 日 1 回、同時に 2 件まで。作り始めの間をあけ、HubSpot の読み取りを朝に固めない
-//! - 失敗 (枠切れを含む) が続いたら、その日は止める (人が開いたときの分を残す)
+//! - 失敗 (枠切れを含む) が続いたら、その日は止める (人が開いたときの分を残す)。HubSpot を読めないことだけが続いたときは下のとおり
 //! - 覚えるのはプロセスの中だけ。再起動で消えても、新しく作り始めるのは朝の決まった時間の間だけで、
 //!   同じ間をあけて 1 件ずつ作る (昼の反映の後に、その日の分を全部作り直さない)
 //! - 作るのは AI の答えだけを覚えるため。下書きそのもの (HubSpot の値・ほかの部品) は、開いたときに今までどおり作る
@@ -41,6 +42,8 @@ const GAP: Duration = Duration::from_secs(90);
 const FAIL_STOP: u32 = 3;
 /// HubSpot を読めなかった商談を、その朝にもう 1 回だけ作り直すまでの間 (仮。次の周回で拾う)
 const RETRY_AFTER: chrono::Duration = chrono::Duration::minutes(10);
+/// HubSpot を読めないことが続いて止めたときに、残りから始め直すまでの間 (1 日 1 回だけ)
+const RESUME_AFTER: chrono::Duration = chrono::Duration::minutes(30);
 
 /// 開く前に作るときの時間の上限。AI の答えが返るまで待つ
 const AHEAD_BUDGETS: Budgets = Budgets {
@@ -62,6 +65,12 @@ struct Day {
     started: usize,
     /// 続けて失敗した数
     fails: u32,
+    /// そのうち、続けて HubSpot を読めなかった数
+    unread_fails: u32,
+    /// HubSpot を読めないことが続いて止めたとき、この時刻を過ぎたら残りから始め直す
+    resume_at: Option<DateTime<FixedOffset>>,
+    /// その日に 1 回、始め直した
+    resumed: bool,
     /// その日は止めた理由
     stopped: Option<&'static str>,
     running: bool,
@@ -105,7 +114,17 @@ impl Day {
             return Err(Skip::OutOfHours);
         }
         if self.stopped.is_some() {
-            return Err(Skip::Stopped);
+            match self.resume_at {
+                Some(at) if now >= at => {
+                    // HubSpot を読めないことが続いて止めた: 1 回だけ、残りから始め直す
+                    self.stopped = None;
+                    self.resume_at = None;
+                    self.resumed = true;
+                    self.fails = 0;
+                    self.unread_fails = 0;
+                }
+                _ => return Err(Skip::Stopped),
+            }
         }
         if self.started >= DAY_MAX {
             return Err(Skip::DayMax);
@@ -119,9 +138,13 @@ impl Day {
                     && (!self.done.contains(&t.object_id)
                         || self.retry_at.get(&t.object_id).is_some_and(|at| now >= *at))
             })
-            .min_by(|a, b| {
-                (a.meeting_on.as_deref().unwrap_or("9"), &a.key)
-                    .cmp(&(b.meeting_on.as_deref().unwrap_or("9"), &b.key))
+            // まだ作っていない商談を先に (読めなかった分の作り直しは後)
+            .min_by_key(|t| {
+                (
+                    self.done.contains(&t.object_id),
+                    t.meeting_on.as_deref().unwrap_or("9"),
+                    &t.key,
+                )
             })
             .cloned()
             .ok_or(Skip::Nothing)?;
@@ -140,11 +163,27 @@ impl Day {
             return;
         }
         match outcome {
-            AiOutcome::Answered | AiOutcome::NotAsked => self.fails = 0,
+            AiOutcome::Answered | AiOutcome::NotAsked => {
+                self.fails = 0;
+                self.unread_fails = 0;
+            }
             AiOutcome::Failed | AiOutcome::Waiting | AiOutcome::Unread => {
                 self.fails += 1;
-                if self.fails >= FAIL_STOP {
-                    self.stopped = Some("失敗が続いたため");
+                if outcome == AiOutcome::Unread {
+                    self.unread_fails += 1;
+                } else {
+                    self.unread_fails = 0;
+                }
+                if self.fails >= FAIL_STOP && self.stopped.is_none() {
+                    if self.unread_fails >= FAIL_STOP && !self.resumed {
+                        // HubSpot が一時的に止まっただけかもしれないので、少し後に 1 回だけ始め直す
+                        self.stopped = Some("HubSpot を読めないことが続いたため");
+                        self.resume_at = Some(at + RESUME_AFTER);
+                    } else {
+                        // AI の失敗 (枠切れなど) が続いた・始め直した後もまた続いた: その日は止める
+                        self.stopped = Some("失敗が続いたため");
+                        self.resume_at = None;
+                    }
                 }
             }
         }
@@ -411,5 +450,68 @@ mod tests {
             d.record(t0, &t.object_id, AiOutcome::Unread);
         }
         assert_eq!(d.pick(t0, true, &many, |_| false), Err(Skip::Stopped));
+    }
+
+    #[test]
+    fn stopping_because_hubspot_was_unreadable_resumes_once_after_30_minutes() {
+        let many: Vec<FlowTask> = (0..8)
+            .map(|i| row(&format!("J07:{i}"), &format!("{}", 9100 + i), "2027-01-05"))
+            .collect();
+        let pick = |d: &mut Day, t: DateTime<FixedOffset>| {
+            d.pick(t, true, &many, |_| false).map(|t| t.object_id)
+        };
+        // 8:10〜8:13 に HubSpot が止まり、3 件続けて読めない → 止める
+        let mut d = Day::default();
+        let t0 = at("2027-01-05T08:10:00+09:00");
+        let mut first = Vec::new();
+        for _ in 0..FAIL_STOP {
+            let id = pick(&mut d, t0).unwrap();
+            d.record(t0, &id, AiOutcome::Unread);
+            first.push(id);
+        }
+        assert_eq!(
+            pick(&mut d, t0 + chrono::Duration::minutes(29)),
+            Err(Skip::Stopped)
+        );
+        // 30 分後、まだ作っていない残りから始め直す (読めなかった 3 件は、間を置いてもう 1 回だけ)
+        let t1 = t0 + RESUME_AFTER;
+        let next = pick(&mut d, t1).unwrap();
+        assert!(!first.contains(&next), "{next}");
+        d.record(t1, &next, AiOutcome::Answered);
+        let rest: Vec<String> = std::iter::from_fn(|| pick(&mut d, t1).ok()).collect();
+        assert_eq!(rest.len(), many.len() - 1);
+        // 始め直した後にまた続けて読めなければ、その日は止める
+        let mut d = Day::default();
+        for _ in 0..FAIL_STOP {
+            let id = pick(&mut d, t0).unwrap();
+            d.record(t0, &id, AiOutcome::Unread);
+        }
+        for _ in 0..FAIL_STOP {
+            let id = pick(&mut d, t1).unwrap();
+            d.record(t1, &id, AiOutcome::Unread);
+        }
+        assert_eq!(pick(&mut d, t1 + RESUME_AFTER * 4), Err(Skip::Stopped));
+        // 11 時を過ぎたら始め直さない
+        let mut d = Day::default();
+        let late = at("2027-01-05T10:40:00+09:00");
+        for _ in 0..FAIL_STOP {
+            let id = pick(&mut d, late).unwrap();
+            d.record(late, &id, AiOutcome::Unread);
+        }
+        assert_eq!(pick(&mut d, late + RESUME_AFTER), Err(Skip::OutOfHours));
+        // AI の失敗 (枠切れ) で止めたときは、その日は始め直さない
+        let mut d = Day::default();
+        for _ in 0..FAIL_STOP {
+            let id = pick(&mut d, t0).unwrap();
+            d.record(t0, &id, AiOutcome::Failed);
+        }
+        assert_eq!(pick(&mut d, t0 + RESUME_AFTER * 2), Err(Skip::Stopped));
+        // 読めない 2 件と AI の失敗 1 件が混ざったときも、その日は止める
+        let mut d = Day::default();
+        for o in [AiOutcome::Unread, AiOutcome::Unread, AiOutcome::Failed] {
+            let id = pick(&mut d, t0).unwrap();
+            d.record(t0, &id, o);
+        }
+        assert_eq!(pick(&mut d, t0 + RESUME_AFTER * 2), Err(Skip::Stopped));
     }
 }

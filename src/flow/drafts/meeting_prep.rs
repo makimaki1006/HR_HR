@@ -1329,6 +1329,8 @@ struct Materials {
     deal_read: bool,
     /// 会社 (関連・主の会社) を読めなかった
     company_failed: bool,
+    /// 会社 (関連・主の会社) を読み終えた (読めなかったときと、時間切れで読む前に止まったときは false)
+    company_checked: bool,
     /// 主の会社の番号
     primary_company: Option<String>,
     /// アポの電話の番号
@@ -1613,6 +1615,7 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str, m: &mut Materials) {
             m.site_note = Some("会社の関連を読めなかったため、会社のサイトは読んでいません".into());
         }
     }
+    m.company_checked = !m.company_failed;
 
     // コンタクト (先方の担当者が取引に無いときの控え)
     let mut contact_ids = Vec::new();
@@ -2521,17 +2524,26 @@ struct Stamp {
     /// 欠けなく読めたか (電話・会社を読めた、文字起こしがある、サイトが時間切れでない)。
     /// 欠けがあれば、開く前に作った答えでも 30 分だけ覚える
     complete: bool,
+    /// 電話を読めたか (読めなかったときは、電話と文字起こしを比べない)
+    call_read: bool,
+    /// 会社を読めたか (読めなかったときは、会社を比べない)
+    company_read: bool,
 }
 
 impl Stamp {
-    /// 同じ材料か (欠けの印は比べない。材料が同じなら欠けも同じ)
-    fn same(&self, o: &Stamp) -> bool {
-        (&self.call, self.transcript, &self.company, self.site)
-            == (&o.call, o.transcript, &o.company, o.site)
+    /// `before` (覚えている答えの材料) の後で、材料が変わったか。
+    /// 比べるのは今回読めた所だけ。今回読めなかった所 (電話・会社の読み取り失敗、サイトの時間切れ) は
+    /// 前と同じとみなす。前に読めなかった所が今回読めて違えば、変わったとみなす。
+    /// サイトは、前に渡せず今回渡せたときだけ見る (今回渡せなくても変わったとはみなさない)
+    fn changed_from(&self, before: &Stamp) -> bool {
+        (self.call_read && (&self.call, self.transcript) != (&before.call, before.transcript))
+            || (self.company_read && self.company != before.company)
+            || (self.site && !before.site)
     }
 }
 
 /// 覚えている答え 1 つ
+#[derive(Clone)]
 struct AiRun {
     at: Instant,
     /// [`RUNNING`] / [`ANSWERED`] / [`FAILED`]。`Shared::peek` はだれかが受け取るまで空なので、別に持つ
@@ -2545,6 +2557,9 @@ struct AiRun {
     /// 答えを作った材料
     stamp: Stamp,
     answer: SharedAnswer,
+    /// 作り直しの前の答え (材料が同じもの)。この依頼が失敗したら、これに戻す
+    /// (枠切れの「作り直す」を何度押しても、前の答えが出るように)
+    back: Option<Box<AiRun>>,
 }
 
 impl AiRun {
@@ -2643,12 +2658,24 @@ impl AiRuns {
         let today = now.date_naive();
         let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let AiMap { by_prompt, by_deal } = &mut *g;
+        // 失敗した作り直しは、前の答えに戻す
+        for r in by_prompt.values_mut() {
+            if r.state() == FAILED {
+                if let Some(b) = r.back.take() {
+                    *r = *b;
+                }
+            }
+        }
         by_prompt.retain(|_, r| r.keep(today));
         by_deal.retain(|_, k| by_prompt.contains_key(k));
         // 欠けのある材料の答えは、開く前に作っても 30 分だけ覚える
         let mut until = (why == AskFor::Ahead && stamp.complete).then_some(today);
         let mut changed = None;
-        let mut fallback = None;
+        let mut fallback: Option<AiRun> = None;
+        let back_of = |r: &AiRun| AiRun {
+            back: None,
+            ..r.clone()
+        };
         let found = |r: &mut AiRun| {
             if why == AskFor::Ahead && r.stamp.complete {
                 r.until = Some(today);
@@ -2663,7 +2690,7 @@ impl AiRuns {
         };
         if let Some(k) = by_deal.get(deal).copied() {
             if let Some(r) = by_prompt.get_mut(&k) {
-                if !r.stamp.same(stamp) {
+                if stamp.changed_from(&r.stamp) {
                     // 前の答えの後で電話などが変わった。走っている途中でも、新しい材料で聞き直す
                     changed = Some(r.made_ahead);
                 } else if r.state() == RUNNING || why != AskFor::Fresh {
@@ -2672,7 +2699,7 @@ impl AiRuns {
                 } else {
                     // 作り直しで聞き直す。失敗したら前の答えを出す
                     if r.state() == ANSWERED {
-                        fallback = Some(r.prev());
+                        fallback = Some(back_of(r));
                     }
                 }
                 // 開く前に作った答えを作り直したなら、新しい答えもその日の終わりまで覚える
@@ -2688,8 +2715,8 @@ impl AiRuns {
                 by_deal.insert(deal.to_string(), key);
                 return a;
             }
-            if fallback.is_none() && r.state() == ANSWERED {
-                fallback = Some(r.prev());
+            if fallback.is_none() && r.state() == ANSWERED && !stamp.changed_from(&r.stamp) {
+                fallback = Some(back_of(r));
             }
             if stamp.complete {
                 until = until.or(r.until);
@@ -2735,6 +2762,7 @@ impl AiRuns {
                 made_ahead,
                 stamp: stamp.clone(),
                 answer: shared.clone(),
+                back: fallback.clone().map(Box::new),
             },
         );
         by_deal.insert(deal.to_string(), key);
@@ -2743,7 +2771,7 @@ impl AiRuns {
             asked: now,
             ahead: made_ahead,
             changed,
-            fallback,
+            fallback: fallback.as_ref().map(AiRun::prev),
         }
     }
 
@@ -2752,6 +2780,9 @@ impl AiRuns {
     fn age(&self, by: Duration) {
         for r in self.map.lock().unwrap().by_prompt.values_mut() {
             r.at -= by;
+            if let Some(b) = r.back.as_mut() {
+                b.at -= by;
+            }
         }
     }
 }
@@ -3073,6 +3104,8 @@ async fn build_sheet_out(
                     transcript: m.transcript().is_some(),
                     company: m.primary_company.clone(),
                     site: site_text.is_some(),
+                    call_read: m.calls_read,
+                    company_read: m.company_checked,
                     complete: !unread
                         && !site_late
                         && !matches!(
@@ -4537,6 +4570,8 @@ mod tests {
             company: company.map(str::to_string),
             site,
             complete: call.is_some() && transcript && company.is_some(),
+            call_read: true,
+            company_read: true,
         }
     }
 
@@ -4635,6 +4670,191 @@ mod tests {
         assert_eq!(g.changed, Some(true));
         g.answer.await.unwrap();
         assert_eq!(ai.asked().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn what_could_not_be_read_this_time_is_not_compared() {
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+        let morning = at("2027-01-05T08:10:00+09:00");
+        let later = at("2027-01-05T14:10:00+09:00");
+        let both = stamp(Some("8001"), true, Some("9001"), true);
+        let runs = AiRuns::default();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        runs.answer("朝の依頼", &ai, "7001", morning, AskFor::Ahead, &both)
+            .answer
+            .await
+            .unwrap();
+        runs.age(Duration::from_secs(3 * 3600));
+        // a: サイトだけが時間切れ
+        let site_late = Stamp {
+            site: false,
+            complete: false,
+            ..both.clone()
+        };
+        // b: 電話の読み取りが一時的に失敗
+        let call_unread = Stamp {
+            call: None,
+            transcript: false,
+            call_read: false,
+            complete: false,
+            ..both.clone()
+        };
+        // 会社の読み取りが一時的に失敗 (サイトも読まない)
+        let company_unread = Stamp {
+            company: None,
+            company_read: false,
+            site: false,
+            complete: false,
+            ..both.clone()
+        };
+        // c: 読めたり読めなかったりが続いても、朝の答えを使い続ける
+        for (i, st) in [&site_late, &call_unread, &company_unread, &both, &site_late]
+            .into_iter()
+            .enumerate()
+        {
+            let a = runs.answer(
+                &format!("昼の依頼 {i}"),
+                &ai,
+                "7001",
+                later,
+                AskFor::Open,
+                st,
+            );
+            assert_eq!(a.changed, None, "{i}");
+            assert!(a.ahead, "{i}");
+            assert_eq!(a.asked, morning, "{i}");
+        }
+        assert_eq!(ai.asked().len(), 1);
+        // 人が「作り直す」を押したときは、今回読めなかった所があっても聞き直す
+        let f = runs.answer(
+            "昼の依頼 f",
+            &ai,
+            "7001",
+            later,
+            AskFor::Fresh,
+            &call_unread,
+        );
+        f.answer.await.unwrap();
+        assert_eq!(ai.asked().len(), 2);
+
+        // 朝に読めなかった所が今回読めたときは聞き直す (サイトは 読めなかった → 読めた のときだけ)
+        let runs = AiRuns::default();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        runs.answer("朝の依頼", &ai, "7001", morning, AskFor::Ahead, &site_late)
+            .answer
+            .await
+            .unwrap();
+        let g = runs.answer("昼の依頼", &ai, "7001", later, AskFor::Open, &both);
+        assert_eq!(g.changed, Some(true));
+        g.answer.await.unwrap();
+        assert_eq!(ai.asked().len(), 2);
+        let runs = AiRuns::default();
+        runs.answer(
+            "朝の依頼",
+            &ai,
+            "7001",
+            morning,
+            AskFor::Ahead,
+            &call_unread,
+        )
+        .answer
+        .await
+        .unwrap();
+        let h = runs.answer("昼の依頼", &ai, "7001", later, AskFor::Open, &both);
+        assert_eq!(h.changed, Some(true));
+    }
+
+    #[tokio::test]
+    async fn opening_while_calls_are_unreadable_shows_the_morning_answer() {
+        let good = fake_hubspot(hs(false)).await;
+        let bad = {
+            let mut h = hs(false);
+            h.calls_fail = true;
+            fake_hubspot(h).await
+        };
+        let runs = AiRuns::default();
+        let net = site();
+        let ai = FakeAi::new(ANSWER, Duration::from_millis(300));
+        let mut ctx = DraftCtx::for_test(Some(good), None);
+        ctx.now = chrono::DateTime::parse_from_rfc3339("2026-12-15T08:10:00+09:00").unwrap();
+        build_sheet_out(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &runs,
+            &net,
+            Budgets {
+                part: Duration::from_secs(5),
+                ai_min: Duration::from_millis(10),
+                ahead: true,
+                ..BUDGETS
+            },
+        )
+        .await
+        .expect("下書き");
+        runs.age(Duration::from_secs(6 * 3600));
+        // 14:10 に開いたら、電話だけ読めなかった
+        let mut ctx = DraftCtx::for_test(Some(bad), None);
+        ctx.now = chrono::DateTime::parse_from_rfc3339("2026-12-15T14:10:00+09:00").unwrap();
+        let d = &build_sheet(
+            &task("7001"),
+            &ctx,
+            FlowSwitchMode::Button,
+            Some(&ai),
+            &runs,
+            &net,
+            Budgets {
+                part: Duration::from_millis(200),
+                ai_min: Duration::from_millis(10),
+                ..BUDGETS
+            },
+        )
+        .await
+        .expect("下書き")[0];
+        assert_eq!(ai.asked().len(), 1);
+        assert!(!d.pending);
+        let body = d.body_text.as_deref().unwrap_or_default();
+        assert!(body.contains("架空市の運送会社"), "{body}");
+        assert!(body.contains("（開く前に作っておいたもの）"), "{body}");
+        assert!(
+            d.warnings
+                .iter()
+                .any(|w| w.contains("電話の関連を読めませんでした")),
+            "{:?}",
+            d.warnings
+        );
+        assert!(
+            !d.warnings.iter().any(|w| w.contains("電話などが変わった")),
+            "{:?}",
+            d.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn pressing_rebuild_twice_while_out_of_quota_keeps_the_morning_answer() {
+        let now = chrono::DateTime::parse_from_rfc3339("2027-01-05T15:00:00+09:00").unwrap();
+        let runs = AiRuns::default();
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        runs.answer("朝の依頼", &ai, "7001", now, AskFor::Ahead, &full())
+            .answer
+            .await
+            .unwrap();
+        runs.age(Duration::from_secs(3 * 3600));
+        let fail = FailAi(Arc::new(Mutex::new(0)));
+        for i in 0..3 {
+            let a = runs.answer("朝の依頼", &fail, "7001", now, AskFor::Fresh, &full());
+            assert!(a.answer.await.is_err(), "{i}");
+            let p = a.fallback.expect("前の答え");
+            assert!(p.ahead, "{i}");
+            assert!(p.answer.await.is_ok(), "{i}");
+        }
+        assert_eq!(*fail.0.lock().unwrap(), 3);
+        // その後にただ開けば、朝の答えを使う (聞き直さない)
+        let b = runs.answer("朝の依頼 2", &fail, "7001", now, AskFor::Open, &full());
+        assert!(b.ahead);
+        assert!(b.answer.await.is_ok());
+        assert_eq!(*fail.0.lock().unwrap(), 3);
     }
 
     #[tokio::test]
