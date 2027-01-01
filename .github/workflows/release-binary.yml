@@ -77,6 +77,8 @@ jobs:
         env:
           COMMIT: ${{ steps.commit.outputs.commit }}
         run: |
+          # 画像では download_app_binary.sh が書くファイル。環境変数は、これを読む前の版を作り直すときのため
+          echo "$COMMIT" > "$RUNNER_TEMP/out/rust_dashboard.commit"
           docker run --rm -e RENDER_GIT_COMMIT="$COMMIT" -v "$RUNNER_TEMP/out:/out:ro" \
             debian:bookworm-slim bash -euc '
               apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates libssl3 curl >/dev/null

@@ -1,6 +1,6 @@
 //! 「本番に出ていない」の見張り (2-14)。**読むだけ**。
 //!
-//! 動いている版 (`RENDER_GIT_COMMIT`) が、main に次の版が入ってから 24 時間 (設定) たっても古いままなら知らせる。
+//! 動いている版 (`app_commit`) が、main に次の版が入ってから 24 時間 (設定) たっても古いままなら知らせる。
 //! 2026-12-30 に、ビルドの時間切れで新しい版が出なくなったのに、だれにも知らせが来なかったため。
 //!
 //! - 公開リポジトリの commit の一覧だけを読む (鍵が無くても読める。回数の上限があるので、成功も失敗も 1 時間覚える)
@@ -82,11 +82,14 @@ async fn read(
     None
 }
 
-/// 見張りの 1 行。まだ待つ時間の中・版が新しい・読めない・本番でないときは None
+/// 見張りの 1 行。まだ待つ時間の中・版が新しい・読めない・本番でないときは None。
+/// 本番なのに動いている版が分からなければ、見られないと出す
 pub async fn check(now: DateTime<FixedOffset>) -> Option<WatchRow> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let own = env("RENDER_GIT_COMMIT")?;
     let repo = env("RENDER_GIT_REPO_SLUG").filter(|r| valid_repo(r))?;
+    let Some(own) = crate::app_commit::get() else {
+        return Some(unknown());
+    };
     let branch = env("RENDER_GIT_BRANCH")
         .filter(|b| {
             b.chars()
@@ -103,7 +106,7 @@ pub async fn check(now: DateTime<FixedOffset>) -> Option<WatchRow> {
                     "https://api.github.com",
                     &repo,
                     &branch,
-                    &own,
+                    own,
                 )
                 .await;
                 *seen = Some((now, since));
@@ -112,7 +115,18 @@ pub async fn check(now: DateTime<FixedOffset>) -> Option<WatchRow> {
         }
     }?;
     let hours = num(env(ENV_DEPLOY_HOURS), DEFAULT_DEPLOY_HOURS, 1..=24 * 14);
-    row(&own, since, hours, now)
+    row(own, since, hours, now)
+}
+
+fn unknown() -> WatchRow {
+    WatchRow {
+        source: SOURCE.into(),
+        name: "番号が分からない".into(),
+        state: WatchState::Unseen,
+        last_at: None,
+        stopped_days: None,
+        note: "動いている版の番号が画像に入っていません。新しい版が出ているかを見張れず、決まった時刻の反映も止まります".into(),
+    }
 }
 
 fn row(
@@ -128,7 +142,7 @@ fn row(
         last_at: None,
         stopped_days: Some(days_since(since, now)),
         note: format!(
-            "{} より後に main に入った版が、本番に出ていません。Render のデプロイの記録を見てください",
+            "{} より後に main に入った版が、本番に出ていません。Render のデプロイの記録と、反映を止めるブランチ (deploy-hold) が残っていないかを見てください",
             md(since)
         ),
     })

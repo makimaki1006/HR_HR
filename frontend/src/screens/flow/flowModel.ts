@@ -331,7 +331,7 @@ export function taskLinks(task: FlowTask, isAdmin: boolean): TaskLink[] {
 
 /**
  * 件数だけの行から開く架電一覧が、行の件数と合わない理由。一覧を開く行でなければ null。
- * 一覧には日数・次の予定の条件が付かない。架電一覧の表に無いステージの取引は、開いても出ない（D176。J04 は行の文に書いてあるので、ここでは重ねない）。
+ * 一覧には日数・次の予定の条件が付かない。
  */
 export function listNote(task: FlowTask): string | null {
   // 再架電日が来た取引 (J04c・J04f・J04g) の並びは、担当者への通話も見て「かけた」を分けるので、件数が少し違う (D247)
@@ -339,11 +339,9 @@ export function listNote(task: FlowTask): string | null {
     return "件数は取引に残った電話の記録で数えています。開いた並びは担当者への通話も見るので、数が少し違うことがあります。";
   }
   if (!hasMembers(task) || !task.app_url?.startsWith(`${CRM_TOP}?`)) return null;
-  const more =
-    "この一覧には、まだ日数がたっていない、先の予定が入っているなど、対象でない取引も入ります。対象の取引だけを見るときは「取引を並べる」を押してください。";
-  return task.junction === "J03"
-    ? `${more}リクロジエージェントの新しい「未済」は、対象に入っていても架電一覧には出ません。`
-    : more;
+  return (
+    "この一覧には、まだ日数がたっていない、先の予定が入っているなど、対象でない取引も入ります。対象の取引だけを見るときは「取引を並べる」を押してください。"
+  );
 }
 
 /** 担当 1 人（管理者の「全員」を人で絞る欄）。 */
