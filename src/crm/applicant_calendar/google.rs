@@ -147,6 +147,73 @@ impl GoogleCalendar {
             urlencoding::encode(&self.calendar_id)
         )
     }
+
+    /// この間の、空いていない時間 (読むだけ)。許可した本人のカレンダーなので、中身は返さず時間だけを使う
+    pub async fn busy(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, CalError> {
+        let mut out = Vec::new();
+        let mut page: Option<String> = None;
+        for _ in 0..10 {
+            let at = |t: DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Secs, true);
+            let mut q: Vec<(&str, String)> = vec![
+                ("timeMin", at(from)),
+                ("timeMax", at(to)),
+                ("singleEvents", "true".into()),
+                ("maxResults", "250".into()),
+            ];
+            if let Some(p) = &page {
+                q.push(("pageToken", p.clone()));
+            }
+            let r = (self.http.get(self.events_url()))
+                .bearer_auth(&self.token)
+                .query(&q)
+                .send()
+                .await
+                .map_err(|_| CalError::Network)?;
+            if !r.status().is_success() {
+                return Err(status_error(r).await);
+            }
+            let v: Value = r.json().await.map_err(|_| CalError::Network)?;
+            out.extend(busy_of(&v));
+            page = v["nextPageToken"].as_str().map(str::to_string);
+            if page.is_none() {
+                return Ok(out);
+            }
+        }
+        // 読み切れなければ、空いているとは言えない
+        Err(CalError::Status(0))
+    }
+}
+
+/// 予定の一覧から、空いていない時間を取り出す。「予定なし」の表示・本人が断った会議・勤務場所は外す。
+/// 時刻を読めない予定は、1 日の予定とみなす
+pub(super) fn busy_of(v: &Value) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let edge = |e: &Value| -> Option<DateTime<Utc>> {
+        if let Some(t) = e["dateTime"].as_str() {
+            return Some(DateTime::parse_from_rfc3339(t).ok()?.with_timezone(&Utc));
+        }
+        let day: chrono::NaiveDate = e["date"].as_str()?.parse().ok()?;
+        let midnight = day.and_hms_opt(0, 0, 0)?;
+        Some(midnight.and_utc() - chrono::Duration::hours(9))
+    };
+    (v["items"].as_array().into_iter().flatten())
+        .filter(|e| {
+            let declined = (e["attendees"].as_array().into_iter().flatten())
+                .any(|a| a["self"] == true && a["responseStatus"] == "declined");
+            e["status"] != "cancelled"
+                && e["transparency"] != "transparent"
+                && e["eventType"] != "workingLocation"
+                && !declined
+        })
+        .filter_map(|e| {
+            let start = edge(&e["start"])?;
+            let end = edge(&e["end"]).unwrap_or(start + chrono::Duration::days(1));
+            Some((start, end))
+        })
+        .collect()
 }
 
 impl CalendarApi for GoogleCalendar {

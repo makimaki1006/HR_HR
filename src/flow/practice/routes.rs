@@ -9,6 +9,7 @@
 //! - `POST /api/flow/practice/settle`: 「分からない」の結果を、相手の画面で確かめて入れる
 //! - `GET /api/flow/practice/calendar/authorize`: オーナー本人のカレンダーの許可を取りに Google へ移る
 //! - `GET`・`POST /api/flow/practice/handover`: アポの引き渡しの今と、FS を選ぶ・続きを動かす
+//! - `GET`・`PUT /api/flow/practice/first-dates`: 初回 MTG の候補日と、予定の合う CS
 //! - `GET`・`POST /api/flow/practice/first-mtg`: 初回 MTG の今と、担当の CS と日時を決める・続きを動かす
 //!
 //! 書く口は、変えた後の全体 (「やること」の口は一覧) を返す。
@@ -28,7 +29,7 @@ use ts_rs::TS;
 use super::config::PracticeEnv;
 use super::cycle::{FlowPracticeStep, PracticeFlow};
 use super::gate::{action_id, Act, Gate, Stopped};
-use super::{calendar, first_mtg, handover, store, MARK};
+use super::{calendar, first_dates, first_mtg, handover, store, MARK};
 use crate::audit::AuditDb;
 use crate::crm::applicant_calendar::google::SCOPE;
 use crate::crm::applicant_calendar::routes::tx_cookie;
@@ -69,6 +70,8 @@ pub(crate) fn router_with(
         )
         .route("/api/flow/practice/handover", routing::get(handover_get))
         .route("/api/flow/practice/handover", routing::post(handover_run))
+        .route("/api/flow/practice/first-dates", routing::get(dates_get))
+        .route("/api/flow/practice/first-dates", routing::put(dates_put))
         .route("/api/flow/practice/first-mtg", routing::get(first_mtg_get))
         .route("/api/flow/practice/first-mtg", routing::post(first_mtg_run))
         .route("/api/flow/practice/clock", routing::put(put_clock))
@@ -188,6 +191,7 @@ pub struct FlowPracticeTasks {
 
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     FlowPracticeHandover::export_all(cfg).expect("FlowPracticeHandover");
+    first_dates::FlowPracticeDates::export_all(cfg).expect("FlowPracticeDates");
     FlowPractice::export_all(cfg).expect("FlowPractice");
     FlowPracticeTasks::export_all(cfg).expect("FlowPracticeTasks");
 }
@@ -639,6 +643,55 @@ async fn handover_run(
         Err(_) => Some("途中で止まりました。開き直して確かめてください".into()),
     };
     handover_view(&gate, &b.deal_id, stopped).await
+}
+
+// ---------------------------------------------------------------------------
+// 初回 MTG の候補日と、予定の合う CS (読むのは、候補日を保存した後だけ)
+// ---------------------------------------------------------------------------
+
+async fn dates_view(state: &Arc<AppState>, env: PracticeEnv, deal_id: &str) -> Response {
+    let look = first_dates::look(calendar::service(&env, state.audit.clone()));
+    let loads = first_dates::loads().await;
+    match first_dates::view(&Gate::with_env(state, env), deal_id, &look, loads).await {
+        Ok(v) => ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response(),
+        Err(Stopped(m)) => err(StatusCode::UNPROCESSABLE_ENTITY, "stopped", &m),
+    }
+}
+
+async fn dates_get(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Query(q): Query<HandoverQuery>,
+) -> Response {
+    if let Err(r) = boss(&session, &state, &ctx).await {
+        return r;
+    }
+    dates_view(&state, (ctx.env)(), &q.deal).await
+}
+
+#[derive(Deserialize)]
+struct DatesBody {
+    deal_id: String,
+    /// 始まりの日時 (`YYYY-MM-DDTHH:MM`)。前の候補日は全部入れ替わる
+    dates: Vec<String>,
+}
+
+async fn dates_put(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    request: axum::extract::Request,
+) -> Response {
+    let (email, _, b) = match write::<DatesBody>(&session, &state, &ctx, request).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let gate = Gate::with_env(&state, (ctx.env)());
+    match first_dates::save(&gate, &b.deal_id, &b.dates, &email).await {
+        Ok(()) => dates_view(&state, (ctx.env)(), &b.deal_id).await,
+        Err(Stopped(m)) => err(StatusCode::UNPROCESSABLE_ENTITY, "stopped", &m),
+    }
 }
 
 // ---------------------------------------------------------------------------

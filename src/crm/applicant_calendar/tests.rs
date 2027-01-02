@@ -1201,3 +1201,38 @@ fn date_search_splits_over_five_props() {
     assert_eq!(bodies[0]["filterGroups"].as_array().unwrap().len(), 5);
     assert_eq!(bodies[1]["filterGroups"].as_array().unwrap().len(), 2);
 }
+
+/// 空いていない時間だけを取り出す。「予定なし」の表示・断った会議・勤務場所・取り消した予定は外す
+#[test]
+fn 予定の一覧から空いていない時間だけを取り出す() {
+    let t = |d: &str| serde_json::json!({ "dateTime": d });
+    let (s, e) = (
+        t("2027-01-20T10:00:00+09:00"),
+        t("2027-01-20T11:00:00+09:00"),
+    );
+    let with = |extra: serde_json::Value| {
+        let mut v = serde_json::json!({"status": "confirmed", "start": s, "end": e});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v
+    };
+    let me = |r: &str| serde_json::json!([{"self": true, "responseStatus": r}]);
+    let list = serde_json::json!({"items": [
+        with(serde_json::json!({"attendees": me("accepted")})),
+        with(serde_json::json!({"attendees": me("declined")})),
+        with(serde_json::json!({"transparency": "transparent"})),
+        with(serde_json::json!({"eventType": "workingLocation"})),
+        with(serde_json::json!({"status": "cancelled"})),
+        // 終日の予定は、日本の 0 時から 0 時まで
+        {"start": {"date": "2027-01-21"}, "end": {"date": "2027-01-22"}},
+    ]});
+    let got: Vec<_> = (super::google::busy_of(&list).into_iter())
+        .map(|(a, b)| (a.to_rfc3339(), b.to_rfc3339()))
+        .collect();
+    let want = [
+        ("2027-01-20T01:00:00+00:00", "2027-01-20T02:00:00+00:00"),
+        ("2027-01-20T15:00:00+00:00", "2027-01-21T15:00:00+00:00"),
+    ];
+    assert_eq!(got, want.map(|(a, b)| (a.to_string(), b.to_string())));
+}

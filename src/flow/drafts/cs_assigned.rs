@@ -423,7 +423,7 @@ fn zoom_status(status: u16) -> Result<(), ZoomState> {
 }
 
 /// 担当 1 人の Zoom の「これからの会議」（`GET /users/{メール}/meetings?type=upcoming`）。
-pub(super) async fn read_zoom(email: &str, now: DateTime<FixedOffset>) -> ZoomState {
+pub(crate) async fn read_zoom(email: &str, now: DateTime<FixedOffset>) -> ZoomState {
     let Some(zoom) = ZoomClient::from_env() else {
         return ZoomState::NotConfigured;
     };

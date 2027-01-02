@@ -7,6 +7,7 @@ import type { FlowPractice } from '../../generated/FlowPractice';
 import type { FlowPracticeDeal } from '../../generated/FlowPracticeDeal';
 import type { FlowPracticeLog } from '../../generated/FlowPracticeLog';
 import { jstText } from './CalendarPanel';
+import { PracticeFirstDates } from './PracticeFirstDates';
 import { PracticeHandover } from './PracticeHandover';
 import { PracticeTasks } from './FlowPracticeTasks';
 import { describeApiError, useApiGet } from './useApiGet';
@@ -176,6 +177,16 @@ function View({ initial, fixture }: { initial: FlowPractice; fixture: boolean })
       <CalendarCard state={data.calendar} fixture={fixture} />
       {data.deals.filter((d) => d.blocked === '' && d.frame_stage !== '').map((d) => (
         <PracticeHandover
+          key={d.id}
+          dealId={d.id}
+          dealName={d.name}
+          refreshKey={data.log}
+          fixture={fixture}
+          onDone={() => { send(() => apiGet<FlowPractice>(PATH, WAIT)); }}
+        />
+      ))}
+      {data.deals.filter((d) => d.blocked === '').map((d) => (
+        <PracticeFirstDates
           key={d.id}
           dealId={d.id}
           dealName={d.name}

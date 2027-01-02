@@ -58,6 +58,8 @@ async fn hs(State(f): State<Shared<Fake>>, req: Request) -> Response {
             o("501", "架空 太郎", BOSS, "管理"),
             o("601", "架空 花子", "hanako@f-a-c.co.jp", "新規営業"),
             o("602", "架空 次郎", "jiro@f-a-c.co.jp", "BPO_リクロジ"),
+            o("603", "架空 三郎", "saburo@f-a-c.co.jp", "コンサル営業"),
+            o("604", "架空 四郎", "shiro@f-a-c.co.jp", "コンサル営業"),
         ]}))
         .into_response();
     }

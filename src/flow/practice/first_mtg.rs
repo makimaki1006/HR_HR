@@ -26,7 +26,7 @@ use crate::flow::records::{self, SaveError, Who, FIRST_MTG_AT, FIRST_MTG_DATE};
 use crate::flow::rules::CONTRACT_TYPE;
 
 /// 初回 MTG の長さ
-const MINUTES: u32 = 90;
+pub(super) const MINUTES: u32 = 90;
 /// 会議と予定の名前の頭
 const BASE: &str = "初回";
 /// 選んだ記録の名前の頭
@@ -36,11 +36,16 @@ const NEW_CONTRACT: [&str; 3] = ["新規契約", "CS - 新規契約深耕", "CS 
 const AGAIN: &str =
     "選んだ後に、担当か初回 MTG の日時が変わっています。担当の CS と日時を選び直してください";
 
+/// 新しい契約か (契約種別の欄だけで見る)
+pub(super) fn is_new(kind: Option<&str>) -> bool {
+    kind.is_none_or(|t| NEW_CONTRACT.contains(&t))
+}
+
 /// 責任者が選んだ 1 組
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Pick {
-    cs: String,
-    at: NaiveDateTime,
+pub(super) struct Pick {
+    pub cs: String,
+    pub at: NaiveDateTime,
 }
 
 impl Pick {
@@ -64,7 +69,8 @@ fn is_mine(r: &LogRow) -> bool {
     is_pick(r) || r.drafter != FRAME && r.draft_id.starts_with(BASE)
 }
 
-async fn rows_of(
+/// 実行の記録と、最後に選ばれた 1 組
+pub(super) async fn rows_of(
     gate: &Gate,
     deal_id: &str,
     now: DateTime<Utc>,
@@ -129,8 +135,7 @@ impl Deal {
 
     /// この人とこの日時で進めてよいか。よければ会議を持つ人
     fn host(&self, p: &Pick) -> Result<Me, String> {
-        let kind = self.prop(CONTRACT_TYPE);
-        if kind.is_some_and(|t| !NEW_CONTRACT.contains(&t)) {
+        if !is_new(self.prop(CONTRACT_TYPE)) {
             return Err(
                 "新しい契約ではない（契約種別の欄）ので、初回 MTG の会議も案内も出しません".into(),
             );

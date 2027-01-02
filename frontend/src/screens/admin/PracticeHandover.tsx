@@ -1,9 +1,10 @@
 // アポの引き渡し: FS を選ぶと、担当替え → Zoom の会議 → 自分のカレンダー → 案内のメール が続けて動く。【練習】の取引だけ、オーナーだけ。
 // 初回 MTG (担当の CS と日時が決まった後) も、同じ形の段なので同じ部品で出す。
 import { useEffect, useState } from 'react';
-import { ApiHttpError, apiGet, apiPost, type ApiResult } from '../../api/client';
+import { apiGet, apiPost, type ApiResult } from '../../api/client';
 import type { FlowActionState } from '../../generated/FlowActionState';
 import type { FlowPracticeHandover } from '../../generated/FlowPracticeHandover';
+import { messageOf } from './practiceMessage';
 
 /** どちらの流れか */
 const FLOWS = {
@@ -14,11 +15,6 @@ const FLOWS = {
 const WAIT = { timeoutMs: 180_000 };
 
 const MARK: Record<FlowActionState, string> = { reserved: '… 実行の途中', done: '✓ できた', failed: '× できなかった', unknown: '？ 分からない' };
-
-function messageOf(e: unknown): string {
-  const message = e instanceof ApiHttpError ? (e.body as { message?: unknown } | undefined)?.message : undefined;
-  return typeof message === 'string' && message !== '' ? message : '読めませんでした。画面を開き直してください';
-}
 
 interface Props {
   flow?: keyof typeof FLOWS;
@@ -59,7 +55,7 @@ export function PracticeHandover({ flow = 'handover', dealId, dealName, refreshK
     });
   };
 
-  // 担当の CS と日時を決めるのは「やること」の画面。決まるまでは、ここには出さない
+  // 担当の CS と日時を決めるのは PracticeFirstDates。決まるまでは、ここには出さない
   if (flow === 'first-mtg' && error === '' && (data === null || data.steps.length === 0)) return null;
 
   return (
