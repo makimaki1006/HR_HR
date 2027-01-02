@@ -72,16 +72,27 @@ export function dealPageUrl(dealId: string): string {
   return `/app/job-copy?deal=${encodeURIComponent(dealId)}`;
 }
 
-/** URL の ?deal= (数字だけ) と ?run= を読む。 */
+/** URL の ?deal= (数字だけ) と ?run= と ?from= (開いた「やること」の番号。その案件の行だけ) を読む。 */
 export function readDraftQuery(search: string): {
   dealId: string;
   runId: string;
+  fromTask: string;
 } {
   const query = new URLSearchParams(search);
   const deal = query.get("deal") ?? "";
   const run = query.get("run") ?? "";
+  const from = query.get("from") ?? "";
+  const dealId = /^\d{1,30}$/.test(deal) ? deal : "";
   return {
-    dealId: /^\d{1,30}$/.test(deal) ? deal : "",
+    dealId,
     runId: /^[0-9a-f-]{36}$/i.test(run) ? run : "",
+    // 「やること」の番号は「決まり:取引:時刻…」の形。別の案件の行は受けない
+    fromTask:
+      dealId &&
+      from.length <= 200 &&
+      /^[A-Za-z0-9]+:\d{1,30}:[A-Za-z0-9:_.-]*$/.test(from) &&
+      from.split(":")[1] === dealId
+        ? from
+        : "",
   };
 }

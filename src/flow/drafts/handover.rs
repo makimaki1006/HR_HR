@@ -231,7 +231,14 @@ impl Drafter for Handover {
                 ..Default::default()
             });
 
-            Ok(vec![FlowDraft {
+            // 初回 MTG の準備の行では、求人の初稿に渡す欄 (求人に使う欄だけ) も別に出す (A24)
+            let job_fields = ["J19d", "J19e"].contains(&task.junction.as_str()).then(|| {
+                job_fields_draft(
+                    note.map(|n| (n.text("shokushu"), n.text("ninzuu"), n.text("itsumade"))),
+                )
+            });
+
+            let mut out = vec![FlowDraft {
                 id: "handover".into(),
                 kind: FlowDraftKind::Doc,
                 title: match note {
@@ -258,9 +265,233 @@ impl Drafter for Handover {
                 sources,
                 warnings,
                 ..Default::default()
-            }])
+            }];
+            out.extend(job_fields);
+            Ok(out)
         })
     }
+}
+
+/// 初稿に渡す欄 (求人に使う欄だけ)。商談メモにあるのは職種・人数・いつまでだけなので、ほかは空のまま。
+/// 契約の金額・プラン・予算・他社・困りごと・約束・担当の評価・社内の都合は、項目ごと渡さない。
+/// メモの言い回しはそのまま渡さない: 職種は名前だけ、人数は数だけ、時期は年月だけを取り出し、
+/// 取り出せなければ空にする。元の言い回しは根拠 (`source`) にだけ出す
+fn job_fields_draft(note: Option<(&str, &str, &str)>) -> FlowDraft {
+    use crate::job_gen::auto::HANDOVER_FIELDS;
+    let (shokushu, ninzuu, itsumade) = note.unwrap_or(("", "", ""));
+    let clean = |v: &str| {
+        let v = v.trim();
+        (!v.is_empty() && v != EMPTY).then(|| v.to_string())
+    };
+    let (job, sensitive) = job_name(shokushu);
+    let picked = |label: &str| -> Option<(Option<String>, &'static str, Option<String>)> {
+        match label {
+            "職種" => Some((job.clone(), "商談メモの「職種」", clean(shokushu))),
+            "募集の人数" => Some((headcount(ninzuu), "商談メモの「人数」", clean(ninzuu))),
+            "入社の希望の時期" => Some((
+                hire_month(itsumade),
+                "商談メモの「いつまでに採用したいか」",
+                clean(itsumade),
+            )),
+            _ => None,
+        }
+    };
+    let fields: Vec<FlowDraftField> = HANDOVER_FIELDS
+        .iter()
+        .map(|label| match picked(label) {
+            Some((value, from, raw)) => FlowDraftField {
+                label: (*label).to_string(),
+                current: value.clone(),
+                proposed: None,
+                source: match (raw, value) {
+                    (None, _) => format!("{from}は空です"),
+                    (Some(raw), Some(_)) => format!("{from}「{raw}」から取り出しました"),
+                    (Some(raw), None) => format!("{from}「{raw}」から取り出せませんでした"),
+                },
+            },
+            None => FlowDraftField {
+                label: (*label).to_string(),
+                current: None,
+                proposed: None,
+                source: "引き継ぎにありません".into(),
+            },
+        })
+        .collect();
+    let body = fields
+        .iter()
+        .filter_map(|f| f.current.as_ref().map(|v| format!("{}：{v}", f.label)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut warnings = vec![
+        "初稿に渡すのは、求人に使う欄だけです（契約の金額・プラン・予算・他社・困りごと・約束は渡しません）。中身を確かめてから初稿を作ってください（仮の決め）。"
+            .to_string(),
+    ];
+    if sensitive {
+        warnings.push("商談メモの職種の欄に、性別・年齢や募集の背景が書かれていました。性別や年齢は求人に書けません。".into());
+    }
+    if job.is_none() && clean(shokushu).is_some() {
+        warnings.push("商談メモの職種の欄から、職種名だけを取り出せませんでした。根拠を見て、職種名を入れてください。".into());
+    }
+    if body.is_empty() {
+        warnings.push("商談メモに、求人に使う欄の記載がありません。".into());
+    }
+    FlowDraft {
+        id: "job_fields".into(),
+        kind: FlowDraftKind::Doc,
+        title: "初稿に渡す欄（求人に使う欄だけ）".into(),
+        body_text: Some(body),
+        fields,
+        warnings,
+        ..Default::default()
+    }
+}
+
+/// 職種の欄から職種名だけを取り出す。(職種名, 性別・年齢・背景が混ざっていたか)
+/// 当てにいかず、確かなものだけを残す: かっこの中と、読点・空白の後ろは渡さない。
+/// 職種名だけが残らなければ空にして、人に入れてもらう (元の言い回しは根拠に出る)
+fn job_name(raw: &str) -> (Option<String>, bool) {
+    const BACKGROUND: [&str; 8] = [
+        "募集背景",
+        "欠員",
+        "退職",
+        "ターゲット",
+        "年齢",
+        "希望",
+        "意向",
+        "発言",
+    ];
+    let mixed = |t: &str| {
+        crate::job_gen::auto::age_or_gender(t).is_some() || BACKGROUND.iter().any(|w| t.contains(w))
+    };
+    let sensitive = mixed(raw);
+    let mut kept = Vec::new();
+    // 職種名として読める先頭の部分だけを使う。見出し・文・連絡先などが出たら、そこで止める
+    // (古い形のメモでは、職種の欄にメモの残りが続いている)
+    for seg in raw.split(['／', '/', '\n']) {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let structural = seg.contains(['：', ':', '。', '「', '」', '@', '＠', '※'])
+            || seg.starts_with(|c: char| {
+                c.is_ascii_digit() || "０１２３４５６７８９①②③④⑤⑥⑦⑧⑨＜<・（(".contains(c)
+            });
+        if structural || kept.len() >= 4 {
+            break;
+        }
+        // かっこ・読点・空白から後ろは渡さない (「倉庫作業（Indeed で応募なし）」「現場監督、人手不足で急ぎ」)
+        let name = seg
+            .split(['（', '(', '、', '，', ',', ' ', '　'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let plain = !name.is_empty()
+            && name.chars().count() <= 30
+            && !mixed(name)
+            && !name.chars().any(|c| {
+                c.is_ascii_digit() || ('０'..='９').contains(&c) || "!?！？。「」）)".contains(c)
+            });
+        if !plain {
+            // 職種名として読めない部分が混ざった欄は、全部を空にする
+            return (None, sensitive);
+        }
+        kept.push(name.to_string());
+    }
+    ((!kept.is_empty()).then(|| kept.join("／")), sensitive)
+}
+
+/// 漢数字と数字を数にする (十の位まで)
+fn number(t: &str) -> Option<u32> {
+    let t: String = t
+        .chars()
+        .map(|c| match c {
+            '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap_or(c),
+            _ => c,
+        })
+        .collect();
+    if let Ok(n) = t.parse() {
+        return Some(n);
+    }
+    let digit = |c: char| {
+        "一二三四五六七八九"
+            .chars()
+            .position(|d| d == c)
+            .map(|i| i as u32 + 1)
+    };
+    let chars: Vec<char> = t.chars().collect();
+    match chars.as_slice() {
+        ['十'] => Some(10),
+        [c] => digit(*c),
+        ['十', b] => Some(10 + digit(*b)?),
+        [a, '十'] => Some(digit(*a)? * 10),
+        [a, '十', b] => Some(digit(*a)? * 10 + digit(*b)?),
+        _ => None,
+    }
+}
+
+/// 数の書き方 (数字・漢数字) を全部拾う
+fn numbers_in(raw: &str) -> usize {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[0-9０-９]+|[一二三四五六七八九十]+").expect("regex")
+    });
+    RE.find_iter(raw).count()
+}
+
+/// 人数の欄から数だけを取り出す (「1〜2名」「5名」)。確かなものだけを埋める:
+/// 数が 2 つ以上ある (「東京2名、大阪3名」「現在10名、あと2名」「2、3名」) ・「各」「ずつ」は空
+fn headcount(raw: &str) -> Option<String> {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"([0-9０-９]+|[一二三四五六七八九十]+)\s*(?:[〜~～\-－]\s*([0-9０-９]+|[一二三四五六七八九十]+))?\s*(?:名|人)",
+        )
+        .expect("regex")
+    });
+    if raw.contains("ずつ") || raw.contains('各') {
+        return None;
+    }
+    let mut found = RE.captures_iter(raw);
+    let c = found.next()?;
+    let used = if c.get(2).is_some() { 2 } else { 1 };
+    if found.next().is_some() || numbers_in(raw) != used {
+        return None;
+    }
+    let a = number(&c[1])?;
+    match c.get(2).and_then(|m| number(m.as_str())) {
+        Some(b) if b > a => Some(format!("{a}〜{b}名")),
+        Some(_) => None,
+        None => Some(format!("{a}名")),
+    }
+}
+
+/// 時期の欄から年月だけを取り出す (「2027年4月入社」)。年 (4 桁) と月の両方が書いてあるときだけ埋める。
+/// 「来年4月」「4月」「28年4月」「令和9年4月」、月が 2 つ以上ある書き方は空にする
+fn hire_month(raw: &str) -> Option<String> {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(^|[^0-9])([0-9]{4})\s*年\s*([0-9]{1,2})\s*月").expect("regex")
+    });
+    static MONTH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"([0-9]+|[一二三四五六七八九十]+)\s*(?:ヶ|か|カ|ケ)?\s*月")
+            .expect("regex")
+    });
+    // 全角の数字は半角にして読む
+    let t: String = raw
+        .chars()
+        .map(|c| match c {
+            '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap_or(c),
+            _ => c,
+        })
+        .collect();
+    if MONTH.find_iter(&t).count() != 1 {
+        return None;
+    }
+    let c = RE.captures(&t)?;
+    let year: i32 = c[2].parse().ok().filter(|y| (2000..=2100).contains(y))?;
+    let month: u32 = c[3].parse().ok().filter(|m| (1..=12).contains(m))?;
+    let joined = t.contains("入社");
+    Some(format!(
+        "{year}年{month}月{}",
+        if joined { "入社" } else { "" }
+    ))
 }
 
 /// 本文に入れる日付の文 (原文 + 直せた日付)。原文が無ければ `None`
@@ -421,6 +652,135 @@ mod tests {
         let cs = DRAFTER.build(&t, &ctx).await.expect("下書き");
         assert_eq!(cs[0].body_text, fs[0].body_text);
         assert_eq!(cs[0].audience, FlowAudience::Owner);
+    }
+
+    /// 初回 MTG の準備の行では、初稿に渡す欄 (求人に使う欄だけ) を別に出す。金額・困りごと・約束は入れない
+    #[tokio::test]
+    async fn 準備の行では求人に使う欄だけを別に出す() {
+        let (hs, _) = spawn(routes(&note_html(&[]), deal_props(&[]))).await;
+        let mut t = task();
+        t.junction = "J19d".into();
+        let ctx = DraftCtx::for_test(Some(hs), None);
+        let drafts = DRAFTER.build(&t, &ctx).await.expect("下書き");
+        assert_eq!(drafts.len(), 2);
+        let j = &drafts[1];
+        assert_eq!(j.id, "job_fields");
+        assert_eq!(j.audience, FlowAudience::Owner);
+        let labels: Vec<&str> = j.fields.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, crate::job_gen::auto::HANDOVER_FIELDS);
+        let body = j.body_text.as_deref().unwrap_or_default();
+        assert!(body.starts_with("職種："), "{body}");
+        // 引き継ぎの 4 行にある契約の値・困りごと・約束は、初稿に渡す欄に入れない
+        let full = drafts[0].body_text.as_deref().unwrap_or_default();
+        for line in full
+            .lines()
+            .filter(|l| l.starts_with("2.") || l.starts_with("4.") || l.starts_with("約束"))
+        {
+            let value = line.split_once('：').map_or("", |(_, v)| v);
+            for part in value.split('／').filter(|p| !p.trim().is_empty()) {
+                assert!(
+                    !body.contains(part.trim()),
+                    "{part} が渡す欄に入った: {body}"
+                );
+            }
+        }
+        // 引き継ぎの行 (J18) には出さない
+        let (only, _) = build_with(routes(&note_html(&[]), deal_props(&[]))).await;
+        assert_eq!(only.len(), 1);
+    }
+
+    #[test]
+    fn 職種は名前だけ_人数は数だけ_時期は年月だけを取り出す() {
+        // 古い形のメモ: 性別・人数・工場・背景・年齢が混ざる
+        let (job, sensitive) = job_name(
+            "組み立て作業スタッフ（男性1名希望）／機械加工スタッフ（1名）／対象工場： 本社工場／募集背景（欠員補充）：／ターゲット年齢： 20〜35歳くらい",
+        );
+        assert_eq!(
+            job.as_deref(),
+            Some("組み立て作業スタッフ／機械加工スタッフ")
+        );
+        assert!(sensitive);
+        // 職種の欄にメモの残り (見出し・金額・連絡先) が続いていても、先頭の職種名で止める
+        let (job, _) = job_name(
+            "検査スタッフ／② 選考フロー／本来はスタンダードプラン（月額22万円）／担当 a@example.test",
+        );
+        assert_eq!(job.as_deref(), Some("検査スタッフ"));
+        assert_eq!(
+            job_name("倉庫作業員／フォークリフト作業スタッフ"),
+            (Some("倉庫作業員／フォークリフト作業スタッフ".into()), false)
+        );
+        // かっこの中と、読点・空白の後ろは渡さない
+        for (raw, want) in [
+            ("倉庫作業（Indeed で応募なし）", "倉庫作業"),
+            ("施工管理(他社で決まらず)", "施工管理"),
+            ("現場監督、人手不足で急ぎ", "現場監督"),
+            ("施工管理 他社で決まらず", "施工管理"),
+        ] {
+            assert_eq!(job_name(raw).0.as_deref(), Some(want), "{raw}");
+        }
+        // 職種名だけが残らなければ空
+        assert_eq!(job_name("（未定）").0, None);
+        assert_eq!(job_name("2名くらいの現場の人").0, None);
+        assert_eq!(job_name("とにかく人が足りないので誰でも！").0, None);
+        assert_eq!(headcount("1〜2名").as_deref(), Some("1〜2名"));
+        assert_eq!(headcount("五名ほど").as_deref(), Some("5名"));
+        // 数が 2 つ以上ある・全体の数が決まらない書き方は空
+        for raw in [
+            "東京2名、大阪3名",
+            "現在10名、あと2名",
+            "1名から2名",
+            "2、3名",
+            "各四部署に五名ずつ入れたい",
+            "明確な基準はない",
+        ] {
+            assert_eq!(headcount(raw), None, "{raw}");
+        }
+        // 年 (4 桁) と月の両方があるときだけ埋める
+        assert_eq!(
+            hire_month("2027年4月入社までに応募を集めたい").as_deref(),
+            Some("2027年4月入社")
+        );
+        assert_eq!(hire_month("２０２８年３月頃").as_deref(), Some("2028年3月"));
+        for raw in [
+            "4月入社までに応募を集めたい",
+            "来年4月",
+            "28年4月",
+            "令和9年4月",
+            "3月末で退職、4月入社",
+            "2027年3月末で退職、2027年4月入社",
+            "気長に早め早めで",
+        ] {
+            assert_eq!(hire_month(raw), None, "{raw}");
+        }
+        let draft = job_fields_draft(Some((
+            "組み立て（男性希望）／検査スタッフ",
+            "各部署に五名ずつ",
+            "4月入社まで",
+        )));
+        let get = |l: &str| draft.fields.iter().find(|f| f.label == l).unwrap();
+        assert_eq!(
+            get("職種").current.as_deref(),
+            Some("組み立て／検査スタッフ")
+        );
+        assert_eq!(get("募集の人数").current, None);
+        assert!(get("募集の人数")
+            .source
+            .contains("「各部署に五名ずつ」から取り出せませんでした"));
+        // 年の無い時期は空にし、元の言い回しを根拠に出す
+        assert_eq!(get("入社の希望の時期").current, None);
+        assert!(get("入社の希望の時期")
+            .source
+            .contains("「4月入社まで」から取り出せませんでした"));
+        assert!(draft
+            .warnings
+            .iter()
+            .any(|w| w.contains("性別や年齢は求人に書けません")));
+        // 元の言い回しは本文 (渡す材料) に入れない
+        let body = draft.body_text.as_deref().unwrap_or_default();
+        assert!(
+            !body.contains("男性") && !body.contains("ずつ") && !body.contains("まで"),
+            "{body}"
+        );
     }
 
     #[tokio::test]
