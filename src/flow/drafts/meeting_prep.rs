@@ -71,6 +71,7 @@ use crate::hubspot::{AssociationRef, HubSpotClient, HubSpotRecord};
 use crate::job_gen::auto::{MiniMax, Think};
 use prepared::{Item, Sheet};
 
+mod media;
 mod prepared;
 pub mod prewarm;
 
@@ -263,6 +264,8 @@ const SITE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SITE_BUDGET: Duration = Duration::from_secs(12);
 /// HubSpot から材料を読む時間の上限
 const MATERIALS_BUDGET: Duration = Duration::from_secs(15);
+/// 会社の採用ページを読む時間の上限 (会社のサイトとは別)
+const RECRUIT_BUDGET: Duration = Duration::from_secs(8);
 /// この部品が返す時間の上限 (部品の打ち切り 40 秒より手前)
 const PART_BUDGET: Duration = Duration::from_secs(36);
 /// AI を呼ぶのに最低限ほしい時間 (これより残りが短ければ呼ばない)
@@ -296,6 +299,7 @@ const MAX_JOB_IDS: usize = 50;
 /// 出どころの名前 (AI への依頼文と、照合の鍵に使う)
 const SRC_CALL: &str = "アポの電話";
 const SRC_SITE: &str = "会社のサイト";
+const SRC_RECRUIT: &str = "会社の採用ページ";
 
 const DEFAULT_PROMPT: &str = "\
 次の資料は、ある会社との商談の前に読むためのものです。
@@ -1035,6 +1039,45 @@ async fn fetch_first(
     Err(last)
 }
 
+/// 会社の採用ページを 1 枚読む。戻り値は (欄, 読めたときの URL と文)
+async fn read_recruit(
+    page: &Page,
+    blocked: &[String],
+    f: &dyn Fetcher,
+    budget: Duration,
+) -> (Vec<(String, String)>, Option<(String, String)>) {
+    let one = |v: String| (vec![(SRC_RECRUIT.to_string(), v)], None);
+    let url = match media::recruit_link(&page.html, &page.url) {
+        media::Recruit::Here(u) => u,
+        media::Recruit::Elsewhere(u) => {
+            return one(format!("別のサイトにあるため読んでいません（{u}）"))
+        }
+        media::Recruit::None => {
+            return one("会社のサイトの最初のページに、採用ページへのリンクが見つかりません".into())
+        }
+    };
+    match tokio::time::timeout(budget, fetch_page(&url, blocked, f)).await {
+        Err(_) => one("間に合いませんでした".into()),
+        Ok(Err(e)) => one(format!("読みませんでした（{e}）")),
+        Ok(Ok(p)) if p.text.trim().is_empty() => one("文字がありませんでした".into()),
+        Ok(Ok(p)) => {
+            let found = media::recruit_lines(&p.text);
+            let lines = if found.is_empty() {
+                "求人の条件の行は見つかりません".into()
+            } else {
+                found.join(" / ")
+            };
+            (
+                vec![
+                    (SRC_RECRUIT.into(), p.url.clone()),
+                    ("採用ページの求人（抜き出し）".into(), lines),
+                ],
+                Some((p.url, p.text)),
+            )
+        }
+    }
+}
+
 /// 読めたのが、最初の候補か、最初の候補と `www` の有無しか違わない宛先か。
 /// ほかの候補 (人が書く取引のホームページの欄など) は別の会社のことがあるので、会社名がページにあるときだけ使う
 fn same_as_first(urls: &[reqwest::Url], used: usize) -> bool {
@@ -1353,6 +1396,8 @@ struct Materials {
     primary_company: Option<String>,
     /// アポの電話の番号
     call_id: Option<String>,
+    /// 求人媒体の記録 (取引を読めなければ None)
+    media: Option<media::Media>,
 }
 
 impl Materials {
@@ -1431,8 +1476,24 @@ impl Materials {
         out
     }
 
-    /// AI に渡す「今の求人」の文
+    /// 求人媒体の記録の欄
+    fn media_fields(&self) -> Vec<(String, String)> {
+        match &self.media {
+            Some(x) => x.lines.clone(),
+            None => vec![("求人媒体の記録".into(), "読めませんでした".into())],
+        }
+    }
+
+    /// AI に渡す「今の求人」の文 (求人票と、求人媒体の記録)
     fn jobs_for_ai(&self) -> String {
+        let mut out = self.listings_for_ai();
+        for (label, v) in self.media.iter().filter(|x| x.seen).flat_map(|x| &x.lines) {
+            out.push_str(&format!("\n・{label}: {v}"));
+        }
+        out
+    }
+
+    fn listings_for_ai(&self) -> String {
         if !self.jobs_read {
             return "（求人票を読めませんでした）".into();
         }
@@ -1525,14 +1586,20 @@ fn date_text(v: &str) -> String {
 
 /// 商談の材料を HubSpot から読み、`m` に入れていく。読めなかった所は `warnings` に分けて、読める所は出す。
 /// 途中で打ち切られても、そこまでに入れた分は `m` に残る (読めていない所は「読めませんでした」のまま)。
-async fn read_materials(hs: &HubSpotClient, deal_id: &str, m: &mut Materials) {
-    let props = [
+async fn read_materials(
+    hs: &HubSpotClient,
+    deal_id: &str,
+    today: chrono::NaiveDate,
+    m: &mut Materials,
+) {
+    let mut props = vec![
         "dealname",
         "company_name",
         "scheduled_business_meeting_date",
         "name_of_person_in_charge",
         "website_url",
     ];
+    props.extend(media::PROPS);
     let ids = vec![deal_id.to_string()];
     let deal = match hs
         .batch_read_with_history("deals", &ids, &props, &["scheduled_business_meeting_date"])
@@ -1545,6 +1612,7 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str, m: &mut Materials) {
         }
     };
     m.deal_read = true;
+    m.media = Some(media::read(|k| vprop(&deal, k), today));
     m.company = vprop(&deal, "company_name");
     m.meeting_at = vprop(&deal, "scheduled_business_meeting_date");
     m.person = vprop(&deal, "name_of_person_in_charge");
@@ -2136,11 +2204,18 @@ pub fn verify(
             too_long += 1;
             continue;
         }
-        let Some(si) = sources.iter().position(|s| s.label == it.source) else {
+        let Some(mut si) = sources.iter().position(|s| s.label == it.source) else {
             no_source += 1;
             continue;
         };
-        let Some(fit) = quote_fit(&sources[si].text, &it.quote) else {
+        let mut fit = quote_fit(&sources[si].text, &it.quote);
+        // 採用ページは会社のサイトの続きとして渡すので、出どころを「会社のサイト」と書くことがある
+        if fit.is_none() && it.source == SRC_SITE {
+            if let Some(ri) = sources.iter().position(|s| s.label == SRC_RECRUIT) {
+                (si, fit) = (ri, quote_fit(&sources[ri].text, &it.quote));
+            }
+        }
+        let Some(fit) = fit else {
             no_quote += 1;
             continue;
         };
@@ -2352,6 +2427,7 @@ fn render_body(
     business: &[&Item],
     questions: &[&Item],
     indeed_section: &str,
+    recruit: &[(String, String)],
     ai_note: Option<&str>,
     ai_made: Option<&str>,
 ) -> String {
@@ -2373,6 +2449,10 @@ fn render_body(
         } else {
             out.push_str(&format!("{v}\n"));
         }
+    }
+    out.push_str("\n■ 求人媒体の記録\n");
+    for (label, v) in m.media_fields().iter().chain(recruit) {
+        out.push_str(&format!("・{label}: {v}\n"));
     }
     if let Some(note) = ai_note {
         out.push_str(&format!("\n■ 会社の事業・質問の案\n{note}\n"));
@@ -2877,10 +2957,15 @@ async fn build_sheet_out(
     let left = |cap: Duration| cap.min(budgets.part.saturating_sub(started.elapsed()));
     let hs = ctx.hubspot()?;
     let mut m = Materials::default();
-    let materials_late =
-        tokio::time::timeout(left(budgets.materials), read_materials(hs, deal, &mut m))
-            .await
-            .is_err();
+    let today = (ctx.now)
+        .with_timezone(&super::super::detect::jst())
+        .date_naive();
+    let materials_late = tokio::time::timeout(
+        left(budgets.materials),
+        read_materials(hs, deal, today, &mut m),
+    )
+    .await
+    .is_err();
     // HubSpot を読めなかった (読めた所だけで作る)
     let unread = materials_late || !m.deal_read || !m.calls_read || m.company_failed;
     if materials_late {
@@ -2961,6 +3046,15 @@ async fn build_sheet_out(
             source: "取引に付いた求人票（公開中を先に出し、公開終了は件数だけ）".into(),
         });
     }
+    for (label, v) in m.media_fields() {
+        fields.push(FlowDraftField {
+            label,
+            current: Some(v),
+            proposed: None,
+            source: "取引の「外部求人媒体_…」の項目（別の仕組みが毎週 5 媒体を見て書いたもの。ここから媒体は読みに行っていません）".into(),
+        });
+    }
+    warnings.extend(m.media.as_ref().and_then(|x| x.warning.clone()));
     fields.extend(indeed_fields);
     if m.company.is_none() {
         warnings.push(if m.no_company {
@@ -3003,11 +3097,24 @@ async fn build_sheet_out(
         })
         .collect();
 
+    for (name, url) in m.media.iter().flat_map(|x| &x.links) {
+        sources.push(FlowDraftSource {
+            label: format!("求人媒体の求人: {name}"),
+            url: Some(url.clone()),
+            quote: None,
+            at: None,
+            audience: FlowAudience::Owner,
+            deal_owner_only: false,
+        });
+    }
+
     // AI の段 (スイッチが on のときだけ)
     let mut items: Vec<Item> = Vec::new();
     let mut texts: Vec<SourceText> = Vec::new();
     let mut ai_note: Option<String> = None;
     let mut site_field: String;
+    // 会社の採用ページ (求人媒体の記録が無い会社だけ。欄の名前と値)
+    let mut recruit: Vec<(String, String)> = Vec::new();
     // AI の答えを裏で待っている (共通の口に長く覚えさせない)
     let mut ai_pending = false;
     let mut outcome = AiOutcome::NotAsked;
@@ -3095,9 +3202,31 @@ async fn build_sheet_out(
                             texts.push(SourceText {
                                 label: SRC_SITE.into(),
                                 text: cut_chars(&page.text, max_site).to_string(),
-                                url: Some(page.url),
-                                at: Some(read_at),
+                                url: Some(page.url.clone()),
+                                at: Some(read_at.clone()),
                             });
+                            if m.media.as_ref().is_some_and(|x| !x.seen) {
+                                let budget = left(RECRUIT_BUDGET);
+                                let (lines, text) =
+                                    read_recruit(&page, &blocked, fetcher, budget).await;
+                                recruit = lines;
+                                if let Some((url, text)) = text {
+                                    sources.push(FlowDraftSource {
+                                        label: "会社の採用ページ（読んだページ）".into(),
+                                        url: Some(url.clone()),
+                                        quote: None,
+                                        at: Some(read_at.clone()),
+                                        audience: FlowAudience::Owner,
+                                        deal_owner_only: false,
+                                    });
+                                    texts.push(SourceText {
+                                        label: SRC_RECRUIT.into(),
+                                        text: cut_chars(&text, max_site).to_string(),
+                                        url: Some(url),
+                                        at: Some(read_at),
+                                    });
+                                }
+                            }
                         } else {
                             // 会社のドメインが引けず、別の欄の宛先を読んだ。別の会社のサイトかもしれないので AI に渡さない
                             site_field = format!(
@@ -3136,6 +3265,16 @@ async fn build_sheet_out(
             {
                 let template = ctx.setting(&PROMPT);
                 let site_text = texts.iter().find(|s| s.label == SRC_SITE);
+                let recruit_text = (texts.iter()).find(|s| s.label == SRC_RECRUIT);
+                let site_and_recruit = site_text.map(|s| match recruit_text {
+                    Some(r) => format!(
+                        "{}\n\n## {SRC_RECRUIT}（{}）\n{}",
+                        s.text,
+                        r.url.as_deref().unwrap_or_default(),
+                        r.text
+                    ),
+                    None => s.text.clone(),
+                });
                 let prompt = build_prompt(
                     template.as_str().unwrap_or(DEFAULT_PROMPT),
                     // 渡すのは照合に使う切った後の文 (上限の設定を効かせる)
@@ -3147,8 +3286,8 @@ async fn build_sheet_out(
                     site_text
                         .and_then(|s| s.url.as_deref())
                         .unwrap_or("（サイトは読んでいません）"),
-                    site_text
-                        .map(|s| s.text.as_str())
+                    site_and_recruit
+                        .as_deref()
                         .unwrap_or("（サイトを読んでいません）"),
                     &m.jobs_for_ai(),
                 );
@@ -3279,6 +3418,7 @@ async fn build_sheet_out(
                                 sources: sources[sources_from..].to_vec(),
                                 warnings: notes,
                                 site: site_field.clone(),
+                                recruit: recruit.clone(),
                             };
                             let save = prepared::save(audit, deal, &sheet);
                             if !matches!(tokio::time::timeout(KEPT_BUDGET, save).await, Ok(Ok(())))
@@ -3338,6 +3478,7 @@ async fn build_sheet_out(
         ai_made = Some(made_note(k.asked, k.ahead));
         ai_note = k.items.is_empty().then(|| NOTHING_FOUND.into());
         site_field = k.site;
+        recruit = k.recruit;
         items = k.items;
     }
     fields.push(FlowDraftField {
@@ -3346,6 +3487,15 @@ async fn build_sheet_out(
         proposed: None,
         source: "取引の主の会社のドメイン → 会社のウェブサイトの欄 → 取引のホームページの欄の順に、宛先を引けなかったときだけ次を試した 1 ページ。最初の宛先と www の有無だけが違う宛先のほかは、会社名がページにあるときだけ AI に渡す".into(),
     });
+
+    for (label, v) in &recruit {
+        fields.push(FlowDraftField {
+            label: label.clone(),
+            current: Some(v.clone()),
+            proposed: None,
+            source: "求人媒体の記録が無い会社だけ、会社のサイトの中の採用ページを 1 枚読む（robots.txt で断られていれば読まない。別のサイトの採用ページも読まない）".into(),
+        });
+    }
 
     if let Some(made) = &ai_made {
         fields.push(FlowDraftField {
@@ -3369,6 +3519,7 @@ async fn build_sheet_out(
                 &items.iter().filter(|i| !i.question).collect::<Vec<_>>(),
                 &items.iter().filter(|i| i.question).collect::<Vec<_>>(),
                 &indeed_section,
+                &recruit,
                 ai_note.as_deref(),
                 ai_made.as_deref(),
             )),
@@ -6056,6 +6207,117 @@ mod tests {
         // AI には求人の並びを渡す
         let asked = ai.asked();
         assert!(asked[0].contains("・配送ドライバー（公開中・公開開始 2026-12-01）"));
+    }
+
+    const TOP: &str = "<h1>株式会社テスト興業</h1><p>当社は架空市の運送会社です。</p><a href=\"/recruit/\">採用情報</a>";
+
+    /// 採用ページのあるサイト。`robots` は `robots.txt` の文
+    fn recruit_site(robots: &str) -> FakeNet {
+        FakeNet::new(vec![
+            (
+                "https://example.co.jp/robots.txt",
+                200,
+                Some("text/plain"),
+                None,
+                page(robots),
+            ),
+            ("https://example.co.jp/", 200, Some(HTML), None, page(TOP)),
+            (
+                "https://example.co.jp/recruit/",
+                200,
+                Some(HTML),
+                None,
+                page("<p>募集職種：大型ドライバー</p><p>休日は週2日です。</p>"),
+            ),
+        ])
+    }
+
+    /// 取引の項目を変えて 1 枚を作る。戻り値は下書き・AI への依頼文・読んだ宛先
+    async fn sheet_with(
+        props: Value,
+        net: FakeNet,
+        answer: &str,
+    ) -> (FlowDraft, String, Vec<String>) {
+        let mut h = hs(false);
+        for (k, v) in props.as_object().expect("項目") {
+            h.deal[k] = v.clone();
+        }
+        let client = fake_hubspot(h).await;
+        let ctx = DraftCtx::for_test(Some(client), None);
+        let ai = FakeAi::new(answer, Duration::ZERO);
+        let (t, runs) = (task("7001"), AiRuns::default());
+        let mode = FlowSwitchMode::Button;
+        let d = build_sheet(&t, &ctx, mode, Some(&ai), &runs, &net, BUDGETS)
+            .await
+            .expect("下書き")
+            .remove(0);
+        (d, ai.asked()[0].clone(), net.hits())
+    }
+
+    #[tokio::test]
+    async fn 媒体の記録が無い会社は_採用ページを1枚読む() {
+        let answer =
+            "質問: 大型ドライバーの募集の背景を確かめる | 会社のサイト | 募集職種：大型ドライバー";
+        let net = recruit_site("User-agent: *\nDisallow:");
+        let (d, prompt, hits) = sheet_with(json!({}), net, answer).await;
+        assert!(field(&d, "求人媒体の記録")
+            .unwrap()
+            .starts_with("ありません"));
+        assert_eq!(
+            field(&d, "会社の採用ページ"),
+            Some("https://example.co.jp/recruit/")
+        );
+        assert_eq!(
+            field(&d, "採用ページの求人（抜き出し）"),
+            Some("募集職種：大型ドライバー")
+        );
+        assert!(prompt.contains("## 会社の採用ページ") && prompt.contains("休日は週2日です"));
+        // 会社のサイトの続きとして渡した文の引用も、採用ページを根拠に残る
+        let body = d.body_text.as_deref().unwrap();
+        assert!(
+            body.contains("確かめる（会社の採用ページ: 「募集職種"),
+            "{body}"
+        );
+        let pages = hits.iter().filter(|u| !u.ends_with("robots.txt"));
+        assert_eq!(pages.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn 採用ページは_サイトが断っていれば読まない() {
+        let net = recruit_site("User-agent: *\nDisallow: /recruit/");
+        let (d, prompt, hits) = sheet_with(json!({}), net, ANSWER).await;
+        assert!(field(&d, "会社の採用ページ")
+            .unwrap()
+            .contains("robots.txt"));
+        assert!(
+            !hits.iter().any(|u| u.ends_with("/recruit/")) && !prompt.contains("大型ドライバー")
+        );
+    }
+
+    #[tokio::test]
+    async fn 媒体の記録があれば出し_採用ページは読まない() {
+        let props = json!({
+            "recruit_media_observed_list": "hellowork",
+            "recruit_media_observed_job_count": "2",
+            "recruit_media_last_observed_at": "2026-12-14",
+            "recruit_media_salary_text": "月給21万円",
+            "recruit_media_observed_urls": "https://www.hellowork.mhlw.go.jp/x",
+        });
+        let net = recruit_site("User-agent: *\nDisallow:");
+        let (d, prompt, hits) = sheet_with(props, net, ANSWER).await;
+        assert_eq!(
+            field(&d, "求人媒体の記録"),
+            Some("ハローワーク（求人 2 件。2026/12/14 に確認）")
+        );
+        assert!(d
+            .sources
+            .iter()
+            .any(|s| s.label == "求人媒体の求人: ハローワーク"));
+        assert!(prompt.contains("・媒体の求人の給与: 月給21万円"));
+        assert!(!hits
+            .iter()
+            .any(|u| u.contains("recruit") || u.contains("hellowork")));
+        assert_eq!(field(&d, "会社の採用ページ"), None);
     }
 
     /// 会社のドメインは引けず、ほかの欄の宛先を読んだときに、AI に渡した依頼文
