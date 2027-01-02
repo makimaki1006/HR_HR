@@ -650,7 +650,7 @@ fn app(k: &Kit, env: fn() -> PracticeEnv) -> Router {
         .with_test_role(ADMIN, CrmRole::Admin)
         .with_test_role(STRANGER, CrmRole::Consultant);
     Router::new()
-        .merge(super::routes::router_with(access, env))
+        .merge(super::routes::router_with(access, env, Arc::default()))
         .route("/__test/session", routing::post(inject))
         .with_state(state_of(k))
         .layer(SessionManagerLayer::new(MemoryStore::default()))
@@ -692,7 +692,8 @@ async fn login(app: &Router, email: &str) -> String {
     c.split(';').next().unwrap().to_string()
 }
 
-const WRITES: [(&str, &str); 4] = [
+const WRITES: [(&str, &str); 5] = [
+    ("POST", "/tasks/done"),
     ("POST", "/deals"),
     ("POST", "/deals/remove"),
     ("PUT", "/stop"),
