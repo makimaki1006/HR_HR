@@ -122,7 +122,12 @@ async fn who(
     let email = p.email.clone().unwrap_or_default();
     let admin = p.role.is_some_and(|r| r.is_admin());
     if admin || (!admin_only && state.config.consulting_testers.contains(&email)) {
-        return Ok(Viewer { email, admin });
+        let writer = state.config.flow_writers.contains(&email);
+        return Ok(Viewer {
+            email,
+            admin,
+            writer,
+        });
     }
     Err(if admin_only {
         err(StatusCode::FORBIDDEN, "forbidden", "管理者だけが使えます")
@@ -225,7 +230,7 @@ async fn get_draft(
         .drafts
         .get(&state, &task, q.fresh.as_deref() == Some("1"))
         .await;
-    ok(access::view(body, owner, v.admin))
+    ok(access::view(body, owner, &v))
 }
 
 fn draft_changed() -> Response {
@@ -372,6 +377,7 @@ async fn act(
     if !access::is_owner(&state, &ctx.flow, &task, &v).await {
         return owner_only();
     }
+    let v_writer = v.writer;
     let by = v.email;
     let Some(draft) = shown(&ctx, &key, &req.drafter, &req.draft_id, &req.built_at).await else {
         // 先に押した人がいて作り直された場合は、その結果を返す
@@ -394,11 +400,12 @@ async fn act(
             ),
         };
     };
-    // 下書きの中の値と環境変数の両方が、いま「人が押す」になっているときだけ
+    // 下書きの中の値と環境変数の両方が、いま「人が押す」になっているときだけ。
+    // HubSpot への書き込みと会議は、押せる人の一覧 (`FLOW_WRITE_ALLOWED_EMAILS`) にいることも要る (管理者も)
     let open = draft.switch.as_ref().is_some_and(|s| {
         s.mode == FlowSwitchMode::Button
             && std::env::var(&s.name).is_ok_and(|v| v.trim() == "button")
-    });
+    }) && (v_writer || !access::writers_only(&draft));
     if !open {
         return err(
             StatusCode::FORBIDDEN,

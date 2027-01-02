@@ -74,6 +74,7 @@ fn test_state(db: LocalDb) -> Arc<AppState> {
         hellowork_db_path: String::new(),
         hellowork_db_enabled: false,
         consulting_testers: Default::default(),
+        flow_writers: Default::default(),
         indeed_db_path: "data/indeed_insights.db".to_string(),
         cache_ttl_secs: 60,
         cache_max_entries: 10,
