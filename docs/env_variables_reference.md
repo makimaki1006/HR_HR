@@ -737,12 +737,13 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 
 ### 練習の枠 (`src/flow/practice/`)
 
-名前に【練習】の入った取引だけで、自動の実行を見せるための囲い。画面は `/app/admin?view=flow-practice` (オーナーだけ。メニューには出ない)。**3 つがそろわなければ何も動かず、`FLOW_PRACTICE` が無ければ、ほかの動きは今までと 1 つも変わらない。**
+名前に【練習】の入った取引だけで、自動の実行を見せるための囲い。画面は `/app/admin?view=flow-practice` (オーナーだけ。メニューには出ない)。**4 つがそろわなければ何も動かず、`FLOW_PRACTICE` が無ければ、ほかの動きは今までと変わらない。** ただし、名前に【練習】の付いた取引・応募への CRM の保存とメールは、`FLOW_PRACTICE` が無くても断る。
 
 | 変数 | デフォルト | 用途 | 未設定時影響 | 参照 |
 |------|----------|------|-------------|------|
-| `FLOW_PRACTICE` | - | `1` で練習の枠を使う (ほかの値は切)。入っている間、練習の一覧の取引への CRM の保存・下書きの書き込み・反映待ちの再送は、HubSpot へ送らず枠の記録に回る | 何も動かない。ほかの処理は一覧も読まない | `src/flow/practice/config.rs` |
-| `FLOW_PRACTICE_ADDRESSES` | - | 送ってよいアドレス (カンマ区切り、完全一致。大文字小文字も見る)。宛先・CC・BCC・カレンダーのゲスト・会議の持ち主・送り主の全部をこれで確かめる。**会議は FS 本人の Zoom で作るので、FS 役の HubSpot の担当者のメールも入れる** | 空か 1 つでも書き方が違えば、全部止まる | 同上 |
+| `FLOW_PRACTICE` | - | `1` で練習の枠を使う (ほかの値は切)。入っている間、練習の一覧の取引と、それに結び付いた応募への CRM の保存・下書きの書き込み・反映待ちの再送は、HubSpot へ送らず枠の記録に回る。CRM のメールは下の 2 つのアドレスを確かめてから送る | 何も動かない。ほかの処理は一覧も読まない | `src/flow/practice/config.rs` |
+| `FLOW_PRACTICE_ADDRESSES` | - | 届いてよいアドレス (カンマ区切り、完全一致。大文字小文字も見る)。宛先・CC・BCC・カレンダーのゲストの全部をこれで確かめる。`+` の付いた別名だけ | 空か、1 つでも書き方が違う・`+` が無ければ、全部止まる | 同上 |
+| `FLOW_PRACTICE_HOSTS` | - | 会議の持ち主・カレンダーの持ち主・メールの送り主になってよいアドレス (カンマ区切り、完全一致)。ここに入れても、宛先にはできない。**会議は FS 本人の Zoom で作るので、FS 役の HubSpot の担当者のメールを入れる** | 空か 1 つでも書き方が違えば、全部止まる | 同上 |
 | `FLOW_PRACTICE_OWNERS` | - | 替えてよい担当 (HubSpot の担当者の番号、カンマ区切り) | 空か 1 つでも数字でなければ、全部止まる | 同上 |
 | `FLOW_PRACTICE_MAIL` | - | `auto` で、練習の取引に決まった文 (前日の知らせ・担当決定・初回 MTG の案内・応募の受付) を自動で送る。上の 3 つと、下の 2 つも要る。変更後は再起動 | 自動では送らない (何も読まない) | `src/flow/practice/auto.rs` |
 | `FLOW_MAIL_COMPANY`・`FLOW_MAIL_DIVISION` | - | 文の名乗りに入れる当社の名前と事業部。値はリポジトリに書かない | どちらかが空なら送らない (起動時にログを出す) | `src/flow/practice/letters.rs` |
@@ -751,7 +752,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 
 アポの引き渡しで会議を作るには、`ZOOM_ACCOUNT_ID` / `ZOOM_CLIENT_ID` / `ZOOM_CLIENT_SECRET` の鍵に `meeting:write:meeting:admin` と `meeting:read:list_meetings:admin` が要る (`FLOW_ZOOM_CREATE` は使わない)。 FS のカレンダーに予定を入れるには、応募のカレンダーと同じ許可の設定 (`CRM_EMAIL_TOKEN_KEY`・Google のクライアント・`APPLICANT_CALENDAR_REDIRECT_URL`) が要り、オーナーが練習の画面で「許可する」を 1 回押す (`APPLICANT_CALENDAR_ENABLED` は要らない)。案内のメールには、下のメールの設定と `FLOW_MAIL_COMPANY`・`FLOW_MAIL_DIVISION` が要る。
 
-画面を開ける・練習の取引を動かせるのは、管理者のうち `NOTICE_DM_OWNER_EMAIL` の人だけ。
+画面を開ける・練習の取引を動かせるのは、管理者のうち `NOTICE_DM_OWNER_EMAIL` の人だけ。`FLOW_PRACTICE` が入っていれば、同じ画面に、枠の中のステージから作った練習の取引だけの「やること」も出る (ほかの人の一覧には出ない)。
 
 ### 補助の値
 

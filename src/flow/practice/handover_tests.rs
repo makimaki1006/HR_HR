@@ -133,7 +133,8 @@ struct Kit {
 fn env(on: &str) -> PracticeEnv {
     PracticeEnv::from_values(
         Some(on),
-        Some(&format!("{BOSS},{CUSTOMER}")),
+        Some(CUSTOMER),
+        Some(BOSS),
         Some("501"),
         Some(BOSS),
     )
@@ -214,7 +215,11 @@ impl Kit {
             stage_id: id.into(),
             label: "架空のステージ".into(),
         });
-        let act = Act::Frame { stage, values };
+        let act = Act::Frame {
+            applicant: None,
+            stage,
+            values,
+        };
         let r = self.gate.run(DEAL, op, act, BOSS).await.unwrap();
         assert_eq!(r.action.state, S::Done);
     }
