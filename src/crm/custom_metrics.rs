@@ -311,6 +311,9 @@ pub async fn fetch(
                     .get("id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| HubSpotError::Decode("deal without id".into()))?;
+                if crate::flow::practice::exclude::is_out(id) {
+                    continue;
+                }
                 if seen.insert(id.to_string()) {
                     rows.push(row.clone());
                 }
