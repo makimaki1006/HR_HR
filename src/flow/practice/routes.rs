@@ -7,6 +7,7 @@
 //! - `POST /api/flow/practice/tasks/done`: その行を「済み」にする・戻す (HR_HR の印だけ。HubSpot には書かない)
 //! - `PUT /api/flow/practice/clock`: 練習の日付を進める・実際の日付に戻す
 //! - `POST /api/flow/practice/settle`: 「分からない」の結果を、相手の画面で確かめて入れる
+//! - `POST /api/flow/practice/resend`: 「できなかった」文を、今の材料でもう一度送る
 //!
 //! 書く口は、変えた後の全体 (「やること」の口は一覧) を返す。
 
@@ -25,8 +26,9 @@ use ts_rs::TS;
 use super::config::PracticeEnv;
 use super::cycle::{FlowPracticeStep, PracticeFlow};
 use super::gate::{action_id, Act, Gate};
-use super::store;
+use super::letters::{self, Us};
 use super::MARK;
+use super::{auto, store};
 use crate::audit::AuditDb;
 use crate::crm::rbac::{self, CrmAccess};
 use crate::flow::actions::{self, FlowActionState};
@@ -59,6 +61,7 @@ pub(crate) fn router_with(
         .route("/api/flow/practice/deals/remove", routing::post(remove))
         .route("/api/flow/practice/stop", routing::put(stop))
         .route("/api/flow/practice/settle", routing::post(settle))
+        .route("/api/flow/practice/resend", routing::post(resend))
         .route("/api/flow/practice/clock", routing::put(put_clock))
         .route("/api/flow/practice/tasks", routing::get(get_tasks))
         .route("/api/flow/practice/tasks/done", routing::post(mark_task))
@@ -116,6 +119,8 @@ pub struct FlowPracticeLog {
     pub drafter: String,
     pub draft_id: String,
     pub can_settle: bool,
+    /// 「もう一度送る」を押せる
+    pub can_resend: bool,
 }
 
 /// 練習の取引だけの「やること」
@@ -240,8 +245,14 @@ async fn view(state: &Arc<AppState>, ctx: &Ctx, audit: &AuditDb) -> Response {
     }
     match store::log(audit, Utc::now()).await {
         Ok(rows) => {
+            // 押せるのは、同じ文の一番新しい行だけ
+            let mut seen = std::collections::HashSet::new();
             v.log = (rows.into_iter())
                 .map(|r| FlowPracticeLog {
+                    can_resend: r.drafter == "practice_mail"
+                        && seen.insert((r.deal_id.clone(), r.draft_id.clone()))
+                        && r.state == FlowActionState::Failed
+                        && auto::can_resend(&r.draft_id),
                     at: r.started_at,
                     deal_id: r.deal_id,
                     act: Act::kind_label(&r.drafter).into(),
@@ -590,4 +601,48 @@ async fn put_clock(
         return refuse(why);
     }
     tasks_reply(task_list(&state, &ctx, &audit, true).await)
+}
+
+#[derive(Deserialize)]
+struct ResendBody {
+    deal_id: String,
+    draft_id: String,
+}
+
+async fn resend(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    request: axum::extract::Request,
+) -> Response {
+    let (email, audit, b) = match write::<ResendBody>(&session, &state, &ctx, request).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sent = match Us::from_env() {
+        Some(us) => {
+            let gate = Gate::with_env(&state, (ctx.env)());
+            let cal = crate::flow::drafts::cs_assigned::calendar(&[]);
+            let survey = letters::survey_from_env();
+            auto::resend(
+                &gate,
+                &us,
+                survey.as_deref(),
+                &cal,
+                &b.deal_id,
+                &b.draft_id,
+                &email,
+            )
+            .await
+        }
+        None => Err("当社の名前か事業部の設定が空です".into()),
+    };
+    match sent {
+        Ok(()) => view(&state, &ctx, &audit).await,
+        Err(why) => err(
+            StatusCode::CONFLICT,
+            "not_sent",
+            &format!("送っていません。{why}"),
+        ),
+    }
 }

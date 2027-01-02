@@ -64,6 +64,13 @@ describe('練習の枠', () => {
     expect(calls.at(-1)?.body).toEqual({ deal_id: '7001', drafter: 'practice_meeting', draft_id: '会議@2027-01-06T14:00', done: true, result: '', made: 'm-9' });
   });
 
+  it('「できなかった」文は、もう一度送れる', async () => {
+    await show();
+    click('もう一度送る');
+    await vi.waitFor(() => { expect(calls.at(-1)?.url).toBe('/api/flow/practice/resend'); });
+    expect(calls.at(-1)?.body).toEqual({ deal_id: '7001', draft_id: '初回MTGの案内@2027-01-13T14:00' });
+  });
+
   it('足りない設定を並べる', async () => {
     await show({ ready: false, on: false, problems: ['全体のスイッチが切れています'] });
     expect(screen.getByRole('alert').textContent).toContain('スイッチが切れています');

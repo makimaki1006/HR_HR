@@ -9,7 +9,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone};
 use serde_json::json;
 
-use super::auto::{is_new, tick, Applicant, Facts};
+use super::auto::{can_resend, is_new, resend, tick, Applicant, Facts};
 use super::config::PracticeEnv;
 use super::gate::{Act, Gate, Out, Pass};
 use super::letters::{self, Customer, Me, Slot, Us};
@@ -255,7 +255,6 @@ fn 初回mtgの案内_応募の受付() {
     let base = Facts {
         customer: Some(customer()),
         cs: Some(me("練習 花子", "boss@example.com")),
-        new_contract: true,
         ..Default::default()
     };
     // 初回 MTG: 日時の記録だけでは送らず、同じ日時の会議ができたら送る
@@ -289,7 +288,7 @@ fn 初回mtgの案内_応募の受付() {
     // 続きの契約・担当が決まっていない
     for g in [
         Facts {
-            new_contract: false,
+            renewal: "継続契約".into(),
             ..f.clone()
         },
         Facts {
@@ -327,9 +326,7 @@ fn 初回mtgの案内_応募の受付() {
     assert_eq!(names(&f, now(1, 17, 23)), ["応募の受付 9001"]);
 }
 
-/// 材料を読んで送る所まで。本物の顧客・応募者のアドレスが混ざっていても、許した 2 つにだけ送る
-#[tokio::test(flavor = "multi_thread")]
-async fn 読んで送るのは_許した相手にだけ() {
+async fn fake_hubspot() -> Arc<HubSpotClient> {
     async fn hs(req: Request<Body>) -> Response {
         let path = req.uri().path().to_string();
         let assoc = |from: &str, to: &[&str]| {
@@ -340,7 +337,7 @@ async fn 読んで送るのは_許した相手にだけ() {
             json!({"results": [{"from": {"id": from}, "to": to}]})
         };
         Json(match path.as_str() {
-            "/crm/v3/objects/deals/7001" => json!({"id": "7001", "properties": {
+            "/crm/v3/objects/deals/7001" | "/crm/v3/objects/deals/7003" => json!({"id": path.rsplit('/').next(), "properties": {
                 "dealname": "【練習】架空", "consultant": "501",
                 "hubspot_owner_id": null, "contract_type": "新規契約", "scheduled_business_meeting_date": null, "bpo_23": null, "jikan": null},
                 "associations": {"contacts": {"results": [{"id": "31", "type": "deal_to_contact"}, {"id": "32", "type": "deal_to_contact"}]},
@@ -350,7 +347,8 @@ async fn 読んで送るのは_許した相手にだけ() {
                 {"id": "31", "properties": {"lastname": "見本", "firstname": "花子", "email": "boss+kokyaku@example.com"}},
                 {"id": "32", "properties": {"lastname": "別人", "firstname": null, "email": "real@example.jp"}}]}),
             "/crm/v3/owners/501" => json!({"id": "501", "lastName": "練習", "firstName": "花子", "email": "boss@example.com"}),
-            p if p.ends_with("/0-420/batch/read") => assoc("7001", &["61"]),
+            p if p.ends_with("/0-420/batch/read") => json!({"results": [
+                assoc("7001", &["61"])["results"][0], assoc("7003", &["61"])["results"][0]]}),
             p if p.ends_with("/0-421/batch/read") && p.contains("associations") => assoc("61", &["71", "72", "73"]),
             "/crm/v3/objects/0-421/batch/read" => {
                 let a = |id: &str, mail: &str, at: &str| json!({"id": id, "properties": {"ouboshashimei": "練習 一郎",
@@ -369,7 +367,7 @@ async fn 読んで送るのは_許した相手にだけ() {
             .await
             .unwrap()
     });
-    let client = Arc::new(
+    Arc::new(
         HubSpotClient::new(
             "k".into(),
             &base,
@@ -379,7 +377,13 @@ async fn 読んで送るのは_許した相手にだけ() {
             },
         )
         .unwrap(),
-    );
+    )
+}
+
+/// 材料を読んで送る所まで。本物の顧客・応募者のアドレスが混ざっていても、許した 2 つにだけ送る
+#[tokio::test(flavor = "multi_thread")]
+async fn 読んで送るのは_許した相手にだけ() {
+    let client = fake_hubspot().await;
     let (audit, conn) = start_sqlite_audit().await;
     store::add(&audit, "7001", "boss@example.com")
         .await
@@ -452,4 +456,196 @@ async fn 読んで送るのは_許した相手にだけ() {
         ("boss@example.com", "boss+oubo@example.com")
     );
     assert!(body.contains("株式会社みほん食品の応募受付を担当しております、架空株式会社と申します"));
+}
+
+fn env() -> PracticeEnv {
+    PracticeEnv::from_values(
+        Some("1"),
+        Some("boss+kokyaku@example.com,boss+oubo@example.com"),
+        Some("boss@example.com"),
+        Some("501"),
+        None,
+    )
+}
+
+/// PR #925 のレビューの 4 点
+#[tokio::test(flavor = "multi_thread")]
+async fn 二つの取引に付いた応募は1通_できなかった文は押して送り直せる() {
+    let (audit, conn) = start_sqlite_audit().await;
+    for d in ["7001", "7003"] {
+        store::add(&audit, d, "boss@example.com").await.unwrap();
+    }
+    let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+    let ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (s, o) = (sent.clone(), ok.clone());
+    let gate = Gate::for_test(
+        env(),
+        Some(audit.clone()),
+        Some(fake_hubspot().await),
+        Arc::new(move |p: Pass| {
+            s.lock().unwrap().push(p.deal_id().to_string());
+            let ok = o.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if ok {
+                    Out::Done {
+                        text: "ok".into(),
+                        made: "https://example.com/zoom/9".into(),
+                    }
+                } else {
+                    Out::Failed("署名がありません".into())
+                }
+            })
+        }),
+    );
+    let (u, cal) = (us(), calendar(&[]));
+    let name = Errand::Applied("71".into()).name();
+    let count = || sent.lock().unwrap().len();
+    tick(&gate, &u, None, &cal).await.unwrap();
+    assert_eq!(count(), 2, "確かに送っていないので、どちらの取引も試す");
+    // 直した後に押すと、その場で 1 通。もう一方の取引からは出ない
+    ok.store(true, std::sync::atomic::Ordering::SeqCst);
+    let again = |deal: &'static str, name: String| {
+        let (gate, u, cal) = (&gate, &u, &cal);
+        async move { resend(gate, u, None, cal, deal, &name, "boss@example.com").await }
+    };
+    again("7003", name.clone()).await.unwrap();
+    assert_eq!(count(), 3);
+    assert!(again("7001", name.clone())
+        .await
+        .unwrap_err()
+        .contains("別の文で"));
+    assert!(again("7003", name.clone())
+        .await
+        .unwrap_err()
+        .contains("「できなかった」文では"));
+    // ほかの動作の記録が 200 行を超えても、送ったことを忘れない
+    {
+        let c = conn.lock().unwrap();
+        for i in 0..250 {
+            c.execute(
+                "INSERT INTO flow_practice_log (op_id, deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made) \
+                 VALUES (?1, '7001', 'x', 'practice_frame', ?1, '', '', '', '2099-01-01T00:00:00Z', '', '')",
+                [format!("f{i}")],
+            )
+            .unwrap();
+        }
+    }
+    let log = store::mail_log(&audit, "7001", chrono::Utc::now()).await;
+    let states: Vec<_> = log.unwrap().iter().map(|r| r.state).collect();
+    assert_eq!(
+        states,
+        [Done, Failed, Failed],
+        "応募の受付の行だけ、ほかの取引の分も読む"
+    );
+    // 10 分の間でなく、ほかの取引から送ったことで止まる
+    let old =
+        "UPDATE flow_practice_log SET started_at = '2020-01-01T00:00:00Z' WHERE deal_id = '7001'";
+    conn.lock().unwrap().execute(old, []).unwrap();
+    tick(&gate, &u, None, &cal).await.unwrap();
+    assert_eq!(count(), 3);
+
+    // 1 通にまとめた担当の挨拶と案内も、できなかった後に押して送れる
+    let day = store::now_at(None).date_naive() + chrono::Days::new(5);
+    let text = format!("{day}T14:00");
+    let meeting = Act::Meeting {
+        host: "boss@example.com".into(),
+        guests: vec![],
+        topic: "初回".into(),
+        starts_at: text.clone(),
+    };
+    (gate
+        .run("7001", &format!("初回@{text}"), meeting, "b")
+        .await)
+        .unwrap();
+    let add = "INSERT INTO flow_records (deal_id, kind, sub_id, value, by_email, at) VALUES ('7001', 'first_mtg_at', '', ?1, 'b', '')";
+    conn.lock().unwrap().execute(add, [&text]).unwrap();
+    ok.store(false, std::sync::atomic::Ordering::SeqCst);
+    tick(&gate, &u, None, &cal).await.unwrap();
+    assert_eq!(count(), 5, "会議と、できなかった案内");
+    ok.store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = Errand::FirstMtg(day.and_hms_opt(14, 0, 0).unwrap()).name();
+    assert!(can_resend(&first));
+    again("7001", first.clone()).await.unwrap();
+    assert_eq!(count(), 6);
+    assert!(again("7001", first).await.is_err());
+}
+
+#[test]
+fn 材料が足りなければ_理由を1回だけ残す() {
+    let cal = calendar(&[]);
+    let why = |f: &Facts, n| -> Vec<String> {
+        let w = f.waits(&us(), None, &cal, n, n);
+        w.into_iter().map(|(n, w)| format!("{n}: {w}")).collect()
+    };
+    let (fri, before) = (now(1, 15, 9), now(1, 14, 12));
+    let f = invited(false, Done);
+    assert!(why(&f, fri).is_empty(), "そろっていれば理由は無い");
+    for (f, want) in [
+        (
+            Facts {
+                sales: None,
+                ..f.clone()
+            },
+            "取引の担当が空か",
+        ),
+        (
+            Facts {
+                customer: None,
+                no_customer: "2 人以上".into(),
+                ..f.clone()
+            },
+            "2 人以上",
+        ),
+        (
+            Facts {
+                meeting_at: Some(t(1, 18, 15)),
+                ..f.clone()
+            },
+            "この日時の商談の案内を、まだ",
+        ),
+        (
+            Facts {
+                meeting_at: None,
+                meeting_day: NaiveDate::from_ymd_opt(2027, 1, 18),
+                ..f.clone()
+            },
+            "商談の時刻が空か",
+        ),
+        (invited(false, Unknown), "届いたか分からないまま"),
+    ] {
+        assert!(why(&f, before).is_empty(), "まだ時が来ていない: {want}");
+        let got = why(&f, fri);
+        assert!(got.len() == 1 && got[0].contains(want), "{got:?}");
+        // 同じ理由は重ねない。理由が変わればもう 1 回
+        let (name, text) = got[0].split_once(": ").unwrap();
+        let mut g = f.clone();
+        let mut note = row(store::WAIT, name.into(), "", "", fri, Failed);
+        note.result = format!("動かしていません: {text}");
+        g.log.insert(0, note);
+        assert!(why(&g, fri).is_empty());
+        g.log[0].result = "動かしていません: 別の理由".into();
+        assert_eq!(why(&g, fri).len(), 1);
+    }
+    // 初回 MTG: 日時を入れた直後は待ち、10 分たっても会議が無ければ理由を残す
+    let f = Facts {
+        customer: Some(customer()),
+        first_at: Some(t(1, 27, 14)),
+        first_saved: Some(now(1, 18, 9)),
+        ..Default::default()
+    };
+    assert!(why(&f, now(1, 18, 9)).is_empty());
+    assert!(why(&f, now(1, 18, 10))[0].contains("会議が、まだありません"));
+    // 続きの契約なら、送らない理由が見える
+    let g = Facts {
+        renewal: "継続契約".into(),
+        ..f.clone()
+    };
+    assert!(why(&g, now(1, 18, 10))[0].contains("契約種別が「継続契約」"));
+    // 送った後に担当が空になっても、理由は出さない
+    let sent = Errand::FirstMtg(t(1, 27, 14)).name();
+    let f = Facts {
+        log: vec![row("practice_mail", sent, "", "", now(1, 18, 9), Done)],
+        ..f
+    };
+    assert!(why(&f, now(1, 18, 10)).is_empty());
 }

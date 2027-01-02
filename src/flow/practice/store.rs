@@ -270,6 +270,8 @@ pub(super) async fn log_start(
 /// [`log_only`] の行の印 (`task_key` の所に入れる。`flow_actions` に対になる行は無い)
 pub const REFUSED: &str = "";
 pub const SENT: &str = "sent";
+/// 送る時が来ているのに材料が足りず、送れなかった行の動作の名前
+pub const WAIT: &str = "practice_mail_wait";
 
 /// 動かさなかった・門のほかの道で動いた分を、結果まで入れて 1 行残す
 pub(super) async fn log_only(
@@ -299,6 +301,23 @@ pub(super) async fn log_only(
     .await;
     if saved.is_err() {
         tracing::warn!("flow: 練習の記録を残せませんでした");
+    }
+}
+
+/// 送る時が来ている文を送れない理由を 1 行残す
+pub(super) async fn log_wait(audit: &AuditDb, deal_id: &str, name: &str, why: &str) {
+    let op = uuid::Uuid::new_v4().to_string();
+    let (deal, name, why) = (deal_id.to_string(), name.to_string(), why.to_string());
+    let saved = blocking(audit, move |t| {
+        t.execute(
+            "INSERT INTO flow_practice_log (op_id, deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made) \
+             VALUES (?1, ?2, ?3, ?4, ?5, '', ?5, ?6, ?7, ?8, '')",
+            &[&op, &deal, &REFUSED, &WAIT, &name, &actions::BY_AUTO, &now_iso8601(), &why],
+        )
+    })
+    .await;
+    if saved.is_err() {
+        tracing::warn!("flow: 練習の文を送れない理由を残せませんでした");
     }
 }
 
@@ -362,6 +381,34 @@ pub async fn log(audit: &AuditDb, now: DateTime<Utc>) -> Result<Vec<LogRow>, Str
         )
     })
     .await?;
+    with_results(audit, rows, now).await
+}
+
+/// 自動で送る文が見る記録: 取引 1 件のメールと会議の行の全部と、ほかの取引の応募の受付の行
+pub(super) async fn mail_log(
+    audit: &AuditDb,
+    deal_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<LogRow>, String> {
+    let deal = deal_id.to_string();
+    let rows = blocking(audit, move |t| {
+        t.query(
+            "SELECT deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made \
+             FROM flow_practice_log WHERE drafter IN ('practice_mail', 'practice_meeting', ?2) \
+             AND (deal_id = ?1 OR draft_id LIKE '応募の受付 %') ORDER BY started_at DESC, rowid DESC",
+            &[&deal, &WAIT],
+        )
+    })
+    .await?;
+    with_results(audit, rows, now).await
+}
+
+/// 記録の行に、`flow_actions` の今の結果を付ける
+async fn with_results(
+    audit: &AuditDb,
+    rows: Vec<std::collections::HashMap<String, Value>>,
+    now: DateTime<Utc>,
+) -> Result<Vec<LogRow>, String> {
     let mut now_of: BTreeMap<(String, String, String), FlowActionStatus> = BTreeMap::new();
     for key in rows
         .iter()

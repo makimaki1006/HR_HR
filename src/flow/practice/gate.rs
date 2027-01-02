@@ -122,6 +122,7 @@ impl Act {
             "practice_meeting" => "Zoom の会議を作る",
             "practice_event" => "カレンダーに招待する",
             "practice_mail" => "メールを送る",
+            store::WAIT => "メールを送れずに待っている",
             _ => "不明",
         }
     }
