@@ -48,6 +48,8 @@ async fn check(
     let Some(client) = state.crm_hubspot() else {
         return bills_unreadable(&HubSpotError::NotConfigured);
     };
+    // 検索が続くので、画面の操作を先に通す
+    let client = client.background();
     let today = Utc::now()
         .with_timezone(&crate::flow::detect::jst())
         .date_naive();

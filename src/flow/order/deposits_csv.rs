@@ -71,6 +71,8 @@ pub struct Statement {
     pub range: Option<(NaiveDate, NaiveDate)>,
     /// 日付か金額を読めない行の数
     pub unread: usize,
+    /// 入金か出金か分からない行の数
+    pub unknown: usize,
     /// 使った列の名前 (人に見せる文)
     pub columns: String,
     pub warnings: Vec<String>,
@@ -134,14 +136,28 @@ fn find(header: &[String]) -> Option<Columns> {
     })
 }
 
-/// 入金の行か。入出金の列が無ければ金額の符号で見る
-fn is_in(direction: Option<&str>, amount: i64) -> bool {
-    match direction.map(|d| d.nfkc().collect::<String>().trim().to_lowercase()) {
-        Some(d) if !d.is_empty() => {
-            d.contains("入金") || d == "入" || d == "1" || d == "income" || d == "収入"
-        }
-        _ => amount > 0,
-    }
+/// 区分の書き方から、入金の行か。どちらとも言い切れない書き方・空は None (捨てずに人に見せる)
+fn is_in(direction: &str) -> Option<bool> {
+    let d: String = (direction.nfkc())
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    let has = |w: &[&str]| w.iter().any(|w| d.contains(w));
+    let is = |w: &[&str]| w.contains(&d.as_str());
+    let plus = has(&["入金", "預入", "預り", "預かり"]) || is(&["入", "1", "income", "収入"]);
+    let minus =
+        has(&["出金", "支出", "支払", "引出", "引落", "払出"]) || is(&["出", "2", "expense"]);
+    (plus != minus && !has(&["取消", "訂正"])).then_some(plus)
+}
+
+/// 金額。小数が 0 だけなら読む (`110,000.00` と書き出す銀行がある)
+fn yen(s: &str) -> Option<i64> {
+    let t: String = s.nfkc().collect();
+    let t = t.trim();
+    parse_amount(match t.split_once('.') {
+        Some((a, b)) if !b.is_empty() && b.chars().all(|c| c == '0') => a,
+        _ => t,
+    })
 }
 
 /// CSV を読む。列を決められない・多すぎるときは、人に見せる理由を返す
@@ -191,6 +207,9 @@ pub fn read(bytes: &[u8]) -> Result<Statement, String> {
             name(c.amount)
         ));
     }
+    // 区分が読めない行の書き方と、マイナスの入金の行の数
+    let mut odd: std::collections::BTreeSet<String> = Default::default();
+    let mut minus = 0;
     for (no, r) in rows.iter().enumerate().skip(top + 1) {
         let cell = |i: usize| r.get(i).map_or("", String::as_str);
         if r.iter().all(String::is_empty) {
@@ -205,13 +224,35 @@ pub fn read(bytes: &[u8]) -> Result<Statement, String> {
             out.unread += usize::from(on.is_none() && !cell(c.date).is_empty());
             continue;
         }
-        let amount = parse_amount(cell(c.amount));
+        let amount = yen(cell(c.amount));
         let (Some(on), Some(amount)) = (on, amount) else {
             out.unread += 1;
             continue;
         };
-        if amount <= 0 || !(c.only_in || is_in(c.direction.map(cell), amount)) {
-            continue;
+        let plus = match c.direction.map(cell) {
+            _ if c.only_in => Some(true),
+            Some(d) => is_in(d),
+            None => Some(amount > 0),
+        };
+        match plus {
+            Some(true) if amount > 0 => {}
+            Some(true) => {
+                minus += usize::from(amount < 0);
+                continue;
+            }
+            Some(false) => continue,
+            None => {
+                out.unknown += 1;
+                odd.insert(
+                    c.direction
+                        .map(cell)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(20)
+                        .collect(),
+                );
+                continue;
+            }
         }
         if out.deposits.len() == MAX_DEPOSITS {
             return Err(format!(
@@ -229,6 +270,24 @@ pub fn read(bytes: &[u8]) -> Result<Statement, String> {
                 .map(String::from),
             ..Default::default()
         });
+    }
+    if out.unknown > 0 {
+        let odd: Vec<String> = (odd.iter().take(5))
+            .map(|o| match o.as_str() {
+                "" => "空".into(),
+                o => format!("「{o}」"),
+            })
+            .collect();
+        out.warnings.push(format!(
+            "入金か出金かの区分が読めない行が {} 行あります（区分: {}）。その分は照らしていません。区分を「入金」「出金」に直して、もう一度選んでください",
+            out.unknown,
+            odd.join("・")
+        ));
+    }
+    if minus > 0 {
+        out.warnings.push(format!(
+            "マイナスの入金（取り消しなど）の行が {minus} 行あります。その分は照らしていません"
+        ));
     }
     if out.unread > 0 {
         out.warnings.push(format!(
@@ -273,6 +332,19 @@ mod tests {
         let s = read("取引日,金額,内容\n2026-12-01,5000,架空\n2026-12-01,-300,架空\n".as_bytes())
             .unwrap();
         assert_eq!((s.deposits.len(), s.warnings.len()), (1, 1));
+        // 区分が見慣れない書き方なら、捨てずに「読めない」と出す
+        let s = read(
+            "取引日,金額,収支,取引内容\n2026-12-01,5000,振込,架空\n2026-12-01,10,,架空\n\
+             2026-12-01,20,入金取消,架空\n2026-12-01,30,支払い,架空\n2026-12-02,\"110,000.00\",お預入れ,架空\n"
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!((s.deposits.len(), s.unknown), (1, 3), "{s:?}");
+        assert_eq!(s.deposits[0].amount, 110_000);
+        assert!(s.warnings[0].contains("3 行") && s.warnings[0].contains("「振込」"));
+        // マイナスの入金は件数を出す
+        let s = read("入金日,入金額,内容\n2026-12-01,-5000,架空\n".as_bytes()).unwrap();
+        assert!(s.deposits.is_empty() && s.warnings[0].contains("マイナス"));
         assert!(read("a,b,c\n1,2,3\n".as_bytes()).is_err());
     }
 }

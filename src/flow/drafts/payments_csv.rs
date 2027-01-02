@@ -69,6 +69,8 @@ pub struct FlowDepositCheck {
     pub rows: Vec<FlowDepositRow>,
     /// 期日を過ぎていて、この明細に入金が見つからない請求
     pub late: Vec<FlowBill>,
+    /// 入金の行を読み切れていないため、`late` を出さない理由。出すときは None
+    pub late_hidden: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -204,6 +206,19 @@ pub(crate) fn check(
         })
         .collect();
     late.sort_by_key(|(r, _)| (r.due_on, r.company.clone()));
+    let late_hidden = if s.unknown > 0 {
+        Some(format!(
+            "入金か出金か分からない行が {} 行あるので、入金が無い請求は出していません",
+            s.unknown
+        ))
+    } else if s.deposits.is_empty() {
+        Some("入金の行が 1 行も読めていないので、入金が無い請求は出していません".to_string())
+    } else {
+        None
+    };
+    if late_hidden.is_some() {
+        late.clear();
+    }
 
     let mut warnings = s.warnings.clone();
     warnings.extend(rep.notes);
@@ -221,6 +236,7 @@ pub(crate) fn check(
         columns: s.columns.clone(),
         rows,
         late: late.into_iter().map(|(r, n)| bill(r, n)).collect(),
+        late_hidden,
         warnings,
     }
 }
@@ -252,15 +268,18 @@ mod tests {
             bill_of("3", "株式会社カクウウミ", 330_000, "52019783", "2026-12-31"),
             bill_of("4", "株式会社カクウヤマ", 440_000, "52019783", "2027-01-31"),
         ];
-        let c = check(
-            &s,
-            &bills,
-            false,
-            "2027-02-10".parse().unwrap(),
-            &BusinessCalendar::default(),
-            &BillingSettings::default(),
-            &MatchSettings::default(),
-        );
+        let run = |s: &Statement| {
+            check(
+                s,
+                &bills,
+                false,
+                "2027-02-10".parse().unwrap(),
+                &BusinessCalendar::default(),
+                &BillingSettings::default(),
+                &MatchSettings::default(),
+            )
+        };
+        let c = run(&s);
         let of = |line: &str| c.rows.iter().find(|r| r.line == line).unwrap();
         assert_eq!(of("2 行目").group, FlowDepositGroup::ToMove);
         assert_eq!(of("2 行目").bills[0].company, "株式会社カクウミドリ");
@@ -269,5 +288,17 @@ mod tests {
         // 着金済みの請求と、明細が期日まで届いていない請求は「見つからない」に入れない
         let late: Vec<&str> = c.late.iter().map(|b| b.company.as_str()).collect();
         assert_eq!(late, ["株式会社カクウウミ"]);
+        assert_eq!(c.late_hidden, None);
+        // 区分が読めない行がある・入金が 1 行も無いときは、入金が無いと言い切らない
+        let odd = run(&Statement {
+            unknown: 1,
+            ..s.clone()
+        });
+        assert!(odd.late.is_empty() && odd.late_hidden.is_some());
+        let none = run(&Statement {
+            deposits: vec![],
+            ..s
+        });
+        assert!(none.late.is_empty() && none.late_hidden.is_some());
     }
 }

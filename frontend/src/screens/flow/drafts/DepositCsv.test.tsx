@@ -9,7 +9,7 @@ const bill = (company: string): FlowBill => ({
   company, amount: '110,000 円', stage: '着金待ち', due_on: '2026-12-31', invoice_no: null, note: '', hubspot_url: '',
 });
 const result: FlowDepositCheck = {
-  from: '2026-12-01', until: '2026-12-31', columns: '日付・入金額・振込人', late: [bill('架空山')], warnings: ['1 行を読めません'],
+  from: '2026-12-01', until: '2026-12-31', columns: '日付・入金額・振込人', late: [bill('架空山')], late_hidden: null, warnings: ['1 行を読めません'],
   rows: [
     { line: '2 行目', on: '2026-12-25', payer: 'カクウウミ', amount: '110,000 円', group: 'to_move', reason: '名義と金額が同じ', bills: [bill('架空海')] },
     { line: '3 行目', on: '2026-12-26', payer: 'ナゾ', amount: '999 円', group: 'none', reason: '', bills: [] },
@@ -43,7 +43,7 @@ function answer(...answers: [unknown, number][]): string[] {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 it('CSV を選ぶと照らした結果を分けて出し、読めなければ理由を出す', async () => {
-  answer([result, 200], [{ code: 'invalid', message: '日付の列が見つかりません' }, 400]);
+  answer([result, 200], [{ ...result, late: [], late_hidden: '区分が読めない行があります' }, 200], [{ code: 'invalid', message: '日付の列が見つかりません' }, 400]);
   render(<DepositCsv busy={false} />);
   const pick = () => {
     fireEvent.change(screen.getByLabelText('明細の CSV'), { target: { files: [new File(['a'], '架空.csv')] } });
@@ -53,6 +53,9 @@ it('CSV を選ぶと照らした結果を分けて出し、読めなければ理
   expect(screen.getByText(/合う請求が見つからない入金（1 件）/)).toBeTruthy();
   expect(screen.getByText(/入金が見つからない請求（1 件）/)).toBeTruthy();
   expect(screen.getByText('▲ 1 行を読めません')).toBeTruthy();
+  pick();
+  expect(await screen.findByText('▲ 区分が読めない行があります')).toBeTruthy();
+  expect(screen.getByText(/入金が見つからない請求（分かりません）/)).toBeTruthy();
   pick();
   expect((await screen.findByRole('alert')).textContent).toBe('日付の列が見つかりません');
   expect(screen.queryByText('架空海')).toBeNull();

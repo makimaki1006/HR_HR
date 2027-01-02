@@ -13,4 +13,8 @@ columns: string, rows: Array<FlowDepositRow>,
 /**
  * 期日を過ぎていて、この明細に入金が見つからない請求
  */
-late: Array<FlowBill>, warnings: Array<string>, };
+late: Array<FlowBill>, 
+/**
+ * 入金の行を読み切れていないため、`late` を出さない理由。出すときは None
+ */
+late_hidden: string | null, warnings: Array<string>, };

@@ -134,9 +134,14 @@ export function DepositCsv({ busy }: { busy: boolean }) {
               </details>
             );
           })}
-          <details open={result.late.length > 0}>
-            <summary>期日を過ぎていて、この明細に入金が見つからない請求（{formatCount(result.late.length)} 件）</summary>
-            {result.late.length === 0 ? (
+          <details open={result.late.length > 0 || result.late_hidden !== null}>
+            <summary>
+              期日を過ぎていて、この明細に入金が見つからない請求（
+              {result.late_hidden === null ? `${formatCount(result.late.length)} 件` : "分かりません"}）
+            </summary>
+            {result.late_hidden !== null ? (
+              <p>▲ {result.late_hidden}</p>
+            ) : result.late.length === 0 ? (
               <p>ありません。</p>
             ) : (
               <>
