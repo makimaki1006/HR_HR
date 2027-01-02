@@ -3711,7 +3711,6 @@ async fn redo_first_notice() -> Chain {
 async fn 範囲を過ぎても成約へ移すとキャンセルは残る() {
     let mut c = Chain::new("範囲の外の件数").await;
     let t = "2027-01-20T10:00";
-    let cs = ("consultant", "201");
     let owner = ("hubspot_owner_id", "101");
     // A ヨミ 2 件のうち、申込書を確かめてあるのは 1 件
     c.deal(FS_DEAL, t, SHO, "52035891", &[owner]);
