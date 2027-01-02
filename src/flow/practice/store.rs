@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::create::NewKind;
 use super::gate::{Act, StageTo};
 use crate::audit::{now_iso8601, AuditDb};
 use crate::crm::talk_review::store::blocking;
@@ -32,9 +33,26 @@ pub struct PracticeDeal {
     /// 枠の中だけで変えた値 (ステージ・ステージに入った時刻も)。HubSpot から読んだ値の上に重ねる
     #[serde(default)]
     pub values: BTreeMap<String, Option<String>>,
+    /// HR_HR が作った取引なら、元の取引の番号と種類 ([`NewKind::id`])。人が足したものは空
+    #[serde(default)]
+    pub made_from: String,
+    #[serde(default)]
+    pub made_kind: String,
 }
 
 impl PracticeDeal {
+    fn enter(&mut self, to: &StageTo) {
+        self.stage_label = to.label.clone();
+        // HubSpot で移したときに付く 3 つと同じ形にする
+        for (k, v) in [
+            ("pipeline".to_string(), to.pipeline_id.clone()),
+            ("dealstage".to_string(), to.stage_id.clone()),
+            (format!("hs_v2_date_entered_{}", to.stage_id), now_iso8601()),
+        ] {
+            self.values.insert(k, Some(v));
+        }
+    }
+
     /// HubSpot から読んだ項目に重ねる (読んでいない項目は足さない)
     pub fn overlay(&self, properties: &mut BTreeMap<String, Option<String>>) {
         for (k, v) in &self.values {
@@ -125,8 +143,44 @@ pub async fn add(audit: &AuditDb, deal_id: &str, by: &str) -> Result<bool, Strin
         added_at: now_iso8601(),
         stage_label: String::new(),
         values: BTreeMap::new(),
+        made_from: String::new(),
+        made_kind: String::new(),
     });
     save(audit, &s, by).await
+}
+
+/// HR_HR が作った取引を一覧に足す。ほかの保存と重なったら、読み直して足し直す
+pub(super) async fn add_made(
+    audit: &AuditDb,
+    deal_id: &str,
+    from: &str,
+    kind: NewKind,
+    by: &str,
+) -> Result<bool, String> {
+    for _ in 0..5 {
+        let mut s = load(audit).await?;
+        // 人が先に足していたら、枠の中で進めた分は残す
+        let had = s.deals.iter().position(|d| d.id == deal_id);
+        let old = had.map(|i| s.deals.remove(i));
+        let mut d = old.unwrap_or_else(|| PracticeDeal {
+            id: deal_id.into(),
+            added_by: by.into(),
+            added_at: now_iso8601(),
+            stage_label: String::new(),
+            values: BTreeMap::new(),
+            made_from: String::new(),
+            made_kind: String::new(),
+        });
+        (d.made_from, d.made_kind) = (from.into(), kind.id().into());
+        if let Some(to) = kind.frame_stage().filter(|_| d.stage_label.is_empty()) {
+            d.enter(&to);
+        }
+        s.deals.push(d);
+        if save(audit, &s, by).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub async fn remove(audit: &AuditDb, deal_id: &str, by: &str) -> Result<bool, String> {
@@ -148,15 +202,7 @@ pub(super) async fn advance(
         .ok_or("練習の一覧にありません")?;
     d.values.extend(values.clone());
     if let Some(to) = stage {
-        d.stage_label = to.label.clone();
-        // HubSpot で移したときに付く 3 つと同じ形にする
-        for (k, v) in [
-            ("pipeline".to_string(), to.pipeline_id.clone()),
-            ("dealstage".to_string(), to.stage_id.clone()),
-            (format!("hs_v2_date_entered_{}", to.stage_id), now_iso8601()),
-        ] {
-            d.values.insert(k, Some(v));
-        }
+        d.enter(to);
     }
     save(audit, &s, actions::BY_AUTO).await
 }

@@ -23,6 +23,9 @@ use crate::crm::rbac::{CrmAccess, CrmRole};
 use crate::flow::actions::FlowActionState;
 use crate::hubspot::{ClientOptions, HubSpotClient};
 
+#[path = "create_tests.rs"]
+mod create;
+
 const DEAL: &str = "7001";
 /// 一覧に入れない取引
 const OTHER_DEAL: &str = "7002";
@@ -627,9 +630,10 @@ async fn login(app: &Router, email: &str) -> String {
     c.split(';').next().unwrap().to_string()
 }
 
-const WRITES: [(&str, &str); 4] = [
+const WRITES: [(&str, &str); 5] = [
     ("POST", "/deals"),
     ("POST", "/deals/remove"),
+    ("POST", "/make"),
     ("PUT", "/stop"),
     ("POST", "/settle"),
 ];
@@ -638,7 +642,7 @@ const WRITES: [(&str, &str); 4] = [
 async fn 画面はオーナーだけ() {
     let k = kit().await;
     let app = app(&k, penv);
-    let body = json!({"deal_id": OTHER_DEAL, "stopped": true, "drafter": "practice_mail", "draft_id": "a", "done": true});
+    let body = json!({"deal_id": OTHER_DEAL, "kind": "delivery", "stopped": true, "drafter": "practice_mail", "draft_id": "a", "done": true});
     for who in [ADMIN, STRANGER] {
         let c = login(&app, who).await;
         let (s, v) = send(&app, "GET", "", &c, false, Value::Null).await;
