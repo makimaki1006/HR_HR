@@ -1,5 +1,6 @@
 //! 練習の取引を、HR_HR の中の数 (アポ数・成績・営業KPI・コンサルKPI・朝の知らせなど) から外す。
 //!
+//! 「やること」の行と件数は、ここではなく周回の側で外す。
 //! 練習の一覧の番号をプロセス内に持ち、数える所が番号で外す。`FLOW_PRACTICE=1` のときだけ読む。
 //! 切なら一覧は空のままで、どの数え方も今までと変わらない (HubSpot へ送る検索も同じ)。
 
@@ -220,11 +221,6 @@ pub(crate) mod tests {
                 1,
             ),
             ("計上の一覧", include_str!("../order/source.rs"), 1),
-            (
-                "朝の知らせのやること",
-                include_str!("../../handlers/job_copy_live/notice_dm/flow_section.rs"),
-                1,
-            ),
             (
                 "週 1 の見直し",
                 include_str!("../../handlers/job_copy_live/weekly_review.rs"),
