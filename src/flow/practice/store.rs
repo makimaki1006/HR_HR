@@ -149,6 +149,7 @@ async fn save(audit: &AuditDb, s: &PracticeState, by: &str) -> Result<bool, Stri
         .map(|r| !r.is_empty())
     })
     .await
+    .inspect(|_| super::exclude::changed())
 }
 
 /// 一覧に足す。もう入っていれば `Ok(true)`

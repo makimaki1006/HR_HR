@@ -907,7 +907,7 @@ pub async fn build_c2(
             let Some(id) = id_of(r.get("id")) else {
                 continue;
             };
-            if !have.insert(id.clone()) {
+            if !have.insert(id.clone()) || crate::flow::practice::exclude::is_out(&id) {
                 continue;
             }
             let st = r

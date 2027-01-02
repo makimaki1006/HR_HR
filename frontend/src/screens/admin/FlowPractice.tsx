@@ -109,6 +109,7 @@ function Deals({ data, busy, send }: { data: FlowPractice; busy: boolean; send: 
       <p>
         <strong>HubSpot の画面でステージを移すと、社内に本物の知らせが出ます。HubSpot は見るだけにしてください。</strong>
         社内に知らせが出るステージは、この枠の中だけで進めます。外すと、枠の中で進めた分は消えます。
+        一覧にある間は、アポ数・成績・KPI・朝の知らせに数えません。外すのは、HubSpot の取引を消した後にしてください。
       </p>
       <p className="w8-note">
         「取引を作る」は、1 回押すごとに HubSpot へ 1 件だけ作り、会社・担当者・元の取引と結び付けます。名前には必ず【練習】が付きます。

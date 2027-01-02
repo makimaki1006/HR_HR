@@ -14,6 +14,7 @@
 //! - [`store`]: 練習の一覧・止めるボタン・実行の記録 (監査 Turso)
 //! - [`gate`]: 門と、通った印 [`gate::Pass`] (門だけが作れる)
 //! - [`create`]: 納品管理・計上・次の契約の取引を新しく作る前の用意 (読むだけ)
+//! - [`exclude`]: 練習の取引を、アポ数・成績・KPI・朝の知らせの数から外す
 //! - [`crm`]: CRM の画面・下書きの書き込みを、HubSpot へ送らず枠の記録に回す所
 //! - [`out`]: 外へ出す所。`Pass` が無いと呼べない。**外へ出す処理はこのファイルにだけ足す** (試験で見張る)
 //! - [`routes`]: オーナーだけの画面の API
@@ -25,6 +26,7 @@
 pub mod config;
 pub mod create;
 pub mod crm;
+pub mod exclude;
 pub mod gate;
 mod out;
 pub mod routes;
