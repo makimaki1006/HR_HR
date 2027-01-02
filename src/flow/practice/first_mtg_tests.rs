@@ -222,6 +222,7 @@ async fn 選び直すと新しい分を出し_前の会議は残して知らせ�
         Some(BOSS),
     );
     let k = kit_with(two, "602").await;
+    k.hs.lock().unwrap().extra = vec![("contract_type", "新規契約")];
     k.pick("501", AT).await.unwrap();
     // 日時が変わった: 会議・予定・案内が 1 つずつ増える
     let p = k.pick("501", LATER).await.unwrap();
@@ -272,6 +273,14 @@ async fn 進めてはいけない組は_何も変えずに断る() {
             "契約開始日",
         ),
         ("501", AT, vec![("contract_type", "継続契約")], "続きの契約"),
+        ("501", AT, vec![("contract_type", "再契約")], "続きの契約"),
+        (
+            "501",
+            AT,
+            vec![("contract_type", "FS - 再契約")],
+            "続きの契約",
+        ),
+        ("501", AT, vec![("contract_type", "その他")], "「その他」が"),
     ];
     // 練習の日付が、その日を過ぎている
     k.hs.lock().unwrap().extra = vec![];
@@ -305,11 +314,10 @@ async fn 進めてはいけない組は_何も変えずに断る() {
         assert_eq!((k.did(), k.sent()), ((0, 0), (0, 0)));
     }
     // 開始日の当日は進む。スイッチが切なら何も読まない
-    k.hs.lock().unwrap().extra = vec![
-        ("contract_start_date", "2099-01-06"),
-        ("contract_type", "再契約"),
-    ];
-    assert_eq!(states(&k.pick("501", AT).await.unwrap()), ALL);
+    k.hs.lock().unwrap().extra = vec![("contract_start_date", "2099-01-06"), ("contract_type", "")];
+    let p = k.pick("501", AT).await.unwrap();
+    assert_eq!(states(&p), ALL);
+    assert!(p.notes.iter().any(|n| n.contains("空なので")));
     let off = kit_with(env("0"), "602").await;
     assert!(off.pick("501", AT).await.is_err());
     assert_eq!(off.hs.lock().unwrap().reads, 0);

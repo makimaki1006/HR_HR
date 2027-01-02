@@ -6,7 +6,7 @@
 //! - 選んだ後に、枠の中の担当か記録の日時 (`first_mtg_at`) が別の値になっていれば進まず、選び直してもらう
 //!   (前の担当と新しい日時の組で、会議や案内を出さない)
 //! - 段の進め方・止まり方・「分からない」の扱いは [`super::steps`]。メールは日時ごとに 1 通
-//! - 契約種別が「継続契約」なら何も出さない。ほか (再契約・空も) は新しい契約と同じ (仮)。過ぎた日時かは練習の日付で見る
+//! - 契約種別が続きの契約 (再契約も) か、知らない値なら何も出さない ([`kind_stops`])。過ぎた日時かは練習の日付で見る
 
 use std::collections::BTreeMap;
 
@@ -31,8 +31,25 @@ pub(super) const MINUTES: u32 = 90;
 const BASE: &str = "初回";
 /// 選んだ記録の名前の頭
 const PICK: &str = "cs-";
-/// 続きの契約の種別。ほか (再契約・空も) は新しい契約と同じに扱う (仮)
-pub(super) const RENEWAL: &str = "継続契約";
+/// 続きの契約の種別 (再契約も続き。2027-01-03 オーナー)
+const RENEWED: [&str; 3] = ["継続契約", "再契約", "FS - 再契約"];
+const NEW_CONTRACT: [&str; 3] = ["新規契約", "CS - 新規契約深耕", "CS - 新規契約紹介"];
+/// 契約種別が空のときに画面に出す文
+pub(super) const ASSUMED_NEW: &str = "契約種別が空なので、新しい契約とみなしています";
+
+/// 契約種別のために、初回 MTG を扱わない理由。空は新しい契約とみなす
+pub(super) fn kind_stops(kind: Option<&str>) -> Option<String> {
+    let kind = kind?;
+    if RENEWED.contains(&kind) {
+        return Some(
+            "続きの契約（契約種別の欄）なので、初回 MTG の候補日・会議・案内は出しません".into(),
+        );
+    }
+    (!NEW_CONTRACT.contains(&kind)).then(|| {
+        format!("契約種別「{kind}」が新しい契約か分からないので、止めています。HubSpot の契約種別を確かめてください")
+    })
+}
+
 const AGAIN: &str =
     "選んだ後に、担当か初回 MTG の日時が変わっています。担当の CS と日時を選び直してください";
 
@@ -130,10 +147,8 @@ impl Deal {
 
     /// この人とこの日時で進めてよいか。よければ会議を持つ人
     fn host(&self, p: &Pick) -> Result<Me, String> {
-        if self.prop(CONTRACT_TYPE) == Some(RENEWAL) {
-            return Err(
-                "続きの契約（契約種別の欄）なので、初回 MTG の会議も案内も出しません".into(),
-            );
+        if let Some(why) = kind_stops(self.prop(CONTRACT_TYPE)) {
+            return Err(why);
         }
         if p.at <= self.now {
             return Err(
@@ -205,6 +220,9 @@ async fn plan(gate: &Gate, deal_id: &str) -> Result<Plan, Stopped> {
             "送った案内の担当と URL は、前に選んだときのものです。同じ日時の案内は 2 通送らないので、新しい担当と URL は人が知らせてください"
                 .into(),
         );
+    }
+    if deal.prop(CONTRACT_TYPE).is_none() {
+        p.notes.push(ASSUMED_NEW.into());
     }
     p.notes.extend(tail.behind(FIRST_MTG));
     if let Some(why) = unsure(&rows, is_mine) {

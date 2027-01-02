@@ -180,13 +180,20 @@ async fn 使えない候補日と_出す時でない取引は断る() {
     for (extra, word) in [
         (("dealstage", "1095387442"), "契約の手続きの間"),
         (("contract_type", "継続契約"), "続きの契約"),
+        (("contract_type", "再契約"), "続きの契約"),
+        (("contract_type", "FS - 再契約"), "続きの契約"),
+        (("contract_type", "その他"), "「その他」が新しい契約か"),
     ] {
         let k = start(&[extra]).await;
         refused(save(&k.gate, DEAL, &[day(7)], BOSS).await, word);
         let v = see(&k, &l).await;
         assert!(v.step == Step::None && v.message.contains(word), "{v:?}");
     }
-    // 再契約は、新しい契約と同じに扱う (仮)
-    let k = start(&[("contract_type", "再契約")]).await;
-    save(&k.gate, DEAL, &[day(7)], BOSS).await.unwrap();
+    // 空は新しい契約とみなし、そう出す
+    for (kind, said) in [("", true), ("新規契約", false)] {
+        let k = start(&[("contract_type", kind)]).await;
+        assert_eq!(see(&k, &l).await.message.contains("空なので"), said);
+        save(&k.gate, DEAL, &[day(7)], BOSS).await.unwrap();
+        assert_eq!(see(&k, &l).await.message.contains("空なので"), said);
+    }
 }
