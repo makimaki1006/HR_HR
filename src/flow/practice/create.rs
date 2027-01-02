@@ -189,6 +189,19 @@ fn made<'a>(s: &'a PracticeState, from: &str, kind: NewKind) -> Option<&'a Pract
     (s.deals.iter()).find(|d| d.made_from == from && d.made_kind == kind.id())
 }
 
+/// 初回 MTG の担当と日時を決める取引。HR_HR が作った納品管理の取引なら、元の商談の取引
+/// (同じ契約に 2 組の会議と案内が出ないよう、決める所を 1 つにする)
+pub(super) fn home_of<'a>(s: &'a PracticeState, deal_id: &'a str) -> &'a str {
+    (s.deals.iter())
+        .find(|d| d.id == deal_id && d.made_kind == NewKind::Delivery.id())
+        .map_or(deal_id, |d| d.made_from.as_str())
+}
+
+/// この商談の取引から作った納品管理の取引
+pub(super) fn delivery_of<'a>(s: &'a PracticeState, deal_id: &str) -> Option<&'a PracticeDeal> {
+    made(s, deal_id, NewKind::Delivery)
+}
+
 /// HubSpot に書ける項目の名前 (計算の項目・読み取り専用を除く)
 fn writable(defs: &Value) -> Vec<&str> {
     let yes = |p: &Value, at: &str| p.pointer(at).and_then(Value::as_bool).unwrap_or(false);
@@ -244,7 +257,11 @@ pub async fn plan(
     let (company, start, end) = (get(COMPANY), day(CONTRACT_START), day(CONTRACT_END));
     let missing: Vec<&str> = [
         ("会社名", company.is_none()),
-        ("コンサル担当", get("consultant").is_none()),
+        (
+            "コンサル担当",
+            // 納品管理の取引は、担当を決める前でも作れる (初回 MTG の担当を選ぶと入る)
+            kind != NewKind::Delivery && get("consultant").is_none(),
+        ),
         ("契約開始日", start.is_none()),
         ("契約満了日", end.is_none()),
     ]

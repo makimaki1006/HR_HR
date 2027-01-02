@@ -7,10 +7,12 @@ use std::sync::Arc;
 
 use super::config::PracticeEnv;
 use super::create::NewDeal;
+use super::letters::Us;
 use super::{out, store, MARK};
 use crate::audit::AuditDb;
 use crate::flow::actions::{self, ActionId, ActionKind, FlowActResponse, What};
 use crate::flow::drafts::SendOutcome;
+use crate::flow::zoom_meeting::MeetingCreator;
 use crate::hubspot::HubSpotClient;
 
 /// 取引の項目 1 つの書き換え
@@ -53,13 +55,15 @@ pub enum Act {
         guests: Vec<String>,
         topic: String,
         starts_at: String,
+        minutes: u32,
     },
-    /// カレンダーの予定を作り、ゲストを招待する
+    /// 持ち主のカレンダーに予定を入れる (顧客は招待しない。案内はメールの 1 通だけ)
     Event {
         host: String,
         guests: Vec<String>,
         title: String,
         starts_at: String,
+        minutes: u32,
         body: String,
     },
     Mail {
@@ -128,8 +132,9 @@ impl Act {
             "practice_hubspot_write" => "HubSpot の取引を書き換える",
             KIND_NEW_DEAL => "HubSpot に取引を作る",
             "practice_meeting" => "Zoom の会議を作る",
-            "practice_event" => "カレンダーに招待する",
+            "practice_event" => "カレンダーに予定を入れる",
             "practice_mail" => "メールを送る",
+            store::WAIT => "メールを送れずに待っている",
             _ => "不明",
         }
     }
@@ -233,8 +238,10 @@ impl Act {
             {
                 Err("練習で書いてよい項目ではありません")
             }
+            Self::Meeting { minutes: 0, .. } | Self::Event { minutes: 0, .. } => {
+                Err("会議の長さがありません")
+            }
             Self::NewDeal(d) => d.check(),
-            Self::Event { guests, .. } if guests.is_empty() => Err("招待する相手が空です"),
             Self::Mail { to, .. } if to.is_empty() => Err("宛先が空です"),
             _ => Ok(()),
         }
@@ -245,7 +252,7 @@ impl Act {
 pub struct Pass {
     deal_id: String,
     act: Act,
-    /// CRM の書き込みの台帳に渡す番号 (予約 1 回につき 1 つ)
+    /// 実行の記録の番号 (予約 1 回につき 1 つ)
     op: String,
 }
 
@@ -290,6 +297,8 @@ pub struct Gate {
     audit: Option<AuditDb>,
     hubspot: Option<Arc<HubSpotClient>>,
     hands: Hands,
+    /// 文の名乗り (試験で固定する)。無ければ環境変数から読む
+    us: Option<Us>,
 }
 
 impl Gate {
@@ -298,15 +307,56 @@ impl Gate {
     }
 
     pub fn with_env(state: &crate::AppState, env: PracticeEnv) -> Self {
-        let audit = state.audit.clone();
-        let a = audit.clone();
-        let hubspot = state.crm_hubspot();
+        Self::with_zoom(state, env, None)
+    }
+
+    /// `zoom` は会議を作る部品 (試験で差し替える)。無ければ、使うときに鍵から作る
+    pub(super) fn with_zoom(
+        state: &crate::AppState,
+        env: PracticeEnv,
+        zoom: Option<Arc<dyn MeetingCreator>>,
+    ) -> Self {
+        let (audit, hubspot) = (state.audit.clone(), state.crm_hubspot());
+        let tools = Arc::new(out::Tools {
+            audit: audit.clone(),
+            hubspot: hubspot.clone(),
+            zoom,
+            calendar: super::calendar::service(&env, audit.clone()),
+        });
         Self {
             env,
-            hubspot: hubspot.clone(),
+            hubspot,
             audit,
-            hands: Arc::new(move |pass| Box::pin(out::perform(pass, a.clone(), hubspot.clone()))),
+            hands: Arc::new(move |pass| {
+                let tools = tools.clone();
+                Box::pin(async move { out::perform(pass, &tools).await })
+            }),
+            us: None,
         }
+    }
+
+    pub(super) fn us(&self) -> Option<Us> {
+        self.us.clone().or_else(Us::from_env)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_us(self, us: Us) -> Self {
+        Self {
+            us: Some(us),
+            ..self
+        }
+    }
+
+    pub(super) fn env(&self) -> &PracticeEnv {
+        &self.env
+    }
+
+    pub(super) fn audit(&self) -> Result<&AuditDb, Stopped> {
+        (self.audit.as_ref()).ok_or_else(|| "記録を読めないため、動かせません".into())
+    }
+
+    pub(super) fn hubspot(&self) -> Result<&HubSpotClient, Stopped> {
+        (self.hubspot.as_deref()).ok_or_else(|| "HubSpot の鍵がありません".into())
     }
 
     /// 通してよいかを見るだけの門 (外へ出す所を持たない)
@@ -318,6 +368,7 @@ impl Gate {
             hands: Arc::new(|_| {
                 Box::pin(async { Out::Failed("ここからは動かせません".into()) })
             }),
+            us: None,
         }
     }
 
@@ -333,6 +384,7 @@ impl Gate {
             audit,
             hubspot,
             hands,
+            us: None,
         }
     }
 
@@ -385,7 +437,7 @@ impl Gate {
     }
 
     /// スイッチ・止めるボタン・練習の一覧
-    async fn open_for(&self, deal_id: &str) -> Result<&AuditDb, Stopped> {
+    pub(super) async fn open_for(&self, deal_id: &str) -> Result<&AuditDb, Stopped> {
         if !self.env.on {
             return Err("練習のスイッチが切れています".into());
         }
@@ -487,11 +539,8 @@ impl Gate {
         let audit = (self.audit.clone()).ok_or("記録を残せないため、動かせません")?;
         let id = action_id(deal_id, act.kind(), name);
         let what = What {
-            kind: match act {
-                // 結果は CRM の書き込みの台帳で決まる
-                Act::HubSpotStage(_) | Act::HubSpotWrite(_) => ActionKind::Write,
-                _ => ActionKind::Send,
-            },
+            // どれも CRM の書き込みの台帳を通らないので、「分からない」は管理者が確かめて入れる
+            kind: ActionKind::Send,
             choice: None,
         };
         let (me, a, i, deal, who) = (

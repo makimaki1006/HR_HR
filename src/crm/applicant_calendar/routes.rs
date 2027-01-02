@@ -173,7 +173,7 @@ async fn status(
     .into_response()
 }
 
-fn tx_cookie(value: &str, age: i64) -> HeaderValue {
+pub(crate) fn tx_cookie(value: &str, age: i64) -> HeaderValue {
     HeaderValue::from_str(
         &Cookie::build((TX_COOKIE, value.to_string()))
             .path(TX_PATH)
@@ -280,8 +280,14 @@ async fn callback(
     headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
-    let mut resp = match &ctx.svc {
-        Some(svc) => callback_inner(&state, svc, &headers, q).await,
+    // 練習の枠の許可 (FS 本人のカレンダー) も、同じ戻り先に返ってくる
+    let practice = crate::flow::practice::calendar::service_of(
+        q.state.as_deref().unwrap_or_default(),
+        state.audit.clone(),
+    );
+    let svc = practice.as_ref().or(ctx.svc.as_ref());
+    let mut resp = match svc {
+        Some(svc) => callback_inner(&state, svc, &headers, q, practice.is_some()).await,
         None => not_configured(),
     };
     resp.headers_mut()
@@ -294,6 +300,7 @@ async fn callback_inner(
     svc: &ApplicantCalendar,
     headers: &HeaderMap,
     q: CallbackQuery,
+    practice: bool,
 ) -> Response {
     let service = svc.service();
     let Some(tx) = service.consume_with(q.state.as_deref().unwrap_or_default(), headers, TX_COOKIE)
@@ -355,6 +362,11 @@ async fn callback_inner(
         &scopes,
     ) {
         tracing::warn!("[calendar] 管理用カレンダーの許可を保存しなかった (本人・範囲が違う)");
+        let message = if practice {
+            "練習の画面を開いた本人の Google アカウントで、予定を書く許可を選んでください。何も保存していません。"
+        } else {
+            message
+        };
         return refused(StatusCode::FORBIDDEN, message);
     }
     let Some(refresh) = tokens.refresh_token.filter(|t| !t.is_empty()) else {
@@ -376,6 +388,12 @@ async fn callback_inner(
         );
     }
     svc.granted().await;
+    if practice {
+        tracing::info!("[calendar] 練習の枠のカレンダーの許可を保存した");
+        return page(
+            "カレンダーの許可を保存しました。練習の画面に戻って、続きを動かしてください。",
+        );
+    }
     tracing::info!("[calendar] 管理用カレンダーの許可を保存した");
     page("管理用カレンダーの許可を保存しました。次の周回から応募の日付をカレンダーに載せます。")
 }

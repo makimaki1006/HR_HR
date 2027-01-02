@@ -52,6 +52,10 @@ async fn any(State(b): State<Shared<Box2>>, req: Request<Body>) -> Response {
         ]}))
         .into_response();
     }
+    if path.contains("/owners") {
+        return Json(json!({"results": [{"id": "501", "lastName": "架空 太郎", "email": BOSS}]}))
+            .into_response();
+    }
     let mut at = path.rsplit('/');
     let (id, object) = (at.next().unwrap(), at.next().unwrap());
     match b.records.get(&(object.to_string(), id.to_string())) {
@@ -377,6 +381,43 @@ async fn できたか分からないときは_送り直さず_番号を入れる
     b.lock().unwrap().status = None;
     let (_, v) = press(&app, &c, WON, "delivery").await;
     assert_eq!(v["log"][0]["state"], "done", "{v}");
+}
+
+/// 商談の取引で決めた担当と日時は、作った納品管理の取引に入る (結果を人が入れたときも)
+#[tokio::test(flavor = "multi_thread")]
+async fn 決めてある担当と日時を_作った納品管理の取引に写す() {
+    for lost in [false, true] {
+        let (k, b) = setup().await;
+        // 担当はまだ HubSpot に無い。無くても納品管理の取引は作れ、計上は作れない
+        let won = ("deals".to_string(), WON.to_string());
+        b.lock().unwrap().records.get_mut(&won).unwrap()["consultant"] = Value::Null;
+        let app = app(&k, penv);
+        let c = login(&app, BOSS).await;
+        let (_, v) = press(&app, &c, WON, "billing").await;
+        assert!(
+            v["message"].as_str().unwrap().contains("コンサル担当"),
+            "{v}"
+        );
+        let body = json!({"deal_id": WON, "cs_id": "501", "at": "2099-01-06T14:00"});
+        let (s, v) = send(&app, "POST", "/first-mtg", &c, true, body).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        b.lock().unwrap().status = lost.then_some(502);
+        press(&app, &c, WON, "delivery").await;
+        if lost {
+            b.lock().unwrap().status = None;
+            let body = json!({"deal_id": WON, "drafter": "practice_new_deal", "draft_id": "delivery", "done": true, "made": "8100"});
+            let (s, v) = send(&app, "POST", "/settle", &c, true, body).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+        }
+        assert_eq!(b.lock().unwrap().made.len(), 1);
+        assert_eq!(b.lock().unwrap().made[0]["properties"]["consultant"], "501");
+        let s = store::load(&k.audit).await.unwrap();
+        let d = s.deals.iter().find(|d| d.id == "8100").unwrap();
+        assert_eq!(d.values["consultant"].as_deref(), Some("501"));
+        let r = crate::flow::records::of_deal(&k.audit, "8100").await;
+        let r: Vec<_> = r.unwrap().into_iter().map(|r| r.value).collect();
+        assert_eq!(r, ["2099-01-06T14:00", "2099-01-06"]);
+    }
 }
 
 #[test]

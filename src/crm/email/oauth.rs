@@ -117,6 +117,10 @@ impl EmailService {
     }
 }
 impl EmailService {
+    /// Whether this consent request was started by this service.
+    pub(crate) fn has_transaction(&self, state: &str) -> bool {
+        (self.transactions.lock()).is_ok_and(|txs| txs.contains_key(state))
+    }
     /// Drop outstanding consent requests of this operator (after revocation).
     pub(crate) fn forget_transactions(&self, operator: &str) {
         if let Ok(mut txs) = self.transactions.lock() {
