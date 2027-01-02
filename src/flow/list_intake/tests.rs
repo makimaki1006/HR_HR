@@ -38,6 +38,7 @@ fn row(row_no: u32, name: &str, phone: &str) -> ReceivedRow {
         has_job: None,
         industry: String::new(),
         employees: None,
+        decided_new: false,
     }
 }
 
@@ -777,6 +778,7 @@ fn 取り込み用のcsvは新しい行だけで式として読まれない() {
                 has_job: Some(true),
                 industry: String::new(),
                 employees: None,
+                decided_new: false,
             },
             ReceivedRow {
                 row_no: 2,
@@ -787,6 +789,7 @@ fn 取り込み用のcsvは新しい行だけで式として読まれない() {
                 has_job: None,
                 industry: String::new(),
                 employees: None,
+                decided_new: false,
             },
             ReceivedRow {
                 row_no: 3,
@@ -797,6 +800,7 @@ fn 取り込み用のcsvは新しい行だけで式として読まれない() {
                 has_job: Some(false),
                 industry: String::new(),
                 employees: None,
+                decided_new: false,
             },
         ],
         Some(&[]),
@@ -810,20 +814,27 @@ fn 取り込み用のcsvは新しい行だけで式として読まれない() {
         ..AssignConfig::default()
     };
     build_plan(&mut rows, &cfg);
-    let out = to_csv(&rows);
+    let out = to_csv(&rows, "試し");
 
     assert!(out.starts_with('\u{feff}'), "BOM が無い");
     let body = &out['\u{feff}'.len_utf8()..];
     let lines: Vec<&str> = body.lines().collect();
-    assert_eq!(lines[0], "会社名,所在地,電話番号,求人,配る先,担当");
+    assert_eq!(lines[0], CSV_HEADERS.join(","));
     // 1 行目: 式として読まれない・電話番号は国内の形
     assert!(lines[1].starts_with("'=cmd"), "{:?}", lines[1]);
     assert!(lines[1].contains("0300000001"), "{:?}", lines[1]);
     assert!(lines[1].contains("あり"), "{:?}", lines[1]);
-    assert!(lines[1].contains("FS"), "{:?}", lines[1]);
+    assert!(
+        lines[1].contains("リクロジ受注管理_アポ前,未済"),
+        "{:?}",
+        lines[1]
+    );
     assert!(lines[1].contains("'-fs"), "{:?}", lines[1]);
     // 2 行目: そのまま
-    assert_eq!(lines[2], "サンプル測量,大阪府,06-0000-0002,,FS,'-fs");
+    assert_eq!(
+        lines[2],
+        "サンプル測量,06-0000-0002,大阪府,,,サンプル測量,リクロジ受注管理_アポ前,未済,'-fs,試し,06-0000-0002,大阪府,,,,"
+    );
     // 判断が要る行は入らない
     assert_eq!(lines.len(), 3);
     assert!(!body.contains("テスト商事"));
@@ -891,7 +902,7 @@ fn 受け取った件数と配る案の合計が合う() {
     // 確かめ用の記録で照らしただけでは、取り込み用の CSV を作らない
     assert_eq!(response.csv, "");
     // CSV には新しい行だけ
-    let csv = to_csv(&response.rows);
+    let csv = to_csv(&response.rows, "試し");
     let body = &csv['\u{feff}'.len_utf8()..];
     assert_eq!(body.lines().count(), 1 + response.counts.new as usize);
     assert!(body.contains("テスト商事"));
@@ -993,6 +1004,7 @@ fn 応答の形はserdeとtsの型で同じ名前になる() {
             "plan",
             "csv",
             "no_phone_csv",
+            "review_csv",
             "problems"
         ]
     );
@@ -1196,7 +1208,7 @@ fn 同じ会社かもしれない行は先の行と同じ担当にまとめて�
     assert_ne!(rows[1].assignee, rows[0].assignee);
     assert_eq!(rows[3].team, None, "番号なしの行は配らない");
     assert!(
-        !to_csv(&rows).contains("東京支店"),
+        !to_csv(&rows, "試し").contains("東京支店"),
         "人が見るまで取り込まない"
     );
 }
@@ -1369,4 +1381,84 @@ fn 法人番号が同じでも拠点の名前が違えば判断が要るにす�
     ] {
         assert_eq!(bucket(name, deals), want, "{name} {deals:?}");
     }
+}
+
+/// A02: 見本のファイルが、照らし → 配る案 → 取り込み用の CSV → 「配ったリストに架電する」の対象になる形まで通る
+#[test]
+fn 見本のリストが取り込んで架電を始める形まで通る() {
+    let data = "会社名,住所,電話番号,法人番号,業種,従業員数,求人\n\
+        甲乙丙丁株式会社,東京都架空区1,03-0000-0001,1234567890123,運送,120,あり\n\
+        春夏秋冬株式会社,大阪府架空市2,06-0000-0002,,製造,40,なし\n\
+        東西南北株式会社,福岡県架空市3,092-000-0003,,運送,30,\n\
+        山川草木株式会社,広島県架空市4,082-000-0004,,運送,30,あり\n";
+    let hs = [
+        // 社名と電話番号の両方が同じ取引
+        existing(ExistingKind::Deal, "1", "東西南北", "0920000003"),
+        // 社名だけが同じ
+        existing(ExistingKind::Deal, "2", "山川草木", "082-999-9999"),
+    ];
+    let cfg = assign(r#"{"fs_assignees":["fs@example.com"],"bpo_assignees":["bpo@example.com"]}"#);
+    let run = |data: &str| {
+        let parsed = parse_received(data.as_bytes(), &limits()).unwrap();
+        respond(
+            &parsed,
+            Some(&hs),
+            HubspotSource::Hubspot,
+            2,
+            &cfg,
+            &limits(),
+            PORTAL,
+        )
+    };
+    let res = run(data);
+    let c = res.counts;
+    assert_eq!((c.new, c.existing, c.needs_review), (2, 1, 1));
+    let table = |text: &str| -> Vec<HashMap<String, String>> {
+        let mut r = csv::Reader::from_reader(text.trim_start_matches('\u{feff}').as_bytes());
+        r.deserialize().map(|x| x.unwrap()).collect()
+    };
+    let rows = table(&res.csv);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["取引_法人番号"], "1234567890123");
+    assert_eq!(rows[0]["会社_電話番号"], rows[0]["取引_電話"]);
+    // 入れ先は、架電一覧に「いつも出す」ステージ (HubSpot の名前と同じ)
+    let mut owners = Vec::new();
+    for r in &rows {
+        let p = crate::crm::queue_pipelines::QUEUE_PIPELINES
+            .iter()
+            .find(|p| p.fallback_name == r["取引_パイプライン"])
+            .expect("架電一覧にあるパイプライン");
+        let team = [Team::Fs, Team::Bpo]
+            .into_iter()
+            .find(|t| t.pipeline().0 == p.id);
+        assert_eq!(team.unwrap().pipeline().1, p.fallback_name);
+        // 「配ったリストに架電する」(J04) が数えるステージ
+        assert_eq!(r["取引_取引ステージ"], "未済");
+        owners.push(r["取引_担当者"].clone());
+    }
+    owners.sort();
+    assert_eq!(owners, ["bpo@example.com", "fs@example.com"]);
+    assert!(rows[0]["取引_インポート名"].starts_with("リストの受け取り_20"));
+    assert!(!res
+        .problems
+        .iter()
+        .any(|p| p.contains("メールアドレスの形")));
+
+    // 判断が要る行は、人が「新しい」と書いて読み込み直すと取り込みに入る
+    let review = table(&res.review_csv);
+    assert_eq!(review.len(), 1);
+    assert!(review[0]["似ている HubSpot の記録"].contains("山川草木"));
+    let mut lines = res.review_csv.lines();
+    let (head, body) = (lines.next().unwrap(), lines.next().unwrap());
+    assert!(body.contains(",運送,30,,"), "{body}");
+    let again = run(&format!(
+        "{head}\n{}\n",
+        body.replace(",運送,30,,", ",運送,30,新しい,")
+    ));
+    assert_eq!(again.counts.new, 1);
+    assert!(again.rows[0].reasons[0].contains("人が"));
+    assert_eq!(table(&again.csv)[0]["会社_会社名"], "山川草木株式会社");
+    // HubSpot にあると分かった会社は、人が書いても入れない
+    let kept = "会社名,電話番号,判断\n東西南北株式会社,092-000-0003,新しい\n";
+    assert_eq!(run(kept).counts.existing, 1);
 }

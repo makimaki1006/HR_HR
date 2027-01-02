@@ -26,6 +26,10 @@ csv: string,
  */
 no_phone_csv: string, 
 /**
+ * 「判断が要る」行の一覧の CSV (人が「判断」に「新しい」と書いて読み込み直す。照らし終わるまで・1 件も無ければ空)
+ */
+review_csv: string, 
+/**
  * 人に見せる注意 (読まなかった行・上限など)
  */
 problems: Array<string>, };
