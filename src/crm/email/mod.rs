@@ -491,6 +491,25 @@ pub async fn process_pending(
     if !matches!(fresh.status.as_str(), "pending" | "in_progress") {
         return false;
     }
+    // 練習の取引は、門が通さない間は HubSpot に記録しない。もう送ったものなので、失敗にせずに待たせる
+    if let Some(e) = &fresh.payload.email {
+        let act = crate::flow::practice::gate::Act::Mail {
+            from: fresh.operator_email.clone(),
+            to: vec![e.to.clone()],
+            cc: e.cc.clone(),
+            bcc: vec![],
+            subject: String::new(),
+            body: String::new(),
+        };
+        let env = &write.practice;
+        if crate::flow::practice::crm::mail_record_waits(env, audit, client, &fresh.deal_id, &act)
+            .await
+        {
+            finish(&mut fresh, "pending", "practice_refused");
+            fresh.next_retry_at = pending::iso(chrono::Utc::now() + chrono::Duration::hours(1));
+            return persist(audit, &fresh).await.is_ok();
+        }
+    }
     let _ = record(audit, client, service, &mut fresh).await;
     true
 }

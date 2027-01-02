@@ -842,6 +842,8 @@ pub enum Stop {
     StageOnlyWithoutMove(Vec<String>),
     /// 管理者以外が、自分の担当でない取引に書こうとした (BPO の会議 2026-11-16: 他人のリストを勝手に扱わない)
     NotOwner,
+    /// 名前に【練習】が付いている (練習の一覧にあるものは、ここまで来ない)
+    Practice,
     Transient(HubSpotError),
     Permanent(HubSpotError),
 }
@@ -921,11 +923,16 @@ pub async fn prepare_owned(
     if check_consultant && !props.contains("consultant") {
         names.push("consultant");
     }
+    let marks = practice::crm::mark_properties(&step.object);
+    names.extend(marks.iter().filter(|p| !props.contains(**p)));
     // 競合確認の読み取りは相乗り・キャッシュをしない (直前の書き込み前の値と比べると、更新を取りこぼす)
     let rec = client
         .get_object_fresh(&step.object, &step.id, &names)
         .await
         .map_err(classify)?;
+    if practice::crm::is_marked(&step.object, &rec.properties) {
+        return Err(Stop::Practice);
+    }
     if let Some(me) = check_owner {
         let cur = |k: &str| rec.properties.get(k).cloned().flatten();
         let owner_is_me = cur("hubspot_owner_id").as_deref() == Some(me);
@@ -1703,12 +1710,32 @@ async fn run_patch(
         };
         steps
     };
-    // 練習の取引は HubSpot へ送らず、練習の枠の記録に回す (スイッチが切なら何も読まない)
-    if !applicant {
-        let (env, op) = (&ctx.write.practice, &req.operation_id);
-        match practice::crm::divert(state, env, audit, deal_id, op, &steps, operator).await {
-            None => {}
-            Some(Ok(values)) => {
+    // 練習の取引と、それに結び付いた応募は HubSpot へ送らず、練習の枠の記録に回す (スイッチが切なら何も読まない)
+    let env = &ctx.write.practice;
+    let listed = match practice::crm::listed(env, audit, client, deal_id, applicant).await {
+        Ok(v) => v,
+        Err(r) => {
+            count_rejection(r.code);
+            return (StatusCode::FORBIDDEN, Json(r.body())).into_response();
+        }
+    };
+    if let Some(practice_deal) = listed {
+        // ここから先は枠の記録が変わる。締め切りを過ぎても「何も保存されていない」と答えない
+        if !gate.commit() {
+            return timeout_response();
+        }
+        let op = &req.operation_id;
+        let note = |status: &str, code: &str| {
+            note_status(&ctx.write, op, operator, status, 1, code, "");
+        };
+        note("in_progress", "");
+        match practice::crm::frame(state, env, &practice_deal, deal_id, op, &steps, operator).await
+        {
+            Ok(values) => {
+                note("saved", "");
+                if applicant {
+                    client.applicant_changed();
+                }
                 invalidate_caches(ctx, deal_id, applicant);
                 let body = CrmPatchSaved {
                     status: "saved".into(),
@@ -1718,10 +1745,11 @@ async fn run_patch(
                 };
                 return (StatusCode::OK, Json(body)).into_response();
             }
-            Some(Err(stopped)) => {
-                count_rejection("practice_refused");
-                let body = json!({"error": "practice_refused", "error_kind": "practice_refused", "message": stopped.0});
-                return (StatusCode::FORBIDDEN, Json(body)).into_response();
+            Err(stopped) => {
+                let r = practice::crm::Refused::from(stopped);
+                note("failed", r.code);
+                count_rejection(r.code);
+                return (StatusCode::FORBIDDEN, Json(r.body())).into_response();
             }
         }
     }
@@ -2122,7 +2150,8 @@ async fn verify_after_send(client: &HubSpotClient, steps: &mut [Step], run: &mut
             | Err(Stop::Missing(_))
             | Err(Stop::InvalidStage)
             | Err(Stop::StageOnlyWithoutMove(_))
-            | Err(Stop::NotOwner) => return Verified::NotApplied,
+            | Err(Stop::NotOwner)
+            | Err(Stop::Practice) => return Verified::NotApplied,
             Err(Stop::Transient(_)) | Err(Stop::Permanent(_)) => return Verified::Unknown,
         }
     }
@@ -2155,7 +2184,11 @@ async fn stop_response(
             count_rejection(&format!("read_failed:{}", e.error_kind()));
             hubspot_error_response(&e)
         }
-        Stop::Missing(_) | Stop::InvalidStage | Stop::StageOnlyWithoutMove(_) | Stop::NotOwner => {
+        Stop::Missing(_)
+        | Stop::InvalidStage
+        | Stop::StageOnlyWithoutMove(_)
+        | Stop::NotOwner
+        | Stop::Practice => {
             count_rejection(&outcome);
             (status, Json(body)).into_response()
         }
@@ -2308,6 +2341,10 @@ fn stop_body(
             "not_owner".into(),
             None,
         ),
+        Stop::Practice => {
+            let r = practice::crm::Refused::unlisted();
+            (StatusCode::FORBIDDEN, r.body(), r.code.into(), None)
+        }
         Stop::Missing(m) => {
             let errors = m
                 .iter()
@@ -2727,9 +2764,10 @@ pub async fn process_op(
     }
     // 栓: 受付のあとで書き込みを閉じたら、積んである操作も送らない (管理者の再試行も同じ。開け直してから再試行する)
     let applicant = row.payload.steps.iter().any(|s| s.object == "0-421");
-    // 練習の取引になったものも、積んであった操作を HubSpot へ送らない。一覧を読めない間は送らずに待つ
-    let practice = match practice::any_listed(&write.practice, audit, &[&row.deal_id]).await {
-        Ok(v) => v && !applicant,
+    // 練習の取引・応募になったものも、積んであった操作を HubSpot へ送らない。一覧を読めない間は送らずに待つ
+    let env = &write.practice;
+    let practice = match practice::crm::listed(env, audit, client, &row.deal_id, applicant).await {
+        Ok(v) => v.is_some(),
         Err(_) => return false,
     };
     if practice || (applicant && !write.enabled) || (!applicant && !write.allows(&row.deal_id)) {
