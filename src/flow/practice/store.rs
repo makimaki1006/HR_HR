@@ -57,7 +57,7 @@ fn lay(over: &BTreeMap<String, Option<String>>, properties: &mut BTreeMap<String
     }
 }
 
-/// HubSpot で移したときに付く値と同じ形にする
+/// HubSpot で移したときに付く値と同じ形にする。`at` は練習の時計での今 ([`clock_text`])
 fn enter(
     into: &mut BTreeMap<String, Option<String>>,
     (pipeline, stage): (&str, &str),
@@ -78,6 +78,13 @@ fn enter(
     ] {
         into.insert(k, Some(v));
     }
+}
+
+/// 翌営業日・90 日後などの行が出るよう、ステージに入った時刻は練習の時計で付ける
+fn clock_text(clock: Option<NaiveDate>) -> String {
+    now_at(clock)
+        .with_timezone(&Utc)
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 const DEAL_STAGE: (&str, &str) = ("pipeline", "dealstage");
@@ -112,11 +119,6 @@ pub fn now_at(clock: Option<NaiveDate>) -> DateTime<FixedOffset> {
     clock
         .and_then(|d| d.and_time(now.time()).and_local_timezone(jst()).single())
         .unwrap_or(now)
-}
-
-/// 練習の時計の今を、HubSpot の日時の形で
-fn clock_text(clock: Option<NaiveDate>) -> String {
-    (now_at(clock).with_timezone(&Utc)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 fn text(r: &std::collections::HashMap<String, Value>, k: &str) -> String {
@@ -238,7 +240,6 @@ pub(super) async fn add_made(
 ) -> Result<bool, String> {
     for _ in 0..5 {
         let mut s = load(audit).await?;
-        let at = clock_text(s.clock);
         // 人が先に足していたら、枠の中で進めた分は残す
         let had = s.deals.iter().position(|d| d.id == deal_id);
         let old = had.map(|i| s.deals.remove(i));
@@ -255,7 +256,7 @@ pub(super) async fn add_made(
         (d.made_from, d.made_kind) = (from.into(), kind.id().into());
         if let Some(to) = kind.frame_stage().filter(|_| d.stage_label.is_empty()) {
             d.stage_label = to.label.clone();
-            enter(&mut d.values, DEAL_STAGE, &to, &at);
+            enter(&mut d.values, DEAL_STAGE, &to, &clock_text(s.clock));
         }
         s.deals.push(d);
         if save(audit, &s, by).await? {
@@ -280,7 +281,6 @@ pub(in crate::flow) async fn advance(
     values: &BTreeMap<String, Option<String>>,
 ) -> Result<bool, String> {
     let mut s = load(audit).await?;
-    // 翌営業日・90 日後などの行が出るよう、入った時刻は練習の時計で付ける
     let at = clock_text(s.clock);
     let d = (s.deals.iter_mut())
         .find(|d| d.id == deal_id)
@@ -335,6 +335,8 @@ pub(super) async fn log_start(
 /// [`log_only`] の行の印 (`task_key` の所に入れる。`flow_actions` に対になる行は無い)
 pub const REFUSED: &str = "";
 pub const SENT: &str = "sent";
+/// 送る時が来ているのに材料が足りず、送れなかった行の動作の名前
+pub const WAIT: &str = "practice_mail_wait";
 
 /// 動かさなかった・門のほかの道で動いた分を、結果まで入れて 1 行残す
 pub(super) async fn log_only(
@@ -364,6 +366,23 @@ pub(super) async fn log_only(
     .await;
     if saved.is_err() {
         tracing::warn!("flow: 練習の記録を残せませんでした");
+    }
+}
+
+/// 送る時が来ている文を送れない理由を 1 行残す
+pub(super) async fn log_wait(audit: &AuditDb, deal_id: &str, name: &str, why: &str) {
+    let op = uuid::Uuid::new_v4().to_string();
+    let (deal, name, why) = (deal_id.to_string(), name.to_string(), why.to_string());
+    let saved = blocking(audit, move |t| {
+        t.execute(
+            "INSERT INTO flow_practice_log (op_id, deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made) \
+             VALUES (?1, ?2, ?3, ?4, ?5, '', ?5, ?6, ?7, ?8, '')",
+            &[&op, &deal, &REFUSED, &WAIT, &name, &actions::BY_AUTO, &now_iso8601(), &why],
+        )
+    })
+    .await;
+    if saved.is_err() {
+        tracing::warn!("flow: 練習の文を送れない理由を残せませんでした");
     }
 }
 
@@ -437,6 +456,34 @@ pub async fn log_of(
         )
     })
     .await?;
+    with_results(audit, rows, now).await
+}
+
+/// 自動で送る文が見る記録: 取引 1 件のメールと会議の行の全部と、ほかの取引の応募の受付の行
+pub(super) async fn mail_log(
+    audit: &AuditDb,
+    deal_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<LogRow>, String> {
+    let deal = deal_id.to_string();
+    let rows = blocking(audit, move |t| {
+        t.query(
+            "SELECT deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made \
+             FROM flow_practice_log WHERE drafter IN ('practice_mail', 'practice_meeting', ?2) \
+             AND (deal_id = ?1 OR draft_id LIKE '応募の受付 %') ORDER BY started_at DESC, rowid DESC",
+            &[&deal, &WAIT],
+        )
+    })
+    .await?;
+    with_results(audit, rows, now).await
+}
+
+/// 記録の行に、`flow_actions` の今の結果を付ける
+async fn with_results(
+    audit: &AuditDb,
+    rows: Vec<std::collections::HashMap<String, Value>>,
+    now: DateTime<Utc>,
+) -> Result<Vec<LogRow>, String> {
     let mut now_of: BTreeMap<(String, String, String), FlowActionStatus> = BTreeMap::new();
     for key in rows
         .iter()

@@ -17,7 +17,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::first_mtg::{home, rows_of, MINUTES, RENEWAL};
+use super::first_mtg::{home, not_new, rows_of, ASSUMED, MINUTES};
 use super::gate::{Act, Gate, Stopped};
 use super::steps::{is_done, FRAME};
 use super::store;
@@ -278,12 +278,13 @@ impl Deal {
     }
 
     /// 候補日を扱う時か。違えば理由
-    fn closed(&self) -> Option<&'static str> {
+    fn closed(&self) -> Option<String> {
         if !self.prop("dealstage").is_some_and(|s| STAGES.contains(&s)) {
-            return Some("契約の手続きの間（A ヨミ・成約）と、運用MTG実施前にいる間だけ出ます");
+            return Some(
+                "契約の手続きの間（A ヨミ・成約）と、運用MTG実施前にいる間だけ出ます".into(),
+            );
         }
-        (self.prop(CONTRACT_TYPE) == Some(RENEWAL))
-            .then_some("続きの契約（契約種別の欄）なので、初回 MTG の候補日は聞きません")
+        self.prop(CONTRACT_TYPE).and_then(not_new)
     }
 
     /// この候補日を使えるか。使えなければ理由
@@ -307,7 +308,7 @@ pub(super) async fn save(
     let deal_id = deal_id.as_str();
     let deal = Deal::read(gate, deal_id).await?;
     if let Some(why) = deal.closed() {
-        return Err(why.into());
+        return Err(Stopped(why));
     }
     let mut want = Vec::new();
     for s in dates {
@@ -352,17 +353,41 @@ pub(super) async fn view(
     look: &Look,
     loads: Option<BTreeMap<String, u32>>,
 ) -> Result<FlowPracticeDates, Stopped> {
+    if home(gate, deal_id).await? != deal_id {
+        return Ok(FlowPracticeDates {
+            deal_id: deal_id.into(),
+            message: "候補日と担当は、元の商談の取引で決めます".into(),
+            ..Default::default()
+        });
+    }
+    let deal = Deal::read(gate, deal_id).await?;
+    let mut v = view_of(gate, deal_id, &deal, look, loads).await?;
+    let open = !matches!(
+        v.step,
+        FlowPracticeDatesStep::None | FlowPracticeDatesStep::Chosen
+    );
+    if open && deal.prop(CONTRACT_TYPE).is_none() {
+        v.message = match v.message.as_str() {
+            "" => ASSUMED.into(),
+            m => format!("{ASSUMED}。{m}"),
+        };
+    }
+    Ok(v)
+}
+
+async fn view_of(
+    gate: &Gate,
+    deal_id: &str,
+    deal: &Deal,
+    look: &Look,
+    loads: Option<BTreeMap<String, u32>>,
+) -> Result<FlowPracticeDates, Stopped> {
     let mut v = FlowPracticeDates {
         deal_id: deal_id.into(),
         ..Default::default()
     };
-    if home(gate, deal_id).await? != deal_id {
-        v.message = "候補日と担当は、元の商談の取引で決めます".into();
-        return Ok(v);
-    }
-    let deal = Deal::read(gate, deal_id).await?;
     if let Some(why) = deal.closed() {
-        v.message = why.into();
+        v.message = why;
         return Ok(v);
     }
     let (owners, _) = (read_owners(gate.hubspot()?).await).map_err(|e| Stopped(e.0))?;

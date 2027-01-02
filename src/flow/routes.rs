@@ -30,8 +30,7 @@ use super::rules::{
     resolve, split_role_key, Assignee, FlowConfig, Pipelines, ResolvedRule, STAGE_DROPPED,
 };
 use super::worker::{
-    recent_marks, save_mark, save_settings, unconfirmed_units, undo_mark, FlowState, Mark,
-    Snapshot, Undo,
+    recent_marks, save_settings, unconfirmed_units, FlowState, Mark, Snapshot, Undo,
 };
 use super::{FlowDoneItem, FlowDoneList, FlowTask};
 use crate::crm::rbac::{self, CrmAccess};
@@ -435,8 +434,11 @@ async fn done(
     };
     // 出し直した行 (D191) は、前の印の人と時刻を置き換える
     let again = ctx.flow.is_done(&key) && !ctx.flow.is_hidden(task);
-    let (k, by) = (key.clone(), w.email.clone());
-    let saved = tokio::task::spawn_blocking(move || save_mark(&audit, &k, &by, again)).await;
+    let (flow, k, by) = (ctx.flow.clone(), key.clone(), w.email.clone());
+    let saved = tokio::task::spawn_blocking(move || {
+        flow.save_mark(&audit, &k, &by, again, chrono::Utc::now())
+    })
+    .await;
     if !matches!(saved, Ok(Ok(()))) {
         return err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -610,8 +612,8 @@ async fn undo(
         );
     };
     let mine = (ctx.flow.snapshot().tasks.iter()).any(|t| t.key == key && is_mine(t, &w.email));
-    let (k, by) = (key.clone(), w.email.clone());
-    match tokio::task::spawn_blocking(move || undo_mark(&audit, &k, &by, mine)).await {
+    let (flow, k, by) = (ctx.flow.clone(), key.clone(), w.email.clone());
+    match tokio::task::spawn_blocking(move || flow.undo_mark(&audit, &k, &by, mine)).await {
         Ok(Ok(Undo::Undone)) => {}
         Ok(Ok(Undo::NotYours)) => {
             return err(

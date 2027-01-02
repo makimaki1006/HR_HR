@@ -59,12 +59,6 @@ pub(super) async fn perform(pass: Pass, tools: &Tools) -> Out {
                 Err(_) => Out::Unknown("進めたかどうか確かめられません".into()),
             }
         }
-        Act::NewDeal(d) => {
-            let (Some(audit), Some(hubspot)) = (&tools.audit, &tools.hubspot) else {
-                return Out::Failed("HubSpot の鍵がないか、記録を残せません".into());
-            };
-            new_deal(&pass, d, audit, hubspot).await
-        }
         Act::HubSpotWrite(changes) => match &tools.hubspot {
             Some(hs) => write_deal(hs, pass.deal_id(), changes).await,
             None => Out::Failed("HubSpot の鍵がありません".into()),
@@ -128,6 +122,12 @@ pub(super) async fn perform(pass: Pass, tools: &Tools) -> Out {
             }
         }
         Act::Mail { .. } => mail(&pass, tools.audit.clone(), EmailService::from_env()).await,
+        Act::NewDeal(d) => {
+            let (Some(audit), Some(hubspot)) = (&tools.audit, &tools.hubspot) else {
+                return Out::Failed("HubSpot の鍵がないか、記録を残せません".into());
+            };
+            new_deal(&pass, d, audit, hubspot).await
+        }
         // ステージの移動は、使う処理と一緒に作る
         Act::HubSpotStage(_) => Out::Failed("この動作は、まだ作っていません".into()),
     }

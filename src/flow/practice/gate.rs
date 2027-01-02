@@ -134,6 +134,7 @@ impl Act {
             "practice_meeting" => "Zoom の会議を作る",
             "practice_event" => "カレンダーに予定を入れる",
             "practice_mail" => "メールを送る",
+            store::WAIT => "メールを送れずに待っている",
             _ => "不明",
         }
     }
@@ -237,10 +238,10 @@ impl Act {
             {
                 Err("練習で書いてよい項目ではありません")
             }
-            Self::NewDeal(d) => d.check(),
             Self::Meeting { minutes: 0, .. } | Self::Event { minutes: 0, .. } => {
                 Err("会議の長さがありません")
             }
+            Self::NewDeal(d) => d.check(),
             Self::Mail { to, .. } if to.is_empty() => Err("宛先が空です"),
             _ => Ok(()),
         }

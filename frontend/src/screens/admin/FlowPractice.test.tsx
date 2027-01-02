@@ -68,6 +68,13 @@ describe('練習の枠', () => {
     expect(calls.at(-1)?.body).toEqual({ deal_id: '7001', drafter: 'practice_meeting', draft_id: '会議@2027-01-06T14:00', done: true, result: '', made: 'm-9' });
   });
 
+  it('「できなかった」文は、もう一度送れる', async () => {
+    await show();
+    click('もう一度送る');
+    await vi.waitFor(() => { expect(calls.at(-1)?.url).toBe('/api/flow/practice/resend'); });
+    expect(calls.at(-1)?.body).toEqual({ deal_id: '7001', draft_id: '初回MTGの案内@2027-01-13T14:00' });
+  });
+
   it('作れる取引のボタンを出し、押すと 1 回だけ送る', async () => {
     const deal = { ...PRACTICE_FIXTURE.deals[0], can_make: [{ kind: 'delivery', label: '納品管理の取引' }, { kind: 'billing', label: '計上の取引' }] } as FlowPractice['deals'][number];
     const made = { ...deal, id: '7009', name: '【練習】納品_架空運輸', made: '納品管理の取引', can_make: [] };

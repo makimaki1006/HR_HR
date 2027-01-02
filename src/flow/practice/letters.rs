@@ -176,29 +176,47 @@ pub fn day_before(us: &Us, me: &Me, to: &Customer, slot: &Slot) -> Letter {
     )
 }
 
-/// 3 担当の挨拶と初回 MTG の案内 (1 通)。`again` は、前に送った後で日時を決め直したとき (挨拶は省く)。
+/// 前に送った案内から変わったこと (どちらも false なら会議の URL だけ)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Change {
+    pub time: bool,
+    pub person: bool,
+}
+
+/// 3 担当の挨拶と初回 MTG の案内 (1 通)。`change` は、前に送った後で選び直したとき。
 /// `survey` は事前アンケートの URL。無ければアンケートのことは書かない
 pub fn first_mtg(
     us: &Us,
     me: &Me,
     to: &Customer,
     slot: &Slot,
-    again: bool,
+    change: Option<Change>,
     survey: Option<&str>,
 ) -> Letter {
-    let (title, hello): (_, String) = if again {
-        (
-            "初回お打ち合わせの日時変更のご案内",
-            "先日ご案内いたしました初回のお打ち合わせの日時を、下記のとおり変更いたします。".into(),
-        )
-    } else {
-        (
+    let (title, hello): (_, String) = match change {
+        None => (
             "担当のご挨拶と初回お打ち合わせのご案内",
             format!(
                 "このたび、貴社の採用支援につきまして、私{}が担当させていただくこととなりましたので、ご報告申し上げます。",
                 me.name
             ),
-        )
+        ),
+        Some(c) if c.person => (
+            "担当変更と初回お打ち合わせのご案内",
+            format!(
+                "このたび、貴社の採用支援につきまして、担当が私{}に変更となりましたので、ご報告申し上げます。\n先日お送りした初回のお打ち合わせのご案内に代えて、下記のとおりご案内いたします。",
+                me.name
+            ),
+        ),
+        Some(c) => {
+            let (title, what) = if c.time {
+                ("初回お打ち合わせの日時変更のご案内", "日時")
+            } else {
+                ("初回お打ち合わせのURL変更のご案内", "zoomURL")
+            };
+            let hello = format!("先日ご案内いたしました初回のお打ち合わせの{what}を、下記のとおり変更いたします。");
+            (title, hello)
+        }
     };
     let guide = format!("初回のお打ち合わせについて、下記にzoomURLを記載致しますので、{ENTER}");
     let form = survey.map_or_else(String::new, |url| {
