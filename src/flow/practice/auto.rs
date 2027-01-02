@@ -5,11 +5,10 @@
 //! | 文 | いつ | だれから |
 //! |---|---|---|
 //! | 前日の知らせ | 商談の前の営業日の 9 時 | 取引の担当 |
-//! | 担当決定の知らせ | 「運用MTG実施前」に入った翌営業日の 9 時。契約開始日が先ならその日 (仮) | コンサル担当 |
-//! | 初回 MTG の案内 | 日時の記録と、その日時の Zoom の会議がそろったらすぐ | コンサル担当 |
 //! | 応募の受付 | 取引の求人に応募が入ったらすぐ。夜も休みも (仮) | コンサル担当 (仮) |
 //!
 //! - 商談の案内は、ここでは送らない (アポの引き渡しが、会議を作った後に [`mail::send`] を呼ぶ)
+//! - 担当の挨拶と初回 MTG の案内 (1 通) も、ここでは送らない ([`super::first_mtg`] が、会議を作った後に送る)
 //! - 前日の知らせは、案内を送った商談だけ。案内を前の営業日より後に送っていれば、案内が兼ねるので送らない
 //! - 材料が 1 つでも欠ける・読めないときは送らない。推測で埋めない
 //! - 「できなかった」(確かに送っていない) は、10 分あけて 3 回まで。「分からない」は送り直さない
@@ -18,7 +17,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{DateTime, FixedOffset, NaiveDateTime, NaiveTime, Timelike};
 use serde_json::Value;
 
 use super::config::PracticeEnv;
@@ -28,26 +27,19 @@ use super::mail::{self, Errand, Letter};
 use super::store::{self, LogRow, PracticeDeal};
 use crate::flow::actions::{FlowActionState, BY_AUTO};
 use crate::flow::detect::{jst, parse_hubspot_time, BusinessCalendar};
-use crate::flow::drafts::{cs_assigned, split_meeting_id};
-use crate::flow::records::{self, FIRST_MTG_AT};
+use crate::flow::drafts::cs_assigned;
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
 pub const SWITCH: &str = "FLOW_PRACTICE_MAIL";
 const TICK: Duration = Duration::from_secs(120);
-/// 運用MTG実施前
-const BEFORE_MTG: &str = "52016153";
-const BEFORE_MTG_AT: &str = "hs_v2_date_entered_52016153";
 /// 朝の文を送る時間 (9 時から 19 時まで。前の営業日に送れなかった分も、この時間だけ)
 const HOURS: std::ops::Range<u32> = 9..19;
 const MINUTES: u32 = 60;
 const MAX_TRIES: usize = 3;
 const RETRY_MINUTES: i64 = 10;
 const PROPERTIES: &[&str] = &[
-    "dealstage",
-    BEFORE_MTG_AT,
     "hubspot_owner_id",
     "consultant",
-    "contract_start_date",
     "scheduled_business_meeting_date",
     "bpo_23",
     "jikan",
@@ -71,10 +63,6 @@ pub(super) struct Facts {
     /// コンサル担当
     pub cs: Option<Me>,
     pub meeting_at: Option<NaiveDateTime>,
-    /// 「運用MTG実施前」に今いるときの、入った時刻
-    pub handed_at: Option<DateTime<FixedOffset>>,
-    pub contract_start: Option<NaiveDate>,
-    pub first_at: Option<NaiveDateTime>,
     pub applicants: Vec<Applicant>,
     /// この取引の実行の記録 (新しい順)
     pub log: Vec<LogRow>,
@@ -143,32 +131,6 @@ impl Facts {
         }
 
         if let (Some(me), Some(to)) = (&self.cs, &self.customer) {
-            let first_sent = (self.rows("practice_mail"))
-                .any(|r| r.state != FlowActionState::Failed && r.draft_id.starts_with("初回MTG"));
-            if let Some(entered) = self.handed_at {
-                let next = cal.add(entered.date_naive(), 1);
-                let day = self.contract_start.map_or(next, |s| next.min(s));
-                if office && today >= day && !first_sent {
-                    out.push((
-                        Errand::Assigned,
-                        letters::assigned(us, me, to, self.contract_start),
-                    ));
-                }
-            }
-            if let Some(at) = self.first_at.filter(|t| *t > naive) {
-                let url = (self.rows("practice_meeting").filter(done))
-                    .find(|r| split_meeting_id(&r.draft_id).is_some_and(|(_, t)| t == at))
-                    .map(|r| r.made.clone())
-                    .filter(|u| u.starts_with("https://"));
-                if let Some(url) = url {
-                    let slot = Slot {
-                        at,
-                        minutes: MINUTES,
-                        url,
-                    };
-                    out.push((Errand::FirstMtg(at), letters::first_mtg(us, me, to, &slot)));
-                }
-            }
             for a in &self.applicants {
                 out.push((
                     Errand::Applied(a.id.clone()),
@@ -265,23 +227,11 @@ async fn read(
     let minutes = get("jikan").and_then(|s| crate::deal_note::link::parse_jikan(&s));
     let meeting_at =
         (day.zip(minutes)).map(|(d, m)| d.and_time(NaiveTime::MIN) + chrono::Duration::minutes(m));
-    let audit = gate.audit().map_err(|e| e.0)?;
-    let first_at = (records::of_deal(audit, &deal.id).await?.iter())
-        .find(|v| v.kind == FIRST_MTG_AT)
-        .and_then(|v| records::date_time(&v.value));
     Ok(Facts {
         customer,
         sales: person(hs, get("hubspot_owner_id")).await.map_err(e)?,
         cs: person(hs, get("consultant")).await.map_err(e)?,
         meeting_at,
-        handed_at: (get("dealstage").as_deref() == Some(BEFORE_MTG))
-            .then(|| get(BEFORE_MTG_AT).and_then(|s| parse_hubspot_time(&s)))
-            .flatten()
-            .map(|t| t.with_timezone(&jst())),
-        contract_start: get("contract_start_date")
-            .and_then(|s| parse_hubspot_time(&s))
-            .map(|t| t.date_naive()),
-        first_at,
         applicants: applicants(hs, deal, allowed).await.map_err(e)?,
         log,
     })

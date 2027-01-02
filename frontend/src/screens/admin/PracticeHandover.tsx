@@ -1,10 +1,15 @@
 // アポの引き渡し: FS を選ぶと、担当替え → Zoom の会議 → 自分のカレンダー → 案内のメール が続けて動く。【練習】の取引だけ、オーナーだけ。
+// 初回 MTG (担当の CS と日時が決まった後) も、同じ形の段なので同じ部品で出す。
 import { useEffect, useState } from 'react';
 import { ApiHttpError, apiGet, apiPost, type ApiResult } from '../../api/client';
 import type { FlowActionState } from '../../generated/FlowActionState';
 import type { FlowPracticeHandover } from '../../generated/FlowPracticeHandover';
 
-const PATH = '/api/flow/practice/handover';
+/** どちらの流れか */
+const FLOWS = {
+  handover: { path: '/api/flow/practice/handover', title: 'アポの引き渡し', when: '商談' },
+  'first-mtg': { path: '/api/flow/practice/first-mtg', title: '初回 MTG', when: '初回 MTG' },
+} as const;
 /** 担当替えと会議を続けて待つので、長めにする */
 const WAIT = { timeoutMs: 180_000 };
 
@@ -16,6 +21,7 @@ function messageOf(e: unknown): string {
 }
 
 interface Props {
+  flow?: keyof typeof FLOWS;
   dealId: string;
   dealName: string;
   /** 変わったら読み直す (実行の記録) */
@@ -25,8 +31,9 @@ interface Props {
   onDone: () => void;
 }
 
-export function PracticeHandover({ dealId, dealName, refreshKey, fixture, onDone }: Props) {
-  const [data, setData] = useState<FlowPracticeHandover | null>(fixture ? HANDOVER_FIXTURE : null);
+export function PracticeHandover({ flow = 'handover', dealId, dealName, refreshKey, fixture, onDone }: Props) {
+  const { path, title, when } = FLOWS[flow];
+  const [data, setData] = useState<FlowPracticeHandover | null>(fixture ? (flow === 'handover' ? HANDOVER_FIXTURE : FIRST_MTG_FIXTURE) : null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [fs, setFs] = useState('');
@@ -34,33 +41,36 @@ export function PracticeHandover({ dealId, dealName, refreshKey, fixture, onDone
   useEffect(() => {
     if (fixture) return undefined;
     let live = true;
-    void apiGet<FlowPracticeHandover>(`${PATH}?deal=${encodeURIComponent(dealId)}`, WAIT).then((r) => {
+    void apiGet<FlowPracticeHandover>(`${path}?deal=${encodeURIComponent(dealId)}`, WAIT).then((r) => {
       if (!live) return;
       if (r.ok) { setData(r.data); setError(''); } else setError(messageOf(r.error));
     });
     return () => { live = false; };
-  }, [dealId, refreshKey, fixture]);
+  }, [path, dealId, refreshKey, fixture]);
 
   const run = (body: { deal_id: string; owner_id?: string }) => {
     if (fixture) { setError('架空の見本なので、何も動かしません'); return; }
     setBusy(true);
     setError('');
-    void apiPost<FlowPracticeHandover>(PATH, body, WAIT).then((r: ApiResult<FlowPracticeHandover>) => {
+    void apiPost<FlowPracticeHandover>(path, body, WAIT).then((r: ApiResult<FlowPracticeHandover>) => {
       setBusy(false);
       if (r.ok) setData(r.data); else setError(messageOf(r.error));
       onDone();
     });
   };
 
+  // 担当の CS と日時を決めるのは「やること」の画面。決まるまでは、ここには出さない
+  if (flow === 'first-mtg' && error === '' && (data === null || data.steps.length === 0)) return null;
+
   return (
     <div className="w8-card" style={{ marginBottom: 16 }}>
-      <h2 className="w8-h2">アポの引き渡し: {dealName}</h2>
+      <h2 className="w8-h2">{title}: {dealName}</h2>
       {error !== '' && <p className="w8-alert w8-alert-red" role="alert">{error}</p>}
       {data === null ? error === '' && <p>読み込み中…</p> : (
         <>
           {data.steps.length > 0 && (
             <p style={{ margin: '0 0 8px' }}>
-              商談: <strong>{data.when === '' ? '日時がありません' : data.when}</strong>{' / '}担当: <strong>{data.fs === '' ? 'なし' : data.fs}</strong>
+              {when}: <strong>{data.when === '' ? '日時がありません' : data.when}</strong>{' / '}担当: <strong>{data.fs === '' ? 'なし' : data.fs}</strong>
             </p>
           )}
           {data.candidates.length > 0 && (
@@ -109,4 +119,15 @@ export const HANDOVER_FIXTURE: FlowPracticeHandover = {
   ],
   notes: ['前の会議が残っています（2027/01/05 14:00 https://zoom.example/j/1）。要らなければ Zoom の画面で消してください'],
   message: '', can_run: true,
+};
+
+const FIRST_MTG_FIXTURE: FlowPracticeHandover = {
+  deal_id: '7001', when: '2027/01/20 14:00', fs: '架空 三郎', needs_pick: false, candidates: [],
+  steps: [
+    { label: '担当の CS と日時を決める', state: 'done', text: '練習の枠の中だけで進めました（HubSpot は変えていません）', url: '' },
+    { label: 'CS の Zoom で会議を作る', state: 'done', text: '', url: 'https://zoom.example/j/2' },
+    { label: 'CS のカレンダーに予定を入れる', state: 'done', text: 'カレンダーに予定を入れました', url: '' },
+    { label: '顧客に、担当の挨拶と初回 MTG の案内を 1 通送る', state: 'unknown', text: '返事がありませんでした', url: '' },
+  ],
+  notes: [], message: 'できたかどうか分からない動作があります。下の「実行の記録」で結果を入れると続きます', can_run: false,
 };

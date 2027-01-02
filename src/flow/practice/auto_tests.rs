@@ -223,63 +223,14 @@ fn 一度送った文は送らず_できなかった文だけ3回まで() {
 }
 
 #[test]
-fn 担当決定_初回mtg_応募の受付() {
+fn 応募の受付() {
     let base = Facts {
         customer: Some(customer()),
         cs: Some(me("練習 花子", "boss@example.com")),
         ..Default::default()
     };
-    // 金曜に入ったら月曜の 9 時。契約開始日が先ならその日
-    let f = Facts {
-        handed_at: Some(now(1, 15, 16)),
-        contract_start: NaiveDate::from_ymd_opt(2027, 2, 1),
-        ..base.clone()
-    };
-    assert!(names(&f, now(1, 15, 17)).is_empty() && names(&f, now(1, 18, 8)).is_empty());
-    assert_eq!(names(&f, now(1, 18, 9)), ["担当決定の知らせ"]);
-    let soon = Facts {
-        contract_start: NaiveDate::from_ymd_opt(2027, 1, 15),
-        ..f.clone()
-    };
-    assert_eq!(names(&soon, now(1, 15, 17)), ["担当決定の知らせ"]);
-    assert!(names(
-        &Facts {
-            cs: None,
-            ..f.clone()
-        },
-        now(1, 18, 9)
-    )
-    .is_empty());
-
-    // 初回 MTG: 日時の記録だけでは送らず、同じ日時の会議ができたら送る
-    let at = t(1, 27, 14);
-    let mut f = Facts {
-        first_at: Some(at),
-        ..base.clone()
-    };
-    assert!(names(&f, now(1, 18, 20)).is_empty());
-    let zoom = |s: &str, st| {
-        row(
-            "practice_meeting",
-            s.into(),
-            "",
-            "https://example.com/zoom/2",
-            now(1, 18, 19),
-            st,
-        )
-    };
-    f.log = vec![
-        zoom("初回@2027-01-28T14:00", Done),
-        zoom("初回@2027-01-27T14:00", Unknown),
-    ];
-    assert!(names(&f, now(1, 18, 20)).is_empty());
-    f.log.push(zoom("初回x@2027-01-27T14:00", Done));
-    assert_eq!(
-        names(&f, now(1, 18, 20)),
-        ["初回MTGの案内@2027-01-27T14:00"]
-    );
-    assert!(names(&f, now(1, 27, 15)).is_empty());
-
+    // 担当の挨拶と初回 MTG の案内は、ここからは送らない (初回 MTG の流れが 1 通にまとめて送る)
+    assert!(names(&base, now(1, 18, 9)).is_empty());
     // 応募: 夜でも休みの日でもすぐ
     let f = Facts {
         applicants: vec![Applicant {
@@ -307,8 +258,8 @@ async fn 読んで送るのは_許した相手にだけ() {
         };
         Json(match path.as_str() {
             "/crm/v3/objects/deals/7001" => json!({"id": "7001", "properties": {
-                "dealname": "【練習】架空", "dealstage": "1", "hs_v2_date_entered_52016153": null, "consultant": "501",
-                "hubspot_owner_id": null, "contract_start_date": null, "scheduled_business_meeting_date": null, "bpo_23": null, "jikan": null},
+                "dealname": "【練習】架空", "dealstage": "1", "consultant": "501",
+                "hubspot_owner_id": null, "scheduled_business_meeting_date": null, "bpo_23": null, "jikan": null},
                 "associations": {"contacts": {"results": [{"id": "31", "type": "deal_to_contact"}, {"id": "32", "type": "deal_to_contact"}]},
                                  "companies": {"results": [{"id": "41", "type": "deal_to_company"}]}}}),
             "/crm/v3/objects/companies/batch/read" => json!({"results": [{"id": "41", "properties": {"name": "株式会社みほん食品"}}]}),

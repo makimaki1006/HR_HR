@@ -27,22 +27,24 @@ use crate::flow::zoom_meeting::{
 };
 use crate::hubspot::{ClientOptions, HubSpotClient};
 
-const DEAL: &str = "7001";
-const BOSS: &str = "boss@f-a-c.co.jp";
-const CUSTOMER: &str = "boss+kokyaku@f-a-c.co.jp";
+pub(super) const DEAL: &str = "7001";
+pub(super) const BOSS: &str = "boss@f-a-c.co.jp";
+pub(super) const CUSTOMER: &str = "boss+kokyaku@f-a-c.co.jp";
 const BPO: &str = "1095457875";
 const OWN: &str = "52035886";
 
-type Shared<T> = Arc<Mutex<T>>;
+pub(super) type Shared<T> = Arc<Mutex<T>>;
 
 #[derive(Default)]
-struct Fake {
-    owner: String,
+pub(super) struct Fake {
+    pub(super) owner: String,
     /// 書き込みの返事 (空なら 200)。`lost` は、書けたのに 502 を返す
-    patch: &'static str,
-    patches: Vec<Value>,
-    customer: &'static str,
-    reads: usize,
+    pub(super) patch: &'static str,
+    pub(super) patches: Vec<Value>,
+    pub(super) customer: &'static str,
+    pub(super) reads: usize,
+    /// 取引の、そのほかの項目
+    pub(super) extra: Vec<(&'static str, &'static str)>,
 }
 
 async fn hs(State(f): State<Shared<Fake>>, req: Request) -> Response {
@@ -82,22 +84,26 @@ async fn hs(State(f): State<Shared<Fake>>, req: Request) -> Response {
         let p = json!({"lastname": "見本", "firstname": "一郎", "email": f.customer});
         return Json(json!({"results": [{"id": "901", "properties": p}]})).into_response();
     }
-    Json(json!({"id": DEAL, "associations": {
+    let mut deal = json!({"id": DEAL, "associations": {
         "contacts": {"results": [{"id": "901", "type": "deal_to_contact"}]},
         "companies": {"results": [{"id": "801", "type": "deal_to_company"}]},
     }, "properties": {
         "dealname": "【練習】架空運輸", "dealstage": "1095387442", "company_name": "架空運輸",
         "hubspot_owner_id": f.owner, "scheduled_business_meeting_date": null, "bpo_23": null,
         "jikan": null, "hs_v2_date_entered_1095457875": null, "hs_v2_date_entered_52035886": null,
-        "hs_v2_date_entered_4766327533": null,
-    }}))
-    .into_response()
+        "hs_v2_date_entered_4766327533": null, "consultant": null, "contract_start_date": null,
+        "contract_type": null,
+    }});
+    for (k, v) in &f.extra {
+        deal["properties"][*k] = json!(v);
+    }
+    Json(deal).into_response()
 }
 
 #[derive(Default)]
-struct Zoom {
-    asked: Mutex<Vec<MeetingRequest>>,
-    answer: Mutex<Option<MeetingError>>,
+pub(super) struct Zoom {
+    pub(super) asked: Mutex<Vec<MeetingRequest>>,
+    pub(super) answer: Mutex<Option<MeetingError>>,
 }
 
 impl MeetingCreator for Zoom {
@@ -119,18 +125,20 @@ impl MeetingCreator for Zoom {
     }
 }
 
-struct Kit {
-    gate: Gate,
-    audit: AuditDb,
-    conn: SharedConn,
-    hs: Shared<Fake>,
-    zoom: Arc<Zoom>,
+pub(super) struct Kit {
+    pub(super) gate: Gate,
+    pub(super) audit: AuditDb,
+    pub(super) conn: SharedConn,
+    pub(super) hs: Shared<Fake>,
+    pub(super) zoom: Arc<Zoom>,
     /// 届いた予定とメール
-    sent: Shared<Vec<Act>>,
-    answer: Shared<Option<Out>>,
+    pub(super) sent: Shared<Vec<Act>>,
+    pub(super) answer: Shared<Option<Out>>,
+    /// メールの口が、返事をしないまま止まる
+    pub(super) hang: Arc<std::sync::atomic::AtomicBool>,
 }
 
-fn env(on: &str) -> PracticeEnv {
+pub(super) fn env(on: &str) -> PracticeEnv {
     PracticeEnv::from_values(
         Some(on),
         Some(CUSTOMER),
@@ -140,7 +148,7 @@ fn env(on: &str) -> PracticeEnv {
     )
 }
 
-async fn kit_with(env: PracticeEnv, owner: &str) -> Kit {
+pub(super) async fn kit_with(env: PracticeEnv, owner: &str) -> Kit {
     let (audit, conn) = start_sqlite_audit().await;
     let fake: Shared<Fake> = Arc::default();
     fake.lock().unwrap().owner = owner.into();
@@ -170,15 +178,20 @@ async fn kit_with(env: PracticeEnv, owner: &str) -> Kit {
     // 予定とメールだけは、本物の口の代わりに、届いた中身を残す
     let sent: Shared<Vec<Act>> = Arc::default();
     let answer: Shared<Option<Out>> = Arc::default();
-    let (to, a) = (sent.clone(), answer.clone());
+    let hang: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    let (to, a, h) = (sent.clone(), answer.clone(), hang.clone());
     let hands = Arc::new(
         move |p: Pass| -> std::pin::Pin<Box<dyn std::future::Future<Output = Out> + Send>> {
-            let (tools, to, a) = (tools.clone(), to.clone(), a.clone());
+            let (tools, to, a, h) = (tools.clone(), to.clone(), a.clone(), h.clone());
             Box::pin(async move {
                 if !matches!(p.act(), Act::Event { .. } | Act::Mail { .. }) {
                     return perform(p, &tools).await;
                 }
                 to.lock().unwrap().push(p.act().clone());
+                let mail = matches!(p.act(), Act::Mail { .. });
+                if mail && h.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
                 a.lock().unwrap().clone().unwrap_or(Out::Done {
                     text: "できました".into(),
                     made: "x-1".into(),
@@ -194,6 +207,7 @@ async fn kit_with(env: PracticeEnv, owner: &str) -> Kit {
         gate: Gate::for_test(env, Some(audit.clone()), Some(client), hands).with_us(us),
         sent,
         answer,
+        hang,
         audit,
         conn,
         hs: fake,
@@ -201,12 +215,12 @@ async fn kit_with(env: PracticeEnv, owner: &str) -> Kit {
     }
 }
 
-async fn kit(owner: &str) -> Kit {
+pub(super) async fn kit(owner: &str) -> Kit {
     kit_with(env("1"), owner).await
 }
 
 impl Kit {
-    async fn frame(&self, op: &str, stage: Option<&str>, values: &[(&str, &str)]) {
+    pub(super) async fn frame(&self, op: &str, stage: Option<&str>, values: &[(&str, &str)]) {
         let values: BTreeMap<String, Option<String>> = (values.iter())
             .map(|(k, v)| (k.to_string(), Some(v.to_string())))
             .collect();
@@ -224,7 +238,7 @@ impl Kit {
         assert_eq!(r.action.state, S::Done);
     }
 
-    async fn apo(&self, stage: &str) {
+    pub(super) async fn apo(&self, stage: &str) {
         let v = [
             ("scheduled_business_meeting_date", "2099-01-06"),
             ("jikan", "14:00"),
@@ -232,25 +246,25 @@ impl Kit {
         self.frame("op-1", Some(stage), &v).await;
     }
 
-    async fn go(&self, pick: Option<&str>) -> Plan {
+    pub(super) async fn go(&self, pick: Option<&str>) -> Plan {
         advance(&self.gate, DEAL, pick, BOSS).await.unwrap();
         view(&self.gate, DEAL).await.unwrap()
     }
 
     /// 枠の値が変わってから時間がたったことにする
-    fn wait(&self) {
+    pub(super) fn wait(&self) {
         let sql = "UPDATE flow_practice_log SET started_at = '2026-01-01T00:00:00Z' WHERE drafter = 'practice_frame'";
         self.conn.lock().unwrap().execute(sql, []).unwrap();
     }
 
     /// 届いた (予定, メール) の数
-    fn sent(&self) -> (usize, usize) {
+    pub(super) fn sent(&self) -> (usize, usize) {
         let s = self.sent.lock().unwrap();
         let events = s.iter().filter(|a| matches!(a, Act::Event { .. })).count();
         (events, s.len() - events)
     }
 
-    fn did(&self) -> (usize, usize) {
+    pub(super) fn did(&self) -> (usize, usize) {
         let patches = self.hs.lock().unwrap().patches.len();
         (patches, self.zoom.asked.lock().unwrap().len())
     }

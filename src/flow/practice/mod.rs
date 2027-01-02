@@ -16,6 +16,8 @@
 //! - [`exclude`]: 練習の取引を、アポ数・成績・KPI・朝の知らせの数から外す
 //! - [`crm`]: CRM の画面・下書きの書き込みを、HubSpot へ送らず枠の記録に回す所
 //! - [`handover`]: アポの引き渡し (担当替え → Zoom の会議 → FS のカレンダー → 案内のメール) を続けて動かす所
+//! - [`first_mtg`]: 初回 MTG の後半 (枠の中の担当 → Zoom の会議 → CS のカレンダー → 案内のメール) を続けて動かす所
+//! - [`steps`]: 上の 2 つが使う、段の共通の仕組み
 //! - [`calendar`]: FS 本人のカレンダーの許可
 //! - [`cycle`]: 枠の中のステージと値から作る、練習の取引だけの「やること」(読むだけ)
 //! - [`out`]: 外へ出す所。`Pass` が無いと呼べない。**外へ出す処理はこのファイルにだけ足す** (試験で見張る)
@@ -34,16 +36,20 @@ pub mod config;
 pub mod crm;
 pub mod cycle;
 pub mod exclude;
+pub mod first_mtg;
 pub mod gate;
 pub mod handover;
 pub mod letters;
 pub mod mail;
 mod out;
 pub mod routes;
+mod steps;
 pub mod store;
 
 #[cfg(test)]
 mod auto_tests;
+#[cfg(test)]
+mod first_mtg_tests;
 #[cfg(test)]
 mod handover_tests;
 #[cfg(test)]

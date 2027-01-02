@@ -47,3 +47,24 @@ it('自分で取ったアポは、選ぶ欄を出さない', async () => {
   await show({ candidates: [], steps: HANDOVER_FIXTURE.steps.slice(1) });
   expect(screen.queryByLabelText(/商談に出る FS/)).toBeNull();
 });
+
+it('初回 MTG は、担当と日時が決まるまで出さず、決まったら段を出して続ける', async () => {
+  let steps: FlowPracticeHandover['steps'] = [];
+  const urls: string[] = [];
+  const stub = (url: string) => {
+    urls.push(url);
+    return Promise.resolve(new Response(JSON.stringify({ ...HANDOVER_FIXTURE, candidates: [], needs_pick: true, steps }), { status: 200, headers: { 'content-type': 'application/json' } }));
+  };
+  vi.stubGlobal('fetch', vi.fn(stub));
+  const props = { flow: 'first-mtg', dealId: '7001', dealName: '【練習】架空運輸', fixture: false, onDone: done } as const;
+  const view = render(<PracticeHandover {...props} refreshKey={0} />);
+  await vi.waitFor(() => { expect(urls).toHaveLength(1); });
+  expect(urls[0]).toContain('/api/flow/practice/first-mtg?deal=7001');
+  expect(document.body.textContent).toBe('');
+  steps = HANDOVER_FIXTURE.steps;
+  view.rerender(<PracticeHandover {...props} refreshKey={1} />);
+  await screen.findByText('初回 MTG: 【練習】架空運輸');
+  fireEvent.click(screen.getByRole('button', { name: '続きを動かす' }));
+  await vi.waitFor(() => { expect(urls).toHaveLength(3); });
+  expect(urls[2]).toMatch(/first-mtg$/);
+});

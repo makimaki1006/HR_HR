@@ -184,6 +184,17 @@ function View({ initial, fixture }: { initial: FlowPractice; fixture: boolean })
           onDone={() => { send(() => apiGet<FlowPractice>(PATH, WAIT)); }}
         />
       ))}
+      {data.deals.filter((d) => d.blocked === '').map((d) => (
+        <PracticeHandover
+          flow="first-mtg"
+          key={d.id}
+          dealId={d.id}
+          dealName={d.name}
+          refreshKey={data.log}
+          fixture={fixture}
+          onDone={() => { send(() => apiGet<FlowPractice>(PATH, WAIT)); }}
+        />
+      ))}
       {data.on && data.deals.length > 0 && <PracticeTasks fixture={fixture} />}
       <Log data={data} busy={busy} send={send} />
     </>

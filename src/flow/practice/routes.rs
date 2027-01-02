@@ -8,6 +8,7 @@
 //! - `POST /api/flow/practice/settle`: 「分からない」の結果を、相手の画面で確かめて入れる
 //! - `GET /api/flow/practice/calendar/authorize`: オーナー本人のカレンダーの許可を取りに Google へ移る
 //! - `GET`・`POST /api/flow/practice/handover`: アポの引き渡しの今と、FS を選ぶ・続きを動かす
+//! - `GET`・`POST /api/flow/practice/first-mtg`: 初回 MTG の今と、担当の CS と日時を決める・続きを動かす
 //!
 //! 書く口は、変えた後の全体 (「やること」の口は一覧) を返す。
 
@@ -26,7 +27,7 @@ use ts_rs::TS;
 use super::config::PracticeEnv;
 use super::cycle::PracticeFlow;
 use super::gate::{action_id, Act, Gate, Stopped};
-use super::{calendar, handover, store, MARK};
+use super::{calendar, first_mtg, handover, store, MARK};
 use crate::audit::AuditDb;
 use crate::crm::applicant_calendar::google::SCOPE;
 use crate::crm::applicant_calendar::routes::tx_cookie;
@@ -68,6 +69,8 @@ pub(crate) fn router_with(
         )
         .route("/api/flow/practice/handover", routing::get(handover_get))
         .route("/api/flow/practice/handover", routing::post(handover_run))
+        .route("/api/flow/practice/first-mtg", routing::get(first_mtg_get))
+        .route("/api/flow/practice/first-mtg", routing::post(first_mtg_run))
         .route("/api/flow/practice/tasks", routing::get(get_tasks))
         .route("/api/flow/practice/tasks/done", routing::post(mark_task))
         .layer(Extension(Arc::new(Ctx { access, env, tasks })))
@@ -545,6 +548,15 @@ async fn handover_view(gate: &Gate, deal_id: &str, stopped: Option<Stopped>) -> 
     } else {
         vec![]
     };
+    plan_reply(deal_id, p, candidates, stopped)
+}
+
+fn plan_reply(
+    deal_id: &str,
+    p: handover::Plan,
+    candidates: Vec<handover::Candidate>,
+    stopped: Option<Stopped>,
+) -> Response {
     let v = FlowPracticeHandover {
         deal_id: deal_id.into(),
         can_run: p.can_run(),
@@ -620,6 +632,71 @@ async fn handover_run(
         Err(_) => Some("途中で止まりました。開き直して確かめてください".into()),
     };
     handover_view(&gate, &b.deal_id, stopped).await
+}
+
+// ---------------------------------------------------------------------------
+// 初回 MTG (返事の形は、アポの引き渡しと同じ)
+// ---------------------------------------------------------------------------
+
+async fn first_mtg_view(gate: &Gate, deal_id: &str, stopped: Option<Stopped>) -> Response {
+    match first_mtg::view(gate, deal_id).await {
+        Ok(p) => plan_reply(deal_id, p, vec![], stopped),
+        Err(Stopped(m)) => err(StatusCode::UNPROCESSABLE_ENTITY, "stopped", &m),
+    }
+}
+
+async fn first_mtg_get(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Query(q): Query<HandoverQuery>,
+) -> Response {
+    if let Err(r) = boss(&session, &state, &ctx).await {
+        return r;
+    }
+    first_mtg_view(&Gate::with_env(&state, (ctx.env)()), &q.deal, None).await
+}
+
+#[derive(Deserialize)]
+struct FirstMtgBody {
+    deal_id: String,
+    /// 担当の CS (担当者の番号) と日時 (`YYYY-MM-DDTHH:MM`)。両方とも無ければ続きを動かす
+    #[serde(default)]
+    cs_id: Option<String>,
+    #[serde(default)]
+    at: Option<String>,
+}
+
+async fn first_mtg_run(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    request: axum::extract::Request,
+) -> Response {
+    let (email, _, b) = match write::<FirstMtgBody>(&session, &state, &ctx, request).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let who = Who::of(&session, &email).await;
+    let gate = Gate::with_env(&state, (ctx.env)());
+    let (g, deal) = (gate.clone(), b.deal_id.clone());
+    // 画面を閉じても、始めた分は最後まで動かす。外側の `Err` は、選べなかった (成功に見せない)
+    let run = tokio::spawn(async move {
+        match (b.cs_id, b.at) {
+            (Some(cs), Some(at)) => first_mtg::choose(&g, &deal, &cs, &at, &who).await?,
+            (None, None) => {}
+            _ => return Err("担当の CS と日時は、一緒に選んでください".into()),
+        }
+        Ok::<_, Stopped>(first_mtg::advance(&g, &deal, &who.email).await.err())
+    });
+    match run.await {
+        Ok(Ok(stopped)) => first_mtg_view(&gate, &b.deal_id, stopped).await,
+        Ok(Err(Stopped(m))) => err(StatusCode::UNPROCESSABLE_ENTITY, "stopped", &m),
+        Err(_) => {
+            let m = "途中で止まりました。開き直して確かめてください";
+            first_mtg_view(&gate, &b.deal_id, Some(m.into())).await
+        }
+    }
 }
 
 /// 今の枠に合わせた一覧
