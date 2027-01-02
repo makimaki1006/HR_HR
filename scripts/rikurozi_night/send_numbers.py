@@ -65,9 +65,7 @@ def build(path):
             at = (datetime.date.fromisoformat(day) - month).days
             people[member]['days'].append([at, *(int(x) for x in n)])
     db.close()
-    # 数も担当者の番号も無い人は使わない
-    keep = [p for p in people.values() if p['days'] or p['owners']]
-    return {'version': 1, 'from': first, 'until': until, 'imports': imports, 'people': keep}
+    return {'version': 1, 'from': first, 'until': until, 'imports': imports, 'people': list(people.values())}
 
 
 def send(body):
