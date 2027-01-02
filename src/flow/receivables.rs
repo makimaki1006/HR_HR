@@ -108,6 +108,17 @@ impl Stages {
     }
 }
 
+/// 請求書をもう送ったか
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sent {
+    /// まだ送っていない
+    No,
+    /// 送ったか分からない
+    Unsure,
+    /// 送った・入金済み
+    Yes,
+}
+
 /// 債権 1 件 (支払い 1 回分)
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Receivable {
@@ -136,6 +147,19 @@ pub(crate) struct Receivable {
 }
 
 impl Receivable {
+    /// 請求書をもう送ったか。発送のステージと、番号 (ふつうは請求書を出した後に入る) が入っている請求の前のものは、
+    /// 言い切れないので「分からない」にする
+    pub(crate) fn sent(&self) -> Sent {
+        match self.kind {
+            Kind::Before if self.stage == "請求書発送" || self.invoice_no.is_some() => {
+                Sent::Unsure
+            }
+            Kind::Before => Sent::No,
+            Kind::Waiting | Kind::Unpaid | Kind::Paid => Sent::Yes,
+            Kind::Other => Sent::Unsure,
+        }
+    }
+
     /// 約束日が先なら、その日
     pub(crate) fn waits_until(&self, today: NaiveDate) -> Option<NaiveDate> {
         self.promised_on.filter(|d| *d >= today)

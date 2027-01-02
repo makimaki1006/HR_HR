@@ -166,7 +166,7 @@ fn cross(
             continue;
         };
         let billed: Vec<i64> = (bills.get(&d.deal_id).into_iter().flatten())
-            .filter(|r| !r.stage.contains("キャンセル"))
+            .filter(|r| !r.stage.contains("キャンセル") && !r.stage.contains("請求無し"))
             .filter_map(|r| r.amount)
             .collect();
         if billed.is_empty() {

@@ -1,6 +1,7 @@
 //! 4-4 (前半) 請求書の下書き (J16c、翌月の第 1 営業日)。
 //!
 //! HubSpot の債権管理で、請求日が前の月の請求 (支払い 1 回分ごと) から作る。金額 (税込)・期日・番号は債権管理の値を使う。
+//! 送った・入金済みの請求は入れない。送ったか分からない請求は、下書きにせず「送ったか確かめる」に並べる。
 //! 請求書は送らない・番号は振らない。前の月に計上したのに債権が 1 件も無い取引は、名前を並べて知らせる。
 //! 分割払いの 2 回目からも漏れないよう、HubSpot の債権管理で、請求日が前の月までなのに「着金待ち」へ動いていない請求も並べる (D199)。
 
@@ -8,20 +9,48 @@ use super::settings::SettingSpec;
 use super::*;
 use crate::flow::order::billing::{self, yen_text, BillingSettings};
 use crate::flow::order::{settings as order_settings, source};
-use crate::flow::receivables::{self, By, Receivable};
+use crate::flow::receivables::{self, By, Receivable, Sent};
 
 pub static DRAFTER: Billing = Billing;
 const STAGES: [&str; 2] = ["計上済み", "MF計上済み"];
 
 pub struct Billing;
 
+/// 送ったか分からない請求の一覧。無ければ None
+fn unsure(list: &[Receivable], month: &str) -> Option<FlowDraft> {
+    let lines: Vec<String> = (list.iter())
+        .filter(|r| r.sent() == Sent::Unsure)
+        .map(|r| {
+            format!(
+                "・{}　今のステージ「{}」　番号 {}",
+                r.line(),
+                r.stage,
+                r.invoice_no.as_deref().unwrap_or("なし")
+            )
+        })
+        .collect();
+    (!lines.is_empty()).then(|| FlowDraft {
+        id: "unsure".into(),
+        kind: FlowDraftKind::Checklist,
+        title: format!("送ったか確かめる請求（{} 件）", lines.len()),
+        body_text: Some(format!(
+            "請求日が {month} で、請求書をもう送ったか分からない請求です（「請求書発送」にいるか、請求書番号が入っています）。二重に送らないよう、下書きには入れていません。\n送ってあれば、HubSpot で「着金待ち」へ動かしてください。まだなら、送ってください。\n\n{}",
+            lines.join("\n")
+        )),
+        ..Default::default()
+    })
+}
+
+/// まだ送っていない請求だけを下書きにする
 fn draft(
-    list: &[Receivable],
+    all: &[Receivable],
     cut: bool,
     month: &str,
     settings: &BillingSettings,
 ) -> Result<FlowDraft, DraftError> {
-    let (sources, skipped) = source::invoice_sources(list);
+    let of = |s: Sent| all.iter().filter(|r| r.sent() == s).cloned().collect();
+    let (list, sent): (Vec<Receivable>, Vec<Receivable>) = (of(Sent::No), of(Sent::Yes));
+    let (sources, skipped) = source::invoice_sources(&list);
     let made = billing::draft_invoices(&sources, settings);
     let total: i64 = made.drafts.iter().map(|d| d.total).sum();
     let mut warnings = Vec::new();
@@ -51,7 +80,14 @@ fn draft(
             text.into_bytes(),
         )?]
     };
-    let mut body = format!("HubSpot の債権管理で、請求日が {month} の請求です。送るのは経理です（HR_HR からは送りません）。\n\n");
+    let mut body = format!("HubSpot の債権管理で、請求日が {month} の、まだ送っていない請求です。送るのは経理です（HR_HR からは送りません）。\n");
+    if !sent.is_empty() {
+        body.push_str(&format!(
+            "もう送った・入金済みの {} 件（「着金待ち」「未入金」「着金済み」など）は入れていません。\n",
+            sent.len()
+        ));
+    }
+    body.push('\n');
     for d in &made.drafts {
         body.push_str(&format!(
             "・{}　{} 円（税込）　期日 {}　番号 {}\n",
@@ -69,7 +105,7 @@ fn draft(
         id: "invoices".into(),
         kind: FlowDraftKind::Doc,
         title: format!(
-            "請求書の下書き（{} 件・合計 {} 円）",
+            "まだ送っていない請求書の下書き（{} 件・合計 {} 円）",
             made.drafts.len(),
             yen_text(total)
         ),
@@ -197,7 +233,11 @@ impl Drafter for Billing {
                     .push("計上したのに請求が無い取引があるかは、確かめられませんでした".into()),
             }
             let (left, cut) = receivables::before_billing(hs, &rs, By::Billed, to).await?;
-            Ok(vec![first, to_send(&left, cut, to)?])
+            let month = from.format("%Y-%m").to_string();
+            Ok(std::iter::once(first)
+                .chain(unsure(&list, &month))
+                .chain([to_send(&left, cut, to)?])
+                .collect())
         })
     }
 }
@@ -244,6 +284,48 @@ mod tests {
             (a.to_string(), b.to_string()),
             ("2026-12-01".into(), "2026-12-31".into())
         );
+    }
+
+    #[test]
+    fn 送った請求は下書きに入れず_分からないものは分けて出す() {
+        use crate::flow::receivables::tests::bill_of;
+        let bill = |id: &str, company: &str, stage: &str| {
+            bill_of(id, company, 110_000, stage, "2026-12-31")
+        };
+        let mut numbered = bill("7", "架空番号", "52019780");
+        numbered.invoice_no = Some("900".into());
+        let list = [
+            bill("1", "架空日付", "52019780"),
+            bill("2", "架空発行", "52019781"),
+            bill("3", "架空発送", "52019782"),
+            bill("4", "架空待ち", "52019783"),
+            bill("5", "架空未入金", "52019784"),
+            bill("6", "架空着金", "52019785"),
+            numbered,
+        ];
+        let d = draft(&list, false, "2026-11", &BillingSettings::default()).unwrap();
+        assert!(d.title.contains("2 件・合計 220,000 円"), "{}", d.title);
+        let body = d.body_text.unwrap();
+        assert!(body.contains("入金済みの 3 件"), "{body}");
+        let file = String::from_utf8(d.files[0].content().to_vec()).unwrap();
+        for text in [&body, &file] {
+            assert!(
+                text.contains("架空日付") && text.contains("架空発行"),
+                "{text}"
+            );
+            for no in ["架空発送", "架空待ち", "架空未入金", "架空着金", "架空番号"]
+            {
+                assert!(!text.contains(no), "{no}: {text}");
+            }
+        }
+        let u = unsure(&list, "2026-11").unwrap();
+        assert!(u.title.contains("2 件"), "{}", u.title);
+        let body = u.body_text.unwrap();
+        assert!(
+            body.contains("架空発送") && body.contains("番号 900"),
+            "{body}"
+        );
+        assert!(unsure(&list[..2], "2026-11").is_none());
     }
 
     #[test]
