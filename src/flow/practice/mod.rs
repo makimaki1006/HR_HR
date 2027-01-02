@@ -1,6 +1,6 @@
 //! 練習の枠。【練習】の取引 1 件で、送信・会議の発行・担当替えなどの自動の実行を見せるための囲い。
 //!
-//! 外へ何かをする処理は、必ず [`gate::Gate::run`] を通る。次の 5 つが全部そろったときだけ通し、
+//! 外へ何かをする処理は、必ず [`gate::Gate::run`] を通る。次の 6 つが全部そろったときだけ通し、
 //! 1 つでも空・不正・読めないなら何もしない。
 //!
 //! 1. 全体のスイッチ `FLOW_PRACTICE=1`
@@ -8,13 +8,16 @@
 //! 3. 取引の番号が練習の一覧にあり、**今 HubSpot から読んだ取引名に【練習】が入っている**
 //! 4. 送り先 (宛先・CC・カレンダーのゲスト・会議の持ち主の全部) が `FLOW_PRACTICE_ADDRESSES` と 1 文字も違わない
 //! 5. 替える先の担当が `FLOW_PRACTICE_OWNERS` の人
+//! 6. 動作の文に、借りた録画の元の顧客の言葉が 1 つも無く、元の取引でもない
 //!
 //! - [`config`]: 環境変数。既定は全部切
 //! - [`store`]: 練習の一覧・止めるボタン・実行の記録 (監査 Turso)
 //! - [`gate`]: 門と、通った印 [`gate::Pass`] (門だけが作れる)
 //! - [`crm`]: CRM の画面・下書きの書き込みを、HubSpot へ送らず枠の記録に回す所
 //! - [`out`]: 外へ出す所。`Pass` が無いと呼べない。**外へ出す処理はこのファイルにだけ足す** (試験で見張る)
-//! - [`routes`]: オーナーだけの画面の API
+//! - [`recording`]: 過去の録画を借りる (置き換え・人の OK・外へ出す直前の止め) と、商談メモ・議事の作成
+//! - [`words`]: 元の顧客の言葉を見つけて置き換える
+//! - [`routes`]・[`recording_routes`]: オーナーだけの画面の API
 //!
 //! HubSpot のワークフローは動かさない。知らせの出るステージへは HubSpot では移さず、枠の中だけで「移した」とみなす。
 //!
@@ -24,9 +27,14 @@ pub mod config;
 pub mod crm;
 pub mod gate;
 mod out;
+pub mod recording;
+pub mod recording_routes;
 pub mod routes;
 pub mod store;
+pub mod words;
 
+#[cfg(test)]
+mod recording_tests;
 #[cfg(test)]
 mod tests;
 

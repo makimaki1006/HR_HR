@@ -5,6 +5,8 @@
 //! - `PUT /api/flow/practice/stop`: 止める・再開する
 //! - `POST /api/flow/practice/settle`: 「分からない」の結果を、相手の画面で確かめて入れる
 //!
+//! 録画を借りる口は [`super::recording_routes`]。
+//!
 //! どの口も、変えた後の全体を返す。
 
 use std::sync::Arc;
@@ -32,9 +34,9 @@ use crate::AppState;
 
 type EnvOf = fn() -> PracticeEnv;
 
-struct Ctx {
+pub(super) struct Ctx {
     access: CrmAccess,
-    env: EnvOf,
+    pub(super) env: EnvOf,
 }
 
 pub fn router(access: CrmAccess) -> Router<Arc<AppState>> {
@@ -48,6 +50,7 @@ pub(crate) fn router_with(access: CrmAccess, env: EnvOf) -> Router<Arc<AppState>
         .route("/api/flow/practice/deals/remove", routing::post(remove))
         .route("/api/flow/practice/stop", routing::put(stop))
         .route("/api/flow/practice/settle", routing::post(settle))
+        .merge(super::recording_routes::router())
         .layer(Extension(Arc::new(Ctx { access, env })))
 }
 
@@ -106,9 +109,10 @@ pub struct FlowPracticeLog {
 
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     FlowPractice::export_all(cfg).expect("FlowPractice");
+    super::recording_routes::export_ts(cfg);
 }
 
-fn err(status: StatusCode, code: &str, message: &str) -> Response {
+pub(super) fn err(status: StatusCode, code: &str, message: &str) -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
@@ -117,11 +121,11 @@ fn err(status: StatusCode, code: &str, message: &str) -> Response {
         .into_response()
 }
 
-const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+pub(super) const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
 /// オーナーか (管理者でもあること)。監査 DB が要る
 #[allow(clippy::result_large_err)]
-async fn boss(
+pub(super) async fn boss(
     session: &Session,
     state: &Arc<AppState>,
     ctx: &Ctx,
@@ -144,7 +148,7 @@ async fn boss(
 
 /// 書き込みの前の確かめと、本文
 #[allow(clippy::result_large_err)]
-async fn write<T: serde::de::DeserializeOwned>(
+pub(super) async fn write<T: serde::de::DeserializeOwned>(
     session: &Session,
     state: &Arc<AppState>,
     ctx: &Ctx,

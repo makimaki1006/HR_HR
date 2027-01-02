@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use super::config::PracticeEnv;
-use super::{out, store, MARK};
+use super::{out, recording, store, MARK};
 use crate::audit::AuditDb;
 use crate::flow::actions::{self, ActionId, ActionKind, FlowActResponse, What};
 use crate::flow::drafts::SendOutcome;
@@ -65,6 +65,12 @@ pub enum Act {
         subject: String,
         body: String,
     },
+    /// 練習の取引に、録画から作った商談メモを付ける
+    Note {
+        html: String,
+        /// 商談の日時 (UTC)
+        at: String,
+    },
 }
 
 /// 取引の担当にあたる項目。替える先は `FLOW_PRACTICE_OWNERS` の人だけ
@@ -108,6 +114,7 @@ impl Act {
             Self::Meeting { .. } => "practice_meeting",
             Self::Event { .. } => "practice_event",
             Self::Mail { .. } => "practice_mail",
+            Self::Note { .. } => "practice_note",
         }
     }
 
@@ -120,6 +127,7 @@ impl Act {
             "practice_meeting" => "Zoom の会議を作る",
             "practice_event" => "カレンダーに招待する",
             "practice_mail" => "メールを送る",
+            "practice_note" => "取引に商談メモを付ける",
             _ => "不明",
         }
     }
@@ -127,7 +135,10 @@ impl Act {
     /// この動作で届く・使うアドレスの全部 (CC・BCC・ゲスト・持ち主・送り主も)
     fn addresses(&self) -> Vec<&str> {
         let (one, many): (&str, Vec<&Vec<String>>) = match self {
-            Self::Frame { .. } | Self::HubSpotStage(_) | Self::HubSpotWrite(_) => return vec![],
+            Self::Frame { .. }
+            | Self::HubSpotStage(_)
+            | Self::HubSpotWrite(_)
+            | Self::Note { .. } => return vec![],
             Self::Meeting { host, guests, .. } | Self::Event { host, guests, .. } => {
                 (host, vec![guests])
             }
@@ -139,12 +150,46 @@ impl Act {
         std::iter::once(one).chain(rest).collect()
     }
 
+    /// この動作で外へ出る文の全部。**動作を足したら、ここにも必ず足す** (元の顧客の言葉をここで探す)
+    pub(super) fn texts(&self) -> Vec<&str> {
+        fn stage(s: &StageTo) -> Vec<&str> {
+            vec![&s.pipeline_id, &s.stage_id, &s.label]
+        }
+        let mut v: Vec<&str> = match self {
+            Self::Frame { stage: to, values } => {
+                let each = values.iter().flat_map(|(k, v)| [Some(k), v.as_ref()]);
+                let to = to.iter().flat_map(stage);
+                to.chain(each.flatten().map(String::as_str)).collect()
+            }
+            Self::HubSpotStage(s) => stage(s),
+            Self::HubSpotWrite(v) => (v.iter())
+                .flat_map(|c| [&c.property, &c.label, &c.to, &c.to_text])
+                .map(String::as_str)
+                .collect(),
+            Self::Meeting {
+                topic, starts_at, ..
+            } => vec![topic, starts_at],
+            Self::Event {
+                title,
+                starts_at,
+                body,
+                ..
+            } => vec![title, starts_at, body],
+            Self::Mail { subject, body, .. } => vec![subject, body],
+            Self::Note { html, at } => vec![html, at],
+        };
+        v.extend(self.addresses());
+        v
+    }
+
     /// 記録の「相手」
     pub(super) fn to_text(&self) -> String {
         let list = |v: &[String]| v.join("、");
         match self {
             Self::Frame { .. } => "練習の枠".into(),
-            Self::HubSpotStage(_) | Self::HubSpotWrite(_) => "HubSpot の取引".into(),
+            Self::HubSpotStage(_) | Self::HubSpotWrite(_) | Self::Note { .. } => {
+                "HubSpot の取引".into()
+            }
             Self::Meeting { host, guests, .. } | Self::Event { host, guests, .. } => {
                 if guests.is_empty() {
                     host.clone()
@@ -186,6 +231,10 @@ impl Act {
                 title, starts_at, ..
             } => format!("{title}（{starts_at}）"),
             Self::Mail { subject, body, .. } => format!("{subject}\n{body}"),
+            Self::Note { html, .. } => {
+                let text = super::words::plain(&html.replace("</p>", "\n"));
+                text.chars().take(300).collect()
+            }
         }
     }
 
@@ -216,6 +265,7 @@ impl Act {
             }
             Self::Event { guests, .. } if guests.is_empty() => Err("招待する相手が空です"),
             Self::Mail { to, .. } if to.is_empty() => Err("宛先が空です"),
+            Self::Note { html, at } if empty(&[html, at]) => Err("メモの中身が空です"),
             _ => Ok(()),
         }
     }
@@ -280,11 +330,13 @@ impl Gate {
     pub fn with_env(state: &crate::AppState, env: PracticeEnv) -> Self {
         let audit = state.audit.clone();
         let a = audit.clone();
+        let hubspot = state.crm_hubspot();
+        let h = hubspot.clone();
         Self {
             env,
-            hubspot: state.crm_hubspot(),
+            hubspot,
             audit,
-            hands: Arc::new(move |pass| Box::pin(out::perform(pass, a.clone()))),
+            hands: Arc::new(move |pass| Box::pin(out::perform(pass, a.clone(), h.clone()))),
         }
     }
 
@@ -342,7 +394,7 @@ impl Gate {
         Ok(audit)
     }
 
-    /// 5 つの確かめ。1 つでも外れれば理由を返す
+    /// 6 つの確かめ。1 つでも外れれば理由を返す
     async fn check(&self, deal_id: &str, act: &Act) -> Result<&AuditDb, Stopped> {
         act.check()?;
         let (Some(addresses), Some(owners)) = (&self.env.addresses, &self.env.owners) else {
@@ -357,6 +409,7 @@ impl Gate {
             }
         }
         let audit = self.open_for(deal_id).await?;
+        recording::stop_if_borrowed(audit, deal_id, act).await?;
         self.practice_deal(deal_id).await?;
         Ok(audit)
     }
@@ -391,9 +444,13 @@ impl Gate {
             if (store::log_start(&a, &op, &i, &deal, &act, &who).await).is_err() {
                 return SendOutcome::Failed("記録を残せなかったので、動かしていません".into());
             }
-            // 確かめてから予約するまでの間に止められていないか、動かす直前にもう一度見る
-            let out = match me.open_for(&deal).await {
-                Ok(_) => {
+            // 確かめてから予約するまでの間に、止められていないか・言葉が足されていないかを、動かす直前にもう一度見る
+            let open = match me.open_for(&deal).await {
+                Ok(a) => recording::stop_if_borrowed(a, &deal, &act).await,
+                Err(e) => Err(e),
+            };
+            let out = match open {
+                Ok(()) => {
                     let pass = Pass {
                         deal_id: deal,
                         act,

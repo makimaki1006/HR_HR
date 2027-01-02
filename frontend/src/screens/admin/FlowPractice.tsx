@@ -1,12 +1,13 @@
 // /app/admin?view=flow-practice: 練習の枠。【練習】の取引だけで、自動の実行を見せる。オーナーだけが開ける。
 // メニューには出さない (ほかの管理者に見せないため)。&mode=fixture で架空の見本。
 import { useState } from 'react';
-import { ApiHttpError, apiPost, apiPut, type ApiResult } from '../../api/client';
+import { ApiHttpError, apiGet, apiPost, apiPut, type ApiResult } from '../../api/client';
 import type { FlowActionState } from '../../generated/FlowActionState';
 import type { FlowPractice } from '../../generated/FlowPractice';
 import type { FlowPracticeDeal } from '../../generated/FlowPracticeDeal';
 import type { FlowPracticeLog } from '../../generated/FlowPracticeLog';
 import { jstText } from './CalendarPanel';
+import { PracticeRecordings, RECORDINGS_FIXTURE } from './PracticeRecordings';
 import { describeApiError, useApiGet } from './useApiGet';
 
 const PATH = '/api/flow/practice';
@@ -170,6 +171,7 @@ function View({ initial, fixture }: { initial: FlowPractice; fixture: boolean })
       {error !== '' && <p className="w8-alert w8-alert-red" role="alert">{error}</p>}
       <StopCard data={data} busy={busy} send={send} />
       <Deals data={data} busy={busy} send={send} />
+      <PracticeRecordings deals={data.deals} fixture={fixture ? RECORDINGS_FIXTURE : undefined} onWritten={() => { send(() => apiGet<FlowPractice>(PATH, WAIT)); }} />
       <Log data={data} busy={busy} send={send} />
     </>
   );
