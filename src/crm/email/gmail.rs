@@ -110,11 +110,16 @@ impl EmailService {
         operator: &str,
         email: &EmailOperation,
     ) -> Result<GmailMessage, EmailError> {
+        self.send_once(access, &mime(operator, email)).await
+    }
+    /// 組み立て済みの 1 通を 1 回だけ送る。4xx は「断られた (送られていない)」、通信断・5xx・読めない応答は
+    /// 「送られたか分からない」。どちらも送り直さない
+    pub async fn send_once(&self, access: &str, raw: &str) -> Result<GmailMessage, EmailError> {
         let r = self
             .http
             .post(format!("{}/users/me/messages/send", self.cfg.gmail_url))
             .bearer_auth(access)
-            .json(&json!({"raw": mime(operator, email)}))
+            .json(&json!({"raw": raw}))
             .send()
             .await
             .map_err(|_| EmailError::SendUncertain)?;
@@ -128,6 +133,29 @@ impl EmailService {
             400..=499 => Err(EmailError::GmailRejected),
             _ => Err(EmailError::SendUncertain),
         }
+    }
+    /// Gmail の設定にある、このアドレスの署名 (HTML。書いていなければ空)。
+    /// API で送るメールには自動で付かないので、送る側が本文の後ろに付ける。許可は `gmail.readonly` で足りる
+    pub async fn signature(&self, access: &str, address: &str) -> Result<String, EmailError> {
+        let r = self
+            .http
+            .get(format!(
+                "{}/users/me/settings/sendAs/{}",
+                self.cfg.gmail_url,
+                urlencoding::encode(address)
+            ))
+            .bearer_auth(access)
+            .send()
+            .await
+            .map_err(|_| EmailError::GmailUnavailable)?;
+        if !r.status().is_success() {
+            return Err(EmailError::GmailUnavailable);
+        }
+        let body = crate::mem_watch::read_body(crate::mem_watch::Peer::Gmail, r)
+            .await
+            .map_err(|_| EmailError::GmailUnavailable)?;
+        let v: Value = serde_json::from_slice(&body).map_err(|_| EmailError::GmailUnavailable)?;
+        Ok(v["signature"].as_str().unwrap_or_default().trim().into())
     }
     pub async fn message_id(&self, access: &str, gmail_id: &str) -> Result<String, EmailError> {
         if !gmail_id
@@ -233,6 +261,34 @@ pub fn plain_mime(from: &str, to: &str, subject: &str, body: &str) -> String {
         .collect::<Vec<_>>()
         .join("\r\n");
     URL_SAFE_NO_PAD.encode(format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{wrapped}\r\n", chrono::Utc::now().to_rfc2822()))
+}
+/// 宛先の欄つきの HTML のメール。アドレスは呼ぶ側で確かめ、件名は改行を含まないこと
+pub struct HtmlMail<'a> {
+    pub from: &'a str,
+    pub to: &'a [String],
+    pub cc: &'a [String],
+    pub bcc: &'a [String],
+    pub subject: &'a str,
+    pub html: &'a str,
+    pub message_id: &'a str,
+}
+impl HtmlMail<'_> {
+    pub fn raw(&self) -> String {
+        let mut head = format!("From: {}\r\nTo: {}\r\n", self.from, self.to.join(", "));
+        for (name, v) in [("Cc", self.cc), ("Bcc", self.bcc)] {
+            if !v.is_empty() {
+                head.push_str(&format!("{name}: {}\r\n", v.join(", ")));
+            }
+        }
+        let body = STANDARD.encode(self.html);
+        let wrapped = body
+            .as_bytes()
+            .chunks(76)
+            .map(|c| std::str::from_utf8(c).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        URL_SAFE_NO_PAD.encode(format!("{head}Subject: {}\r\nMessage-ID: {}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{wrapped}\r\n", encode_subject(self.subject), self.message_id, chrono::Utc::now().to_rfc2822()))
+    }
 }
 pub fn mime(operator: &str, email: &EmailOperation) -> String {
     // Every address/subject is validated before this; UTF-8 encoded-word avoids header injection.
