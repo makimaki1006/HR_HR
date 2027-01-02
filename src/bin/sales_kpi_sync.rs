@@ -93,6 +93,10 @@ async fn main() {
         eprintln!("SALES_KPI_SYNC_SA_KEY_B64 (または GOOGLE_SA_KEY_B64) が読めません");
         std::process::exit(2)
     };
+    eprintln!(
+        "{}",
+        rust_dashboard::flow::practice::exclude::load_once().await
+    );
     let _guard = RunGuard::take();
     let mut io = SheetIo::new(sa, cfg.spreadsheet_id.clone(), !live);
     // 鍵の値ではなく、使うサービスアカウントのメールと編集できるかだけを出す
