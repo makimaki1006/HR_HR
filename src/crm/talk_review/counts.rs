@@ -436,7 +436,7 @@ async fn fetch_appointments(
             if let Some(a) = &after {
                 body["after"] = json!(a);
             }
-            let v = bg.search("deals", body).await?;
+            let v = crate::flow::practice::exclude::rows(bg.search("deals", body).await?);
             let results = v
                 .get("results")
                 .and_then(Value::as_array)
