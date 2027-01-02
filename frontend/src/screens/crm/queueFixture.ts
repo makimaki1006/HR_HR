@@ -88,7 +88,7 @@ function fixtureScore(s: Seed): NonNullable<CallQueueItem['contact_score']> {
   const n = Number(s.id.slice(2));
   const dials = 20 + (n % 7) * 10;
   const contacts = Math.round(dials * ((n % 5) * 0.1 + 0.1));
-  return { rate: contacts / dials, dials, contacts, basis: 'cell', prior_dials: 0, prior_contacts: 0, prior_basis: '' };
+  return { rate: contacts / dials, dials, contacts, basis: 'cell', prior_dials: 0, prior_contacts: 0, prior_basis: '', built_on: '2026-10-05' };
 }
 
 /** 架空の 1 行 (詳細画面の架空データの元) */

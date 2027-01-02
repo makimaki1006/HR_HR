@@ -11,4 +11,8 @@ basis: string, prior_dials: number, prior_contacts: number,
 /**
  * 寄せた先の枠 (`slot` / `industry` / `overall`)。枠をそのまま使ったときは空
  */
-prior_basis: string, };
+prior_basis: string, 
+/**
+ * 点の表を作った日 (JST。YYYY-MM-DD)
+ */
+built_on: string, };
