@@ -26,6 +26,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 
 use super::gateway::{endpoint_group, Gateway, GatewayConfig, Lane, Priority};
+use super::lens::DealLens;
 use super::types::{
     AssociationLabelDef, AssociationRef, EngagementType, HubSpotError, HubSpotRecord,
     RateLimitSnapshot, RecordType, TokenInfo,
@@ -224,6 +225,8 @@ pub struct HubSpotClient {
     budget: Option<Arc<Budget>>,
     /// 429 のときに長く待つ時間の残り (付けた複製だけ。[`Self::with_rate_limit_patience`])
     patience: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// 練習の取引だけを見せる見え方 (付けた複製だけ。[`Self::with_lens`])
+    lens: Option<Arc<DealLens>>,
 }
 
 /// [`HubSpotClient::with_rate_limit_patience`] の複製が、429 のときに足すやり直しの回数
@@ -470,6 +473,7 @@ impl HubSpotClient {
             priority: Priority::Interactive,
             budget: None,
             patience: None,
+            lens: None,
         })
     }
 
@@ -546,6 +550,32 @@ impl HubSpotClient {
             priority,
             budget: self.budget.clone(),
             patience: self.patience.clone(),
+            lens: self.lens.clone(),
+        }
+    }
+
+    /// 決まった取引だけを、値を重ねて見せる複製 ([`DealLens`])。書き込みは全部断る
+    pub(crate) fn with_lens(&self, lens: Arc<DealLens>) -> Self {
+        Self {
+            lens: Some(lens),
+            ..self.clone()
+        }
+    }
+
+    /// この取引を見てよいか (見え方を付けていなければ、いつも `true`)
+    pub(crate) fn sees_deal(&self, id: &str) -> bool {
+        self.lens.as_ref().is_none_or(|l| l.sees(id))
+    }
+
+    /// 無いものとして扱う取引か (見え方を付けていなければ、いつも `false`)
+    pub(crate) fn hides_deal(&self, id: &str, name: &str) -> bool {
+        self.lens.as_ref().is_some_and(|l| l.hides(id, name))
+    }
+
+    /// 読んだ応答に、見え方の値を重ねる
+    fn lay(&self, path: &str, query: &[(&str, String)], body: Option<&Value>, v: &mut Value) {
+        if let Some(l) = &self.lens {
+            l.after(path, query, body, v);
         }
     }
 
@@ -770,8 +800,11 @@ impl HubSpotClient {
         };
         let v = if fresh {
             self.spend()?;
-            self.send_uncoalesced(&Method::GET, &path, &query, None)
-                .await?
+            let mut v = self
+                .send_uncoalesced(&Method::GET, &path, &query, None)
+                .await?;
+            self.lay(&path, &query, None, &mut v);
+            v
         } else {
             self.send(Method::GET, &path, &query, None).await?
         };
@@ -1653,6 +1686,14 @@ impl HubSpotClient {
     /// [`Self::new`] では `search_min_interval`) で、同時に来た Search を 1 本ずつ間隔を空けて開始する。
     pub async fn search(&self, object: &str, body: Value) -> Result<Value, HubSpotError> {
         check_object(object)?;
+        if let Some(l) = &self.lens {
+            let plain = Self {
+                lens: None,
+                ..self.clone()
+            };
+            // 見え方の側も `search` を呼ぶので、大きさが決まるように箱に入れる
+            return Box::pin(l.search(&plain, object, body)).await;
+        }
         let path = format!("/crm/v3/objects/{object}/search");
         self.send(Method::POST, &path, &[], Some(&body)).await
     }
@@ -1731,12 +1772,17 @@ impl HubSpotClient {
         let method = if post { Method::POST } else { Method::GET };
         self.spend()?;
         let key = flight_key("raw", self.priority, &method, path, query, body);
-        self.inner
+        let mut reply = self
+            .inner
             .raw_flights
             .run(key, &self.inner.gateway, || {
                 self.raw_once(&method, path, query, body)
             })
-            .await
+            .await?;
+        if let Some(v) = &mut reply.body {
+            self.lay(path, query, body, v);
+        }
+        Ok(reply)
     }
 
     async fn raw_once(
@@ -1758,6 +1804,12 @@ impl HubSpotClient {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<RawReply, HubSpotError> {
+        // 見え方を付けた複製は読むだけ
+        let reads =
+            *method == Method::GET || path.ends_with("/batch/read") || path.ends_with("/search");
+        if self.lens.is_some() && !reads {
+            return Err(HubSpotError::Auth { status: 403 });
+        }
         let lane = lane_of(path);
         self.inner
             .gateway
@@ -1830,12 +1882,15 @@ impl HubSpotClient {
     ) -> Result<Value, HubSpotError> {
         self.spend()?;
         let key = flight_key("json", self.priority, &method, path, query, body);
-        self.inner
+        let mut v = self
+            .inner
             .flights
             .run(key, &self.inner.gateway, || {
                 self.send_uncoalesced(&method, path, query, body)
             })
-            .await
+            .await?;
+        self.lay(path, query, body, &mut v);
+        Ok(v)
     }
 
     async fn send_uncoalesced(

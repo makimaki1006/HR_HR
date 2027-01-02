@@ -7,6 +7,7 @@ import type { FlowPractice } from '../../generated/FlowPractice';
 import type { FlowPracticeDeal } from '../../generated/FlowPracticeDeal';
 import type { FlowPracticeLog } from '../../generated/FlowPracticeLog';
 import { jstText } from './CalendarPanel';
+import { PracticeTasks } from './FlowPracticeTasks';
 import { describeApiError, useApiGet } from './useApiGet';
 
 const PATH = '/api/flow/practice';
@@ -136,6 +137,16 @@ function Settle({ row, busy, send }: { row: FlowPracticeLog; busy: boolean; send
   );
 }
 
+/** 「できなかった」文を、直した後でもう一度送る */
+function Resend({ row, busy, send }: { row: FlowPracticeLog; busy: boolean; send: Send }) {
+  return (
+    <div style={{ marginTop: 6 }}>
+      <p className="w8-subtle" style={{ margin: '0 0 4px' }}>自動では 3 回まで試します。原因を直したら押してください。今の内容で文を作り直して、すぐ送ります。</p>
+      <button type="button" className="w8-button" disabled={busy} onClick={() => { send(() => apiPost<FlowPractice>(`${PATH}/resend`, { deal_id: row.deal_id, draft_id: row.draft_id }, WAIT)); }}>もう一度送る</button>
+    </div>
+  );
+}
+
 function Log({ data, busy, send }: { data: FlowPractice; busy: boolean; send: Send }) {
   const names = new Map(data.deals.map((d) => [d.id, d.name]));
   return (
@@ -153,7 +164,7 @@ function Log({ data, busy, send }: { data: FlowPractice; busy: boolean; send: Se
                   <td>{r.act}</td>
                   <td>{r.to}</td>
                   <td style={{ whiteSpace: 'pre-wrap', maxWidth: 360 }}>{r.summary}</td>
-                  <td><strong>{STATE_LABEL[r.state]}</strong><div>{r.result}</div>{r.can_settle && <Settle row={r} busy={busy} send={send} />}</td>
+                  <td><strong>{STATE_LABEL[r.state]}</strong><div>{r.result}</div>{r.can_settle && <Settle row={r} busy={busy} send={send} />}{r.can_resend && <Resend row={r} busy={busy} send={send} />}</td>
                   <td>{r.made}</td>
                 </tr>
               ))}
@@ -189,6 +200,7 @@ function View({ initial, fixture }: { initial: FlowPractice; fixture: boolean })
       {error !== '' && <p className="w8-alert w8-alert-red" role="alert">{error}</p>}
       <StopCard data={data} busy={busy} send={send} />
       <Deals data={data} busy={busy} send={send} />
+      {data.on && data.deals.length > 0 && <PracticeTasks fixture={fixture} />}
       <Log data={data} busy={busy} send={send} />
     </>
   );
@@ -201,8 +213,9 @@ export const PRACTICE_FIXTURE: FlowPractice = {
     { id: '7002', made: '', can_make: [], name: '', blocked: '取引名に【練習】が入っていません', frame_stage: '', hubspot_stage: '', added_by: 'owner@example.com', added_at: '2027-01-05T01:05:00Z', hubspot_url: 'https://app.hubspot.com/' },
   ],
   log: [
-    { at: '2027-01-05T02:10:00Z', deal_id: '7001', act: 'Zoom の会議を作る', to: 'owner@example.com', summary: '架空運輸様 ご商談（2027-01-06T14:00）', by: 'owner@example.com', state: 'unknown', result: '返事がありませんでした', made: '', drafter: 'practice_meeting', draft_id: '会議@2027-01-06T14:00', can_settle: true },
-    { at: '2027-01-05T02:00:00Z', deal_id: '7001', act: '取引を進める（練習の枠の中だけ）', to: '練習の枠', summary: 'ステージ: アポ日確定', by: 'owner@example.com', state: 'done', result: '練習の枠の中だけで進めました（HubSpot は変えていません）', made: '', drafter: 'practice_frame', draft_id: 'op-1', can_settle: false },
+    { at: '2027-01-05T02:10:00Z', deal_id: '7001', act: 'Zoom の会議を作る', to: 'owner@example.com', summary: '架空運輸様 ご商談（2027-01-06T14:00）', by: 'owner@example.com', state: 'unknown', result: '返事がありませんでした', made: '', drafter: 'practice_meeting', draft_id: '会議@2027-01-06T14:00', can_settle: true, can_resend: false },
+    { at: '2027-01-05T02:05:00Z', deal_id: '7001', act: 'メールを送る', to: 'owner+kokyaku@example.com', summary: '【担当のご挨拶と初回お打ち合わせのご案内】架空株式会社 見本 太郎', by: 'auto', state: 'failed', result: 'Gmail に署名がありません', made: '', drafter: 'practice_mail', draft_id: '初回MTGの案内@2027-01-13T14:00', can_settle: false, can_resend: true },
+    { at: '2027-01-05T02:00:00Z', deal_id: '7001', act: '取引を進める（練習の枠の中だけ）', to: '練習の枠', summary: 'ステージ: アポ日確定', by: 'owner@example.com', state: 'done', result: '練習の枠の中だけで進めました（HubSpot は変えていません）', made: '', drafter: 'practice_frame', draft_id: 'op-1', can_settle: false, can_resend: false },
   ],
 };
 

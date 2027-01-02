@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FlowPractice } from '../../generated/FlowPractice';
 import { FlowPracticePanel, PRACTICE_FIXTURE } from './FlowPractice';
+import { PracticeTasks, TASKS_FIXTURE } from './FlowPracticeTasks';
 import { parseAdminRoute } from './route';
 
 const calls: { url: string; method: string; body: unknown }[] = [];
@@ -13,6 +14,9 @@ async function show(data: Partial<FlowPractice> = {}, write?: { status: number; 
   vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     calls.push({ url, method, body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
+    if (url.startsWith('/api/flow/practice/tasks')) {
+      return Promise.resolve(new Response(JSON.stringify(TASKS_FIXTURE), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }
     const r = method === 'GET' || write === undefined ? { status: 200, body: { ...PRACTICE_FIXTURE, ...data } } : write;
     return Promise.resolve(new Response(JSON.stringify(r.body), { status: r.status, headers: { 'content-type': 'application/json' } }));
   }));
@@ -60,6 +64,13 @@ describe('練習の枠', () => {
     expect(calls.at(-1)?.body).toEqual({ deal_id: '7001', drafter: 'practice_meeting', draft_id: '会議@2027-01-06T14:00', done: true, result: '', made: 'm-9' });
   });
 
+  it('「できなかった」文は、もう一度送れる', async () => {
+    await show();
+    click('もう一度送る');
+    await vi.waitFor(() => { expect(calls.at(-1)?.url).toBe('/api/flow/practice/resend'); });
+    expect(calls.at(-1)?.body).toEqual({ deal_id: '7001', draft_id: '初回MTGの案内@2027-01-13T14:00' });
+  });
+
   it('作れる取引のボタンを出し、押すと 1 回だけ送る', async () => {
     const deal = { ...PRACTICE_FIXTURE.deals[0], can_make: [{ kind: 'delivery', label: '納品管理の取引' }, { kind: 'billing', label: '計上の取引' }] } as FlowPractice['deals'][number];
     const made = { ...deal, id: '7009', name: '【練習】納品_架空運輸', made: '納品管理の取引', can_make: [] };
@@ -75,5 +86,50 @@ describe('練習の枠', () => {
     await show({ ready: false, on: false, problems: ['全体のスイッチが切れています'] });
     expect(screen.getByRole('alert').textContent).toContain('スイッチが切れています');
     expect(screen.getByTestId('practice-state').textContent).toContain('まだ動きません');
+  });
+});
+
+describe('練習の「やること」', () => {
+  async function open(list: typeof TASKS_FIXTURE, post: typeof TASKS_FIXTURE = list) {
+    calls.length = 0;
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method ?? 'GET', body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
+      return Promise.resolve(new Response(JSON.stringify(init?.method === 'POST' ? post : list), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }));
+    render(<PracticeTasks fixture={false} />);
+    await vi.waitFor(() => { expect(screen.queryByText('作っています…')).toBeNull(); });
+  }
+
+  it('だれに・いつまでに・何をする行かを並べ、済みにすると返ってきた一覧に変わる', async () => {
+    const [sv, fs] = TASKS_FIXTURE.list.tasks;
+    if (sv === undefined || fs === undefined) throw new Error('見本がありません');
+    await open(TASKS_FIXTURE, { ...TASKS_FIXTURE, list: { ...TASKS_FIXTURE.list, tasks: [sv] }, done: [fs] });
+    expect(document.body.textContent).toContain('架空 責任者');
+    expect(screen.getAllByRole('button', { name: '済みにする' })).toHaveLength(1);
+    click('済みにする');
+    expect(await screen.findByText('済みにしたもの（1 件）')).toBeTruthy();
+    expect(calls.at(-1)).toEqual({ url: '/api/flow/practice/tasks/done', method: 'POST', body: { key: fs.key, done: true } });
+  });
+
+  it('行が無いことと、まだ作れていないことを分けて出す', async () => {
+    await open({ ...TASKS_FIXTURE, list: { ...TASKS_FIXTURE.list, tasks: [], as_of: '' } });
+    expect(document.body.textContent).toContain('まだ作れていません');
+    cleanup();
+    await open({ ...TASKS_FIXTURE, list: { ...TASKS_FIXTURE.list, tasks: [] } });
+    expect(document.body.textContent).toContain('今のステージで出る行はありません');
+    expect(document.body.textContent).not.toContain('読めなかった決まりがあります');
+    cleanup();
+    await open({ ...TASKS_FIXTURE, list: { ...TASKS_FIXTURE.list, tasks: [], unread_rules: 1 } });
+    expect(document.body.textContent).toContain('読めなかった決まりがあります');
+  });
+
+  it('練習の日付と実際の日付を並べ、押した行き先へ進める・戻す', async () => {
+    await open(TASKS_FIXTURE);
+    expect(screen.getByTestId('practice-clock').textContent).toBe('練習の日付: 2027-01-06（実際は 2027-01-05）');
+    click('商談の日（2027-01-12）');
+    await vi.waitFor(() => { expect(calls.at(-1)).toEqual({ url: '/api/flow/practice/clock', method: 'PUT', body: { date: '2027-01-12' } }); });
+    await vi.waitFor(() => { expect(screen.queryByText('作っています…')).toBeNull(); });
+    click('実際の日付に戻す');
+    await vi.waitFor(() => { expect(calls.at(-1)?.body).toEqual({ date: '' }); });
   });
 });

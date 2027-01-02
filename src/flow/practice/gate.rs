@@ -130,6 +130,8 @@ impl Act {
             "practice_meeting" => "Zoom の会議を作る",
             "practice_event" => "カレンダーに招待する",
             "practice_mail" => "メールを送る",
+            store::WAIT => "メールを送れずに待っている",
+            store::NOTE => "メールを送るときの注意",
             _ => "不明",
         }
     }
@@ -307,6 +309,18 @@ impl Gate {
             audit,
             hands: Arc::new(move |pass| Box::pin(out::perform(pass, a.clone(), hubspot.clone()))),
         }
+    }
+
+    pub(super) fn env(&self) -> &PracticeEnv {
+        &self.env
+    }
+
+    pub(super) fn audit(&self) -> Result<&AuditDb, Stopped> {
+        (self.audit.as_ref()).ok_or_else(|| "記録を読めないため、動かせません".into())
+    }
+
+    pub(super) fn hubspot(&self) -> Result<&HubSpotClient, Stopped> {
+        (self.hubspot.as_deref()).ok_or_else(|| "HubSpot の鍵がありません".into())
     }
 
     /// 通してよいかを見るだけの門 (外へ出す所を持たない)

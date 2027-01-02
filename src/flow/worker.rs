@@ -561,6 +561,8 @@ pub(crate) type MtgDates = HashMap<String, chrono::NaiveDate>;
 /// 見張り役の状態 (プロセスに 1 つ)
 pub struct FlowState {
     pub enabled: bool,
+    /// 練習の取引だけを見る見張り役 ([`FlowState::for_practice`])
+    practice: bool,
     inner: Mutex<Inner>,
     snapshot: std::sync::RwLock<Snapshot>,
     /// 「済み」の印 (key → 済みにした時刻)
@@ -587,6 +589,7 @@ impl FlowState {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
+            practice: false,
             inner: Mutex::new(Inner::default()),
             marks_loaded: std::sync::atomic::AtomicBool::new(false),
             snapshot: std::sync::RwLock::new(Snapshot::default()),
@@ -600,6 +603,30 @@ impl FlowState {
             mtg_dates: std::sync::Mutex::new(None),
             domains: std::sync::RwLock::new(Vec::new()),
         }
+    }
+
+    /// 練習の取引だけを見る見張り役。本物とは状態を分ける (一覧・読んだ記録・件数が混ざらない)。
+    /// 暦の決まりと、HR_HR の中の計算・シートから受け取る決まりは出さない
+    pub(crate) fn for_practice() -> Self {
+        Self {
+            practice: true,
+            ..Self::new(true)
+        }
+    }
+
+    /// 読んだ記録を捨て、次の周回で全部読み直す。`keep_defs` なら、パイプラインの定義・項目の名前・担当者は残す
+    pub(crate) async fn start_over(&self, keep_defs: bool) {
+        let mut inner = self.inner.lock().await;
+        if !keep_defs {
+            *inner = Inner::default();
+        }
+        *inner = Inner {
+            pipelines: inner.pipelines.take(),
+            properties: inner.properties.take(),
+            owners: inner.owners.take(),
+            dirty: true,
+            ..Default::default()
+        };
     }
 
     /// 次の周回で使う記録を渡す (HubSpot の Search で読まない決まりの分)
@@ -1156,6 +1183,7 @@ impl FlowState {
     pub async fn load_marks(&self, audit: &AuditDb) -> bool {
         let audit = audit.clone();
         let since = (chrono::Utc::now() - chrono::Duration::days(MARK_KEEP_DAYS)).to_rfc3339();
+        let practice = self.practice;
         let keys = tokio::task::spawn_blocking(move || {
             audit
                 .turso()
@@ -1171,7 +1199,14 @@ impl FlowState {
                             let at = text("marked_at")
                                 .and_then(super::detect::parse_hubspot_time)
                                 .unwrap_or_default();
-                            Some((text("key")?.to_string(), at))
+                            // 練習と本物は、互いの印を見ない
+                            let key = text("key")?;
+                            let key = match key.strip_prefix(PRACTICE_MARK) {
+                                Some(k) if practice => k,
+                                None if !practice => key,
+                                _ => return None,
+                            };
+                            Some((key.to_string(), at))
                         })
                         .collect::<Vec<_>>()
                 })
@@ -1327,7 +1362,13 @@ impl FlowState {
                     .to_string(),
             );
         }
-        let cfg = Self::effective(&settings);
+        let mut cfg = Self::effective(&settings);
+        if self.practice {
+            // 動かし始める日より前の分を畳まず、取引の無い行 (暦) は出さない
+            cfg.go_live_date = None;
+            cfg.rules.retain(|r| r.kind != RuleKind::Calendar);
+        }
+        let cfg = cfg;
         let (hd, hy) = cfg.holiday_set();
         let cal = BusinessCalendar::new(hd, hy);
         let today = now.with_timezone(&jst()).date_naive();
@@ -1831,6 +1872,11 @@ impl FlowState {
             .lock()
             .map(|mut m| std::mem::take(&mut *m))
             .unwrap_or_default();
+        if self.practice {
+            // 本物の記録から作る計算は受け取らない。「まだ確かめていない」ではなく、無いものとする
+            let sources = rules.iter().filter_map(|r| r.rule.source);
+            fed = sources.map(|s| (s, Ok((vec![], vec![])))).collect();
+        }
         for rule in &rules {
             let Some(source) = rule.rule.source else {
                 continue;
@@ -1919,7 +1965,10 @@ impl FlowState {
         {
             match audit {
                 Some(a) => match records::all(a).await {
-                    Ok(v) => inner.own_records = Some(v),
+                    Ok(mut v) => {
+                        v.retain(|r| client.sees_deal(&r.deal_id));
+                        inner.own_records = Some(v)
+                    }
                     Err(_) => {
                         failed |= need_records;
                         old_records = need_records;
@@ -2566,6 +2615,10 @@ impl FlowState {
             if let Some((old, _)) = inner.old.get(&rule.rule.id).filter(|(r, _)| !r.is_empty()) {
                 Arc::make_mut(&mut records).extend(old.iter().cloned());
             }
+            // 練習の取引は本物の一覧に出さない (読んだ後に練習の一覧へ足した分・計算から受け取った分も)
+            if records.iter().any(|r| client.hides_deal(&r.id, &r.title)) {
+                Arc::make_mut(&mut records).retain(|r| !client.hides_deal(&r.id, &r.title));
+            }
             // キャンセルの相談が入っている取引には出さない (D286)
             if rule.rule.hold_on_cancel && records.iter().any(|r| cancel.hold.contains(&r.id)) {
                 Arc::make_mut(&mut records).retain(|r| !cancel.hold.contains(&r.id));
@@ -2886,8 +2939,16 @@ impl FlowState {
             }
         }
         if let Ok(p) = self.promises.lock() {
+            let hidden = |x: &ExternalPromise| client.hides_deal(&x.deal_id, &x.deal_name);
+            let shown: Vec<ExternalPromise>;
+            let list = if p.list.iter().any(hidden) {
+                shown = p.list.iter().filter(|x| !hidden(x)).cloned().collect();
+                &shown
+            } else {
+                &p.list
+            };
             tasks.extend(external::tasks_from(
-                &p.list,
+                list,
                 &external::ExternalCtx {
                     today,
                     cal: &cal,
@@ -4059,15 +4120,37 @@ pub fn save_settings(
     })
 }
 
-/// 「済み」の印を 1 行足す
-pub fn save_mark(audit: &AuditDb, key: &str, by: &str, again: bool) -> Result<(), String> {
-    let at = chrono::Utc::now().to_rfc3339();
-    audit.turso().execute(
-        "INSERT INTO flow_task_marks (key, marked_by, marked_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET marked_by = excluded.marked_by, marked_at = excluded.marked_at
-         WHERE ?4 = '1'",
-        &[&key, &by, &at, &if again { "1" } else { "0" }],
-    )
+/// 練習の見張り役が付けた「済み」の印の頭。月に 1 回の行などは、行の番号に取引の番号が入らず、
+/// 練習と本物で同じになるので、残す番号のほうを全部の行で分ける
+pub(crate) const PRACTICE_MARK: &str = "practice|";
+
+impl FlowState {
+    /// 「済み」の印を残すときの番号
+    fn mark_key(&self, key: &str) -> String {
+        if self.practice {
+            format!("{PRACTICE_MARK}{key}")
+        } else {
+            key.to_string()
+        }
+    }
+
+    /// 「済み」の印を 1 行足す。`at` は本物では実際の時刻、練習では練習の時計の時刻
+    pub fn save_mark(
+        &self,
+        audit: &AuditDb,
+        key: &str,
+        by: &str,
+        again: bool,
+        at: DateTime<chrono::Utc>,
+    ) -> Result<(), String> {
+        let (key, at) = (self.mark_key(key), at.to_rfc3339());
+        audit.turso().execute(
+            "INSERT INTO flow_task_marks (key, marked_by, marked_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET marked_by = excluded.marked_by, marked_at = excluded.marked_at
+             WHERE ?4 = '1'",
+            &[&key, &by, &at, &if again { "1" } else { "0" }],
+        )
+    }
 }
 
 /// 「済み」を戻した印の頭。戻した印は、同じ表の同じ行の key を
@@ -4082,23 +4165,36 @@ pub enum Undo {
     NotYours,
 }
 
-/// 「済み」の印を戻す (1 文で書き換える)。印がもう無ければ、戻し終えたものとして扱う。
-/// `any` はその行の担当のとき: ほかの人が付けた印も戻す
-pub fn undo_mark(audit: &AuditDb, key: &str, by: &str, any: bool) -> Result<Undo, String> {
-    let at = chrono::Utc::now().to_rfc3339();
-    let undone = format!("{UNDONE}{at}|{by}|{key}");
-    audit.turso().execute(
-        "UPDATE flow_task_marks SET key = ?1 WHERE key = ?2 AND (?4 = '1' OR lower(marked_by) = lower(?3))",
-        &[&undone, &key, &by, &if any { "1" } else { "0" }],
-    )?;
-    let left = audit
-        .turso()
-        .query("SELECT key FROM flow_task_marks WHERE key = ?1", &[&key])?;
-    Ok(if left.is_empty() {
-        Undo::Undone
-    } else {
-        Undo::NotYours
-    })
+impl FlowState {
+    /// 「済み」の印を戻す (1 文で書き換える)。印がもう無ければ、戻し終えたものとして扱う。
+    /// `any` はその行の担当のとき: ほかの人が付けた印も戻す
+    pub fn undo_mark(
+        &self,
+        audit: &AuditDb,
+        key: &str,
+        by: &str,
+        any: bool,
+    ) -> Result<Undo, String> {
+        // 本物の口に練習の印の番号を渡されても、触らない
+        if !self.practice && key.starts_with(PRACTICE_MARK) {
+            return Ok(Undo::NotYours);
+        }
+        let key = self.mark_key(key);
+        let at = chrono::Utc::now().to_rfc3339();
+        let undone = format!("{UNDONE}{at}|{by}|{key}");
+        audit.turso().execute(
+            "UPDATE flow_task_marks SET key = ?1 WHERE key = ?2 AND (?4 = '1' OR lower(marked_by) = lower(?3))",
+            &[&undone, &key, &by, &if any { "1" } else { "0" }],
+        )?;
+        let left = audit
+            .turso()
+            .query("SELECT key FROM flow_task_marks WHERE key = ?1", &[&key])?;
+        Ok(if left.is_empty() {
+            Undo::Undone
+        } else {
+            Undo::NotYours
+        })
+    }
 }
 
 /// 「済み」の印 1 つ
@@ -4110,7 +4206,7 @@ pub struct Mark {
 }
 
 /// その人が済みにした最近の印と、`mine` (その人が担当の行の key) に付いた最近の印。
-/// 新しい順に `limit` 件まで
+/// 新しい順に `limit` 件まで。練習の印は入れない
 pub fn recent_marks(
     audit: &AuditDb,
     by: &str,
@@ -4123,7 +4219,9 @@ pub fn recent_marks(
         &format!(
             "SELECT key, marked_by, marked_at FROM flow_task_marks
              WHERE marked_at >= ?1 AND lower(marked_by) = lower(?2) AND substr(key, 1, 7) <> '{UNDONE}'
-             ORDER BY marked_at DESC, key LIMIT {limit}"
+             AND substr(key, 1, {}) <> '{PRACTICE_MARK}'
+             ORDER BY marked_at DESC, key LIMIT {limit}",
+            PRACTICE_MARK.len()
         ),
         &[&since, &by],
     )?;
@@ -4185,6 +4283,8 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
             let now = chrono::Utc::now().with_timezone(&jst());
             flow.refresh_promises(boot.elapsed(), state.audit.as_ref())
                 .await;
+            // 練習の取引を無いものとして見る (練習のスイッチが切なら、そのまま)
+            let seen;
             let stats = {
                 let _task = crate::mem_watch::task("flow.cycle");
                 let source = RecordSource::ApplicantReports;
@@ -4200,7 +4300,8 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
                 }
                 super::feeds::feed_all(&flow, &state).await;
                 flow.set_domains(&state.config.allowed_domains);
-                flow.run_cycle(&client, state.audit.as_ref(), now, &portal)
+                seen = super::practice::cycle::real_only(&client, state.audit.as_ref()).await;
+                flow.run_cycle(&seen, state.audit.as_ref(), now, &portal)
                     .await
             };
             let snap = flow.snapshot();
@@ -4217,7 +4318,7 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
             let counted = {
                 let _task = crate::mem_watch::task("flow.count_owners");
                 let now = chrono::Utc::now().with_timezone(&jst());
-                flow.count_owners(&client, now).await
+                flow.count_owners(&seen, now).await
             };
             if counted.searches > 0 {
                 tracing::info!(
