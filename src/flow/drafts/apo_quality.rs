@@ -1,7 +1,8 @@
 //! アポの質の「試しの判定」(A10)。アポの自動判定 (`crm::apo_judge`) が出した区分・点数と、当たった条件の名前を見せる。
 //!
-//! 見せるだけ。判定はここではせず、HubSpot にも書かない。根拠は条件の名前とどの電話かだけで、先方の発言の引用は
-//! 控えにも画面にも無い (元の会話は取引の通話を開いて見る)。見せるのは担当と管理者だけ。
+//! 見せるだけ。判定はここではせず、HubSpot にも書かない。見せるのは担当と管理者だけ。
+//! 根拠にしたお客様の発言 (D305。オーナー決定 2027-01-02) は、**取引の担当と管理者だけ**に見せる
+//! (`deal_owner_only`。アポを渡す SV などには、点数と条件の名前までを見せる)。
 
 use super::*;
 use crate::crm::apo_judge::trial::{self, ApoTrial};
@@ -107,6 +108,20 @@ fn assemble(found: Option<&ApoTrial>, loaded: bool, dry_run: bool, deal_url: &st
             .map(|x| x.with_timezone(&jst()).format("%Y-%m-%d %H:%M").to_string()),
         ..Default::default()
     });
+    let said = t.said();
+    if said.is_empty() && !t.met.is_empty() {
+        d.warnings.push(
+            "この判定には、根拠にした発言の控えがありません（発言を残し始める前の判定です）。"
+                .into(),
+        );
+    }
+    d.sources
+        .extend(said.into_iter().map(|(what, quote)| FlowDraftSource {
+            label: format!("お客様の発言（{what}）"),
+            quote: Some(quote.to_string()),
+            deal_owner_only: true,
+            ..Default::default()
+        }));
     d.sources.push(FlowDraftSource {
         label: "取引の通話（HubSpot で開く）".into(),
         url: deal_url
@@ -128,6 +143,7 @@ mod tests {
             entered_ms: 0,
             grade: "attend".into(),
             met: ["budget", "timing", "competing"].map(String::from).to_vec(),
+            quotes: vec![("timing".into(), "架空の来月には欲しい".into())],
             call_ms: None,
             judged_at: "2027-01-02T03:00:00Z".into(),
         };
@@ -136,12 +152,29 @@ mod tests {
         assert_eq!(d.audience, FlowAudience::Owner);
         assert_eq!(d.sources[0].at.as_deref(), Some("2027-01-02 12:00"));
         assert_eq!(
-            d.sources[1].url.as_deref(),
+            d.sources[2].url.as_deref(),
             Some("https://example.com/deal")
         );
+        // 発言は、取引の担当だけの根拠に入れる。題名・本文・注意・ほかの根拠には出さない
+        assert_eq!(d.sources[1].label, "お客様の発言（入社時期が3か月以内）");
+        assert_eq!(d.sources[1].quote.as_deref(), Some("架空の来月には欲しい"));
+        let mut rest = d.clone();
+        rest.sources.retain(|s| !s.deal_owner_only);
+        assert_eq!(rest.sources.len(), 2);
+        assert!(!serde_json::to_string(&rest).unwrap().contains("架空の来月"));
+        let old = ApoTrial {
+            quotes: vec![],
+            ..t.clone()
+        };
+        let o = assemble(Some(&old), true, true, "");
+        assert!(o
+            .warnings
+            .iter()
+            .any(|w| w.contains("発言の控えがありません")));
         let failed = ApoTrial {
             grade: "no_transcript".into(),
             met: vec![],
+            quotes: vec![],
             ..t
         };
         let f = assemble(Some(&failed), true, true, "");

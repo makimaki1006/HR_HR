@@ -1,49 +1,60 @@
-//! 商談の下調べを、人が開く前に作っておく。
+//! 商談の下調べを、アポが取れたらすぐ裏で作る (オーナー決定 2027-01-02「アポを取ったらやり始める」)。
 //!
-//! 画面で開いたときは、部品の待ちが 36 秒なので、AI の答えはほぼ必ず間に合わない。
-//! そこで営業日の朝の周回のあと、その日に「商談の前日の確認」(J07) の行が出ている商談の分を裏で順に作り、
-//! AI の答えをその日の終わりまで覚えておく ([`AskFor::Ahead`])。人が開いたときは、同じ材料なら覚えた答えを使う。
-//! 材料に欠けがある (電話・会社を読めない、文字起こしが無い、サイトが時間切れ) ときは 30 分だけ覚え、
-//! 開いたときに材料 (使った電話・文字起こしの有無・主の会社・サイト) が違えば聞き直す。
-//! HubSpot を読めなかった商談は作れたとみなさず、その朝のうちに 1 回だけ作り直す。
-//! HubSpot を読めないことが続いて止めたときは、30 分後に 1 回だけ残りから始め直す (AI の失敗で止めたときは、その日は止める)
+//! 周回のあとに、アポのステージにいて商談の日がこれからの取引を探し、まだ作っていない分を順に作って残す ([`prepared`])。
+//! 同じ商談では作り直さない。商談の日か主の会社が変わったときだけ、もう一度作る。以下の値はどれも仮。
 //!
 //! - スイッチ `FLOW_MEETING_PREP_AHEAD` (既定 off。`auto` で動く)。`FLOW_MEETING_PREP_AI` が止まっていれば動かない
-//! - 商談 1 件につき 1 日 1 回、同時に 2 件まで。作り始めの間をあけ、HubSpot の読み取りを朝に固めない
-//! - 失敗 (枠切れを含む) が続いたら、その日は止める (人が開いたときの分を残す)。HubSpot を読めないことだけが続いたときは下のとおり
-//! - 覚えるのはプロセスの中だけ。再起動で消えても、新しく作り始めるのは朝の決まった時間の間だけで、
-//!   同じ間をあけて 1 件ずつ作る (昼の反映の後に、その日の分を全部作り直さない)
-//! - 作るのは AI の答えだけを覚えるため。下書きそのもの (HubSpot の値・ほかの部品) は、開いたときに今までどおり作る
+//! - 8〜22 時 (休みの日も)。商談が近い (2 日以内) ものを先に、残りはアポの新しい順。同時に 2 件まで、間をあけて始める
+//! - 始める前に毎回 MiniMax の枠を見て、止める線 (週 40%・5 時間 30%。`consulting_sync` と同じ) に当たっていれば作らない
+//! - アポの電話の文字起こしがまだ無いときは、アポから 6 時間まで待つ (約 1 時間おきに見直し、AI は呼ばない)。
+//!   商談が当日なら待たない。過ぎたら、ある材料で作る
+//! - 失敗が続いたらその日は止める。HubSpot を読めないことだけが続いたときは、30 分後に 1 回だけ残りから始め直す
+//! - 監査 DB が無い・読めないときは作らない (残せないと、再起動のたびに同じ商談で AI を呼ぶため)
+//! - 作るのは控えだけ。下書きそのもの (HubSpot の値・ほかの部品) は、開いたときに今までどおり作る
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, FixedOffset, NaiveDate, Timelike};
 
+use super::prepared::Index;
 use super::*;
+use crate::flow::detect::{jst, parse_hubspot_time};
 use crate::flow::drafts::build::Drafts;
-use crate::flow::worker::{FlowState, INVITE_PARTNER};
+use crate::flow::rules::CURRENT_STAGE_ENTERED;
+use crate::handlers::sales_kpi::{ST_APO, ST_APO_BPO};
 
 /// 開く前に作るか (既定 off)。`auto` で動く
 pub static AHEAD: Switch = Switch::up_to_auto("FLOW_MEETING_PREP_AHEAD");
 
-/// 作り始める時刻 (日本時間)。この時刻を過ぎた最初の周回から
+/// アポが取れて商談を待っているステージ (新規営業・BPO のアポ日確定、リクロジエージェントのアポ確定)
+const STAGES: [&str; 3] = [ST_APO, ST_APO_BPO, "4766327533"];
+const MEETING: &str = "scheduled_business_meeting_date";
+/// 作り始める時刻と、新しく作り始めるのをやめる時刻 (日本時間)
 const START_HOUR: u32 = 8;
-/// 新しく作り始めるのをやめる時刻 (仮)。昼の反映 (再起動) の後に、その日の分を作り直さないため
-const STOP_HOUR: u32 = 11;
-/// 1 日に作る上限 (件)。J07 の行は、その日の商談と翌営業日の商談の両方に出るので、
-/// 1 日に並ぶ行は、商談の多い日の件数の 2 倍ほどになる。そこで止める (1 件につき 1 日 1 回)
-const DAY_MAX: usize = 64;
+const STOP_HOUR: u32 = 22;
+/// 1 日に作る上限 (件)
+const DAY_MAX: usize = 120;
 /// 同時に作る数
 const AT_ONCE: usize = 2;
-/// 作り始めの間 (仮)。1 件で HubSpot を 8 回ほど読むので、朝の混む時間に固めない
-const GAP: Duration = Duration::from_secs(90);
+/// 作り始めの間。1 件で HubSpot を 8 回ほど読むので、固めない
+const GAP: Duration = Duration::from_secs(30);
+/// 取引の一覧を読み直す間
+const LIST_EVERY: Duration = Duration::from_secs(15 * 60);
+/// 商談がこの日数以内なら、先に作る
+const NEAR_DAYS: i64 = 2;
+/// アポの電話の文字起こしを待つ時間と、見直す間
+const CALL_WAIT: chrono::Duration = chrono::Duration::hours(6);
+const CALL_RECHECK: chrono::Duration = chrono::Duration::minutes(60);
 /// 失敗 (AI の答えを読めない・枠切れ・HubSpot を読めない) がこの回数続いたら、その日は止める
 const FAIL_STOP: u32 = 3;
-/// HubSpot を読めなかった商談を、その朝にもう 1 回だけ作り直すまでの間 (仮。次の周回で拾う)
+/// HubSpot を読めなかった商談を、もう 1 回だけ作り直すまでの間
 const RETRY_AFTER: chrono::Duration = chrono::Duration::minutes(10);
 /// HubSpot を読めないことが続いて止めたときに、残りから始め直すまでの間 (1 日 1 回だけ)
 const RESUME_AFTER: chrono::Duration = chrono::Duration::minutes(30);
+/// 1 回に読む取引のページ数 (200 件ずつ)
+const PAGES: usize = 10;
 
 /// 開く前に作るときの時間の上限。AI の答えが返るまで待つ
 const AHEAD_BUDGETS: Budgets = Budgets {
@@ -52,12 +63,40 @@ const AHEAD_BUDGETS: Budgets = Budgets {
     ..BUDGETS
 };
 
+/// 商談を待っている取引
+#[derive(Debug, Clone, PartialEq)]
+struct Candidate {
+    deal: String,
+    meeting: String,
+    day: NaiveDate,
+    /// アポのステージに入った時刻
+    entered: Option<DateTime<FixedOffset>>,
+    /// 主の会社 (1 つに決まらなければ空)。読めなかったときは None (変わったとはみなさない)
+    company: Option<String>,
+}
+
+impl Candidate {
+    /// 今の商談日と会社の分が、もう作ってあるか
+    fn made(&self, index: &Index) -> bool {
+        (index.get(&self.deal)).is_some_and(|(meeting, company)| {
+            *meeting == self.meeting && self.company.as_ref().is_none_or(|c| c == company)
+        })
+    }
+
+    /// 文字起こしを待つか
+    fn waits(&self, now: DateTime<FixedOffset>) -> bool {
+        self.day > now.date_naive() && self.entered.is_some_and(|e| now - e < CALL_WAIT)
+    }
+}
+
 /// その日の進み具合 (プロセスの中だけ)
 #[derive(Debug, Default)]
 struct Day {
     day: Option<NaiveDate>,
-    /// 作った (作り始めた) 取引
-    done: HashSet<String>,
+    /// 作った (作り始めた) 取引 → そのときの商談日と会社
+    done: HashMap<String, (String, Option<String>)>,
+    /// 文字起こしがまだ無かったので、この時刻を過ぎたらもう一度見る取引
+    wait_at: HashMap<String, DateTime<FixedOffset>>,
     /// HubSpot を読めなかったので、この時刻を過ぎたらもう 1 回だけ作る取引
     retry_at: HashMap<String, DateTime<FixedOffset>>,
     /// もう 1 回作った (作り始めた) 取引 (3 回目は作らない)
@@ -79,11 +118,14 @@ struct Day {
 /// 作らない理由
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Skip {
-    Holiday,
     OutOfHours,
     Stopped,
     DayMax,
     Nothing,
+    /// MiniMax の枠が止める線に当たっている・読めない
+    Quota,
+    /// 取引の一覧か、残してある分の一覧を読めない
+    Unread,
 }
 
 impl Day {
@@ -98,18 +140,15 @@ impl Day {
         }
     }
 
-    /// 次に作る「やること」。その日の商談を先に、商談の日時の早い順
+    /// 次に作る取引。商談が近いものを先に (早い順)、残りはアポの新しい順
     fn pick(
         &mut self,
         now: DateTime<FixedOffset>,
-        business_day: bool,
-        tasks: &[FlowTask],
-        hidden: impl Fn(&FlowTask) -> bool,
-    ) -> Result<FlowTask, Skip> {
-        self.roll(now.date_naive());
-        if !business_day {
-            return Err(Skip::Holiday);
-        }
+        list: &[Candidate],
+        index: &Index,
+    ) -> Result<Candidate, Skip> {
+        let today = now.date_naive();
+        self.roll(today);
         if !(START_HOUR..STOP_HOUR).contains(&now.hour()) {
             return Err(Skip::OutOfHours);
         }
@@ -129,29 +168,39 @@ impl Day {
         if self.started >= DAY_MAX {
             return Err(Skip::DayMax);
         }
-        let next = tasks
-            .iter()
-            .filter(|t| {
-                t.junction == INVITE_PARTNER
-                    && build::is_deal(t)
-                    && !hidden(t)
-                    && (!self.done.contains(&t.object_id)
-                        || self.retry_at.get(&t.object_id).is_some_and(|at| now >= *at))
+        let due = |at: &HashMap<String, DateTime<FixedOffset>>, id: &str| {
+            at.get(id).is_some_and(|at| now >= *at)
+        };
+        // その日にもう作った分は、商談の日か会社が変わったときだけ
+        let tried = |c: &Candidate| {
+            (self.done.get(&c.deal)).is_some_and(|(meeting, company)| {
+                *meeting == c.meeting
+                    && (company.is_none() || c.company.is_none() || *company == c.company)
             })
+        };
+        let next = list
+            .iter()
+            .filter(|c| c.day >= today && !c.made(index))
+            .filter(|c| !tried(c) || due(&self.retry_at, &c.deal) || due(&self.wait_at, &c.deal))
             // まだ作っていない商談を先に (読めなかった分の作り直しは後)
-            .min_by_key(|t| {
+            .min_by_key(|c| {
+                let near = (c.day - today).num_days() <= NEAR_DAYS;
                 (
-                    self.done.contains(&t.object_id),
-                    t.meeting_on.as_deref().unwrap_or("9"),
-                    &t.key,
+                    self.retry_at.contains_key(&c.deal),
+                    !near,
+                    near.then_some(c.day),
+                    Reverse(c.entered),
+                    &c.deal,
                 )
             })
             .cloned()
             .ok_or(Skip::Nothing)?;
-        if self.retry_at.remove(&next.object_id).is_some() {
-            self.retried.insert(next.object_id.clone());
+        self.wait_at.remove(&next.deal);
+        if self.retry_at.remove(&next.deal).is_some() {
+            self.retried.insert(next.deal.clone());
         }
-        self.done.insert(next.object_id.clone());
+        let target = (next.meeting.clone(), next.company.clone());
+        self.done.insert(next.deal.clone(), target);
         self.started += 1;
         Ok(next)
     }
@@ -166,6 +215,14 @@ impl Day {
             AiOutcome::Answered | AiOutcome::NotAsked => {
                 self.fails = 0;
                 self.unread_fails = 0;
+            }
+            // AI を呼んでいないので、1 日の件数に数えない
+            AiOutcome::Already | AiOutcome::NotYet => {
+                self.started = self.started.saturating_sub(1);
+                self.unread_fails = 0;
+                if outcome == AiOutcome::NotYet {
+                    self.wait_at.insert(deal.to_string(), at + CALL_RECHECK);
+                }
             }
             AiOutcome::Failed | AiOutcome::Waiting | AiOutcome::Unread => {
                 self.fails += 1;
@@ -200,107 +257,207 @@ fn with_day<T>(f: impl FnOnce(&mut Day) -> T) -> T {
     f(g.get_or_insert_with(Day::default))
 }
 
+fn now_jst() -> DateTime<FixedOffset> {
+    chrono::Utc::now().with_timezone(&jst())
+}
+
+/// 今日からの商談を待っている取引の検索。日付は UTC の 0 時のミリ秒で渡す (`2027-01-05` の形は HubSpot が 400 を返す)
+fn search_body(today: NaiveDate, after: Option<&str>) -> Value {
+    let from = today.and_time(chrono::NaiveTime::MIN).and_utc();
+    let mut body = json!({
+        "filterGroups": [{"filters": [
+            {"propertyName": "dealstage", "operator": "IN", "values": STAGES},
+            {"propertyName": MEETING, "operator": "GTE", "value": from.timestamp_millis().to_string()},
+        ]}],
+        "properties": [MEETING, CURRENT_STAGE_ENTERED],
+        "sorts": [{"propertyName": MEETING, "direction": "ASCENDING"}],
+        "limit": 200,
+    });
+    if let Some(a) = after {
+        body["after"] = json!(a);
+    }
+    body
+}
+
+/// 商談の日がこれからのアポの取引と、その主の会社を読む (HubSpot は読むだけ)
+async fn candidates(hs: &HubSpotClient, today: NaiveDate) -> Result<Vec<Candidate>, String> {
+    let mut out: Vec<Candidate> = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..PAGES {
+        let body = search_body(today, after.as_deref());
+        let v = (hs.search("deals", body).await).map_err(|e| e.to_string())?;
+        for r in v["results"].as_array().into_iter().flatten() {
+            let p = |k: &str| r["properties"][k].as_str().unwrap_or("").to_string();
+            let meeting = p(MEETING);
+            let (Some(deal), Some(at)) = (r["id"].as_str(), parse_hubspot_time(&meeting)) else {
+                continue;
+            };
+            out.push(Candidate {
+                deal: deal.to_string(),
+                day: (meeting.parse()).unwrap_or_else(|_| at.with_timezone(&jst()).date_naive()),
+                meeting,
+                entered: parse_hubspot_time(&p(CURRENT_STAGE_ENTERED))
+                    .map(|t| t.with_timezone(&jst())),
+                company: None,
+            });
+        }
+        after = (v.pointer("/paging/next/after").and_then(Value::as_str)).map(str::to_string);
+        if after.is_none() {
+            break;
+        }
+    }
+    let ids: Vec<String> = out.iter().map(|c| c.deal.clone()).collect();
+    match hs.batch_associations("deals", "companies", &ids).await {
+        Ok(map) => {
+            for c in &mut out {
+                // 応答に無い取引は「会社が無い」のか読めなかったのか分からないので、変わったとみなさない
+                c.company = (map.get(&c.deal).filter(|r| !r.is_empty()))
+                    .map(|refs| primary_company(refs).ok().flatten().unwrap_or_default());
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "商談の下調べ: 会社を読めませんでした"),
+    }
+    Ok(out)
+}
+
 /// 周回のあとに呼ぶ。動いていなければ、裏で作り始める (すぐ返る)
-pub fn kick(state: &Arc<AppState>, flow: &Arc<FlowState>) {
+pub fn kick(state: &Arc<AppState>) {
     if AHEAD.mode() != FlowSwitchMode::Auto
         || USE_AI.mode() == FlowSwitchMode::Off
         || MiniMax::from_env().is_none()
-        || state.crm_hubspot().is_none()
+        || state.audit.is_none()
     {
         return;
     }
-    let now = chrono::Utc::now().with_timezone(&crate::flow::detect::jst());
-    if !(START_HOUR..STOP_HOUR).contains(&now.hour()) {
+    let Some(client) = state.crm_hubspot() else {
+        return;
+    };
+    // 画面の操作を先に通す
+    let hs = Arc::new(client.background());
+    if !(START_HOUR..STOP_HOUR).contains(&now_jst().hour()) {
         return;
     }
     if !with_day(|d| !std::mem::replace(&mut d.running, true)) {
         return;
     }
-    let (state, flow) = (state.clone(), flow.clone());
+    let state = state.clone();
     tokio::spawn(async move {
-        run(&state, &flow).await;
-        with_day(|d| d.running = false);
+        // 途中で落ちても、次の周回で始められるようにする
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                with_day(|d| d.running = false);
+            }
+        }
+        let _done = Done;
+        run(&state, &hs).await;
     });
 }
 
-async fn run(state: &Arc<AppState>, flow: &Arc<FlowState>) {
+async fn run(state: &Arc<AppState>, hs: &Arc<HubSpotClient>) {
     let sem = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
+    // 枠を見るためだけに使う (聞くのは `MiniMaxAi`)
+    let quota = crate::consulting_sync::ai::MiniMax::from_env(0);
     let mut made = 0usize;
+    let mut list: Option<(Instant, Vec<Candidate>)> = None;
     let why = loop {
-        let now = chrono::Utc::now().with_timezone(&crate::flow::detect::jst());
-        let cal = flow.calendar(state.audit.as_ref()).await;
-        let tasks = flow.snapshot().tasks;
-        let picked = with_day(|d| {
-            d.pick(now, cal.is_business_day(now.date_naive()), &tasks, |t| {
-                flow.is_hidden(t)
-            })
-        });
-        let task = match picked {
-            Ok(t) => t,
+        let now = now_jst();
+        if list
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= LIST_EVERY)
+        {
+            match candidates(hs, now.date_naive()).await {
+                Ok(l) => list = Some((Instant::now(), l)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "商談の下調べ: アポの取引を読めませんでした");
+                    break Skip::Unread;
+                }
+            }
+        }
+        let Some(audit) = &state.audit else {
+            break Skip::Unread;
+        };
+        let index = match prepared::index(audit).await {
+            Ok(i) => i,
+            Err(e) => {
+                tracing::warn!(error = %e, "商談の下調べ: 作ってある分の一覧を読めませんでした");
+                break Skip::Unread;
+            }
+        };
+        let why = match &quota {
+            Some(q) => q.stop_reason().await,
+            None => Some("鍵がありません".into()),
+        };
+        if let Some(why) = why {
+            tracing::info!(%why, "商談の下調べ: MiniMax の枠を残すため、先に作りません");
+            break Skip::Quota;
+        }
+        let empty = vec![];
+        let all = list.as_ref().map_or(&empty, |(_, l)| l);
+        let c = match with_day(|d| d.pick(now, all, &index)) {
+            Ok(c) => c,
             Err(skip) => break skip,
         };
         let Ok(permit) = sem.clone().acquire_owned().await else {
             break Skip::Stopped;
         };
         made += 1;
-        let state = state.clone();
+        let (state, hs) = (state.clone(), hs.clone());
         tokio::spawn(async move {
-            let outcome = build_one(&state, &task).await;
+            let outcome = build_one(&state, hs, &c).await;
             if outcome != AiOutcome::Answered {
                 tracing::info!(?outcome, "商談の下調べ: 開く前に作れませんでした");
             }
-            let at = chrono::Utc::now().with_timezone(&crate::flow::detect::jst());
-            with_day(|d| d.record(at, &task.object_id, outcome));
+            with_day(|d| d.record(now_jst(), &c.deal, outcome));
             drop(permit);
         });
         tokio::time::sleep(GAP).await;
     };
     // 走っている分が終わるまで待つ (次の周回で重ねて始めないため)
     let _ = sem.acquire_many(AT_ONCE as u32).await;
-    let stopped = with_day(|d| d.stopped);
-    tracing::info!(
-        made,
-        reason = ?why,
-        stopped = stopped.unwrap_or(""),
-        "商談の下調べ: 開く前に作るのを終えました"
-    );
+    if made > 0 || why != Skip::Nothing {
+        let stopped = with_day(|d| d.stopped);
+        tracing::info!(
+            made,
+            reason = ?why,
+            stopped = stopped.unwrap_or(""),
+            "商談の下調べ: 開く前に作るのを終えました"
+        );
+    }
 }
 
-/// 1 件を作る。覚えるのは AI の答えだけ (下書きは開いたときに作る)
-async fn build_one(state: &Arc<AppState>, task: &FlowTask) -> AiOutcome {
-    let Some(client) = state.crm_hubspot() else {
-        return AiOutcome::Unread;
-    };
-    let drafts = Drafts::global();
+/// 1 件を作って残す (下書きは開いたときに作る)
+async fn build_one(state: &Arc<AppState>, hs: Arc<HubSpotClient>, c: &Candidate) -> AiOutcome {
+    let now = now_jst();
     let ctx = DraftCtx {
         state: state.clone(),
-        // 画面の操作を先に通す
-        hubspot: Some(Arc::new(client.background())),
+        hubspot: Some(hs),
         audit: state.audit.clone(),
-        now: chrono::Utc::now().with_timezone(&crate::flow::detect::jst()),
+        now,
         actions: vec![],
         records: vec![],
         unread: false,
-        stored_settings: drafts.stored(state.audit.as_ref()).await,
+        stored_settings: Drafts::global().stored(state.audit.as_ref()).await,
         folded_from: None,
         sent_urls: Arc::default(),
         fresh: false,
     };
-    match build_sheet_out(
-        task,
+    let budgets = Budgets {
+        wait_call: c.waits(now),
+        ..AHEAD_BUDGETS
+    };
+    build_sheet_out(
+        &c.deal,
         &ctx,
         USE_AI.mode(),
         Some(&MiniMaxAi as &dyn Ai),
         AiRuns::global(),
         &Net,
-        AHEAD_BUDGETS,
+        budgets,
     )
     .await
-    {
-        Ok((_, outcome)) => outcome,
-        // HubSpot につなげない
-        Err(_) => AiOutcome::Unread,
-    }
+    // HubSpot につなげない
+    .map_or(AiOutcome::Unread, |(_, outcome)| outcome)
 }
 
 #[cfg(test)]
@@ -311,207 +468,180 @@ mod tests {
         DateTime::parse_from_rfc3339(s).unwrap()
     }
 
-    fn row(key: &str, deal: &str, meeting: &str) -> FlowTask {
-        let mut t = crate::flow::drafts::listing_forecast::test_task(deal);
-        t.key = key.into();
-        t.junction = INVITE_PARTNER.into();
-        t.object_type = crate::flow::FlowObjectType::Deal;
-        t.meeting_on = Some(meeting.into());
-        t
-    }
-
-    #[test]
-    fn picks_each_deal_once_a_day_in_meeting_order() {
-        let tasks = vec![
-            row("J07:9002", "9002", "2027-01-06"),
-            row("J07:9001", "9001", "2027-01-05"),
-            row("J07:9003", "9003", "2027-01-05"),
-            {
-                let mut t = row("J08:9004", "9004", "2027-01-05");
-                t.junction = "J08".into();
-                t
-            },
-        ];
-        let mut d = Day::default();
-        let now = at("2027-01-05T08:10:00+09:00");
-        let got: Vec<String> = std::iter::from_fn(|| d.pick(now, true, &tasks, |_| false).ok())
-            .map(|t| t.object_id)
-            .collect();
-        // その日の商談を先に。J07 でない行は作らない。同じ日は 2 度作らない
-        assert_eq!(got, ["9001", "9003", "9002"]);
-        assert_eq!(d.pick(now, true, &tasks, |_| false), Err(Skip::Nothing));
-        // 次の日はまた作る
-        let next = at("2027-01-06T08:10:00+09:00");
-        assert_eq!(
-            d.pick(next, true, &tasks, |_| false).map(|t| t.object_id),
-            Ok("9001".to_string())
-        );
-        // 済みにした行は作らない
-        let mut d = Day::default();
-        assert_eq!(
-            d.pick(now, true, &tasks, |t| t.object_id == "9001")
-                .map(|t| t.object_id),
-            Ok("9003".to_string())
-        );
-    }
-
-    #[test]
-    fn works_only_on_business_mornings() {
-        let tasks = vec![row("J07:9001", "9001", "2027-01-05")];
-        let mut d = Day::default();
-        let pick = |d: &mut Day, s: &str, business: bool| {
-            d.pick(at(s), business, &tasks, |_| false)
-                .map(|t| t.object_id)
-        };
-        assert_eq!(
-            pick(&mut d, "2027-01-05T07:59:00+09:00", true),
-            Err(Skip::OutOfHours)
-        );
-        assert_eq!(
-            pick(&mut d, "2027-01-05T11:00:00+09:00", true),
-            Err(Skip::OutOfHours)
-        );
-        assert_eq!(
-            pick(&mut d, "2027-01-04T08:30:00+09:00", false),
-            Err(Skip::Holiday)
-        );
-        assert_eq!(
-            pick(&mut d, "2027-01-05T08:00:00+09:00", true),
-            Ok("9001".to_string())
-        );
-    }
-
-    #[test]
-    fn stops_for_the_day_after_failures_and_at_the_day_max() {
-        let now = at("2027-01-05T08:10:00+09:00");
-        let tasks: Vec<FlowTask> = (0..DAY_MAX + 5)
-            .map(|i| row(&format!("J07:{i}"), &format!("{}", 9000 + i), "2027-01-05"))
-            .collect();
-        let mut d = Day::default();
-        d.pick(now, true, &tasks, |_| false).unwrap();
-        // 成功をはさめば数え直す
-        d.record(now, "9000", AiOutcome::Failed);
-        d.record(now, "9000", AiOutcome::Failed);
-        d.record(now, "9000", AiOutcome::Answered);
-        d.record(now, "9000", AiOutcome::Failed);
-        d.record(now, "9000", AiOutcome::Waiting);
-        assert!(d.pick(now, true, &tasks, |_| false).is_ok());
-        d.record(now, "9000", AiOutcome::Failed);
-        assert_eq!(d.pick(now, true, &tasks, |_| false), Err(Skip::Stopped));
-        // 次の日は、また作る
-        let next = at("2027-01-06T08:10:00+09:00");
-        assert!(d.pick(next, true, &tasks, |_| false).is_ok());
-        // 1 日の上限
-        let mut d = Day::default();
-        let n = std::iter::from_fn(|| d.pick(now, true, &tasks, |_| false).ok()).count();
-        assert_eq!(n, DAY_MAX);
-        assert_eq!(d.pick(now, true, &tasks, |_| false), Err(Skip::DayMax));
-    }
-
-    #[test]
-    fn a_deal_whose_hubspot_could_not_be_read_is_made_once_more_that_morning() {
-        let tasks = vec![
-            row("J07:9001", "9001", "2027-01-05"),
-            row("J07:9002", "9002", "2027-01-05"),
-        ];
-        let mut d = Day::default();
-        let t0 = at("2027-01-05T08:10:00+09:00");
-        assert_eq!(
-            d.pick(t0, true, &tasks, |_| false).unwrap().object_id,
-            "9001"
-        );
-        // 読めなかった: 作れたとはみなさず、失敗に数える
-        d.record(t0, "9001", AiOutcome::Unread);
-        assert_eq!(d.fails, 1);
-        assert_eq!(
-            d.pick(t0, true, &tasks, |_| false).unwrap().object_id,
-            "9002"
-        );
-        d.record(t0, "9002", AiOutcome::Answered);
-        assert_eq!(d.fails, 0);
-        // 少し後 (次の周回) に、もう 1 回だけ作る
-        assert_eq!(d.pick(t0, true, &tasks, |_| false), Err(Skip::Nothing));
-        let t1 = t0 + RETRY_AFTER;
-        assert_eq!(
-            d.pick(t1, true, &tasks, |_| false).unwrap().object_id,
-            "9001"
-        );
-        // 2 回目も読めなくても、3 回目は作らない
-        d.record(t1, "9001", AiOutcome::Unread);
-        let t2 = t1 + RETRY_AFTER * 2;
-        assert_eq!(d.pick(t2, true, &tasks, |_| false), Err(Skip::Nothing));
-        // 読めない朝が続けば、その日は止める
-        let mut d = Day::default();
-        let many: Vec<FlowTask> = (0..5)
-            .map(|i| row(&format!("J07:{i}"), &format!("{}", 9100 + i), "2027-01-05"))
-            .collect();
-        for _ in 0..FAIL_STOP {
-            let t = d.pick(t0, true, &many, |_| false).unwrap();
-            d.record(t0, &t.object_id, AiOutcome::Unread);
+    fn cand(deal: &str, meeting: &str, entered: &str) -> Candidate {
+        Candidate {
+            deal: deal.into(),
+            meeting: meeting.into(),
+            day: meeting.parse().unwrap(),
+            entered: Some(at(entered)),
+            company: Some("900".into()),
         }
-        assert_eq!(d.pick(t0, true, &many, |_| false), Err(Skip::Stopped));
+    }
+
+    fn many(n: usize) -> Vec<Candidate> {
+        (0..n)
+            .map(|i| {
+                cand(
+                    &format!("{}", 9100 + i),
+                    "2027-02-01",
+                    "2027-01-04T10:00:00+09:00",
+                )
+            })
+            .collect()
+    }
+
+    fn pick(d: &mut Day, t: DateTime<FixedOffset>, l: &[Candidate]) -> Result<String, Skip> {
+        d.pick(t, l, &Index::new()).map(|c| c.deal)
     }
 
     #[test]
-    fn stopping_because_hubspot_was_unreadable_resumes_once_after_30_minutes() {
-        let many: Vec<FlowTask> = (0..8)
-            .map(|i| row(&format!("J07:{i}"), &format!("{}", 9100 + i), "2027-01-05"))
-            .collect();
-        let pick = |d: &mut Day, t: DateTime<FixedOffset>| {
-            d.pick(t, true, &many, |_| false).map(|t| t.object_id)
-        };
-        // 8:10〜8:13 に HubSpot が止まり、3 件続けて読めない → 止める
+    fn 検索の日付はミリ秒で渡す() {
+        let b = search_body("2027-01-02".parse().unwrap(), Some("200"));
+        let f = &b["filterGroups"][0]["filters"];
+        assert_eq!(f[1]["value"], "1798848000000");
+        assert_eq!(f[0]["values"].as_array().unwrap().len(), 3);
+        assert_eq!(b["after"], "200");
+    }
+
+    #[test]
+    fn 近い商談を先に_残りはアポの新しい順に_一度だけ作る() {
+        let list = [
+            cand("1", "2027-01-20", "2027-01-04T10:00:00+09:00"),
+            cand("2", "2027-01-15", "2027-01-05T10:00:00+09:00"),
+            cand("3", "2027-01-07", "2026-12-20T10:00:00+09:00"),
+            cand("4", "2027-01-05", "2026-12-20T10:00:00+09:00"),
+            cand("5", "2027-01-04", "2026-12-20T10:00:00+09:00"), // 過ぎた商談
+        ];
+        let now = at("2027-01-05T12:00:00+09:00");
         let mut d = Day::default();
+        let got: Vec<String> = std::iter::from_fn(|| pick(&mut d, now, &list).ok()).collect();
+        assert_eq!(got, ["4", "3", "2", "1"]);
+        assert_eq!(pick(&mut d, now, &list), Err(Skip::Nothing));
+        // 残してある分は、次の日も、再起動の後も作らない
+        let index: Index = (list.iter())
+            .map(|c| (c.deal.clone(), (c.meeting.clone(), "900".into())))
+            .collect();
+        let next = at("2027-01-06T08:10:00+09:00");
+        for mut d in [d, Day::default()] {
+            assert_eq!(d.pick(next, &list, &index), Err(Skip::Nothing));
+        }
+    }
+
+    #[test]
+    fn 商談の日か会社が変わったときだけ_もう一度作る() {
+        let now = at("2027-01-05T12:00:00+09:00");
+        let old = cand("1", "2027-01-20", "2027-01-04T10:00:00+09:00");
+        let index = Index::from([("1".into(), ("2027-01-20".into(), "900".into()))]);
+        let day = cand("1", "2027-01-22", "2027-01-04T10:00:00+09:00");
+        let with = |company: Option<&str>| Candidate {
+            company: company.map(Into::into),
+            ..old.clone()
+        };
+        for (c, again) in [
+            (old.clone(), false),
+            (with(None), false), // 会社を読めなかった
+            (with(Some("901")), true),
+            (day, true),
+        ] {
+            let mut d = Day::default();
+            let list = [c];
+            assert_eq!(d.pick(now, &list, &index).is_ok(), again, "{list:?}");
+            // 変わったままでも、その日に 2 度は作らない
+            assert_eq!(d.pick(now, &list, &index), Err(Skip::Nothing));
+        }
+    }
+
+    #[test]
+    fn 文字起こしがまだ無ければ待ち_1日の件数に数えない() {
+        let c = cand("1", "2027-01-20", "2027-01-05T10:00:00+09:00");
+        assert!(c.waits(at("2027-01-05T15:59:00+09:00")));
+        assert!(!c.waits(at("2027-01-05T16:00:00+09:00")));
+        let today = cand("1", "2027-01-05", "2027-01-05T10:00:00+09:00");
+        assert!(
+            !today.waits(at("2027-01-05T10:10:00+09:00")),
+            "当日は待たない"
+        );
+        let list = [c];
+        let mut d = Day::default();
+        let mut t = at("2027-01-05T10:10:00+09:00");
+        for _ in 0..3 {
+            assert!(pick(&mut d, t, &list).is_ok());
+            d.record(t, "1", AiOutcome::NotYet);
+            assert_eq!((d.started, d.fails), (0, 0));
+            assert_eq!(pick(&mut d, t, &list), Err(Skip::Nothing));
+            t += CALL_RECHECK;
+        }
+        assert!(pick(&mut d, t, &list).is_ok());
+        d.record(t, "1", AiOutcome::Answered);
+        assert_eq!(pick(&mut d, t + CALL_RECHECK, &list), Err(Skip::Nothing));
+    }
+
+    #[test]
+    fn 決まった時間だけ動き_上限と続く失敗で止まる() {
+        let list = many(DAY_MAX + 5);
+        let mut d = Day::default();
+        for t in ["2027-01-05T07:59:00+09:00", "2027-01-05T22:00:00+09:00"] {
+            assert_eq!(pick(&mut d, at(t), &list), Err(Skip::OutOfHours));
+        }
+        let now = at("2027-01-05T08:10:00+09:00");
+        let n = std::iter::from_fn(|| pick(&mut d, now, &list).ok()).count();
+        assert_eq!(n, DAY_MAX);
+        assert_eq!(pick(&mut d, now, &list), Err(Skip::DayMax));
+        // 成功をはさめば数え直す
+        let mut d = Day::default();
+        pick(&mut d, now, &list).unwrap();
+        for o in [
+            AiOutcome::Failed,
+            AiOutcome::Failed,
+            AiOutcome::Answered,
+            AiOutcome::Failed,
+            AiOutcome::Waiting,
+        ] {
+            d.record(now, "9000", o);
+        }
+        assert!(pick(&mut d, now, &list).is_ok());
+        d.record(now, "9000", AiOutcome::Failed);
+        assert_eq!(pick(&mut d, now, &list), Err(Skip::Stopped));
+        // AI の失敗で止めたときは、その日は始め直さない。次の日は、また作る
+        assert_eq!(
+            pick(&mut d, now + RESUME_AFTER * 2, &list),
+            Err(Skip::Stopped)
+        );
+        assert!(pick(&mut d, at("2027-01-06T08:10:00+09:00"), &list).is_ok());
+    }
+
+    #[test]
+    fn hubspotを読めなければ_少し後に1回だけ作り直し_続いたら30分止める() {
         let t0 = at("2027-01-05T08:10:00+09:00");
+        let one = many(1);
+        let mut d = Day::default();
+        pick(&mut d, t0, &one).unwrap();
+        d.record(t0, "9100", AiOutcome::Unread);
+        assert_eq!(pick(&mut d, t0, &one), Err(Skip::Nothing));
+        let t1 = t0 + RETRY_AFTER;
+        pick(&mut d, t1, &one).unwrap();
+        d.record(t1, "9100", AiOutcome::Unread);
+        assert_eq!(pick(&mut d, t1 + RETRY_AFTER * 2, &one), Err(Skip::Nothing));
+        // 3 件続けて読めない → 止めて、30 分後に 1 回だけ、まだ作っていない残りから始め直す
+        let list = many(8);
+        let mut d = Day::default();
         let mut first = Vec::new();
         for _ in 0..FAIL_STOP {
-            let id = pick(&mut d, t0).unwrap();
+            let id = pick(&mut d, t0, &list).unwrap();
             d.record(t0, &id, AiOutcome::Unread);
             first.push(id);
         }
-        assert_eq!(
-            pick(&mut d, t0 + chrono::Duration::minutes(29)),
-            Err(Skip::Stopped)
-        );
-        // 30 分後、まだ作っていない残りから始め直す (読めなかった 3 件は、間を置いてもう 1 回だけ)
+        let soon = t0 + chrono::Duration::minutes(29);
+        assert_eq!(pick(&mut d, soon, &list), Err(Skip::Stopped));
         let t1 = t0 + RESUME_AFTER;
-        let next = pick(&mut d, t1).unwrap();
-        assert!(!first.contains(&next), "{next}");
-        d.record(t1, &next, AiOutcome::Answered);
-        let rest: Vec<String> = std::iter::from_fn(|| pick(&mut d, t1).ok()).collect();
-        assert_eq!(rest.len(), many.len() - 1);
-        // 始め直した後にまた続けて読めなければ、その日は止める
-        let mut d = Day::default();
         for _ in 0..FAIL_STOP {
-            let id = pick(&mut d, t0).unwrap();
-            d.record(t0, &id, AiOutcome::Unread);
-        }
-        for _ in 0..FAIL_STOP {
-            let id = pick(&mut d, t1).unwrap();
+            let id = pick(&mut d, t1, &list).unwrap();
+            assert!(!first.contains(&id), "{id}");
             d.record(t1, &id, AiOutcome::Unread);
         }
-        assert_eq!(pick(&mut d, t1 + RESUME_AFTER * 4), Err(Skip::Stopped));
-        // 11 時を過ぎたら始め直さない
-        let mut d = Day::default();
-        let late = at("2027-01-05T10:40:00+09:00");
-        for _ in 0..FAIL_STOP {
-            let id = pick(&mut d, late).unwrap();
-            d.record(late, &id, AiOutcome::Unread);
-        }
-        assert_eq!(pick(&mut d, late + RESUME_AFTER), Err(Skip::OutOfHours));
-        // AI の失敗 (枠切れ) で止めたときは、その日は始め直さない
-        let mut d = Day::default();
-        for _ in 0..FAIL_STOP {
-            let id = pick(&mut d, t0).unwrap();
-            d.record(t0, &id, AiOutcome::Failed);
-        }
-        assert_eq!(pick(&mut d, t0 + RESUME_AFTER * 2), Err(Skip::Stopped));
-        // 読めない 2 件と AI の失敗 1 件が混ざったときも、その日は止める
-        let mut d = Day::default();
-        for o in [AiOutcome::Unread, AiOutcome::Unread, AiOutcome::Failed] {
-            let id = pick(&mut d, t0).unwrap();
-            d.record(t0, &id, o);
-        }
-        assert_eq!(pick(&mut d, t0 + RESUME_AFTER * 2), Err(Skip::Stopped));
+        assert_eq!(
+            pick(&mut d, t1 + RESUME_AFTER * 4, &list),
+            Err(Skip::Stopped)
+        );
     }
 }

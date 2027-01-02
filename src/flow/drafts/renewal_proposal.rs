@@ -139,6 +139,7 @@ impl Drafter for RenewalProposal {
                 at: None,
                 // 議事・取引名を含むので、担当と管理者だけ
                 audience: FlowAudience::Owner,
+                deal_owner_only: false,
             }];
             if let Some((date, points)) = &minutes {
                 sources.push(FlowDraftSource {
@@ -148,6 +149,7 @@ impl Drafter for RenewalProposal {
                     at: Some(date.to_string()),
                     // 議事・取引名を含むので、担当と管理者だけ
                     audience: FlowAudience::Owner,
+                    deal_owner_only: false,
                 });
             }
 
