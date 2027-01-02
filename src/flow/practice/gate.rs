@@ -216,6 +216,11 @@ impl Act {
             }
             Self::Event { guests, .. } if guests.is_empty() => Err("招待する相手が空です"),
             Self::Mail { to, .. } if to.is_empty() => Err("宛先が空です"),
+            Self::Mail { subject, body, .. }
+                if empty(&[subject, body]) || subject.contains(['\r', '\n']) =>
+            {
+                Err("件名か本文が空か、件名に改行が入っています")
+            }
             _ => Ok(()),
         }
     }
