@@ -26,4 +26,8 @@ live: Array<TransferLive>,
 /**
  * 公開中の求人を読めなかった。無いとは言えない。
  */
-live_unread: boolean, };
+live_unread: boolean, 
+/**
+ * 同じ会社のほかの取引に付いた求人は見られなかった。
+ */
+live_company_unread: boolean, };

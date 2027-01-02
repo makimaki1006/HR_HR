@@ -319,13 +319,13 @@ fn day(s: &str) -> NaiveDate {
     s.parse().unwrap()
 }
 
-/// D318: 公開中の求人は、契約の始まりから後 (分からなければ直近 30 日) に登録されたものだけを確かめる
+/// D318・D322: 公開中の求人は、契約の始まりの 14 日前から後 (分からなければ直近 30 日) に登録されたものだけを確かめる
 #[test]
 fn 確かめる求人の決まり() {
     let today = day("2026-12-31");
     let from = check_from(Some(day("2026-12-10")), today);
-    assert!(is_target("公開中", Some(day("2026-12-10")), from));
-    assert!(!is_target("公開中", Some(day("2026-12-09")), from));
+    assert!(is_target("公開中", Some(day("2026-11-26")), from));
+    assert!(!is_target("公開中", Some(day("2026-11-25")), from));
     assert!(!is_target("公開中", None, from));
     // これから公開する求人は、登録の日によらない。終わった求人は入れない
     assert!(is_target("公開前", Some(day("2026-01-01")), from) && is_target("", None, from));
@@ -336,6 +336,20 @@ fn 確かめる求人の決まり() {
     }
 }
 
+/// D322: 前の契約が終わる前に公開した求人は入れない。始まりから後の求人は、いつも入れる
+#[test]
+fn 前の契約と重なる分は_その終わりの翌日からにする() {
+    let (from, start) = (day("2026-11-26"), day("2026-12-10"));
+    let cut = |ends: &[&str]| after_previous(from, start, ends.iter().map(|d| day(d)));
+    assert_eq!(cut(&[]), from);
+    assert_eq!(cut(&["2026-11-25"]), from);
+    assert_eq!(cut(&["2026-11-20", "2026-12-04"]), day("2026-12-05"));
+    assert_eq!(cut(&["2026-12-09"]), start);
+    assert_eq!(cut(&["2026-12-20"]), start);
+    // ずっと先まで続く契約は、並んで動く別の契約
+    assert_eq!(cut(&["2027-06-30"]), from);
+}
+
 /// D321: 前から公開されていた求人が後から登録されても、公開の開始日で外す。空なら登録日で見る
 #[test]
 fn 公開の開始日を登録日より先に見る() {
@@ -343,7 +357,7 @@ fn 公開の開始日を登録日より先に見る() {
     let created = "2026-12-23T01:00:00Z";
     let opened = listed_on("2026-12-15T00:00:00Z", created);
     assert_eq!(opened, Some(day("2026-12-15")));
-    assert!(!is_target("公開中", opened, day("2026-12-18")));
+    assert!(!is_target("公開中", opened, day("2026-12-16")));
     assert_eq!(listed_on("", created), Some(day("2026-12-23")));
 }
 
@@ -374,6 +388,6 @@ fn 前から公開中の求人は数えず_直しが要る求人はそう出す(
     assert_eq!(current("合成求人1001（求人 1001）"), Some("直しが要る"));
     assert_eq!(
         current("合成求人1002（求人 1002）"),
-        Some("対象外（この契約の前から公開中）")
+        Some("対象外（この契約より前に公開した求人）")
     );
 }

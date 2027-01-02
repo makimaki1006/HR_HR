@@ -342,7 +342,7 @@ fn short_hash(s: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// 案件管理で扱う納品管理のパイプライン (`job_copy_live::listing_pipelines` と同じ)
-const DELIVERY_PIPELINES: [&str; 2] = ["21596025", "743961896"];
+pub(super) const DELIVERY_PIPELINES: [&str; 2] = ["21596025", "743961896"];
 
 /// 1 件の記録が決まりの「今いる所」に合うか (ステージ・パイプライン・時刻によらない条件)
 fn in_scope(rule: &ResolvedRule, r: &FlowRecord, owners: &HashMap<String, OwnerInfo>) -> bool {
@@ -931,7 +931,10 @@ pub const PENDING_LISTING: &str = "flow_pending_listing";
 /// 掲載前に確かめる求人の番号 (`,` でつなぐ)。入れ方は [`LIVE_LISTING`] と同じ
 pub const CHECK_LISTINGS: &str = "flow_check_listings";
 
-/// そのうち「直しが要る」と入れて、まだ確認が済んでいない件数 (無ければ入れない)
+/// もう公開中の求人を確かめる、始まりの日の下限 (`YYYY-MM-DD`。[`super::read::check_froms`])。入れ方は [`LIVE_LISTING`] と同じ
+pub const CHECK_FROM: &str = "flow_check_from";
+
+/// 確かめる求人のうち「直しが要る」と入れて、まだ確認が済んでいない件数 (無ければ入れない)
 pub const FIX_LISTINGS: &str = "flow_fix_listings";
 
 /// 確かめる求人が 1 件も無い行に添える理由 (D318)

@@ -73,6 +73,8 @@ pub struct TransferList {
     pub live: Vec<live::TransferLive>,
     /// 公開中の求人を読めなかった。無いとは言えない。
     pub live_unread: bool,
+    /// 同じ会社のほかの取引に付いた求人は見られなかった。
+    pub live_company_unread: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -590,7 +592,10 @@ async fn list(
     let me = tester_user(&state, &access, &session).await?.to_lowercase();
     valid_id(&id)?;
     let posts = posts::load(&state, &id).await?;
-    let live = live_of(access.service.as_deref(), &id).await;
+    let (live, live_company_unread) = match live_of(access.service.as_deref(), &id).await {
+        Ok((live, unread)) => (Ok(live), unread),
+        Err(()) => (Err(()), false),
+    };
     let saved = run(
         &state,
         format!("SELECT {COLUMNS} FROM job_copy_transfer_drafts WHERE source_listing_id=?1"),
@@ -612,16 +617,21 @@ async fn list(
         posts,
         me,
         live_unread: live.is_err(),
+        live_company_unread,
         live: live.unwrap_or_default(),
     }))
 }
 
 type Live = Result<Vec<live::TransferLive>, ()>;
-/// 元の求人 1 件の、転載先の媒体で公開中の求人。
-async fn live_of(service: Option<&JobReadService>, id: &str) -> Live {
+/// 元の求人 1 件の、転載先の媒体で公開中の求人と、同じ会社のほかの取引を見られなかったか。
+async fn live_of(
+    service: Option<&JobReadService>,
+    id: &str,
+) -> Result<(Vec<live::TransferLive>, bool), ()> {
     let service = service.ok_or(())?;
     let mut found = live::of(&service.hs, &[id.to_owned()]).await?;
-    Ok(found.remove(id).unwrap_or_default())
+    let list = found.media.remove(id).unwrap_or_default();
+    Ok((list, found.company_unread.contains(id)))
 }
 /// もうその媒体に同じ求人が公開中なら、案を作らない (D321)。読めないときも作らない。
 /// アイデム・ジモティーは HubSpot では分からないので止めない（画面に書く）。
@@ -779,7 +789,7 @@ pub(crate) async fn prepare_all(
     if let Some(code) = stop {
         return core::media().iter().map(|(m, _)| (*m, Err(code))).collect();
     }
-    let live = live_of(Some(service), id).await;
+    let live = live_of(Some(service), id).await.map(|f| f.0);
     for (medium, _) in core::media() {
         if let Err(ReadError(_, code)) = stop_if_live(medium, &live) {
             out.push((medium, Err(code)));
@@ -829,7 +839,7 @@ async fn create(
         "hubspot_not_configured",
     ))?;
     if live::SEEN_MEDIA.contains(&medium.as_str()) {
-        stop_if_live(&medium, &live_of(Some(service), &id).await)?;
+        stop_if_live(&medium, &live_of(Some(service), &id).await.map(|f| f.0))?;
     }
     let saved = make(&state, service, id, medium, actor, None, body.replaces).await?;
     Ok(json_no_store(draft(saved)?))

@@ -275,7 +275,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
       </button>)}
     </div>
     {selected === 'airwork' && <p className="td-posting"><strong>お客様の直接の募集として載せます。</strong>元の求人が職業紹介でも、職業紹介の印・紹介会社の名前・許可番号は入れません。</p>}
-    <LiveNotice medium={selected} mediumName={mediumName} live={live} unread={list.live_unread} />
+    <LiveNotice medium={selected} mediumName={mediumName} live={live} unread={list.live_unread} companyUnread={list.live_company_unread} />
     <PostedWarning posts={concerns} mediumName={mediumName} acked={!blocked} onAck={on => { setAckedPosts(on ? concernIds : ''); }} />
     {!draft && live?.same !== true && <div>
       <p>この求人の内容を、{mediumName}の入力項目に写した案を作ります。媒体への登録と公開は行いません。</p>

@@ -15,7 +15,7 @@ use super::detect::{
     jst, parse_hubspot_time, BusinessCalendar, CompanyDeal, FlowRecord, OwnerInfo,
 };
 use super::drafts::listing_status::{listed_on, LISTING_CREATED, LISTING_OPENED};
-use super::drafts::prepublish::{check_from, is_target};
+use super::drafts::prepublish::{after_previous, check_from, is_target};
 use super::rules::{
     Aggregate, Condition, DateSource, ObjectKind, ObjectProperties, PipelineDef, Pipelines,
     ResolvedRule, RuleKind, CONTRACT_END, CONTRACT_START, CURRENT_STAGE_ENTERED,
@@ -1725,10 +1725,19 @@ async fn mark_listing_states(
         .into_iter()
         .collect();
     let status = listing_states(client, &listings, stats).await?;
+    let deals: Vec<DealDays> = (records.iter())
+        .map(|r| {
+            let mine = linked.get(&r.id).into_iter().flatten();
+            let live = (mine.filter_map(|l| status.get(l))).filter(|s| s.0 == LISTING_PUBLISHED);
+            let days = live.filter_map(|s| s.1).collect();
+            (r.id.clone(), contract_start(r), days)
+        })
+        .collect();
+    let froms = check_froms(client, &deals, today, stats).await?;
     for r in records.iter_mut() {
         let mine = || linked.get(&r.id).into_iter().flatten();
         let live = mine().any(|l| status.get(l).is_some_and(|s| s.0 == LISTING_PUBLISHED));
-        let from = check_from(contract_start(r), today);
+        let from = froms[&r.id].0;
         // 返らなかった求人は、今までどおり確かめる求人に数える (無いことにしない)
         let check: Vec<&str> = mine()
             .filter(|l| status.get(*l).is_none_or(|(s, at)| is_target(s, *at, from)))
@@ -1740,6 +1749,8 @@ async fn mark_listing_states(
         r.props
             .insert(super::detect::PENDING_LISTING.into(), yn(pending));
         r.props.insert(super::detect::CHECK_LISTINGS.into(), check);
+        r.props
+            .insert(super::detect::CHECK_FROM.into(), from.to_string());
     }
     Ok(())
 }
@@ -1771,8 +1782,57 @@ async fn listing_states(
         .collect())
 }
 
+/// 取引・契約の始まり・付いている公開中の求人の始まりの日
+pub(crate) type DealDays = (String, Option<NaiveDate>, Vec<NaiveDate>);
+
+/// 取引ごとの、もう公開中の求人を確かめる始まりの日の下限と、前の契約を確かめられたか (D322)。
+///
+/// 前の契約は、同じ会社の納品管理の取引のうち、先に始まったもの。契約の始まりより前に公開した求人が
+/// ある取引だけ読む (ほかの取引では、前の契約があってもなくても対象が変わらない)
+pub(crate) async fn check_froms(
+    client: &HubSpotClient,
+    deals: &[DealDays],
+    today: NaiveDate,
+    stats: &mut ReadStats,
+) -> Result<HashMap<String, (NaiveDate, bool)>, HubSpotError> {
+    let need = |(id, start, days): &DealDays| {
+        let (start, from) = ((*start)?, check_from(*start, today));
+        (days.iter().any(|d| *d >= from && *d < start)).then(|| id.clone())
+    };
+    let ids: Vec<String> = deals.iter().filter_map(need).collect();
+    let others = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        company_deals(client, &ids, stats).await?
+    };
+    Ok((deals.iter())
+        .map(|(id, start, _)| {
+            let from = check_from(*start, today);
+            let (Some(start), Some(found)) = (*start, others.get(id)) else {
+                return (id.clone(), (from, true));
+            };
+            let Some(list) = &found.deals else {
+                return (id.clone(), (from, false));
+            };
+            let ends = (list.iter())
+                .filter(|d| super::detect::DELIVERY_PIPELINES.contains(&d.pipeline.as_str()))
+                .filter(|d| !crate::handlers::cs_dashboard::is_excluded_deal(&d.title, &d.stage))
+                .filter(|d| d.contract_start.is_some_and(|s| s < start))
+                .filter_map(|d| d.contract_end);
+            (id.clone(), (after_previous(from, start, ends), true))
+        })
+        .collect())
+}
+
+/// 周回で付けた下限 (付いていなければ、契約の始まりだけで決める)
+pub(crate) fn checked_from(r: &FlowRecord, today: NaiveDate) -> NaiveDate {
+    (r.prop(super::detect::CHECK_FROM)
+        .and_then(|d| d.parse().ok()))
+    .unwrap_or_else(|| check_from(contract_start(r), today))
+}
+
 /// 取引の契約の始まりの日
-pub(crate) fn contract_start(r: &FlowRecord) -> Option<NaiveDate> {
+fn contract_start(r: &FlowRecord) -> Option<NaiveDate> {
     jst_day(r.prop(CONTRACT_START)?)
 }
 
@@ -2002,12 +2062,11 @@ pub async fn company_deals(
 
 /// 求人ごとの記録が、対象の求人 ([`is_target`]) の全部にそろっている取引。
 /// 前から公開中の求人・公開終了の求人に記録が無くてもよい (D148・D318)。
-/// `starts` は取引の契約の始まり (分からなければ入れない)
+/// `froms` は取引ごとの、もう公開中の求人を確かめる始まりの日の下限 ([`checked_from`])
 pub async fn complete_listing_records(
     client: &HubSpotClient,
     recorded: &HashMap<&str, std::collections::HashSet<&str>>,
-    starts: &HashMap<String, NaiveDate>,
-    today: NaiveDate,
+    froms: &HashMap<String, NaiveDate>,
     stats: &mut ReadStats,
 ) -> Result<std::collections::HashSet<String>, HubSpotError> {
     if recorded.is_empty() {
@@ -2039,11 +2098,13 @@ pub async fn complete_listing_records(
         // 求人が 1 件も結び付いていない取引は、そろったとは言えない
         .filter(|d| linked.get(d).is_some_and(|l| !l.is_empty()))
         .filter(|d| {
-            let from = check_from(starts.get(d).copied(), today);
+            let Some(from) = froms.get(d) else {
+                return false;
+            };
             (missing(d).iter()).all(|l| {
                 status
                     .get(l)
-                    .is_some_and(|(s, at)| !is_target(s, *at, from))
+                    .is_some_and(|(s, at)| !is_target(s, *at, *from))
             })
         })
         .collect())

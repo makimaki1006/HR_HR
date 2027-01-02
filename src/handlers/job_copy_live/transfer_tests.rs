@@ -1330,6 +1330,7 @@ fn a_medium_with_the_same_live_job_gets_no_draft() {
             medium: "airwork".into(),
             same,
             jobs: vec![],
+            more: 0,
         }])
     };
     let code = |medium: &str, live: &Live| stop_if_live(medium, live).err().map(|e| e.1);

@@ -3,4 +3,12 @@
 /**
  * 公開中の求人 1 件。
  */
-export type TransferLiveJob = { listing_id: string, title: string, place: string, };
+export type TransferLiveJob = { listing_id: string, title: string, place: string, 
+/**
+ * 同じ会社の、別の取引に付いた求人。
+ */
+other_deal: boolean, 
+/**
+ * 求人名と勤務地が両方合う。
+ */
+matched: boolean, };

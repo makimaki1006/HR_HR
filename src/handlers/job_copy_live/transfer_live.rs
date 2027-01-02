@@ -1,10 +1,11 @@
 //! 転載先の媒体に、もう公開中の求人があるか (D321)。二重に載せないために、案を作る前と画面に出すときに見る。**読むだけ**。
 //!
-//! - 見るのは、元の求人が付いた取引の求人のうち、HubSpot で「公開中」の AirWork とリクロジの求人
+//! - 見るのは、元の求人が付いた取引と、同じ会社のほかの取引の求人のうち、HubSpot で「公開中」の AirWork とリクロジの求人
+//! - ほかの取引の求人は、前の契約や別の拠点のこともあるので、両方合っても止めず、確かめてもらう
 //! - アイデム・ジモティーの求人は HubSpot に載らないので、ここでは分からない
 //! - 媒体ごとに言い方を変えて載せることが多く、求人名が違うだけでは別の求人と言えない。
 //!   両方合うときだけ「同じ」とし、ほかは人に確かめてもらう
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::Serialize;
 use ts_rs::TS;
@@ -40,6 +41,10 @@ pub struct TransferLiveJob {
     pub listing_id: String,
     pub title: String,
     pub place: String,
+    /// 同じ会社の、別の取引に付いた求人。
+    pub other_deal: bool,
+    /// 求人名と勤務地が両方合う。
+    pub matched: bool,
 }
 
 /// 元の求人から見た、1 つの媒体の公開中の求人。
@@ -48,7 +53,22 @@ pub struct TransferLive {
     pub medium: String,
     /// 同じ求人がもう公開中（案を作らない）。false なら、同じ求人か決めきれない。
     pub same: bool,
+    /// 両方合うもの、同じ取引のものから先に、[`JOBS_MAX`] 件まで。
     pub jobs: Vec<TransferLiveJob>,
+    /// 並べきれなかった数。
+    pub more: usize,
+}
+
+/// 1 つの媒体で並べる求人の数
+const JOBS_MAX: usize = 10;
+
+/// 元の求人ごとに見つかったもの。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Found {
+    /// 無い媒体は入れない
+    pub media: HashMap<String, Vec<TransferLive>>,
+    /// 同じ会社のほかの取引を見られなかった元の求人 (会社が無い・読めない)
+    pub company_unread: HashSet<String>,
 }
 
 fn text<'a>(r: &'a HubSpotRecord, key: &str) -> &'a str {
@@ -118,85 +138,172 @@ fn is_same(source: &HubSpotRecord, other: &HubSpotRecord) -> bool {
     ) && same(place_key(&place(source)), place_key(&place(other)))
 }
 
-/// 1 件の元の求人を、同じ取引の求人 (自分を含む) と比べる
-fn compare(source: &HubSpotRecord, mates: &[&HubSpotRecord]) -> Vec<TransferLive> {
+/// 1 件の元の求人を、同じ取引の求人 (自分を含む) と、同じ会社のほかの取引の求人と比べる
+fn compare(
+    source: &HubSpotRecord,
+    mates: &[&HubSpotRecord],
+    others: &[&HubSpotRecord],
+) -> Vec<TransferLive> {
     let of = |medium: &str| {
-        let on: Vec<_> = mates.iter().filter(|r| is_on(r, medium)).collect();
-        let same: Vec<_> = (on.iter().filter(|r| is_same(source, r)).copied()).collect();
-        let (is_same, list) = if same.is_empty() {
-            (false, on)
-        } else {
-            (true, same)
+        let job = |r: &HubSpotRecord, other_deal: bool| TransferLiveJob {
+            listing_id: r.id.clone(),
+            title: text(r, "hs_name").into(),
+            place: place(r),
+            other_deal,
+            matched: is_same(source, r),
         };
-        (!list.is_empty()).then(|| TransferLive {
+        let on = |list: &[&HubSpotRecord], other: bool| -> Vec<TransferLiveJob> {
+            let live = list.iter().filter(|r| is_on(r, medium));
+            live.map(|r| job(r, other)).collect()
+        };
+        let mut jobs = on(mates, false);
+        let same = jobs.iter().any(|j| j.matched);
+        if same {
+            jobs.retain(|j| j.matched);
+        } else {
+            jobs.extend(on(others, true));
+            jobs.sort_by_key(|j| !j.matched);
+        }
+        let more = jobs.len().saturating_sub(JOBS_MAX);
+        jobs.truncate(JOBS_MAX);
+        (!jobs.is_empty()).then(|| TransferLive {
             medium: medium.into(),
-            same: is_same,
-            jobs: (list.iter())
-                .map(|r| TransferLiveJob {
-                    listing_id: r.id.clone(),
-                    title: text(r, "hs_name").into(),
-                    place: place(r),
-                })
-                .collect(),
+            same,
+            jobs,
+            more,
         })
     };
     SEEN_MEDIA.into_iter().filter_map(of).collect()
 }
 
-/// 元の求人ごとの、媒体の公開中の求人 (無い媒体は入れない)。一部でも読めなければ Err (「無い」と取り違えない)。
-pub(crate) async fn of(
+fn failed(e: crate::hubspot::HubSpotError) {
+    tracing::warn!(
+        error_kind = e.error_kind(),
+        "転載案: 媒体の公開中の求人を読めませんでした"
+    );
+}
+
+type Links = HashMap<String, Vec<String>>;
+
+fn unique(v: &Links) -> Vec<String> {
+    let all: BTreeSet<&String> = v.values().flatten().collect();
+    all.into_iter().cloned().collect()
+}
+
+/// 関連をまとめて読む。一部でも読めなければ Err
+async fn links(hs: &HubSpotClient, from: &str, to: &str, ids: &[String]) -> Result<Links, ()> {
+    if ids.is_empty() {
+        return Ok(Links::new());
+    }
+    (hs.batch_association_ids_complete(from, to, ids).await).map_err(failed)
+}
+
+/// 求人をまとめて読む。多すぎる・返らない求人があれば Err
+async fn listings(
     hs: &HubSpotClient,
     ids: &[String],
-) -> Result<HashMap<String, Vec<TransferLive>>, ()> {
-    let failed = |e: crate::hubspot::HubSpotError| {
-        tracing::warn!(
-            error_kind = e.error_kind(),
-            "転載案: 媒体の公開中の求人を読めませんでした"
-        );
-    };
+) -> Result<HashMap<String, HubSpotRecord>, ()> {
+    if ids.len() > MAX {
+        tracing::warn!("転載案: 求人が多すぎて、媒体の公開中の求人を見られません");
+        return Err(());
+    }
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let unique = |v: &HashMap<String, Vec<String>>| -> BTreeSet<String> {
-        v.values().flatten().cloned().collect()
-    };
-    let deals_of = (hs
-        .batch_association_ids_complete(LISTING, "deals", ids)
-        .await)
-        .map_err(failed)?;
-    let deals: Vec<String> = unique(&deals_of).into_iter().collect();
-    let listings_of = if deals.is_empty() {
-        HashMap::new()
-    } else {
-        (hs.batch_association_ids_complete("deals", LISTING, &deals)
-            .await)
-            .map_err(failed)?
-    };
-    let mut all = unique(&listings_of);
-    all.extend(ids.iter().cloned());
-    if all.len() > MAX {
-        tracing::warn!("転載案: 取引に付いた求人が多すぎて、媒体の公開中の求人を見られません");
-        return Err(());
-    }
-    let all: Vec<String> = all.into_iter().collect();
-    let rows = (hs.batch_read(LISTING, &all, &PROPERTIES).await).map_err(failed)?;
-    let rows: HashMap<&str, &HubSpotRecord> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
-    if all.iter().any(|id| !rows.contains_key(id.as_str())) {
+    let rows = (hs.batch_read(LISTING, ids, &PROPERTIES).await).map_err(failed)?;
+    let rows: HashMap<String, HubSpotRecord> =
+        rows.into_iter().map(|r| (r.id.clone(), r)).collect();
+    if ids.iter().any(|id| !rows.contains_key(id)) {
         tracing::warn!("転載案: 返らなかった求人があり、媒体の公開中の求人を見きれません");
         return Err(());
     }
-    Ok((ids.iter())
-        .map(|id| {
-            let deals = deals_of.get(id).into_iter().flatten();
-            let mut mates: BTreeSet<&str> = (deals.filter_map(|d| listings_of.get(d)))
-                .flatten()
-                .map(String::as_str)
-                .collect();
-            mates.insert(id);
-            let mates: Vec<&HubSpotRecord> = mates.iter().map(|m| rows[m]).collect();
-            (id.clone(), compare(rows[id.as_str()], &mates))
-        })
-        .collect())
+    Ok(rows)
+}
+
+/// 同じ会社のほかの取引の求人。
+struct Company {
+    /// 取引 → 会社
+    of_deal: Links,
+    /// 会社 → 取引
+    deals: Links,
+    /// 取引 → 求人
+    listings: Links,
+    rows: HashMap<String, HubSpotRecord>,
+}
+
+async fn company(
+    hs: &HubSpotClient,
+    deals: &[String],
+    known: &HashMap<String, HubSpotRecord>,
+) -> Result<Company, ()> {
+    let of_deal = links(hs, "deals", "companies", deals).await?;
+    let all = links(hs, "companies", "deals", &unique(&of_deal)).await?;
+    let others: Vec<String> = (unique(&all).into_iter())
+        .filter(|d| !deals.contains(d))
+        .collect();
+    let of_others = links(hs, "deals", LISTING, &others).await?;
+    let new: Vec<String> = (unique(&of_others).into_iter())
+        .filter(|l| !known.contains_key(l))
+        .collect();
+    Ok(Company {
+        of_deal,
+        deals: all,
+        listings: of_others,
+        rows: listings(hs, &new).await?,
+    })
+}
+
+/// 元の求人ごとの、媒体の公開中の求人。
+/// 元の求人が付いた取引の分は、一部でも読めなければ Err (「無い」と取り違えない)。
+/// 同じ会社のほかの取引の分は、読めなければ [`Found::company_unread`] に入れて、案は止めない
+pub(crate) async fn of(hs: &HubSpotClient, ids: &[String]) -> Result<Found, ()> {
+    let deals_of = links(hs, LISTING, "deals", ids).await?;
+    let deals = unique(&deals_of);
+    let listings_of = links(hs, "deals", LISTING, &deals).await?;
+    let mut all: BTreeSet<String> = unique(&listings_of).into_iter().collect();
+    all.extend(ids.iter().cloned());
+    let all: Vec<String> = all.into_iter().collect();
+    let rows = listings(hs, &all).await?;
+    let company = company(hs, &deals, &rows).await.ok();
+
+    let mut found = Found::default();
+    for id in ids {
+        let mine: Vec<&String> = deals_of.get(id).into_iter().flatten().collect();
+        let mut mates: BTreeSet<&String> = (mine.iter().filter_map(|d| listings_of.get(*d)))
+            .flatten()
+            .collect();
+        mates.insert(id);
+        let companies: Option<BTreeSet<&String>> = company.as_ref().and_then(|c| {
+            // 会社の付いていない取引があれば、見きれていない
+            let each = mine
+                .iter()
+                .map(|d| c.of_deal.get(*d).filter(|v| !v.is_empty()));
+            let all: Option<Vec<_>> = each.collect();
+            all.filter(|v| !v.is_empty())
+                .map(|v| v.into_iter().flatten().collect())
+        });
+        let mut others: BTreeSet<&String> = BTreeSet::new();
+        match (&company, companies) {
+            (Some(c), Some(companies)) => {
+                let deals = (companies.iter().filter_map(|x| c.deals.get(*x))).flatten();
+                for d in deals.filter(|d| !mine.contains(d)) {
+                    let here = listings_of.get(d).or_else(|| c.listings.get(d));
+                    others.extend(here.into_iter().flatten().filter(|l| !mates.contains(l)));
+                }
+            }
+            _ => {
+                found.company_unread.insert(id.clone());
+            }
+        }
+        let row = |l: &&String| {
+            rows.get(*l)
+                .or_else(|| company.as_ref().and_then(|c| c.rows.get(*l)))
+        };
+        let mates: Vec<&HubSpotRecord> = mates.iter().filter_map(row).collect();
+        let others: Vec<&HubSpotRecord> = others.iter().filter_map(row).collect();
+        (found.media).insert(id.clone(), compare(&rows[id], &mates, &others));
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -259,7 +366,7 @@ mod tests {
         let result = |others: &[HubSpotRecord]| {
             let mut mates = vec![&source];
             mates.extend(others);
-            let found = compare(&source, &mates);
+            let found = compare(&source, &mates, &[]);
             found
                 .into_iter()
                 .map(|m| (m.medium, m.same, m.jobs.len()))
@@ -298,6 +405,102 @@ mod tests {
         // 元の求人票そのものが AirWork にも出ている
         let mut two = source.clone();
         two.properties.insert("id_airwork".into(), Some("9".into()));
-        assert!(compare(&two, &[&two])[0].same);
+        assert!(compare(&two, &[&two], &[])[0].same);
+    }
+    /// 同じ会社の別の取引の求人は、両方合っても止めず、合うものから先に並べる
+    #[test]
+    fn 別の取引の求人は_合っても止めずに並べる() {
+        let job = |id: &str, name: &str| {
+            row(
+                id,
+                &[
+                    ("hs_name", name),
+                    ("id_airwork", "9"),
+                    ("kyuujin_status", "公開中"),
+                    ("qinwude", "見本市1-2"),
+                ],
+            )
+        };
+        let source = row(
+            "1",
+            &[("hs_name", "4tドライバー"), ("qinwude", "見本市1-2")],
+        );
+        let (near, far) = (job("2", "事務"), job("3", "4tドライバー"));
+        let m = &compare(&source, &[&source, &near], &[&far])[0];
+        assert!(!m.same);
+        let shown: Vec<_> = (m.jobs.iter())
+            .map(|j| (j.listing_id.as_str(), j.other_deal, j.matched))
+            .collect();
+        assert_eq!(shown, [("3", true, true), ("2", false, false)]);
+        // 同じ取引に同じ求人があれば、それだけを出して止める
+        let m = &compare(&source, &[&source, &far], &[&near])[0];
+        assert!(m.same && m.jobs.len() == 1);
+        // 多ければ数だけを添える
+        let many: Vec<_> = (0..13).map(|n| job(&format!("9{n}"), "事務")).collect();
+        let m = &compare(&source, &[&source], &many.iter().collect::<Vec<_>>())[0];
+        assert_eq!((m.jobs.len(), m.more), (JOBS_MAX, 3));
+    }
+
+    /// 取引 → 会社 → ほかの取引 → 求人とたどる。会社が無い・読めないときも、この取引の分は返す
+    #[tokio::test]
+    async fn 同じ会社の別の取引までたどり_見られなければ印を付ける() {
+        use crate::hubspot::ClientOptions;
+        use axum::{http::StatusCode, response::IntoResponse, Json, Router};
+        use serde_json::json;
+        async fn find(company_ok: bool) -> Found {
+            let app = Router::new().fallback(move |uri: axum::http::Uri| async move {
+                let link = |from: &str, to: &[i64]| {
+                    let to: Vec<_> = to.iter().map(|t| json!({ "toObjectId": t })).collect();
+                    json!({"from": {"id": from}, "to": to})
+                };
+                let job = |id: &str, airwork: &str| {
+                    json!({"id": id, "properties": {
+                        "hs_name": "見本の求人", "qinwude": "見本市1-2",
+                        "id_airwork": airwork, "kyuujin_status": "公開中",
+                    }})
+                };
+                let results = match uri.path() {
+                    "/crm/v4/associations/0-420/deals/batch/read" => {
+                        json!([link("1", &[70]), link("2", &[80])])
+                    }
+                    // 80 には会社が付いていない
+                    "/crm/v4/associations/deals/companies/batch/read" => {
+                        if !company_ok {
+                            return StatusCode::BAD_REQUEST.into_response();
+                        }
+                        return Json(json!({"results": [link("70", &[50])], "errors": [{
+                            "subCategory": "crm.associations.NO_ASSOCIATIONS_FOUND",
+                            "context": {"fromObjectId": ["80"]},
+                        }]}))
+                        .into_response();
+                    }
+                    "/crm/v4/associations/companies/deals/batch/read" => {
+                        json!([link("50", &[70, 71])])
+                    }
+                    "/crm/v4/associations/deals/0-420/batch/read" => {
+                        json!([link("70", &[1]), link("80", &[2]), link("71", &[9])])
+                    }
+                    "/crm/v3/objects/0-420/batch/read" => {
+                        json!([job("1", ""), job("2", ""), job("9", "77")])
+                    }
+                    p => panic!("想定外: {p}"),
+                };
+                Json(json!({ "results": results })).into_response()
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let hs = HubSpotClient::new("fake".into(), &base, ClientOptions::default()).unwrap();
+            of(&hs, &["1".into(), "2".into()]).await.unwrap()
+        }
+        let found = find(true).await;
+        let m = &found.media["1"][0];
+        assert!(!m.same && m.jobs[0].other_deal && m.jobs[0].matched);
+        assert_eq!(m.jobs[0].listing_id, "9");
+        assert!(found.media["2"].is_empty());
+        assert_eq!(found.company_unread, HashSet::from(["2".to_string()]));
+        let found = find(false).await;
+        assert!(found.media["1"].is_empty());
+        assert_eq!(found.company_unread.len(), 2);
     }
 }
