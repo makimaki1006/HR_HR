@@ -15,6 +15,7 @@ fn listing() -> ListingRow {
         title: "架空の求人".into(),
         status: "公開前".into(),
         entered_at: String::new(),
+        ..Default::default()
     }
 }
 fn record(props: &[(&str, &str)]) -> HubSpotRecord {
@@ -370,4 +371,102 @@ fn 年齢の指摘があっても性別で限る書き方を隠さない() {
         assert!(body.contains("年齢・性別の条件: 30代"), "{body}");
         assert!(!body.contains("年齢を挙げて"), "{body}");
     }
+}
+
+#[test]
+fn 保存した案が本文に入っているかを見分ける() {
+    let facts = saved(|_| {});
+    let draft: DraftSnapshot = serde_json::from_str(&facts).unwrap();
+    // 案をそのまま本文にしたもの (番号の列が空でも入っているとみなす)
+    let body = crate::job_gen::drafts::compose_body(&draft.row);
+    assert!(!saved_draft_not_in_body(&facts, &body));
+    // 本文が直す前のまま
+    let mut old = draft.row.clone();
+    old.insert("キャッチコピー".into(), "直す前の文".into());
+    let old_body = crate::job_gen::drafts::compose_body(&old);
+    assert!(saved_draft_not_in_body(&facts, &old_body));
+    assert!(saved_draft_not_in_body(&facts, ""));
+    // 公開の設定・日時・画像・番号だけが違う、空白・改行・HTML の書き方だけが違うなら、入っているとみなす
+    let mut published = draft.row.clone();
+    for (c, v) in [
+        ("公開", "公開"),
+        ("公開開始日時", "2027/01/05 00:00"),
+        ("公開終了日時", "2027/04/05 00:00"),
+        ("画像1", "https://example.test/a.jpg"),
+        ("求人id", "12345"),
+        ("制作メモ", "入れた"),
+    ] {
+        published.insert(c.into(), v.into());
+    }
+    if let Some(v) = published.get_mut("仕事内容") {
+        *v = format!("  {}<br>\n", v.replace('\n', "<br />\n"));
+    }
+    let published_body = crate::job_gen::drafts::compose_body(&published);
+    assert!(
+        !saved_draft_not_in_body(&facts, &published_body),
+        "{published_body}"
+    );
+    // 案が無い・読めない・見送りなら、検査も本文を見るので止めない
+    assert!(!saved_draft_not_in_body("", &old_body));
+    assert!(!saved_draft_not_in_body("{壊れた", &old_body));
+    let rejected = saved(|s| s.review_status = DraftStatus::Rejected);
+    assert!(!saved_draft_not_in_body(&rejected, &old_body));
+}
+
+#[test]
+fn タグでない山かっこの中身も比べる() {
+    let with = |text: &str| {
+        let facts = saved(|s| {
+            s.row.insert("応募資格".into(), text.into());
+        });
+        facts
+    };
+    let body_of = |facts: &str, text: &str| {
+        let mut row = serde_json::from_str::<DraftSnapshot>(facts).unwrap().row;
+        row.insert("応募資格".into(), text.into());
+        crate::job_gen::drafts::compose_body(&row)
+    };
+    let facts = with("<必須>普通自動車免許");
+    assert!(saved_draft_not_in_body(
+        &facts,
+        &body_of(&facts, "<歓迎>普通自動車免許")
+    ));
+    assert!(!saved_draft_not_in_body(
+        &facts,
+        &body_of(&facts, "<必須>普通自動車免許")
+    ));
+    let facts = with("<月給25万円以上>経験者");
+    assert!(saved_draft_not_in_body(
+        &facts,
+        &body_of(&facts, "<月給22万円以上>経験者")
+    ));
+    // 英字で始まってもタグでなければ残す
+    let facts = with("<Web面接可>");
+    assert!(saved_draft_not_in_body(
+        &facts,
+        &body_of(&facts, "<対面面接>")
+    ));
+    // 名前の分かるタグだけは外す
+    assert!(!saved_draft_not_in_body(
+        &facts,
+        &body_of(&facts, "<p><Web面接可></p><br/>")
+    ));
+}
+
+#[test]
+fn 画像だけを替えた案は入っているとみなし画像が違うことを知らせる() {
+    let facts = saved(|s| {
+        s.row
+            .insert("画像1".into(), "https://example.test/new.jpg".into());
+    });
+    let mut row = serde_json::from_str::<DraftSnapshot>(&facts).unwrap().row;
+    row.insert("画像1".into(), "https://example.test/old.jpg".into());
+    let body = crate::job_gen::drafts::compose_body(&row);
+    assert!(!saved_draft_not_in_body(&facts, &body));
+    assert!(saved_draft_images_differ(&facts, &body));
+    row.insert("画像1".into(), "https://example.test/new.jpg".into());
+    assert!(!saved_draft_images_differ(
+        &facts,
+        &crate::job_gen::drafts::compose_body(&row)
+    ));
 }

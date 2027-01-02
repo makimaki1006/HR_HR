@@ -75,7 +75,10 @@ jobs:
         run: cargo fmt -- --check
       - name: Clippy (errors only; warnings reported but non-blocking)
         run: cargo clippy --all-targets
+      # ふつうは 13 分ほど。終わらない試験があると 6 時間待つので、30 分で切る。
+      # 60 秒を超えた試験は記録に名前が出る (has been running for over 60 seconds)
       - name: Unit tests
+        timeout-minutes: 30
         run: cargo test --lib
       # contract-types: 上の cargo test --lib が ts-rs で frontend/src/generated/*.ts を
       # 書き直している (src/handlers/app_api.rs の export_ts_bindings)。

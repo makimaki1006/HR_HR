@@ -418,6 +418,7 @@ impl Inner {
         tasks: &mut Vec<FlowTask>,
         lists: &mut super::volume::Lists,
         problems: &mut Vec<String>,
+        folded: &mut HashMap<String, Vec<FoldedRow>>,
     ) -> super::volume::Parts {
         let mut parts = super::volume::Parts::new();
         for rule in rules {
@@ -431,8 +432,14 @@ impl Inner {
             let prepared = (done.keys())
                 .filter_map(|k| Some(k.strip_prefix(&prefix)?.split(':').next()?.to_string()))
                 .collect();
-            let hidden =
-                super::volume::fold_carried(rule, tasks, cfg.go_live_date, &waiting, &prepared);
+            let hidden = super::volume::fold_carried(
+                rule,
+                tasks,
+                cfg.go_live_date,
+                &waiting,
+                &prepared,
+                folded,
+            );
             if hidden > 0 {
                 problems.push(format!(
                     "「{}」: 前から残っている {hidden} 件は、次の MTG の準備の行が出るまで待っています（準備の行が出たら、そこに添えます）",
@@ -2960,7 +2967,7 @@ impl FlowState {
             .collect();
         let invites = super::drafts::premeeting::invites_sent(client, &deals, &domains).await;
         note_invites(&apo, &invites, &mut tasks);
-        let folded = (folded.into_iter())
+        let mut folded = (folded.into_iter())
             .map(|(k, f)| (k, f.into_iter().map(FoldedRow::from).collect()))
             .collect();
         // 1 人がさばける量にする (D245・D248・D249)。周回の関数を大きくしないよう、別の関数で行う
@@ -2975,6 +2982,7 @@ impl FlowState {
             &mut tasks,
             &mut lists,
             &mut problems,
+            &mut folded,
         ))
         .await;
         super::unit_rows::mention(&rules, &deal_owners, cfg.go_live_date, &mut tasks);

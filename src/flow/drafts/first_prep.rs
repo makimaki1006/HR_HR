@@ -1,4 +1,4 @@
-//! D214 初回 MTG の準備 (J19d・J19e・J19)。用意するものの一覧を並べる。**読むだけ**で、何も書かない・送らない。
+//! D214 初回 MTG の準備 (J19d・J19e・J19・J19b)。用意するものの一覧を並べる。**読むだけ**で、何も書かない・送らない。
 //!
 //! 応募の見込みは [`super::listing_forecast`] が別の欄に出す。
 
@@ -17,7 +17,7 @@ impl Drafter for FirstPrep {
         "初回 MTG の準備"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        &["J19d", "J19e", "J19"]
+        &["J19d", "J19e", "J19", "J19b"]
     }
     fn build<'a>(
         &'a self,

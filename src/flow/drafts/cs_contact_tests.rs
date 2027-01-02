@@ -19,6 +19,7 @@ fn row(id: &str, status: &str, since: &str) -> Listing {
             title: format!("架空の求人{id}"),
             status: status.into(),
             entered_at: since.into(),
+            ..Default::default()
         },
         seen: Some(today()),
         media: "airwork",

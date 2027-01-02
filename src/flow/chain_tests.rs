@@ -170,7 +170,7 @@ const PROPERTIES: &[(&str, &str)] = &[
         "hs_object_id hs_name kyuujin_status hs_v2_date_entered_current_stage saishuu_csv_kenshutsu_bi url_hrhakkaa \
          url_airwork id_hrhakkaa id_airwork id_reclogi reclogi_moto_hr_kyuujin_id indeed_weekly_perf \
          airwork_weekly_perf koukai_kaishi_nichiji koukai_shuuryou_nichiji hrh_kyuujinhyou_honbun \
-         aw_kyuujinhyou_honbun todoufuken jobgen_draft_facts",
+         aw_kyuujinhyou_honbun todoufuken jobgen_draft_facts tantou_consultant",
     ),
     ("companies", "hs_object_id name domain website"),
     ("contacts", "hs_object_id email firstname lastname"),
@@ -4208,4 +4208,103 @@ async fn all_stories() {
         errors.len(),
         errors.join("\n")
     );
+}
+
+/// ほかの行に譲って消えたとき (`yield_to`)、残る行に付けない下書きと理由 (消える行, 残る行, 部品, 理由)
+const NOT_KEPT: &[(&str, &[&str], &[&str], &str)] = &[
+    (
+        "J06b",
+        &["J07b"],
+        &["apo_handover", "apo_quality"],
+        "商談の日が空なので、会議も案内もまだ作れない。日を入れると元の行が出る",
+    ),
+    (
+        "J06c",
+        &["J07b"],
+        &["apo_handover", "apo_quality"],
+        "商談の日が空なので、会議も案内もまだ作れない。日を入れると元の行が出る",
+    ),
+    (
+        "J07",
+        &["J08b"],
+        &[
+            "apo_handover",
+            "apo_quality",
+            "premeeting",
+            "meeting_prep",
+            "meeting_confirm",
+        ],
+        "残るのは商談が済んだ後の行。商談の前の準備はもう使わない",
+    ),
+    (
+        "J08",
+        &["J07c"],
+        &["meeting_followup"],
+        "今回の商談の日がまだ分からないので、商談の後の文は作れない",
+    ),
+    (
+        "J19d",
+        &["J19b"],
+        &["cs_assigned"],
+        "残るのは初回 MTG の当日の行。候補日はもう使わない",
+    ),
+    (
+        "J22",
+        &["J24", "J24b"],
+        &["regular_report"],
+        "続け方を決める行には、応募・費用・前回の議事の入った継続の提案が付く",
+    ),
+    (
+        "J22",
+        &["J19e", "J19", "J19b", "J20", "J20b"],
+        &["regular_report"],
+        "初回 MTG か掲載の前なので、報告する成果がまだ無い",
+    ),
+    (
+        "J22d",
+        &["J19e", "J19", "J19b", "J19d"],
+        &["regular_report"],
+        "初回 MTG の前なので、報告する成果がまだ無い",
+    ),
+];
+
+/// 譲った先の行だけを見る人にも、消えた行の下書きが残る。
+/// まとめる行 (`fold_into`・`fold_carried_into`) は、開いたときに消えた行の部品も並ぶので見なくてよい
+#[test]
+fn 譲って消える行の下書きは_残る行にも付いている() {
+    let mut lost = BTreeSet::new();
+    for rule in FlowConfig::default_rules().rules {
+        for to in &rule.yield_to {
+            let kept: Vec<&str> = drafts::for_junction(to).map(|d| d.id()).collect();
+            for d in drafts::for_junction(&rule.id).filter(|d| !kept.contains(&d.id())) {
+                lost.insert((rule.id.clone(), to.clone(), d.id().to_string()));
+            }
+        }
+    }
+    let excused: BTreeSet<_> = (NOT_KEPT.iter())
+        .flat_map(|(from, to, ids, _)| {
+            to.iter().flat_map(move |t| {
+                ids.iter()
+                    .map(move |d| (from.to_string(), t.to_string(), d.to_string()))
+            })
+        })
+        .collect();
+    let missing: Vec<_> = lost.difference(&excused).collect();
+    let old: Vec<_> = excused.difference(&lost).collect();
+    assert!(
+        missing.is_empty(),
+        "残る行に下書きが付いていない {missing:?}"
+    );
+    assert!(old.is_empty(), "NOT_KEPT から消す {old:?}");
+}
+
+/// 初回 MTG の日を決める行・準備の行・初回 MTG の行で、候補日の文・日時の欄・会議のボタンが使える
+#[test]
+fn 初回mtgの日を決める行には候補日と会議の下書きが付く() {
+    for junction in ["J17b", "J19e", "J19d", "J19"] {
+        let has: Vec<&str> = (drafts::for_junction(junction)).map(|d| d.id()).collect();
+        for id in ["cs_assigned", "first_meeting", "handover"] {
+            assert!(has.contains(&id), "{junction}: {id}");
+        }
+    }
 }

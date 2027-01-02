@@ -74,7 +74,7 @@ impl Drafter for OverdueTask {
             };
             let mut found = match payments::sheet() {
                 Err(e) => Err(e.0),
-                Ok(sheet) => match payments::checked(ctx, &sheet).await {
+                Ok(sheet) => match payments::checked(ctx, &sheet, payments::DRAFT_WAIT).await {
                     Ok((m, _)) => Ok(m.notices.into_iter().find(|n| n.deal_id == task.object_id)),
                     Err(e) => Err(e.0),
                 },

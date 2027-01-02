@@ -731,6 +731,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `FLOW_MEETING_PREP_AI` | `button`・`auto` | 商談の下調べの 1 枚に MiniMax を使い、会社のサイトも読む | `MINIMAX_API_KEY` | `src/flow/drafts/meeting_prep.rs` |
 | `FLOW_MEETING_PREP_AHEAD` | `auto` (`button` では動かない) | 商談の下調べの AI の答えを、営業日の朝 8 時を過ぎた最初の周回のあとに、その日「商談の前日の確認」(J07) の行が出ている商談の分だけ先に作り、その日の終わりまで覚える。1 件 1 日 1 回・同時 2 件・作り始めの間 90 秒・1 日 64 件まで。失敗が 3 回続いたらその日は止める。新しく作り始めるのは 11 時まで | `FLOW_ENABLED=1`・`FLOW_MEETING_PREP_AI` (止まっていれば動かない)・`MINIMAX_API_KEY` | `src/flow/drafts/meeting_prep/prewarm.rs` |
 | `FLOW_ONE_ON_ONE_AI` | `auto` (`button` では呼ばない) | 1on1 の材料で、名前を開いた人の分だけ MiniMax のまとめを作る (同じ人は 1 日 1 回、同時に 2 人まで) | `MINIMAX_API_KEY` | `src/flow/drafts/one_on_one.rs` |
+| `FLOW_TRANSFER_PREPARE` | `auto` (`button` では動かない) | 掲載前の確認を OK にした (記録を入れた) 求人について、4 媒体 (アイデム・AirWork・ジモティー・リクロジ) の転載案をその場で作り置く。すでに案がある媒体は作り直さない (人の直しを消さない)。確認した原稿 (保存してある求人の案) がまだ求人票の本文に入っていなければ、古い本文から作らないよう何も作らない。自動で作っただけの案は「最後に保存」が「自動で用意（掲載前の確認の後）」になり、人が保存・確認するか入れた記録を残すまで、確認の数に入れない。作るのは案だけで、確認・媒体への入力・公開は人。HubSpot は読むだけ (求人 1 件につき 1 回と、媒体ごとに 1〜6 回) | 監査 DB・転載案の画面を使える設定 (テスター) | `src/flow/drafts/listing_status.rs` |
 | `FLOW_WRITE_OWNER` | なし (何を書いても `off`) | 取引の担当は書かない。案を見せるだけで、人が HubSpot で直す | - | `src/flow/drafts/apo_handover.rs` |
 | `FLOW_WRITE_TARGETS` | なし (何を書いても `off`) | 目標の表には書かない。案をファイルで渡すだけ | - | `src/flow/drafts/targets.rs` |
 
@@ -748,7 +749,8 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `FLOW_FS_EXCLUDE` | - | 新規営業の候補 (アポの引き継ぎ・再契約の先) に入れない、人でないアカウント。HubSpot の担当者 ID かメールをカンマ区切りで書く。値はリポジトリに書かない | 誰も外さない | `src/flow/drafts/apo_handover.rs` |
 | `FLOW_LIST_INTAKE_MAX_BYTES` | `31457280` (30 MB) | 受け取るリストのファイルの上限 (バイト)。0・数でない値は既定。口の全体の上限は 32 MB | 既定 | `src/flow/list_intake.rs` |
 | `FLOW_LIST_INTAKE_MAX_ROWS` | `50000` | 受け取るリストの行数の上限。0・数でない値は既定 | 既定 | `src/flow/list_intake.rs` |
-| `FLOW_LIST_INTAKE_ASSIGN` | - | 配る案の設定の JSON。`fs_assignees`・`bpo_assignees` (担当のメールか名前の配列)・`bpo_share_percent` (0〜100。省略すると担当全員の件数を均等にする)・`rules` (配る基準の配列。`industries`・`regions`・`employees_min`・`employees_max`・`team` (`fs` / `bpo`)・`assignees`。上から見て最初に当たったものを使い、条件の無い基準は誤りとして扱う)。人の名前が入るので、値はリポジトリに書かない | 担当なしで件数だけ。読めない JSON なら 500 で断る | `src/flow/list_intake.rs` |
+| `FLOW_LIST_INTAKE_ASSIGN` | - | 配る案の設定の JSON。`fs_assignees`・`bpo_assignees` (担当のメールの配列。メールの形でない担当の行は、HubSpot で担当が空になるので、取り込み用の CSV に入れない)・`bpo_share_percent` (0〜100。省略すると担当全員の件数を均等にする)・`rules` (配る基準の配列。`industries`・`regions`・`employees_min`・`employees_max`・`team` (`fs` / `bpo`)・`assignees`。上から見て最初に当たったものを使い、条件の無い基準は誤りとして扱う)。人の名前が入るので、値はリポジトリに書かない | 担当なしで件数だけ (取り込み用の CSV は出ない)。読めない JSON なら 500 で断る | `src/flow/list_intake.rs` |
+| `FLOW_PHONE_CANDIDATES` | `button` | 「リストの受け取り」の画面で、電話番号が無い会社の番号の候補を探すボタンを使えるようにする。HubSpot の中を見て、無い会社は登録されている会社のサイトを読む。HubSpot には書かない | 探すボタンを出さない | `src/flow/phone_candidates.rs` |
 
 文面・件数・しきい値は環境変数ではなく、管理者が画面で変える設定 (監査 Turso の `flow_settings`) に置く。一覧は `GET /api/flow/draft-settings`。
 

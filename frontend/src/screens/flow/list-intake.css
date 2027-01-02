@@ -1,5 +1,11 @@
 /* リストの受け取りと配る案 (/app/list-intake)。色は案件管理と同じ系統の濃紺と灰。 */
 
+/* 共通の濃紺の背景のままだと、見出しと説明が読めない */
+body:has(> #app-root > .li-screen) {
+  margin: 0;
+  background: #f4f6f9;
+}
+
 .li-screen {
   max-width: 1200px;
   margin: 0 auto;
@@ -181,4 +187,37 @@
 .li-matched {
   margin: 0;
   padding-left: 16px;
+}
+
+.li-screen p {
+  margin: 8px 0;
+}
+
+.li-table a {
+  color: #1d4ed8;
+  text-decoration: underline;
+}
+
+.li-table td p {
+  margin: 0 0 10px;
+}
+
+.li-check ol {
+  margin: 8px 0 0;
+  padding-left: 22px;
+  list-style: decimal;
+}
+
+/* 表の中の注意 (架電禁止・契約中など) */
+.li-mark {
+  display: block;
+  margin-top: 4px;
+  border-left: 4px solid #b45309;
+  padding-left: 6px;
+  color: #78350f;
+  font-weight: 600;
+}
+
+.li-table-wrap {
+  margin-top: 12px;
 }
