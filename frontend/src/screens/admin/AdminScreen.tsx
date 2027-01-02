@@ -13,6 +13,7 @@ import type { AdminUsersResponse } from '../../generated/AdminUsersResponse';
 import { dashIfEmpty, truncateChars, unknownIfEmpty } from './format';
 import { CalendarPanel } from './CalendarPanel';
 import { DealNoteHoldsPanel } from './DealNoteHoldsPanel';
+import { FlowPracticePanel } from './FlowPractice';
 import { CallersPanel } from './CallersPanel';
 import { FailedOpsPanel } from './FailedOpsPanel';
 import { FlowRolesPanel } from './FlowRoles';
@@ -605,6 +606,7 @@ function AdminBody({ route }: { route: AdminRoute }) {
     case 'calendar':
     case 'deal-note-holds':
     case 'flow-roles':
+    case 'flow-practice':
     case 'talk':
       // AdminScreen renders these panels (each with its own refresh) instead of AdminBody.
       return null;
@@ -617,7 +619,7 @@ export function AdminScreen() {
     <NavigateContext.Provider value={navigate}>
       <div className="w8-page">
         <AdminNav />
-        {route.view === 'hubspot' ? <HubSpotUsagePanel /> : route.view === 'callers' ? <CallersPanel /> : route.view === 'crm-failed' ? <FailedOpsPanel /> : route.view === 'calendar' ? <CalendarPanel /> : route.view === 'deal-note-holds' ? <DealNoteHoldsPanel /> : route.view === 'flow-roles' ? <><FlowRolesPanel /><FlowUnitsPanel /></> : route.view === 'talk' ? <TalkPanel route={route} navigate={navigate} /> : <AdminBody route={route} />}
+        {route.view === 'hubspot' ? <HubSpotUsagePanel /> : route.view === 'callers' ? <CallersPanel /> : route.view === 'crm-failed' ? <FailedOpsPanel /> : route.view === 'calendar' ? <CalendarPanel /> : route.view === 'deal-note-holds' ? <DealNoteHoldsPanel /> : route.view === 'flow-roles' ? <><FlowRolesPanel /><FlowUnitsPanel /></> : route.view === 'flow-practice' ? <FlowPracticePanel /> : route.view === 'talk' ? <TalkPanel route={route} navigate={navigate} /> : <AdminBody route={route} />}
       </div>
     </NavigateContext.Provider>
   );

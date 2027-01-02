@@ -1,0 +1,1125 @@
+//! 練習の門の試験。偽の HubSpot と SQLite の監査 DB を使う。値はすべて架空。
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::extract::State;
+use axum::http::{header, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{routing, Json, Router};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use tower_sessions::{MemoryStore, Session, SessionManagerLayer};
+
+use super::config::PracticeEnv;
+use super::gate::{stage_route, Act, Change, Gate, Out, Pass, StageRoute, StageTo, Stopped};
+use super::{refuse_other_ways, store};
+use crate::audit::fake_turso::{start_sqlite_audit, SharedConn};
+use crate::audit::AuditDb;
+use crate::crm::rbac::{CrmAccess, CrmRole};
+use crate::flow::actions::FlowActionState;
+use crate::hubspot::{ClientOptions, HubSpotClient};
+
+const DEAL: &str = "7001";
+/// 一覧に入れない取引
+const OTHER_DEAL: &str = "7002";
+/// 一覧には入るが、名前に【練習】の無い取引
+const REAL_DEAL: &str = "7003";
+const BOSS: &str = "boss@f-a-c.co.jp";
+const ADMIN: &str = "admin@f-a-c.co.jp";
+const CUSTOMER: &str = "boss+kokyaku@f-a-c.co.jp";
+const APPLICANT: &str = "boss+oubo@f-a-c.co.jp";
+const STRANGER: &str = "someone@f-a-c.co.jp";
+
+type Shared<T> = Arc<Mutex<T>>;
+
+fn penv() -> PracticeEnv {
+    let list = format!("{CUSTOMER},{APPLICANT}");
+    PracticeEnv::from_values(Some("1"), Some(&list), Some(BOSS), Some("501"), Some(BOSS))
+}
+
+#[derive(Default)]
+struct Hs {
+    deals: HashMap<String, String>,
+    down: bool,
+    /// GET のほかに届いたもの
+    writes: usize,
+}
+
+async fn hs_any(State(hs): State<Shared<Hs>>, req: Request<Body>) -> Response {
+    let mut h = hs.lock().unwrap();
+    if req.method() != "GET" {
+        h.writes += 1;
+    }
+    let id = req.uri().path().rsplit('/').next().unwrap().to_string();
+    match h.deals.get(&id) {
+        _ if h.down => StatusCode::BAD_GATEWAY.into_response(),
+        Some(name) => {
+            Json(json!({"id": id, "properties": {"dealname": name, "dealstage": "1095387442"}}))
+                .into_response()
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn hubspot(hs: Shared<Hs>) -> Arc<HubSpotClient> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().fallback(hs_any).with_state(hs);
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let options = ClientOptions {
+        timeout: Duration::from_secs(5),
+        max_retries: 0,
+        retry_base_delay: Duration::from_millis(1),
+        search_min_interval: Duration::from_millis(1),
+        rate_limited_min_wait: Duration::from_millis(1),
+    };
+    Arc::new(HubSpotClient::new("fake-key".into(), &base, options).unwrap())
+}
+
+struct Kit {
+    audit: AuditDb,
+    conn: SharedConn,
+    hs: Shared<Hs>,
+    client: Arc<HubSpotClient>,
+    /// 外へ出す所に届いた動作
+    did: Shared<Vec<Act>>,
+    answer: Shared<Out>,
+}
+
+async fn kit() -> Kit {
+    let (audit, conn) = start_sqlite_audit().await;
+    let hs: Shared<Hs> = Arc::default();
+    hs.lock().unwrap().deals = HashMap::from([
+        (DEAL.to_string(), "【練習】架空運輸".to_string()),
+        (OTHER_DEAL.to_string(), "【練習】架空倉庫".to_string()),
+        (REAL_DEAL.to_string(), "架空商事".to_string()),
+    ]);
+    for id in [DEAL, REAL_DEAL] {
+        assert!(store::add(&audit, id, BOSS).await.unwrap());
+    }
+    let client = hubspot(hs.clone()).await;
+    let done = Out::Done {
+        text: "できました".into(),
+        made: "m-1".into(),
+    };
+    Kit {
+        audit,
+        conn,
+        hs,
+        client,
+        did: Arc::default(),
+        answer: Arc::new(Mutex::new(done)),
+    }
+}
+
+impl Kit {
+    fn gate_of(
+        &self,
+        env: PracticeEnv,
+        audit: Option<AuditDb>,
+        hubspot: Option<Arc<HubSpotClient>>,
+    ) -> Gate {
+        let (did, answer) = (self.did.clone(), self.answer.clone());
+        Gate::for_test(
+            env,
+            audit,
+            hubspot,
+            Arc::new(move |p: Pass| {
+                let (did, answer) = (did.clone(), answer.clone());
+                Box::pin(async move {
+                    did.lock().unwrap().push(p.act().clone());
+                    answer.lock().unwrap().clone()
+                })
+            }),
+        )
+    }
+
+    fn gate(&self, env: PracticeEnv) -> Gate {
+        self.gate_of(env, Some(self.audit.clone()), Some(self.client.clone()))
+    }
+
+    /// 止まって、外へは 1 つも出ず、予約も残らない
+    async fn stops(&self, gate: &Gate, deal: &str, act: Act, why: &str) {
+        let r = gate.run(deal, "t", act.clone(), BOSS).await;
+        let Err(Stopped(m)) = r else {
+            panic!("止まらなかった: {act:?}")
+        };
+        assert!(m.contains(why), "{m} に「{why}」が無い");
+        assert_eq!(self.did.lock().unwrap().len(), 0, "{act:?}");
+        assert_eq!(self.count("flow_actions"), 0);
+    }
+
+    fn count(&self, table: &str) -> i64 {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn set(&self, key: &str, value: &str) {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO flow_settings (key, value, updated_by, updated_at) VALUES (?1, ?2, '', '') \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [key, value],
+        )
+        .unwrap();
+    }
+
+    async fn log(&self) -> Vec<store::LogRow> {
+        store::log(&self.audit, chrono::Utc::now()).await.unwrap()
+    }
+}
+
+fn mail(to: &[&str], cc: &[&str], bcc: &[&str]) -> Act {
+    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect();
+    Act::Mail {
+        from: BOSS.into(),
+        to: v(to),
+        cc: v(cc),
+        bcc: v(bcc),
+        subject: "架空の件名".into(),
+        body: "架空の本文".into(),
+    }
+}
+
+fn event(host: &str, guests: &[&str]) -> Act {
+    Act::Event {
+        host: host.into(),
+        guests: guests.iter().map(|s| s.to_string()).collect(),
+        title: "架空の商談".into(),
+        starts_at: "2027-01-05T14:00".into(),
+        body: String::new(),
+    }
+}
+
+fn meeting(host: &str, guests: &[&str]) -> Act {
+    Act::Meeting {
+        host: host.into(),
+        guests: guests.iter().map(|s| s.to_string()).collect(),
+        topic: "架空の商談".into(),
+        starts_at: "2027-01-05T14:00".into(),
+    }
+}
+
+fn change(property: &str, to: &str) -> Act {
+    Act::HubSpotWrite(vec![Change {
+        property: property.into(),
+        label: "担当者".into(),
+        to: to.into(),
+        to_text: "架空 太郎".into(),
+    }])
+}
+
+fn stage(id: &str) -> StageTo {
+    StageTo {
+        pipeline_id: "753186575".into(),
+        stage_id: id.into(),
+        label: "架空のステージ".into(),
+    }
+}
+
+#[test]
+fn 設定は_決まった形のほかは通さない() {
+    for on in [None, Some(""), Some("0"), Some("true"), Some("on")] {
+        assert!(
+            !PracticeEnv::from_values(on, None, None, None, None).on,
+            "{on:?}"
+        );
+    }
+    for bad in [
+        None,
+        Some(""),
+        Some(" , "),
+        Some("a@x.jp,誤り"),
+        Some("a@x.jp b@x.jp"),
+        Some("@x.jp"),
+    ] {
+        let e = PracticeEnv::from_values(Some("1"), bad, bad, bad, bad);
+        assert!(
+            e.addresses.is_none() && e.hosts.is_none() && e.owners.is_none(),
+            "{bad:?}"
+        );
+        assert!(!e.is_boss(""), "{bad:?}");
+        assert_eq!(e.problems().len(), 3, "{bad:?}");
+    }
+    assert!(
+        PracticeEnv::from_values(Some("1"), None, None, Some("501,x"), None)
+            .owners
+            .is_none()
+    );
+    assert!(penv().problems().is_empty() && penv().is_boss(BOSS) && !penv().is_boss(ADMIN));
+    // 届いてよいのは + の付いた別名だけ。1 つでも本人のアドレスが混ざれば全部止まる
+    for bad in [
+        BOSS.to_string(),
+        format!("{CUSTOMER},{BOSS}"),
+        "boss@x+y.jp".into(),
+    ] {
+        let e = PracticeEnv::from_values(Some("1"), Some(&bad), Some(&bad), None, None);
+        assert!(e.addresses.is_none(), "{bad}");
+    }
+    assert!(penv().hosts.is_some_and(|h| h.contains(BOSS)));
+    // 値をログに出さない
+    assert!(!format!("{:?}", penv()).contains('@'));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 全部そろったときだけ1回通り_2回目は動かさない() {
+    let k = kit().await;
+    let g = k.gate(penv());
+    let act = mail(&[CUSTOMER], &[APPLICANT], &[]);
+    let r = g
+        .run(DEAL, "前日の知らせ", act.clone(), BOSS)
+        .await
+        .unwrap();
+    assert_eq!((r.action.state, r.already), (FlowActionState::Done, false));
+    assert!(r.action.result.contains("m-1"));
+    let r = g
+        .run(DEAL, "前日の知らせ", act.clone(), BOSS)
+        .await
+        .unwrap();
+    assert!(r.already);
+    assert_eq!(*k.did.lock().unwrap(), vec![act]);
+    // 記録: 相手・内容・結果・できた物の番号
+    let log = k.log().await;
+    assert_eq!(log.len(), 1);
+    let l = &log[0];
+    assert_eq!((l.deal_id.as_str(), l.by.as_str()), (DEAL, BOSS));
+    assert!(
+        l.to.contains(CUSTOMER) && l.to.contains(APPLICANT),
+        "{}",
+        l.to
+    );
+    assert!(l.summary.contains("架空の件名") && l.summary.contains("架空の本文"));
+    assert_eq!((l.made.as_str(), l.state), ("m-1", FlowActionState::Done));
+    // 許した形は、ほかの動作も通る
+    for (name, act) in [
+        ("招待", event(BOSS, &[CUSTOMER])),
+        ("会議", meeting(BOSS, &[])),
+        ("担当", change("hubspot_owner_id", "501")),
+        ("CS の担当", change("consultant", "501")),
+    ] {
+        let n = k.did.lock().unwrap().len();
+        g.run(DEAL, name, act, BOSS).await.unwrap();
+        assert_eq!(k.did.lock().unwrap().len(), n + 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 断った動作も_理由つきで記録に残る() {
+    let k = kit().await;
+    let g = k.gate(penv());
+    let act = || mail(&[STRANGER], &[], &[]);
+    k.stops(&g, DEAL, act(), "許していない送り先").await;
+    k.stops(&g, OTHER_DEAL, mail(&[CUSTOMER], &[], &[]), "一覧に無い")
+        .await;
+    g.run(DEAL, "t", mail(&[CUSTOMER], &[], &[]), BOSS)
+        .await
+        .unwrap();
+    let log = k.log().await;
+    let seen: Vec<(&str, FlowActionState, bool)> = (log.iter())
+        .map(|l| (l.deal_id.as_str(), l.state, l.can_settle))
+        .collect();
+    use FlowActionState::{Done, Failed};
+    assert_eq!(
+        seen,
+        vec![
+            (DEAL, Done, false),
+            (OTHER_DEAL, Failed, false),
+            (DEAL, Failed, false)
+        ]
+    );
+    assert!(log[2]
+        .result
+        .contains("動かしていません: 許していない送り先"));
+    assert!(log[2].to.contains(STRANGER) && log[2].by == BOSS);
+    // スイッチが切なら、何も残さない
+    let off = PracticeEnv {
+        on: false,
+        ..penv()
+    };
+    k.gate(off).run(DEAL, "u", act(), BOSS).await.unwrap_err();
+    assert_eq!(k.log().await.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 同時に押しても動くのは1回() {
+    let k = kit().await;
+    let g = k.gate(penv());
+    let run = || g.run(DEAL, "同時", mail(&[CUSTOMER], &[], &[]), BOSS);
+    futures::future::join_all([run(), run(), run(), run()]).await;
+    assert_eq!(k.did.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 一覧に無い取引と_練習の印の無い名前は止まる() {
+    let k = kit().await;
+    let g = k.gate(penv());
+    let act = || mail(&[CUSTOMER], &[], &[]);
+    k.stops(&g, OTHER_DEAL, act(), "一覧に無い").await;
+    k.stops(&g, REAL_DEAL, act(), "【練習】が入っていません")
+        .await;
+    for id in ["", "7001 ", "7001/x"] {
+        k.stops(&g, id, act(), "一覧に無い").await;
+    }
+    // 一覧に足した後で名前が変わっても止まる (名前は毎回読む)
+    k.hs.lock()
+        .unwrap()
+        .deals
+        .insert(DEAL.into(), "架空運輸".into());
+    k.stops(&g, DEAL, act(), "【練習】が入っていません").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 許していない相手は_どの欄に入っても止まる() {
+    let k = kit().await;
+    let g = k.gate(penv());
+    let mut acts = vec![
+        mail(&[STRANGER], &[], &[]),
+        mail(&[CUSTOMER, STRANGER], &[], &[]),
+        mail(&[CUSTOMER], &[STRANGER], &[]),
+        mail(&[CUSTOMER], &[], &[STRANGER]),
+        event(BOSS, &[CUSTOMER, STRANGER]),
+        meeting(BOSS, &[STRANGER]),
+        // 持ち主になってよい人でも、宛先にはできない
+        mail(&[BOSS], &[], &[]),
+        event(BOSS, &[BOSS]),
+    ];
+    // 1 文字でも違えば止まる (大文字・空白・別名・名前つき・1 つの欄に 2 つ)
+    let named = format!("架空 <{CUSTOMER}>");
+    let two = format!("{CUSTOMER},{STRANGER}");
+    for a in [
+        "Boss+kokyaku@f-a-c.co.jp",
+        " boss+kokyaku@f-a-c.co.jp",
+        "boss+x@f-a-c.co.jp",
+        "",
+        &named,
+        &two,
+    ] {
+        acts.push(mail(&[a], &[], &[]));
+        acts.push(event(BOSS, &[a]));
+    }
+    let Act::Mail {
+        to,
+        cc,
+        bcc,
+        subject,
+        body,
+        ..
+    } = mail(&[CUSTOMER], &[], &[])
+    else {
+        unreachable!()
+    };
+    for act in acts {
+        k.stops(&g, DEAL, act, "許していない送り先").await;
+    }
+    // 宛先になってよいアドレスでも、持ち主・送り主にはできない
+    for from in [STRANGER, CUSTOMER, ""] {
+        for act in [
+            event(from, &[CUSTOMER]),
+            meeting(from, &[]),
+            Act::Mail {
+                from: from.into(),
+                to: to.clone(),
+                cc: cc.clone(),
+                bcc: bcc.clone(),
+                subject: subject.clone(),
+                body: body.clone(),
+            },
+        ] {
+            k.stops(&g, DEAL, act, "許していない持ち主・送り主").await;
+        }
+    }
+    k.stops(&g, DEAL, mail(&[], &[CUSTOMER], &[]), "宛先が空")
+        .await;
+    k.stops(&g, DEAL, event(BOSS, &[]), "相手が空").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 許していない担当_項目_ステージは止まる() {
+    let k = kit().await;
+    let g = k.gate(penv());
+    for to in ["502", "", "501 ", "5010"] {
+        k.stops(&g, DEAL, change("hubspot_owner_id", to), "許していない担当")
+            .await;
+    }
+    // シートに出る 2 つの項目も、ほかの項目も書かない
+    for p in ["bpo_51", "nitteigiri", "dealname", "dealstage", "amount"] {
+        k.stops(&g, DEAL, change(p, "501"), "書いてよい項目ではありません")
+            .await;
+    }
+    // 許した項目と混ぜても止まる
+    let Act::HubSpotWrite(mut v) = change("hubspot_owner_id", "501") else {
+        unreachable!()
+    };
+    let Act::HubSpotWrite(more) = change("amount", "501") else {
+        unreachable!()
+    };
+    v.extend(more);
+    k.stops(
+        &g,
+        DEAL,
+        Act::HubSpotWrite(v),
+        "書いてよい項目ではありません",
+    )
+    .await;
+    k.stops(
+        &g,
+        DEAL,
+        Act::HubSpotWrite(vec![]),
+        "書いてよい項目ではありません",
+    )
+    .await;
+    // アポ日確定・商談実施処理・A ヨミ・成約・1 次チェック待ちは、HubSpot では動かさない
+    for id in [
+        "1095457875",
+        "1325086466",
+        "52035891",
+        "52017683",
+        "53282375",
+    ] {
+        assert_eq!(stage_route("753186575", id), StageRoute::FrameOnly);
+        k.stops(
+            &g,
+            DEAL,
+            Act::HubSpotStage(stage(id)),
+            "HubSpot では動かさない",
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 設定が1つでも欠けたら止まる() {
+    let k = kit().await;
+    let (to, host, owner) = (Some(CUSTOMER), Some(BOSS), Some("501"));
+    for (on, a, h, o, why) in [
+        (None, to, host, owner, "スイッチ"),
+        (Some("0"), to, host, owner, "スイッチ"),
+        (Some("1"), None, host, owner, "設定が足りません"),
+        (Some("1"), Some("誤り"), host, owner, "設定が足りません"),
+        (Some("1"), to, None, owner, "設定が足りません"),
+        (Some("1"), to, Some("誤り"), owner, "設定が足りません"),
+        (Some("1"), to, host, None, "設定が足りません"),
+        (Some("1"), to, host, Some("x"), "設定が足りません"),
+    ] {
+        let g = k.gate(PracticeEnv::from_values(on, a, h, o, Some(BOSS)));
+        k.stops(&g, DEAL, mail(&[CUSTOMER], &[], &[]), why).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 読めなかったときは止まる() {
+    let k = kit().await;
+    let act = || mail(&[CUSTOMER], &[], &[]);
+    // HubSpot が落ちている・取引が無い・鍵が無い
+    k.hs.lock().unwrap().down = true;
+    k.stops(&k.gate(penv()), DEAL, act(), "読めませんでした")
+        .await;
+    k.hs.lock().unwrap().down = false;
+    let name = k.hs.lock().unwrap().deals.remove(DEAL).unwrap();
+    k.stops(&k.gate(penv()), DEAL, act(), "読めませんでした")
+        .await;
+    k.hs.lock().unwrap().deals.insert(DEAL.into(), name);
+    let no_key = k.gate_of(penv(), Some(k.audit.clone()), None);
+    k.stops(&no_key, DEAL, act(), "鍵がありません").await;
+    // 記録を残せない
+    let no_audit = k.gate_of(penv(), None, Some(k.client.clone()));
+    k.stops(&no_audit, DEAL, act(), "記録を残せない").await;
+    // 一覧・止めるボタンの形が違う
+    k.set("practice_stop", "こわれた値");
+    k.stops(&k.gate(penv()), DEAL, act(), "止めています").await;
+    k.set("practice_stop", "running");
+    for bad in ["", "こわれた値", "{}"] {
+        k.set("practice_deals", bad);
+        k.stops(&k.gate(penv()), DEAL, act(), "一覧を読めません")
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 止めるボタンの後は動かず_再開すると動く() {
+    let k = kit().await;
+    let g = k.gate(penv());
+    store::set_stopped(&k.audit, true, BOSS).await.unwrap();
+    for act in [
+        mail(&[CUSTOMER], &[], &[]),
+        event(BOSS, &[CUSTOMER]),
+        meeting(BOSS, &[]),
+        change("hubspot_owner_id", "501"),
+    ] {
+        k.stops(&g, DEAL, act, "止めています").await;
+    }
+    store::set_stopped(&k.audit, false, BOSS).await.unwrap();
+    g.run(DEAL, "t", mail(&[CUSTOMER], &[], &[]), BOSS)
+        .await
+        .unwrap();
+    assert_eq!(k.did.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 確かめた後に止めても_動かす直前に止まる() {
+    let k = kit().await;
+    // 記録の 1 行を入れた瞬間に「止める」が押されたことにする
+    k.conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER stop_now AFTER INSERT ON flow_practice_log BEGIN \
+             INSERT INTO flow_settings (key, value, updated_by, updated_at) VALUES ('practice_stop','stopped','',''); END;",
+        )
+        .unwrap();
+    let g = k.gate(penv());
+    let r = g
+        .run(DEAL, "t", mail(&[CUSTOMER], &[], &[]), BOSS)
+        .await
+        .unwrap();
+    assert_eq!(r.action.state, FlowActionState::Failed);
+    assert!(r.action.result.contains("止めています"));
+    assert_eq!(k.did.lock().unwrap().len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 分からないは自動でやり直さず_できなかったはもう一度押せる() {
+    let k = kit().await;
+    let g = k.gate(penv());
+    let run = |n: &'static str| g.run(DEAL, n, mail(&[CUSTOMER], &[], &[]), BOSS);
+    *k.answer.lock().unwrap() = Out::Unknown("時間切れ".into());
+    assert_eq!(
+        run("a").await.unwrap().action.state,
+        FlowActionState::Unknown
+    );
+    assert!(run("a").await.unwrap().already);
+    assert_eq!(k.did.lock().unwrap().len(), 1);
+    assert!(k.log().await[0].can_settle);
+    *k.answer.lock().unwrap() = Out::Failed("断られた".into());
+    assert_eq!(
+        run("b").await.unwrap().action.state,
+        FlowActionState::Failed
+    );
+    *k.answer.lock().unwrap() = Out::Done {
+        text: "できました".into(),
+        made: String::new(),
+    };
+    assert_eq!(run("b").await.unwrap().action.state, FlowActionState::Done);
+    assert_eq!(k.did.lock().unwrap().len(), 3);
+    // 記録は 1 回ごとに 1 行。前の行は「できなかった」のまま
+    let log = k.log().await;
+    let b: Vec<_> = (log.iter().filter(|l| l.draft_id == "b"))
+        .map(|l| (l.state, l.result.as_str()))
+        .collect();
+    assert_eq!(
+        b,
+        [
+            (FlowActionState::Done, "できました"),
+            (FlowActionState::Failed, "断られた")
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 画面の API
+// ---------------------------------------------------------------------------
+
+async fn inject(session: Session, Json(v): Json<Value>) -> StatusCode {
+    let email = v["email"].as_str().unwrap();
+    for (k, v) in [
+        (crate::auth::SESSION_USER_KEY, email),
+        (
+            crate::auth::SESSION_LOGIN_METHOD_KEY,
+            crate::auth::LOGIN_METHOD_GOOGLE_OIDC,
+        ),
+    ] {
+        session.insert(k, v).await.unwrap();
+    }
+    StatusCode::NO_CONTENT
+}
+
+fn state_of(k: &Kit) -> Arc<crate::AppState> {
+    let mut state = crate::handlers::admin::contract_tests::test_state(Some(k.audit.clone()));
+    Arc::get_mut(&mut state).unwrap().hubspot = Some(k.client.clone());
+    state
+}
+
+fn app(k: &Kit, env: fn() -> PracticeEnv) -> Router {
+    let access = CrmAccess::from_list("")
+        .with_test_role(BOSS, CrmRole::Admin)
+        .with_test_role(ADMIN, CrmRole::Admin)
+        .with_test_role(STRANGER, CrmRole::Consultant);
+    Router::new()
+        .merge(super::routes::router_with(access, env))
+        .route("/__test/session", routing::post(inject))
+        .with_state(state_of(k))
+        .layer(SessionManagerLayer::new(MemoryStore::default()))
+}
+
+async fn send(
+    app: &Router,
+    method: &str,
+    path: &str,
+    cookie: &str,
+    csrf: bool,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(format!("/api/flow/practice{path}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::COOKIE, cookie);
+    if csrf {
+        b = b.header("x-requested-with", "fetch");
+    }
+    let req = b.body(Body::from(body.to_string())).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn login(app: &Router, email: &str) -> String {
+    let req = Request::post("/__test/session")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "email": email }).to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let c = resp.headers()[header::SET_COOKIE].to_str().unwrap();
+    c.split(';').next().unwrap().to_string()
+}
+
+const WRITES: [(&str, &str); 4] = [
+    ("POST", "/deals"),
+    ("POST", "/deals/remove"),
+    ("PUT", "/stop"),
+    ("POST", "/settle"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 画面はオーナーだけ() {
+    let k = kit().await;
+    let app = app(&k, penv);
+    let body = json!({"deal_id": OTHER_DEAL, "stopped": true, "drafter": "practice_mail", "draft_id": "a", "done": true});
+    for who in [ADMIN, STRANGER] {
+        let c = login(&app, who).await;
+        let (s, v) = send(&app, "GET", "", &c, false, Value::Null).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{who}");
+        assert!(v.get("deals").is_none() && v.get("log").is_none());
+        for (m, p) in WRITES {
+            let (s, _) = send(&app, m, p, &c, true, body.clone()).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{who} {p}");
+        }
+    }
+    let (s, _) = send(&app, "GET", "", "", false, Value::Null).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // CSRF の確かめ
+    let c = login(&app, BOSS).await;
+    for (m, p) in WRITES {
+        let (s, v) = send(&app, m, p, &c, false, body.clone()).await;
+        assert_eq!((s, &v["code"]), (StatusCode::FORBIDDEN, &json!("csrf")));
+    }
+    let s = store::load(&k.audit).await.unwrap();
+    assert!(!s.stopped && s.deals.len() == 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 足す_外す_止める_結果を入れる() {
+    let k = kit().await;
+    let app = app(&k, penv);
+    let c = login(&app, BOSS).await;
+    let (s, v) = send(&app, "GET", "", &c, false, Value::Null).await;
+    assert_eq!((s, &v["ready"]), (StatusCode::OK, &json!(true)), "{v}");
+    assert_eq!(v["deals"][0]["name"], "【練習】架空運輸");
+    // 名前に【練習】が無い取引は、動かせない理由を出す
+    assert!(v["deals"][1]["blocked"]
+        .as_str()
+        .unwrap()
+        .contains("【練習】"));
+    let (_, v) = send(
+        &app,
+        "POST",
+        "/deals/remove",
+        &c,
+        true,
+        json!({"deal_id": REAL_DEAL}),
+    )
+    .await;
+    assert_eq!(v["deals"].as_array().unwrap().len(), 1);
+    // 【練習】の無い取引・読めない取引は足せない
+    for id in [REAL_DEAL, "9999", "abc", ""] {
+        let (s, _) = send(&app, "POST", "/deals", &c, true, json!({ "deal_id": id })).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{id}");
+    }
+    let (_, v) = send(
+        &app,
+        "POST",
+        "/deals",
+        &c,
+        true,
+        json!({"deal_id": OTHER_DEAL}),
+    )
+    .await;
+    assert_eq!(v["deals"].as_array().unwrap().len(), 2);
+    let (_, v) = send(&app, "PUT", "/stop", &c, true, json!({"stopped": true})).await;
+    assert_eq!((&v["stopped"], &v["ready"]), (&json!(true), &json!(false)));
+    assert_eq!(v["stop_by"], BOSS);
+    send(&app, "PUT", "/stop", &c, true, json!({"stopped": false})).await;
+
+    // 「分からない」に、確かめた結果と番号を入れる
+    *k.answer.lock().unwrap() = Out::Unknown("時間切れ".into());
+    (k.gate(penv())
+        .run(DEAL, "会議@2027-01-05T14:00", meeting(BOSS, &[]), BOSS))
+    .await
+    .unwrap();
+    let (_, v) = send(&app, "GET", "", &c, false, Value::Null).await;
+    let l = &v["log"][0];
+    assert_eq!(
+        (&l["state"], &l["can_settle"]),
+        (&json!("unknown"), &json!(true))
+    );
+    let mut body = json!({"deal_id": DEAL, "drafter": l["drafter"], "draft_id": l["draft_id"], "done": true, "result": "作られていた", "made": "m-9"});
+    let (s, v) = send(&app, "POST", "/settle", &c, true, body.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let l = &v["log"][0];
+    assert_eq!((&l["state"], &l["made"]), (&json!("done"), &json!("m-9")));
+    assert_eq!(l["can_settle"], false);
+    let (s, _) = send(&app, "POST", "/settle", &c, true, body.clone()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "2 回は入れられない");
+    // ほかの下書きの記録は、この口から変えられない
+    body["drafter"] = json!("apo_handover");
+    let (s, _) = send(&app, "POST", "/settle", &c, true, body).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn スイッチが切なら_足せず_何も読まない() {
+    let k = kit().await;
+    let app = app(&k, || {
+        PracticeEnv::from_values(None, None, None, None, Some(BOSS))
+    });
+    let c = login(&app, BOSS).await;
+    let (_, v) = send(&app, "GET", "", &c, false, Value::Null).await;
+    assert_eq!((&v["on"], &v["ready"]), (&json!(false), &json!(false)));
+    assert_eq!(v["problems"].as_array().unwrap().len(), 4);
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/deals",
+        &c,
+        true,
+        json!({"deal_id": OTHER_DEAL}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    // ほかの処理: 一覧が壊れていても、切なら今までどおり通る
+    k.set("practice_deals", "こわれた値");
+    let off = PracticeEnv::default();
+    assert!(refuse_other_ways(&off, &k.audit, &[DEAL]).await.is_ok());
+    assert!(refuse_other_ways(&penv(), &k.audit, &[DEAL]).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 練習の取引は_ほかのボタンから送れない() {
+    let k = kit().await;
+    assert!(refuse_other_ways(&penv(), &k.audit, &[DEAL]).await.is_err());
+    assert!(refuse_other_ways(&penv(), &k.audit, &[OTHER_DEAL])
+        .await
+        .is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// 枠の中だけで進める
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 枠の中で進めても_hubspot_には書かず_値は重ねて見える() {
+    let k = kit().await;
+    let g = Gate::with_env(&state_of(&k), penv());
+    let act = |id: &str| Act::Frame {
+        applicant: None,
+        stage: Some(stage(id)),
+        values: BTreeMap::from([("bpo_16".to_string(), Some("架空のメモ".to_string()))]),
+    };
+    let r = g.run(DEAL, "op-1", act("1095457875"), BOSS).await.unwrap();
+    assert_eq!(r.action.state, FlowActionState::Done, "{r:?}");
+    assert_eq!(k.hs.lock().unwrap().writes, 0);
+    let s = store::load(&k.audit).await.unwrap();
+    let d = s.deals.iter().find(|d| d.id == DEAL).unwrap();
+    assert_eq!(d.stage_label, "架空のステージ");
+    let mut p = BTreeMap::from(
+        [
+            "dealstage",
+            "bpo_16",
+            "amount",
+            "hs_v2_date_entered_1095457875",
+        ]
+        .map(|k| (k.to_string(), Some("元".to_string()))),
+    );
+    d.overlay(&mut p);
+    assert_eq!(p["dealstage"].as_deref(), Some("1095457875"));
+    assert_eq!(p["bpo_16"].as_deref(), Some("架空のメモ"));
+    assert_eq!(p["amount"].as_deref(), Some("元"));
+    assert_ne!(p["hs_v2_date_entered_1095457875"].as_deref(), Some("元"));
+    assert!(!p.contains_key("pipeline"), "読んでいない項目は足さない");
+    // ほかの動作は、作るまで「できなかった」で終わる
+    let r = (g.run(DEAL, "x", mail(&[CUSTOMER], &[], &[]), BOSS))
+        .await
+        .unwrap();
+    assert_eq!(r.action.state, FlowActionState::Failed);
+}
+
+// ---------------------------------------------------------------------------
+// 門を通らずに外へ出す道が無いこと (ソースを調べる)
+// ---------------------------------------------------------------------------
+
+/// 試験を除いた Rust のソース (`#[cfg(test)]` の付いた `mod tests` から後ろは見ない)
+fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p: PathBuf = e.unwrap().path();
+        let name = p.file_name().unwrap().to_str().unwrap().to_string();
+        if p.is_dir() {
+            sources(&p, out);
+        } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
+            let text = std::fs::read_to_string(&p).unwrap();
+            let body = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
+            // 説明の行は見ない
+            let code: Vec<&str> = (body.lines())
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect();
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+            let rel = p.strip_prefix(&root).unwrap().to_str().unwrap();
+            out.push((rel.replace('\\', "/"), code.join("\n")));
+        }
+    }
+}
+
+/// 外へ送る・書く呼び出しの形
+const OUTWARD: &[&str] = &[
+    ".post(",
+    ".put(",
+    ".patch(",
+    ".delete(",
+    "patch_deal",
+    "patch_object",
+    "patch_call",
+    "create_object",
+    "create_deal",
+    "create_note",
+    "create_email",
+    "associate_email",
+    "chat_post",
+    "send_raw",
+    "create_meeting",
+];
+
+#[test]
+fn 門を通らずに外へ出す道が無い() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/flow");
+    let mut files = Vec::new();
+    sources(&root, &mut files);
+    for (name, _) in &mut files {
+        *name = name.trim_start_matches("flow/").to_string();
+    }
+    assert!(files.len() > 50, "{}", files.len());
+    let hits = |code: &str| -> usize {
+        let code = code.replace("routing::", "");
+        OUTWARD.iter().map(|w| code.matches(w).count()).sum()
+    };
+    let mut outward: Vec<(&str, usize)> = Vec::new();
+    for (name, code) in &files {
+        if let Some(practice) = name.strip_prefix("practice/") {
+            // 練習の枠で外へ出してよいのは out.rs だけ
+            if practice != "out.rs" {
+                assert_eq!(hits(code), 0, "{name}");
+                assert!(!code.contains("reqwest::"), "{name}");
+            }
+            // 通った印を作るのも、外へ出す所を呼ぶのも、門だけ
+            if practice != "gate.rs" {
+                assert!(!code.contains("Pass {"), "{name}");
+                assert!(!code.contains("out::"), "{name}");
+            }
+        } else {
+            // 枠の外からは、中身の関数を呼べない
+            assert!(!code.contains("practice::out"), "{name}");
+            if hits(code) > 0 {
+                outward.push((name, hits(code)));
+            }
+        }
+    }
+    outward.sort_unstable();
+    // ここに足すときは、練習の取引がそこを通らないこと (`refuse_other_ways` か門) を確かめる
+    assert_eq!(outward, KNOWN_OUTWARD, "外へ出す所が増えています");
+    let gate = &files
+        .iter()
+        .find(|(n, _)| n == "practice/gate.rs")
+        .unwrap()
+        .1;
+    assert_eq!(gate.matches("out::perform(").count(), 1);
+    assert_eq!(gate.matches("= Pass {").count(), 1);
+    assert_eq!(gate.matches("(me.hands)(pass)").count(), 1);
+    // 送るボタンは、実行の前に練習の取引を断る
+    let act = &files
+        .iter()
+        .find(|(n, _)| n == "drafts/routes.rs")
+        .unwrap()
+        .1;
+    let refuse = act.find("refuse_other_ways(").unwrap();
+    assert!(refuse < act.find("actions::once(").unwrap());
+}
+
+/// 練習の枠より前からある、外へ出す所と、その呼び出しの数
+const KNOWN_OUTWARD: &[(&str, usize)] = &[
+    // 社内の Slack へのまとめ (HubSpot のアポ日確定を読む。練習の取引は HubSpot ではそこに入らない)
+    ("drafts/premeeting_morning.rs", 2),
+    // CRM の書き込みの経路 (練習の取引は枠の記録に回る)
+    ("drafts/routes.rs", 1),
+    // 申込書を読む鍵の取得
+    ("order/cloudsign.rs", 1),
+    // 画面の口の登録 (`.put(`)
+    ("routes.rs", 1),
+    ("units.rs", 1),
+    // 鍵の取得と、会議の作成 (「やること」のボタンからだけ。押す前に練習の取引を断る)
+    ("zoom_meeting.rs", 2),
+];
+
+/// 顧客・社員・HubSpot へ出る呼び出しの形 (`src/flow` の外も見る)
+const OUTWARD_ANYWHERE: &[&str] = &[
+    "raw_once_with(",
+    ".patch_object(",
+    ".patch_deal_own(",
+    ".patch_call(",
+    ".patch_listing",
+    ".create_email(",
+    ".create_note(",
+    ".create_rikurozi_listing(",
+    ".associate_email(",
+    ".associate_listing_deal(",
+    ".send_gmail(",
+    "/messages/send",
+    "chat.postMessage",
+    "conversations.open",
+    "https://hooks.slack.com",
+    "calendar/v3",
+];
+
+#[test]
+fn flow_の外で外へ出す所が増えていない() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    sources(&root, &mut files);
+    let text = |name: &str| &files.iter().find(|(n, _)| n == name).unwrap().1;
+    let mut found: Vec<(&str, usize)> = (files.iter())
+        .filter(|(n, _)| !n.starts_with("flow/"))
+        .map(|(n, c)| {
+            let all = OUTWARD_ANYWHERE.iter().map(|w| c.matches(w).count());
+            (n.as_str(), all.sum())
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    found.sort_unstable();
+    let known: Vec<(&str, usize)> = KNOWN_ANYWHERE.iter().map(|(n, c, _)| (*n, *c)).collect();
+    // ここに足すときは、練習の取引がそこを通るかを確かめ、通るなら門か枠に回す
+    assert_eq!(found, known, "外へ出す所が増えています");
+    // CRM のメール: Gmail の許可を読む前と、送る直前に門を見る
+    let mail = text("crm/email/routes.rs");
+    let at = |w: &str| mail.find(w).unwrap();
+    assert!(at("practice_check().await") < at("service.refresh_token("));
+    assert!(mail.rfind("practice_check().await").unwrap() < at(".send_gmail("));
+    assert!(at("is_marked(") < at(".send_gmail("));
+    // メールの再送: HubSpot に記録する前に門を見る
+    let m = text("crm/email/mod.rs");
+    let again = &m[m.find("fn process_pending(").unwrap()..];
+    assert!(again.find("mail_record_waits(").unwrap() < again.find(" record(audit").unwrap());
+    // CRM の保存: 台帳に積む前に枠へ回し、送る前の確かめで名前の印を見る
+    let w = text("crm/write.rs");
+    let run = &w[w.find("async fn run_patch(").unwrap()..];
+    assert!(run.find("practice::crm::frame(").unwrap() < run.find("pending::insert_op(").unwrap());
+    let prepare = &w[w.find("pub async fn prepare_owned(").unwrap()..];
+    assert!(prepare.find("is_marked(").unwrap() < prepare.find("async fn send(").unwrap());
+}
+
+/// (ファイル, 呼び出しの数, 練習の取引が通るか)
+const KNOWN_ANYWHERE: &[(&str, usize, &str)] = &[
+    (
+        "crm/apo_judge/worker.rs",
+        1,
+        "アポの判定を取引に書く。練習の取引は HubSpot ではアポ日確定に入らないので通らない",
+    ),
+    (
+        "crm/applicant_calendar/google.rs",
+        1,
+        "応募の日付を社内のカレンダーへ。招待メールは送らない。練習の応募に日付を入れると載る",
+    ),
+    (
+        "crm/email/gmail.rs",
+        2,
+        "Gmail を送る部品。CRM からは routes.rs、もう 1 つは顧客画面の確認コード (取引は通らない)",
+    ),
+    (
+        "crm/email/mod.rs",
+        3,
+        "送ったメールの記録。process_pending が門を見る",
+    ),
+    (
+        "crm/email/replies.rs",
+        3,
+        "HR_HR から送ったメールへの返信を、その取引に記録する。練習の取引も通る (送信はしない)",
+    ),
+    ("crm/email/routes.rs", 1, "CRM のメール。送る直前に門を見る"),
+    (
+        "crm/talk_review/hs_store.rs",
+        3,
+        "通話の文字起こしとアポのランク。練習の取引に電話すれば通る (送信はしない)",
+    ),
+    (
+        "crm/talk_review/progress.rs",
+        1,
+        "社内の Slack。件数だけで、取引は通らない",
+    ),
+    (
+        "crm/talk_review/slack.rs",
+        1,
+        "社内の Slack。アポ日確定に入った取引だけなので、練習の取引は通らない",
+    ),
+    ("crm/talk_review/slack_bot.rs", 1, "同上"),
+    (
+        "crm/write.rs",
+        1,
+        "CRM の保存。練習の取引は枠へ回し、名前に印があれば断る",
+    ),
+    (
+        "deal_note/worker.rs",
+        1,
+        "録画からの商談メモ。練習の商談を録画すれば通る (社内の記録だけ)",
+    ),
+    (
+        "handlers/job_copy_live/competitor_record.rs",
+        1,
+        "求人票だけに書く",
+    ),
+    ("handlers/job_copy_live/drafts.rs", 1, "求人票だけに書く"),
+    (
+        "handlers/job_copy_live/indeed_title.rs",
+        1,
+        "求人票だけに書く",
+    ),
+    (
+        "handlers/job_copy_live/rikurozi_listing.rs",
+        3,
+        "求人票を作って取引に結ぶ。人が押したときだけ",
+    ),
+    (
+        "hubspot/client.rs",
+        9,
+        "HubSpot を呼ぶ部品。上と下の所だけが使う",
+    ),
+    (
+        "hubspot/consultant_webhook.rs",
+        1,
+        "担当コンサルを求人と応募へ写す。練習の取引も通る (送信はしない)",
+    ),
+];

@@ -690,7 +690,16 @@ pub(super) async fn get_workspace_deal(
             return Ok(cached_response(hit));
         }
         let read_epoch = ctx.workspace_cache.epoch();
-        let (body, deal) = build(&client, &ctx, owner.as_deref(), &id, selected, deal_only).await?;
+        let (body, deal) = build(
+            &client,
+            &ctx,
+            state.audit.as_ref(),
+            owner.as_deref(),
+            &id,
+            selected,
+            deal_only,
+        )
+        .await?;
         // 欠けの無い成功した応答だけを入れる (読んでいる間に捨てる操作があれば入れない)
         if body.partial.is_empty() {
             ctx.workspace_cache
@@ -794,6 +803,7 @@ async fn label_refs(
 async fn build(
     client: &HubSpotClient,
     ctx: &CrmCtx,
+    audit: Option<&crate::audit::AuditDb>,
     gate_owner: Option<&str>,
     id: &str,
     mut selected: SelectedProps,
@@ -863,7 +873,7 @@ async fn build(
         ctx.assoc_labels.get(client),
         ctx.queue.stage_labels(client)
     );
-    let ((deal, mut assocs), email_err) = match first {
+    let ((mut deal, mut assocs), email_err) = match first {
         Ok(v) => v,
         Err(e) => return Err(deal_error(&e, is_gated)),
     };
@@ -878,6 +888,14 @@ async fn build(
         if !deal_in_queue(&deal, owner, jst_today_ms(ctx.queue.now())) {
             return Err(forbidden_record());
         }
+    }
+    // 練習の取引は、枠の中で進めた分を重ねて見せる (スイッチが切なら何もしない)
+    let practice = &ctx.write.practice;
+    if (crate::flow::practice::crm::overlay(practice, audit, &mut deal).await).is_err() {
+        partials.push(WorkspacePartial {
+            part: "practice".into(),
+            error_kind: "practice_unreadable".into(),
+        });
     }
     let portal = hubspot_portal_id();
     let stage_labels = match labels {

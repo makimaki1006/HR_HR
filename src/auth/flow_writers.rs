@@ -20,7 +20,7 @@ impl std::fmt::Debug for FlowWriters {
 }
 
 /// `名前@ドメイン` の形か。カンマのほかの区切り・引用符・かっこ・空白・全角の文字が残ったものは誤りとする。
-fn is_address(s: &str) -> bool {
+pub(crate) fn is_address(s: &str) -> bool {
     let plain = |c: char| c.is_ascii_alphanumeric() || "._%+-".contains(c);
     s.split_once('@').is_some_and(|(name, domain)| {
         !name.is_empty()

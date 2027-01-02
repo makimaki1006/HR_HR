@@ -455,6 +455,14 @@ async fn act(
             "いまは見るだけの設定です。何も変わっていません",
         );
     }
+    // 練習の取引の会議・投稿は、練習の門のほかから出さない (取引への書き込みは、CRM の経路で枠の記録に回る)
+    if !draft.would_send.is_empty() {
+        let env = crate::flow::practice::config::PracticeEnv::from_env();
+        let deals = [task.object_id.as_str()];
+        if let Err(m) = crate::flow::practice::refuse_other_ways(&env, &audit, &deals).await {
+            return err(StatusCode::FORBIDDEN, "practice_only", m);
+        }
+    }
     let bad = |m: &str| err(StatusCode::BAD_REQUEST, "bad_request", m);
     let id = ActionId::new(&key, &req.drafter, &req.draft_id);
     let result = match (draft.would_write.is_empty(), draft.would_send.is_empty()) {

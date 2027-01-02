@@ -1276,7 +1276,7 @@ fn fetch_request(headers: &HeaderMap) -> bool {
         })
 }
 
-pub(super) fn csrf_ok(request: &axum::extract::Request) -> bool {
+pub(in crate::flow) fn csrf_ok(request: &axum::extract::Request) -> bool {
     fetch_request(request.headers()) && crate::check_csrf(request).is_ok()
 }
 
