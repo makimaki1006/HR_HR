@@ -181,9 +181,35 @@ pub(crate) fn saved_draft_not_in_body(facts: &str, body: &str) -> bool {
         })
 }
 
-/// 比べるための文: HTML のタグと文字の参照を外し、空白と改行を全部除く
+/// 保存してある求人の案の画像が、今の本文の画像と違うか (画像は比べていないことを知らせるため)。
+/// 案の画像が空の列は比べない
+pub(crate) fn saved_draft_images_differ(facts: &str, body: &str) -> bool {
+    let Some(d) = serde_json::from_str::<DraftSnapshot>(facts.trim())
+        .ok()
+        .filter(DraftSnapshot::valid)
+        .filter(|d| d.review_status != DraftStatus::Rejected)
+    else {
+        return false;
+    };
+    let now = listing_salary_check::parse_body(body);
+    crate::job_gen::hrhacker::HRHACKER_COLUMNS
+        .iter()
+        .filter(|c| c.starts_with("画像"))
+        .any(|c| {
+            let saved = d.row.get(*c).map_or("", |v| v.trim());
+            !saved.is_empty() && saved != now.get(*c).map_or("", |v| v.trim())
+        })
+}
+
+/// 比べるための文: HTML のタグ (名前の分かるものだけ) と文字の参照を外し、空白と改行を全部除く。
+/// 「<必須>」「<Web面接可>」のような、タグでない < > は文字として残す
 fn plain_text(v: &str) -> String {
-    static TAG: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"<[^>]*>").unwrap());
+    static TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)</?(?:br|p|div|span|ul|ol|li|b|strong|i|em|u|a|h[1-6]|table|thead|tbody|tfoot|tr|td|th|caption|colgroup|col|font)(?:\s[^<>]*)?/?>",
+        )
+        .unwrap()
+    });
     let v = TAG.replace_all(v, "");
     v.replace("&nbsp;", " ")
         .replace("&amp;", "&")

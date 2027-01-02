@@ -412,3 +412,61 @@ fn 保存した案が本文に入っているかを見分ける() {
     let rejected = saved(|s| s.review_status = DraftStatus::Rejected);
     assert!(!saved_draft_not_in_body(&rejected, &old_body));
 }
+
+#[test]
+fn タグでない山かっこの中身も比べる() {
+    let with = |text: &str| {
+        let facts = saved(|s| {
+            s.row.insert("応募資格".into(), text.into());
+        });
+        facts
+    };
+    let body_of = |facts: &str, text: &str| {
+        let mut row = serde_json::from_str::<DraftSnapshot>(facts).unwrap().row;
+        row.insert("応募資格".into(), text.into());
+        crate::job_gen::drafts::compose_body(&row)
+    };
+    let facts = with("<必須>普通自動車免許");
+    assert!(saved_draft_not_in_body(
+        &facts,
+        &body_of(&facts, "<歓迎>普通自動車免許")
+    ));
+    assert!(!saved_draft_not_in_body(
+        &facts,
+        &body_of(&facts, "<必須>普通自動車免許")
+    ));
+    let facts = with("<月給25万円以上>経験者");
+    assert!(saved_draft_not_in_body(
+        &facts,
+        &body_of(&facts, "<月給22万円以上>経験者")
+    ));
+    // 英字で始まってもタグでなければ残す
+    let facts = with("<Web面接可>");
+    assert!(saved_draft_not_in_body(
+        &facts,
+        &body_of(&facts, "<対面面接>")
+    ));
+    // 名前の分かるタグだけは外す
+    assert!(!saved_draft_not_in_body(
+        &facts,
+        &body_of(&facts, "<p><Web面接可></p><br/>")
+    ));
+}
+
+#[test]
+fn 画像だけを替えた案は入っているとみなし画像が違うことを知らせる() {
+    let facts = saved(|s| {
+        s.row
+            .insert("画像1".into(), "https://example.test/new.jpg".into());
+    });
+    let mut row = serde_json::from_str::<DraftSnapshot>(&facts).unwrap().row;
+    row.insert("画像1".into(), "https://example.test/old.jpg".into());
+    let body = crate::job_gen::drafts::compose_body(&row);
+    assert!(!saved_draft_not_in_body(&facts, &body));
+    assert!(saved_draft_images_differ(&facts, &body));
+    row.insert("画像1".into(), "https://example.test/new.jpg".into());
+    assert!(!saved_draft_images_differ(
+        &facts,
+        &crate::job_gen::drafts::compose_body(&row)
+    ));
+}

@@ -41,6 +41,8 @@ pub struct ListingRow {
     pub entered_at: String,
     /// 保存してある求人の案（掲載前の確認が見る原稿）が、まだ HubSpot の本文に入っていない
     pub draft_not_in_body: bool,
+    /// 保存してある求人の案の画像が、本文の画像と違う (画像は比べていないと知らせる)
+    pub draft_images_differ: bool,
 }
 
 /// 求人の自動作成の実行 1 回。
@@ -249,6 +251,10 @@ pub(crate) async fn read_listings_counted(
             status: prop(&r, "kyuujin_status"),
             entered_at: prop(&r, "hs_v2_date_entered_current_stage"),
             draft_not_in_body: super::prepublish_check::saved_draft_not_in_body(
+                &prop(&r, crate::job_gen::drafts::FACTS),
+                &prop(&r, HRH_BODY),
+            ),
+            draft_images_differ: super::prepublish_check::saved_draft_images_differ(
                 &prop(&r, crate::job_gen::drafts::FACTS),
                 &prop(&r, HRH_BODY),
             ),
@@ -551,6 +557,16 @@ fn second_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
     if not_in_body > 0 {
         warnings.push(format!(
             "{DRAFT_NOT_IN_BODY}（{not_in_body} 件）。転載案は今の本文から作るので、媒体と HubSpot の中身がずれます"
+        ));
+    }
+    let images = input
+        .listings
+        .iter()
+        .filter(|l| l.draft_images_differ)
+        .count();
+    if images > 0 {
+        warnings.push(format!(
+            "保存した求人の案の画像が、本文の画像と違う求人が {images} 件あります。画像は比べていません（媒体に入れるときに確かめてください）"
         ));
     }
     if transfer.drafts.is_empty() {

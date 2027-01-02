@@ -1022,3 +1022,25 @@ fn 別の求人が掲載中でも非公開で入れた記録は済みにしな�
     );
     assert!(!d.title.contains("すべて進んでいます"), "{}", d.title);
 }
+
+#[test]
+fn 画像だけが違う案は画像を比べていないと出す() {
+    let mut l = listing("1001", "公開前");
+    l.draft_images_differ = true;
+    let out = assemble(
+        &task(),
+        &inputs(
+            vec![l],
+            Some(vec![run("done")]),
+            Some(TransferRows::default()),
+        ),
+    );
+    assert!(
+        out[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("画像は比べていません")),
+        "{:?}",
+        out[0].warnings
+    );
+}
