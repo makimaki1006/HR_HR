@@ -110,7 +110,15 @@ fn d_subtotal() -> Vec<String> {
     ]
 }
 fn d_tax() -> Vec<String> {
-    vec!["消費税額".into(), "消費税".into(), "税額".into()]
+    // 実物は「税額（10%）」。括弧までを見出しとして読む (率の数字を金額と読み違えない)
+    vec![
+        "消費税額(10%)".into(),
+        "消費税(10%)".into(),
+        "税額(10%)".into(),
+        "消費税額".into(),
+        "消費税".into(),
+        "税額".into(),
+    ]
 }
 fn d_total() -> Vec<String> {
     // 税込と分かる見出しだけ。「総計(税抜)」や「総計」だけの手がかりは、税込か税抜か分からないので読まない
@@ -1460,6 +1468,10 @@ fn read_lines(
                 if !in_table {
                     continue;
                 }
+                if is_empty_row(line) {
+                    used.mark(no, 0, line.len());
+                    continue;
+                }
                 let row_no = form.lines.len() + 1;
                 match parse_row(line, row_no, cfg, all, read_unit_price, read_other) {
                     RowOutcome::Row {
@@ -1661,36 +1673,36 @@ pub fn read_form_text(text: &str, labels: &FormLabels) -> OrderForm {
             problem: Some(p), ..
         } => form.unreadable.push(p),
         _ => {
-            let found: Vec<&String> = lines
+            let found: Vec<(usize, &str)> = lines
                 .iter()
-                .filter(|l| {
-                    cfg.addressee_suffix.iter().any(|s| l.ends_with(s.as_str()))
-                        && !has_any_label(l, &all, &cfg.extra)
-                })
+                .enumerate()
+                .filter_map(|(no, l)| Some((no, addressee_part(l, &cfg.addressee_suffix)?)))
+                .filter(|(_, l)| !has_any_label(l, &all, &cfg.extra))
                 .collect();
             match found.first() {
                 // 控えなどに別の宛名があるときは、どちらか決められない
-                Some(l) if found.iter().any(|x| compact(x) != compact(l)) => {
+                Some((_, l)) if found.iter().any(|(_, x)| compact(x) != compact(l)) => {
                     form.unreadable.push(format!(
                         "{}: 「御中」の行が 2 つ以上あり、違います（{}）",
                         FormField::Addressee.label(),
                         found
                             .iter()
-                            .map(|x| x.as_str())
+                            .map(|(_, x)| *x)
                             .collect::<Vec<_>>()
                             .join(" / ")
                     ));
                 }
-                Some(&l) => {
+                Some(&(first, l)) => {
                     // 控えの同じ宛名も、比べて同じと確かめた
-                    for (no, x) in lines.iter().enumerate() {
-                        if found.contains(&x) {
-                            used.mark_value(no, x, 0, clean_text(x), FormField::Addressee);
-                        }
+                    for (no, x) in &found {
+                        let line = &lines[*no];
+                        used.mark_value(*no, line, 0, clean_text(x), FormField::Addressee);
+                        // 同じ行の発行日は、照らすのに使わない
+                        used.mark(*no, span_in(line, x).1, line.len());
                     }
                     form.addressee = Some(clean_text(l).to_string());
                     form.quotes
-                        .insert(FormField::Addressee.key().to_string(), l.clone());
+                        .insert(FormField::Addressee.key().to_string(), lines[first].clone());
                 }
                 None => form.unreadable.push(format!(
                     "{}: 見出しが見つかりません",
@@ -1740,6 +1752,30 @@ pub fn read_form_text(text: &str, labels: &FormLabels) -> OrderForm {
     note_conditions(&lines, &mut form);
     note_unread(&lines, &cfg, &used, &mut form);
     form
+}
+
+/// 「○○御中」の行の、御中まで。後ろにあってよいのは発行日だけ (実物は「○○御中 2026/08/10 発行」)
+fn addressee_part<'a>(line: &'a str, suffixes: &[String]) -> Option<&'a str> {
+    let end = (suffixes.iter())
+        .filter_map(|s| line.find(s.as_str()).map(|i| i + s.len()))
+        .min()?;
+    let rest = line[end..].trim();
+    let rest = rest.strip_suffix("発行").unwrap_or(rest).trim();
+    (rest.is_empty() || parse_date(rest).is_some()).then(|| &line[..end])
+}
+
+/// 表の使っていない行か (合計の 0 だけがある)
+fn is_empty_row(line: &str) -> bool {
+    ["0", "¥0", "0円"].contains(&compact(line).as_str())
+}
+
+/// 決まった文の中にある行か。長い文は PDF で折り返されるので、その一部の行も決まった文とみなす
+fn is_known_line(line: &str, known: &[String]) -> bool {
+    const LONG: usize = 30;
+    let c = compact(line);
+    known
+        .iter()
+        .any(|k| *k == c || (k.chars().count() >= LONG && c.chars().count() >= 4 && k.contains(&c)))
 }
 
 /// 読むのに使った文字の場所 (行の番号, 始まり, 終わり。バイト)。
@@ -1806,7 +1842,7 @@ fn decor_spans(line: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
 /// 読むのに使っていない文字がある行を、そのままの文字で残す
 fn note_unread(lines: &[String], cfg: &Labels, used: &Used, form: &mut OrderForm) {
     for (no, line) in lines.iter().enumerate() {
-        let known = cfg.known_lines.contains(&compact(line))
+        let known = is_known_line(line, &cfg.known_lines)
             || (!cfg.ignored_labels.is_empty()
                 && find_label_at_start(line, &cfg.ignored_labels).is_some());
         if !known && used.has_left(no, line) && !form.unread.contains(line) {

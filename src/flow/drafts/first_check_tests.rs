@@ -240,3 +240,39 @@ fn 申込書を読めないときは取引の値と理由だけを出す() {
     assert_eq!(d.warnings, ["理由"]);
     assert!(d.would_write.is_empty());
 }
+
+#[test]
+fn 商談の取引で入れた申込書の値は_同じ会社の1件だけのときに使う() {
+    use crate::flow::order::form_record::FlowOrderFormRead;
+    let row = |deal: &str, text: &str, at: &str| FlowRecordValue {
+        deal_id: deal.into(),
+        kind: records::ORDER_FORM.into(),
+        sub_id: String::new(),
+        value: serde_json::to_string(
+            &FlowOrderFormRead::of(read_form_text(text, &FormLabels::default())).values,
+        )
+        .unwrap(),
+        by: "a@example.com".into(),
+        at: at.into(),
+    };
+    let entered = "2026-12-20T09:00:00+09:00";
+    let ours = row("1", FORM, "2026-12-15T01:00:00Z");
+    let other = row(
+        "2",
+        &FORM.replace("架空御中", "別の会社御中"),
+        "2026-12-15T01:00:00Z",
+    );
+    let find = |v: &[FlowRecordValue], c: &str| picked_by_company(v, c, entered).is_some();
+    let list = [ours.clone(), other];
+    assert!(find(&list, "(株)架空"));
+    assert!(!find(&list, "株式会社どこにも無い"));
+    // 同じ会社が 2 件ならどちらか決めない。古い契約のものは使わない
+    assert!(!find(
+        &[ours.clone(), row("3", FORM, "2026-12-16T01:00:00Z")],
+        "株式会社架空"
+    ));
+    assert!(!find(
+        &[row("1", FORM, "2026-01-15T01:00:00Z")],
+        "株式会社架空"
+    ));
+}

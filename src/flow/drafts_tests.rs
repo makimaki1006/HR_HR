@@ -2269,3 +2269,48 @@ async fn 閉じないは入れた本人が取り消せ_番号の入れ間違い�
     let (s, r) = put(boss, "cancel_kept", String::new(), "契約し直した").await;
     assert_eq!(s, StatusCode::OK, "{r}");
 }
+
+/// 申込書の PDF を読む口。形の違うものは断り、確かめた値だけを記録に残す
+#[tokio::test(flavor = "multi_thread")]
+async fn 選んだ申込書のpdfは形の違うものを断り_確かめた値だけを残す() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    let mut j13 = task(DEAL);
+    j13.junction = "J13".into();
+    e.flow.set_tasks_for_test(vec![j13]);
+    let me = e.login(TESTER).await;
+    let pdf = format!("/api/flow/order-form/{DEAL}/read");
+    let body = || json!("not a pdf");
+    let (s, v) = e.send("POST", &pdf, Some(&me), true, body()).await;
+    assert_eq!(
+        (s, &v["message"]),
+        (
+            StatusCode::BAD_REQUEST,
+            &json!("PDF のファイルを選んでください")
+        )
+    );
+    let (s, _) = e.send("POST", &pdf, Some(&me), false, body()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    // 確かめた値だけを記録に残す。形の違う値は残さない
+    let uri = format!("/api/flow/records/{DEAL}/order_form");
+    let values = crate::flow::order::form_record::FlowOrderFormValues {
+        company: Some("株式会社架空".into()),
+        subtotal: Some(450_000),
+        ..Default::default()
+    };
+    let put = |v: String| {
+        let (e, uri, me) = (&e, &uri, me.clone());
+        async move {
+            let b = json!({"value": v, "base": ""});
+            e.send("PUT", uri, Some(&me), true, b).await.0
+        }
+    };
+    assert_eq!(put("{}".into()).await, StatusCode::BAD_REQUEST);
+    let empty =
+        serde_json::to_string(&crate::flow::order::form_record::FlowOrderFormValues::default());
+    assert_eq!(put(empty.unwrap()).await, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        put(serde_json::to_string(&values).unwrap()).await,
+        StatusCode::OK
+    );
+}

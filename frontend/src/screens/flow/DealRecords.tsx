@@ -10,6 +10,7 @@ import { OutLink } from "../job-copy/Pressable";
 import { safeHref } from "./draftParts";
 import { formatCount } from "./flowModel";
 import { dealRecordsUrl, parseDealId } from "./dealRecordsUrl";
+import { orderFormText } from "./drafts/OrderPdf";
 import CancelApproval from "./drafts/CancelApproval";
 import { BookingForm, cancelValueText, DecisionForm, ReasonForm, RefundedForm, RequestForm, type ReasonKind } from "./drafts/cancelForms";
 import "./drafts.css";
@@ -26,6 +27,7 @@ function errorText(error: ApiError, fallback: string): string {
 function valueText(kind: FlowRecordKind | undefined, value: string): string {
   if (value === "") return "（なし）";
   if (kind?.input === "payment") return value === "paid" ? "確かめた" : "まだ入っていない";
+  if (kind?.input === "order_form") return orderFormText(value);
   if (kind?.input === "date_time") return value.replace("T", " ");
   const cancel = cancelValueText(kind?.input ?? "", value);
   if (cancel !== null) return cancel;
@@ -114,8 +116,8 @@ function KindSection({
 }) {
   const records = data.records.filter((r) => r.kind === kind.kind);
   const history = data.history.filter((c) => c.kind === kind.kind);
-  // 入金の印は計上の取引だけ。無い案件には欄を出さない
-  if (kind.input === "payment" && records.length + history.length === 0) return null;
+  // 入金の印は計上の取引だけ、申込書の値は返ってきた後だけ。無い案件には欄を出さない
+  if ((kind.input === "payment" || kind.input === "order_form") && records.length + history.length === 0) return null;
   // キャンセルの相談の無い案件に、その先の欄を並べない
   if (
     kind.kind.startsWith("cancel_") &&
@@ -146,6 +148,8 @@ function KindSection({
             </p>
             {kind.input === "payment" ? (
               <p>印を入れる・取り消すのは、経理の「入金の確かめと未入金」の行からです。</p>
+            ) : kind.input === "order_form" ? (
+              <p>直す・取り消すのは、「申込書が返ってきた」か「計上の 1 次チェック」の行からです。</p>
             ) : kind.input === "approval" ? (
               <CancelApproval
                 task={{ key: "", object_id: data.deal_id } as FlowTask}

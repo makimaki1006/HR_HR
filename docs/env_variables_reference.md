@@ -739,7 +739,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 |------|----------|------|-------------|------|
 | `FLOW_MAEKAKU_SLACK_CHANNEL` | - | 前日確認のまとめの投稿先のチャンネル ID。設定 `maekaku.slack_channel` があればそちらを使う | 投稿先なし (画面に注意を出す) | `src/flow/drafts/premeeting.rs` |
 | `FLOW_MAEKAKU_SLACK_TOKEN` | `TALK_REVIEW_SLACK_BOT_TOKEN` | 前日確認のまとめを投稿する Bot のトークン | 既定。どちらも無ければ送らない | `src/flow/drafts/premeeting_morning.rs` |
-| `CLOUDSIGN_CLIENT_ID` | - | 返った申込書を CloudSign から読む鍵 (読むだけ) | 申込書を読まない。画面に「設定が無い」と出す | `src/flow/order/cloudsign.rs` |
+| `CLOUDSIGN_CLIENT_ID` | - | 返った申込書を CloudSign から読む鍵 (読むだけ) | CloudSign からは読まない。`/app/flow` の行で申込書の PDF を選べば、同じ照合ができる | `src/flow/order/cloudsign.rs` |
 | `CLOUDSIGN_ENV` | `production` | `production` か `sandbox`。ほかの値ではつながらない | 既定 | `src/flow/order/cloudsign.rs` |
 | `FLOW_PAYMENTS_SHEET_ID` | - | 入金の記録のシートの ID (読むだけ) | 「入金を確かめられない」と出す | `src/flow/order/source.rs` |
 | `FLOW_MAEKAKU_MODEL` | `CALL_REVIEW_MODEL`、無ければトークの振り返りの既定 | 前日確認の判定のモデル。接続先は `MINIMAX_BASE_URL` | 既定 | `src/flow/drafts/premeeting.rs` |
@@ -792,7 +792,7 @@ HubSpot・シート・CloudSign・GitHub を読むだけ。この段で新しく
 | 1-2 | (設定なし。管理画面の担当の対応表) | 1-1 が動いている | 役割とユニットの所属を人が確かめて保存する。「担当が決まっていない」の行が減る。ユニット長を確かめると 1on1 の行が出る | 画面で確かめを外す |
 | 1-3 | `CALL_RANK_ENABLED=1` | 接触の判定がたまっている | 次の朝、架電一覧の「つながりやすさ順」を選んで並ぶ | 共通。点順を選ぶと「使えない」と出る |
 | 1-4 | `FLOW_LIST_INTAKE_ASSIGN` | 担当の一覧を決める。JSON の形を手元で確かめる | `/app/list-intake` に見本のファイルを入れ、配る案に担当が入る | 共通。担当なしの件数だけになる |
-| 1-5 | `CLOUDSIGN_CLIENT_ID` | 鍵を用意する | 締結済みの数件で、読んだプラン・金額・開始日が書類と同じ。プランの書き方が違えば、設定「1 次チェックの照合」に対応を入れる | 共通。「読む鍵が無い」と出る |
+| 1-5 | `CLOUDSIGN_CLIENT_ID` | 申込書をいつも送っているメンバーの鍵を用意する (読めるのは、そのメンバーが関係者に入っている書類だけ) | 締結済みの数件で、読んだプラン・金額・開始日が書類と同じ。プランの書き方が違えば、設定「1 次チェックの照合」に対応を入れる | 共通。PDF を選ぶ形に戻る |
 | 1-6 | `FLOW_PAYMENTS_SHEET_ID` | 入金のシートを、`GOOGLE_SA_KEY_B64` のサービスアカウントに閲覧で共有する | 期日を過ぎた請求の数件が、シートと同じ | 共通。「確かめられない」と出る |
 | 1-7 | `FLOW_GITHUB_READ_TOKEN`・`FLOW_WATCH_*`・`FLOW_HEARTBEAT_TOKEN` | 読むだけのトークンを作る。止めてあるものを `FLOW_WATCH_EXPECTED_OFF` に書く。心拍は、送る側 (GAS) にも同じ鍵を入れる | `/app/flow` の見張りの表 (管理者だけ) に、止まっているものと止めてあるものが分かれて出る | 共通。「設定が無くて見張れていない」と出る |
 

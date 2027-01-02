@@ -7,6 +7,7 @@
 //! - `PUT /api/flow/records/{deal_id}/{kind}`: HR_HR 側の記録
 //! - `GET /api/flow/records/{deal_id}`: 案件の記録の全部と、直した跡・作った会議 (担当と管理者だけ。行が消えた後でも開ける)
 //! - `GET /api/flow/draft-settings`・`PUT /api/flow/draft-settings/{key}`: 部品の設定
+//! - `POST /api/flow/order-form/{deal_id}/read`: 人が選んだ申込書の PDF を読む ([`order_form_routes`])
 //! - `/api/flow/indeed/{deal_id}`: 人が集めた Indeed の一覧を入れる・付ける ([`indeed_routes`])
 //!
 //! ## 押したときの順番
@@ -50,6 +51,8 @@ pub(crate) type DealWriter = Arc<
 
 #[path = "routes_indeed.rs"]
 mod indeed_routes;
+#[path = "routes_order_form.rs"]
+mod order_form_routes;
 
 struct Ctx {
     access: CrmAccess,
@@ -87,6 +90,7 @@ pub(crate) fn router_with(
         .route("/api/flow/draft-settings", routing::get(get_settings))
         .route("/api/flow/draft-settings/{key}", routing::put(put_setting))
         .merge(indeed_routes::router())
+        .merge(order_form_routes::router())
         .layer(Extension(Arc::new(Ctx {
             access,
             flow,

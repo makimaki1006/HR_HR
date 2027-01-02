@@ -158,7 +158,7 @@ async fn cloudsignの鍵が無ければ読めないと出す() {
     assert_eq!(ids(&d), ["check", "todo"]);
     assert_eq!(d[0].title, "申込書を読めていません");
     assert!(
-        d[0].warnings[0].contains("鍵が無いので照らしていません。人が確かめてください"),
+        d[0].warnings[0].contains("鍵が無いので、まだ照らしていません。返ってきた申込書の PDF を"),
         "{:?}",
         d[0].warnings
     );
@@ -168,4 +168,59 @@ async fn cloudsignの鍵が無ければ読めないと出す() {
         .iter()
         .any(|w| w.contains("金額（amount）と比べています")));
     assert_eq!(d[0].fields[2].current.as_deref(), Some("240,000 円"));
+}
+
+#[tokio::test]
+async fn 鍵が無くても人が選んだpdfの値で照らす() {
+    use super::super::meeting_followup::meeting_note::test_support::{deal as fake_deal, spawn};
+    use crate::flow::order::form_record::FlowOrderFormRead;
+    use crate::flow::records::{FlowRecordValue, ORDER_FORM};
+    let (hs, _) = spawn(vec![fake_deal(
+        "900",
+        serde_json::json!({
+            "company_name": "株式会社架空", "contract_plan": "架空プラン", "sales_amount": "1476000",
+            "contract_start_date": "2026-08-10", "contract_period": "12",
+            "contract_expiration_date": "2027-08-09", "pipeline": "21724969",
+        }),
+    )])
+    .await;
+    let mut v = FlowOrderFormRead::of(read_form_text(FORM, &FormLabels::default())).values;
+    assert_eq!(v.left, 0, "読み残しが無い形");
+    let mut ctx = DraftCtx::for_test(Some(hs), None);
+    let record = |v: &crate::flow::order::form_record::FlowOrderFormValues| FlowRecordValue {
+        deal_id: "900".into(),
+        kind: ORDER_FORM.into(),
+        sub_id: String::new(),
+        value: serde_json::to_string(v).unwrap(),
+        by: "a@example.com".into(),
+        at: "2026-12-15T01:00:00Z".into(),
+    };
+    let mut task = crate::flow::drafts_tests::task("900");
+    task.junction = "J13".into();
+    // ほかの書類を確かめた印が無い間は、全部合っても「人が確かめる」
+    ctx.records = vec![record(&v)];
+    let d = DRAFTER.build(&task, &ctx).await.unwrap();
+    assert_eq!(d[0].title, "申込書と取引を、人が確かめてください");
+    assert!(d[0].sources[0]
+        .label
+        .starts_with("画面で選んだ申込書の PDF（a@example.com が 2026-12-15"));
+    // 読めていない所を見た印が無ければ、やはり一致にしない
+    v.others_checked = true;
+    v.left = 2;
+    ctx.records = vec![record(&v)];
+    let d = DRAFTER.build(&task, &ctx).await.unwrap();
+    assert!(
+        d[0].warnings.iter().any(|w| w.contains("2 か所")),
+        "{:?}",
+        d[0].warnings
+    );
+    // 人が直した金額が違えば、違うと出す
+    v.left_checked = true;
+    v.lines[0].unit_price = Some(75_000);
+    (v.subtotal, v.tax, v.total) = (Some(900_000), Some(90_000), Some(990_000));
+    v.edited = vec!["小計（税別）".into()];
+    ctx.records = vec![record(&v)];
+    let d = DRAFTER.build(&task, &ctx).await.unwrap();
+    assert_eq!(d[0].title, "申込書と取引に、違う所があります");
+    assert!(d[0].sources[0].label.contains("人が直した欄: 小計（税別）"));
 }

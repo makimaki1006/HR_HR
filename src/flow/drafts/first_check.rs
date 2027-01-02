@@ -5,6 +5,9 @@
 //! 計上のパイプラインは今の書き込みの経路 (`crm::queue_pipelines`) の対象でないので、押すボタンは出さない。
 //! 案と根拠と、HubSpot で取引を開く入口だけを見せ、移すのは人が HubSpot でする (2026-12-30 調整役)。
 //!
+//! CloudSign で読めないときは、人が画面で選んだ PDF の値 (`order::form_record`) で照らす。この取引に無ければ、
+//! 商談の取引で入れた、会社名が同じ 1 件を使う。
+//!
 //! 申込書を探して読む所と照合の表は、返ってきた時点の確かめ (J13、`order_returned`) と共用する。
 
 use std::sync::OnceLock;
@@ -15,8 +18,10 @@ use crate::flow::order::cloudsign::{link_keys, CloudSignClient, Document, ListQu
 use crate::flow::order::first_check::{
     first_check, split_company, DealValues, FirstCheckResult, Verdict,
 };
+use crate::flow::order::form_record::FlowOrderFormValues;
 use crate::flow::order::read_form::{read_form_pdf, FormLabels, OrderForm};
 use crate::flow::order::{settings as order_settings, source};
+use crate::flow::records::{self, FlowRecordValue};
 
 pub static DRAFTER: FirstCheck = FirstCheck;
 const NEXT_STAGE: &str = "計上待ち";
@@ -31,6 +36,7 @@ pub struct FirstCheck;
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Found {
     Form {
+        /// 何を読んだか (根拠に出す文)
         title: String,
         form: Box<OrderForm>,
         /// 会社名が同じで、読んでいない締結済みの書類の題名 (探せなかったときは理由)
@@ -221,9 +227,61 @@ pub(super) async fn read_document(
         ));
     }
     Found::Form {
-        title: doc.title,
+        title: format!("CloudSign の書類「{}」", doc.title.trim()),
         form: Box::new(form),
         other,
+    }
+}
+
+/// 人が画面で選んだ申込書の値 (CloudSign で読めないとき)
+pub(super) fn picked(r: &FlowRecordValue) -> Option<Found> {
+    let v = FlowOrderFormValues::parse(&r.value)?;
+    let day = crate::flow::detect::parse_hubspot_time(&r.at)
+        .map_or(String::new(), |t| t.format("%Y-%m-%d").to_string());
+    let edited = match v.edited.len() {
+        0 => String::new(),
+        _ => format!("。人が直した欄: {}", v.edited.join("・")),
+    };
+    Some(Found::Form {
+        title: format!(
+            "画面で選んだ申込書の PDF（{} が {day} に値を確かめた{edited}）",
+            r.by
+        ),
+        form: Box::new(v.to_form()),
+        other: if v.others_checked {
+            Ok(vec![])
+        } else {
+            Err(
+                "申込書の値を入れるときに「ほかの書類で中身が変わっていない」の印が付いていません"
+                    .into(),
+            )
+        },
+    })
+}
+
+/// 取引に付いた申込書の値
+pub(super) fn picked_of(own: &[FlowRecordValue]) -> Option<Found> {
+    own.iter()
+        .find(|r| r.kind == records::ORDER_FORM)
+        .and_then(picked)
+}
+
+/// 商談の取引で入れた申込書の値のうち、この計上の取引と同じ会社のもの。
+/// `entered` の [`LOOK_BACK_DAYS`] 日前から後に入れた 1 件だけのときに使う (2 件以上ならどれか決めない)
+fn picked_by_company(all: &[FlowRecordValue], company: &str, entered: &str) -> Option<Found> {
+    let time = crate::flow::detect::parse_hubspot_time;
+    let from = time(entered)? - chrono::Duration::days(LOOK_BACK_DAYS);
+    let want = split_company(company).core;
+    let hit: Vec<&FlowRecordValue> = (all.iter())
+        .filter(|r| time(&r.at).is_some_and(|t| t >= from))
+        .filter(|r| {
+            FlowOrderFormValues::parse(&r.value)
+                .is_some_and(|v| v.names().any(|n| split_company(n).core == want))
+        })
+        .collect();
+    match hit.as_slice() {
+        [one] if !want.is_empty() => picked(one),
+        _ => None,
     }
 }
 
@@ -456,7 +514,7 @@ pub(super) fn check_draft(title: &str, form: &OrderForm, r: &FirstCheckResult) -
             })
             .collect(),
         sources: std::iter::once(FlowDraftSource {
-            label: format!("CloudSign の書類「{}」", title.trim()),
+            label: title.into(),
             ..Default::default()
         })
         .chain(form.quotes.values().map(|q| FlowDraftSource {
@@ -553,13 +611,27 @@ impl Drafter for FirstCheck {
             let deal = source::deal_values(&rec.properties);
             let found = match (cloudsign(), deal.company.as_deref()) {
                 (None, _) => Found::None(
-                    "CloudSign を読む鍵がまだ入っていないため、返った申込書を読めません".into(),
+                    "CloudSign を読む鍵がまだ入っていません。返ってきた申込書の PDF を、下の欄で選んでください".into(),
                 ),
                 (_, None) => Found::None("取引の会社名が空なので、どの申込書か探せません".into()),
                 (Some(c), Some(company)) => {
                     let labels: FormLabels = order_settings::read(ctx, &order_settings::FORM);
                     find_form(c, company, &task.started_at, LOOK_BACK_DAYS, &labels).await
                 }
+            };
+            let found = match (found, &ctx.audit, deal.company.as_deref()) {
+                (Found::None(why), Some(audit), company) => {
+                    let own = picked_of(&ctx.records);
+                    let same = match company {
+                        Some(c) if own.is_none() => {
+                            let all = records::of_kind(audit, records::ORDER_FORM).await;
+                            picked_by_company(&all.unwrap_or_default(), c, &task.started_at)
+                        }
+                        _ => None,
+                    };
+                    own.or(same).unwrap_or(Found::None(why))
+                }
+                (found, _, _) => found,
             };
             let (title, form, other) = match found {
                 Found::Form { title, form, other } => (title, form, other),

@@ -10,6 +10,7 @@
 //! - 売上額 (`sales_amount`) が空の取引は、金額 (`amount`) と比べる (本物ではほとんど入っている。念のため)
 //! - 全部合っても、同じ会社に中身が同じ取引がほかにある・読んでいない締結済みの書類があるときは、
 //!   一致にせず人が確かめる (商談と納品管理のパイプラインの中を探す)
+//! - 鍵が無い・CloudSign で読めないときは、人が画面で選んだ PDF の値 (`order::form_record`) で照らす
 //! - 鍵が無い間も、人が「申込書が返った日」を入れれば行が出る (`flow::hand`)。そのときは照らしていないと書く
 //! - 成約の後 (取引が商談のパイプラインに無い) に開いたら、計上の取引も直すよう書く
 //!
@@ -18,7 +19,7 @@
 
 use super::first_check::{
     apply_others, apply_twins, check_draft, cloudsign, deal_only, find_by_id, find_form,
-    notice_text, read_document, whole_yen, Found, ORDER_PIPELINES,
+    notice_text, picked_of, read_document, whole_yen, Found, ORDER_PIPELINES,
 };
 use super::settings::SettingSpec;
 use super::*;
@@ -75,7 +76,7 @@ fn todo(verdict: Verdict, won: bool) -> FlowDraft {
         ],
         (Verdict::NeedsReview, _) => &[
             "申込書と取引を、全部は照らせていません（上の表の「書類に無い」「取引に無い」と、注意の読み残し）。",
-            "1. CloudSign で書類を開き、上の表と見比べます",
+            "1. 締結した申込書を開き、上の表と見比べます",
             "2. 違う所があれば、商談の担当に確かめてから直します（HR_HR からは直しません）",
         ],
     };
@@ -178,7 +179,7 @@ impl Drafter for OrderReturned {
             let labels: FormLabels = order_settings::read(ctx, &order_settings::FORM);
             let found = match (cloudsign(), doc_id(&task.key), deal.company.as_deref()) {
                 (None, _, _) => Found::None(
-                    "CloudSign を読む鍵が無いので照らしていません。人が確かめてください".into(),
+                    "CloudSign を読む鍵が無いので、まだ照らしていません。返ってきた申込書の PDF を、下の欄で選んでください".into(),
                 ),
                 (Some(c), Some(id), company) => {
                     find_by_id(c, id, company, &task.started_at, LOOK_BACK_DAYS, &labels).await
@@ -189,6 +190,10 @@ impl Drafter for OrderReturned {
                 (Some(c), None, Some(company)) => {
                     find_form(c, company, &task.started_at, LOOK_BACK_DAYS, &labels).await
                 }
+            };
+            let found = match found {
+                Found::None(why) => picked_of(&ctx.records).unwrap_or(Found::None(why)),
+                found => found,
             };
             let (title, form, other) = match found {
                 Found::Form { title, form, other } => (title, form, other),
@@ -224,7 +229,7 @@ fn todo_unread() -> FlowDraft {
         body_text: Some(
             [
                 "申込書を読めていないため、合っているかは分かりません。",
-                "1. CloudSign で締結した申込書を開き、上の取引の値と見比べます",
+                "1. CloudSign から締結した申込書の PDF をダウンロードし、下の「申込書の PDF を選ぶ」で選びます。取引と照らせます（できなければ、開いて上の値と見比べます）",
                 "2. 違う所があれば、商談の担当に確かめてから直します（HR_HR からは直しません）",
                 "3. 確かめたら、この行を「済み」にします。商談の担当に「成約へ移す」の行が出ます",
             ]
