@@ -151,7 +151,7 @@ pub async fn remove(audit: &AuditDb, deal_id: &str, by: &str) -> Result<bool, St
 }
 
 /// 枠の中だけで、取引か、取引に結び付いた応募のステージと値を進める
-pub(super) async fn advance(
+pub(in crate::flow) async fn advance(
     audit: &AuditDb,
     deal_id: &str,
     applicant: Option<&str>,
@@ -304,13 +304,23 @@ pub struct LogRow {
 
 /// 新しい順の記録。今の結果は `flow_actions` から読む (途中で止まった・後から決まった分も正しく出す)
 pub async fn log(audit: &AuditDb, now: DateTime<Utc>) -> Result<Vec<LogRow>, String> {
-    let rows = blocking(audit, |t| {
+    log_of(audit, "", now).await
+}
+
+/// 取引 1 件の記録 (`deal_id` が空なら全部)
+pub async fn log_of(
+    audit: &AuditDb,
+    deal_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<LogRow>, String> {
+    let deal = deal_id.to_string();
+    let rows = blocking(audit, move |t| {
         t.query(
             &format!(
                 "SELECT deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made \
-                 FROM flow_practice_log ORDER BY started_at DESC, rowid DESC LIMIT {MAX_LOG}"
+                 FROM flow_practice_log WHERE ?1 = '' OR deal_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT {MAX_LOG}"
             ),
-            &[],
+            &[&deal],
         )
     })
     .await?;

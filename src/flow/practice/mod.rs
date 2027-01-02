@@ -15,6 +15,8 @@
 //! - [`gate`]: 門と、通った印 [`gate::Pass`] (門だけが作れる)
 //! - [`exclude`]: 練習の取引を、アポ数・成績・KPI・朝の知らせの数から外す
 //! - [`crm`]: CRM の画面・下書きの書き込みを、HubSpot へ送らず枠の記録に回す所
+//! - [`handover`]: アポの引き渡し (担当替え → Zoom の会議) を続けて動かす所
+//! - [`cycle`]: 枠の中のステージと値から作る、練習の取引だけの「やること」(読むだけ)
 //! - [`out`]: 外へ出す所。`Pass` が無いと呼べない。**外へ出す処理はこのファイルにだけ足す** (試験で見張る)
 //! - [`routes`]: オーナーだけの画面の API
 //!
@@ -24,12 +26,16 @@
 
 pub mod config;
 pub mod crm;
+pub mod cycle;
 pub mod exclude;
 pub mod gate;
+pub mod handover;
 mod out;
 pub mod routes;
 pub mod store;
 
+#[cfg(test)]
+mod handover_tests;
 #[cfg(test)]
 mod tests;
 

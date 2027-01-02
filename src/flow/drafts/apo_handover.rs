@@ -329,6 +329,11 @@ pub(crate) async fn read_owner_label(
 /// 人の名前と同じく公開リポジトリに書かないので、環境変数で渡す
 const FS_EXCLUDE_ENV: &str = "FLOW_FS_EXCLUDE";
 
+/// 候補から外すアカウントか
+pub(crate) fn fs_excluded(o: &OwnerRow) -> bool {
+    is_excluded(&std::env::var(FS_EXCLUDE_ENV).unwrap_or_default(), o)
+}
+
 fn is_excluded(list: &str, o: &OwnerRow) -> bool {
     list.split(',').map(str::trim).any(|x| {
         !x.is_empty()
@@ -369,7 +374,7 @@ pub(crate) fn reason_text(basis: FsBasis, counts: DayCounts) -> String {
 }
 
 /// その日の商談の件数 (担当者ごと)。戻り値の bool は上限で切れたか
-async fn meetings_on(
+pub(crate) async fn meetings_on(
     hs: &HubSpotClient,
     day: NaiveDate,
     ids: &[String],
@@ -561,6 +566,26 @@ pub(crate) fn candidates_text(plan: &FsPlan) -> String {
 // ---------------------------------------------------------------------------
 // 2-2 の下書き
 // ---------------------------------------------------------------------------
+
+/// 取引に入っている商談の日・時刻 (0 時からの分)・開始
+pub(crate) fn meeting_time(
+    prop: impl Fn(&str) -> Option<String>,
+) -> (
+    Option<NaiveDate>,
+    Option<i64>,
+    Option<DateTime<FixedOffset>>,
+) {
+    let day = prop("scheduled_business_meeting_date")
+        .or_else(|| prop("bpo_23"))
+        .and_then(|s| parse_hubspot_time(&s))
+        .map(|t| t.date_naive());
+    let minutes = prop("jikan").and_then(|s| crate::deal_note::link::parse_jikan(&s));
+    let start = day.zip(minutes).and_then(|(d, m)| {
+        let at = d.and_time(NaiveTime::from_hms_opt(0, 0, 0).expect("0 時")) + Duration::minutes(m);
+        jst().from_local_datetime(&at).single()
+    });
+    (day, minutes, start)
+}
 
 /// 取引の日時の文
 fn when_text(day: Option<NaiveDate>, minutes: Option<i64>) -> String {
@@ -779,20 +804,7 @@ impl Drafter for ApoHandover {
             let deal_name = prop("dealname").unwrap_or_else(|| task.title.clone());
             let owner_id = prop("hubspot_owner_id");
             let apo_id = prop("bpo_26");
-            let day = prop("scheduled_business_meeting_date")
-                .or_else(|| prop("bpo_23"))
-                .and_then(|s| parse_hubspot_time(&s))
-                .map(|t| t.date_naive());
-            let minutes = prop("jikan").and_then(|s| crate::deal_note::link::parse_jikan(&s));
-            let start: Option<DateTime<FixedOffset>> = match (day, minutes) {
-                (Some(d), Some(m)) => jst()
-                    .from_local_datetime(
-                        &(d.and_time(NaiveTime::from_hms_opt(0, 0, 0).expect("0 時"))
-                            + Duration::minutes(m)),
-                    )
-                    .single(),
-                _ => None,
-            };
+            let (day, minutes, start) = meeting_time(prop);
 
             let team = ctx
                 .setting(&FS_TEAM)

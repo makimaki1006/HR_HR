@@ -202,6 +202,7 @@ fn meeting(host: &str, guests: &[&str]) -> Act {
         guests: guests.iter().map(|s| s.to_string()).collect(),
         topic: "架空の商談".into(),
         starts_at: "2027-01-05T14:00".into(),
+        minutes: 60,
     }
 }
 
@@ -650,7 +651,7 @@ fn app(k: &Kit, env: fn() -> PracticeEnv) -> Router {
         .with_test_role(ADMIN, CrmRole::Admin)
         .with_test_role(STRANGER, CrmRole::Consultant);
     Router::new()
-        .merge(super::routes::router_with(access, env))
+        .merge(super::routes::router_with(access, env, Arc::default()))
         .route("/__test/session", routing::post(inject))
         .with_state(state_of(k))
         .layer(SessionManagerLayer::new(MemoryStore::default()))
@@ -692,7 +693,9 @@ async fn login(app: &Router, email: &str) -> String {
     c.split(';').next().unwrap().to_string()
 }
 
-const WRITES: [(&str, &str); 4] = [
+const WRITES: [(&str, &str); 6] = [
+    ("POST", "/handover"),
+    ("POST", "/tasks/done"),
     ("POST", "/deals"),
     ("POST", "/deals/remove"),
     ("PUT", "/stop"),
@@ -782,10 +785,17 @@ async fn 足す_外す_止める_結果を入れる() {
         (&json!("unknown"), &json!(true))
     );
     let mut body = json!({"deal_id": DEAL, "drafter": l["drafter"], "draft_id": l["draft_id"], "done": true, "result": "作られていた", "made": "m-9"});
+    // 会議は、次の段で使う参加の URL が要る
+    let (s, _) = send(&app, "POST", "/settle", &c, true, body.clone()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    body["made"] = json!("https://zoom.example/j/9");
     let (s, v) = send(&app, "POST", "/settle", &c, true, body.clone()).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let l = &v["log"][0];
-    assert_eq!((&l["state"], &l["made"]), (&json!("done"), &json!("m-9")));
+    assert_eq!(
+        (&l["state"], &l["made"]),
+        (&json!("done"), &json!("https://zoom.example/j/9"))
+    );
     assert_eq!(l["can_settle"], false);
     let (s, _) = send(&app, "POST", "/settle", &c, true, body.clone()).await;
     assert_eq!(s, StatusCode::CONFLICT, "2 回は入れられない");

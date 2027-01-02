@@ -3,13 +3,16 @@
 //! - `GET /api/flow/practice`: 今の状態・練習の取引・実行の記録
 //! - `POST /api/flow/practice/deals`・`POST /api/flow/practice/deals/remove`: 練習の取引を足す・外す
 //! - `PUT /api/flow/practice/stop`: 止める・再開する
+//! - `GET /api/flow/practice/tasks?fresh=1`: 練習の取引だけの「やること」([`super::cycle`])
+//! - `POST /api/flow/practice/tasks/done`: その行を「済み」にする・戻す (HR_HR の印だけ。HubSpot には書かない)
 //! - `POST /api/flow/practice/settle`: 「分からない」の結果を、相手の画面で確かめて入れる
+//! - `GET`・`POST /api/flow/practice/handover`: アポの引き渡しの今と、FS を選ぶ・続きを動かす
 //!
-//! どの口も、変えた後の全体を返す。
+//! 書く口は、変えた後の全体 (「やること」の口は一覧) を返す。
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{routing, Extension, Json, Router};
@@ -20,14 +23,17 @@ use tower_sessions::Session;
 use ts_rs::TS;
 
 use super::config::PracticeEnv;
-use super::gate::{action_id, Act, Gate};
-use super::store;
-use super::MARK;
+use super::cycle::PracticeFlow;
+use super::gate::{action_id, Act, Gate, Stopped};
+use super::{handover, store, MARK};
 use crate::audit::AuditDb;
 use crate::crm::rbac::{self, CrmAccess};
 use crate::flow::actions::{self, FlowActionState};
+use crate::flow::detect::jst;
 use crate::flow::records::Who;
 use crate::flow::roles::csrf_ok;
+use crate::flow::worker::{save_mark, undo_mark, Undo};
+use crate::flow::{FlowTask, FlowTasksResponse};
 use crate::AppState;
 
 type EnvOf = fn() -> PracticeEnv;
@@ -35,20 +41,29 @@ type EnvOf = fn() -> PracticeEnv;
 struct Ctx {
     access: CrmAccess,
     env: EnvOf,
+    tasks: Arc<PracticeFlow>,
 }
 
 pub fn router(access: CrmAccess) -> Router<Arc<AppState>> {
-    router_with(access, PracticeEnv::from_env)
+    router_with(access, PracticeEnv::from_env, PracticeFlow::global())
 }
 
-pub(crate) fn router_with(access: CrmAccess, env: EnvOf) -> Router<Arc<AppState>> {
+pub(crate) fn router_with(
+    access: CrmAccess,
+    env: EnvOf,
+    tasks: Arc<PracticeFlow>,
+) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/flow/practice", routing::get(get))
         .route("/api/flow/practice/deals", routing::post(add))
         .route("/api/flow/practice/deals/remove", routing::post(remove))
         .route("/api/flow/practice/stop", routing::put(stop))
         .route("/api/flow/practice/settle", routing::post(settle))
-        .layer(Extension(Arc::new(Ctx { access, env })))
+        .route("/api/flow/practice/handover", routing::get(handover_get))
+        .route("/api/flow/practice/handover", routing::post(handover_run))
+        .route("/api/flow/practice/tasks", routing::get(get_tasks))
+        .route("/api/flow/practice/tasks/done", routing::post(mark_task))
+        .layer(Extension(Arc::new(Ctx { access, env, tasks })))
 }
 
 /// 練習の画面の全部
@@ -104,8 +119,58 @@ pub struct FlowPracticeLog {
     pub can_settle: bool,
 }
 
+/// アポの引き渡し (担当替え → Zoom の会議) の今
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct FlowPracticeHandover {
+    pub deal_id: String,
+    /// 商談の日時 (取引に無ければ空)
+    pub when: String,
+    /// いまの担当の名前
+    pub fs: String,
+    /// FS を選ぶのを待っている
+    pub needs_pick: bool,
+    /// 選べる FS (BPO のアポだけ。自分で取ったアポは空)
+    pub candidates: Vec<FlowPracticeFs>,
+    pub steps: Vec<FlowPracticeStep>,
+    /// 前の会議が残っている、など
+    pub notes: Vec<String>,
+    /// 止まっている理由・次にすること
+    pub message: String,
+    /// 「続ける」を押すと動くものがある
+    pub can_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct FlowPracticeFs {
+    pub id: String,
+    pub name: String,
+    /// その日の商談の件数 (読めなければ null)
+    pub meetings: Option<u32>,
+    /// 練習で替えてよい担当か
+    pub allowed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct FlowPracticeStep {
+    pub label: String,
+    /// まだ動かしていなければ null
+    pub state: Option<FlowActionState>,
+    pub text: String,
+    pub url: String,
+}
+
+/// 練習の取引だけの「やること」
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct FlowPracticeTasks {
+    pub list: FlowTasksResponse,
+    /// 「済み」にした行 (戻せる)
+    pub done: Vec<FlowTask>,
+}
+
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
+    FlowPracticeHandover::export_all(cfg).expect("FlowPracticeHandover");
     FlowPractice::export_all(cfg).expect("FlowPractice");
+    FlowPracticeTasks::export_all(cfg).expect("FlowPracticeTasks");
 }
 
 fn err(status: StatusCode, code: &str, message: &str) -> Response {
@@ -374,6 +439,14 @@ async fn settle(
             "練習の動作ではありません",
         );
     }
+    // 会議の URL は、次の段 (案内) で使う
+    if b.done && b.drafter == "practice_meeting" && !b.made.trim().starts_with("https://") {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "url_needed",
+            "会議ができていたときは、「できた物の番号」に参加の URL（https:// から）を入れてください。何も変わっていません",
+        );
+    }
     let id = action_id(&b.deal_id, &b.drafter, &b.draft_id);
     let who = Who::of(&session, &email).await;
     match actions::settle(&audit, &id, b.done, &b.result, &who, Utc::now()).await {
@@ -397,4 +470,208 @@ async fn settle(
             "結果を残せませんでした。開き直して確かめてください",
         ),
     }
+}
+
+// ---------------------------------------------------------------------------
+// アポの引き渡し
+// ---------------------------------------------------------------------------
+
+/// 今の状態。`stopped` は、いま動かそうとして止まった理由
+async fn handover_view(gate: &Gate, deal_id: &str, stopped: Option<Stopped>) -> Response {
+    let p = match handover::view(gate, deal_id).await {
+        Ok(p) => p,
+        Err(Stopped(m)) => return err(StatusCode::UNPROCESSABLE_ENTITY, "stopped", &m),
+    };
+    let candidates = if p.bpo {
+        handover::candidates(gate, &p).await
+    } else {
+        vec![]
+    };
+    let v = FlowPracticeHandover {
+        deal_id: deal_id.into(),
+        can_run: p.can_run(),
+        when: p.when,
+        fs: p.fs,
+        needs_pick: p.needs_pick,
+        candidates: (candidates.into_iter())
+            .map(|c| FlowPracticeFs {
+                id: c.id,
+                name: c.name,
+                meetings: c.meetings,
+                allowed: c.allowed,
+            })
+            .collect(),
+        steps: (p.steps.into_iter())
+            .map(|s| FlowPracticeStep {
+                label: s.label.into(),
+                state: s.state,
+                text: s.text,
+                url: s.url,
+            })
+            .collect(),
+        notes: p.notes,
+        message: stopped.map_or(p.message, |s| s.0),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
+}
+
+#[derive(Deserialize)]
+struct HandoverQuery {
+    deal: String,
+}
+
+async fn handover_get(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Query(q): Query<HandoverQuery>,
+) -> Response {
+    if let Err(r) = boss(&session, &state, &ctx).await {
+        return r;
+    }
+    handover_view(&Gate::with_env(&state, (ctx.env)()), &q.deal, None).await
+}
+
+#[derive(Deserialize)]
+struct HandoverBody {
+    deal_id: String,
+    /// 選んだ FS (担当者の番号)。無ければ続きを動かす
+    #[serde(default)]
+    owner_id: Option<String>,
+}
+
+async fn handover_run(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    request: axum::extract::Request,
+) -> Response {
+    let (email, _, b) = match write::<HandoverBody>(&session, &state, &ctx, request).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let gate = Gate::with_env(&state, (ctx.env)());
+    let (g, deal) = (gate.clone(), b.deal_id.clone());
+    // 画面を閉じても、始めた分は最後まで動かす
+    let run =
+        tokio::spawn(
+            async move { handover::advance(&g, &deal, b.owner_id.as_deref(), &email).await },
+        );
+    let stopped = match run.await {
+        Ok(r) => r.err(),
+        Err(_) => Some("途中で止まりました。開き直して確かめてください".into()),
+    };
+    handover_view(&gate, &b.deal_id, stopped).await
+}
+
+/// 今の枠に合わせた一覧
+async fn task_list(
+    state: &Arc<AppState>,
+    ctx: &Ctx,
+    audit: &AuditDb,
+    force: bool,
+) -> Result<FlowPracticeTasks, Response> {
+    if !(ctx.env)().on {
+        return Ok(FlowPracticeTasks::default());
+    }
+    let client = (state.crm_hubspot()).ok_or_else(|| {
+        err(
+            UNAVAILABLE,
+            "hubspot_unavailable",
+            "いまは HubSpot を読めません",
+        )
+    })?;
+    let s = store::load(audit).await.map_err(|_| {
+        err(
+            UNAVAILABLE,
+            "practice_unreadable",
+            "練習の一覧を読めないため、やることを作れません",
+        )
+    })?;
+    let domains = &state.config.allowed_domains;
+    (ctx.tasks.refresh(&client, audit, &s.deals, domains, force)).await;
+    let flow = ctx.tasks.flow();
+    Ok(FlowPracticeTasks {
+        list: flow.response(Utc::now().with_timezone(&jst()), |_| true),
+        done: (flow.snapshot().tasks.into_iter())
+            .filter(|t| flow.is_hidden(t))
+            .collect(),
+    })
+}
+
+fn tasks_reply(r: Result<FlowPracticeTasks, Response>) -> Response {
+    match r {
+        Ok(v) => ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response(),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct TasksQuery {
+    #[serde(default)]
+    fresh: String,
+}
+
+async fn get_tasks(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Query(q): Query<TasksQuery>,
+) -> Response {
+    match boss(&session, &state, &ctx).await {
+        Ok((_, audit)) => tasks_reply(task_list(&state, &ctx, &audit, q.fresh == "1").await),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct MarkBody {
+    key: String,
+    done: bool,
+}
+
+async fn mark_task(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    request: axum::extract::Request,
+) -> Response {
+    let (email, audit, b) = match write::<MarkBody>(&session, &state, &ctx, request).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    // 練習の一覧に今ある行だけ (ほかの行の印を、この口から変えない)
+    let flow = ctx.tasks.flow().clone();
+    let snap = flow.snapshot();
+    let task = (snap.tasks.iter()).find(|t| t.key == b.key && flow.is_hidden(t) != b.done);
+    if !(ctx.env)().on || !task.is_some_and(|t| t.can_mark_done) {
+        return err(
+            StatusCode::CONFLICT,
+            "not_found",
+            "その行は今の一覧にありません。読み直してください。何も変わっていません",
+        );
+    }
+    let (db, key, done) = (audit.clone(), b.key.clone(), b.done);
+    let again = flow.is_done(&key);
+    let saved = tokio::task::spawn_blocking(move || {
+        if done {
+            save_mark(&db, &key, &email, again).is_ok()
+        } else {
+            matches!(undo_mark(&db, &key, &email, true), Ok(Undo::Undone))
+        }
+    })
+    .await;
+    if !matches!(saved, Ok(true)) {
+        return err(
+            UNAVAILABLE,
+            "save_failed",
+            "残せたか確かめられません。読み直して確かめてください",
+        );
+    }
+    if done {
+        flow.mark_done_local(&b.key);
+    } else {
+        flow.unmark_done_local(&b.key);
+    }
+    tasks_reply(task_list(&state, &ctx, &audit, true).await)
 }
