@@ -14,6 +14,7 @@
 //! - [`config`]: 環境変数。既定は全部切
 //! - [`store`]: 練習の一覧・止めるボタン・実行の記録 (監査 Turso)
 //! - [`gate`]: 門と、通った印 [`gate::Pass`] (門だけが作れる)
+//! - [`exclude`]: 練習の取引を、アポ数・成績・KPI・朝の知らせの数から外す
 //! - [`crm`]: CRM の画面・下書きの書き込みを、HubSpot へ送らず枠の記録に回す所
 //! - [`out`]: 外へ出す所。`Pass` が無いと呼べない。**外へ出す処理はこのファイルにだけ足す** (試験で見張る)
 //! - [`recording`]: 過去の録画を借りる (置き換え・人の OK・外へ出す直前の止め) と、商談メモ・議事の作成
@@ -26,6 +27,7 @@
 
 pub mod config;
 pub mod crm;
+pub mod exclude;
 pub mod gate;
 mod out;
 pub mod recording;

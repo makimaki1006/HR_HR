@@ -62,11 +62,12 @@ impl<'a> Hs<'a> {
 
     /// `limit=1` で `total` だけ読む (Python `_count_one`)
     pub async fn count(&mut self, filters: Value) -> Result<i64, HubSpotError> {
-        let j = self
-            .search(&json!({"filterGroups": [{"filters": filters}], "limit": 1}))
-            .await?;
+        let body = json!({"filterGroups": [{"filters": filters}], "limit": 1});
+        let j = self.search(&body).await?;
+        let out = crate::flow::practice::exclude::in_total(self.client, &body).await;
         j.get("total")
             .and_then(Value::as_i64)
+            .map(|n| (n - out as i64).max(0))
             .ok_or_else(|| HubSpotError::Decode("count without total".into()))
     }
 
@@ -169,7 +170,7 @@ impl<'a> Hs<'a> {
                         continue;
                     };
                     last_id = id.parse().ok().or(last_id);
-                    if !seen.insert(id) {
+                    if crate::flow::practice::exclude::is_out(&id) || !seen.insert(id) {
                         continue;
                     }
                     let p = |k: &str| {

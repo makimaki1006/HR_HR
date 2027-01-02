@@ -95,6 +95,7 @@ function Deals({ data, busy, send }: { data: FlowPractice; busy: boolean; send: 
       <p>
         <strong>HubSpot の画面でステージを移すと、社内に本物の知らせが出ます。HubSpot は見るだけにしてください。</strong>
         社内に知らせが出るステージは、この枠の中だけで進めます。外すと、枠の中で進めた分は消えます。
+        一覧にある間は、アポ数・成績・KPI・朝の知らせに数えません。外すのは、HubSpot の取引を消した後にしてください。
       </p>
     </div>
   );
