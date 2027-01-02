@@ -355,3 +355,107 @@ pub async fn log(audit: &AuditDb, now: DateTime<Utc>) -> Result<Vec<LogRow>, Str
         })
         .collect())
 }
+
+// ---------------------------------------------------------------------------
+// HRハッカーに入れる CSV (練習の店舗・1 行)
+// ---------------------------------------------------------------------------
+
+const KEY_CSV: &str = "practice_hrhacker_csv:";
+
+fn csv_key(deal_id: &str, listing_id: &str) -> String {
+    format!("{KEY_CSV}{deal_id}:{listing_id}")
+}
+
+/// 作った CSV を残す (同じ求人は入れ替える)。中身は Shift_JIS のまま base64 で持つ
+pub(super) async fn save_hrhacker_csv(
+    audit: &AuditDb,
+    deal_id: &str,
+    listing_id: &str,
+    csv: &[u8],
+    by: &str,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    let (key, value, by) = (
+        csv_key(deal_id, listing_id),
+        base64::engine::general_purpose::STANDARD.encode(csv),
+        by.to_string(),
+    );
+    blocking(audit, move |t| {
+        t.execute(
+            "INSERT INTO flow_settings (key, value, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            &[&key, &value, &by, &now_iso8601()],
+        )
+    })
+    .await
+}
+
+/// 作った CSV (無ければ None)
+pub(super) async fn hrhacker_csv(
+    audit: &AuditDb,
+    deal_id: &str,
+    listing_id: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    Ok(hrhacker_csv_at(audit, deal_id, listing_id)
+        .await?
+        .map(|(csv, _)| csv))
+}
+
+/// 作った CSV と、残した時刻 (無ければ None)
+pub(super) async fn hrhacker_csv_at(
+    audit: &AuditDb,
+    deal_id: &str,
+    listing_id: &str,
+) -> Result<Option<(Vec<u8>, String)>, String> {
+    use base64::Engine as _;
+    let key = csv_key(deal_id, listing_id);
+    let rows = blocking(audit, move |t| {
+        t.query(
+            "SELECT value, updated_at FROM flow_settings WHERE key = ?1",
+            &[&key],
+        )
+    })
+    .await?;
+    rows.first()
+        .map(|r| {
+            base64::engine::general_purpose::STANDARD
+                .decode(text(r, "value"))
+                .map(|csv| (csv, text(r, "updated_at")))
+                .map_err(|_| "CSV の形が違います".to_string())
+        })
+        .transpose()
+}
+
+/// 作った CSV の一覧 (取引, 求人, 作った人, 時刻)。新しい順
+pub async fn hrhacker_csvs(audit: &AuditDb) -> Result<Vec<CsvRow>, String> {
+    let rows = blocking(audit, |t| {
+        t.query(
+            "SELECT key, updated_by, updated_at FROM flow_settings WHERE key LIKE 'practice_hrhacker_csv:%' \
+             ORDER BY updated_at DESC LIMIT 50",
+            &[],
+        )
+    })
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| {
+            let key = text(r, "key");
+            let (deal, listing) = key.strip_prefix(KEY_CSV)?.split_once(':')?;
+            Some(CsvRow {
+                deal_id: deal.into(),
+                listing_id: listing.into(),
+                by: text(r, "updated_by"),
+                at: text(r, "updated_at"),
+            })
+        })
+        .collect())
+}
+
+/// 作った CSV 1 つ
+#[derive(Debug, Clone)]
+pub struct CsvRow {
+    pub deal_id: String,
+    pub listing_id: String,
+    pub by: String,
+    pub at: String,
+}
