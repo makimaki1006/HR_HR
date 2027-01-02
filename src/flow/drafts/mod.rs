@@ -507,6 +507,11 @@ pub struct FlowDraft {
     #[serde(skip)]
     #[ts(skip)]
     pub pending: bool,
+    /// 待ちきれない・読めないなど、次は変わりうる理由で一部を出せなかった。true なら覚えず、次に開いたときに作り直す
+    /// (画面には出さない)
+    #[serde(skip)]
+    #[ts(skip)]
+    pub retry: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]

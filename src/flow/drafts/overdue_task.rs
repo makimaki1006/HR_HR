@@ -72,14 +72,18 @@ impl Drafter for OverdueTask {
                     "業務管理部と CS のどちら向けの行か分からないため、作っていません".into(),
                 ));
             };
-            let mut found = match payments::sheet() {
-                Err(e) => Err(e.0),
-                Ok(sheet) => match payments::checked(ctx, &sheet, payments::DRAFT_WAIT).await {
-                    Ok((m, _)) => Ok(m.notices.into_iter().find(|n| n.deal_id == task.object_id)),
-                    Err(e) => Err(e.0),
-                },
+            let sheet = payments::sheet();
+            let has_sheet = sheet.is_ok();
+            let read = async {
+                let sheet = sheet?;
+                let read = payments::checked(ctx, &sheet, payments::DRAFT_WAIT);
+                let (m, _) = payments::in_time(payments::DRAFT_CHECK, read).await?;
+                Ok(m.notices.into_iter().find(|n| n.deal_id == task.object_id))
             };
-            let hub = of_hubspot(ctx, &task.object_id).await;
+            let (found, hub) = tokio::join!(read, of_hubspot(ctx, &task.object_id));
+            let mut found = found.map_err(|e: DraftError| e.0);
+            // シートの設定が無いのは、作り直しても変わらない
+            let retry = (has_sheet && found.is_err()) || hub.is_err();
             let own = (ctx.records.iter()).find(|r| r.kind == records::PAYMENT_CHECK);
             let (receivable, booked_mark, unread) = match hub {
                 Ok(Some((r, m))) => (Some(r), m, false),
@@ -96,10 +100,14 @@ impl Drafter for OverdueTask {
                 payments::hold_paid(std::slice::from_mut(n), known.then_some(&paid));
             }
             let out = with_mark(assemble(task, to, &found), to, &found, mark);
-            Ok(match receivable {
+            let mut out = match receivable {
                 Some(r) => with_receivable(out, to, &r, mark, ctx.now.date_naive()),
                 None => out,
-            })
+            };
+            if let Some(d) = out.first_mut() {
+                d.retry = retry;
+            }
+            Ok(out)
         })
     }
 }
