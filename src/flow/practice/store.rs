@@ -150,7 +150,7 @@ pub async fn remove(audit: &AuditDb, deal_id: &str, by: &str) -> Result<bool, St
 }
 
 /// 枠の中だけで、取引か、取引に結び付いた応募のステージと値を進める
-pub(super) async fn advance(
+pub(in crate::flow) async fn advance(
     audit: &AuditDb,
     deal_id: &str,
     applicant: Option<&str>,
