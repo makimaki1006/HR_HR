@@ -6,7 +6,8 @@
 //! 1. 全体のスイッチ `FLOW_PRACTICE=1`
 //! 2. 止めるボタンが押されていない
 //! 3. 取引の番号が練習の一覧にあり、**今 HubSpot から読んだ取引名に【練習】が入っている**
-//! 4. 送り先 (宛先・CC・カレンダーのゲスト・会議の持ち主の全部) が `FLOW_PRACTICE_ADDRESSES` と 1 文字も違わない
+//! 4. 送り先 (宛先・CC・カレンダーのゲストの全部) が `FLOW_PRACTICE_ADDRESSES`、会議の持ち主と送り主が
+//!    `FLOW_PRACTICE_HOSTS` と 1 文字も違わない
 //! 5. 替える先の担当が `FLOW_PRACTICE_OWNERS` の人
 //!
 //! - [`config`]: 環境変数。既定は全部切

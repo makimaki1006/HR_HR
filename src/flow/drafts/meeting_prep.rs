@@ -1,6 +1,8 @@
 //! 5-3 商談の下調べの 1 枚。
 //!
-//! 商談の前営業日 (J07 の「やること」) に開く。会社の事業・今の求人・アポで話したことから、質問の案を 1 枚にする。
+//! アポが取れて商談の日が入ったら裏で作り始め ([`prewarm`])、商談の前営業日 (J07 の「やること」) に開く。
+//! 作ったものは商談が終わるまで残し ([`prepared`])、商談の日か会社が変わったときだけ作り直す。
+//! 電話の文字起こしが後から変わっただけのときは、注意を出し、人が「作り直す」を押したときに作り直す。会社の事業・今の求人・アポで話したことから、質問の案を 1 枚にする。
 //! 作るのは自動、押すのは人。この下書きは読むだけで、HubSpot にも人にも何も書かない・送らない。
 //!
 //! ## AI のスイッチ
@@ -67,7 +69,9 @@ use crate::flow::indeed;
 use crate::hubspot::deep_link::hubspot_portal_id;
 use crate::hubspot::{AssociationRef, HubSpotClient, HubSpotRecord};
 use crate::job_gen::auto::{MiniMax, Think};
+use prepared::{Item, Sheet};
 
+mod prepared;
 pub mod prewarm;
 
 // ---------------------------------------------------------------------------
@@ -2345,9 +2349,8 @@ fn said_by(src: &SourceText, quote: &str) -> String {
 
 fn render_body(
     m: &Materials,
-    texts: &[SourceText],
-    business: &[Verified],
-    questions: &[Verified],
+    business: &[&Item],
+    questions: &[&Item],
     indeed_section: &str,
     ai_note: Option<&str>,
     ai_made: Option<&str>,
@@ -2380,12 +2383,7 @@ fn render_body(
     if !business.is_empty() {
         out.push_str("\n■ 会社の事業\n");
         for v in business {
-            out.push_str(&format!(
-                "・{}（{}: 「{}」）\n",
-                v.text,
-                said_by(&texts[v.source], &v.quote),
-                v.quote
-            ));
+            out.push_str(&format!("・{}（{}: 「{}」）\n", v.text, v.who, v.quote));
         }
     }
     if !questions.is_empty() {
@@ -2395,7 +2393,7 @@ fn render_body(
                 "{}. {}（{}: 「{}」）\n",
                 i + 1,
                 v.text,
-                said_by(&texts[v.source], &v.quote),
+                v.who,
                 v.quote
             ));
         }
@@ -2514,7 +2512,7 @@ enum AskFor {
     Open,
     /// 画面の「作り直す」。覚えてから 30 分を過ぎた答えは使わず、聞き直す (開く前に作った分でも、これまでどおり)
     Fresh,
-    /// 朝に、開く前に作っておく ([`prewarm`])。その日の終わりまで覚える
+    /// 開く前に作っておく ([`prewarm`])。その日の終わりまで覚える
     Ahead,
 }
 
@@ -2566,7 +2564,7 @@ struct AiRun {
     asked: chrono::DateTime<chrono::FixedOffset>,
     /// この日の終わりまで覚える (材料に欠けの無い、開く前に作った答えと、それを作り直した答え)
     until: Option<chrono::NaiveDate>,
-    /// 朝に、開く前に作った答え (人が作り直した答えは false)
+    /// 開く前に作った答え (人が作り直した答えは false)
     made_ahead: bool,
     /// 答えを作った材料
     stamp: Stamp,
@@ -2789,6 +2787,13 @@ impl AiRuns {
         }
     }
 
+    /// この取引で、`than` より後に聞いた答え (走っている途中のものも) があるか
+    fn has_newer(&self, deal: &str, than: chrono::DateTime<chrono::FixedOffset>) -> bool {
+        let g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        (g.by_deal.get(deal).and_then(|k| g.by_prompt.get(k)))
+            .is_some_and(|r| r.state() != FAILED && r.asked > than)
+    }
+
     /// 試験用: 覚えてから時間がたったことにする
     #[cfg(test)]
     fn age(&self, by: Duration) {
@@ -2808,8 +2813,10 @@ struct Budgets {
     site: Duration,
     part: Duration,
     ai_min: Duration,
-    /// 朝に、開く前に作っておく (AI の答えを、その日の終わりまで覚える)
+    /// 人が開く前に作っておく ([`prewarm`])
     ahead: bool,
+    /// アポの電話の文字起こしがまだ無ければ、作らずに待つ (開く前に作るときだけ)
+    wait_call: bool,
 }
 
 const BUDGETS: Budgets = Budgets {
@@ -2818,13 +2825,18 @@ const BUDGETS: Budgets = Budgets {
     part: PART_BUDGET,
     ai_min: AI_MIN_TIME,
     ahead: false,
+    wait_call: false,
 };
 
-/// AI の段がどうなったか (朝に先に作るときに、失敗が続いたかを数える)
+/// AI の段がどうなったか (先に作るときに、失敗が続いたかを数える)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AiOutcome {
     /// 聞いていない (止めている・鍵が無い・材料が無い)
     NotAsked,
+    /// 今の商談日と会社の分が、もう作ってある
+    Already,
+    /// アポの電話の文字起こしがまだ無いので、後でもう一度見る
+    NotYet,
     Answered,
     /// 聞いたが答えを読めなかった (枠切れ・通信の失敗を含む)
     Failed,
@@ -2844,14 +2856,16 @@ async fn build_sheet(
     fetcher: &dyn Fetcher,
     budgets: Budgets,
 ) -> Result<Vec<FlowDraft>, DraftError> {
-    build_sheet_out(task, ctx, mode, ai, runs, fetcher, budgets)
+    build_sheet_out(&task.object_id, ctx, mode, ai, runs, fetcher, budgets)
         .await
         .map(|(d, _)| d)
 }
 
 /// [`build_sheet`] と同じ。AI の段がどうなったかも返す
+///
+/// 作ったものは監査 DB に残し ([`prepared`])、商談日と主の会社が同じなら、次からはサイトも AI も読まずにそれを出す
 async fn build_sheet_out(
-    task: &FlowTask,
+    deal: &str,
     ctx: &DraftCtx,
     mode: FlowSwitchMode,
     ai: Option<&dyn Ai>,
@@ -2863,24 +2877,47 @@ async fn build_sheet_out(
     let left = |cap: Duration| cap.min(budgets.part.saturating_sub(started.elapsed()));
     let hs = ctx.hubspot()?;
     let mut m = Materials::default();
-    let materials_late = tokio::time::timeout(
-        left(budgets.materials),
-        read_materials(hs, &task.object_id, &mut m),
-    )
-    .await
-    .is_err();
+    let materials_late =
+        tokio::time::timeout(left(budgets.materials), read_materials(hs, deal, &mut m))
+            .await
+            .is_err();
     // HubSpot を読めなかった (読めた所だけで作る)
     let unread = materials_late || !m.deal_read || !m.calls_read || m.company_failed;
     if materials_late {
         m.warnings
             .push("HubSpot の読み取りが間に合いませんでした。読めた所だけを出しています".into());
     }
+    // 前に作って残してある分 (今の商談日・会社のものだけ使う)
+    let kept = if mode == FlowSwitchMode::Off {
+        None
+    } else {
+        let read = prepared::get(ctx.audit.as_ref(), deal);
+        match tokio::time::timeout(KEPT_BUDGET, read).await {
+            Ok(Ok(k)) => k,
+            // 読めないまま作り直すと、同じ商談で 2 度 AI を呼ぶ。先に作る方は後にする
+            _ if budgets.ahead => return Ok((vec![], AiOutcome::Unread)),
+            _ => None,
+        }
+    };
+    let moved = kept.as_ref().is_some_and(|k| !k.is_for(&m));
+    let kept = kept.filter(|k| k.is_for(&m));
+    if budgets.ahead {
+        if unread {
+            return Ok((vec![], AiOutcome::Unread));
+        }
+        if kept.is_some() {
+            return Ok((vec![], AiOutcome::Already));
+        }
+        if budgets.wait_call && m.transcript().is_none() {
+            return Ok((vec![], AiOutcome::NotYet));
+        }
+    }
     let mut warnings = m.warnings.clone();
     // 人が入れた Indeed の一覧 (スイッチが止まっていれば読まない)
     let indeed_read = indeed::read_for(
         ctx.audit.as_ref(),
         indeed::SWITCH.mode(),
-        &task.object_id,
+        deal,
         &m.company_ids,
     )
     .await;
@@ -2962,14 +2999,14 @@ async fn build_sheet_out(
             quote: None,
             at: None,
             audience: FlowAudience::Owner,
+            deal_owner_only: false,
         })
         .collect();
 
     // AI の段 (スイッチが on のときだけ)
-    let mut business: Vec<Verified> = Vec::new();
-    let mut questions: Vec<Verified> = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
     let mut texts: Vec<SourceText> = Vec::new();
-    let ai_note: Option<String>;
+    let mut ai_note: Option<String> = None;
     let mut site_field: String;
     // AI の答えを裏で待っている (共通の口に長く覚えさせない)
     let mut ai_pending = false;
@@ -2978,6 +3015,10 @@ async fn build_sheet_out(
     let mut ai_made: Option<String> = None;
     // サイトの読み取りが時間切れだった
     let mut site_late = false;
+    // ここまでの根拠と注意 (後ろが、残しておく・残してあるものと入れ替える分)
+    let (sources_from, warnings_from) = (sources.len(), warnings.len());
+    let newer = (kept.as_ref()).is_some_and(|k| runs.has_newer(deal, k.asked));
+    let reuse = kept.is_some() && !ctx.fresh && !newer;
     if mode == FlowSwitchMode::Off {
         ai_note = Some(
             "AI は止めています。材料（会社名・商談予定・アポの電話・今の求人）だけを出しています"
@@ -2987,7 +3028,13 @@ async fn build_sheet_out(
         warnings.push(
             "AI は止めています。会社のサイトは読まず、会社の事業と質問の案は作っていません".into(),
         );
+    } else if reuse {
+        site_field = String::new();
     } else {
+        if moved {
+            warnings.push("商談の日か会社が変わったので、前に作った下調べは使っていません".into());
+        }
+        let notes_from = warnings.len();
         let max_transcript = ctx
             .setting(&MAX_TRANSCRIPT_CHARS)
             .as_u64()
@@ -3041,6 +3088,7 @@ async fn build_sheet_out(
                                 quote: None,
                                 at: Some(read_at.clone()),
                                 audience: FlowAudience::Owner,
+                                deal_owner_only: false,
                             });
                         }
                         if named || same_as_first(&urls, used) {
@@ -3130,7 +3178,8 @@ async fn build_sheet_out(
                             })
                         ),
                 };
-                let got = runs.answer(&prompt, ai, &task.object_id, ctx.now, why, &stamp);
+                let mut notes: Vec<String> = warnings[notes_from..].to_vec();
+                let got = runs.answer(&prompt, ai, deal, ctx.now, why, &stamp);
                 let wait = if remaining < budgets.ai_min {
                     Duration::ZERO
                 } else {
@@ -3149,7 +3198,7 @@ async fn build_sheet_out(
                     }
                 }
                 if let Some(was_ahead) = got.changed {
-                    let before = if was_ahead { "朝に" } else { "前に" };
+                    let before = if was_ahead { "先に" } else { "前に" };
                     warnings.push(match &res {
                         Ok(Ok(_)) => format!("{before}作った後で電話などが変わったので、作り直しました"),
                         Ok(Err(_)) => format!(
@@ -3174,9 +3223,9 @@ async fn build_sheet_out(
                             ));
                         }
                         ai_made = Some(made);
-                        let (kept, notes) = verify(parse_answer(&answer), &texts, max_questions);
-                        warnings.extend(notes);
-                        for v in &kept {
+                        let (found, mut more) =
+                            verify(parse_answer(&answer), &texts, max_questions);
+                        for v in &found {
                             let s = &texts[v.source];
                             if sources.len() < MAX_SOURCES {
                                 sources.push(FlowDraftSource {
@@ -3185,33 +3234,58 @@ async fn build_sheet_out(
                                     quote: Some(v.quote.clone()),
                                     at: s.at.clone(),
                                     audience: FlowAudience::Owner,
+                                    deal_owner_only: false,
                                 });
                             }
                         }
-                        business = kept
-                            .iter()
-                            .filter(|v| v.kind == ItemKind::Business)
-                            .cloned()
-                            .collect();
-                        questions = kept
-                            .iter()
-                            .filter(|v| v.kind == ItemKind::Question)
-                            .cloned()
-                            .collect();
-                        let ours = questions
-                            .iter()
-                            .filter(|v| {
-                                said_by(&texts[v.source], &v.quote).ends_with("・当社の発言")
+                        items = (found.iter())
+                            .map(|v| Item {
+                                question: v.kind == ItemKind::Question,
+                                text: v.text.clone(),
+                                quote: v.quote.clone(),
+                                who: said_by(&texts[v.source], &v.quote),
                             })
+                            .collect();
+                        let ours = (items.iter())
+                            .filter(|v| v.question && v.who.ends_with("・当社の発言"))
                             .count();
                         if ours > 0 {
-                            warnings.push(format!(
+                            more.push(format!(
                                 "質問の案のうち {ours} 件は、根拠が当社の発言だけです（先方が認めたとは限りません）"
                             ));
                         }
-                        ai_note = (business.is_empty() && questions.is_empty()).then(|| {
-                            "AI の答えに、元の文で確かめられるものがありませんでした".into()
-                        });
+                        ai_note = items.is_empty().then(|| NOTHING_FOUND.into());
+                        warnings.extend(more.iter().cloned());
+                        // 文字起こしが無い・サイトが間に合わなかったものを人が開いて作ったときは残さない
+                        // (後で、そろった材料で先に作れるように)。空の答えで、残してある分を消さない
+                        let whole = budgets.ahead
+                            || kept.is_some()
+                            || (m.transcript().is_some() && !site_late);
+                        if let (false, false, true, Some(audit)) = (
+                            retry_failed || unread,
+                            items.is_empty() && kept.is_some(),
+                            whole,
+                            ctx.audit.as_ref(),
+                        ) {
+                            notes.append(&mut more);
+                            let sheet = Sheet {
+                                meeting: m.meeting_at.clone().unwrap_or_default(),
+                                company: m.primary_company.clone().unwrap_or_default(),
+                                call: m.call_id.clone(),
+                                transcript: m.transcript().is_some(),
+                                asked,
+                                ahead,
+                                items: items.clone(),
+                                sources: sources[sources_from..].to_vec(),
+                                warnings: notes,
+                                site: site_field.clone(),
+                            };
+                            let save = prepared::save(audit, deal, &sheet);
+                            if !matches!(tokio::time::timeout(KEPT_BUDGET, save).await, Ok(Ok(())))
+                            {
+                                tracing::warn!("商談の下調べ: 残せませんでした");
+                            }
+                        }
                     }
                     Ok(Err(_)) => {
                         outcome = AiOutcome::Failed;
@@ -3240,6 +3314,32 @@ async fn build_sheet_out(
             warnings.push("MiniMax の鍵が無いため、AI の段は止まっています".into());
         }
     }
+    // 残してある分を出す: 開いただけのときと、作り直しの答えがまだ無い・失敗したとき
+    if let Some(k) = kept.filter(|_| reuse || (mode != FlowSwitchMode::Off && items.is_empty())) {
+        sources.truncate(sources_from);
+        sources.extend(k.sources.iter().cloned());
+        warnings.truncate(warnings_from);
+        warnings.extend(k.warnings.iter().cloned());
+        if !reuse {
+            let at = made_at(k.asked);
+            warnings.push(if ai_pending {
+                format!("作り直しています。2〜5 分後にもう一度作り直すと出ます。今は、前に作ったもの（{at}）を出しています")
+            } else {
+                format!("作り直しに失敗したため、前に作った答え（{at}）を出しています")
+            });
+        } else if m.calls_read
+            && (k.call.as_deref(), k.transcript) != (m.call_id.as_deref(), m.transcript().is_some())
+        {
+            warnings.push(
+                "この下調べを作った後で、アポの電話か文字起こしが変わっています。「作り直す」を押すと、今の電話で作り直します"
+                    .into(),
+            );
+        }
+        ai_made = Some(made_note(k.asked, k.ahead));
+        ai_note = k.items.is_empty().then(|| NOTHING_FOUND.into());
+        site_field = k.site;
+        items = k.items;
+    }
     fields.push(FlowDraftField {
         label: "会社のサイト".into(),
         current: Some(site_field),
@@ -3252,7 +3352,7 @@ async fn build_sheet_out(
             label: "AI の答えを作った時刻".into(),
             current: Some(made.clone()),
             proposed: None,
-            source: "AI に聞いた時刻。同じ材料なら、覚えている答えを使います".into(),
+            source: "AI に聞いた時刻。商談の日か会社が変わるまで、同じものを出します".into(),
         });
     }
 
@@ -3266,9 +3366,8 @@ async fn build_sheet_out(
             title: "商談の下調べ".into(),
             body_text: Some(render_body(
                 &m,
-                &texts,
-                &business,
-                &questions,
+                &items.iter().filter(|i| !i.question).collect::<Vec<_>>(),
+                &items.iter().filter(|i| i.question).collect::<Vec<_>>(),
                 &indeed_section,
                 ai_note.as_deref(),
                 ai_made.as_deref(),
@@ -3282,6 +3381,10 @@ async fn build_sheet_out(
         outcome,
     ))
 }
+
+/// 残してある分の読み書きを待つ上限
+const KEPT_BUDGET: Duration = Duration::from_secs(4);
+const NOTHING_FOUND: &str = "AI の答えに、元の文で確かめられるものがありませんでした";
 
 /// 画面に出す、AI に聞いた時刻
 fn made_note(asked: chrono::DateTime<chrono::FixedOffset>, ahead: bool) -> String {
@@ -4503,7 +4606,7 @@ mod tests {
         let ai = FakeAi::new(ANSWER, Duration::from_millis(400));
         // 朝に、答えが返るまで待って作る
         let (_, outcome) = build_sheet_out(
-            &task("7001"),
+            "7001",
             &ctx,
             FlowSwitchMode::Button,
             Some(&ai),
@@ -4792,7 +4895,7 @@ mod tests {
         let mut ctx = DraftCtx::for_test(Some(good), None);
         ctx.now = chrono::DateTime::parse_from_rfc3339("2026-12-15T08:10:00+09:00").unwrap();
         build_sheet_out(
-            &task("7001"),
+            "7001",
             &ctx,
             FlowSwitchMode::Button,
             Some(&ai),
@@ -4916,113 +5019,151 @@ mod tests {
         assert!(b.fallback.is_none());
     }
 
+    const QUICK: Budgets = Budgets {
+        part: Duration::from_secs(5),
+        ai_min: Duration::from_millis(10),
+        ..BUDGETS
+    };
+    const QUICK_AHEAD: Budgets = Budgets {
+        ahead: true,
+        ..QUICK
+    };
+
+    /// HubSpot を読めないときは AI を呼ばず、読めた後に開いたら作る。先に作った後で電話が変わっていれば、そう出す
     #[tokio::test]
-    async fn a_sheet_made_while_calls_were_unreadable_is_rebuilt_when_opened() {
-        let bad = {
-            let mut h = hs(false);
-            h.calls_fail = true;
-            fake_hubspot(h).await
-        };
-        let good = fake_hubspot(hs(false)).await;
-        let runs = AiRuns::default();
+    async fn 先に作る方はhubspotを読めなければaiを呼ばない() {
+        let mut bad = hs(false);
+        bad.calls_fail = true;
+        let ctx = DraftCtx::for_test(Some(fake_hubspot(bad).await), None);
+        let (runs, net) = (AiRuns::default(), site());
+        let ai = FakeAi::new(ANSWER, Duration::ZERO);
+        let on = FlowSwitchMode::Button;
+        let (d, outcome) = build_sheet_out("7001", &ctx, on, Some(&ai), &runs, &net, QUICK_AHEAD)
+            .await
+            .expect("下書き");
+        assert_eq!((d.len(), outcome), (0, AiOutcome::Unread));
+        assert!(ai.asked().is_empty());
+        let ctx = DraftCtx::for_test(Some(fake_hubspot(hs(false)).await), None);
+        for (wait, said) in [
+            (Duration::ZERO, "作り直しました"),
+            (Duration::from_secs(2), "作り直しています"),
+        ] {
+            let runs = AiRuns::default();
+            let before = stamp(Some("1"), true, Some("9001"), true);
+            runs.answer("前の依頼", &ai, "7001", ctx.now, AskFor::Ahead, &before)
+                .answer
+                .await
+                .unwrap();
+            let now = FakeAi::new(ANSWER, wait);
+            let short = Budgets {
+                part: Duration::from_millis(700),
+                ..QUICK
+            };
+            let d = &build_sheet(&task("7001"), &ctx, on, Some(&now), &runs, &net, short)
+                .await
+                .expect("下書き")[0];
+            let want = format!("先に作った後で電話などが変わったので、{said}");
+            assert!(d.warnings.contains(&want), "{:?}", d.warnings);
+        }
+    }
+
+    /// アポを取った日に作った 1 枚を、再起動の後もそのまま出す。商談の日か会社が変わったときだけ作り直す
+    #[tokio::test]
+    async fn 作った下調べは残り_商談の日か会社が変わったときだけ作り直す() {
+        let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+        let on = FlowSwitchMode::Button;
         let net = site();
         let ai = FakeAi::new(ANSWER, Duration::ZERO);
-        let ahead = Budgets {
-            part: Duration::from_secs(5),
-            ai_min: Duration::from_millis(10),
-            ahead: true,
-            ..BUDGETS
+        let ctx = |h: Hs| {
+            let audit = audit.clone();
+            async move { DraftCtx::for_test(Some(fake_hubspot(h).await), Some(audit)) }
         };
-        // 朝 (08:10): 電話を読めない。サイトだけで答え、読めなかった印を返す
-        let mut ctx = DraftCtx::for_test(Some(bad), None);
-        ctx.now = chrono::DateTime::parse_from_rfc3339("2026-12-15T08:10:00+09:00").unwrap();
-        let (_, outcome) = build_sheet_out(
-            &task("7001"),
-            &ctx,
-            FlowSwitchMode::Button,
-            Some(&ai),
-            &runs,
-            &net,
-            ahead,
-        )
-        .await
-        .expect("下書き");
-        assert_eq!(outcome, AiOutcome::Unread);
-        // 14:10 に開く: 電話を読めたので、朝の答えを使わずに聞き直し、そう出す
-        runs.age(Duration::from_secs(20 * 60));
-        let mut ctx = DraftCtx::for_test(Some(good), None);
-        ctx.now = chrono::DateTime::parse_from_rfc3339("2026-12-15T14:10:00+09:00").unwrap();
-        let d = &build_sheet(
-            &task("7001"),
-            &ctx,
-            FlowSwitchMode::Button,
-            Some(&ai),
-            &runs,
-            &net,
-            Budgets {
-                part: Duration::from_secs(5),
-                ai_min: Duration::from_millis(10),
-                ..BUDGETS
-            },
-        )
-        .await
-        .expect("下書き")[0];
-        assert_eq!(ai.asked().len(), 2);
-        assert!(
-            d.warnings
-                .iter()
-                .any(|w| w == "朝に作った後で電話などが変わったので、作り直しました"),
-            "{:?}",
-            d.warnings
-        );
-        let body = d.body_text.as_deref().unwrap_or_default();
-        assert!(body.contains("■ 質問の案\n1. 募集人数を確かめる"), "{body}");
-        assert!(!body.contains("開く前に作っておいたもの"), "{body}");
-        // AI の答えが間に合わないときは「作り直しています」と出す
-        let runs2 = AiRuns::default();
-        let bad = {
+        let ahead = |h: Hs, wait_call: bool| {
+            let (ctx, ai, net) = (ctx(h), &ai, &net);
+            async move {
+                let b = Budgets {
+                    wait_call,
+                    ..QUICK_AHEAD
+                };
+                // 毎回、起動し直した後とみなす (プロセスの中の控えは無い)
+                let runs = AiRuns::default();
+                build_sheet_out("7001", &ctx.await, on, Some(ai), &runs, net, b)
+                    .await
+                    .expect("下書き")
+                    .1
+            }
+        };
+        let no_text = || {
             let mut h = hs(false);
-            h.calls_fail = true;
-            fake_hubspot(h).await
+            h.call_records[0]["properties"]["hrhr_transcript"] = Value::Null;
+            h
         };
-        let mut ctx = DraftCtx::for_test(Some(bad), None);
-        ctx.now = chrono::DateTime::parse_from_rfc3339("2026-12-15T08:10:00+09:00").unwrap();
-        build_sheet_out(
-            &task("7001"),
-            &ctx,
-            FlowSwitchMode::Button,
-            Some(&ai),
-            &runs2,
-            &net,
-            ahead,
-        )
-        .await
-        .expect("下書き");
-        let slow = FakeAi::new(ANSWER, Duration::from_secs(2));
-        let good = fake_hubspot(hs(false)).await;
-        let ctx = DraftCtx::for_test(Some(good), None);
-        let d = &build_sheet(
-            &task("7001"),
-            &ctx,
-            FlowSwitchMode::Button,
-            Some(&slow),
-            &runs2,
-            &net,
-            Budgets {
-                part: Duration::from_millis(500),
-                ai_min: Duration::from_millis(10),
-                ..BUDGETS
-            },
-        )
-        .await
-        .expect("下書き")[0];
+        // 文字起こしがまだ無い: 待つ (AI は呼ばない)
+        assert_eq!(ahead(no_text(), true).await, AiOutcome::NotYet);
+        assert_eq!(ai.asked().len(), 0);
+        assert_eq!(ahead(hs(false), true).await, AiOutcome::Answered);
+        assert_eq!(ahead(hs(false), false).await, AiOutcome::Already);
+        assert_eq!(ai.asked().len(), 1);
+
+        // 開く: サイトも AI も読まずに同じものを出す
+        let fail = FailAi(Arc::new(Mutex::new(0)));
+        let open = |h: Hs, fresh: bool| {
+            let (ctx, fail) = (ctx(h), &fail);
+            async move {
+                let mut ctx = ctx.await;
+                ctx.fresh = fresh;
+                let (runs, none) = (AiRuns::default(), site());
+                let d = build_sheet(&task("7001"), &ctx, on, Some(fail), &runs, &none, QUICK).await;
+                d.expect("下書き").swap_remove(0)
+            }
+        };
+        let d = open(hs(false), false).await;
+        assert_eq!(*fail.0.lock().unwrap(), 0);
+        let body = d.body_text.clone().unwrap();
+        assert!(body.contains("■ 質問の案\n1. 募集人数を確かめる"), "{body}");
         assert!(
-            d.warnings
-                .iter()
-                .any(|w| w == "朝に作った後で電話などが変わったので、作り直しています"),
-            "{:?}",
-            d.warnings
+            body.contains("・架空市の運送会社（会社のサイト: "),
+            "{body}"
         );
+        assert!(body.contains("開く前に作っておいたもの"), "{body}");
+        assert!(field(&d, "会社のサイト").unwrap().starts_with("https://"));
+        assert!(d.sources.iter().any(|s| s.quote.is_some()));
+        // 電話が後から変わっただけなら、作り直さずに知らせる
+        let d = open(no_text(), false).await;
+        assert!(d
+            .warnings
+            .iter()
+            .any(|w| w.contains("文字起こしが変わっています")));
+        assert_eq!(*fail.0.lock().unwrap(), 0);
+        // 「作り直す」が失敗したら、前のものを出す
+        let d = open(hs(false), true).await;
+        assert_eq!(*fail.0.lock().unwrap(), 1);
+        assert!(d.body_text.unwrap().contains("募集人数を確かめる"));
+        assert!(d
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("作り直しに失敗したため")));
+
+        // 商談の日・会社が変わった: 前のものは出さず、作り直す
+        let mut moved = hs(false);
+        moved.deal["scheduled_business_meeting_date"] = json!("2026-12-18");
+        moved.history = json!([
+            {"value": "2026-12-18", "timestamp": "2026-12-11T06:00:00Z"},
+            {"value": "2026-12-16", "timestamp": "2026-12-10T06:00:00Z"},
+        ]);
+        let mut other = moved.clone();
+        other.companies = vec!["9002".into()];
+        for (n, h) in [(2, moved), (3, other)] {
+            let d = open(h.clone(), false).await;
+            assert!(!d.body_text.unwrap().contains("募集人数を確かめる"));
+            assert!(d
+                .warnings
+                .iter()
+                .any(|w| w.contains("前に作った下調べは使っていません")));
+            assert_eq!(ahead(h.clone(), true).await, AiOutcome::Answered);
+            assert_eq!(ahead(h, true).await, AiOutcome::Already);
+            assert_eq!(ai.asked().len(), n);
+        }
     }
 
     #[tokio::test]
@@ -5033,7 +5174,7 @@ mod tests {
         let ai = FakeAi::new(ANSWER, Duration::ZERO);
         let ctx = DraftCtx::for_test(Some(client), None);
         build_sheet_out(
-            &task("7001"),
+            "7001",
             &ctx,
             FlowSwitchMode::Button,
             Some(&ai),
@@ -6209,6 +6350,7 @@ mod tests {
             part: Duration::from_secs(2),
             ai_min: Duration::from_millis(10),
             ahead: false,
+            wait_call: false,
         };
         // AI が遅い
         let net = site();

@@ -4556,6 +4556,7 @@ fn j07d_同席の判断はユニット長ごとに1行で_後から入ったア�
             .map(String::from)
             .to_vec(),
         call_ms: None,
+        quotes: vec![("budget".into(), "架空の発言".into())],
         judged_at: String::new(),
     }]);
     let rows = |run: &Run, now: &str, recs: &[FlowRecord]| {
@@ -4568,15 +4569,29 @@ fn j07d_同席の判断はユニット長ごとに1行で_後から入ったア�
         ("talk_apo_rank", "A"),
         ("talk_apo_rank_entered_at", took),
     ];
-    // 前のアポのランクが残っているだけなら書かない
-    let stale = [
-        ("talk_apo_rank", "S"),
-        ("talk_apo_rank_entered_at", "2026-11-01T01:00:00Z"),
-    ];
+    let s_rank = [("talk_apo_rank", "S"), ("talk_apo_rank_entered_at", took)];
     let recs = [
         apo("1", "101", "2026-12-21", took, &ranked),
-        apo("2", "102", "2026-12-21", took, &stale),
+        apo("2", "102", "2026-12-21", took, &s_rank),
     ];
+    // ランクの無い商談・B・C・電話なし・前のアポのランクが残っているだけの商談は出さない。ユニット長が
+    // 決まっていない担当の商談でも、件数に数えない
+    for (rank, at) in [
+        ("", ""),
+        ("B", took),
+        ("C", took),
+        ("電話なし", took),
+        ("S", "2026-11-01T01:00:00Z"),
+        ("A", ""),
+    ] {
+        let more = [("talk_apo_rank", rank), ("talk_apo_rank_entered_at", at)];
+        let other = [
+            apo("7", "101", "2026-12-21", took, &more),
+            apo("8", "201", "2026-12-21", took, &more),
+        ];
+        let out = rows(&run, "2026-12-17T09:00:00+09:00", &other);
+        assert!(out.tasks.is_empty() && out.no_lead == 0, "{rank} {at}");
+    }
     // 12/21 (月) の 2 営業日前は 12/17 (木)
     assert!(rows(&run, "2026-12-16T09:00:00+09:00", &recs)
         .tasks
@@ -4586,6 +4601,13 @@ fn j07d_同席の判断はユニット長ごとに1行で_後から入ったア�
     assert_eq!(out.tasks.len(), 1);
     let t = out.tasks[0].clone();
     assert_eq!(t.due_on, "2026-12-18", "期限は商談の前営業日");
+    // お客様の発言は、行にも並べる商談にも出さない
+    assert!(!format!("{out:?}").contains("架空の発言"));
+    let mut noted = out.tasks.clone();
+    noted[0].object_id = "1".into();
+    super::unit_rows::note_trials(&recs, &trials, &mut noted);
+    assert!(noted[0].action.contains("試しの判定 同席推奨"));
+    assert!(!format!("{noted:?}").contains("架空の発言"));
     assert_eq!(t.count, Some(2));
     assert_eq!(t.assignee_email.as_deref(), Some("lead@example.com"));
     assert!(t.title.contains("12/21 2 件"), "{}", t.title);
@@ -4602,19 +4624,23 @@ fn j07d_同席の判断はユニット長ごとに1行で_後から入ったア�
     );
     assert!(list
         .iter()
-        .any(|x| x.contains("時刻なし") && !x.contains("ランク")));
+        .any(|x| x.contains("時刻なし") && x.contains("ランク S")));
     // 済みにすると消え、後から入ったアポだけでまた出る。期限を過ぎて入ったら、その日が期限
     run.done.insert(t.key.clone());
     assert!(rows(&run, now, &recs).tasks.is_empty());
     // 前からあるアポでも、後から担当が移ってきた・日を早めた商談は、その分だけで出る
-    let moved = apo("9", "102", "2026-12-18", took, &[]);
-    let earlier = apo("2", "102", "2026-12-18", took, &[]);
+    let moved = apo("9", "102", "2026-12-18", took, &s_rank);
+    let earlier = apo("2", "102", "2026-12-18", took, &s_rank);
     for r in [moved, earlier] {
         let out = rows(&run, now, &[recs[0].clone(), r]);
         assert_eq!(out.tasks.len(), 1);
         assert_eq!(out.tasks[0].count, Some(1));
     }
-    let late = apo("3", "101", "2026-12-21", "2026-12-21T00:00:00Z", &[]);
+    let late_rank = [
+        ("talk_apo_rank", "A"),
+        ("talk_apo_rank_entered_at", "2026-12-21T00:00:00Z"),
+    ];
+    let late = apo("3", "101", "2026-12-21", "2026-12-21T00:00:00Z", &late_rank);
     let out = rows(
         &run,
         "2026-12-21T10:00:00+09:00",
@@ -4643,9 +4669,9 @@ fn j07d_同席の判断はユニット長ごとに1行で_後から入ったア�
         &run,
         now,
         &[
-            apo("4", "201", "2026-12-21", took, &[]),
-            apo("5", "301", "2026-12-21", took, &[]),
-            apo("6", "500", "2026-12-21", took, &[]),
+            apo("4", "201", "2026-12-21", took, &s_rank),
+            apo("5", "301", "2026-12-21", took, &s_rank),
+            apo("6", "500", "2026-12-21", took, &s_rank),
         ],
     );
     assert!(out.tasks.is_empty(), "{:?}", out.tasks);

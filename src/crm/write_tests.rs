@@ -48,8 +48,10 @@ const SASHIMODOSHI: &str = "1095457877";
 // 偽 HubSpot
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Fake {
+    /// (種類, ID) → 関連先の ID (応募 → 求人票、求人票 → 取引)
+    links: HashMap<(String, String), Vec<String>>,
     objects: HashMap<(String, String), BTreeMap<String, String>>,
     /// 次の PATCH から順に返す失敗 status (空なら成功)
     patch_fail: Vec<u16>,
@@ -316,6 +318,30 @@ async fn hs_assoc(
         .into_response()
 }
 
+/// 関連のまとめ読み (応募 → 求人票 → 取引)
+async fn hs_links(
+    State(st): State<Shared<Fake>>,
+    Path((from, to)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut s = st.lock().unwrap();
+    let path = format!("POST /crm/v4/associations/{from}/{to}/batch/read");
+    s.log.push((path, String::new()));
+    let ids = body["inputs"].as_array().unwrap().iter();
+    let rows: Vec<Value> = ids
+        .filter_map(|i| {
+            let id = i["id"].as_str()?;
+            let tos = s.links.get(&(from.clone(), id.to_string()))?;
+            let tos: Vec<Value> = tos
+                .iter()
+                .map(|t| json!({"toObjectId": t, "associationTypes": []}))
+                .collect();
+            Some(json!({"from": {"id": id}, "to": tos}))
+        })
+        .collect();
+    Json(json!({ "results": rows })).into_response()
+}
+
 async fn spawn(router: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -353,6 +379,10 @@ async fn start_hs_gw(
             .route(
                 "/crm/v4/objects/{from}/{id}/associations/{to}",
                 get(hs_assoc),
+            )
+            .route(
+                "/crm/v4/associations/{from}/{to}/batch/read",
+                post(hs_links),
             )
             .with_state(st.clone()),
     )
@@ -3349,7 +3379,8 @@ fn practice_cfg(boss: &str) -> WriteConfig {
     WriteConfig {
         practice: crate::flow::practice::config::PracticeEnv::from_values(
             Some("1"),
-            Some("boss@example.com"),
+            Some("boss+kokyaku@example.com"),
+            Some(boss),
             Some("501"),
             Some(boss),
         ),
@@ -3462,4 +3493,38 @@ async fn 積んであった操作も_練習の取引になったら_hubspot_へ�
     write::run_due(&e.audit, &e.client, &e.write).await;
     assert_eq!(e.calls("PATCH"), 1, "最初の 1 回だけ");
     assert_eq!(e.ledger("op-practice-0031").0, "failed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 名前に練習が付いた取引は_一覧に無くても_スイッチが切でも保存しない() {
+    let mut f = base_fake();
+    let deal = f.objects.get_mut(&("deals".into(), DEAL.into())).unwrap();
+    deal.insert("dealname".into(), "【練習】架空案件".into());
+    for (i, cfg) in [practice_cfg(OPERATOR), open()].into_iter().enumerate() {
+        let e = env_with(f.clone(), cfg, true).await;
+        let op = format!("op-practice-004{i}");
+        let (s, v) = e.patch(memo_patch(&op, "旧メモ", "新")).await;
+        assert_eq!(
+            (s, &v["error_kind"]),
+            (StatusCode::FORBIDDEN, &json!("practice_unlisted"))
+        );
+        assert_eq!((e.calls("PATCH"), e.ledger_count()), (0, 0));
+    }
+    // 積んであった操作も送らない
+    let mut f = base_fake();
+    f.patch_fail = vec![503];
+    let e = env_with(f, open(), true).await;
+    let (s, _) = e
+        .patch(memo_patch("op-practice-0051", "旧メモ", "新"))
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    {
+        let mut hs = e.hs.lock().unwrap();
+        let deal = hs.objects.get_mut(&("deals".into(), DEAL.into())).unwrap();
+        deal.insert("dealname".into(), "【練習】架空案件".into());
+    }
+    e.make_due("op-practice-0051");
+    write::run_due(&e.audit, &e.client, &e.write).await;
+    assert_eq!(e.calls("PATCH"), 1, "最初の 1 回だけ");
+    assert_eq!(e.ledger("op-practice-0051").0, "failed");
 }
