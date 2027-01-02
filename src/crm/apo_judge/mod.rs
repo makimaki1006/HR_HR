@@ -14,6 +14,7 @@ use crate::crm::talk_review::config::DEFAULT_MODEL;
 use crate::handlers::sales_kpi::{ST_APO, ST_APO_BPO};
 
 pub mod judge;
+pub mod trial;
 pub mod worker;
 
 pub use worker::spawn_worker;

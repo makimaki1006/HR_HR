@@ -194,7 +194,10 @@ const REQUIRED_STAGES: &[&str] = &[
 
 /// 話の中で一度も中身のある下書きにならない部品 (「作っていません」の理由だけ) と、その訳。
 /// 中身が出るようになったら、ここから消さないと落ちる
-const REASON_ONLY: &[(&str, &str)] = &[];
+const REASON_ONLY: &[(&str, &str)] = &[(
+    "apo_quality",
+    "試しの判定は環境変数が入っているときだけ出す。中身は部品の試験で見る",
+)];
 
 /// その種類に、その項目があるか
 fn exists(kind: &str, name: &str) -> bool {

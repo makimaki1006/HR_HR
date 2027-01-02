@@ -55,6 +55,7 @@ pub mod sample;
 
 // 2-2 BPO のアポを FS に渡す
 pub mod apo_handover;
+pub mod apo_quality;
 
 // 2-3 前日の確認
 mod invite_mail;
@@ -163,6 +164,7 @@ static ALL: &[&dyn Drafter] = &[
     &sample::DRAFTER,
     // 2-2 BPO のアポを FS に渡す
     &apo_handover::DRAFTER,
+    &apo_quality::DRAFTER,
     // 2-3 前日の確認
     &premeeting::DRAFTER,
     // 2-4 BPO の取引の実施・未実施
