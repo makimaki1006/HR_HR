@@ -271,7 +271,12 @@ async fn 進めてはいけない組は_何も変えずに断る() {
             vec![("contract_start_date", "2099-01-07")],
             "契約開始日",
         ),
-        ("501", AT, vec![("contract_type", "継続契約")], "続きの契約"),
+        (
+            "501",
+            AT,
+            vec![("contract_type", "継続契約")],
+            "新しい契約ではない",
+        ),
     ];
     for t in ["再契約", "知らない種別"] {
         k.hs.lock().unwrap().extra = vec![("contract_type", t)];
