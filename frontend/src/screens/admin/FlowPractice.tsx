@@ -82,8 +82,23 @@ function Deals({ data, busy, send }: { data: FlowPractice; busy: boolean; send: 
                   <td>
                     <a className="w8-link" href={d.hubspot_url} target="_blank" rel="noreferrer">{d.name === '' ? `番号 ${d.id}` : d.name}</a>
                     {d.blocked !== '' && <div><strong>× 動かせません: {d.blocked}</strong></div>}
+                    {d.made !== '' && <div className="w8-subtle">HR_HR が作った{d.made}</div>}
                   </td>
-                  <td>{stageText(d)}</td>
+                  <td>
+                    {stageText(d)}
+                    {d.can_make.map((m) => (
+                      <div key={m.kind} style={{ marginTop: 6 }}>
+                        <button
+                          type="button"
+                          className="w8-button"
+                          disabled={busy || !data.ready}
+                          onClick={() => { send(() => apiPost<FlowPractice>(`${PATH}/make`, { deal_id: d.id, kind: m.kind }, WAIT)); }}
+                        >
+                          {m.label}を作る
+                        </button>
+                      </div>
+                    ))}
+                  </td>
                   <td>{d.added_by}（{jstText(d.added_at)}）</td>
                   <td><button type="button" className="w8-button" disabled={busy} onClick={() => { send(() => apiPost<FlowPractice>(`${PATH}/deals/remove`, { deal_id: d.id }, WAIT)); }}>外す</button></td>
                 </tr>
@@ -96,6 +111,9 @@ function Deals({ data, busy, send }: { data: FlowPractice; busy: boolean; send: 
         <strong>HubSpot の画面でステージを移すと、社内に本物の知らせが出ます。HubSpot は見るだけにしてください。</strong>
         社内に知らせが出るステージは、この枠の中だけで進めます。外すと、枠の中で進めた分は消えます。
         一覧にある間は、アポ数・成績・KPI・朝の知らせに数えません。外すのは、HubSpot の取引を消した後にしてください。
+      </p>
+      <p className="w8-note">
+        「取引を作る」は、1 回押すごとに HubSpot へ 1 件だけ作り、会社・担当者・元の取引と結び付けます。名前には必ず【練習】が付きます。
       </p>
     </div>
   );
@@ -191,8 +209,8 @@ function View({ initial, fixture }: { initial: FlowPractice; fixture: boolean })
 export const PRACTICE_FIXTURE: FlowPractice = {
   ready: true, on: true, stopped: false, stop_by: '', stop_at: '', problems: [],
   deals: [
-    { id: '7001', name: '【練習】架空運輸', blocked: '', frame_stage: 'アポ日確定', hubspot_stage: '未済', added_by: 'owner@example.com', added_at: '2027-01-05T01:00:00Z', hubspot_url: 'https://app.hubspot.com/' },
-    { id: '7002', name: '', blocked: '取引名に【練習】が入っていません', frame_stage: '', hubspot_stage: '', added_by: 'owner@example.com', added_at: '2027-01-05T01:05:00Z', hubspot_url: 'https://app.hubspot.com/' },
+    { id: '7001', made: '', can_make: [], name: '【練習】架空運輸', blocked: '', frame_stage: 'アポ日確定', hubspot_stage: '未済', added_by: 'owner@example.com', added_at: '2027-01-05T01:00:00Z', hubspot_url: 'https://app.hubspot.com/' },
+    { id: '7002', made: '', can_make: [], name: '', blocked: '取引名に【練習】が入っていません', frame_stage: '', hubspot_stage: '', added_by: 'owner@example.com', added_at: '2027-01-05T01:05:00Z', hubspot_url: 'https://app.hubspot.com/' },
   ],
   log: [
     { at: '2027-01-05T02:10:00Z', deal_id: '7001', act: 'Zoom の会議を作る', to: 'owner@example.com', summary: '架空運輸様 ご商談（2027-01-06T14:00）', by: 'owner@example.com', state: 'unknown', result: '返事がありませんでした', made: '', drafter: 'practice_meeting', draft_id: '会議@2027-01-06T14:00', can_settle: true, can_resend: false },

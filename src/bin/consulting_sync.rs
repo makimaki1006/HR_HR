@@ -85,6 +85,10 @@ async fn main() {
             },
             _ => None,
         };
+        tracing::info!(
+            "consulting sync (cron): {}",
+            rust_dashboard::flow::practice::exclude::load_once().await
+        );
         std::process::exit(rust_dashboard::consulting_sync::nightly::run_cron(trial).await);
     }
     // 写しのシートだけに使う道具 (HubSpot の鍵は要らない)
@@ -109,6 +113,10 @@ async fn main() {
             eprintln!("HubSpot のクライアントを作れません: {e}");
             std::process::exit(2)
         });
+    eprintln!(
+        "{}",
+        rust_dashboard::flow::practice::exclude::load_once().await
+    );
     let today = value("--today")
         .and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
         .unwrap_or_else(|| {

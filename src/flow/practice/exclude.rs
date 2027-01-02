@@ -49,13 +49,47 @@ pub(super) fn changed() {
     CHANGED.notify_one();
 }
 
-async fn reload(audit: &AuditDb) {
+/// 一覧を読み直す。読めたら `true`
+async fn reload(audit: &AuditDb) -> bool {
     match store::load(audit).await {
-        Ok(s) => set(s.deals.into_iter().map(|d| d.id).collect()),
+        Ok(s) => {
+            set(s.deals.into_iter().map(|d| d.id).collect());
+            return true;
+        }
         // 読めない間は、前に読めた一覧で外し続ける
         Err(e) => {
             tracing::warn!(error = %e, "練習の一覧を読めず、数から外す取引を更新できませんでした")
         }
+    }
+    false
+}
+
+/// 手で動かすコマンド・夜だけの機械から 1 回呼ぶ (アプリの起動は [`start`])。
+/// スイッチか監査 DB の設定が無ければ、練習の取引は数に残る。どうなったかを文で返す
+pub async fn load_once() -> String {
+    if !PracticeEnv::from_env().on {
+        return "FLOW_PRACTICE が入っていないので、練習の取引は数から外しません".into();
+    }
+    let get = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let (Some(url), Some(token)) = (get("AUDIT_TURSO_URL"), get("AUDIT_TURSO_TOKEN")) else {
+        return "⚠ AUDIT_TURSO_URL / AUDIT_TURSO_TOKEN が無いので、練習の取引が数に残ります".into();
+    };
+    let open = move || crate::db::turso_http::TursoDb::new(&url, &token).ok();
+    let db = tokio::task::spawn_blocking(open).await.ok().flatten();
+    let read = match db {
+        Some(t) => {
+            let audit = AuditDb::new(t, String::new());
+            let r = tokio::time::timeout(FIRST_WAIT, reload(&audit)).await;
+            // 通信の部品は、非同期の中で片付けると落ちるので別のスレッドで
+            let _ = tokio::task::spawn_blocking(move || drop(audit)).await;
+            r == Ok(true)
+        }
+        None => false,
+    };
+    if read {
+        format!("練習の取引 {} 件を数から外します", ids().len())
+    } else {
+        "⚠ 練習の一覧を読めなかったので、練習の取引が数に残ります".into()
     }
 }
 
@@ -106,16 +140,17 @@ fn only_practice(body: &Value) -> Option<Value> {
     (all <= MAX_FILTERS).then_some(b)
 }
 
-/// 件数だけを見る検索 (取引) の `total` から引く、練習の取引の数。練習の取引が無ければ HubSpot を呼ばない
-pub async fn in_total(client: &HubSpotClient, body: &Value) -> u64 {
-    let Some(b) = only_practice(body) else {
-        return 0;
+/// 件数だけを見る検索 (取引) の `total` から、練習の取引の数を引く。
+/// 0 件のとき・練習の取引が無いときは HubSpot を呼ばない
+pub async fn from_total(client: &HubSpotClient, body: &Value, total: u64) -> u64 {
+    let Some(b) = only_practice(body).filter(|_| total > 0) else {
+        return total;
     };
     match client.search("deals", b).await {
-        Ok(v) => v["total"].as_u64().unwrap_or(0),
+        Ok(v) => total.saturating_sub(v["total"].as_u64().unwrap_or(0)),
         Err(e) => {
             tracing::warn!(error = %e, "件数に入る練習の取引を数えられませんでした");
-            0
+            total
         }
     }
 }
@@ -168,6 +203,77 @@ pub(crate) mod tests {
         });
     }
 
+    /// 偽の HubSpot: 番号の条件が付いた検索には 1 件、ほかには `total` 件と答え、検索の数を数える
+    async fn hubspot(total: u64) -> (HubSpotClient, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let n = calls.clone();
+        let answer = move |axum::Json(b): axum::Json<Value>| {
+            n.fetch_add(1, Ordering::SeqCst);
+            let only = b.to_string().contains("hs_object_id");
+            async move { axum::Json(json!({"total": if only { 1 } else { total }, "results": []})) }
+        };
+        let app = axum::Router::new().fallback(answer);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let options = crate::hubspot::ClientOptions {
+            search_min_interval: Duration::from_millis(1),
+            ..Default::default()
+        };
+        let client = HubSpotClient::new("fake-key".into(), &base, options).unwrap();
+        (client, calls)
+    }
+
+    /// 営業KPI のシートの件数: 練習の分だけ減る。切・0 件なら検索は 1 回のまま
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 営業kpi_の件数から練習の分を引く() {
+        for (practice, total, want, searches) in [
+            (&["71"][..], 5, 4, 2),
+            (&["71"][..], 0, 0, 1),
+            (&[][..], 5, 5, 1),
+        ] {
+            let (client, calls) = hubspot(total).await;
+            let mut hs = crate::sales_kpi_sync::fetch::Hs::new(&client);
+            let f = json!([{"propertyName": "pipeline", "operator": "EQ", "value": "1"}]);
+            let n = ONLY.scope(these(practice), hs.count(f)).await.unwrap();
+            let sent = calls.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!((n, sent), (want, searches), "{practice:?} {total}");
+        }
+    }
+
+    /// 一覧に足す前に控えたアポも、数えるときに外れる
+    #[test]
+    fn 控えに残ったアポも数えない() {
+        use crate::crm::talk_review::{
+            apo_events::ApoEvent,
+            counts::{ApoDeal, CountsCache},
+        };
+        let day = "2026-11-10".parse().unwrap();
+        let event = |id: &str| ApoEvent {
+            day,
+            deal: ApoDeal {
+                deal_id: id.into(),
+                stage: "1".into(),
+                entered_ms: 0,
+                who: vec!["7".into()],
+            },
+        };
+        let c = CountsCache::default();
+        c.load_stored(vec![event("71"), event("72")]);
+        c.set_ready();
+        c.set_scanned();
+        assert_eq!(c.deals_in(day, day).0.len(), 2);
+        ONLY.sync_scope(these(&["71"]), || {
+            let (v, _) = c.deals_in(day, day);
+            assert_eq!(
+                v.iter().map(|d| d.deal_id.as_str()).collect::<Vec<_>>(),
+                ["72"]
+            );
+            assert_eq!(c.snapshot(day, day).deals.len(), 1);
+        });
+    }
+
     /// 数える所が、番号で外す関数を通っていること (外し忘れると、数に練習の取引が混ざる)
     #[test]
     fn 数える所は_練習の取引を外す() {
@@ -179,7 +285,7 @@ pub(crate) mod tests {
                 1,
             ),
             ("自分の項目", include_str!("../../crm/custom_metrics.rs"), 1),
-            ("アポ数", include_str!("../../crm/talk_review/counts.rs"), 1),
+            ("アポ数", include_str!("../../crm/talk_review/counts.rs"), 2),
             (
                 "アポの控え",
                 include_str!("../../crm/talk_review/apo_events.rs"),
