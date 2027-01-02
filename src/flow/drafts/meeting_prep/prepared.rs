@@ -42,6 +42,9 @@ pub(super) struct Sheet {
     pub warnings: Vec<String>,
     /// 「会社のサイト」の欄
     pub site: String,
+    /// 会社の採用ページの欄 (前の版で残したものには無い)
+    #[serde(default)]
+    pub recruit: Vec<(String, String)>,
 }
 
 impl Sheet {

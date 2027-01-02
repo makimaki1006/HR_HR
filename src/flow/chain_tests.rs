@@ -162,6 +162,12 @@ const PROPERTIES: &[(&str, &str)] = &[
          invoice_sending_method invoice_mail_address_1 postcode_invoice mailing_address kaiyaku bpo_3 bpo_4 bpo_23 \
          forbidden_destination_of_call mensetu syoudaku teian customer_sheet_url teiki_mtg_houkoku_data \
          date_of_next_action name_of_person_in_charge daihyou website_url oubo \
+         recruit_media_observed_list recruit_media_observed_job_count recruit_media_last_observed_at \
+         recruit_media_observation_status recruit_media_observed_job_categories recruit_media_salary_text \
+         recruit_media_recruit_reason recruit_media_hiring_count recruit_media_posting_start_date_observed \
+         recruit_media_posting_end_date_observed recruit_media_salary_change recruit_media_salary_changed_at \
+         recruit_media_content_change_categories recruit_media_content_changed_at recruit_media_posting_extended_at \
+         recruit_media_match_confidence recruit_media_observed_urls \
          billing_amount seikyuushobangou planned_deposit_date \
          nyuukin_1 nyuukin_2 nyuukin_3 nyuukin_4 nyuukin_5 nyuukin_6 \
          nyuukin_7 nyuukin_8 nyuukin_9 nyuukin_10 nyuukin_11 nyuukin_12 \
