@@ -14,7 +14,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 
 use super::gate::{Act, Gate, Stopped};
 use super::handover::Plan;
-use super::letters::{self, survey_from_env, Me};
+use super::letters::{self, survey_from_env, Customer, Me, Slot, Us};
 use super::mail::{Errand, FIRST_MTG};
 use super::steps::{is_done, run_one, unsure, Step, Tail, Talk, FRAME, MAIL, MAX_STEPS};
 use super::store::{self, LogRow};
@@ -230,7 +230,7 @@ async fn plan(gate: &Gate, deal_id: &str) -> Result<Plan, Stopped> {
                         && r.draft_id.starts_with(FIRST_MTG)
                         && r.draft_id != errand.name()
                 });
-                let letter = move |us: &_, me: &_, to: &_, slot: &_| {
+                let letter = move |us: &Us, me: &Me, to: &Customer, slot: &Slot| {
                     letters::first_mtg(us, me, to, slot, again, survey_from_env().as_deref())
                 };
                 match (tail.next(gate, hs, deal_id, &errand, talk, letter)).await? {

@@ -17,7 +17,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 
 use super::config::PracticeEnv;
 use super::gate::{Act, Change, Gate, Stopped};
-use super::letters::{self, Me};
+use super::letters::{self, Customer, Me, Slot, Us};
 use super::mail::{Errand, INVITE};
 use super::steps::{
     is_done, run_one, unsure, Next, Step, Tail, Talk, FRAME, MAIL, MAX_STEPS, SETTLE_SECS, WRITE,
@@ -246,7 +246,7 @@ async fn plan(
                         .and_then(|s| parse_hubspot_time(&s))
                         .is_some_and(|t| t.date_naive() == today);
                     let confirm = today >= cs_assigned::calendar(&[]).sub(at.date(), 1);
-                    let letter = move |us: &_, me: &_, to: &_, slot: &_| {
+                    let letter = move |us: &Us, me: &Me, to: &Customer, slot: &Slot| {
                         letters::invite(us, me, to, slot, called_today, confirm, None)
                     };
                     match (tail.next(gate, hs, deal_id, errand, talk, letter)).await? {
