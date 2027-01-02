@@ -2023,11 +2023,11 @@ impl Rule {
                     .into(),
             ));
         }
-        if self.one_team_until_leads
-            && (self.kind != RuleKind::Calendar || !self.for_unit_leads())
+        if self.one_team_until_leads && (self.kind != RuleKind::Calendar || !self.for_unit_leads())
         {
             e.push(p(
-                "one_team_until_leads は、担当がユニット長の calendar の決まりにだけ書けます".into(),
+                "one_team_until_leads は、担当がユニット長の calendar の決まりにだけ書けます"
+                    .into(),
             ));
         }
         if self.overdue_people && (self.kind != RuleKind::Calendar || !self.for_unit_leads()) {

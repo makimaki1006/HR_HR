@@ -22,6 +22,7 @@ export default function OneOnOne(props: DraftViewProps) {
               名前かチームで探す{" "}
               <input
                 type="search"
+                className="rounded border border-slate-500 px-2 py-1"
                 value={word}
                 onChange={(e) => {
                   setWord(e.currentTarget.value);

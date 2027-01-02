@@ -2038,10 +2038,7 @@ fn ユニット長の決まりは確かめたユニットごとに1つ出る() {
         super::detect::unit_of_key("J05b", &tasks[0].key),
         Some(super::rules::PROVISIONAL_UNIT)
     );
-    assert_ne!(
-        tasks[0].assignee_source,
-        super::AssigneeSource::Confirmed
-    );
+    assert_ne!(tasks[0].assignee_source, super::AssigneeSource::Confirmed);
     assert!(run.run("J01c", &[]).tasks.is_empty());
     for (k, v) in [
         ("ユニット長:第1", "lead1@example.com"),

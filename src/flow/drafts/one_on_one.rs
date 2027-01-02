@@ -565,6 +565,18 @@ fn sheet(
     match &m.numbers {
         Some((before, now)) => {
             for (k, (_, label)) in METRICS.iter().enumerate() {
+                if k == 0 && (calls_missing(before) || calls_missing(now)) {
+                    let show = |v: &[u64; 5]| match calls_missing(v) {
+                        true => "数えられていません".to_string(),
+                        false => v[0].to_string(),
+                    };
+                    b.push_str(&format!(
+                        "・{label}：{} → {}（接触の記録はあるので、0 件ではありません）\n",
+                        show(before),
+                        show(now)
+                    ));
+                    continue;
+                }
                 b.push_str(&format!("・{label}：{} → {}\n", before[k], now[k]));
             }
         }
@@ -667,11 +679,33 @@ static AI_MEMORY: LazyLock<Mutex<HashMap<(String, String), AiSlot>>> =
 /// 同時に呼ぶ数
 static AI_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
+/// 架電の記録が無い週か。接触があるのに架電が 0 件なら、電話の番号と人の対応が無いなどで数えられていない
+fn calls_missing(v: &[u64; 5]) -> bool {
+    v[0] == 0 && v[1] > 0
+}
+
+/// 商談メモの × の意味。項目の名前だけを渡すと、AI が「未記入」と読み違える
+fn missed_means(label: &str) -> &str {
+    match label {
+        "担当者のいいね" => "担当者から、提案への好感や納得を引き出せなかった",
+        "費用NGなし（担当者単位）" => "担当者に、高い・予算が無いと言われた",
+        "決済フロー明確（登場人物、手法、期間）" => "決裁の流れが分からなかった",
+        "決裁者が明確" => "決裁者がだれか分からなかった",
+        "現状施策の把握" => "先方がいま行っている採用のやり方を聞けなかった",
+        "新たなに検討してる競合情報" => "ほかに検討しているサービスを聞けなかった",
+        other => other,
+    }
+}
+
 /// 渡す材料。顧客名 (商談の題名) は入れない
 fn prompt(m: &Material) -> String {
     let mut b = String::new();
     if let Some((before, now)) = &m.numbers {
         for (k, (_, label)) in METRICS.iter().enumerate() {
+            // 数えられていない架電を「0 件」と読ませない
+            if k == 0 && (calls_missing(before) || calls_missing(now)) {
+                continue;
+            }
             b.push_str(&format!(
                 "{label}: 前の週 {}、この週 {}\n",
                 before[k], now[k]
@@ -681,7 +715,7 @@ fn prompt(m: &Material) -> String {
     let calls = m.calls.as_deref().unwrap_or(&[]);
     for (title, bad, of, advice) in weak_items(calls) {
         b.push_str(&format!(
-            "電話でできていない項目: {title}（対象 {of} 本のうち {bad} 本）。助言: {advice}\n"
+            "つながった電話の話し方で、できていなかったこと: {title}（対象 {of} 本のうち {bad} 本）。助言: {advice}\n"
         ));
     }
     for (title, quote, ..) in good_quotes(calls) {
@@ -693,7 +727,8 @@ fn prompt(m: &Material) -> String {
         .flatten()
         .filter(|x| !x.missed().is_empty())
     {
-        b.push_str(&format!("商談メモで × の項目: {}\n", x.missed().join("、")));
+        let missed: Vec<&str> = x.missed().iter().map(|k| missed_means(k)).collect();
+        b.push_str(&format!("商談で足りなかったこと: {}\n", missed.join("、")));
     }
     format!(
         "営業の上長が、部下との 1on1 で話すとよいことを、次の材料だけから 3 つまで書いてください。\n\
@@ -1530,6 +1565,26 @@ mod tests {
         assert_eq!(got, ["架電が 120 件に増えた理由を聞く"]);
     }
 
+    #[test]
+    fn 数えられていない架電と_商談の足りなかったことを読み違えさせない() {
+        let m = Material {
+            numbers: Some(([120, 8, 0, 0, 0], [0, 15, 1, 0, 0])),
+            meetings: Some(vec![Meeting {
+                marks: vec![("費用NGなし（担当者単位）".into(), false)],
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let w = window(KEY).unwrap();
+        let text = sheet(&m, None, w).body_text.unwrap();
+        assert!(text.contains("・架電：120 → 数えられていません"));
+        let p = prompt(&m);
+        assert!(!p.contains("架電:") && p.contains("接触: 前の週 8、この週 15"));
+        assert!(p.contains("高い・予算が無いと言われた") && !p.contains('×'));
+        // 本当に電話していない週は 0 のまま
+        assert!(!calls_missing(&[0, 0, 0, 0, 0]));
+    }
+
     /// 本物の数・商談メモ・電話の文字起こしで、3 人分の AI のまとめと、仮の 1 チームの全員分 (AI なし) を作る。
     /// 読むだけで、判定 (MiniMax) は 1 人 2 本。結果は `ONE_ON_ONE_OUT` のファイルに書く (名前が入るのでリポジトリの外へ)。
     /// `NUMBERS_JSON=... ONE_ON_ONE_OUT=... cargo test --lib 本物の材料で -- --ignored --nocapture`
@@ -1560,6 +1615,11 @@ mod tests {
 
         let started = std::time::Instant::now();
         let all = one_team(&t, &ctx, w).await.unwrap();
+        std::fs::write(
+            format!("{}.json", env("ONE_ON_ONE_OUT")),
+            serde_json::to_string(&all).unwrap(),
+        )
+        .unwrap();
         println!(
             "全員分: {} 枚・{:.1} 秒",
             all.len() - 1,
