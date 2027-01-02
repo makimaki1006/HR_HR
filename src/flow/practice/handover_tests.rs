@@ -433,6 +433,18 @@ async fn 予定は_返事が無くても_入れ直して2つにならない() {
     assert_eq!(*cal.patched.lock().unwrap(), 1);
 }
 
+/// 練習の日付を先へ進めてからアポに入れても、選んだ FS を覚えている
+#[tokio::test(flavor = "multi_thread")]
+async fn 練習の日付が先でも_選ぶと続く() {
+    let k = kit("602").await;
+    let day = chrono::NaiveDate::from_ymd_opt(2028, 1, 5);
+    store::set_clock(&k.audit, day, BOSS).await.unwrap();
+    k.apo(BPO).await;
+    let p = k.go(Some("501")).await;
+    assert!(!p.needs_pick, "{p:?}");
+    assert_eq!(states(&p), [Some(S::Done), Some(S::Done)]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn 同時に押しても1回ずつ() {
     let k = kit("602").await;

@@ -143,6 +143,21 @@ impl<'a> Tail<'a> {
             .is_some_and(|r| is_done(r) && !url.is_empty() && !r.summary.contains(&url))
     }
 
+    /// 最後に届いたメールが別の日時のもので、今の日時の分は前に送ってある (A → B → A と戻した)。
+    /// 同じ用件は 2 通送らないので、顧客には B のままに見えている
+    pub fn behind(&self, kind: &str) -> Option<String> {
+        let last = (self.rows.iter())
+            .find(|r| r.drafter == MAIL && is_done(r) && r.draft_id.starts_with(kind))?;
+        let now = self.mail.filter(|r| is_done(r))?;
+        let (_, at) = split_meeting_id(&last.draft_id)?;
+        (last.draft_id != now.draft_id).then(|| {
+            format!(
+                "最後に送った案内は、別の日時（{}）のものです。今の日時の案内は前に送ってあり、もう 1 通は送らないので、日時が戻ったことは人が知らせてください",
+                at.format("%Y/%m/%d %H:%M")
+            )
+        })
+    }
+
     pub fn steps(&self, labels: [&'static str; 3]) -> [Step; 3] {
         let mut s = [
             Step::of(labels[0], self.meeting),

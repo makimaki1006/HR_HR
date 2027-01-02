@@ -230,6 +230,16 @@ async fn 選び直すと新しい分を出し_前の会議は残して知らせ�
     assert_eq!(p.notes.len(), 1);
     assert!(p.notes[0].contains("カレンダーの予定") && p.notes[0].contains("2099/01/06 14:00"));
     assert_eq!(k.record(FIRST_MTG_DATE).await, "2099-01-07");
+    {
+        let sent = k.sent.lock().unwrap();
+        let subjects: Vec<_> = (sent.iter())
+            .filter_map(|a| match a {
+                Act::Mail { subject, .. } => Some(subject.contains("日時変更")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(subjects, [false, true]);
+    }
     // 人だけが変わった: 同じ日時の案内は 2 通送らず、人に知らせてもらう
     let p = k.pick("601", LATER).await.unwrap();
     assert_eq!(p.fs, "架空 花子");
@@ -240,6 +250,10 @@ async fn 選び直すと新しい分を出し_前の会議は残して知らせ�
     let p = k.pick("501", AT).await.unwrap();
     assert_eq!(states(&p), ALL);
     assert_eq!(p.steps[1].url, "https://zoom.example/j/1");
+    assert!(p
+        .notes
+        .iter()
+        .any(|n| n.contains("別の日時（2099/01/07 10:00）")));
     assert_eq!((k.did(), k.sent()), ((0, 3), (3, 2)));
 }
 
@@ -259,6 +273,20 @@ async fn 進めてはいけない組は_何も変えずに断る() {
         ),
         ("501", AT, vec![("contract_type", "継続契約")], "続きの契約"),
     ];
+    for t in ["再契約", "知らない種別"] {
+        k.hs.lock().unwrap().extra = vec![("contract_type", t)];
+        assert!(k.pick("501", AT).await.is_err(), "{t}");
+    }
+    // 練習の日付が、その日を過ぎている
+    k.hs.lock().unwrap().extra = vec![];
+    let day = chrono::NaiveDate::from_ymd_opt(2028, 1, 5);
+    store::set_clock(&k.audit, day, BOSS).await.unwrap();
+    let r = k.pick("501", "2028-01-04T14:00").await;
+    assert!(
+        matches!(&r, Err(Stopped(m)) if m.contains("過ぎています")),
+        "{r:?}"
+    );
+    store::set_clock(&k.audit, None, BOSS).await.unwrap();
     for (cs, at, extra, why) in cases {
         k.hs.lock().unwrap().extra = extra;
         let r = k.pick(cs, at).await;
@@ -281,7 +309,10 @@ async fn 進めてはいけない組は_何も変えずに断る() {
         assert_eq!((k.did(), k.sent()), ((0, 0), (0, 0)));
     }
     // 開始日の当日は進む。スイッチが切なら何も読まない
-    k.hs.lock().unwrap().extra = vec![("contract_start_date", "2099-01-06")];
+    k.hs.lock().unwrap().extra = vec![
+        ("contract_start_date", "2099-01-06"),
+        ("contract_type", "新規契約"),
+    ];
     assert_eq!(states(&k.pick("501", AT).await.unwrap()), ALL);
     let off = kit_with(env("0"), "602").await;
     assert!(off.pick("501", AT).await.is_err());

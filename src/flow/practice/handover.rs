@@ -76,6 +76,7 @@ async fn plan(
     let state =
         (store::load(audit).await).map_err(|_| Stopped::from("練習の一覧を読めませんでした"))?;
     let frame = (state.deals.iter().find(|d| d.id == deal_id)).ok_or("練習の一覧に無い取引です")?;
+    let practice_now = store::now_at(state.clock);
     let entered_key = |s: &str| format!("hs_v2_date_entered_{s}");
     let entered_keys = APO_STAGES.map(entered_key);
     let mut props = vec![
@@ -104,10 +105,14 @@ async fn plan(
             ..Default::default()
         });
     }
-    let entered = prop(&entered_key(&stage)).and_then(|s| parse_hubspot_time(&s));
     let rows = (store::log_of(audit, deal_id, now).await)
         .map_err(|_| Stopped::from("実行の記録を読めませんでした"))?;
     let at = |r: &LogRow| parse_hubspot_time(&r.started_at);
+    // 枠の中で移したときは、動かした時刻で見る (ステージに入った時刻は練習の日付なので、記録の時刻と比べられない)
+    let moved = (rows.iter())
+        .find(|r| r.drafter == FRAME && is_done(r) && r.summary.contains("ステージ: "))
+        .and_then(at);
+    let entered = moved.or_else(|| prop(&entered_key(&stage)).and_then(|s| parse_hubspot_time(&s)));
     let (owners, _) = (read_owners(hs).await).map_err(|e| Stopped(e.0))?;
     let setting = setting_of(audit, &FS_TEAM).await;
     let team = setting.as_str().unwrap_or("新規営業").trim().to_string();
@@ -145,7 +150,7 @@ async fn plan(
             (None, _) => "取引に商談の日がありません。入れると続きが動きます".into(),
             _ => "取引に商談の時刻が無いか、読めません。入れると続きが動きます".into(),
         };
-    } else if start.is_some_and(|t| t <= now) {
+    } else if start.is_some_and(|t| t <= practice_now) {
         p.message = "商談の日時が過ぎています。日時を直すと続きが動きます".into();
     }
     if bpo && (needs_pick || !picks.is_empty()) {
@@ -178,6 +183,7 @@ async fn plan(
                 .into(),
         );
     }
+    p.notes.extend(tail.behind(INVITE));
 
     // ── 次の段 ──
     let mine = |r: &LogRow| {
@@ -235,8 +241,10 @@ async fn plan(
                         at,
                         minutes,
                     };
-                    let today = now.with_timezone(&jst()).date_naive();
-                    let called_today = entered.is_some_and(|t| t.date_naive() == today);
+                    let today = practice_now.date_naive();
+                    let called_today = prop(&entered_key(&stage))
+                        .and_then(|s| parse_hubspot_time(&s))
+                        .is_some_and(|t| t.date_naive() == today);
                     let confirm = today >= cs_assigned::calendar(&[]).sub(at.date(), 1);
                     let letter = move |us: &_, me: &_, to: &_, slot: &_| {
                         letters::invite(us, me, to, slot, called_today, confirm, None)

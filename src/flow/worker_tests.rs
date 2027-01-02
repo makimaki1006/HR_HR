@@ -4714,8 +4714,8 @@ async fn 練習の行は枠の中のステージから出て_hubspotの取引は
             .collect()
     };
 
-    let deals = store::load(&audit).await.unwrap().deals;
-    pf.refresh(&client, &audit, &deals, &[], false).await;
+    let s = store::load(&audit).await.unwrap();
+    pf.refresh(&client, &audit, &s, &[], false).await;
     let snap = pf.flow().snapshot();
     assert!(snap.as_of.is_some(), "{:?}", snap.problems);
     assert!(rows("J06").is_empty(), "HubSpot では未済のまま");
@@ -4731,8 +4731,8 @@ async fn 練習の行は枠の中のステージから出て_hubspotの取引は
         .await
         .unwrap());
     let before = st.lock().unwrap().requests.len();
-    let deals = store::load(&audit).await.unwrap().deals;
-    pf.refresh(&client, &audit, &deals, &[], false).await;
+    let s = store::load(&audit).await.unwrap();
+    pf.refresh(&client, &audit, &s, &[], false).await;
     let j06 = rows("J06");
     assert_eq!(j06.len(), 1, "{:?}", pf.flow().snapshot().problems);
     assert_eq!(j06[0].object_id, "7001");
@@ -4743,7 +4743,7 @@ async fn 練習の行は枠の中のステージから出て_hubspotの取引は
 
     // 枠が変わらなければ回さない
     let before = st.lock().unwrap().requests.len();
-    pf.refresh(&client, &audit, &deals, &[], false).await;
+    pf.refresh(&client, &audit, &s, &[], false).await;
     assert_eq!(st.lock().unwrap().requests.len(), before);
 
     let titles: Vec<String> = (pf.flow().snapshot().tasks.iter())
@@ -4776,4 +4776,185 @@ async fn 見え方を付けた複製は書き込みを断る() {
     assert!(r.is_err());
     assert!(st.lock().unwrap().requests.is_empty());
     assert!(client.sees_deal("7001") && !seen.sees_deal("7001"));
+}
+
+/// 練習の一覧の取引は、本物の一覧にも件数にも入らない。スイッチが切・一覧が空なら、今までと同じ読み方
+#[tokio::test(flavor = "multi_thread")]
+async fn 練習の取引は本物の一覧と件数から外れる() {
+    use super::practice::config::PracticeEnv;
+    use super::practice::{cycle::real_only_with, store};
+    use crate::hubspot::lens::DealLens;
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let found = |id: &str| ("1095457875".to_string(), bpo_apo(id));
+    let (client, st) = start_fake(Fake {
+        results: vec![found("7001"), found("9001")],
+        totals: vec![("担当".into(), 40)],
+        objects: vec![(
+            ("deals".into(), "7001".into()),
+            bpo_apo("7001")["properties"].clone(),
+        )],
+        ..Default::default()
+    })
+    .await;
+    let (on, off) = (
+        PracticeEnv {
+            on: true,
+            ..Default::default()
+        },
+        PracticeEnv::default(),
+    );
+    let held = Default::default();
+    let j06 = |flow: &FlowState| -> Vec<String> {
+        (flow.snapshot().tasks.iter())
+            .filter(|t| t.junction == "J06")
+            .map(|t| t.object_id.clone())
+            .collect()
+    };
+
+    // 一覧が空なら、読む回数も結果も変わらない
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, Some(&audit), at(NOW), "1").await;
+    let plain = st.lock().unwrap().requests.len();
+    let seen = real_only_with(&on, &client, Some(&audit), &held).await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&seen, Some(&audit), at(NOW), "1").await;
+    assert_eq!(st.lock().unwrap().requests.len(), plain * 2);
+    assert_eq!(j06(&flow).len(), 2);
+
+    assert!(store::add(&audit, "7001", "boss@example.com")
+        .await
+        .unwrap());
+    // スイッチが切なら、一覧に入っていても今までどおり
+    let seen = real_only_with(&off, &client, Some(&audit), &held).await;
+    assert!(!seen.hides_deal("7001", "架空取引7001"));
+    // 名前に【練習】があれば、スイッチが切でも・一覧に無くても除く
+    assert!(seen.hides_deal("7009", "【練習】架空"));
+    // 前に読んだ記録に残っていても、次の周回で消える
+    let seen = real_only_with(&on, &client, Some(&audit), &held).await;
+    let later = at(NOW) + chrono::Duration::minutes(1);
+    flow.run_cycle(&seen, Some(&audit), later, "1").await;
+    assert_eq!(j06(&flow), ["9001"]);
+    // 読み直しても入らない
+    let flow = flow_with_config().await;
+    flow.run_cycle(&seen, Some(&audit), at(NOW), "1").await;
+    assert_eq!(j06(&flow), ["9001"]);
+    // 一覧を読めなければ、前に読めた一覧で外す
+    let seen = real_only_with(&on, &client, None, &held).await;
+    assert!(seen.hides_deal("7001", "") && !seen.hides_deal("9001", ""));
+
+    // 件数は、条件に合う練習の取引の分だけ引く。1 件だけ読む検索でも、残りの 1 件が返る
+    let lens = DealLens::hiding(&["7001".into()], "【練習】", Default::default());
+    let seen = client.with_lens(Arc::new(lens));
+    let body = |stage: &str, name: &str| {
+        json!({ "filterGroups": [{ "filters": [
+            { "propertyName": "dealstage", "operator": "EQ", "value": stage }] }],
+            "properties": [name], "limit": 1 })
+    };
+    let v = (seen.search("deals", body("1095457875", "担当")).await).unwrap();
+    assert_eq!(v["total"], 39);
+    assert_eq!(v["results"].as_array().unwrap().len(), 1);
+    assert_eq!(v["results"][0]["id"], "9001");
+    let v = (seen.search("deals", body("10", "担当")).await).unwrap();
+    assert_eq!(v["total"], 40, "条件に合わない練習の取引は引かない");
+
+    // 一覧を一度も読めていなくても、名前に【練習】のある取引は出ず、件数を見る検索では次の 1 件が返る
+    let mut named = bpo_apo("7005");
+    named["properties"]["dealname"] = json!("【練習】架空運輸");
+    st.lock().unwrap().results = vec![("1095457875".into(), named), found("9001")];
+    for seen in [
+        real_only_with(&on, &client, None, &Default::default()).await,
+        real_only_with(&off, &client, Some(&audit), &held).await,
+    ] {
+        let flow = flow_with_config().await;
+        flow.run_cycle(&seen, Some(&audit), at(NOW), "1").await;
+        assert_eq!(j06(&flow), ["9001"]);
+        let v = (seen.search("deals", body("1095457875", "担当")).await).unwrap();
+        assert_eq!(
+            (&v["total"], &v["results"][0]["id"]),
+            (&json!(39), &json!("9001"))
+        );
+    }
+}
+
+/// 契約日は変えず、練習の日付だけを満了の 60 日前へ進めると継続の行が出る。戻すと消える
+#[tokio::test(flavor = "multi_thread")]
+async fn 練習の日付を満了の60日前へ進めると継続の行が出る() {
+    use super::practice::cycle::PracticeFlow;
+    use super::practice::{gate::StageTo, store};
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let today = store::now_at(None).date_naive();
+    let end = today + chrono::Duration::days(180);
+    let props = json!({
+        "dealname": "【練習】架空運輸", "pipeline": "21596025", "dealstage": "52016155",
+        "consultant": "201", "hubspot_owner_id": "101",
+        "contract_start_date": today.to_string(), "contract_expiration_date": end.to_string(),
+        "hs_v2_date_entered_current_stage": chrono::Utc::now().to_rfc3339()
+    });
+    let (client, _st) = start_fake(Fake {
+        objects: vec![(("deals".into(), "7001".into()), props)],
+        ..Default::default()
+    })
+    .await;
+    assert!(store::add(&audit, "7001", "boss@example.com")
+        .await
+        .unwrap());
+    let pf = PracticeFlow::default();
+    let stored = StoredSettings {
+        config: Some(config()),
+        ..Default::default()
+    };
+    pf.flow().set_settings(stored).await;
+    let j24 = || {
+        let snap = pf.flow().snapshot();
+        assert!(snap.as_of.is_some(), "{:?}", snap.problems);
+        (snap.tasks.iter()).any(|t| t.junction == "J24" && t.object_id == "7001")
+    };
+
+    let s = store::load(&audit).await.unwrap();
+    pf.refresh(&client, &audit, &s, &[], false).await;
+    assert!(!j24());
+    let steps = pf.steps(&client, &audit, &s).await.unwrap();
+    assert!(steps.windows(2).all(|w| w[0].date <= w[1].date));
+    let to = (steps.iter().find(|x| x.label == "満了の 60 日前")).unwrap();
+    assert_eq!(to.date, (end - chrono::Duration::days(60)).to_string());
+
+    // 進める: 枠の中で入ったステージの時刻も、練習の日付になる
+    let day = to.date.parse().unwrap();
+    store::set_clock(&audit, Some(day), "boss@example.com")
+        .await
+        .unwrap();
+    let s = store::load(&audit).await.unwrap();
+    pf.refresh(&client, &audit, &s, &[], false).await;
+    assert!(j24(), "{:?}", pf.flow().snapshot().problems);
+    let steps = pf.steps(&client, &audit, &s).await.unwrap();
+    assert!(steps.iter().all(|x| x.date > to.date), "過ぎた日は出さない");
+    let stage = StageTo {
+        pipeline_id: "21596025".into(),
+        stage_id: "52016155".into(),
+        label: "架空".into(),
+    };
+    let none = Default::default();
+    assert!(store::advance(&audit, "7001", None, Some(&stage), &none)
+        .await
+        .unwrap());
+    let s = store::load(&audit).await.unwrap();
+    let at = s.deals[0].values["hs_v2_date_entered_current_stage"].clone();
+    let at = super::detect::parse_hubspot_time(&at.unwrap()).unwrap();
+    assert_eq!(
+        at.with_timezone(&super::detect::jst()).date_naive(),
+        s.clock.unwrap()
+    );
+
+    // 戻す
+    assert!(
+        store::set_clock(&audit, Some(today - chrono::Duration::days(1)), "b")
+            .await
+            .is_err()
+    );
+    store::set_clock(&audit, None, "boss@example.com")
+        .await
+        .unwrap();
+    let s = store::load(&audit).await.unwrap();
+    pf.refresh(&client, &audit, &s, &[], false).await;
+    assert!(!j24());
 }

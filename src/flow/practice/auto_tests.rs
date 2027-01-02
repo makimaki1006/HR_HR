@@ -79,12 +79,12 @@ fn row(
     }
 }
 fn names(f: &Facts, now: DateTime<FixedOffset>) -> Vec<String> {
-    let due = f.due(&us(), &calendar(&[]), now);
+    let due = f.due(&us(), &calendar(&[]), now, now);
     due.iter().map(|(e, _)| e.name()).collect()
 }
 
 #[test]
-fn 五本の文() {
+fn 四本の文() {
     let (u, fs, c) = (us(), me("見本 太郎", "boss@example.com"), customer());
     let s = slot(t(1, 13, 14));
     let l = letters::invite(
@@ -122,13 +122,25 @@ fn 五本の文() {
     assert!(l
         .body
         .contains("このメールへのご返信でご希望の日時をお知らせください"));
-    let l = letters::assigned(&u, &fs, &c, NaiveDate::from_ymd_opt(2027, 2, 1));
-    assert!(l
-        .body
-        .contains("契約開始日は2027年2月1日（月）でございます。"));
-    assert!(l.body.contains("日時は、あらためてご案内いたします"));
-    let l = letters::first_mtg(&u, &fs, &c, &s);
-    assert!(l.body.contains("・職場の写真（あれば）"));
+    let s = Slot { minutes: 90, ..s };
+    let form = Some("https://example.com/enquete");
+    let l = letters::first_mtg(&u, &fs, &c, &s, false, form);
+    assert_eq!(
+        l.subject,
+        "【担当のご挨拶と初回お打ち合わせのご案内】架空株式会社 見本 太郎"
+    );
+    assert!(l.body.ends_with(
+        "と申します。\n\nこのたび、貴社の採用支援につきまして、私見本 太郎が担当させていただくこととなりましたので、ご報告申し上げます。\n\n\
+         初回のお打ち合わせについて、下記にzoomURLを記載致しますので、お時間になりましたらご入室をお願い致します。\n\n\
+         【お打ち合わせに関しまして】\n日時：2027年1月13日（水） 14:00〜15:30\n\nURL：https://example.com/zoom/1\n\n\
+         つきましては、次のご用意をお願いいたします。\n・今お使いの求人票（ハローワークに掲載中のものなど）\n\
+         ・事前アンケートへのご回答（初回お打ち合わせの前日まで、所要時間：5〜10分程度）\nhttps://example.com/enquete\n\n\
+         ご都合が合わなくなった場合は、このメールへのご返信でご希望の日時をお知らせください。\n\n\
+         ご不明点やご相談等ございましたら、どうぞお気軽にご連絡くださいませ。\n見本 花子様とお話しできますことを心より楽しみにしております。\n何卒よろしくお願い申し上げます。"
+    ), "{}", l.body);
+    let l = letters::first_mtg(&u, &fs, &c, &s, true, None);
+    assert!(l.subject.contains("日時変更") && l.body.contains("変更いたします"));
+    assert!(!l.body.contains("アンケート") && !l.body.contains("このたび"));
     let l = letters::applied(
         &u,
         &fs,
@@ -143,11 +155,11 @@ fn 五本の文() {
     assert!(!l.body.contains("面接") && !l.body.contains("日程"));
 }
 
-/// 1/18 (月) 14 時の商談。案内は 1/13 に送ってある
-fn invited(sent: DateTime<FixedOffset>, state: FlowActionState) -> Facts {
+/// 1/18 (月) 14 時の商談。`confirm` は案内が日時の確認を兼ねているか
+fn invited(confirm: bool, state: FlowActionState) -> Facts {
     let at = t(1, 18, 14);
     let fs = me("見本 太郎", "boss@example.com");
-    let l = letters::invite(&us(), &fs, &customer(), &slot(at), true, false, None);
+    let l = letters::invite(&us(), &fs, &customer(), &slot(at), true, confirm, None);
     Facts {
         customer: Some(customer()),
         sales: Some(fs),
@@ -157,7 +169,7 @@ fn invited(sent: DateTime<FixedOffset>, state: FlowActionState) -> Facts {
             Errand::Invite(at).name(),
             &format!("{}\n{}", l.subject, l.body),
             "g",
-            sent,
+            now(1, 3, 10),
             state,
         )],
         ..Default::default()
@@ -167,7 +179,7 @@ fn invited(sent: DateTime<FixedOffset>, state: FlowActionState) -> Facts {
 #[test]
 fn 前日の知らせは_前の営業日の9時から() {
     let want = vec!["前日の知らせ@2027-01-18T14:00".to_string()];
-    let f = invited(now(1, 13, 10), Done);
+    let f = invited(false, Done);
     // 月曜の商談なので金曜の 9 時
     for (when, yes) in [
         (now(1, 14, 12), false),
@@ -184,12 +196,12 @@ fn 前日の知らせは_前の営業日の9時から() {
             "{when}"
         );
     }
-    let due = f.due(&us(), &calendar(&[]), now(1, 15, 9));
+    let due = f.due(&us(), &calendar(&[]), now(1, 15, 9), now(1, 3, 9));
     assert!(due[0].1.body.contains("URL：https://example.com/zoom/1"));
-    // 案内を当日・前の営業日に送っていれば、1 通にまとまっている
-    assert!(names(&invited(now(1, 15, 8), Done), now(1, 15, 9)).is_empty());
+    // 案内が日時の確認を兼ねていれば送らない
+    assert!(names(&invited(true, Done), now(1, 15, 9)).is_empty());
     // 案内が済んでいない・日時が変わった・日時が読めない
-    assert!(names(&invited(now(1, 13, 10), Unknown), now(1, 15, 9)).is_empty());
+    assert!(names(&invited(false, Unknown), now(1, 15, 9)).is_empty());
     for at in [Some(t(1, 19, 14)), None] {
         let f = Facts {
             meeting_at: at,
@@ -201,7 +213,7 @@ fn 前日の知らせは_前の営業日の9時から() {
 
 #[test]
 fn 一度送った文は送らず_できなかった文だけ3回まで() {
-    let mut f = invited(now(1, 13, 10), Done);
+    let mut f = invited(false, Done);
     let name = Errand::DayBefore(t(1, 18, 14)).name();
     let add = |f: &mut Facts, h, s| {
         f.log.insert(
@@ -212,6 +224,9 @@ fn 一度送った文は送らず_できなかった文だけ3回まで() {
     add(&mut f, 9, Failed);
     assert!(names(&f, now(1, 15, 9)).is_empty(), "10 分あける");
     assert_eq!(names(&f, now(1, 15, 10)).len(), 1);
+    // 練習の日付だけが進んでいても、やり直しの間は実際の時計で数える
+    let due = |real| f.due(&us(), &calendar(&[]), now(1, 18, 9), real).len();
+    assert_eq!((due(now(1, 15, 9)), due(now(1, 15, 10))), (0, 1));
     for s in [Done, Unknown, FlowActionState::Reserved] {
         let mut g = f.clone();
         add(&mut g, 10, s);
@@ -258,7 +273,7 @@ async fn 読んで送るのは_許した相手にだけ() {
         };
         Json(match path.as_str() {
             "/crm/v3/objects/deals/7001" => json!({"id": "7001", "properties": {
-                "dealname": "【練習】架空", "dealstage": "1", "consultant": "501",
+                "dealname": "【練習】架空", "consultant": "501",
                 "hubspot_owner_id": null, "scheduled_business_meeting_date": null, "bpo_23": null, "jikan": null},
                 "associations": {"contacts": {"results": [{"id": "31", "type": "deal_to_contact"}, {"id": "32", "type": "deal_to_contact"}]},
                                  "companies": {"results": [{"id": "41", "type": "deal_to_company"}]}}}),
@@ -297,7 +312,7 @@ async fn 読んで送るのは_許した相手にだけ() {
         )
         .unwrap(),
     );
-    let (audit, _conn) = start_sqlite_audit().await;
+    let (audit, conn) = start_sqlite_audit().await;
     store::add(&audit, "7001", "boss@example.com")
         .await
         .unwrap();
@@ -319,21 +334,44 @@ async fn 読んで送るのは_許した相手にだけ() {
             Box::pin(async {
                 Out::Done {
                     text: "ok".into(),
-                    made: "g".into(),
+                    made: "https://example.com/zoom/9".into(),
                 }
             })
         }),
     );
-    let clock = chrono::Utc::now().with_timezone(&jst());
     store::set_stopped(&audit, true, "b").await.unwrap();
-    tick(&gate, &us(), &calendar(&[]), clock).await.unwrap();
+    tick(&gate, &us(), &calendar(&[])).await.unwrap();
     assert!(sent.lock().unwrap().is_empty(), "止めている間は送らない");
     store::set_stopped(&audit, false, "b").await.unwrap();
     for _ in 0..2 {
-        tick(&gate, &us(), &calendar(&[]), clock).await.unwrap();
+        tick(&gate, &us(), &calendar(&[])).await.unwrap();
     }
+    // 初回 MTG の日時と会議がそろっていても、ここからは案内を送らない (2 つの所から送らない)
+    let at = (store::now_at(None).date_naive() + chrono::Days::new(5))
+        .and_hms_opt(14, 0, 0)
+        .unwrap();
+    let text = at.format("%Y-%m-%dT%H:%M").to_string();
+    conn.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO flow_records (deal_id, kind, sub_id, value, by_email, at) VALUES ('7001', 'first_mtg_at', '', ?1, 'b', '')",
+            [&text],
+        )
+        .unwrap();
+    let meeting = Act::Meeting {
+        host: "boss@example.com".into(),
+        guests: vec![],
+        topic: "初回".into(),
+        starts_at: text.clone(),
+        minutes: 90,
+    };
+    (gate
+        .run("7001", &format!("初回@{text}"), meeting, "boss@example.com")
+        .await)
+        .unwrap();
+    tick(&gate, &us(), &calendar(&[])).await.unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 2, "応募の受付と、会議だけ");
     let sent = sent.lock().unwrap();
-    assert_eq!(sent.len(), 1, "{sent:?}");
     let Act::Mail { from, to, body, .. } = &sent[0] else {
         panic!()
     };

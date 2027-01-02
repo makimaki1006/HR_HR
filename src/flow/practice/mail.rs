@@ -10,6 +10,9 @@ use chrono::NaiveDateTime;
 use super::gate::{Act, Gate, Stopped};
 use crate::flow::actions::FlowActResponse;
 
+/// 初回 MTG の案内の名前の頭
+pub(super) const FIRST_MTG: &str = "初回MTGの案内";
+
 /// 用件。同じ用件かどうかは、この中身で決まる。日時のある用件は、日を決め直せば別の 1 通になる
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Errand {
@@ -17,11 +20,9 @@ pub enum Errand {
     Invite(NaiveDateTime),
     /// 商談の前日の知らせ (商談の日時)
     DayBefore(NaiveDateTime),
-    /// 契約の後の担当が決まった知らせ
-    Assigned,
     /// 応募の受付 (応募の番号)
     Applied(String),
-    /// 初回 MTG の案内 (MTG の日時)
+    /// 担当の挨拶と初回 MTG の案内 (MTG の日時)
     FirstMtg(NaiveDateTime),
 }
 
@@ -35,9 +36,8 @@ impl Errand {
         match self {
             Self::Invite(t) => at(INVITE, t),
             Self::DayBefore(t) => at("前日の知らせ", t),
-            Self::Assigned => "担当決定の知らせ".into(),
             Self::Applied(id) => format!("応募の受付 {id}"),
-            Self::FirstMtg(t) => at("初回MTGの案内", t),
+            Self::FirstMtg(t) => at(FIRST_MTG, t),
         }
     }
 }

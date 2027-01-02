@@ -693,9 +693,10 @@ async fn login(app: &Router, email: &str) -> String {
     c.split(';').next().unwrap().to_string()
 }
 
-const WRITES: [(&str, &str); 7] = [
+const WRITES: [(&str, &str); 8] = [
     ("POST", "/first-mtg"),
     ("POST", "/handover"),
+    ("PUT", "/clock"),
     ("POST", "/tasks/done"),
     ("POST", "/deals"),
     ("POST", "/deals/remove"),
@@ -1017,10 +1018,9 @@ async fn メールは署名つきで1通だけ送る() {
     for (n, e) in [
         (2, Errand::Invite(at(6))),
         (3, Errand::DayBefore(at(5))),
-        (4, Errand::Assigned),
-        (5, Errand::Applied("1".into())),
-        (6, Errand::Applied("2".into())),
-        (7, Errand::FirstMtg(at(5))),
+        (4, Errand::Applied("1".into())),
+        (5, Errand::Applied("2".into())),
+        (6, Errand::FirstMtg(at(5))),
     ] {
         send(&g, DEAL, &e, letter.clone(), BOSS).await.unwrap();
         assert_eq!(gm.lock().unwrap().sent.len(), n, "{e:?}");

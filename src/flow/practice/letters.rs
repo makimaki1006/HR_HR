@@ -1,4 +1,4 @@
-//! 自動で送る 5 本の文。前の案内の仕組みの書き方 (宛名・名乗り・【お打ち合わせに関しまして】・結び) にそろえる。
+//! 自動で送る 4 本の文。前の案内の仕組みの書き方 (宛名・名乗り・【お打ち合わせに関しまして】・結び) にそろえる。
 //!
 //! - 中身の材料を受け取って文を返すだけ (読む・送るはしない)
 //! - 終わりは送る人の Gmail の署名 ([`super::mail`] が付ける)。ここには書かない
@@ -11,6 +11,13 @@ use super::mail::Letter;
 
 pub const COMPANY: &str = "FLOW_MAIL_COMPANY";
 pub const DIVISION: &str = "FLOW_MAIL_DIVISION";
+const SURVEY: &str = "FLOW_MAIL_FIRST_MTG_SURVEY_URL";
+
+/// 初回 MTG の事前アンケートの URL。無い・`https://` で始まらないなら None
+pub(super) fn survey_from_env() -> Option<String> {
+    let url = std::env::var(SURVEY).ok()?.trim().to_string();
+    (url.starts_with("https://") && !url.contains(char::is_whitespace)).then_some(url)
+}
 
 /// 当社の名乗り
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +94,7 @@ impl Slot {
 }
 
 const ENTER: &str = "お時間になりましたらご入室をお願い致します。";
-const CHANGE: &str =
+pub(super) const CHANGE: &str =
     "ご都合が合わなくなった場合は、このメールへのご返信でご希望の日時をお知らせください。";
 const ASK: &str = "ご不明点やご相談等ございましたら、どうぞお気軽にご連絡くださいませ。";
 const END: &str = "何卒よろしくお願い申し上げます。";
@@ -169,52 +176,49 @@ pub fn day_before(us: &Us, me: &Me, to: &Customer, slot: &Slot) -> Letter {
     )
 }
 
-/// 3 担当決定の知らせ
-pub fn assigned(us: &Us, me: &Me, to: &Customer, start: Option<NaiveDate>) -> Letter {
-    let hello = format!(
-        "このたび、貴社の採用支援につきまして、私{}が担当させていただくこととなりましたので、ご報告申し上げます。{}",
-        me.name,
-        start.map_or_else(String::new, |d| format!("\n契約開始日は{}でございます。", day_text(d)))
+/// 3 担当の挨拶と初回 MTG の案内 (1 通)。`again` は、前に送った後で日時を決め直したとき (挨拶は省く)。
+/// `survey` は事前アンケートの URL。無ければアンケートのことは書かない
+pub fn first_mtg(
+    us: &Us,
+    me: &Me,
+    to: &Customer,
+    slot: &Slot,
+    again: bool,
+    survey: Option<&str>,
+) -> Letter {
+    let (title, hello): (_, String) = if again {
+        (
+            "初回お打ち合わせの日時変更のご案内",
+            "先日ご案内いたしました初回のお打ち合わせの日時を、下記のとおり変更いたします。".into(),
+        )
+    } else {
+        (
+            "担当のご挨拶と初回お打ち合わせのご案内",
+            format!(
+                "このたび、貴社の採用支援につきまして、私{}が担当させていただくこととなりましたので、ご報告申し上げます。",
+                me.name
+            ),
+        )
+    };
+    let guide = format!("初回のお打ち合わせについて、下記にzoomURLを記載致しますので、{ENTER}");
+    let form = survey.map_or_else(String::new, |url| {
+        format!(
+            "\n・事前アンケートへのご回答（初回お打ち合わせの前日まで、所要時間：5〜10分程度）\n{url}"
+        )
+    });
+    let bring = format!(
+        "つきましては、次のご用意をお願いいたします。\n・今お使いの求人票（ハローワークに掲載中のものなど）{form}"
     );
-    let end = format!("{ASK}\n{END}");
-    letter(
-        us,
-        me,
-        to,
-        "担当のご挨拶",
-        &[
-            &hello,
-            "初回のお打ち合わせの日時は、あらためてご案内いたします。\n原稿のご提案や掲載までの流れは、そのお打ち合わせでご説明いたします。",
-            &end,
-        ],
-    )
-}
-
-/// 4 初回 MTG の案内
-pub fn first_mtg(us: &Us, me: &Me, to: &Customer, slot: &Slot) -> Letter {
     let end = format!(
         "{ASK}\n{}とお話しできますことを心より楽しみにしております。\n{END}",
         to.sama()
     );
-    letter(
-        us,
-        me,
-        to,
-        "初回お打ち合わせのご案内",
-        &[
-            &format!("初回のお打ち合わせについて、下記にzoomURLを記載致しますので、{ENTER}"),
-            &slot.lines(),
-            "当日までに、次のものをご用意いただけますと幸いです。\n\
-             ・募集したい職種と人数、入社してほしい時期\n\
-             ・今お使いの求人票（あれば）\n\
-             ・職場の写真（あれば）",
-            CHANGE,
-            &end,
-        ],
-    )
+    let lines = slot.lines();
+    let parts: [&str; 6] = [&hello, &guide, &lines, &bring, CHANGE, &end];
+    letter(us, me, to, title, &parts)
 }
 
-/// 5 応募の受付。`hiring` は募集している会社、`job` は求人名
+/// 4 応募の受付。`hiring` は募集している会社、`job` は求人名
 pub fn applied(us: &Us, me: &Me, name: &str, email: &str, hiring: &str, job: &str) -> Letter {
     Letter {
         from: me.email.clone(),

@@ -614,9 +614,12 @@ impl FlowState {
         }
     }
 
-    /// 読んだ記録を捨て、次の周回で全部読み直す (パイプラインの定義・項目の名前・担当者は残す)
-    pub(crate) async fn start_over(&self) {
+    /// 読んだ記録を捨て、次の周回で全部読み直す。`keep_defs` なら、パイプラインの定義・項目の名前・担当者は残す
+    pub(crate) async fn start_over(&self, keep_defs: bool) {
         let mut inner = self.inner.lock().await;
+        if !keep_defs {
+            *inner = Inner::default();
+        }
         *inner = Inner {
             pipelines: inner.pipelines.take(),
             properties: inner.properties.take(),
@@ -2604,6 +2607,10 @@ impl FlowState {
             if let Some((old, _)) = inner.old.get(&rule.rule.id).filter(|(r, _)| !r.is_empty()) {
                 Arc::make_mut(&mut records).extend(old.iter().cloned());
             }
+            // 練習の取引は本物の一覧に出さない (読んだ後に練習の一覧へ足した分・計算から受け取った分も)
+            if records.iter().any(|r| client.hides_deal(&r.id, &r.title)) {
+                Arc::make_mut(&mut records).retain(|r| !client.hides_deal(&r.id, &r.title));
+            }
             // キャンセルの相談が入っている取引には出さない (D286)
             if rule.rule.hold_on_cancel && records.iter().any(|r| cancel.hold.contains(&r.id)) {
                 Arc::make_mut(&mut records).retain(|r| !cancel.hold.contains(&r.id));
@@ -2924,8 +2931,16 @@ impl FlowState {
             }
         }
         if let Ok(p) = self.promises.lock() {
+            let hidden = |x: &ExternalPromise| client.hides_deal(&x.deal_id, &x.deal_name);
+            let shown: Vec<ExternalPromise>;
+            let list = if p.list.iter().any(hidden) {
+                shown = p.list.iter().filter(|x| !hidden(x)).cloned().collect();
+                &shown
+            } else {
+                &p.list
+            };
             tasks.extend(external::tasks_from(
-                &p.list,
+                list,
                 &external::ExternalCtx {
                     today,
                     cal: &cal,
@@ -4099,7 +4114,18 @@ pub fn save_settings(
 
 /// 「済み」の印を 1 行足す
 pub fn save_mark(audit: &AuditDb, key: &str, by: &str, again: bool) -> Result<(), String> {
-    let at = chrono::Utc::now().to_rfc3339();
+    save_mark_at(audit, key, by, again, chrono::Utc::now())
+}
+
+/// 時刻を指して「済み」の印を足す (練習の時計の分)
+pub(crate) fn save_mark_at(
+    audit: &AuditDb,
+    key: &str,
+    by: &str,
+    again: bool,
+    at: DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    let at = at.to_rfc3339();
     audit.turso().execute(
         "INSERT INTO flow_task_marks (key, marked_by, marked_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(key) DO UPDATE SET marked_by = excluded.marked_by, marked_at = excluded.marked_at
@@ -4223,6 +4249,8 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
             let now = chrono::Utc::now().with_timezone(&jst());
             flow.refresh_promises(boot.elapsed(), state.audit.as_ref())
                 .await;
+            // 練習の取引を無いものとして見る (練習のスイッチが切なら、そのまま)
+            let seen;
             let stats = {
                 let _task = crate::mem_watch::task("flow.cycle");
                 let source = RecordSource::ApplicantReports;
@@ -4238,7 +4266,8 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
                 }
                 super::feeds::feed_all(&flow, &state).await;
                 flow.set_domains(&state.config.allowed_domains);
-                flow.run_cycle(&client, state.audit.as_ref(), now, &portal)
+                seen = super::practice::cycle::real_only(&client, state.audit.as_ref()).await;
+                flow.run_cycle(&seen, state.audit.as_ref(), now, &portal)
                     .await
             };
             let snap = flow.snapshot();
@@ -4255,7 +4284,7 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
             let counted = {
                 let _task = crate::mem_watch::task("flow.count_owners");
                 let now = chrono::Utc::now().with_timezone(&jst());
-                flow.count_owners(&client, now).await
+                flow.count_owners(&seen, now).await
             };
             if counted.searches > 0 {
                 tracing::info!(

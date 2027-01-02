@@ -9,7 +9,8 @@
 //!
 //! - 商談の案内は、ここでは送らない (アポの引き渡しが、会議を作った後に [`mail::send`] を呼ぶ)
 //! - 担当の挨拶と初回 MTG の案内 (1 通) も、ここでは送らない ([`super::first_mtg`] が、会議を作った後に送る)
-//! - 前日の知らせは、案内を送った商談だけ。案内を前の営業日より後に送っていれば、案内が兼ねるので送らない
+//! - 前日の知らせは、案内を送った商談だけ。案内が日時の確認を兼ねていれば送らない
+//! - 送る時は練習の日付で見る ([`store::now_at`])。記録の時刻と、やり直しの間は実際の時計
 //! - 材料が 1 つでも欠ける・読めないときは送らない。推測で埋めない
 //! - 「できなかった」(確かに送っていない) は、10 分あけて 3 回まで。「分からない」は送り直さない
 
@@ -77,8 +78,8 @@ impl Facts {
         self.log.iter().filter(move |r| r.drafter == kind)
     }
 
-    /// まだ送っていない (「できなかった」は間をあけて 3 回まで)
-    fn open(&self, errand: &Errand, now: DateTime<FixedOffset>) -> bool {
+    /// まだ送っていない (「できなかった」は間をあけて 3 回まで)。`real` は実際の今
+    fn open(&self, errand: &Errand, real: DateTime<FixedOffset>) -> bool {
         let name = errand.name();
         let past: Vec<_> = (self.rows("practice_mail"))
             .filter(|r| r.draft_id == name)
@@ -86,16 +87,17 @@ impl Facts {
         past.len() < MAX_TRIES
             && past.iter().all(|r| {
                 r.state == FlowActionState::Failed
-                    && started(r).is_some_and(|t| (now - t).num_minutes() >= RETRY_MINUTES)
+                    && started(r).is_some_and(|t| (real - t).num_minutes() >= RETRY_MINUTES)
             })
     }
 
-    /// 送る時が来ている文
+    /// 送る時が来ている文。`now` は練習の時計、`real` は実際の時計
     pub fn due(
         &self,
         us: &Us,
         cal: &BusinessCalendar,
         now: DateTime<FixedOffset>,
+        real: DateTime<FixedOffset>,
     ) -> Vec<(Errand, Letter)> {
         let mut out = Vec::new();
         let naive = now.naive_local();
@@ -109,9 +111,7 @@ impl Facts {
             let invited = (self.rows("practice_mail"))
                 .filter(done)
                 .find(|r| r.draft_id == Errand::Invite(at).name());
-            let early = invited
-                .and_then(started)
-                .is_some_and(|t| t.date_naive() < day);
+            let early = invited.is_some_and(|r| !r.summary.contains(letters::CHANGE));
             let url = invited.and_then(|r| {
                 let line = r.summary.lines().find_map(|l| l.strip_prefix("URL："))?;
                 line.starts_with("https://").then(|| line.to_string())
@@ -138,7 +138,7 @@ impl Facts {
                 ));
             }
         }
-        out.retain(|(e, _)| self.open(e, now));
+        out.retain(|(e, _)| self.open(e, real));
         out
     }
 }
@@ -288,19 +288,15 @@ async fn applicants(
 }
 
 /// 1 回分。送る時が来た文を送る
-pub(super) async fn tick(
-    gate: &Gate,
-    us: &Us,
-    cal: &BusinessCalendar,
-    now: DateTime<FixedOffset>,
-) -> Result<(), String> {
+pub(super) async fn tick(gate: &Gate, us: &Us, cal: &BusinessCalendar) -> Result<(), String> {
     let audit = gate.audit().map_err(|e| e.0)?;
     let hs = gate.hubspot().map_err(|e| e.0)?.background();
     let s = store::load(audit).await?;
     if s.stopped || s.deals.is_empty() {
         return Ok(());
     }
-    let log = store::log(audit, now.to_utc()).await?;
+    let (now, real) = (store::now_at(s.clock), store::now_at(None));
+    let log = store::log(audit, real.to_utc()).await?;
     for deal in &s.deals {
         let mine = log.iter().filter(|r| r.deal_id == deal.id).cloned();
         let facts = match read(gate, &hs, deal, mine.collect()).await {
@@ -310,7 +306,7 @@ pub(super) async fn tick(
                 continue;
             }
         };
-        for (errand, letter) in facts.due(us, cal, now) {
+        for (errand, letter) in facts.due(us, cal, now, real) {
             if let Err(Stopped(why)) = mail::send(gate, &deal.id, &errand, letter, BY_AUTO).await {
                 tracing::info!(why, "flow: 練習の文を送りませんでした");
             }
@@ -338,10 +334,8 @@ pub fn spawn(state: Arc<crate::AppState>) {
         loop {
             tokio::time::sleep(TICK).await;
             let (gate, us) = (gate.clone(), us.clone());
-            let run = tokio::spawn(async move {
-                let now = chrono::Utc::now().with_timezone(&jst());
-                tick(&gate, &us, &cs_assigned::calendar(&[]), now).await
-            });
+            let run =
+                tokio::spawn(async move { tick(&gate, &us, &cs_assigned::calendar(&[])).await });
             match run.await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => tracing::warn!(error = %e, "flow: 練習の文の周回に失敗しました"),

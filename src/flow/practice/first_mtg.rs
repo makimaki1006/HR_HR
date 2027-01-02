@@ -6,7 +6,7 @@
 //! - 選んだ後に、枠の中の担当か記録の日時 (`first_mtg_at`) が別の値になっていれば進まず、選び直してもらう
 //!   (前の担当と新しい日時の組で、会議や案内を出さない)
 //! - 段の進め方・止まり方・「分からない」の扱いは [`super::steps`]。メールは日時ごとに 1 通
-//! - 続きの契約には何も出さない。種別が空なら新しい契約として扱う (仮)
+//! - 新しい契約 (契約種別の欄。空も含む) だけに出す。過ぎた日時かは練習の日付で見る
 
 use std::collections::BTreeMap;
 
@@ -14,12 +14,12 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 
 use super::gate::{Act, Gate, Stopped};
 use super::handover::Plan;
-use super::letters::{self, Me};
-use super::mail::Errand;
-use super::steps::{is_done, run_one, unsure, Step, Tail, Talk, FRAME, MAX_STEPS};
+use super::letters::{self, survey_from_env, Me};
+use super::mail::{Errand, FIRST_MTG};
+use super::steps::{is_done, run_one, unsure, Step, Tail, Talk, FRAME, MAIL, MAX_STEPS};
 use super::store::{self, LogRow};
 use crate::flow::actions::{FlowActionState, BY_AUTO};
-use crate::flow::detect::{jst, parse_hubspot_time};
+use crate::flow::detect::parse_hubspot_time;
 use crate::flow::drafts::apo_handover::{read_owners, OwnerRow};
 use crate::flow::drafts::split_meeting_id;
 use crate::flow::records::{self, SaveError, Who, FIRST_MTG_AT, FIRST_MTG_DATE};
@@ -31,8 +31,8 @@ const MINUTES: u32 = 90;
 const BASE: &str = "初回";
 /// 選んだ記録の名前の頭
 const PICK: &str = "cs-";
-/// 続きの契約の種別
-const RENEWAL: &str = "継続契約";
+/// 新しい契約の種別。空も新しい契約とみなす。ほか (継続契約・再契約・知らない値) には何も出さない
+const NEW_CONTRACT: [&str; 3] = ["新規契約", "CS - 新規契約深耕", "CS - 新規契約紹介"];
 const AGAIN: &str =
     "選んだ後に、担当か初回 MTG の日時が変わっています。担当の CS と日時を選び直してください";
 
@@ -84,6 +84,8 @@ struct Deal {
     owners: Vec<OwnerRow>,
     /// 記録の日時 (無ければ空)
     at: String,
+    /// 練習の日付での今
+    now: NaiveDateTime,
 }
 
 impl Deal {
@@ -112,6 +114,7 @@ impl Deal {
             props: deal.properties,
             owners,
             at,
+            now: store::now_at(state.clock).naive_local(),
         })
     }
 
@@ -125,11 +128,14 @@ impl Deal {
     }
 
     /// この人とこの日時で進めてよいか。よければ会議を持つ人
-    fn host(&self, p: &Pick, now: DateTime<Utc>) -> Result<Me, String> {
-        if self.prop(CONTRACT_TYPE) == Some(RENEWAL) {
-            return Err("続きの契約なので、初回 MTG の会議も案内も出しません".into());
+    fn host(&self, p: &Pick) -> Result<Me, String> {
+        let kind = self.prop(CONTRACT_TYPE);
+        if kind.is_some_and(|t| !NEW_CONTRACT.contains(&t)) {
+            return Err(
+                "新しい契約ではない（契約種別の欄）ので、初回 MTG の会議も案内も出しません".into(),
+            );
         }
-        if p.at <= now.with_timezone(&jst()).naive_local() {
+        if p.at <= self.now {
             return Err(
                 "初回 MTG の日時が過ぎています。担当の CS と日時を選び直してください".into(),
             );
@@ -200,6 +206,7 @@ async fn plan(gate: &Gate, deal_id: &str) -> Result<Plan, Stopped> {
                 .into(),
         );
     }
+    p.notes.extend(tail.behind(FIRST_MTG));
     if let Some(why) = unsure(&rows, is_mine) {
         p.message = why.into();
     } else if !deal.has(&pick) {
@@ -207,7 +214,7 @@ async fn plan(gate: &Gate, deal_id: &str) -> Result<Plan, Stopped> {
     } else if tail.finished() {
         p.message = "案内まで送りました".into();
     } else {
-        match deal.host(&pick, now) {
+        match deal.host(&pick) {
             Err(why) => p.message = why,
             Ok(host) => {
                 let talk = Talk {
@@ -216,7 +223,17 @@ async fn plan(gate: &Gate, deal_id: &str) -> Result<Plan, Stopped> {
                     at: pick.at,
                     minutes: MINUTES,
                 };
-                match (tail.next(gate, hs, deal_id, &errand, talk, letters::first_mtg)).await? {
+                // 前に別の日時で届いていれば、日時変更の文にする
+                let again = rows.iter().any(|r| {
+                    r.drafter == MAIL
+                        && is_done(r)
+                        && r.draft_id.starts_with(FIRST_MTG)
+                        && r.draft_id != errand.name()
+                });
+                let letter = move |us: &_, me: &_, to: &_, slot: &_| {
+                    letters::first_mtg(us, me, to, slot, again, survey_from_env().as_deref())
+                };
+                match (tail.next(gate, hs, deal_id, &errand, talk, letter)).await? {
                     Ok(next) => p.next = Some(next),
                     Err(why) => p.message = why,
                 }
@@ -269,7 +286,7 @@ pub(super) async fn choose(
         return Err(why.into());
     }
     let deal = Deal::read(gate, deal_id).await?;
-    let host = deal.host(&want, now).map_err(Stopped)?;
+    let host = deal.host(&want).map_err(Stopped)?;
     if !(gate.env().owners.as_ref()).is_some_and(|o| o.contains(&want.cs)) {
         return Err("練習では選べない担当です".into());
     }
