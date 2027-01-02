@@ -36,7 +36,7 @@ pub(super) const MATCH_LIMIT: Duration = Duration::from_secs(20);
 /// 下書きを開いた人が順番を待つ時間の上限 (仮)
 pub(super) const DRAFT_WAIT: Duration = Duration::from_secs(5);
 /// 下書きで、シートを読んで照らし終わるのを待つ上限 (仮)。1 つの部品が待てる 40 秒のうちに、印の欄も作るため
-const DRAFT_CHECK: Duration = Duration::from_secs(28);
+pub(super) const DRAFT_CHECK: Duration = Duration::from_secs(28);
 /// 照らしの計算は重いことがあるので、CSV とシートを合わせて同時に 1 つまで
 static MATCH_GATE: Semaphore = Semaphore::const_new(1);
 
@@ -75,7 +75,7 @@ async fn alone<T: Send + 'static>(
 }
 
 /// 待ちきれなければ理由にする (照らせなくても、印の欄は出すため)
-async fn in_time<T>(
+pub(super) async fn in_time<T>(
     limit: Duration,
     f: impl std::future::Future<Output = Result<T, DraftError>>,
 ) -> Result<T, DraftError> {
@@ -773,8 +773,10 @@ impl Drafter for Payments {
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
             // 照らしを待つ間に、印と債権管理を読んでおく
+            let sheet = sheet();
+            let has_sheet = sheet.is_ok();
             let read = async {
-                match sheet() {
+                match sheet {
                     Ok(sheet) => in_time(DRAFT_CHECK, checked(ctx, &sheet, DRAFT_WAIT)).await,
                     Err(e) => Err(e),
                 }
@@ -792,6 +794,8 @@ impl Drafter for Payments {
                 (marks, hub, more)
             };
             let (read, (marks, hub, more)) = tokio::join!(read, hubspot);
+            // シートの設定が無いのは、作り直しても変わらない
+            let mut retry = (has_sheet && read.is_err()) || hub.is_err() || more.is_err();
             let hub = hub.ok();
             let mut out: Vec<FlowDraft> = match read {
                 Ok((mut m, dropped)) => {
@@ -805,7 +809,10 @@ impl Drafter for Payments {
                     };
                     match top {
                         Ok(d) => out.insert(0, d),
-                        Err(e) => out[0].warnings.push(e.0),
+                        Err(e) => {
+                            out[0].warnings.push(e.0);
+                            retry = true;
+                        }
                     }
                     out
                 }
@@ -818,6 +825,7 @@ impl Drafter for Payments {
                 Ok(d) => out.extend(d),
                 Err(e) => out[0].warnings.push(e.0),
             }
+            out[0].retry = retry;
             Ok(out)
         })
     }

@@ -47,8 +47,11 @@ fn checklist(task: &FlowTask) -> FlowDraft {
         ),
         sources: vec![
             FlowDraftSource {
-                label: "求人の初稿を作る".into(),
-                url: Some(format!("/app/jobgen?deal={id}")),
+                label: "求人の初稿を作る（引き継ぎを材料に入れられます）".into(),
+                url: Some(format!(
+                    "/app/jobgen?deal={id}&from={}",
+                    urlencoding::encode(&task.key)
+                )),
                 ..Default::default()
             },
             FlowDraftSource {

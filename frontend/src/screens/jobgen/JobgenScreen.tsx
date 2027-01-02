@@ -442,7 +442,7 @@ export function JobgenView({
   const [query] = useState(() => readDraftQuery(typeof window === 'undefined' ? '' : window.location.search));
   // テスターでない人には、案件つきの URL でも案件なしの画面と同じものを見せる (サーバーでも断る)。
   const tester = useConsultingTester();
-  const draft = query.dealId && !tester ? { dealId: '', runId: '' } : query;
+  const draft = query.dealId && !tester ? { dealId: '', runId: '', fromTask: '' } : query;
   const [elapsed, setElapsed] = useState(0);
   const busy = s.running || s.normalizing;
   useEffect(() => {
@@ -498,7 +498,7 @@ export function JobgenView({
           </div>
         </header>
 
-        {onOpenAuto ? <AutoDraftPanel key={draft.dealId} onOpen={onOpenAuto} dealId={draft.dealId} runId={draft.runId} /> : null}
+        {onOpenAuto ? <AutoDraftPanel key={draft.dealId} onOpen={onOpenAuto} dealId={draft.dealId} runId={draft.runId} fromTask={draft.fromTask} /> : null}
         {draft.dealId ? (
           <details className="jg-manual">
             <summary>この画面で工程を進めて作る（作ったものは案件に残りません）</summary>
@@ -631,7 +631,9 @@ export function JobgenScreen({ post = postJobgen }: { post?: PostFn }) {
   // 裏で作った結果を、この画面の事実・84列の表示に読み込む (案の保存・CSV も今のまま使える)。
   const onOpenAuto = (run: AutoRun, result: AutoResult) => {
     const h = result.hrhacker as HrhackerResult;
-    const review = h.review_required_fields.length > 0 || h.unsupported_numbers.length > 0;
+    const flagged = result.handover_check ?? [];
+    const review =
+      h.review_required_fields.length > 0 || h.unsupported_numbers.length > 0 || flagged.length > 0;
     store.set((prev) => {
       const base = resetResults(prev);
       return {
@@ -649,7 +651,10 @@ export function JobgenScreen({ post = postJobgen }: { post?: PostFn }) {
         hrhackerCreatedAt: run.updated_at,
         status: { ...base.status, extract: 'done', hrhacker: review ? 'review' : 'done' },
         resultReady: { ...base.resultReady, extract: true, hrhacker: true },
-        statusMessage: null,
+        // 引き継ぎから作った初稿に社内の言葉が入っていれば、先に知らせる (A24)
+        statusMessage: flagged.length
+          ? { kind: 'err', text: `引き継ぎから作った初稿です。確かめてください：${flagged.join('／')}` }
+          : null,
       };
     });
   };

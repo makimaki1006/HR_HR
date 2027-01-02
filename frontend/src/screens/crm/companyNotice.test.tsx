@@ -37,7 +37,8 @@ it('行は待たせず、確かめている間はそう出し、後から注意�
   show(f);
   const first = await rowOf(0);
   expect(within(first).getByText(NOTICE_LOADING)).toBeTruthy();
-  expect(f.mock.calls.map(c => c[0])).toEqual([['101', '102', '103']]);
+  // 「確かめています」は行と同時に出て、聞くのはその直後（描画の後の処理）なので、呼ばれるまで待つ
+  await waitFor(() => { expect(f.mock.calls.map(c => c[0])).toEqual([['101', '102', '103']]); });
   await act(async () => { resolve?.({ ok: true, data: { items: [blocked('101'), notice('102', { notices: ['同じ会社が契約中です'] }), notice('103')] } }); await Promise.resolve(); });
   expect(first.textContent).toContain(`⚠ ${BLOCKED}（架電禁止理由）`);
   expect(within(first).getByRole('link', { name: '架空取引甲' }).getAttribute('href')).toBe('https://example.invalid/甲');

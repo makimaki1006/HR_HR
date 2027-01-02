@@ -44,6 +44,7 @@ function view(over: Partial<PhoneCandidatesResponse> = {}): PhoneCandidatesRespo
     stopped_deals: 4,
     blocked_phones: 5,
     unsure_phones: 2,
+    unchecked_companies: 0,
     sites_done: 0,
     sites_total: 0,
     message: null,
@@ -104,6 +105,13 @@ describe("番号の候補", () => {
     fireEvent.click(screen.getByLabelText("03-0000-0002"));
     expect(screen.getByRole("button", { name: /選んだ 1 社/ }).hasAttribute("disabled")).toBe(false);
     expect(screen.getByLabelText<HTMLInputElement>("03-0000-0001").checked).toBe(false);
+  });
+
+  it("担当者を読み切れなかった会社は、一覧が空でも数を出す", async () => {
+    serve(view({ rows: [], unchecked_companies: 7 }));
+    render(<PhoneCandidates />);
+    await screen.findByText(/まだ確かめていない会社が 7 社あります/);
+    expect(document.body.textContent).toContain("確かめた中に、番号の無い会社はありません");
   });
 
   it("CSV を作る直前に読み直し、番号が入った会社を外して件数を出す", async () => {

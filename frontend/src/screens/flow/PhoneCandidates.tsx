@@ -170,7 +170,7 @@ export function PhoneCandidates({ pollMs = 5000 }: { pollMs?: number }) {
     <section className="li-screen" aria-label="電話番号が無い会社の、番号の候補">
       <h2>電話番号が無い会社の、番号の候補（試し）</h2>
       <p className="li-note">
-        この {view.days} 日に作られた「未済」の取引のうち、取引にも会社にも電話番号が無いものを見ます。HubSpot
+        この {view.days} 日に作られた「未済」の取引のうち、取引にも、付いている担当者にも、会社にも電話番号が無いものを見ます。HubSpot
         の中（ほかの取引・コンタクト・同じ法人番号の会社）から探し、無い会社は、HubSpot に登録されている会社のサイトを
         3 ページまで読みます。1 回に読むのは 30 社までで、10 分ほどかかります。HubSpot には書きません。
       </p>
@@ -203,6 +203,15 @@ export function PhoneCandidates({ pollMs = 5000 }: { pollMs?: number }) {
       {view.message !== null && (
         <p className="li-error" role="alert">
           {view.message}
+        </p>
+      )}
+      {view.status === "ready" && view.rows.length === 0 && (
+        <p>確かめた中に、番号の無い会社はありません。</p>
+      )}
+      {view.unchecked_companies > 0 && (
+        <p className="li-warning">
+          担当者の番号を読み切れず、まだ確かめていない会社が {formatCount(view.unchecked_companies)}{" "}
+          社あります（下の一覧には入れていません）。「候補を探す」でもう一度確かめられます。
         </p>
       )}
       {view.rows.length > 0 && (

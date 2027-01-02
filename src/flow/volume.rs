@@ -542,7 +542,8 @@ fn part(t: &FlowTask, go_live: Option<NaiveDate>) -> FlowMemberPart {
 /// 「前から残っているもの」の行を、同じ取引・同じ担当に出ている別の決まりの行にまとめる。
 /// 次の MTG の予定が分かっている取引 (`waiting`) は、準備の行が出るまで隠す。
 /// `done` は、まとめる先の行を「済み」にした取引 (戻さない)。まとめる先の無い取引の行は残す。
-/// `folded` には、まとめた先の行に下書きも並べるため、消えた行を足す
+/// `folded` には、まとめた先の行に下書きも並べるため、消えた行を足す。
+/// 同じ下書きの付いた別の行 (継続 MTG など) が同じ人に出ていれば足さない (1 つの行だけに出す)
 pub(crate) fn fold_carried(
     rule: &ResolvedRule,
     tasks: &mut Vec<FlowTask>,
@@ -554,7 +555,7 @@ pub(crate) fn fold_carried(
     let Some(spec) = &rule.rule.fold_carried_into else {
         return 0;
     };
-    let mut into: HashMap<String, FoldedRow> = HashMap::new();
+    let mut into: HashMap<String, Option<FoldedRow>> = HashMap::new();
     let mut gone: HashSet<String> = HashSet::new();
     let mut hidden = 0;
     for t in (tasks.iter()).filter(|t| t.junction == rule.rule.id && is_carried(t, go_live)) {
@@ -567,12 +568,19 @@ pub(crate) fn fold_carried(
             })
         });
         if let Some(p) = partner {
+            let shown = tasks.iter().any(|o| {
+                o.key != t.key
+                    && o.key != p.key
+                    && o.object_id == t.object_id
+                    && o.assignee_email == t.assignee_email
+                    && has_all_drafts(&o.junction, &t.junction)
+            });
             into.insert(
                 p.key.clone(),
-                FoldedRow {
+                (!shown).then(|| FoldedRow {
                     rule: t.junction.clone(),
                     started_at: t.started_at.clone(),
-                },
+                }),
             );
         } else if !waiting.contains(&t.object_id) && !done.contains(&t.object_id) {
             continue;
@@ -585,8 +593,16 @@ pub(crate) fn fold_carried(
     for t in tasks.iter_mut() {
         if let Some(from) = into.remove(&t.key) {
             t.title = format!("{}（{}）", t.title, spec.note);
-            folded.entry(t.key.clone()).or_default().push(from);
+            if let Some(from) = from {
+                folded.entry(t.key.clone()).or_default().push(from);
+            }
         }
     }
     hidden
+}
+
+/// `junction` の行に、`of` の行の下書きが全部付くか
+fn has_all_drafts(junction: &str, of: &str) -> bool {
+    use super::drafts::for_junction;
+    for_junction(of).all(|d| for_junction(junction).any(|x| x.id() == d.id()))
 }
