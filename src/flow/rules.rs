@@ -323,12 +323,15 @@ pub enum Condition {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_stage_ids: Vec<String>,
     },
-    /// 続きの契約か。契約種別 ([`CONTRACT_TYPE`]) が `types` のどれかなら続きで、空・ほかの値は新しい契約とみなす
+    /// 続きの契約か。契約種別 ([`CONTRACT_TYPE`]) が `types` のどれかなら続き、`new_types` のどれかか空なら新しい契約
     /// (`renewal: true` なら続きの契約だけ、`false` なら新しい契約だけに出す)。
+    /// どちらにも無い値はどちらにも出さず、周回が注意に出す (`new_types` を書かなければ新しい契約とみなす)。
     /// `stage_ids` を書くと、そのステージの取引でだけ見る (ほかのステージではいつも成り立つ)
     Renewal {
         renewal: bool,
         types: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        new_types: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         stage_ids: Vec<String>,
     },
@@ -1648,11 +1651,18 @@ impl Rule {
                             "unrecorded_since_go_live の条件には record: の記録とステージの ID を書いてください".into(),
                         ))
                     }
-                    Condition::Renewal { types, .. }
-                        if types.is_empty() || types.iter().any(|t| t.trim().is_empty()) =>
+                    Condition::Renewal {
+                        types, new_types, ..
+                    } if types.is_empty()
+                        || types.iter().chain(new_types).any(|t| t.trim().is_empty()) =>
                     {
                         e.push(p("renewal の条件に契約種別がありません".into()))
                     }
+                    Condition::Renewal {
+                        types, new_types, ..
+                    } if types.iter().any(|t| new_types.contains(t)) => e.push(p(
+                        "renewal の条件で、同じ契約種別が続きと新しい契約の両方にあります".into(),
+                    )),
                     Condition::NoNextContract { pipelines, .. } if pipelines.is_empty() => {
                         e.push(p("no_next_contract の条件にパイプラインがありません".into()))
                     }

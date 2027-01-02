@@ -1382,7 +1382,11 @@ fn mtgの記録があってステージが前のままなら_ステージを進�
             "90",
             NOU,
             BEFORE_MTG,
-            &[("contract_start_date", "2026-12-11"), ("consultant", "201")],
+            &[
+                ("contract_start_date", "2026-12-11"),
+                ("consultant", "201"),
+                ("contract_type", "新規契約"),
+            ],
         )
     };
     let mark = |id: &str, mut r: FlowRecord, day: &str| {
@@ -2800,7 +2804,8 @@ fn other_deal(
 }
 
 /// 続きの契約は契約種別だけで見分け、担当決め・案内・引き継ぎ・初回 MTG のどれも出さない。
-/// 種別が空・「再契約」・新規は新しい契約。会社のほかの契約は見ない
+/// 「再契約」も続きの契約 (2027-01-03 オーナー)。空は新しい契約とみなして行にそう書き、
+/// 一覧に無い種別は行を出さずに知らせる。会社のほかの契約は見ない
 #[test]
 fn 続きの契約には担当決めから初回mtgまで何も出さない() {
     let run = Run::new();
@@ -2820,13 +2825,7 @@ fn 続きの契約には担当決めから初回mtgまで何も出さない() {
             .filter(|id| (days.iter()).any(|d| !rows_on(&run, &[id], d, &r).is_empty()))
             .collect()
     };
-    for kind in [
-        "",
-        "再契約",
-        "新規契約",
-        "CS - 新規契約深耕",
-        "CS - 新規契約紹介",
-    ] {
+    for kind in ["", "新規契約", "CS - 新規契約深耕", "CS - 新規契約紹介"] {
         let want = ["J17", "J19", "J19e", "J19g", "J19f", "J19h"];
         assert_eq!(shown(kind, "", ""), want, "{kind}");
         let want = ["J17b", "J18", "J19", "J19d", "J19e", "J19g", "J19f", "J19h"];
@@ -2835,8 +2834,33 @@ fn 続きの契約には担当決めから初回mtgまで何も出さない() {
         assert_eq!(shown(kind, "201", "2026-12-16"), want, "{kind}");
     }
     for (consultant, planned) in [("", ""), ("201", ""), ("201", "2026-12-16")] {
-        assert!(shown("継続契約", consultant, planned).is_empty());
+        for kind in ["継続契約", "再契約", "FS - 再契約", "その他", "CS - その他"] {
+            assert!(shown(kind, consultant, planned).is_empty(), "{kind}");
+        }
     }
+    let now = "2026-12-11T10:00:00+09:00";
+    let of = |id: &str, kind: &str| {
+        let mut r = first_mtg_deal("2026-12-11", "");
+        r.props.insert("consultant".into(), String::new());
+        r.props.insert("contract_type".into(), kind.into());
+        run.with_ctx(now, |ctx| {
+            let rows = detect(run.rule(id), std::slice::from_ref(&r), ctx).tasks;
+            let unknown = super::detect::unknown_kinds(run.rule(id), &[r], ctx);
+            (
+                (rows.into_iter().map(|t| t.action)).collect::<String>(),
+                unknown.into_values().collect::<String>(),
+            )
+        })
+    };
+    let (blank, unknown) = of("J17", "");
+    assert!(blank.contains(super::detect::ASSUMED_NEW) && unknown.is_empty());
+    let (new, unknown) = of("J17", "新規契約");
+    assert!(!new.is_empty() && !new.contains("空なので") && unknown.is_empty());
+    for (kind, want) in [("その他", "その他"), ("再契約", ""), ("継続契約", "")] {
+        assert_eq!(of("J17", kind), (String::new(), want.to_string()), "{kind}");
+    }
+    // 定期 MTG の決まりでは数えない
+    assert_eq!(of("J22", "その他").1, "");
 }
 
 /// 続きの契約は、運用MTG実施前のままでも定期 MTG だけを続ける。新しい契約には出さない
@@ -2849,8 +2873,10 @@ fn 続きの契約は運用mtg実施前でも定期mtgを出す() {
         rows_on(&run, &["J22"], "2027-01-12", &r)
     };
     let want = ("J22".into(), "2027-01-12".into(), "cs1@example.com".into());
-    assert_eq!(due("継続契約"), [want]);
-    assert!(due("新規契約").is_empty() && due("").is_empty());
+    for kind in ["継続契約", "再契約", "FS - 再契約"] {
+        assert_eq!(due(kind), std::slice::from_ref(&want), "{kind}");
+    }
+    assert!(due("新規契約").is_empty() && due("").is_empty() && due("その他").is_empty());
     // 予定日が分かる取引の準備の行 (J22d) も同じ
     let prepare = |kind: &str| {
         let props = [
@@ -2862,7 +2888,10 @@ fn 続きの契約は運用mtg実施前でも定期mtgを出す() {
         let r = rec("92", NOU, BEFORE_MTG, &props);
         rows_on(&run, &["J22d"], "2026-12-15", &r).len()
     };
-    assert_eq!((prepare("継続契約"), prepare("新規契約")), (1, 0));
+    assert_eq!(
+        (prepare("継続契約"), prepare("再契約"), prepare("新規契約")),
+        (1, 1, 0)
+    );
 }
 
 /// D166: 「商談実施処理」のまま 2 営業日動かない BPO の取引。2026-12-01 より前に入った分は件数だけ

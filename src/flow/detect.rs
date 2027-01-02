@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use super::rules::{
     parse_weekday, unit_of_lead, Aggregate, Assignee, CalendarSpec, Condition, DateSource,
-    MonthWindow, ObjectKind, ResolvedRule, RuleKind, PROVISIONAL_UNIT, UNIT_LEAD,
+    MonthWindow, ObjectKind, ResolvedRule, RuleKind, CONTRACT_TYPE, PROVISIONAL_UNIT, UNIT_LEAD,
 };
 use super::{AssigneeSource, FlowObjectType, FlowTask};
 
@@ -418,6 +418,51 @@ fn owner_in(
         .is_some_and(|o| o.teams.iter().any(|t| teams.iter().any(|x| x.trim() == t)))
 }
 
+/// 契約種別で見た、続きの契約か。空は新しい契約とみなす。どちらの一覧にも無い値なら None
+fn renewal_of(r: &FlowRecord, types: &[String], new_types: &[String]) -> Option<bool> {
+    let Some(kind) = r.prop(CONTRACT_TYPE).map(str::trim) else {
+        return Some(false);
+    };
+    if types.iter().any(|t| t == kind) {
+        return Some(true);
+    }
+    (new_types.is_empty() || new_types.iter().any(|t| t == kind)).then_some(false)
+}
+
+/// 新しい契約だけに出す決まりか
+fn for_new_contract(rule: &ResolvedRule) -> bool {
+    (rule.rule.conditions.iter()).any(|c| matches!(c, Condition::Renewal { renewal: false, .. }))
+}
+
+/// 契約種別が新しい契約か分からないために出さなかった取引 (ID → 契約種別)。
+/// 種別が空ならこの決まりの行が出る取引だけ
+pub fn unknown_kinds(
+    rule: &ResolvedRule,
+    records: &[FlowRecord],
+    ctx: &DetectCtx,
+) -> BTreeMap<String, String> {
+    if !for_new_contract(rule) {
+        return BTreeMap::new();
+    }
+    let (kinds, blank): (HashMap<String, String>, Vec<FlowRecord>) = records
+        .iter()
+        .filter(|r| {
+            (rule.rule.conditions.iter()).any(|c| {
+                matches!(c, Condition::Renewal { types, new_types, .. }
+                    if renewal_of(r, types, new_types).is_none())
+            }) && !in_scope(rule, r, ctx.owners)
+        })
+        .map(|r| {
+            let mut b = r.clone();
+            let kind = b.props.remove(CONTRACT_TYPE).unwrap_or_default();
+            ((r.id.clone(), kind.trim().to_string()), b)
+        })
+        .unzip();
+    (detect(rule, &blank, ctx).tasks.into_iter())
+        .filter_map(|t| Some((t.object_id.clone(), kinds.get(&t.object_id)?.clone())))
+        .collect()
+}
+
 /// 今いる所の条件 1 つ (時刻による条件は始まりが決まってから見るので、ここでは成り立つ)
 fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo>) -> bool {
     match c {
@@ -449,11 +494,11 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         Condition::Renewal {
             renewal,
             types,
+            new_types,
             stage_ids,
         } => {
-            let is = (r.prop(super::rules::CONTRACT_TYPE))
-                .is_some_and(|k| types.iter().any(|t| t == k.trim()));
-            (!stage_ids.is_empty() && !stage_ids.contains(&r.stage)) || is == *renewal
+            let here = stage_ids.is_empty() || stage_ids.contains(&r.stage);
+            !here || renewal_of(r, types, new_types) == Some(*renewal)
         }
         Condition::AnyOf { conditions } => conditions.iter().any(|c| scope_holds(c, r, owners)),
         Condition::NoneOf { conditions } => !conditions.iter().any(|c| scope_holds(c, r, owners)),
@@ -1552,6 +1597,9 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
     }
 }
 
+/// 契約種別が空の取引の行に添える文
+pub const ASSUMED_NEW: &str = "契約種別が空なので、新しい契約とみなしています";
+
 /// 行のやること。公開中の求人がある取引は決まりの文を置き換え (D133)、別の契約を見分けられない取引には注意を添える (D134)
 fn row_action(rule: &ResolvedRule, r: Option<&FlowRecord>) -> String {
     let live = (rule.rule.live_listing.as_ref())
@@ -1594,6 +1642,9 @@ fn row_action(rule: &ResolvedRule, r: Option<&FlowRecord>) -> String {
     // 「再契約の先」の一覧と同じ、かける前に確かめること (D150)
     if let Some(notes) = r.and_then(|r| r.prop(WINBACK_NOTES)) {
         base = format!("{base}（{notes}）");
+    }
+    if for_new_contract(rule) && r.is_some_and(|r| r.prop(CONTRACT_TYPE).is_none()) {
+        base = format!("{base}（{ASSUMED_NEW}）");
     }
     match r {
         Some(r)
