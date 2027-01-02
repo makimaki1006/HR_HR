@@ -2,6 +2,8 @@
 //!
 //! - 判定の中身・HubSpot への書き込みには関わらない。判定が終わった後の結果を写すだけ
 //! - 監査 Turso の `apo_judge_trials` に取引 1 件 1 行で残す (再起動しても消えないように)。読むのは起動の後の 1 回
+//! - **先方の発言の引用と AI の理由の文は持たない** (この型に入れない)。残すのは、取引の番号・アポに入った時刻・区分・
+//!   当たった条件の名前・電話の日時だけ。元の会話は、取引の通話を開いて見る
 //! - 再起動の後は同じアポがもう一度判定され、答えが揺れることがある。**最初に出た点数を残す**
 //!   (文字起こしなし・判定失敗だったものだけ、後から出た点数に置き換える)
 //! - どのアポの判定かは、アポ日確定に入った時刻で見分ける。入り直したら前の分は使わない
@@ -12,9 +14,8 @@ use std::sync::{LazyLock, RwLock};
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use serde_json::Value;
 
-use super::judge::Grade;
-use super::worker::{props_for, Verdict};
-use super::{PROP_GRADE, PROP_REASON, PROP_SCORE};
+use super::judge::{Grade, CONDITIONS, LAYERS};
+use super::worker::{Verdict, GRADE_JUDGE_FAILED, GRADE_NO_TRANSCRIPT};
 use crate::audit::AuditDb;
 use crate::crm::talk_review::store::blocking;
 
@@ -29,29 +30,81 @@ pub struct ApoTrial {
     pub entered_ms: i64,
     /// `apo_ai_grade` と同じ値
     pub grade: String,
-    pub score: Option<u32>,
-    /// 区分・点数・条件ごとの ○× と引用・理由 (`apo_ai_reason` に書くはずの文)
-    pub detail: String,
+    /// 当たった条件とアポ化しない層のキー ([`CONDITIONS`]・[`LAYERS`])
+    pub met: Vec<String>,
+    /// 判定に使った電話の時刻 (ミリ秒)
+    pub call_ms: Option<i64>,
     pub judged_at: String,
+}
+
+fn labels(list: &[(&str, &str)], keep: impl Fn(&str) -> bool) -> String {
+    let v: Vec<&str> = (list.iter())
+        .filter(|(k, _)| keep(k))
+        .map(|(_, l)| *l)
+        .collect();
+    if v.is_empty() {
+        "なし".into()
+    } else {
+        v.join("・")
+    }
 }
 
 impl ApoTrial {
     pub(super) fn new(deal_id: &str, entered_ms: i64, v: &Verdict, now: DateTime<Utc>) -> Self {
-        let props = props_for(v, now);
-        let text = |k: &str| props.get(k).cloned().flatten();
+        let (grade, met, call_ms) = match v {
+            Verdict::Scored { j, call_ms, .. } => {
+                let met = (j.conditions.iter().filter(|c| c.present).map(|c| c.key))
+                    .chain(j.excluded_keys.iter().copied())
+                    .map(str::to_string)
+                    .collect();
+                (j.grade.value(), met, Some(*call_ms))
+            }
+            Verdict::NoTranscript(_) => (GRADE_NO_TRANSCRIPT, vec![], None),
+            Verdict::JudgeFailed => (GRADE_JUDGE_FAILED, vec![], None),
+        };
         Self {
             deal_id: deal_id.to_string(),
             entered_ms,
-            grade: text(PROP_GRADE).unwrap_or_default(),
-            score: text(PROP_SCORE).and_then(|s| s.parse().ok()),
-            detail: text(PROP_REASON).unwrap_or_default(),
+            grade: grade.to_string(),
+            met,
+            call_ms,
             judged_at: now.to_rfc3339(),
         }
     }
 
+    fn graded(&self) -> Option<Grade> {
+        [Grade::Warning, Grade::Normal, Grade::Attend]
+            .into_iter()
+            .find(|g| g.value() == self.grade)
+    }
+
     /// 点数が付いたか (文字起こしなし・判定失敗ではない)
     pub fn scored(&self) -> bool {
-        self.score.is_some()
+        self.graded().is_some()
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.met.iter().any(|m| m == key)
+    }
+
+    /// 根拠の文: 条件の名前と、どの電話か (引用は出さない)。点数が無ければ None
+    pub fn basis(&self) -> Option<String> {
+        self.graded()?;
+        let call = self
+            .call_ms
+            .and_then(DateTime::from_timestamp_millis)
+            .map(|t| {
+                t.with_timezone(&crate::flow::detect::jst())
+                    .format("%-m月%-d日 %-H時")
+                    .to_string()
+            });
+        Some(format!(
+            "当たった条件: {}\n当たらなかった条件: {}\nアポにしない方がよい理由: {}\n読んだ電話: {}",
+            labels(&CONDITIONS, |k| self.has(k)),
+            labels(&CONDITIONS, |k| !self.has(k)),
+            labels(&LAYERS, |k| self.has(k)),
+            call.map_or("分かりません".into(), |c| format!("{c}の電話")),
+        ))
     }
 
     pub fn attend(&self) -> bool {
@@ -64,11 +117,8 @@ impl ApoTrial {
 
     /// 一覧に添える短い文。点数が無ければ None
     pub fn short(&self) -> Option<String> {
-        let score = self.score?;
-        let label = [Grade::Warning, Grade::Normal, Grade::Attend]
-            .into_iter()
-            .find(|g| g.value() == self.grade)?
-            .label();
+        let label = self.graded()?.label();
+        let score = CONDITIONS.iter().filter(|(k, _)| self.has(k)).count();
         Some(format!("試しの判定 {label} {score}/5 点"))
     }
 
@@ -162,7 +212,7 @@ async fn read(audit: &AuditDb) -> Result<Vec<ApoTrial>, String> {
     let since = (Utc::now() - Duration::days(LOAD_DAYS)).to_rfc3339();
     let rows = blocking(audit, move |t| {
         t.query(
-            "SELECT deal_id, entered_ms, grade, score, detail, judged_at FROM apo_judge_trials WHERE judged_at >= ?1",
+            "SELECT deal_id, entered_ms, grade, met, call_ms, judged_at FROM apo_judge_trials WHERE judged_at >= ?1",
             &[&since],
         )
     })
@@ -176,8 +226,10 @@ async fn read(audit: &AuditDb) -> Result<Vec<ApoTrial>, String> {
                 deal_id: s("deal_id"),
                 entered_ms: s("entered_ms").parse().ok()?,
                 grade: s("grade"),
-                score: s("score").parse().ok(),
-                detail: s("detail"),
+                met: (s("met").split(',').filter(|m| !m.is_empty()))
+                    .map(str::to_string)
+                    .collect(),
+                call_ms: s("call_ms").parse().ok(),
                 judged_at: s("judged_at"),
             })
         })
@@ -212,13 +264,14 @@ pub(super) async fn record(audit: Option<&AuditDb>, new: Vec<ApoTrial>) {
 async fn save(audit: &AuditDb, t: ApoTrial) -> Result<(), String> {
     blocking(audit, move |db| {
         let entered = t.entered_ms.to_string();
-        let score = t.score.map(|s| s.to_string()).unwrap_or_default();
+        let met = t.met.join(",");
+        let call = t.call_ms.map(|s| s.to_string()).unwrap_or_default();
         db.execute(
-            "INSERT INTO apo_judge_trials (deal_id, entered_ms, grade, score, detail, judged_at) \
+            "INSERT INTO apo_judge_trials (deal_id, entered_ms, grade, met, call_ms, judged_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
              ON CONFLICT (deal_id) DO UPDATE SET entered_ms = excluded.entered_ms, grade = excluded.grade, \
-             score = excluded.score, detail = excluded.detail, judged_at = excluded.judged_at",
-            &[&t.deal_id, &entered, &t.grade, &score, &t.detail, &t.judged_at],
+             met = excluded.met, call_ms = excluded.call_ms, judged_at = excluded.judged_at",
+            &[&t.deal_id, &entered, &t.grade, &met, &call, &t.judged_at],
         )
     })
     .await
@@ -228,13 +281,13 @@ async fn save(audit: &AuditDb, t: ApoTrial) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn trial(entered_ms: i64, grade: &str, score: Option<u32>) -> ApoTrial {
+    fn trial(entered_ms: i64, grade: &str, met: &[&str]) -> ApoTrial {
         ApoTrial {
             deal_id: "1".into(),
             entered_ms,
             grade: grade.into(),
-            score,
-            detail: format!("{grade} の理由"),
+            met: met.iter().map(|m| m.to_string()).collect(),
+            call_ms: Some(1_767_243_600_000),
             judged_at: Utc::now().to_rfc3339(),
         }
     }
@@ -246,15 +299,18 @@ mod tests {
     #[test]
     fn 最初に出た点数を残し_入り直したら新しい分に替える() {
         let mut t = Trials::default();
-        t.add(trial(1_000_000, "no_transcript", None), false);
-        t.add(trial(1_000_000, "attend", Some(3)), false);
+        t.add(trial(1_000_000, "no_transcript", &[]), false);
+        t.add(
+            trial(1_000_000, "attend", &["budget", "timing", "competing"]),
+            false,
+        );
         // 再起動の後にもう一度判定して揺れても、行は動かない
-        t.add(trial(1_000_500, "normal", Some(2)), false);
-        t.add(trial(1_000_000, "judge_failed", None), false);
+        t.add(trial(1_000_500, "normal", &["budget"]), false);
+        t.add(trial(1_000_000, "judge_failed", &[]), false);
         let got = t.of("1", at(1_000_000)).unwrap();
         assert!(got.attend());
         assert_eq!(got.short().as_deref(), Some("試しの判定 同席推奨 3/5 点"));
-        t.add(trial(9_000_000, "no_transcript", None), false);
+        t.add(trial(9_000_000, "no_transcript", &[]), false);
         assert!(t.of("1", at(1_000_000)).is_none(), "前のアポの分は使わない");
         assert_eq!(t.of("1", at(9_000_000)).unwrap().short(), None);
     }
@@ -262,9 +318,13 @@ mod tests {
     #[tokio::test]
     async fn 書いた控えをそのまま読み戻す() {
         let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
-        let want = trial(1_767_000_000_123, "warning", Some(1));
+        let want = trial(1_767_000_000_123, "warning", &["budget", "no_issue"]);
         save(&audit, want.clone()).await.unwrap();
         save(&audit, want.clone()).await.unwrap();
-        assert_eq!(read(&audit).await.unwrap(), vec![want]);
+        assert_eq!(read(&audit).await.unwrap(), vec![want.clone()]);
+        assert_eq!(
+            want.basis().unwrap(),
+            "当たった条件: 予算の金額の目安\n当たらなかった条件: 入社時期が3か月以内・経営層・部長所長級・募集背景が欠員・検討中の他サービスあり\nアポにしない方がよい理由: 課題なし\n読んだ電話: 1月1日 14時の電話"
+        );
     }
 }

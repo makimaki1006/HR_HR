@@ -202,12 +202,18 @@ pub(crate) fn attend_rows(
         );
         let started = rows.iter().map(|r| r.task.started_at.clone()).min();
         let n = rows.len();
-        let attend = (rows.iter())
-            .filter(|r| trial_of(r.record, trials).is_some_and(ApoTrial::attend))
-            .count();
+        let scored: Vec<&ApoTrial> = (rows.iter())
+            .filter_map(|r| trial_of(r.record, trials).filter(|t| t.scored()))
+            .collect();
+        let attend = scored.iter().filter(|t| t.attend()).count();
+        let unjudged = n - scored.len();
         let mut first = rows.swap_remove(0).task;
-        if attend > 0 {
-            first.action = format!("{}（試しの判定で同席推奨: {attend} 件）", first.action);
+        // 判定が無い商談を「勧めない」と読ませないよう、件数を分けて書く
+        if !trials.is_empty() {
+            first.action = format!(
+                "{}（試しの判定で同席推奨: {attend} 件・判定なし: {unjudged} 件）",
+                first.action
+            );
         }
         out.tasks.push(FlowTask {
             app_url: Some(super::links::row_url(&key)),

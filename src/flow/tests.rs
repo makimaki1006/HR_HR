@@ -4499,8 +4499,10 @@ fn j07d_同席の判断はユニット長ごとに1行で_後から入ったア�
         deal_id: "1".into(),
         entered_ms: parse_hubspot_time(took).unwrap().timestamp_millis(),
         grade: "attend".into(),
-        score: Some(4),
-        detail: String::new(),
+        met: ["budget", "timing", "decision_maker", "competing"]
+            .map(String::from)
+            .to_vec(),
+        call_ms: None,
         judged_at: String::new(),
     }]);
     let rows = |run: &Run, now: &str, recs: &[FlowRecord]| {
@@ -4540,7 +4542,8 @@ fn j07d_同席の判断はユニット長ごとに1行で_後から入ったア�
         .iter()
         .any(|x| x.contains("12/21 14:00・担当 担当fs1・ランク A・試しの判定 同席推奨 4/5 点")));
     assert!(
-        t.action.ends_with("（試しの判定で同席推奨: 1 件）"),
+        t.action
+            .ends_with("（試しの判定で同席推奨: 1 件・判定なし: 1 件）"),
         "{}",
         t.action
     );
