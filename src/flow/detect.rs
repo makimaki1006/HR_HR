@@ -1188,6 +1188,11 @@ fn due_of(
         };
         return day.max(visible);
     }
+    if let Some((e, d)) = (rule.rule.due.empty.as_ref())
+        .and_then(|e| Some((e, parse_hubspot_time(r?.prop(&e.property)?)?)))
+    {
+        return ctx.cal.add(d.date_naive(), e.business_days).max(visible);
+    }
     if rule.rule.lead_business_days.is_some() {
         let day = (rule.rule.date_source())
             .and_then(|s| read_date(&s, r?))

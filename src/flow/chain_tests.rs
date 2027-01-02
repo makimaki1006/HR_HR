@@ -1539,7 +1539,7 @@ async fn to_listing(c: &mut Chain) {
         &[
             ("J18", "fs1", "2027-05-12"),
             ("J17b", "cs1", "2027-05-12"),
-            ("J19d", "cs1", "2027-05-18"),
+            ("J19d", "cs1", "2027-05-20"),
         ],
     )
     .await;
@@ -2337,7 +2337,7 @@ async fn owner_left(c: &mut Chain) {
             ("J18", "fs2", "2027-04-16"),
             ("J19e", "fs2", "2027-04-16"),
             ("J19g", "manager", "2027-04-16"),
-            ("J19d", "cs1", "2027-04-22"),
+            ("J19d", "cs1", "2027-04-21"),
         ],
     )
     .await;
@@ -2351,7 +2351,7 @@ async fn owner_left(c: &mut Chain) {
             ("J04", "head", "2027-04-16"),
             ("J19e", "fs2", "2027-04-16"),
             ("J19g", "manager", "2027-04-16"),
-            ("J19d", "manager", "2027-04-22"),
+            ("J19d", "manager", "2027-04-21"),
         ],
     )
     .await;
@@ -2678,7 +2678,7 @@ async fn late_first_mtg(c: &mut Chain) {
         &[
             ("J17b", "cs1", "2027-05-10"),
             ("J18", "fs1", "2027-05-10"),
-            ("J19d", "cs1", "2027-05-14"),
+            ("J19d", "cs1", "2027-05-20"),
         ],
     )
     .await;
@@ -2690,7 +2690,7 @@ async fn late_first_mtg(c: &mut Chain) {
     c.step(
         "契約開始日",
         "2027-05-17T10:00",
-        &[fs, boss, ("J19d", "cs1", "2027-05-14")],
+        &[fs, boss, ("J19d", "cs1", "2027-05-20")],
     )
     .await;
     c.step(
@@ -3299,7 +3299,7 @@ async fn one_deal(c: &mut Chain) {
         &[
             ("J17b", "cs1", next),
             ("J18", "fs1", next),
-            ("J19d", "cs1", "2027-07-09"),
+            ("J19d", "cs1", "2027-07-08"),
         ],
     )
     .await;
@@ -3690,7 +3690,7 @@ async fn redo_first_notice() -> Chain {
     let rows = [
         ("J17b", "cs1", "2027-05-11"),
         ("J18", "fs1", "2027-05-11"),
-        ("J19d", "cs1", "2027-05-17"),
+        ("J19d", "cs1", "2027-07-05"),
     ];
     c.step("CS の担当が決まった", t, &rows).await;
     c.done("J17b");

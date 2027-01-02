@@ -384,7 +384,7 @@ export function AutoDraftPanel({
               引き継ぎを読む
             </button>{" "}
             <span className="note">
-              職種・人数・入社の時期などの欄と、引き継ぎの全文を読みます。
+              職種・人数・入社の時期などの欄と、引き継ぎの全文を読みます。全文は AI（MiniMax）に渡すだけで、できた初稿の記録には残しません。
             </span>
           </p>
           {handoverNotes.map((n) => (

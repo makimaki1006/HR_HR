@@ -537,6 +537,15 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+/// `property` が空の記録の期限 ([`Due::empty`])
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmptyDue {
+    pub property: String,
+    /// その日の n 営業日後
+    pub business_days: u32,
+}
+
 /// 期限。出た日から `business_days` 営業日後 (0 = 当日)。`month_end` ならその月の最後の営業日
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -551,6 +560,10 @@ pub struct Due {
     /// `property` の日の n 営業日前を期限にする (例: 初回 MTG の準備は、予定日の前の営業日)
     #[serde(default, skip_serializing_if = "is_zero")]
     pub before_business_days: u32,
+    /// `property` が空の記録は、別の日付から数える (例: 初回 MTG の日が未定なら、契約開始日の 3 営業日後)。
+    /// その日付も空なら `business_days` で数える
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty: Option<EmptyDue>,
     /// 月の決まった日にまとめてする仕事 (計上など。D221)。出す日と期限を、その月の日で決める
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub month_window: Option<MonthWindow>,
@@ -1668,6 +1681,7 @@ impl Rule {
             props.push(x);
         }
         props.extend(self.due.property.as_deref());
+        props.extend(self.due.empty.as_ref().map(|e| e.property.as_str()));
         props.extend(self.done_per_date.as_deref());
         if let Some(x) = &self.redo_after_done {
             let days = |n: u32| (1..=60).contains(&n);
@@ -2003,9 +2017,11 @@ impl Rule {
                 "show_properties は HubSpot の項目名で書いてください".into()
             ));
         }
-        if self.due.before_business_days > 0 && self.due.property.is_none() {
+        if (self.due.before_business_days > 0 || self.due.empty.is_some())
+            && self.due.property.is_none()
+        {
             e.push(p(
-                "due.before_business_days は property と一緒に書いてください".into(),
+                "due.before_business_days・due.empty は property と一緒に書いてください".into(),
             ));
         }
         if self.due.business_days > 60 {
@@ -2391,6 +2407,7 @@ impl ResolvedRule {
             out.insert(CURRENT_STAGE_ENTERED.into());
         }
         out.extend(self.rule.due.property.clone());
+        out.extend(self.rule.due.empty.as_ref().map(|e| e.property.clone()));
         out.extend(self.rule.keep_if_on_or_after_go_live.clone());
         out.extend(self.rule.done_per_date.clone());
         let redo = self.rule.redo_after_done.as_ref();
