@@ -1022,8 +1022,12 @@ pub struct RunInput {
     pub deny_note: Option<String>,
 }
 
-/// 引き継ぎから初稿に渡してよい欄 (求人に使う欄だけ。調整役の決定 2027-01-02)。
-/// それ以外 (契約の金額・予算・他社・困りごと・約束・担当の評価・社内の都合) は渡さない
+/// 引き継ぎの全文を渡す欄 (2027-01-03 のオーナーの答え。D316)。契約の金額や社内の事情も入るので、
+/// できた文に出ていないかは [`handover_check`] と人が見る
+pub const HANDOVER_ALL: &str = "引き継ぎの全文";
+/// 全文の欄の文字数の上限
+const HANDOVER_ALL_LIMIT: usize = 5000;
+/// 引き継ぎから初稿に渡す、求人に使う欄
 pub const HANDOVER_FIELDS: [&str; 11] = [
     "職種",
     "勤務地",
@@ -1583,7 +1587,7 @@ pub struct StartBody {
     /// 案件管理の案件から始めたときの取引 ID。空なら案件なし (従来どおり)。
     #[serde(default)]
     deal_id: String,
-    /// 引き継ぎから渡す欄 (求人に使う欄だけ。人が確かめて消す・直したもの)
+    /// 引き継ぎから渡す欄 (人が確かめて消す・直したもの)
     #[serde(default)]
     handover_fields: Vec<HandoverField>,
     /// 引き継ぎを読んだ「やること」の行の番号
@@ -1609,11 +1613,22 @@ fn handover_block(
         return Err("引き継ぎは、その案件の「やること」の行からだけ使えます");
     }
     let mut seen = std::collections::BTreeSet::new();
-    let mut lines = vec!["【引き継ぎから渡す欄（求人に使う欄だけ）】".to_string()];
+    let mut lines = vec!["【引き継ぎから渡す欄】".to_string()];
     for f in fields {
         let label = f.label.trim();
+        if label == HANDOVER_ALL && seen.insert(label.to_string()) {
+            // 社内の文なので、性別・年齢の言葉が入っていても断らない (できた文の方で確かめる)
+            let value = f.value.trim();
+            if value.chars().count() > HANDOVER_ALL_LIMIT {
+                return Err("引き継ぎの全文が長すぎます");
+            }
+            if !value.is_empty() {
+                lines.push(format!("【{HANDOVER_ALL}（社内の文。仕事の中身を知るために読む。契約の金額・プラン・予算・他社の名前・困りごと・約束と、性別・年齢は求人に書かない）】\n{value}"));
+            }
+            continue;
+        }
         if !HANDOVER_FIELDS.contains(&label) || !seen.insert(label.to_string()) {
-            return Err("引き継ぎから渡せるのは、求人に使う欄だけです");
+            return Err("引き継ぎから渡せない欄が入っています");
         }
         let value = f.value.split_whitespace().collect::<Vec<_>>().join(" ");
         if value.chars().count() > HANDOVER_FIELD_LIMIT {

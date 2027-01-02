@@ -3,7 +3,8 @@
 //! - きっかけ: J20（掲載）の「やること」。初稿の横に並ぶ
 //! - 入力: 質問の画面の「近い顧客の実績」（`similar::run`。数え方は ADR-044 のまま）
 //! - 出力: 見込みの幅（会社ごとの値の下限・真ん中・上限）と、根拠の会社数・求人数
-//! - 1 つの数で言い切らない。根拠が下限より少なければ、数字を出さない（下限は設定）
+//! - 1 つの数で言い切らない。1 社からでも出し、何社から出したかを書く（2027-01-03 のオーナーの答え。D65 を変えた。
+//!   下限は設定で上げられる）
 //! - 過去の実績は**会社の名前を出さない**。出すのは数だけ
 //! - 道具: 過去の求人で幅に入った割合を数える [`coverage`]（出すたびに社数だけをログに残す。会社名・値は出さない）
 //!
@@ -25,28 +26,24 @@ pub static DRAFTER: ListingForecast = ListingForecast;
 pub static MIN_COMPANIES: SettingSpec = SettingSpec {
     key: "listing_forecast.min_companies",
     label: "見込みを出すのに要る会社の数",
-    default: || json!(5),
+    default: || json!(1),
     check: check_companies,
 };
 
-/// 1〜2 社だと、その会社の実績がそのまま見えてしまう。
-const FEWEST_COMPANIES: u64 = 3;
-
+/// 会社が 0 社なら見込みは作れない
 fn check_companies(v: &Value) -> Result<(), String> {
     check_count(v)?;
-    match v.as_u64() {
-        Some(n) if n >= FEWEST_COMPANIES => Ok(()),
-        _ => Err(format!(
-            "{FEWEST_COMPANIES} 以上にしてください（少ないと、1 社の実績がそのまま見えるため）"
-        )),
+    if v.as_u64() == Some(0) {
+        return Err("1 以上にしてください".into());
     }
+    Ok(())
 }
 
 /// 見込みを出すのに要る求人数。
 pub static MIN_LISTINGS: SettingSpec = SettingSpec {
     key: "listing_forecast.min_listings",
     label: "見込みを出すのに要る求人数",
-    default: || json!(20),
+    default: || json!(1),
     check: check_count,
 };
 
@@ -234,7 +231,7 @@ pub struct ForecastCfg {
 
 impl ForecastCfg {
     fn from_ctx(ctx: &DraftCtx) -> Self {
-        let count = |spec: &SettingSpec| ctx.setting(spec).as_u64().unwrap_or(FEWEST_COMPANIES);
+        let count = |spec: &SettingSpec| ctx.setting(spec).as_u64().unwrap_or(1);
         let pcts = ctx.setting(&BAND_PERCENTILES);
         let pair = pcts
             .as_array()
@@ -254,6 +251,9 @@ impl ForecastCfg {
         }
     }
 }
+
+/// これより少ない会社から出したときは、幅に入る割合を書かず、目安だと断る
+const FEW_COMPANIES: usize = 3;
 
 /// 会社数・求人数を「N 社」「M 件」の形にする。
 fn count_text(n: usize, unit: &str) -> String {
@@ -296,7 +296,7 @@ pub(crate) fn draft_of(
         sources,
         ..Default::default()
     };
-    if !answer.enough || rates.len() < cfg.min_companies || listings < cfg.min_listings {
+    if rates.len() < cfg.min_companies || listings < cfg.min_listings {
         // 根拠が少なければ数字を出さない（何も言わないより、足りないと言ったほうが安全）。
         return FlowDraft {
             warnings: vec![format!(
@@ -315,6 +315,7 @@ pub(crate) fn draft_of(
             ..base
         };
     };
+    let few = rates.len() < FEW_COMPANIES;
     let mut warnings = vec![
         format!(
             "会社ごとの値は、掲載が {} 週以上ある会社だけで計算しています。",
@@ -332,16 +333,34 @@ pub(crate) fn draft_of(
             .filter(|n| n.starts_with("AirWork"))
             .cloned(),
     );
+    if few {
+        warnings.insert(
+            0,
+            format!(
+                "{}だけから出した目安です。その会社の事情で大きく変わります。",
+                count_text(rates.len(), "社")
+            ),
+        );
+    }
     if answer.swing.is_some() {
         warnings.push("比べた条件を 1 つ外すと、見込みが変わります。".into());
     }
     FlowDraft {
         body_text: Some(format!(
-            "応募数の見込み：{:.1}〜{:.1} 件（真ん中 {:.1} 件）\n近い会社のうち、およそ {:.0}% がこの幅に入ります。\n根拠：会社 {}・求人 {}（掲載 {}の実績）",
-            b.low,
-            b.high,
-            b.mid,
-            cfg.high_pct - cfg.low_pct,
+            "応募数の見込み：{}\n{}根拠：会社 {}・求人 {}（掲載 {}の実績）",
+            if rates.len() == 1 {
+                format!("{:.1} 件", b.mid)
+            } else {
+                format!("{:.1}〜{:.1} 件（真ん中 {:.1} 件）", b.low, b.high, b.mid)
+            },
+            if few {
+                String::new()
+            } else {
+                format!(
+                    "近い会社のうち、およそ {:.0}% がこの幅に入ります。\n",
+                    cfg.high_pct - cfg.low_pct
+                )
+            },
             count_text(rates.len(), "社"),
             count_text(listings, "件"),
             count_text(weeks as usize, "週"),
@@ -442,7 +461,7 @@ impl Drafter for ListingForecast {
     }
     fn junctions(&self) -> &'static [&'static str] {
         // 初回 MTG の準備 (D214) と、初稿を作る行
-        &["J19d", "J19e", "J19", "J19b", "J20"]
+        &["J19d", "J19", "J19b", "J20"]
     }
     fn settings(&self) -> Vec<&'static SettingSpec> {
         vec![
@@ -628,15 +647,6 @@ mod tests {
 
     #[test]
     fn 根拠が少なければ数字を出さない() {
-        // 質問の画面が「足りない」とした
-        let draft = draft_of(&answer(false), &task(), &cfg());
-        assert!(draft.body_text.is_none());
-        assert!(draft.fields.is_empty());
-        assert!(
-            draft.warnings[0].contains("見込みは出しません"),
-            "{:?}",
-            draft.warnings
-        );
         // 求人数が下限より少ない
         let mut few = answer(true);
         few.rows.truncate(2);
@@ -685,10 +695,29 @@ mod tests {
         assert!(!w.contains("ほか"), "{w}");
     }
 
+    /// 1 社でも出し、会社の名前は出さず、何社からかを書く。質問の画面が「足りない」としていても出す
     #[test]
-    fn 会社の数の下限は3より小さくできない() {
-        assert!(check_companies(&json!(2)).is_err());
-        assert!(check_companies(&json!(3)).is_ok());
+    fn 一社からでも出し_何社からかを書く() {
+        let c = ForecastCfg {
+            min_companies: 1,
+            min_listings: 1,
+            ..cfg()
+        };
+        let mut one = answer(false);
+        one.rows.truncate(1);
+        let draft = draft_of(&one, &task(), &c);
+        let body = draft.body_text.clone().unwrap();
+        assert!(body.contains("応募数の見込み：0.8 件\n"), "{body}");
+        assert!(body.contains("会社 1 社・求人 1 件"), "{body}");
+        assert!(!body.contains('%'), "{body}");
+        assert!(draft.warnings[0].starts_with("1 社だけから"));
+        assert!(!serde_json::to_string(&draft).unwrap().contains("合成会社"));
+        // 0 社なら出さない
+        one.rows.clear();
+        assert!(draft_of(&one, &task(), &c).body_text.is_none());
+        assert!(check_companies(&json!(0)).is_err() && check_companies(&json!(1)).is_ok());
+        assert_eq!((MIN_COMPANIES.default)(), json!(1));
+        assert_eq!((MIN_LISTINGS.default)(), json!(1));
     }
 
     #[test]
@@ -743,7 +772,7 @@ mod tests {
         assert!(check_percentiles(&json!([60, 80])).is_err());
         assert!(check_percentiles(&json!([25])).is_err());
         assert!(check_percentiles(&json!("25")).is_err());
-        assert_eq!(DRAFTER.junctions(), &["J19d", "J19e", "J19", "J19b", "J20"]);
+        assert_eq!(DRAFTER.junctions(), &["J19d", "J19", "J19b", "J20"]);
         assert_eq!(DRAFTER.id(), "listing_forecast");
     }
 }

@@ -429,15 +429,6 @@ pub fn plan(
     if rule.rule.source.is_some() {
         return None;
     }
-    // 範囲より前の件数は判定を通さずに数えるので、ステージを通らずに置かれた契約 (D239) の分は数えない
-    // (MTG が済んだ契約まで数えてしまう)
-    let mut narrowed: ResolvedRule;
-    let mut rule = rule;
-    if let Some(s) = rule.rule.skipped.as_ref().filter(|_| out_of_range) {
-        narrowed = rule.clone();
-        (narrowed.stages).retain(|(_, id)| !s.stage_ids.contains(id));
-        rule = &narrowed;
-    }
     let o = rule.rule.object;
     let cutoff = rule.cutoff(today, default_lookback);
     let base = base_filters(rule);

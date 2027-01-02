@@ -19,6 +19,9 @@ import {
 import { buildNormalizeRequest } from "./JobgenScreen";
 import type { InputKind } from "./state";
 
+/** 引き継ぎの全文の欄 (サーバの `HANDOVER_ALL` と同じ名前) */
+const HANDOVER_ALL = "引き継ぎの全文";
+
 export interface AutoResult {
   source_text: string;
   facts: unknown;
@@ -179,8 +182,7 @@ export function AutoDraftPanel({
     setPick(0);
   };
   /**
-   * 「やること」の行の引き継ぎから、求人に使う欄だけ (サーバが選んだもの) を読む。
-   * 引き継ぎの全文は読まない・欄に貼らない (契約の金額・困りごと・約束などを渡さない。A24)。
+   * 「やること」の行の引き継ぎから、初稿に渡す欄 (求人に使う欄と、引き継ぎの全文。D316) を読む。
    */
   const readHandover = async () => {
     setMessage("");
@@ -379,10 +381,10 @@ export function AutoDraftPanel({
                 void readHandover();
               }}
             >
-              引き継ぎから求人に使う欄を読む
+              引き継ぎを読む
             </button>{" "}
             <span className="note">
-              職種・人数・入社の時期など、求人に使う欄だけを読みます。契約の金額・予算・他社・困りごと・約束は渡しません。
+              職種・人数・入社の時期などの欄と、引き継ぎの全文を読みます。
             </span>
           </p>
           {handoverNotes.map((n) => (
@@ -393,16 +395,16 @@ export function AutoDraftPanel({
           {handover ? (
             <>
               <p className="note">
-                初稿に渡すのは下の欄だけです。求人に載せない内容は消すか直してから、「この欄で初稿を作る」を押してください（仮の決め）。
+                AI に渡すのは下の欄です。渡したくない内容は消すか直してから、「この欄で初稿を作る」を押してください。
               </p>
               {handover.map((f, i) => (
                 <div key={f.label} className="jg-handover-field">
                   <label htmlFor={`hf-${String(i)}`}>{f.label}</label>
                   <textarea
                     id={`hf-${String(i)}`}
-                    rows={2}
+                    rows={f.label === HANDOVER_ALL ? 8 : 2}
                     value={f.value}
-                    maxLength={500}
+                    maxLength={f.label === HANDOVER_ALL ? 5000 : 500}
                     disabled={busy}
                     onChange={(e) => {
                       const v = e.target.value;

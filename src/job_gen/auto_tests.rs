@@ -371,7 +371,7 @@ async fn a_deal_id_that_is_not_a_number_is_refused_before_anything_is_written() 
     assert_eq!(count(&f, "jobgen_auto_run_deals"), 0);
 }
 
-/// 引き継ぎから作る初稿: 渡せるのは求人に使う欄だけで、その案件の行からだけ、全員で 1 日 20 件まで
+/// 引き継ぎから作る初稿: 渡せるのは決まった欄と全文だけで、その案件の行からだけ、全員で 1 日 20 件まで
 #[tokio::test]
 async fn a_first_draft_from_the_handover_takes_only_job_fields_and_stops_at_twenty_a_day() {
     let _g = guard().lock().await;
@@ -379,7 +379,7 @@ async fn a_first_draft_from_the_handover_takes_only_job_fields_and_stops_at_twen
     let task = format!("J19d:{DEAL}:1700000000");
     let fields =
         json!([{"label":"職種","value":"合成の職種"},{"label":"募集の人数","value":"2名"}]);
-    // 求人に使う欄でないもの (契約の金額・困りごと) は断る
+    // 知らない名前の欄は断る
     for bad in [
         json!([{"label":"プランと金額","value":"合成プラン"}]),
         json!([{"label":"困りごと","value":"合成の困りごと"}]),
@@ -469,8 +469,19 @@ fn the_handover_block_keeps_only_the_allowed_fields() {
     .unwrap();
     assert_eq!(
         block,
-        "【引き継ぎから渡す欄（求人に使う欄だけ）】\n職種：合成の 職種\n募集の人数：2名"
+        "【引き継ぎから渡す欄】\n職種：合成の 職種\n募集の人数：2名"
     );
+    // 引き継ぎの全文は、改行も年齢の言葉も残して渡す
+    let full = handover_block(
+        &[f("引き継ぎの全文", "1. 職種：合成\n2. 金額：30代")],
+        "J19d:901:1",
+        "901",
+    )
+    .unwrap();
+    assert!(full.ends_with("】\n1. 職種：合成\n2. 金額：30代"), "{full}");
+    assert!(full.contains("求人に書かない"), "{full}");
+    let long = "あ".repeat(5001);
+    assert!(handover_block(&[f("引き継ぎの全文", &long)], "J19d:901:1", "901").is_err());
     assert!(handover_block(&[f("給与", "")], "J19d:901:1", "901").is_err());
     assert!(handover_block(&[f("職種", "a")], "J19d:901:1", "").is_err());
     // 性別・年齢の入った欄は断る

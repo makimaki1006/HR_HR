@@ -48,6 +48,8 @@ pub(crate) struct FeedDeal {
     pub(crate) owner: String,
     /// 契約開始日・契約満了日 (HubSpot の値のまま)
     pub(crate) term: (String, String),
+    /// 契約種別 (続きの契約かの見分け)
+    pub(crate) contract_type: String,
     /// 「継続済」へ移した日 (日本時間。継続済の契約だけ)
     pub(crate) renewed_on: Option<NaiveDate>,
 }
@@ -599,6 +601,7 @@ fn feed_deal(id: &str, d: &owner_todo::WorkDeal) -> FeedDeal {
         consultant: d.assignment.consultant.clone().unwrap_or_default(),
         owner: d.assignment.hubspot_owner_id.clone().unwrap_or_default(),
         term: (v("contract_start_date"), v("contract_expiration_date")),
+        contract_type: v("contract_type"),
         renewed_on: (d.record.value("dealstage") == Some(RENEWED))
             .then(|| d.record.value(owner_todo::STAGE_ENTERED))
             .flatten()

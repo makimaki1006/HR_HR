@@ -3930,7 +3930,7 @@ pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
                 | Condition::In { .. }
                 // キャンセルになった契約は年に数件なので、混じっても目安の数を変えない
                 | Condition::ContractNotCancelled { .. }
-                // 数は目安なので、続きの契約が混じっても今までどおり数える (D167)
+                // 数は目安なので、続きの契約が混じっても数える
                 | Condition::Renewal { renewal: false, .. }
                 // 範囲より前に始まった行は、契約開始から何か月もたっているので必ず成り立つ (D139)
                 | Condition::DaysPassedSince { .. }

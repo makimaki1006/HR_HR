@@ -1813,7 +1813,16 @@ async fn 範囲より前の件数は普段とは別の枠で数え_429ならそ�
         ..Default::default()
     })
     .await;
-    let flow = flow_with_config().await;
+    // 記録を読んで数える決まりを 1 つ入れる (既定の表には無い)
+    let mut cfg = config();
+    let r = cfg.rules.iter_mut().find(|r| r.id == "J17").unwrap();
+    r.count_old = true;
+    let flow = Arc::new(FlowState::new(true));
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
     let s = flow.run_cycle(&client, None, at(NOW), "1234").await;
     assert!(
         s.searches - s.range_searches > CYCLE_SEARCH_BUDGET,
@@ -1826,7 +1835,7 @@ async fn 範囲より前の件数は普段とは別の枠で数え_429ならそ�
     // 記録を読んで数える決まりは、枠で止めたら「途中まで」と出す
     let r = flow.response(at(NOW), |_| true);
     let cut = |p: &String| p.contains("古い取引は件数が多く") && p.contains("途中まで");
-    let label = "続きの契約の条件を確かめる";
+    let label = "CS の担当を決める";
     // 次の周回からは、ほかの決まりが枠を使い終わっているので、枠の全部で読む
     let mut told = r.problems.iter().any(|p| cut(p));
     for i in 1..8 {
@@ -2978,7 +2987,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 87);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 88);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(

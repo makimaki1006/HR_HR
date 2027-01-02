@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use super::apo_handover::read_owner_label;
 use super::meeting_followup::meeting_note::{
     self, date_base, field_label, months, note_vs_deal, prop, resolve_when, when_text, yen, ymd,
-    DealValues, When, NOTE_MAX_AGE_DAYS,
+    DealValues, When,
 };
 use super::settings::{check_text, fill, SettingSpec};
 use super::*;
@@ -45,6 +45,9 @@ const NOTE_KEYS: [&str; 8] = [
     "kadai",
     "next_action",
 ];
+
+/// 契約開始日からこの日数を超えて前の商談メモは使わない (D132。2027-01-03 のオーナーの答えで 180 日から変更)
+const NOTE_DAYS: i64 = 90;
 
 const EMPTY: &str = "（記載なし）";
 /// 商談メモが無い・読めなかったときに、メモから入れる所に出す文
@@ -98,11 +101,11 @@ impl Drafter for Handover {
                 .get_object("deals", &task.object_id, &DEAL_PROPS)
                 .await?;
             let start = prop(&deal, "contract_start_date");
-            // 契約開始日の 180 日前より古いメモは使わない (D132)。契約開始日が無ければ今日から数える
+            // 契約開始日の 90 日前より古いメモは使わない (D132)。契約開始日が無ければ今日から数える
             let since = start
                 .and_then(parse_hubspot_time)
                 .map_or(read_on, |t| t.date_naive())
-                - Duration::days(NOTE_MAX_AGE_DAYS);
+                - Duration::days(NOTE_DAYS);
             let read = meeting_note::read_since(ctx, &task.object_id, since).await;
             // メモが無い・読めなかったときも、取引の値の行は出す (メモの所は推測で埋めない)
             let note = read.note.as_ref();
@@ -231,12 +234,15 @@ impl Drafter for Handover {
                 ..Default::default()
             });
 
-            // 初回 MTG の準備の行では、求人の初稿に渡す欄 (求人に使う欄だけ) も別に出す (A24)
-            let job_fields = ["J19d", "J19e"].contains(&task.junction.as_str()).then(|| {
-                job_fields_draft(
-                    note.map(|n| (n.text("shokushu"), n.text("ninzuu"), n.text("itsumade"))),
-                )
-            });
+            // 初回 MTG の準備の行では、求人の初稿に渡す欄も別に出す (A24)
+            let job_fields = ["J19d", "J19", "J19b"]
+                .contains(&task.junction.as_str())
+                .then(|| {
+                    job_fields_draft(
+                        note.map(|n| (n.text("shokushu"), n.text("ninzuu"), n.text("itsumade"))),
+                        &body,
+                    )
+                });
 
             let mut out = vec![FlowDraft {
                 id: "handover".into(),
@@ -272,12 +278,11 @@ impl Drafter for Handover {
     }
 }
 
-/// 初稿に渡す欄 (求人に使う欄だけ)。商談メモにあるのは職種・人数・いつまでだけなので、ほかは空のまま。
-/// 契約の金額・プラン・予算・他社・困りごと・約束・担当の評価・社内の都合は、項目ごと渡さない。
-/// メモの言い回しはそのまま渡さない: 職種は名前だけ、人数は数だけ、時期は年月だけを取り出し、
-/// 取り出せなければ空にする。元の言い回しは根拠 (`source`) にだけ出す
-fn job_fields_draft(note: Option<(&str, &str, &str)>) -> FlowDraft {
-    use crate::job_gen::auto::HANDOVER_FIELDS;
+/// 初稿に渡す欄。求人に使う欄 (職種・人数・時期は、商談メモから確かなものだけを取り出す。取り出せなければ空) と、
+/// 引き継ぎの全文 (D316。2027-01-03 のオーナーの答えで、求人に使う欄だけから変更)。
+/// 全文には契約の金額・困りごと・約束も入る。できた文に混ざっていないかは、初稿の検査と人が見る
+fn job_fields_draft(note: Option<(&str, &str, &str)>, full: &str) -> FlowDraft {
+    use crate::job_gen::auto::{HANDOVER_ALL, HANDOVER_FIELDS};
     let (shokushu, ninzuu, itsumade) = note.unwrap_or(("", "", ""));
     let clean = |v: &str| {
         let v = v.trim();
@@ -296,7 +301,7 @@ fn job_fields_draft(note: Option<(&str, &str, &str)>) -> FlowDraft {
             _ => None,
         }
     };
-    let fields: Vec<FlowDraftField> = HANDOVER_FIELDS
+    let mut fields: Vec<FlowDraftField> = HANDOVER_FIELDS
         .iter()
         .map(|label| match picked(label) {
             Some((value, from, raw)) => FlowDraftField {
@@ -322,8 +327,14 @@ fn job_fields_draft(note: Option<(&str, &str, &str)>) -> FlowDraft {
         .filter_map(|f| f.current.as_ref().map(|v| format!("{}：{v}", f.label)))
         .collect::<Vec<_>>()
         .join("\n");
+    fields.push(FlowDraftField {
+        label: HANDOVER_ALL.into(),
+        current: Some(full.to_string()),
+        proposed: None,
+        source: "上の「引き継ぎの 4 行」".into(),
+    });
     let mut warnings = vec![
-        "初稿に渡すのは、求人に使う欄だけです（契約の金額・プラン・予算・他社・困りごと・約束は渡しません）。中身を確かめてから初稿を作ってください（仮の決め）。"
+        "引き継ぎの全文も AI に渡します（契約の金額・プラン・困りごと・約束も入ります）。できた文に混ざっていないか確かめてください。"
             .to_string(),
     ];
     if sensitive {
@@ -338,7 +349,7 @@ fn job_fields_draft(note: Option<(&str, &str, &str)>) -> FlowDraft {
     FlowDraft {
         id: "job_fields".into(),
         kind: FlowDraftKind::Doc,
-        title: "初稿に渡す欄（求人に使う欄だけ）".into(),
+        title: "初稿に渡す欄".into(),
         body_text: Some(body),
         fields,
         warnings,
@@ -654,9 +665,9 @@ mod tests {
         assert_eq!(cs[0].audience, FlowAudience::Owner);
     }
 
-    /// 初回 MTG の準備の行では、初稿に渡す欄 (求人に使う欄だけ) を別に出す。金額・困りごと・約束は入れない
+    /// 初回 MTG の準備の行では、初稿に渡す欄と、引き継ぎの全文を別に出す
     #[tokio::test]
-    async fn 準備の行では求人に使う欄だけを別に出す() {
+    async fn 準備の行では初稿に渡す欄と引き継ぎの全文を別に出す() {
         let (hs, _) = spawn(routes(&note_html(&[]), deal_props(&[]))).await;
         let mut t = task();
         t.junction = "J19d".into();
@@ -667,10 +678,17 @@ mod tests {
         assert_eq!(j.id, "job_fields");
         assert_eq!(j.audience, FlowAudience::Owner);
         let labels: Vec<&str> = j.fields.iter().map(|f| f.label.as_str()).collect();
-        assert_eq!(labels, crate::job_gen::auto::HANDOVER_FIELDS);
+        let (all, rest) = labels.split_last().unwrap();
+        assert_eq!(rest, crate::job_gen::auto::HANDOVER_FIELDS);
+        assert_eq!(*all, crate::job_gen::auto::HANDOVER_ALL);
+        assert_eq!(
+            j.fields.last().unwrap().current,
+            drafts[0].body_text,
+            "全文をそのまま渡す"
+        );
         let body = j.body_text.as_deref().unwrap_or_default();
         assert!(body.starts_with("職種："), "{body}");
-        // 引き継ぎの 4 行にある契約の値・困りごと・約束は、初稿に渡す欄に入れない
+        // 引き継ぎの 4 行にある契約の値・困りごと・約束は、求人に使う欄の方には入れない
         let full = drafts[0].body_text.as_deref().unwrap_or_default();
         for line in full
             .lines()
@@ -752,11 +770,14 @@ mod tests {
         ] {
             assert_eq!(hire_month(raw), None, "{raw}");
         }
-        let draft = job_fields_draft(Some((
-            "組み立て（男性希望）／検査スタッフ",
-            "各部署に五名ずつ",
-            "4月入社まで",
-        )));
+        let draft = job_fields_draft(
+            Some((
+                "組み立て（男性希望）／検査スタッフ",
+                "各部署に五名ずつ",
+                "4月入社まで",
+            )),
+            "",
+        );
         let get = |l: &str| draft.fields.iter().find(|f| f.label == l).unwrap();
         assert_eq!(
             get("職種").current.as_deref(),
@@ -883,13 +904,13 @@ mod tests {
         assert_eq!(d.fields[1].source, "商談メモに日付の文がありません");
     }
 
-    /// D132: 契約開始日の 180 日前より古いメモは中身を使わない。契約開始日が空なら今日から数える
+    /// D132: 契約開始日の 90 日前より古いメモは中身を使わない。契約開始日が空なら今日から数える
     #[tokio::test]
-    async fn 契約開始の180日前より古い商談メモは中身を使わない() {
+    async fn 契約開始の90日前より古い商談メモは中身を使わない() {
         // 商談日は 2026-12-09。読む日は 2026-12-15
         for (start, used) in [
-            (json!("2027-06-07"), true),
-            (json!("2027-06-08"), false),
+            (json!("2027-03-09"), true),
+            (json!("2027-03-10"), false),
             (Value::Null, true),
         ] {
             let props = deal_props(&[("contract_start_date", start.clone())]);
@@ -917,7 +938,7 @@ mod tests {
                 assert!(!shown.contains("物流管理"), "{shown}");
             }
         }
-        // 契約開始日が空で、今日から 180 日より前
+        // 契約開始日が空で、今日から 90 日より前
         let html = note_html(&[]).replace("2026-12-09", "2025-05-09");
         let props = deal_props(&[("contract_start_date", Value::Null)]);
         let (drafts, _) = build_with(vec![
