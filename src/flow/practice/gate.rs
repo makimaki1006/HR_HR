@@ -293,6 +293,18 @@ impl Gate {
         }
     }
 
+    pub(super) fn env(&self) -> &PracticeEnv {
+        &self.env
+    }
+
+    pub(super) fn audit(&self) -> Result<&AuditDb, Stopped> {
+        (self.audit.as_ref()).ok_or_else(|| "記録を読めないため、動かせません".into())
+    }
+
+    pub(super) fn hubspot(&self) -> Result<&HubSpotClient, Stopped> {
+        (self.hubspot.as_deref()).ok_or_else(|| "HubSpot の鍵がありません".into())
+    }
+
     #[cfg(test)]
     pub(super) fn for_test(
         env: PracticeEnv,
