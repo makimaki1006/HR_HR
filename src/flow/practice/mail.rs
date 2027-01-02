@@ -58,6 +58,10 @@ pub async fn send(
     letter: Letter,
     by: &str,
 ) -> Result<FlowActResponse, Stopped> {
+    let empty = letter.subject.trim().is_empty() || letter.body.trim().is_empty();
+    if empty || letter.subject.contains(['\r', '\n']) {
+        return Err("件名か本文が空か、件名に改行が入っています".into());
+    }
     let act = Act::Mail {
         from: letter.from,
         to: vec![letter.to],
