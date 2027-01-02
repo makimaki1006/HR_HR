@@ -99,6 +99,10 @@ async fn run(s: Sheet) -> Vec<FlowDraft> {
     run_with(s, Some(&open)).await
 }
 
+fn later() -> Instant {
+    Instant::now() + Duration::from_secs(60)
+}
+
 /// `stages` は HubSpot の今のステージ (None なら読めなかった)
 async fn run_with(s: Sheet, stages: Option<&[(&str, &str)]>) -> Vec<FlowDraft> {
     let settings = BillingSettings {
@@ -112,7 +116,9 @@ async fn run_with(s: Sheet, stages: Option<&[(&str, &str)]>) -> Vec<FlowDraft> {
         &BusinessCalendar::default(),
         &settings,
         &MatchSettings::default(),
-    );
+        later(),
+    )
+    .unwrap();
     let stages = stages.map(|s| {
         s.iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -316,11 +322,44 @@ fn 債権のタブが0行なら読めていないとし_シートの注意は渡
             &BusinessCalendar::default(),
             &settings,
             &MatchSettings::default(),
-        );
+            later(),
+        )
+        .unwrap();
         to_overdue(m, 2)
     };
     assert!(overdue(0).is_err_and(|e| e.0.contains("0 行")));
     let ok = overdue(3).unwrap_or_else(|e| panic!("{}", e.0));
     assert!(ok.ready.is_empty());
     assert_eq!(ok.warnings.len(), 2, "{:?}", ok.warnings);
+}
+
+#[tokio::test]
+async fn 照らしは同時に1つまでで_時間の上限で止まる() {
+    static GATE: Semaphore = Semaphore::const_new(1);
+    let limit = Duration::from_millis(400);
+    // 上限まで終わらない計算
+    let first = tokio::spawn(alone(&GATE, limit, |until| {
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None::<u8>
+    }));
+    while GATE.available_permits() > 0 {
+        tokio::task::yield_now().await;
+    }
+    // 待つ人の要求が先に切れても、計算中は次が始まらない
+    let short = alone(&GATE, Duration::from_millis(50), |_| Some(1)).await;
+    assert!(short.unwrap_err().contains("ほかの入金の照らし"));
+    first.abort();
+    let started = Instant::now();
+    assert_eq!(
+        alone(&GATE, Duration::from_secs(5), |_| Some(2)).await,
+        Ok(2)
+    );
+    assert!(started.elapsed() > Duration::from_millis(100));
+    let over = alone(&GATE, Duration::ZERO, |until| {
+        (Instant::now() < until).then_some(3)
+    })
+    .await;
+    assert!(over.unwrap_err().contains("時間内に"));
 }

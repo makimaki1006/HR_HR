@@ -1037,7 +1037,10 @@ impl Drafter for ApoHandover {
                         zoom_send = vec![WouldSend {
                             channel: FlowChannel::Zoom,
                             to: format!("{} の Zoom", c.name),
-                            summary: format!("{}（{} 分）", topic, minutes_setting),
+                            summary: format!(
+                                "{} から {minutes_setting} 分「{topic}」",
+                                when_text(day, minutes)
+                            ),
                             // ホストのメールは入れない (send が担当者の番号から引き直す)
                             data: json!({
                                 "owner_id": c.id,
