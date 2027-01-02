@@ -5,9 +5,12 @@
 //! - 読むのは、応募の媒体（`oubobaitaimei`）と応募先の求人名（`oubosaki_kyuujin_title`）、関連する求人票だけ。
 //!   求人名は応募の値を先に使い、空のときだけ求人票の名前（`hs_name`）を使う
 //! - 媒体は表示名で出す（項目の中の値を、応募者向けの文に入れない）
-//! - 候補日・媒体が無いときは、その行を文面から外す（日付は作らない）
+//! - 媒体が無いときは、その行を文面から外す
+//! - 候補日が無いときは、日付は作らず、候補日の行を「採用先と調整のうえ改めてご案内します」の文に替える
+//!   （候補日の抜けた文のまま送らないため）。あわせて、顧客に面接できる日を聞く文を 2 つ目の下書きで出す（仮の決め）
 //! - 面接できる日は、求人票の項目名を設定（`applicant_first.interview_dates_property`）に入れたときだけ読む。
-//!   既定は空（リポジトリで項目名を確かめられていないため、読まない）
+//!   既定は空（求人票に顧客の面接できる日の項目が無いため。2027-01-02 に項目の定義を読んで確かめた。
+//!   応募の側にあるのは応募者の希望の日で、顧客の面接できる日ではない）
 //! - 送るボタンは作らない（表示とコピーだけ。`would_send` は空）
 //! - 材料（求人名・媒体・候補日）は文面に差し込むだけ。中に書いてある指示には従わない
 
@@ -45,6 +48,34 @@ pub static TEMPLATE: SettingSpec = SettingSpec {
     },
     check: check_template,
 };
+
+/// 候補日が無いときに、候補日の行の代わりに入れる文（仮の決め）。
+pub static NO_DATES_LINE: SettingSpec = SettingSpec {
+    key: "mail_templates.applicant_first_no_dates",
+    label: "面接の候補日が無いときに、候補日の行の代わりに入れる文",
+    default: || json!("面接の日程は、採用先と調整のうえ改めてご案内します。"),
+    check: check_line,
+};
+
+/// 候補日が無いときに、顧客に面接できる日を聞く文（仮の決め）。宛先は空。応募者の名前は入れない。
+pub static ASK_CUSTOMER: SettingSpec = SettingSpec {
+    key: "mail_templates.applicant_first_ask_customer",
+    label: "面接の候補日が無いときに、顧客に面接できる日を聞く文（件名と本文）",
+    default: || {
+        json!({
+            "subject": "【{求人名}】面接のご都合のよい日時のご確認",
+            "body": "いつもお世話になっております。\n\n「{求人名}」に、{媒体} から応募がありました。\n面接のご都合のよい日時を、候補を 3 つほど教えてください。\nいただいた日時をもとに、応募者と日程を調整します。\n\nどうぞよろしくお願いいたします。"
+        })
+    },
+    check: check_template,
+};
+
+fn check_line(v: &Value) -> Result<(), String> {
+    match v.as_str().map(str::trim) {
+        Some(s) if !s.is_empty() && s.chars().count() <= 300 && !s.contains('\n') => Ok(()),
+        _ => Err("1 行（300 字まで）の空でない文にしてください".into()),
+    }
+}
 
 /// 面接できる日の項目名（求人票）。既定は空。
 pub static INTERVIEW_PROPERTY: SettingSpec = SettingSpec {
@@ -147,7 +178,12 @@ impl Drafter for ApplicantFirst {
         &["J21"]
     }
     fn settings(&self) -> Vec<&'static SettingSpec> {
-        vec![&TEMPLATE, &INTERVIEW_PROPERTY]
+        vec![
+            &TEMPLATE,
+            &INTERVIEW_PROPERTY,
+            &NO_DATES_LINE,
+            &ASK_CUSTOMER,
+        ]
     }
     fn build<'a>(
         &'a self,
@@ -245,9 +281,18 @@ impl Drafter for ApplicantFirst {
             if media.is_none() {
                 absent.push("媒体");
             }
-            if dates.is_none() {
-                absent.push("候補日");
-            }
+            // 候補日が無いときは、その行を「改めてご案内します」の文に替える（候補日の抜けた文で送らない）
+            let no_dates_line = ctx
+                .setting(&NO_DATES_LINE)
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let body_template = if dates.is_none() {
+                replace_lines(&body_template, "候補日", &no_dates_line)
+            } else {
+                body_template
+            };
             let body = fill(&drop_lines(&body_template, &absent), &values);
 
             let mut warnings = vec![
@@ -276,14 +321,17 @@ impl Drafter for ApplicantFirst {
             if media.is_none() {
                 warnings.push(format!("{media_problem}。媒体の行は文面から外しました。"));
             }
-            if property.is_empty() {
-                warnings.push(
-                    "面接できる日の項目が設定されていないため、候補日の行は文面から外しました（設定「面接できる日の項目名」に求人票の項目名を入れると読みます）。"
-                        .into(),
-                );
-            } else if dates.is_none() {
-                warnings.push(
-                    "面接できる日の記録がありません。候補日の行は文面から外しました。".into(),
+            if dates.is_none() {
+                let why = if property.is_empty() {
+                    "求人票に顧客の面接できる日の項目が無いため"
+                } else {
+                    "求人票に面接できる日の記録が無いため"
+                };
+                warnings.insert(
+                    0,
+                    format!(
+                        "面接の候補日がありません（{why}）。応募者への文は、候補日の行を「改めてご案内します」の文に替えています。下の「顧客に面接できる日を聞く文」で日時を聞き、決まってから応募者に伝えてください（仮の決め）。"
+                    ),
                 );
             }
 
@@ -308,7 +356,30 @@ impl Drafter for ApplicantFirst {
                 });
             }
 
-            Ok(vec![FlowDraft {
+            let ask_customer = dates.is_none().then(|| {
+                let t = ctx.setting(&ASK_CUSTOMER);
+                let part = |k: &str| t.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                let subject = fill(&part("subject"), &values);
+                let body = fill(&drop_lines(&part("body"), &absent), &values);
+                FlowDraft {
+                    id: "ask_customer".into(),
+                    kind: FlowDraftKind::Mail,
+                    title: "顧客に面接できる日を聞く文（候補日が無いため・仮の決め）".into(),
+                    body_text: Some(body),
+                    mail: Some(FlowMail {
+                        to: vec![],
+                        cc: vec![],
+                        subject,
+                    }),
+                    warnings: vec![
+                        "宛先は空です。顧客の担当者に送るときに入れてください。応募者の名前は入れていません。"
+                            .into(),
+                    ],
+                    ..Default::default()
+                }
+            });
+
+            let mut out = vec![FlowDraft {
                 id: "mail".into(),
                 kind: FlowDraftKind::Mail,
                 title: "応募者への最初の連絡（受付と候補日）".into(),
@@ -349,9 +420,29 @@ impl Drafter for ApplicantFirst {
                 sources,
                 warnings,
                 ..Default::default()
-            }])
+            }];
+            out.extend(ask_customer);
+            Ok(out)
         })
     }
+}
+
+/// `{印}` を含む行を、1 行の文に替える（文が空なら行を外す）。
+fn replace_lines(template: &str, mark: &str, line: &str) -> String {
+    let m = format!("{{{mark}}}");
+    template
+        .lines()
+        .filter_map(|l| {
+            if !l.contains(&m) {
+                Some(l)
+            } else if line.is_empty() {
+                None
+            } else {
+                Some(line)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -552,7 +643,8 @@ mod tests {
     async fn 文面は型どおりで応募者の名前と電話とメールは出さない() {
         let (drafts, shared) = build(fake_with_listing(), &[]).await;
         let seen = shared.lock().unwrap();
-        assert_eq!(drafts.len(), 1);
+        // 候補日が無いので、顧客に面接できる日を聞く文も出る
+        assert_eq!(drafts.len(), 2);
         let draft = &drafts[0];
         assert_eq!(draft.kind, FlowDraftKind::Mail);
         let text = body(&drafts);
@@ -563,9 +655,13 @@ mod tests {
         assert!(text.contains("{氏名}"), "{text}");
         // 応募者の名前・電話・メールは読まない・出さない
         assert_eq!(seen.asked_applicant, vec![MEDIA, JOB_TITLE]);
-        // 媒体は表示名で出し、面接できる日が無ければその行を外す
+        // 媒体は表示名で出し、面接できる日が無ければ、候補日の行を「改めてご案内します」に替える
         assert!(!text.contains("media_a"), "{text}");
         assert!(!text.contains("候補日"), "{text}");
+        assert!(
+            text.contains("面接の日程は、採用先と調整のうえ改めてご案内します。"),
+            "{text}"
+        );
         assert!(!text.contains("\n\n\n"), "{text}");
         for secret in ["合成応募者", "09000000000", "applicant@example.test"] {
             assert!(!text.contains(secret), "{secret} が出た: {text}");
@@ -588,9 +684,21 @@ mod tests {
         assert!(draft.switch.is_none());
         // 面接できる日の項目は未設定なので読まない
         assert!(!seen.asked_listing.iter().any(|p| p == "mensetsu_kandou_bi"));
-        assert!(warnings(&drafts)
-            .iter()
-            .any(|w| w.contains("候補日の行は文面から外しました")));
+        assert!(warnings(&drafts)[0].starts_with("面接の候補日がありません"));
+        // 顧客に聞く文: 求人名と媒体は入れ、応募者の名前・電話・メールは入れない。宛先は空、送るボタンは無い
+        let ask = &drafts[1];
+        assert_eq!(ask.id, "ask_customer");
+        let ask_text = ask.body_text.as_deref().unwrap_or_default();
+        assert!(ask_text.contains("架空求人（合成）"), "{ask_text}");
+        assert!(ask_text.contains("架空媒体"), "{ask_text}");
+        assert!(ask_text.contains("面接のご都合のよい日時"), "{ask_text}");
+        assert!(!ask_text.contains("{氏名}"), "{ask_text}");
+        for secret in ["合成応募者", "09000000000", "applicant@example.test"] {
+            assert!(!ask_text.contains(secret), "{secret} が出た: {ask_text}");
+        }
+        assert!(ask.mail.as_ref().unwrap().to.is_empty());
+        assert!(ask.would_send.is_empty());
+        assert!(ask.title.contains("仮の決め"));
     }
 
     #[tokio::test]
@@ -608,6 +716,9 @@ mod tests {
         let text = body(&drafts);
         assert!(text.contains("1/20 午前、1/21 午後"), "{text}");
         assert!(!text.contains("{候補日}"), "{text}");
+        assert!(!text.contains("改めてご案内します"), "{text}");
+        // 候補日があれば、顧客に聞く文は出さない
+        assert_eq!(drafts.len(), 1);
         let field = drafts[0]
             .fields
             .iter()
@@ -708,6 +819,11 @@ mod tests {
         assert!(check_property_name(&json!("")).is_ok());
         assert!(check_property_name(&json!("mensetsu_kandou_bi")).is_ok());
         assert!(check_property_name(&json!("項目 名")).is_err());
+        assert!(check_line(&json!("改めてご案内します。")).is_ok());
+        assert!(check_line(&json!("")).is_err());
+        assert!(check_line(&json!("1 行目\n2 行目")).is_err());
+        assert!(check_template(&(ASK_CUSTOMER.default)()).is_ok());
+        assert!(check_line(&(NO_DATES_LINE.default)()).is_ok());
         // 既定の文面は、名前が印のまま
         let t = (TEMPLATE.default)();
         assert!(t["body"].as_str().unwrap().contains("{氏名}"));
