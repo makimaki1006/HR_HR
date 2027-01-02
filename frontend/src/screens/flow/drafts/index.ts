@@ -51,6 +51,7 @@ export const draftViews: Record<string, View> = {
   order_returned: view(() => import("./OrderSent").then((m) => ({ default: m.OrderReturned }))),
 
   // 4-2 1 次チェックの照合
+  first_check: view(() => import("./OrderPdf")),
 
   // 6-2 キャンセルの承認の記録
   cancel_approval: view(() => import("./CancelApproval")),
@@ -67,6 +68,7 @@ export const draftViews: Record<string, View> = {
   meeting_prep: view(() => import("./IndeedImport")),
 
   // 5-4 1on1 の材料
+  one_on_one: view(() => import("./OneOnOne")),
 
   // 5-5 応募数の見込み
 

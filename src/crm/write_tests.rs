@@ -387,6 +387,7 @@ fn test_config() -> AppConfig {
         hellowork_db_path: String::new(),
         hellowork_db_enabled: false,
         consulting_testers: Default::default(),
+        flow_writers: Default::default(),
         indeed_db_path: String::new(),
         cache_ttl_secs: 60,
         cache_max_entries: 10,
@@ -3170,14 +3171,22 @@ async fn 管理者の失敗の一覧は項目の表示名とリンクを返し_�
 // 流れの下書き (`flow::drafts`) から書く
 // ---------------------------------------------------------------------------
 
-/// 下書きの口から本物の書き込みの経路を通すアプリ (操作者はテスター)
+/// 下書きの口から本物の書き込みの経路を通すアプリ (操作者はテスターで、押せる人の一覧にもいる)
 async fn flow_env(fake: Fake) -> (Router, Shared<Fake>, SharedConn, String) {
+    flow_env_for(fake, OPERATOR).await
+}
+
+/// 押せる人の一覧 (`FLOW_WRITE_ALLOWED_EMAILS`) は環境変数でなく、その試験の設定に直に入れる
+/// (並んで走るほかの試験と取り合わない)
+async fn flow_env_for(fake: Fake, writers: &str) -> (Router, Shared<Fake>, SharedConn, String) {
     use crate::flow::{drafts, drafts_tests, worker::FlowState};
     let (client, hs) = start_hs(fake).await;
     let (audit, conn) = start_sqlite_audit().await;
     let mut state = test_state(client, Some(audit));
-    Arc::get_mut(&mut state).unwrap().config.consulting_testers =
+    let config = &mut Arc::get_mut(&mut state).unwrap().config;
+    config.consulting_testers =
         crate::auth::consulting_testers::ConsultingTesters::from_list(OPERATOR);
+    config.flow_writers = crate::auth::flow_writers::FlowWriters::from_list(writers);
     let access = CrmAccess::from_list("").with_test_role(OPERATOR, CrmRole::Bpo);
     let ctx = super::routes::new_ctx(
         access.clone(),
@@ -3266,6 +3275,30 @@ async fn 流れの下書きは押した人の名前でcrmの経路を通って1�
         )
         .unwrap();
     assert_eq!((n, by.as_str(), status.as_str()), (1, OPERATOR, "saved"));
+}
+
+/// スイッチと CRM の書き込みが開いていて、担当本人でも、押せる人の一覧に無ければ何も書かない
+#[tokio::test(flavor = "multi_thread")]
+async fn 流れの下書きは押せる人の一覧に無ければcrmの経路に届かない() {
+    let _env = crate::flow::drafts_tests::Switches::set(Some("button")).await;
+    for writers in ["", "someone@example.com", &format!("{OPERATOR},oops")] {
+        let (app, hs, conn, op) = flow_env_for(base_fake(), writers).await;
+        let (s, v) = flow_press(&app, &op).await;
+        assert_eq!(
+            (s, &v["code"]),
+            (StatusCode::FORBIDDEN, &json!("switch_off")),
+            "{writers:?}"
+        );
+        assert!(hs.lock().unwrap().patches().is_empty(), "{writers:?}");
+        let n: i64 = conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM crm_pending_operations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 0, "台帳にも残さない {writers:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

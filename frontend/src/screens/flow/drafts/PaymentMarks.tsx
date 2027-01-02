@@ -6,6 +6,7 @@ import type { FlowPaymentRow } from "../../../generated/FlowPaymentRow";
 import { formatDateTimeJst } from "../../job-copy/format";
 import { OutLink } from "../../job-copy/Pressable";
 import { formatCount } from "../flowModel";
+import { DepositCsv } from "./DepositCsv";
 import { DraftCard, safeHref, type DraftViewProps, type PaymentMark } from "../draftParts";
 
 /** Rust の `records::PAYMENT_CHECK` と同じ種類名。 */
@@ -245,6 +246,7 @@ export default function PaymentMarks(props: DraftViewProps) {
           </div>
         );
       })}
+      {response.viewer_is_owner && <DepositCsv busy={busy} />}
     </>
   );
 }

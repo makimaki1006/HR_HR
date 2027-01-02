@@ -91,6 +91,8 @@ pub enum FlowRecordInput {
     CancelRefunded,
     /// 入金を確かめたか (計上の取引だけ。入れるのは入金の確かめの行から)
     Payment,
+    /// 返ってきた申込書の値 (入れるのは申込書の確かめの行から)
+    OrderForm,
 }
 
 /// 直した跡 1 つ。
@@ -127,6 +129,7 @@ fn view_of(k: &records::RecordKind) -> FlowRecordKind {
         records::MEETING_CONFIRMED => ("前日の確認をした商談の日", FlowRecordInput::Date),
         records::ORDER_SENT => ("申込書を送った日", FlowRecordInput::Date),
         records::ORDER_RETURNED => ("申込書が返った日", FlowRecordInput::Date),
+        records::ORDER_FORM => ("返ってきた申込書の値", FlowRecordInput::OrderForm),
         records::PAYMENT_CHECK => ("入金の印", FlowRecordInput::Payment),
         records::PREPUBLISH_OK => ("掲載前の確認をした日", FlowRecordInput::Date),
         CANCEL_APPROVAL => ("キャンセルの承認", FlowRecordInput::Approval),

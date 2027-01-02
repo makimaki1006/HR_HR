@@ -475,6 +475,56 @@ fn 一斉に付いた接触は数えない() {
     assert_eq!(bulk, 0);
 }
 
+/// 接触の印の数秒後に入る接触入力者に付ける。入り直さなければ、印の時点の人のまま。
+#[test]
+fn 接触は印の後に入った接触入力者に付ける() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_db(&dir);
+    let mut conn = open(&path);
+    for (deal_id, roles) in [
+        // 前の日は m-001、印の 3 秒後に m-002
+        (
+            3000,
+            vec![
+                ("m-001", "2027-01-07T01:00:00Z"),
+                ("m-002", "2027-01-08T01:00:03Z"),
+            ],
+        ),
+        // 前と同じ人なので、記録が増えない
+        (3001, vec![("m-001", "2027-01-07T01:00:00Z")]),
+        // 11 分後の記録は、別の接触の分
+        (
+            3002,
+            vec![
+                ("m-001", "2027-01-07T01:00:00Z"),
+                ("m-002", "2027-01-08T01:11:00Z"),
+            ],
+        ),
+    ] {
+        add_deal(&conn, deal_id, &format!("rl18-recorder-{deal_id}"));
+        add_contact_mark(&conn, deal_id, "2027-01-08T01:00:00Z");
+        for (member, at) in roles {
+            conn.execute(
+                "INSERT INTO ops_deal_roles (deal_id, role, member_id, external_owner_id, valid_from_at)
+                 VALUES (?1, 'contact_recorder', ?2, NULL, ?3)",
+                params![deal_id, member, at],
+            )
+            .unwrap();
+        }
+    }
+    derive::derive_funnel_events(&mut conn, 1).unwrap();
+    for (deal_id, want) in [(3000, "m-002"), (3001, "m-001"), (3002, "m-001")] {
+        let got: String = conn
+            .query_row(
+                "SELECT member_id FROM ops_funnel_events WHERE deal_id = ?1 AND event_type = 'contact'",
+                params![deal_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(got, want, "{deal_id}");
+    }
+}
+
 /// 9. 設定を 121 にすると 120 件からも作る。0 でも同じ。行を消すとエラーで何も変えない。
 #[test]
 fn しきい値を変えると外れる範囲が変わる() {

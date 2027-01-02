@@ -3,6 +3,7 @@
 // 工程の順は「つなぎ目の番号」（J01〜J26 と、その枝）から決める。番号ごとにどの工程へ入れるかは
 // 1-1 の決まりの表と同じ番号で割り当てた。表に無い番号（J27 など）や、こちらが知らない
 // 番号は最後の「そのほか」に出す。行は落とさない。期限切れと今日の分は、工程によらず一番上にまとめる。
+import { ApiHttpError, type ApiError } from "../../api/client";
 import { withBack } from "../../shared/backToFlow";
 import type { FlowTask } from "../../generated/FlowTask";
 import type { FlowTasksResponse } from "../../generated/FlowTasksResponse";
@@ -576,4 +577,13 @@ export function unconfirmedKinds({
 /** 件数に桁の区切りを入れる（1234 → 1,234） */
 export function formatCount(n: number): string {
   return n.toLocaleString("ja-JP");
+}
+
+/** サーバーの理由の文。無ければ fallback。 */
+export function errorText(error: ApiError, fallback: string): string {
+  if (error instanceof ApiHttpError) {
+    const body = error.body as { message?: unknown } | null | undefined;
+    if (typeof body?.message === "string") return body.message;
+  }
+  return fallback;
 }

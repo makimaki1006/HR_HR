@@ -26,6 +26,7 @@ use super::rules::{
 };
 use super::{FlowObjectType, FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
+use crate::crm::apo_judge::trial;
 use crate::db::turso_http::ToSqlTurso;
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
@@ -1217,6 +1218,13 @@ impl FlowState {
                         .to_string(),
                 );
             }
+        }
+        trial::load(audit).await;
+        if audit.is_some() && !trial::with(|t| t.is_loaded()) {
+            problems.push(
+                "アポの質の「試しの判定」の控えをまだ読めていません（行に添えていないことがあります）"
+                    .to_string(),
+            );
         }
         let settings = self.settings(audit).await;
         // 預かり役をまだ読めていない (形が違う・起動してから一度も設定を読めていない)
@@ -2712,7 +2720,9 @@ impl FlowState {
             if rule.rule.aggregate == Some(Aggregate::UnitLead) {
                 match &units {
                     Some(units) => {
-                        let rows = super::unit_rows::attend_rows(rule, &records, &ctx, units);
+                        let rows = trial::with(|t| {
+                            super::unit_rows::attend_rows(rule, &records, &ctx, units, t)
+                        });
                         if rows.no_lead > 0 {
                             problems.push(format!(
                                 "「{}」: 担当のユニットか、ユニット長が決まっていない商談が {} 件あります（やることには出していません。担当の対応表で確かめると出ます）",
@@ -2727,6 +2737,9 @@ impl FlowState {
                         rule.rule.label
                     )),
                 }
+            }
+            if super::unit_rows::APO_ROWS.contains(&rule.rule.id.as_str()) {
+                trial::with(|t| super::unit_rows::note_trials(&records, t, &mut out.tasks));
             }
             if let Some(source) = rule.rule.source.filter(|s| s.is_recall()) {
                 inner.recall.annotate(source, &mut out.tasks);
