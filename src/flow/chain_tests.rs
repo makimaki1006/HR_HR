@@ -170,7 +170,7 @@ const PROPERTIES: &[(&str, &str)] = &[
         "hs_object_id hs_name kyuujin_status hs_v2_date_entered_current_stage saishuu_csv_kenshutsu_bi url_hrhakkaa \
          url_airwork id_hrhakkaa id_airwork id_reclogi reclogi_moto_hr_kyuujin_id indeed_weekly_perf \
          airwork_weekly_perf koukai_kaishi_nichiji koukai_shuuryou_nichiji hrh_kyuujinhyou_honbun \
-         aw_kyuujinhyou_honbun todoufuken jobgen_draft_facts",
+         aw_kyuujinhyou_honbun todoufuken jobgen_draft_facts tantou_consultant",
     ),
     ("companies", "hs_object_id name domain website"),
     ("contacts", "hs_object_id email firstname lastname"),

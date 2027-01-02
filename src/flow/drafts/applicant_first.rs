@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::apo_handover::read_owner_label;
 use super::settings::{fill, SettingSpec};
 use super::*;
 use crate::flow::FlowObjectType;
@@ -34,7 +35,9 @@ const MEDIA: &str = "oubobaitaimei";
 const JOB_TITLE: &str = "oubosaki_kyuujin_title";
 const APPLICANT_PROPERTIES: &[&str] = &[MEDIA, JOB_TITLE];
 /// 求人票から読む項目。
-const LISTING_PROPERTIES: &[&str] = &["hs_name", "url_hrhakkaa", "url_airwork"];
+const LISTING_PROPERTIES: &[&str] = &["hs_name", "url_hrhakkaa", "url_airwork", CONSULTANT];
+/// 求人票の担当コンサルタント (取引のコンサル担当を写した担当者の番号)。顧客に聞く文を送る人
+const CONSULTANT: &str = "tantou_consultant";
 
 /// 文面（件名と本文）。`{氏名}` には値を入れない（名前を出さない）。
 pub static TEMPLATE: SettingSpec = SettingSpec {
@@ -321,6 +324,24 @@ impl Drafter for ApplicantFirst {
             if media.is_none() {
                 warnings.push(format!("{media_problem}。媒体の行は文面から外しました。"));
             }
+            // 顧客に面接できる日を聞くのは案件の担当 (CS)。一次対応からは頼むだけ (調整役の決め)
+            let consultant: Option<Result<Option<String>, String>> = if dates.is_none() {
+                match listing.and_then(|l| text(l, CONSULTANT)) {
+                    None => Some(Ok(None)),
+                    Some(id) => Some(
+                        read_owner_label(hs, &id)
+                            .await
+                            .map(|n| Some(n.unwrap_or_else(|| format!("ID {id}"))))
+                            .map_err(|e| e.0),
+                    ),
+                }
+            } else {
+                None
+            };
+            let ask_whom = match &consultant {
+                Some(Ok(Some(name))) => format!("案件の担当（{name}）"),
+                _ => "案件の担当".to_string(),
+            };
             if dates.is_none() {
                 let why = if property.is_empty() {
                     "求人票に顧客の面接できる日の項目が無いため"
@@ -330,7 +351,7 @@ impl Drafter for ApplicantFirst {
                 warnings.insert(
                     0,
                     format!(
-                        "面接の候補日がありません（{why}）。応募者への文は、候補日の行を「改めてご案内します」の文に替えています。下の「顧客に面接できる日を聞く文」で日時を聞き、決まってから応募者に伝えてください（仮の決め）。"
+                        "面接の候補日がありません（{why}）。応募者への文は、候補日の行を「改めてご案内します」の文に替えています。顧客に面接できる日を聞くのは{ask_whom}です。下の文をそのまま渡して{ask_whom}に頼み、日時が決まってから応募者に伝えてください（仮の決め）。"
                     ),
                 );
             }
@@ -361,20 +382,47 @@ impl Drafter for ApplicantFirst {
                 let part = |k: &str| t.get(k).and_then(Value::as_str).unwrap_or("").to_string();
                 let subject = fill(&part("subject"), &values);
                 let body = fill(&drop_lines(&part("body"), &absent), &values);
+                let mut warnings = vec![format!(
+                    "この文は{ask_whom}が顧客に送ります。一次対応からは送らず、文をそのまま渡して頼んでください。"
+                )];
+                let whom = match &consultant {
+                    Some(Ok(Some(name))) => Some(name.clone()),
+                    Some(Ok(None)) => {
+                        warnings.push("求人票に担当コンサルタントが入っていません。案件管理で案件の担当を確かめて頼んでください。".into());
+                        None
+                    }
+                    Some(Err(e)) => {
+                        warnings.push(format!(
+                            "案件の担当の名前を読めませんでした（{e}）。案件管理で確かめて頼んでください。"
+                        ));
+                        None
+                    }
+                    None => None,
+                };
+                warnings.push(
+                    "宛先は空です。顧客の担当者に送るときに入れてください。応募者の名前は入れていません。"
+                        .into(),
+                );
                 FlowDraft {
                     id: "ask_customer".into(),
                     kind: FlowDraftKind::Mail,
-                    title: "顧客に面接できる日を聞く文（候補日が無いため・仮の決め）".into(),
+                    title: format!(
+                        "案件の担当に頼む：顧客に面接できる日を聞く文{}（候補日が無いため・仮の決め）",
+                        whom.as_deref().map(|n| format!("（{n}）")).unwrap_or_default()
+                    ),
+                    fields: vec![FlowDraftField {
+                        label: "頼む相手（案件の担当）".into(),
+                        current: whom,
+                        proposed: None,
+                        source: "求人票の担当コンサルタント（HubSpot）".into(),
+                    }],
                     body_text: Some(body),
                     mail: Some(FlowMail {
                         to: vec![],
                         cc: vec![],
                         subject,
                     }),
-                    warnings: vec![
-                        "宛先は空です。顧客の担当者に送るときに入れてください。応募者の名前は入れていません。"
-                            .into(),
-                    ],
+                    warnings,
                     ..Default::default()
                 }
             });
@@ -532,6 +580,19 @@ mod tests {
                 "/crm/v4/objects/0-421/{id}/associations/0-420",
                 routing::get(associations),
             )
+            .route(
+                "/crm/v3/owners/{id}",
+                routing::get(
+                    |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                        if id == "7001" {
+                            Json(json!({ "id": "7001", "lastName": "架空", "firstName": "担当" }))
+                                .into_response()
+                        } else {
+                            axum::http::StatusCode::NOT_FOUND.into_response()
+                        }
+                    },
+                ),
+            )
             .with_state(fake);
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Arc::new(
@@ -588,6 +649,7 @@ mod tests {
                     "hs_name": "架空求人（合成）",
                     "url_hrhakkaa": "https://example.test/jobs/5001",
                     "url_airwork": null,
+                    "tantou_consultant": "7001",
                     "mensetsu_kandou_bi": "1/20 午前、1/21 午後"
                 }
             }),
@@ -698,7 +760,48 @@ mod tests {
         }
         assert!(ask.mail.as_ref().unwrap().to.is_empty());
         assert!(ask.would_send.is_empty());
-        assert!(ask.title.contains("仮の決め"));
+        // 送るのは案件の担当 (CS)。一次対応の行では、頼む相手の名前を出す (調整役の決め)
+        assert!(ask.title.contains("案件の担当に頼む"), "{}", ask.title);
+        assert!(ask.title.contains("架空 担当"), "{}", ask.title);
+        assert!(
+            ask.fields
+                .iter()
+                .any(|f| f.label == "頼む相手（案件の担当）"
+                    && f.current.as_deref() == Some("架空 担当")),
+            "{:?}",
+            ask.fields
+        );
+        assert!(
+            warnings(&drafts)[0].contains("案件の担当（架空 担当）に頼み"),
+            "{:?}",
+            warnings(&drafts)
+        );
+    }
+
+    #[tokio::test]
+    async fn 求人票に担当が無ければ頼む相手を確かめるよう出す() {
+        let mut fake = fake_with_listing();
+        fake.listings
+            .get_mut("5001")
+            .unwrap()
+            .get_mut("properties")
+            .unwrap()["tantou_consultant"] = Value::Null;
+        let (drafts, _) = build(fake, &[]).await;
+        let ask = &drafts[1];
+        assert!(ask.title.contains("案件の担当に頼む"), "{}", ask.title);
+        assert!(
+            ask.warnings
+                .iter()
+                .any(|w| w.contains("担当コンサルタントが入っていません")),
+            "{:?}",
+            ask.warnings
+        );
+        // 頼む文はそのまま渡せる形で出す
+        assert!(ask
+            .body_text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("面接のご都合のよい日時"));
     }
 
     #[tokio::test]

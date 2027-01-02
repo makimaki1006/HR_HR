@@ -1274,11 +1274,7 @@ async fn after_the_prepublish_check_every_medium_gets_a_draft_and_a_persons_draf
     .await
     .unwrap();
     let got = prepare_all(&state, &service, "1001", "Checker@Example.test").await;
-    let made: Vec<&str> = got
-        .iter()
-        .filter(|(_, r)| *r == Ok(true))
-        .map(|(m, _)| *m)
-        .collect();
+    let made = got.iter().filter(|(_, r)| *r == Ok(true)).count();
     let kept: Vec<&str> = got
         .iter()
         .filter(|(_, r)| *r == Ok(false))
@@ -1286,7 +1282,7 @@ async fn after_the_prepublish_check_every_medium_gets_a_draft_and_a_persons_draf
         .collect();
     // 人が作った案は消さず、残りの媒体の案を用意する (確認はまだ)
     assert_eq!(kept, ["aidem"]);
-    assert_eq!(made.len(), core::media().len() - 1, "{got:?}");
+    assert_eq!(made, core::media().len() - 1, "{got:?}");
     let list = run(
         &state,
         format!("SELECT {COLUMNS} FROM job_copy_transfer_drafts WHERE source_listing_id=?1"),
