@@ -1,12 +1,13 @@
 // /app/admin?view=flow-practice: 練習の枠。【練習】の取引だけで、自動の実行を見せる。オーナーだけが開ける。
 // メニューには出さない (ほかの管理者に見せないため)。&mode=fixture で架空の見本。
 import { useState } from 'react';
-import { ApiHttpError, apiPost, apiPut, type ApiResult } from '../../api/client';
+import { ApiHttpError, apiGet, apiPost, apiPut, type ApiResult } from '../../api/client';
 import type { FlowActionState } from '../../generated/FlowActionState';
 import type { FlowPractice } from '../../generated/FlowPractice';
 import type { FlowPracticeDeal } from '../../generated/FlowPracticeDeal';
 import type { FlowPracticeLog } from '../../generated/FlowPracticeLog';
 import { jstText } from './CalendarPanel';
+import { PracticeHandover } from './PracticeHandover';
 import { PracticeTasks } from './FlowPracticeTasks';
 import { describeApiError, useApiGet } from './useApiGet';
 
@@ -130,7 +131,7 @@ function Settle({ row, busy, send }: { row: FlowPracticeLog; busy: boolean; send
     <div style={{ marginTop: 6 }}>
       <p className="w8-subtle" style={{ margin: '0 0 4px' }}>自動ではやり直しません。相手の画面で確かめて、結果を入れてください。</p>
       <label>確かめたこと <input value={result} onChange={(e) => { setResult(e.target.value); }} /></label>{' '}
-      <label>できた物の番号 <input value={made} onChange={(e) => { setMade(e.target.value); }} /></label>{' '}
+      <label>できた物の番号（会議は参加の URL） <input value={made} onChange={(e) => { setMade(e.target.value); }} /></label>{' '}
       <button type="button" className="w8-button" disabled={busy} onClick={() => { put(true); }}>できていた</button>{' '}
       <button type="button" className="w8-button" disabled={busy} onClick={() => { put(false); }}>できていなかった</button>
     </div>
@@ -200,6 +201,16 @@ function View({ initial, fixture }: { initial: FlowPractice; fixture: boolean })
       {error !== '' && <p className="w8-alert w8-alert-red" role="alert">{error}</p>}
       <StopCard data={data} busy={busy} send={send} />
       <Deals data={data} busy={busy} send={send} />
+      {data.deals.filter((d) => d.blocked === '' && d.frame_stage !== '').map((d) => (
+        <PracticeHandover
+          key={d.id}
+          dealId={d.id}
+          dealName={d.name}
+          refreshKey={data.log}
+          fixture={fixture}
+          onDone={() => { send(() => apiGet<FlowPractice>(PATH, WAIT)); }}
+        />
+      ))}
       {data.on && data.deals.length > 0 && <PracticeTasks fixture={fixture} />}
       <Log data={data} busy={busy} send={send} />
     </>

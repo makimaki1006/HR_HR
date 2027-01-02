@@ -180,7 +180,12 @@ pub async fn frame(
     }
     let r = gate.run(deal_id, operation_id, act, by).await?;
     match r.action.state {
-        FlowActionState::Done => Ok(out),
+        FlowActionState::Done => {
+            if id == deal_id {
+                super::handover::after_frame(state, env, deal_id);
+            }
+            Ok(out)
+        }
         _ => Err(Stopped(r.action.result)),
     }
 }

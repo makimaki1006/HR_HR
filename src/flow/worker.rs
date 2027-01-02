@@ -4344,6 +4344,8 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
             }
             // アポが取れた商談の下調べを、人が開く前に作っておく (裏で走らせ、周回は待たない)
             super::drafts::meeting_prep::prewarm::kick(&state);
+            // 練習の取引の、途中の引き渡しを続ける (練習のスイッチが切なら何も読まない)
+            super::practice::handover::kick(&state);
             let wait = Duration::from_secs(snap.cadence_minutes.max(5) as u64 * 60);
             // 起動の直後: 次の周回を待たずに、起動から 5 分たった所で議事の約束の元を読む
             let boot_wait = PROMISES_BOOT_WAIT.saturating_sub(boot.elapsed());
