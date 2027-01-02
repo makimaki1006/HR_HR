@@ -4,6 +4,7 @@
 import { useEffect, useState } from "react";
 import { apiGet, apiPost } from "../../api/client";
 import type { PhoneCandidatesResponse } from "../../generated/PhoneCandidatesResponse";
+import type { PhoneCheckResponse } from "../../generated/PhoneCheckResponse";
 import type { PhoneRow } from "../../generated/PhoneRow";
 import { formatCount } from "./flowModel";
 import { csvFileName, downloadCsv, errorText } from "./listIntakeModel";
@@ -17,8 +18,8 @@ function CompanyRow({
   onChoose,
 }: {
   row: PhoneRow;
-  chosen: number | undefined;
-  onChoose: (index: number | undefined) => void;
+  chosen: string | undefined;
+  onChoose: (phone: string | undefined) => void;
 }) {
   const name = row.company_name === "" ? row.company_id : row.company_name;
   return (
@@ -37,16 +38,21 @@ function CompanyRow({
             {row.address}
           </>
         )}
+        {row.notices.map((n) => (
+          <span key={n} className="li-mark">
+            {n}
+          </span>
+        ))}
       </td>
       <td>
-        {row.candidates.map((c, i) => (
+        {row.candidates.map((c) => (
           <p key={c.phone}>
             <label>
               <input
                 type="checkbox"
-                checked={chosen === i}
+                checked={chosen === c.phone}
                 onChange={(e) => {
-                  onChoose(e.target.checked ? i : undefined);
+                  onChoose(e.target.checked ? c.phone : undefined);
                 }}
               />{" "}
               <b>{c.phone}</b>
@@ -58,6 +64,11 @@ function CompanyRow({
             <a href={c.url} target="_blank" rel="noreferrer" aria-label={`${name}の ${c.phone} の出どころ`}>
               開く
             </a>
+            {c.notes.map((n) => (
+              <span key={n} className="li-mark">
+                {n}
+              </span>
+            ))}
           </p>
         ))}
         {row.note !== "" && <p className="li-note">{row.note}</p>}
@@ -68,9 +79,10 @@ function CompanyRow({
 
 export function PhoneCandidates({ pollMs = 5000 }: { pollMs?: number }) {
   const [view, setView] = useState<PhoneCandidatesResponse | null>(null);
-  const [chosen, setChosen] = useState<ReadonlyMap<string, number>>(new Map());
+  const [chosen, setChosen] = useState<ReadonlyMap<string, string>>(new Map());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [saved, setSaved] = useState("");
   const reading = view?.status === "reading";
 
   useEffect(() => {
@@ -104,6 +116,7 @@ export function PhoneCandidates({ pollMs = 5000 }: { pollMs?: number }) {
   async function start(more: boolean): Promise<void> {
     setBusy(true);
     setError("");
+    setSaved("");
     const r = await apiPost<PhoneCandidatesResponse>(ENDPOINT, { more });
     setBusy(false);
     if (!r.ok) {
@@ -114,8 +127,34 @@ export function PhoneCandidates({ pollMs = 5000 }: { pollMs?: number }) {
     setView(r.data);
   }
 
-  function save(csv: string, name: string): void {
-    setError(downloadCsv(csv, csvFileName(new Date(), name)) ? "" : "この画面では保存できませんでした。");
+  /** 会社の番号がまだ空かを HubSpot で確かめてから、空の会社だけを CSV にする。 */
+  async function save(rows: PhoneRow[], toCsv: (rows: PhoneRow[]) => string, name: string): Promise<void> {
+    setBusy(true);
+    setError("");
+    setSaved("");
+    const r = await apiPost<PhoneCheckResponse>(`${ENDPOINT}/check`, {
+      company_ids: rows.map((x) => x.company_id),
+    });
+    setBusy(false);
+    if (!r.ok) {
+      setError(errorText(r.error));
+      return;
+    }
+    const empty = new Set(r.data.empty);
+    const left = rows.filter((x) => empty.has(x.company_id));
+    const out = [
+      ...(r.data.filled > 0 ? [`後から番号が入っていた ${formatCount(r.data.filled)} 社は外しました。`] : []),
+      ...(r.data.missing > 0 ? [`HubSpot で見つからなかった ${formatCount(r.data.missing)} 社は外しました。`] : []),
+    ].join("");
+    if (left.length === 0) {
+      setError(`CSV に入れる会社がありません。${out}`);
+      return;
+    }
+    if (!downloadCsv(toCsv(left), csvFileName(new Date(), name))) {
+      setError("この画面では保存できませんでした。");
+      return;
+    }
+    setSaved(`${formatCount(left.length)} 社の CSV を保存しました。${out}`);
   }
 
   if (view === null) return null;
@@ -123,7 +162,9 @@ export function PhoneCandidates({ pollMs = 5000 }: { pollMs?: number }) {
   const of = (state: PhoneRow["state"]): PhoneRow[] => view.rows.filter((r) => r.state === state);
   const found = of("found");
   const waiting = of("waiting").length;
-  const hand = byHand(view.rows).length;
+  const handRows = byHand(view.rows);
+  const hand = handRows.length;
+  const chosenRows = view.rows.filter((r) => chosen.has(r.company_id));
 
   return (
     <section className="li-screen" aria-label="電話番号が無い会社の、番号の候補">
@@ -170,36 +211,72 @@ export function PhoneCandidates({ pollMs = 5000 }: { pollMs?: number }) {
             番号の無い会社 {formatCount(view.rows.length)} 社のうち、候補あり {formatCount(found.length)}{" "}
             社・サイトをまだ読んでいない {formatCount(waiting)} 社・人が調べる {formatCount(hand)} 社です。
           </p>
+          <p>
+            架電禁止・ブロックの印がある取引 {formatCount(view.stopped_deals)} 件と、その印がある取引に付いた番号{" "}
+            {formatCount(view.blocked_phones)} 件は外しました。
+          </p>
           <p className="li-note">
             使う番号を、出どころを開いて確かめてから選びます。1 社に 1 つです。「別の拠点の番号」を入れると、会社の番号が違う拠点のものになります。結果は 2 時間で消えます。
           </p>
           <p>
             <button
               type="button"
-              disabled={chosen.size === 0}
+              disabled={busy || reading || chosenRows.length === 0}
               onClick={() => {
-                save(chosenCsv(view.rows, chosen), "phone-import");
+                void save(chosenRows, (rows) => chosenCsv(rows, chosen), "phone-import");
               }}
             >
-              選んだ {formatCount(chosen.size)} 社の番号を、取り込み用の CSV にする
+              選んだ {formatCount(chosenRows.length)} 社の番号を、取り込み用の CSV にする
             </button>{" "}
             {hand > 0 && (
               <button
                 type="button"
                 className="li-sub"
+                disabled={busy || reading}
                 onClick={() => {
-                  save(byHandCsv(view.rows), "phone-by-hand");
+                  void save(handRows, byHandCsv, "phone-by-hand");
                 }}
               >
                 人が調べる会社の一覧を保存する
               </button>
             )}
           </p>
+          {saved !== "" && (
+            <p className="li-note" role="status">
+              {saved}
+            </p>
+          )}
           <details className="li-check">
             <summary>HubSpot への取り込み方</summary>
-            <p>
-              HubSpot の「インポート」で会社を選び、「会社_レコードID」をレコード ID に、「会社_電話番号」を「電話番号」に合わせます。「参考_」の列は取り込みません。人が調べる一覧も、電話番号を書けば同じ形で取り込めます。
-            </p>
+            <ol>
+              <li>
+                取り込む直前に、この画面で CSV を保存し直します。保存するときに、後から番号が入った会社を外します。前に保存した
+                CSV は使いません。
+              </li>
+              <li>
+                HubSpot の「インポート」で会社を選び、「会社_レコードID」をレコード ID に、「会社_電話番号」を「電話番号」に合わせます。「参考_」の列は取り込みません。
+              </li>
+              <li>
+                「電話番号」の行の「既存の値を管理」の列で、「上書きしない」を選びます。前に番号が入っていて今は空の会社も、この選び方では入りません。その会社は、HubSpot
+                の会社の画面で直接入れます（
+                <a
+                  href="https://knowledge.hubspot.com/ja/import-and-export/import-objects"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  HubSpot の説明
+                </a>
+                ）。
+              </li>
+              <li>
+                人が調べる一覧には、番号を 03-1234-5678
+                のように区切りを入れて書きます。区切りが無いと、保存したときに頭の 0
+                が消えます。時間がたっていたら、取り込む前に HubSpot で番号がまだ空かを確かめます。
+              </li>
+              <li>
+                先頭に「'」が付いた番号は、区切りの位置を決められなかった番号です。「'」を消して、区切りを入れてから取り込みます。
+              </li>
+            </ol>
           </details>
           <div className="li-table-wrap">
             <table className="li-table">

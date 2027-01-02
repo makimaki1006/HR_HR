@@ -6,7 +6,7 @@ export const MATCH_LABEL: Record<PhoneMatch, string> = {
   yes: "合う",
   partly: "一部だけ合う",
   no: "合わない",
-  unknown: "比べるものが無い",
+  unknown: "確かめてください",
 };
 
 /** 取引の拠点と同じか */
@@ -14,7 +14,7 @@ export const BRANCH_LABEL: Record<PhoneMatch, string> = {
   yes: "同じ",
   partly: "本社の番号",
   no: "別の拠点の番号",
-  unknown: "分からない",
+  unknown: "確かめてください",
 };
 
 /** 表計算ソフトに式として読ませない（サーバの guard_csv_value と同じ決まり）。 */
@@ -23,23 +23,47 @@ function cell(value: string): string {
   return /[",\n\r]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
 }
 
+/** 区切りを決められなかった番号は、先頭に ' を付けて頭の 0 を残す（リストの取り込み用 CSV と同じ）。 */
+function phoneCell(phone: string): string {
+  return /^\d+$/.test(phone) ? `'${phone}` : phone;
+}
+
+/** 会社の注意と番号の注意を 1 つの欄にする */
+function notes(row: PhoneRow, phone?: string): string {
+  const own = row.candidates.find((c) => c.phone === phone)?.notes ?? [];
+  return [...own, ...row.notices].join(" ／ ");
+}
+
 function toCsv(rows: string[][]): string {
   return `\uFEFF${rows.map((r) => r.map(cell).join(",")).join("\n")}\n`;
 }
 
-/** 人が選んだ番号だけの、HubSpot に取り込む CSV。`chosen` は会社の ID → 候補の番目 */
-export function chosenCsv(rows: PhoneRow[], chosen: ReadonlyMap<string, number>): string {
+/** 人が選んだ番号だけの、HubSpot に取り込む CSV。`chosen` は会社の ID → 番号 */
+export function chosenCsv(rows: PhoneRow[], chosen: ReadonlyMap<string, string>): string {
   const picked = rows.flatMap((r) => {
-    const c = r.candidates[chosen.get(r.company_id) ?? -1];
+    const c = r.candidates.find((x) => x.phone === chosen.get(r.company_id));
     return c === undefined
       ? []
-      : [[r.company_id, r.company_name, c.phone, c.from, c.url, MATCH_LABEL[c.name], MATCH_LABEL[c.address], BRANCH_LABEL[c.branch]]];
+      : [
+          [
+            r.company_id,
+            r.company_name,
+            phoneCell(c.phone),
+            notes(r, c.phone),
+            c.from,
+            c.url,
+            MATCH_LABEL[c.name],
+            MATCH_LABEL[c.address],
+            BRANCH_LABEL[c.branch],
+          ],
+        ];
   });
   return toCsv([
     [
       "会社_レコードID",
       "会社_会社名",
       "会社_電話番号",
+      "参考_注意",
       "参考_出どころ",
       "参考_リンク",
       "参考_会社名が合うか",
@@ -57,11 +81,12 @@ export function byHand(rows: PhoneRow[]): PhoneRow[] {
 
 export function byHandCsv(rows: PhoneRow[]): string {
   return toCsv([
-    ["会社_レコードID", "会社_会社名", "会社_電話番号", "参考_所在地", "参考_理由", "参考_会社", "参考_取引"],
+    ["会社_レコードID", "会社_会社名", "会社_電話番号", "参考_注意", "参考_所在地", "参考_理由", "参考_会社", "参考_取引"],
     ...byHand(rows).map((r) => [
       r.company_id,
       r.company_name,
       "",
+      notes(r),
       r.address,
       r.note,
       r.company_url,

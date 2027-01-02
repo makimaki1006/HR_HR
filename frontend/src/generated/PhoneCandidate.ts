@@ -17,4 +17,8 @@ url: string, name: PhoneMatch, address: PhoneMatch,
 /**
  * 取引の拠点と同じか (`Partly` は本社の番号、`No` は別の拠点の番号、`Unknown` は分からない)
  */
-branch: PhoneMatch, };
+branch: PhoneMatch, 
+/**
+ * この番号に添える注意 (出どころの取引が契約中など)
+ */
+notes: Array<string>, };

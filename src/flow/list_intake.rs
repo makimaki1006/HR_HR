@@ -2389,6 +2389,7 @@ pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     ListIntakeErrorResponse::export_all(cfg).expect("ListIntakeErrorResponse");
     super::phone_candidates::PhoneCandidatesResponse::export_all(cfg)
         .expect("PhoneCandidatesResponse");
+    super::phone_candidates::PhoneCheckResponse::export_all(cfg).expect("PhoneCheckResponse");
     hubspot::ListIntakeCheckResponse::export_all(cfg).expect("ListIntakeCheckResponse");
 }
 

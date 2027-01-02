@@ -202,6 +202,22 @@ body:has(> #app-root > .li-screen) {
   margin: 0 0 10px;
 }
 
+.li-check ol {
+  margin: 8px 0 0;
+  padding-left: 22px;
+  list-style: decimal;
+}
+
+/* 表の中の注意 (架電禁止・契約中など) */
+.li-mark {
+  display: block;
+  margin-top: 4px;
+  border-left: 4px solid #b45309;
+  padding-left: 6px;
+  color: #78350f;
+  font-weight: 600;
+}
+
 .li-table-wrap {
   margin-top: 12px;
 }

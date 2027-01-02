@@ -13,4 +13,8 @@ address: string, deal_name: string, deal_url: string, state: PhoneRowState,
 /**
  * 気をつけること・見つからなかった理由
  */
-note: string, candidates: Array<PhoneCandidate>, };
+note: string, 
+/**
+ * 同じ会社の取引の注意 (架電一覧の行と同じ文)
+ */
+notices: Array<string>, candidates: Array<PhoneCandidate>, };

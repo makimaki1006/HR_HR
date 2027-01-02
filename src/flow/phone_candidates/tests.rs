@@ -14,10 +14,15 @@ fn page(url: &str, html: &str) -> Page {
 }
 
 fn found(html: &str) -> Vec<(String, String)> {
-    site::candidates(&[page("https://example.co.jp/", html)], "架空工業", None)
-        .into_iter()
-        .map(|c| (c.phone, c.from))
-        .collect()
+    site::candidates(
+        &[page("https://example.co.jp/", html)],
+        "架空工業",
+        None,
+        "",
+    )
+    .into_iter()
+    .map(|c| (c.phone, c.from))
+    .collect()
 }
 
 #[test]
@@ -39,9 +44,9 @@ fn 番号を拾いfaxと携帯とただの数字は拾わない() {
         ),
         ("<p>TEL/FAX 03-0000-0001</p>", &["03-0000-0001"]),
         ("<p>03-0000-0002 (FAX)</p>", &[]),
-        ("<p>電話 (03)0000-0001</p>", &["(03)0000-0001"]),
+        ("<p>電話 (03)0000-0001</p>", &["03-0000-0001"]),
         ("<p>Tel. +81-3-0000-0001</p>", &["03-0000-0001"]),
-        ("<p>TEL 0300000001</p>", &["0300000001"]),
+        ("<p>TEL 0300000001</p>", &["03-0000-0001"]),
         ("<p>電話 06ー0000ー0001</p>", &["06-0000-0001"]),
         // 携帯・法人番号・日付・郵便番号・口座の番号
         ("<p>090-0000-0001</p>", &[]),
@@ -63,8 +68,86 @@ fn 代表を先に出し採用の窓口とフリーダイヤルは後ろにす�
     );
     assert_eq!(got.len(), PER_SITE);
     assert_eq!(got[0].0, "03-0000-0001");
-    assert!(got[0].1.contains("代表・本社"), "{}", got[0].1);
+    assert!(
+        got[0].1.contains("代表・「本社」の見出しの下"),
+        "{}",
+        got[0].1
+    );
     assert_eq!(got[1].0, "03-0000-0002");
+}
+
+/// 会社概要に本社・支店・グループ会社が並ぶページ。合うかは番号ごとに決まる
+#[test]
+fn サイトの番号は近くの拠点名と住所で決める() {
+    use PhoneMatch::{No, Partly, Unknown, Yes};
+    let html = "<h1>架空工業株式会社</h1><h2>会社概要</h2>\
+        <p>本社</p><p>神奈川県横浜市鶴見区大黒町1-1</p><p>TEL 03-0000-0001 FAX 03-0000-0009</p>\
+        <p>大阪支店</p><p>大阪府堺市堺区架空町2</p><p>TEL 03-0000-0002</p>\
+        <p>直通 TEL 03-0000-0003</p>\
+        <h2>グループ会社</h2><p>見本運輸株式会社</p><p>神奈川県横浜市鶴見区大黒町1-1</p><p>TEL 03-0000-0004</p>\
+        <p>見本倉庫</p><p>神奈川県横浜市鶴見区大黒町1-1</p><p>TEL 03-0000-0005</p>";
+    let here = area("神奈川県横浜市鶴見区大黒町1-1");
+    let one = |deal: &str, phone: &str| {
+        let p = Page {
+            url: "https://example.co.jp/".into(),
+            text: html
+                .split(phone)
+                .next()
+                .map(|s| meeting_prep::html_to_text(&format!("{s}{phone}")))
+                .unwrap(),
+            html: String::new(),
+        };
+        let list = site::candidates(&[p], "架空工業株式会社", here.as_ref(), deal);
+        let c = list.into_iter().find(|c| c.phone == phone);
+        c.map(|c| (c.name, c.address, c.branch, c.from))
+    };
+    let get = |phone: &str| one("架空工業株式会社", phone).unwrap();
+    let a = get("03-0000-0001");
+    assert_eq!((a.0, a.1, a.2), (Yes, Yes, Yes), "{}", a.3);
+    // 支店の番号に、本社の住所を当てない
+    let b = get("03-0000-0002");
+    assert_eq!((b.1, b.2), (No, No), "{}", b.3);
+    assert!(b.3.contains("「大阪支店」の見出しの下"), "{}", b.3);
+    let deal = "架空工業株式会社＿大阪支店";
+    assert_eq!(one(deal, "03-0000-0002").unwrap().2, Yes);
+    assert_eq!(one(deal, "03-0000-0001").unwrap().2, Partly);
+    // 近くに何も書いていない番号は、決めない
+    let p = page("https://example.co.jp/", html);
+    let found = site::phones_for_test(&p, "架空工業株式会社", here.as_ref());
+    let of = |phone: &str| found.iter().find(|c| c.0 == phone).unwrap();
+    assert_eq!(of("03-0000-0003").1, (Unknown, Unknown, Unknown));
+    // 別の会社の名前の下・グループ会社の見出しの下
+    let d = of("03-0000-0004");
+    assert_eq!(d.1 .0, No);
+    assert!(
+        d.2.contains("見本運輸株式会社") && d.2.contains("グループ会社"),
+        "{}",
+        d.2
+    );
+    let e = of("03-0000-0005");
+    assert_eq!(e.1 .0, Unknown, "{}", e.2);
+}
+
+#[test]
+fn 番号に区切りを入れる() {
+    let f = |raw: &str| usable(raw).unwrap();
+    for (raw, want) in [
+        ("0312345678", "03-1234-5678"),
+        ("０６－１２３４－５６７８", "06-1234-5678"),
+        ("(045)123-4567", "045-123-4567"),
+        ("0422201234", "0422-20-1234"),
+        ("0471001234", "04-7100-1234"),
+        ("0126721234", "01267-2-1234"),
+        ("0120123456", "0120-123-456"),
+        ("08001234567", "0800-123-4567"),
+        ("05012345678", "050-1234-5678"),
+        ("+81 3-1234-5678", "03-1234-5678"),
+        // 表に無い頭は、元の区切りを使い、無ければ数字だけ
+        ("072-000-0001", "072-000-0001"),
+        ("0720000001", "0720000001"),
+    ] {
+        assert_eq!(f(raw), want, "{raw}");
+    }
 }
 
 #[test]
@@ -253,7 +336,18 @@ async fn client(hs: Arc<Hs>) -> HubSpotClient {
     let search = move |Path(object): Path<String>, Json(b): Json<Value>| async move {
         s.searches.lock().unwrap().push(b.clone());
         let f = b["filterGroups"][0]["filters"].clone();
-        let hit: Vec<Value> = if object == "deals" {
+        let hit: Vec<Value> = if b["filterGroups"].as_array().unwrap().len() == 4 {
+            // 番号が付いている取引
+            assert!(b.to_string().chars().count() < 3_000, "検索の本文の上限");
+            let has = |d: &&Value| {
+                (b["filterGroups"].as_array().unwrap().iter()).any(|g| {
+                    let f = &g["filters"][0];
+                    let v = &d["properties"][f["propertyName"].as_str().unwrap()];
+                    f["values"].as_array().unwrap().contains(v)
+                })
+            };
+            s.deals.iter().filter(has).cloned().collect()
+        } else if object == "deals" {
             let after: u64 = f[4]["value"].as_str().unwrap().parse().unwrap();
             let id = |d: &&Value| d["id"].as_str().unwrap().parse::<u64>().unwrap() > after;
             s.deals.iter().filter(id).cloned().collect()
@@ -330,11 +424,21 @@ async fn hubspotの中の番号を先に出し_無い会社だけサイトを待
             rec("3", json!({ "dealname": "丙の取引" })),
             rec("4", json!({ "dealname": "丁の取引" })),
             rec("5", json!({ "dealname": "戊の取引" })),
+            // 取引そのものに架電禁止の印がある
+            rec(
+                "6",
+                json!({ "dealname": "己の取引", "bpo_3": "先方の希望" }),
+            ),
+            // 会社は違うが、丙のコンタクトと同じ番号にブロックの印がある
+            rec(
+                "92",
+                json!({ "dealname": "別の会社", "tel_top": "0300000006", "bpo_4": "決裁者ブロック" }),
+            ),
             // 対象のステージではない、ほかの取引
             rec(
                 "91",
                 json!({ "dealname": "前の契約", "company_name": "甲工業株式会社", "dennwa": "0720000001",
-                "bpo_29": "090-0000-0001", "head_office_address": "大阪府堺市堺区架空町9" }),
+                "bpo_29": "090-0000-0001", "pipeline": "21596025", "dealstage": "1", "head_office_address": "大阪府堺市堺区架空町9" }),
             ),
         ],
         companies: vec![
@@ -351,6 +455,7 @@ async fn hubspotの中の番号を先に出し_無い会社だけサイトを待
                 "14",
                 json!({ "name": "丁製作", "domain": "jobs.example.com" }),
             ),
+            rec("16", json!({ "name": "己建設", "website": site })),
             rec("15", json!({ "name": "戊食品", "phone": "03-0000-0005" })),
             rec(
                 "22",
@@ -363,6 +468,7 @@ async fn hubspotの中の番号を先に出し_無い会社だけサイトを待
                 json!({ "phone": "03-0000-0003", "company": "丙運輸株式会社" }),
             ),
             rec("32", json!({ "phone": "080-1111-0003" })),
+            rec("33", json!({ "phone": "03-0000-0006" })),
         ],
         links: vec![
             ("deals", "companies", "1", "11"),
@@ -370,6 +476,8 @@ async fn hubspotの中の番号を先に出し_無い会社だけサイトを待
             ("deals", "companies", "3", "13"),
             ("deals", "companies", "4", "14"),
             ("deals", "companies", "5", "15"),
+            ("deals", "companies", "6", "16"),
+            ("companies", "contacts", "13", "33"),
             ("companies", "deals", "11", "91"),
             ("companies", "deals", "11", "1"),
             ("companies", "contacts", "13", "31"),
@@ -379,18 +487,27 @@ async fn hubspotの中の番号を先に出し_無い会社だけサイトを待
     });
     let c = client(hs.clone()).await;
     let mut deals = deals_without_phone(&c, 0).await.unwrap();
-    assert_eq!(deals[0].0, "91", "新しい順");
-    deals.retain(|d| d.0 != "91");
-    let list = targets(&c, &deals, &["jobs.example.com".into()])
+    assert_eq!(deals[0].id, "92", "新しい順");
+    deals.retain(|d| d.id.len() == 1);
+    let (list, stopped) = targets(&c, &deals, &["jobs.example.com".into()])
         .await
         .unwrap();
-    // 番号のある会社 (戊) は入らない
+    assert_eq!(stopped, 1);
+    // 番号のある会社 (戊) と、架電禁止の取引だけの会社 (己) は入らない
     let ids: Vec<&str> = list.iter().map(|t| t.company_id.as_str()).collect();
     assert_eq!(ids, ["14", "13", "12", "11"]);
     assert!(list[0].urls.is_empty(), "求人媒体のサイトは読まない");
 
-    let known = known_phones(&c, &list).await.unwrap();
-    let row = |i: usize| row_of(&list[i], known.get(&list[i].company_id).cloned());
+    let no_call = crate::flow::rules::FlowConfig::default_rules().no_call_stages;
+    let known = known_phones(&c, &list, &no_call).await.unwrap();
+    assert_eq!(known.blocked, 1, "ブロックの印がある番号は外す");
+    let row = |i: usize| {
+        row_of(
+            &list[i],
+            known.phones.get(&list[i].company_id).cloned(),
+            false,
+        )
+    };
     // ほかの取引: 携帯は出さず、会社名と所在地が合う
     let a = row(3);
     assert_eq!(a.state, PhoneRowState::Found);
@@ -401,7 +518,8 @@ async fn hubspotの中の番号を先に出し_無い会社だけサイトを待
         ("0720000001", PhoneSource::Deal)
     );
     assert_eq!((x.name, x.address), (PhoneMatch::Yes, PhoneMatch::Yes));
-    assert_eq!(x.branch, PhoneMatch::Yes);
+    assert_eq!(x.branch, PhoneMatch::Unknown, "拠点の名前が無い");
+    assert_eq!(x.notes, ["契約中の取引にある番号です"]);
     assert!(x.from.contains("前の契約") && x.url.contains("/91"));
     // コンタクト・同じ法人番号の会社
     let b = row(1);
@@ -409,6 +527,31 @@ async fn hubspotの中の番号を先に出し_無い会社だけサイトを待
     assert_eq!(b.candidates[0].source, PhoneSource::Contact);
     assert_eq!(row(2).candidates[0].source, PhoneSource::SameHoujin);
     assert_eq!(row(0).state, PhoneRowState::ByHand);
+
+    let only = row_of(&list[0], None, true).note;
+    assert!(
+        only.contains("外しました") && only.ends_with("。読める会社のサイトの登録もありません"),
+        "{only}"
+    );
+    // 架電一覧の行と同じ文の注意
+    let items = [("1".to_string(), vec!["11".to_string()])];
+    let n = notices_of_companies(&c, &items, &no_call).await;
+    assert_eq!(n[0].notices, ["同じ会社が契約中です"]);
+
+    // サイトの番号も、ブロックの印があれば外す
+    let p = page("https://example.co.jp/", "<p>TEL 03-0000-0006</p>");
+    let r = site_result(&list[0], &Ok(vec![p]));
+    let ((state, note, left), out) = drop_blocked(&c, &no_call, r).await.unwrap();
+    assert_eq!((state, left.len(), out), (PhoneRowState::NotFound, 0, 1));
+    assert!(note.contains("架電禁止の印"));
+
+    // CSV を作る直前: 番号が入った会社と、無くなった会社を外す
+    let ids = ["11", "15", "99"].map(str::to_string);
+    let now = still_empty(&c, &ids).await.unwrap();
+    assert_eq!(
+        (now.empty, now.filled, now.missing),
+        (vec!["11".into()], 1, 1)
+    );
 
     let first = hs.searches.lock().unwrap()[0].to_string();
     for part in ["dennwa", "bpo_29", "NOT_HAS_PROPERTY", "createdate"] {
@@ -425,6 +568,7 @@ async fn サイトは1社ずつ読み_読めない所は見つからないにす
         houjin: String::new(),
         deal_id: "9".into(),
         deal_name: "取引".into(),
+        companies: vec![id.into()],
         urls: vec![url(site)],
     };
     let net = FakeNet::new(&[
@@ -456,9 +600,11 @@ async fn サイトは1社ずつ読み_読めない所は見つからないにす
         ],
         &[],
         &net,
-        &|t, r| got.lock().unwrap().push((t.company_id.clone(), r)),
+        &|r| Box::pin(async move { Ok((r, 0)) }),
+        &|t, r, _| got.lock().unwrap().push((t.company_id.clone(), r)),
     )
-    .await;
+    .await
+    .unwrap();
     let got = got.into_inner().unwrap();
     use PhoneRowState::{Found, NotFound};
     let states: Vec<_> = got.iter().map(|(_, r)| r.0).collect();
@@ -483,6 +629,30 @@ async fn サイトは1社ずつ読み_読めない所は見つからないにす
     assert_eq!(a, 1);
 }
 
+/// 1 日の数は監査 DB に残る (再起動しても 0 に戻らない)。日が変われば数え直す
+#[tokio::test]
+async fn 一日に読む数を残す() {
+    let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    assert_eq!(take_quota(&audit, 7).await, Ok(7));
+    assert_eq!(take_quota(&audit, 500).await, Ok(MAX_SITES));
+    let set = |v: String| {
+        let c = conn.lock().unwrap();
+        c.execute("UPDATE flow_settings SET value = ?1", [v])
+            .unwrap();
+    };
+    let day = now_text()[..10].to_string();
+    set(format!("{day} {}", MAX_PER_DAY - 4));
+    assert_eq!(take_quota(&audit, 30).await, Ok(4));
+    assert_eq!(take_quota(&audit, 30).await, Ok(0));
+    set(format!("2000/01/01 {MAX_PER_DAY}"));
+    assert_eq!(take_quota(&audit, 2).await, Ok(2));
+    set(format!("{day} x"));
+    assert!(
+        take_quota(&audit, 2).await.is_err(),
+        "読めない数を 0 とみなさない"
+    );
+}
+
 #[test]
 fn 止めている間は押せない() {
     assert_eq!(SWITCH.mode_from(None), FlowSwitchMode::Off);
@@ -504,6 +674,7 @@ fn 拠点が違う番号を後ろにして分かるようにする() {
     }
     assert_eq!(match_branch("架空工業", "架空工業株式会社＿本社"), Yes);
     assert_eq!(match_branch("架空工業", deal), No);
+    assert_eq!(match_branch("架空工業", "架空工業株式会社"), Unknown);
     let c = |phone: &str, branch| PhoneCandidate {
         phone: phone.into(),
         source: PhoneSource::Deal,
@@ -512,6 +683,7 @@ fn 拠点が違う番号を後ろにして分かるようにする() {
         name: Yes,
         address: Unknown,
         branch,
+        notes: Vec::new(),
     };
     let list = arrange(vec![
         c("03-0000-0001", No),

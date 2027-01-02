@@ -20,6 +20,14 @@ days: number,
  */
 deals: number, 
 /**
+ * 架電禁止・ブロックの印があり、外した取引
+ */
+stopped_deals: number, 
+/**
+ * 架電禁止・ブロックの印がある取引に付いていて、外した番号
+ */
+blocked_phones: number, 
+/**
  * この回にサイトを読み終えた会社 / 読む会社
  */
 sites_done: number, sites_total: number, message: string | null, rows: Array<PhoneRow>, };

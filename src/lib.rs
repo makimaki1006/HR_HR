@@ -844,6 +844,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             "/api/admin/flow/phone-candidates",
             post(flow::phone_candidates::api_start).get(flow::phone_candidates::api_status),
         )
+        .route(
+            "/api/admin/flow/phone-candidates/check",
+            post(flow::phone_candidates::api_check),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_admin_mw,

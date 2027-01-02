@@ -13,7 +13,10 @@ use std::time::Duration;
 use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 
-use super::{match_address, match_name, squash, PhoneCandidate, PhoneMatch, PhoneSource};
+use super::{
+    area, branch_of, hyphen, match_address, match_name, squash, PhoneCandidate, PhoneMatch,
+    PhoneSource,
+};
 use crate::flow::drafts::meeting_prep::{
     self, blocked_host, fetch_page, fetch_raw, strip_www, Fetched, Fetcher, Page, Raw, NO_HOST,
 };
@@ -88,7 +91,206 @@ pub(super) fn kind_of(digits: &str) -> Option<Kind> {
     }
 }
 
+/// 1 ページで見る番号の数
+const MAX_NUMBERS: usize = 200;
+/// 番号の見出し・住所を探す行の数 (番号の前。ひとつ前の番号より前は見ない)
+const LINES_ABOVE: usize = 30;
+/// 拠点の見出しを探す行の数
+const HEADING_LINES: usize = 8;
+/// 住所を探す行の数
+const ADDRESS_LINES: usize = 12;
+/// 番号の後ろで住所を探す行の数
+const LINES_BELOW: usize = 3;
+/// 1 行のうち見る長さ (番号に近い側)
+const LINE_CHARS: usize = 200;
+
+/// 会社・法人の名前に付く言葉
+static CORPORATE: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"株式会社|有限会社|合同会社|合資会社|合名会社|\((?:株|有|同)\)|(?:医療|社会福祉|学校|財団|社団|宗教|特定非営利活動)法人|協同組合",
+    )
+});
+/// 下に別の会社が並ぶ見出し
+static GROUP: LazyLock<Regex> =
+    LazyLock::new(|| re(r"グループ会社|グループ企業|関連会社|関係会社|子会社|協力会社"));
+/// 拠点の名前 (「大阪支店」「本社」)
+static BRANCH: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^(?:本社|本店)|^.{1,18}(?:支店|支社|本社|本店|営業所|出張所|事業所|工場|センター|支部)$")
+});
+/// 拠点ではない窓口の名前
+static DESK: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"問い?合わ?せ|コール|サポート|サービスセンター|相談|^(?:各|全国|国内|海外)")
+});
+
+/// 番号 1 つの近くに書いてあったこと
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Near {
+    name: PhoneMatch,
+    address: PhoneMatch,
+    branch: PhoneMatch,
+    /// 別の会社・拠点の見出しの下にあるときの文
+    under: Vec<String>,
+}
+
+/// 比べる相手 (HubSpot の会社と取引)
+struct Company<'a> {
+    name: &'a str,
+    area: Option<&'a (String, String)>,
+    /// 取引の拠点
+    branch: Option<String>,
+}
+
+/// 番号より前の行のうち、いちばん近い拠点の名前 (行の番目, 名前)
+fn heading(above: &[String]) -> Option<(usize, String)> {
+    let first = above.len().saturating_sub(HEADING_LINES);
+    for (i, line) in above.iter().enumerate().skip(first).rev() {
+        let words = line
+            .split(|c: char| c.is_whitespace() || "|/:;,、。・[]【】()「」<>■●◆○◎□▼▶★".contains(c));
+        for w in words.rev() {
+            if BRANCH.is_match(w) && !DESK.is_match(w) && w.chars().count() <= 20 {
+                return Some((i, w.to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// 番号の近くの行だけで、会社名・所在地・拠点が合うかを決める。決められなければ `Unknown`。
+///
+/// `above` は、ひとつ前の番号からこの番号までの行。`below` は後ろの行で、次の番号があれば空
+/// (後ろの住所が、この番号のものか次の番号のものか分からないため)。
+/// `in_group` は、会社名より後に「グループ会社」などの見出しがあるか
+fn judge(company: &Company<'_>, above: &[String], below: &[String], in_group: bool) -> Near {
+    let mut under = Vec::new();
+
+    let mut other: Option<&str> = None;
+    let mut own = None;
+    for line in above.iter().rev() {
+        match match_name(company.name, &[line]) {
+            m @ (PhoneMatch::Yes | PhoneMatch::Partly) => {
+                own = Some(m);
+                break;
+            }
+            _ if other.is_none() && CORPORATE.is_match(line) => other = Some(line),
+            _ => {}
+        }
+    }
+    let mut name = match (own, other) {
+        (Some(m), None) => m,
+        (None, Some(_)) => PhoneMatch::No,
+        _ => PhoneMatch::Unknown,
+    };
+    if let Some(o) = other {
+        under.push(format!("近くに別の会社名「{}」", clip(o.trim(), 30)));
+    }
+    if in_group {
+        under.push("グループ会社などの見出しの下".into());
+        if name != PhoneMatch::No {
+            name = PhoneMatch::Unknown;
+        }
+    }
+
+    let head = heading(above);
+    let branch = match &head {
+        None => PhoneMatch::Unknown,
+        Some((_, h)) => {
+            let main = h.starts_with("本社") || h.starts_with("本店");
+            let h = squash(h);
+            match &company.branch {
+                None if main => PhoneMatch::Yes,
+                None => PhoneMatch::No,
+                Some(b) if h.contains(b.as_str()) || b.contains(&h) => PhoneMatch::Yes,
+                Some(_) if main => PhoneMatch::Partly,
+                Some(_) => PhoneMatch::No,
+            }
+        }
+    };
+    if let Some((_, h)) = &head {
+        under.push(format!("「{h}」の見出しの下"));
+    }
+
+    let start = above.len().saturating_sub(ADDRESS_LINES);
+    let places: Vec<(usize, String)> = above
+        .iter()
+        .enumerate()
+        .skip(start)
+        .filter_map(|(i, l)| Some((i, area(l)?.0)))
+        .collect();
+    let address = match places.last() {
+        // 違う市区町村の住所が並んでいれば、どれの番号か決められない
+        Some((_, city)) if places.iter().any(|(_, c)| c != city) => PhoneMatch::Unknown,
+        // 住所の後に別の拠点の見出しがあれば、その住所の番号ではない
+        Some((i, _)) if head.as_ref().is_some_and(|(h, _)| h > i) => PhoneMatch::Unknown,
+        Some((i, _)) => {
+            let end = (i + LINES_BELOW).min(above.len());
+            let text = above[*i..end].concat();
+            if prefectures(&text) > 1 {
+                PhoneMatch::Unknown
+            } else {
+                match_address(company.area, &[&text])
+            }
+        }
+        None => {
+            let text = below.concat();
+            if area(&text).is_none() || prefectures(&text) > 1 || heading(below).is_some() {
+                PhoneMatch::Unknown
+            } else {
+                match_address(company.area, &[&text])
+            }
+        }
+    };
+    Near {
+        name,
+        address,
+        branch,
+        under,
+    }
+}
+
+/// 文にある都道府県の数
+fn prefectures(text: &str) -> usize {
+    let all = crate::models::job_seeker::PREFECTURE_ORDER;
+    all.iter().filter(|p| text.contains(*p)).count()
+}
+
+/// 2 つの場所 (行, 文字の位置) の間の行。空の行は除き、長い行は番号に近い側だけにする
+fn between(
+    lines: &[String],
+    from: (usize, usize),
+    to: (usize, usize),
+    max: usize,
+    last: bool,
+) -> Vec<String> {
+    let cut = |k: usize| {
+        let l = &lines[k];
+        let a = if k == from.0 { from.1 } else { 0 };
+        let b = if k == to.0 { to.1 } else { l.len() };
+        let t = l[a..b.max(a)].trim();
+        let n = t.chars().count();
+        if last && n > LINE_CHARS {
+            t.chars().skip(n - LINE_CHARS).collect()
+        } else {
+            t.chars().take(LINE_CHARS).collect::<String>()
+        }
+    };
+    let range = from.0..=to.0.min(lines.len().saturating_sub(1));
+    if last {
+        let mut v: Vec<String> = (range.rev().map(cut).filter(|s| !s.is_empty()))
+            .take(max)
+            .collect();
+        v.reverse();
+        v
+    } else {
+        (range.map(cut).filter(|s| !s.is_empty()))
+            .take(max)
+            .collect()
+    }
+}
+
 struct Found {
+    /// 番号のある所 (行, 始まり, 終わり)
+    at: (usize, usize, usize),
+    near: Near,
     digits: String,
     phone: String,
     labels: Vec<String>,
@@ -106,11 +308,11 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
-/// 1 ページの番号 (FAX・携帯は除く)。`city` は会社の所在地の市区町村
-fn phones_in(page: &Page, about: bool, city: Option<&str>) -> Vec<Found> {
+/// 1 ページの番号 (FAX・携帯は除く)
+fn phones_in(page: &Page, about: bool, company: &Company<'_>) -> Vec<Found> {
     let lines: Vec<String> = page.text.lines().map(fold_line).collect();
-    let mut out = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
+    let mut out: Vec<Found> = Vec::new();
+    'page: for (i, line) in lines.iter().enumerate() {
         let mut from = 0;
         let mut segment = 0;
         while let Some(m) = PHONE.find_at(line, from) {
@@ -156,7 +358,9 @@ fn phones_in(page: &Page, about: bool, city: Option<&str>) -> Vec<Found> {
             if fax || FAX_AFTER.is_match(&line[end..]) {
                 continue;
             }
-            let near = lines[i.saturating_sub(6)..(i + 4).min(lines.len())].join(" ");
+            if out.len() == MAX_NUMBERS {
+                break 'page;
+            }
             let close = format!("{} {head}", lines[i.saturating_sub(2)..i].join(" "));
             let mut labels = Vec::new();
             let mut score = 0;
@@ -177,14 +381,8 @@ fn phones_in(page: &Page, about: bool, city: Option<&str>) -> Vec<Found> {
                 "代表",
                 6,
             );
-            add(close.contains("本社") || close.contains("本店"), "本社", 2);
             add(last.is_some(), "", 2);
             add(about, "", 2);
-            add(
-                city.is_some_and(|c| squash(&near).contains(c)),
-                "所在地の近く",
-                3,
-            );
             add(
                 ["採用", "応募", "求人", "エントリー"]
                     .iter()
@@ -202,8 +400,15 @@ fn phones_in(page: &Page, about: bool, city: Option<&str>) -> Vec<Found> {
             add(kind == Kind::Free, "フリーダイヤル", -3);
             add(kind == Kind::Ip, "050 の番号", -3);
             out.push(Found {
+                at: (i, start, end),
+                near: Near {
+                    name: PhoneMatch::Unknown,
+                    address: PhoneMatch::Unknown,
+                    branch: PhoneMatch::Unknown,
+                    under: Vec::new(),
+                },
+                phone: hyphen::with_hyphens(&digits, m.as_str()),
                 digits,
-                phone: m.as_str().trim().to_string(),
                 labels,
                 score,
                 page_url: page.url.clone(),
@@ -211,19 +416,69 @@ fn phones_in(page: &Page, about: bool, city: Option<&str>) -> Vec<Found> {
             });
         }
     }
+    look_around(&lines, &mut out, company);
     out
 }
 
-/// 読んだページ全部から、よさそうな順に候補を選ぶ。`area` は会社の所在地 (市区町村, 町名まで)
+/// 番号ごとに、近くの行から会社名・所在地・拠点を決め、点に入れる
+fn look_around(lines: &[String], found: &mut [Found], company: &Company<'_>) {
+    let places: Vec<(usize, usize, usize)> = found.iter().map(|f| f.at).collect();
+    // 会社名と「グループ会社」などの見出しの、いちばん近い行
+    let (mut own, mut group, mut read) = (None, None, 0);
+    for (k, f) in found.iter_mut().enumerate() {
+        let (line, start, end) = f.at;
+        while read <= line {
+            let l = clip(&lines[read], LINE_CHARS);
+            if matches!(
+                match_name(company.name, &[&l]),
+                PhoneMatch::Yes | PhoneMatch::Partly
+            ) {
+                own = Some(read);
+            }
+            if l.chars().count() <= 20 && GROUP.is_match(&l) {
+                group = Some(read);
+            }
+            read += 1;
+        }
+        let from = k
+            .checked_sub(1)
+            .map_or((0, 0), |p| (places[p].0, places[p].2));
+        let above = between(lines, from, (line, start), LINES_ABOVE, true);
+        let below = if k + 1 == places.len() {
+            between(lines, (line, end), (lines.len(), 0), LINES_BELOW, false)
+        } else {
+            Vec::new()
+        };
+        let in_group = group.is_some_and(|g| own.is_none_or(|o| g > o));
+        f.near = judge(company, &above, &below, in_group);
+        let point = |m: PhoneMatch, yes: i32, partly: i32, no: i32| match m {
+            PhoneMatch::Yes => yes,
+            PhoneMatch::Partly => partly,
+            PhoneMatch::No => no,
+            PhoneMatch::Unknown => 0,
+        };
+        f.score += point(f.near.name, 2, 1, -6)
+            + point(f.near.address, 3, 2, -2)
+            + point(f.near.branch, 2, 0, -4);
+    }
+}
+
+/// 読んだページ全部から、よさそうな順に候補を選ぶ。`area` は会社の所在地 (市区町村, 町名まで)。
+/// 合うかどうかは、サイト全体でなく番号ごとに、近くの行で決める
 pub(super) fn candidates(
     pages: &[Page],
     company: &str,
     area: Option<&(String, String)>,
+    deal_name: &str,
 ) -> Vec<PhoneCandidate> {
-    let city = area.map(|(c, _)| c.as_str());
+    let company = Company {
+        name: company,
+        area,
+        branch: branch_of(deal_name),
+    };
     let mut best: BTreeMap<String, (Found, i32)> = BTreeMap::new();
     for (i, page) in pages.iter().enumerate() {
-        for f in phones_in(page, i > 0, city) {
+        for f in phones_in(page, i > 0, &company) {
             match best.get_mut(&f.digits) {
                 None => {
                     best.insert(f.digits.clone(), (f, 1));
@@ -244,22 +499,45 @@ pub(super) fn candidates(
             .cmp(&(a.score + (*x).min(2)))
             .then_with(|| a.digits.cmp(&b.digits))
     });
-    let texts: Vec<&str> = pages.iter().map(|p| p.text.as_str()).collect();
-    let (name, address) = (match_name(company, &texts), match_address(area, &texts));
     list.into_iter()
         .take(MAX_CANDIDATES)
-        .map(|(f, _)| PhoneCandidate {
-            phone: f.phone,
-            source: PhoneSource::Site,
-            from: if f.labels.is_empty() {
-                format!("会社のサイト: {}", f.line)
-            } else {
-                format!("会社のサイト（{}）: {}", f.labels.join("・"), f.line)
-            },
-            url: f.page_url,
-            name,
-            address,
-            branch: PhoneMatch::Unknown,
+        .map(|(mut f, _)| {
+            f.labels.append(&mut f.near.under);
+            PhoneCandidate {
+                phone: f.phone,
+                source: PhoneSource::Site,
+                from: if f.labels.is_empty() {
+                    format!("会社のサイト: {}", f.line)
+                } else {
+                    format!("会社のサイト（{}）: {}", f.labels.join("・"), f.line)
+                },
+                url: f.page_url,
+                name: f.near.name,
+                address: f.near.address,
+                branch: f.near.branch,
+                notes: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// (番号, (会社名, 所在地, 拠点), 見出しの文)。候補の数で切る前の全部
+#[cfg(test)]
+pub(super) fn phones_for_test(
+    page: &Page,
+    company: &str,
+    area: Option<&(String, String)>,
+) -> Vec<(String, (PhoneMatch, PhoneMatch, PhoneMatch), String)> {
+    let company = Company {
+        name: company,
+        area,
+        branch: None,
+    };
+    phones_in(page, true, &company)
+        .into_iter()
+        .map(|f| {
+            let n = f.near;
+            (f.phone, (n.name, n.address, n.branch), n.under.join("・"))
         })
         .collect()
 }
