@@ -8,6 +8,10 @@
 //! - 応募の検索は、いつも 0 件 (練習の応募は、まだ周回で見ない)
 //! - 番号で読んだ取引には、枠の中の値と、ステージに入った履歴を重ねる
 //! - 書き込みは全部断る
+//!
+//! 逆に、決まった取引を無いものとして見せることもできる ([`DealLens::hiding`])。本物の「やること」から
+//! 練習の取引を外すのに使う。検索は HubSpot に送り、答えと件数から、その取引の分だけを引く。
+//! 一覧に無くても、名前に印のある取引は答えから除く
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,9 +33,11 @@ pub struct LensDeal {
 
 pub struct DealLens {
     deals: Vec<LensDeal>,
-    /// 取引名に入っていなければ、無いものとして扱う印
+    /// 取引名に入っていなければ、無いものとして扱う印。隠す見え方では逆に、入っていれば隠す
     mark: &'static str,
     raw: tokio::sync::Mutex<Raw>,
+    /// 見せるのではなく、無いものとして扱う
+    hide: bool,
     /// 最初に一緒に読んでおく項目 (前の周回が使ったもの。呼び出しを 1 回にまとめる)
     warm: BTreeSet<String>,
 }
@@ -111,14 +117,52 @@ fn matches(id: &str, values: &Values, groups: &[Vec<Value>]) -> Option<bool> {
     Some(any)
 }
 
+fn groups_of(body: &Value) -> Vec<Vec<Value>> {
+    (body["filterGroups"].as_array().into_iter().flatten())
+        .map(|g| g["filters"].as_array().cloned().unwrap_or_default())
+        .collect()
+}
+
+/// 条件が見る項目
+fn names_in(groups: &[Vec<Value>]) -> BTreeSet<String> {
+    (groups.iter().flatten())
+        .filter_map(|f| f["propertyName"].as_str())
+        .filter(|n| !n.starts_with("associations."))
+        .map(String::from)
+        .collect()
+}
+
 impl DealLens {
     pub fn new(deals: Vec<LensDeal>, mark: &'static str, warm: BTreeSet<String>) -> Self {
         Self {
             deals,
             mark,
             raw: Default::default(),
+            hide: false,
             warm,
         }
+    }
+
+    /// この取引と、名前に `mark` のある取引を、無いものとして見せる
+    pub fn hiding(ids: &[String], mark: &'static str, warm: BTreeSet<String>) -> Self {
+        let deal = |id: &String| LensDeal {
+            id: id.clone(),
+            over: Values::new(),
+        };
+        Self {
+            hide: true,
+            ..Self::new(ids.iter().map(deal).collect(), mark, warm)
+        }
+    }
+
+    /// 無いものとして扱う取引か
+    pub fn hides(&self, id: &str, name: &str) -> bool {
+        self.hide && (self.has(id) || name.contains(self.mark))
+    }
+
+    /// 見てよい取引か
+    pub fn sees(&self, id: &str) -> bool {
+        self.hide != self.has(id)
     }
 
     /// ここまでに使った項目 (次の周回の `warm` にする)
@@ -126,7 +170,7 @@ impl DealLens {
         self.raw.lock().await.names.clone()
     }
 
-    /// 見せる取引か
+    /// 一覧に挙げた取引か
     pub fn has(&self, id: &str) -> bool {
         self.deals.iter().any(|d| d.id == id)
     }
@@ -159,7 +203,7 @@ impl DealLens {
         raw.names.extend(want);
         let marked = |v: &Values| {
             let name = v.get("dealname").and_then(|n| n.as_deref());
-            name.is_some_and(|n| n.contains(self.mark))
+            self.hide || name.is_some_and(|n| n.contains(self.mark))
         };
         Ok((self.deals.iter())
             .filter_map(|d| {
@@ -177,27 +221,22 @@ impl DealLens {
         object: &str,
         body: Value,
     ) -> Result<Value, HubSpotError> {
+        if self.hide {
+            return self.search_without(plain, object, body).await;
+        }
         if object == "0-421" {
             return Ok(json!({ "total": 0, "results": [] }));
         }
         if !is_deals(object) {
             return plain.search(object, body).await;
         }
-        let groups: Vec<Vec<Value>> = (body["filterGroups"].as_array().into_iter().flatten())
-            .map(|g| g["filters"].as_array().cloned().unwrap_or_default())
-            .collect();
+        let groups = groups_of(&body);
         let want = strings(&body["properties"]);
         let sort = &body["sorts"][0];
         let by = sort["propertyName"].as_str().unwrap_or("hs_object_id");
-        let in_filters = groups
-            .iter()
-            .flatten()
-            .filter_map(|f| f["propertyName"].as_str());
-        let names: BTreeSet<String> = (in_filters.chain([by]))
-            .filter(|n| !n.starts_with("associations."))
-            .map(String::from)
-            .chain(want.iter().cloned())
-            .collect();
+        let mut names = names_in(&groups);
+        names.insert(by.into());
+        names.extend(want.iter().cloned());
         let rows = self.rows(plain, names).await?;
         let known: Option<Vec<bool>> = if body.get("query").is_some() {
             None
@@ -250,6 +289,72 @@ impl DealLens {
             out["paging"] = json!({ "next": { "after": (after + limit).to_string() } });
         }
         Ok(out)
+    }
+
+    /// HubSpot の答えから、隠す取引の分を引く
+    async fn search_without(
+        &self,
+        plain: &HubSpotClient,
+        object: &str,
+        mut body: Value,
+    ) -> Result<Value, HubSpotError> {
+        if !is_deals(object) {
+            return plain.search(object, body).await;
+        }
+        // 1 件だけ読んで件数を見る検索は、隠す分だけ多めに読む (隠した後に 1 件も残らないことが無いように)
+        let limit = body["limit"].as_u64().unwrap_or(10) as usize;
+        let spare = limit <= 10 && body.get("after").is_none();
+        if spare {
+            body["limit"] = json!(limit + self.deals.len());
+        }
+        // 名前の印も見る
+        if let Some(p) = body["properties"].as_array_mut() {
+            if !p.iter().any(|n| n == "dealname") {
+                p.push(json!("dealname"));
+            }
+        }
+        let named = |r: &Value| {
+            let name = r["properties"]["dealname"].as_str().unwrap_or("");
+            !self.has(r["id"].as_str().unwrap_or("")) && name.contains(self.mark)
+        };
+        // 隠す取引のうち、この条件に合う数。分からなければ、答えに入っていた数だけを引く
+        let groups = groups_of(&body);
+        let hit = match self.rows(plain, names_in(&groups)).await {
+            Ok(rows) if body.get("query").is_none() => (rows.iter())
+                .filter(|(id, v)| matches(id, v, &groups) == Some(true))
+                .count(),
+            _ => 0,
+        };
+        let mut v = plain.search(object, body.clone()).await?;
+        // 一覧に無い練習の取引だけが返った: もう少し多めに読み直す
+        let found = v["results"].as_array().map_or(&[][..], Vec::as_slice);
+        let marks = found.iter().filter(|r| named(r)).count();
+        let ours = (found.iter())
+            .filter(|r| self.has(r["id"].as_str().unwrap_or("")))
+            .count();
+        if spare && marks > 0 && found.len() - marks - ours < limit {
+            body["limit"] = json!(limit + self.deals.len() + 20);
+            v = plain.search(object, body).await?;
+        }
+        let (mut listed, mut marked) = (0, 0);
+        if let Some(list) = v["results"].as_array_mut() {
+            list.retain(|r| {
+                if named(r) {
+                    marked += 1;
+                    return false;
+                }
+                let gone = self.has(r["id"].as_str().unwrap_or(""));
+                listed += usize::from(gone);
+                !gone
+            });
+            if spare {
+                list.truncate(limit);
+            }
+        }
+        if let Some(total) = v["total"].as_u64() {
+            v["total"] = json!(total.saturating_sub((hit.max(listed) + marked) as u64));
+        }
+        Ok(v)
     }
 
     /// 番号で読んだ応答に、枠の中の値を重ねる

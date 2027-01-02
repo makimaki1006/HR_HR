@@ -2604,6 +2604,10 @@ impl FlowState {
             if let Some((old, _)) = inner.old.get(&rule.rule.id).filter(|(r, _)| !r.is_empty()) {
                 Arc::make_mut(&mut records).extend(old.iter().cloned());
             }
+            // 練習の取引は本物の一覧に出さない (読んだ後に練習の一覧へ足した分・計算から受け取った分も)
+            if records.iter().any(|r| client.hides_deal(&r.id, &r.title)) {
+                Arc::make_mut(&mut records).retain(|r| !client.hides_deal(&r.id, &r.title));
+            }
             // キャンセルの相談が入っている取引には出さない (D286)
             if rule.rule.hold_on_cancel && records.iter().any(|r| cancel.hold.contains(&r.id)) {
                 Arc::make_mut(&mut records).retain(|r| !cancel.hold.contains(&r.id));
@@ -2924,8 +2928,16 @@ impl FlowState {
             }
         }
         if let Ok(p) = self.promises.lock() {
+            let hidden = |x: &ExternalPromise| client.hides_deal(&x.deal_id, &x.deal_name);
+            let shown: Vec<ExternalPromise>;
+            let list = if p.list.iter().any(hidden) {
+                shown = p.list.iter().filter(|x| !hidden(x)).cloned().collect();
+                &shown
+            } else {
+                &p.list
+            };
             tasks.extend(external::tasks_from(
-                &p.list,
+                list,
                 &external::ExternalCtx {
                     today,
                     cal: &cal,
@@ -4223,6 +4235,8 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
             let now = chrono::Utc::now().with_timezone(&jst());
             flow.refresh_promises(boot.elapsed(), state.audit.as_ref())
                 .await;
+            // 練習の取引を無いものとして見る (練習のスイッチが切なら、そのまま)
+            let seen;
             let stats = {
                 let _task = crate::mem_watch::task("flow.cycle");
                 let source = RecordSource::ApplicantReports;
@@ -4238,7 +4252,8 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
                 }
                 super::feeds::feed_all(&flow, &state).await;
                 flow.set_domains(&state.config.allowed_domains);
-                flow.run_cycle(&client, state.audit.as_ref(), now, &portal)
+                seen = super::practice::cycle::real_only(&client, state.audit.as_ref()).await;
+                flow.run_cycle(&seen, state.audit.as_ref(), now, &portal)
                     .await
             };
             let snap = flow.snapshot();
@@ -4255,7 +4270,7 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
             let counted = {
                 let _task = crate::mem_watch::task("flow.count_owners");
                 let now = chrono::Utc::now().with_timezone(&jst());
-                flow.count_owners(&client, now).await
+                flow.count_owners(&seen, now).await
             };
             if counted.searches > 0 {
                 tracing::info!(

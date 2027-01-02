@@ -367,6 +367,7 @@ async fn members(
             "いまは HubSpot を読めません",
         );
     };
+    let client = super::practice::cycle::real_only(&client, state.audit.as_ref()).await;
     let cfg = FlowState::effective(&ctx.flow.settings(state.audit.as_ref()).await);
     let portal = crate::hubspot::deep_link::hubspot_portal_id();
     let now = chrono::Utc::now().with_timezone(&jst());

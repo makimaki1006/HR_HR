@@ -3,7 +3,8 @@
 //! - HubSpot は、練習の取引だけを、枠の中の値 (ステージ・入った時刻・変えた項目) を重ねて見せる
 //!   ([`crate::hubspot::lens::DealLens`])。取引の検索は HubSpot に送らず、番号で読んだ値に条件を当てる
 //! - 周回の時計では回さない。オーナーが画面を開いたときに、枠が変わったか、前から [`KEEP`] を過ぎていれば回す
-//! - 本物の一覧・件数・朝の知らせには入らない。結果を見せるのはオーナーの画面だけ
+//! - 結果を見せるのはオーナーの画面だけ
+//! - 本物の見張り役には、練習の取引を無いものとして見せる ([`real_only`])。一覧・件数・朝の知らせに入らない
 //! - 何も送らず、HubSpot にも書かない (見え方を付けた複製は書き込みを断る)
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
 
-use super::store::PracticeDeal;
+use super::config::PracticeEnv;
+use super::store::{self, PracticeDeal};
 use super::MARK;
 use crate::audit::AuditDb;
 use crate::flow::detect::jst;
@@ -105,4 +107,47 @@ impl PracticeFlow {
             used: lens.used().await,
         });
     }
+}
+
+/// 本物の見張り役に見せるクライアント。練習の一覧の取引を、無いものとして扱う。
+/// 一覧を読めなければ、前に読めた一覧を使う。名前に【練習】のある取引は、一覧に足す前・外した後・
+/// 一覧をまだ読めていないとき・スイッチが切のときも除く (名前は今ある読み取りの答えで見るので、読む回数は増えない)
+pub(crate) async fn real_only(client: &HubSpotClient, audit: Option<&AuditDb>) -> HubSpotClient {
+    static LAST: OnceLock<Held> = OnceLock::new();
+    real_only_with(
+        &PracticeEnv::from_env(),
+        client,
+        audit,
+        LAST.get_or_init(Mutex::default),
+    )
+    .await
+}
+
+/// 前に使った見え方 (一覧を読めないときに使い、次に読む項目もここから決める)
+type Held = Mutex<Option<Arc<DealLens>>>;
+
+pub(crate) async fn real_only_with(
+    env: &PracticeEnv,
+    client: &HubSpotClient,
+    audit: Option<&AuditDb>,
+    held: &Held,
+) -> HubSpotClient {
+    let by_name = || Arc::new(DealLens::hiding(&[], MARK, BTreeSet::new()));
+    if !env.on {
+        return client.with_lens(by_name());
+    }
+    let mut last = held.lock().await;
+    let now = match audit {
+        Some(a) => store::load(a).await.ok(),
+        None => None,
+    };
+    if let Some(s) = now {
+        let ids: Vec<String> = s.deals.into_iter().map(|d| d.id).collect();
+        let used = match last.take() {
+            Some(l) => l.used().await,
+            None => BTreeSet::new(),
+        };
+        *last = (!ids.is_empty()).then(|| Arc::new(DealLens::hiding(&ids, MARK, used)));
+    }
+    client.with_lens(last.clone().unwrap_or_else(by_name))
 }
