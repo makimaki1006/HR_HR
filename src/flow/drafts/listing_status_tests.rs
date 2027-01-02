@@ -42,6 +42,7 @@ fn listing(id: &str, status: &str) -> ListingRow {
         title: format!("合成求人{id}"),
         status: status.into(),
         entered_at: "2026-12-10T00:00:00Z".into(),
+        ..Default::default()
     }
 }
 
@@ -63,6 +64,7 @@ fn draft_row(confirmation: &str) -> TransferDraftRow {
         confirmation: confirmation.into(),
         created_at: "2026-12-13T03:00:00Z".into(),
         updated_at: "2026-12-13T03:00:00Z".into(),
+        updated_by: "cs@example.com".into(),
     }
 }
 
@@ -173,7 +175,7 @@ fn 全部進んでいれば止まっている所は無い() {
             Some(vec![run("done")]),
             Some(TransferRows {
                 drafts: vec![draft_row(CONFIRMED)],
-                posts: vec![post_row("p1", "posted", "private", "")],
+                posts: vec![post_row("p1", "posted", "public", "")],
             }),
         ),
     );
@@ -194,12 +196,17 @@ fn 全部進んでいれば止まっている所は無い() {
     );
     assert_eq!(
         field(d, "媒体に入れる").current.as_deref(),
-        Some("入れた記録が 1 件（うち非公開 1 件）")
+        Some("公開した記録が 1 件")
     );
     assert_eq!(
         field(d, "掲載中の求人").current.as_deref(),
         Some("1 件（求人 1 件）")
     );
+    // 掲載まで済んだら、取引のステージを移すこと (人が HubSpot で) と、その後の見張りを出す
+    assert!(field(d, "掲載中の求人")
+        .proposed
+        .as_deref()
+        .is_some_and(|p| p.contains("求人出稿完了") && p.contains("見張り")));
     assert!(d.warnings.is_empty(), "{:?}", d.warnings);
     // 転載案の画面は、案のある求人を示す
     assert_eq!(d.sources[2].label, "転載案の画面（合成求人1001）");
@@ -450,6 +457,7 @@ fn 状態が読めない求人はwarningsに出す() {
                 title: String::new(),
                 status: String::new(),
                 entered_at: String::new(),
+                ..Default::default()
             }],
             Some(vec![]),
             Some(TransferRows::default()),
@@ -522,7 +530,7 @@ async fn 偽のhubspotと監査dbから初稿・転載案・入れた記録・�
     // 取り消した p2 は数えない
     assert_eq!(
         field(d, "媒体に入れる").current.as_deref(),
-        Some("入れた記録が 1 件")
+        Some("公開した記録が 1 件")
     );
     assert_eq!(
         field(d, "掲載中の求人").current.as_deref(),
@@ -773,4 +781,266 @@ pub(crate) mod fake {
         let client = HubSpotClient::new("tok".into(), &format!("http://{addr}"), opts).unwrap();
         (fake, client)
     }
+}
+
+#[test]
+fn hubspotに載らない媒体に入れた記録があれば掲載0件で止めずに次へ進める() {
+    let mut aidem = post_row("p1", "posted", "public", "");
+    aidem.medium = "aidem".into();
+    aidem.media_ref = "https://example.com/job/1".into();
+    let mut voided = post_row("p2", "posted", "public", "");
+    voided.medium = "jmty".into();
+    let undo = post_row("p3", "voided", "", "p2");
+    let out = assemble(
+        &task(),
+        &inputs(
+            vec![listing("1001", "公開終了")],
+            Some(vec![run("done")]),
+            Some(TransferRows {
+                drafts: vec![draft_row(CONFIRMED)],
+                posts: vec![aidem, voided, undo],
+            }),
+        ),
+    );
+    let d = &out[0];
+    let f = field(d, "掲載中の求人");
+    // 取り消した記録は数えない
+    assert_eq!(
+        f.current.as_deref(),
+        Some("HubSpot では 0 件・アイデム／ジモティーに公開した記録 1 件")
+    );
+    // この 2 媒体は自動の見張りが無い。見張りが続くとは書かない
+    let next = f.proposed.as_deref().unwrap_or_default();
+    assert!(next.contains("求人出稿完了"), "{next}");
+    assert!(next.contains("自動の見張りがありません"), "{next}");
+    assert!(next.contains("お客様に知らせ"), "{next}");
+    assert!(!next.contains("見張りが続きます"), "{next}");
+    assert_eq!(d.title, "初稿・転載案・掲載の動き（すべて進んでいます）");
+    assert!(
+        d.warnings.iter().any(|w| w.contains("仮の決め")),
+        "{:?}",
+        d.warnings
+    );
+    assert!(
+        !d.warnings.iter().any(|w| w.contains("掲載が 0 件")),
+        "{:?}",
+        d.warnings
+    );
+}
+
+#[test]
+fn hubspotに載る媒体だけに入れたなら今までどおり掲載0件の印を出す() {
+    let out = assemble(
+        &task(),
+        &inputs(
+            vec![listing("1001", "公開終了")],
+            Some(vec![run("done")]),
+            Some(TransferRows {
+                drafts: vec![draft_row(CONFIRMED)],
+                posts: vec![post_row("p1", "posted", "public", "")],
+            }),
+        ),
+    );
+    let d = &out[0];
+    assert_eq!(
+        field(d, "掲載中の求人").current.as_deref(),
+        Some("0 件（求人 1 件）")
+    );
+    assert!(
+        d.warnings.iter().any(|w| w.contains("掲載が 0 件")),
+        "{:?}",
+        d.warnings
+    );
+}
+
+#[test]
+fn 非公開で入れただけでは掲載まで済んだことにしない() {
+    let mut aidem = post_row("p1", "posted", "private", "");
+    aidem.medium = "aidem".into();
+    let out = assemble(
+        &task(),
+        &inputs(
+            vec![listing("1001", "公開終了")],
+            Some(vec![run("done")]),
+            Some(TransferRows {
+                drafts: vec![draft_row(CONFIRMED)],
+                posts: vec![aidem],
+            }),
+        ),
+    );
+    let d = &out[0];
+    let put = field(d, "媒体に入れる");
+    assert_eq!(
+        put.current.as_deref(),
+        Some("非公開で入れた記録だけが 1 件")
+    );
+    assert!(put.proposed.as_deref().is_some_and(
+        |p| p.contains("非公開の記録が 1 件残っています") && p.contains("公開した記録")
+    ));
+    // 非公開の記録では、掲載中の段も進めない
+    let live = field(d, "掲載中の求人");
+    assert!(
+        !live
+            .current
+            .as_deref()
+            .unwrap_or_default()
+            .contains("アイデム"),
+        "{:?}",
+        live.current
+    );
+    assert!(!d.title.contains("すべて進んでいます"), "{}", d.title);
+}
+
+#[test]
+fn 自動で用意しただけの案は確認の数に入れない() {
+    let mut auto = draft_row("");
+    auto.medium = "jmty".into();
+    auto.updated_by = crate::handlers::job_copy_live::transfer::AUTO_BY.into();
+    // 人が確認した AirWork と、自動で用意しただけのジモティー
+    let out = assemble(
+        &task(),
+        &inputs(
+            vec![listing("1001", "公開中")],
+            Some(vec![run("done")]),
+            Some(TransferRows {
+                drafts: vec![draft_row(CONFIRMED), auto.clone()],
+                posts: vec![post_row("p1", "posted", "public", "")],
+            }),
+        ),
+    );
+    let d = &out[0];
+    let check = field(d, "確認");
+    assert!(
+        check
+            .current
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("確認済み"),
+        "{:?}",
+        check.current
+    );
+    assert!(field(d, "転載案")
+        .current
+        .as_deref()
+        .unwrap_or_default()
+        .contains("自動で用意しただけの案 1 案"));
+    // 自動で用意した案だけなら、使う媒体を選ぶまで確認は済まない
+    let out = assemble(
+        &task(),
+        &inputs(
+            vec![listing("1001", "公開前")],
+            Some(vec![run("done")]),
+            Some(TransferRows {
+                drafts: vec![auto.clone()],
+                posts: vec![],
+            }),
+        ),
+    );
+    let check = field(&out[0], "確認");
+    assert!(
+        check
+            .current
+            .as_deref()
+            .unwrap_or_default()
+            .contains("まだ使う媒体を選んでいません"),
+        "{:?}",
+        check.current
+    );
+    // 人が入れた記録のある媒体の案は、自動で用意した案でも数える
+    let mut posted = post_row("p2", "posted", "public", "");
+    posted.medium = "jmty".into();
+    let out = assemble(
+        &task(),
+        &inputs(
+            vec![listing("1001", "公開前")],
+            Some(vec![run("done")]),
+            Some(TransferRows {
+                drafts: vec![auto],
+                posts: vec![posted],
+            }),
+        ),
+    );
+    assert_eq!(field(&out[0], "確認").current.as_deref(), Some("未確認"));
+}
+
+#[test]
+fn 直した案が本文に入っていなければ転載案を作らずそう出す() {
+    let mut l = listing("1001", "公開前");
+    l.draft_not_in_body = true;
+    let out = assemble(
+        &task(),
+        &inputs(
+            vec![l],
+            Some(vec![run("done")]),
+            Some(TransferRows::default()),
+        ),
+    );
+    let d = &out[0];
+    let f = field(d, "転載案");
+    assert!(
+        f.current
+            .as_deref()
+            .unwrap_or_default()
+            .contains("直した案がまだ求人票の本文に入っていません"),
+        "{:?}",
+        f.current
+    );
+    assert!(f
+        .proposed
+        .as_deref()
+        .unwrap_or_default()
+        .contains("転載案は作りません"));
+    assert!(d
+        .warnings
+        .iter()
+        .any(|w| w.contains("直した案がまだ求人票の本文に入っていません")));
+}
+
+#[test]
+fn 別の求人が掲載中でも非公開で入れた記録は済みにしない() {
+    let mut aidem = post_row("p1", "posted", "private", "");
+    aidem.medium = "aidem".into();
+    let mut air = post_row("p2", "posted", "private", "");
+    air.listing_id = "1001".into();
+    let out = assemble(
+        &task(),
+        &inputs(
+            // 同じ案件の別の求人が HubSpot で掲載中
+            vec![listing("1001", "公開前"), listing("1002", "公開中")],
+            Some(vec![run("done")]),
+            Some(TransferRows {
+                drafts: vec![draft_row(CONFIRMED)],
+                posts: vec![aidem, air],
+            }),
+        ),
+    );
+    let d = &out[0];
+    let put = field(d, "媒体に入れる");
+    assert_eq!(
+        put.current.as_deref(),
+        Some("非公開で入れた記録だけが 2 件")
+    );
+    assert!(!d.title.contains("すべて進んでいます"), "{}", d.title);
+}
+
+#[test]
+fn 画像だけが違う案は画像を比べていないと出す() {
+    let mut l = listing("1001", "公開前");
+    l.draft_images_differ = true;
+    let out = assemble(
+        &task(),
+        &inputs(
+            vec![l],
+            Some(vec![run("done")]),
+            Some(TransferRows::default()),
+        ),
+    );
+    assert!(
+        out[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("画像は比べていません")),
+        "{:?}",
+        out[0].warnings
+    );
 }

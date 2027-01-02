@@ -2444,7 +2444,7 @@ pub fn change_notes(before: &str, after: &str) -> Vec<String> {
     .collect()
 }
 /// 元の求人の列のうち、求人の条件ではないもの（番号・公開の設定・社内のメモ・応募の知らせ先）。
-const NOT_CONDITIONS: &[&str] = &[
+pub(crate) const NOT_CONDITIONS: &[&str] = &[
     "求人id",
     "店舗id",
     "職種id",

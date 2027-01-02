@@ -629,6 +629,13 @@ impl Works {
     pub(crate) fn zero_live(&self, today: NaiveDate) -> Found {
         zero_live(&self.list, today)
     }
+    /// 案件に付いた求人の番号
+    pub(crate) fn listing_ids(&self, deal_id: &str) -> Vec<String> {
+        (self.list.iter())
+            .filter(|w| w.deal.id == deal_id)
+            .flat_map(|w| w.listings.iter().map(|l| l.id.clone()))
+            .collect()
+    }
     /// 7 日応募なしの手がかりを HubSpot から読む (背景の優先度)。読めなければ、応募数の項目は
     /// 「増えた」と言わない
     pub(crate) async fn read_clues(
