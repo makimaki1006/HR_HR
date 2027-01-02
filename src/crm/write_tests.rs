@@ -52,6 +52,8 @@ const SASHIMODOSHI: &str = "1095457877";
 struct Fake {
     /// (種類, ID) → 関連先の ID (応募 → 求人票、求人票 → 取引)
     links: HashMap<(String, String), Vec<String>>,
+    /// 関連の読み取りを 503 にする
+    links_fail: bool,
     objects: HashMap<(String, String), BTreeMap<String, String>>,
     /// 次の PATCH から順に返す失敗 status (空なら成功)
     patch_fail: Vec<u16>,
@@ -327,6 +329,9 @@ async fn hs_links(
     let mut s = st.lock().unwrap();
     let path = format!("POST /crm/v4/associations/{from}/{to}/batch/read");
     s.log.push((path, String::new()));
+    if s.links_fail {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let ids = body["inputs"].as_array().unwrap().iter();
     let rows: Vec<Value> = ids
         .filter_map(|i| {

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Days, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -11,10 +11,15 @@ use super::gate::{Act, StageTo};
 use crate::audit::{now_iso8601, AuditDb};
 use crate::crm::talk_review::store::blocking;
 use crate::flow::actions::{self, FlowActionState, FlowActionStatus};
+use crate::flow::detect::jst;
 
 const KEY_DEALS: &str = "practice_deals";
 /// 一覧の保存とぶつからず、いつでも押せるように鍵を分ける
 const KEY_STOP: &str = "practice_stop";
+/// 練習の日付 (YYYY-MM-DD)。空なら実際の日付
+const KEY_CLOCK: &str = "practice_clock";
+/// 練習の日付を進められる先 (仮)
+const CLOCK_MAX_DAYS: u64 = 3 * 366;
 const RUNNING: &str = "running";
 const STOPPED: &str = "stopped";
 pub const MAX_DEALS: usize = 20;
@@ -57,8 +62,8 @@ fn enter(
     into: &mut BTreeMap<String, Option<String>>,
     (pipeline, stage): (&str, &str),
     to: &StageTo,
+    at: String,
 ) {
-    let at = now_iso8601();
     for (k, v) in [
         (pipeline.to_string(), to.pipeline_id.clone()),
         (stage.to_string(), to.stage_id.clone()),
@@ -67,6 +72,12 @@ fn enter(
     ] {
         into.insert(k, Some(v));
     }
+}
+
+/// 枠の中でステージに入った時刻。翌営業日・90 日後などの行が出るよう、練習の時計で付ける。
+/// 実行の記録の時刻 ([`now_iso8601`]) と前後を比べるので、同じく秒までにする
+fn entered_at(clock: Option<NaiveDate>) -> String {
+    (now_at(clock).with_timezone(&Utc)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 const DEAL_STAGE: (&str, &str) = ("pipeline", "dealstage");
@@ -89,8 +100,18 @@ pub struct PracticeState {
     pub stop_by: String,
     pub stop_at: String,
     pub deals: Vec<PracticeDeal>,
+    /// 練習の日付。None なら実際の日付
+    pub clock: Option<NaiveDate>,
     /// 読んだときの一覧の中身 (保存するとき、変わっていないことを確かめる)
     raw: String,
+}
+
+/// 練習の時計が指す今。日付だけを替え、時刻は実際のまま
+pub fn now_at(clock: Option<NaiveDate>) -> DateTime<FixedOffset> {
+    let now = Utc::now().with_timezone(&jst());
+    clock
+        .and_then(|d| d.and_time(now.time()).and_local_timezone(jst()).single())
+        .unwrap_or(now)
 }
 
 fn text(r: &std::collections::HashMap<String, Value>, k: &str) -> String {
@@ -101,8 +122,8 @@ fn text(r: &std::collections::HashMap<String, Value>, k: &str) -> String {
 pub async fn load(audit: &AuditDb) -> Result<PracticeState, String> {
     blocking(audit, |t| {
         let rows = t.query(
-            "SELECT key, value, updated_by, updated_at FROM flow_settings WHERE key IN (?1, ?2)",
-            &[&KEY_DEALS, &KEY_STOP],
+            "SELECT key, value, updated_by, updated_at FROM flow_settings WHERE key IN (?1, ?2, ?3)",
+            &[&KEY_DEALS, &KEY_STOP, &KEY_CLOCK],
         )?;
         let mut s = PracticeState::default();
         for r in &rows {
@@ -110,6 +131,11 @@ pub async fn load(audit: &AuditDb) -> Result<PracticeState, String> {
             if text(r, "key") == KEY_DEALS {
                 s.deals = serde_json::from_str(&value).map_err(|_| "練習の一覧の形が違います")?;
                 s.raw = value;
+            } else if text(r, "key") == KEY_CLOCK {
+                if !value.is_empty() {
+                    let d = value.parse().map_err(|_| "練習の日付の形が違います")?;
+                    s.clock = Some(d);
+                }
             } else {
                 // 知らない値は止まっているとみなす
                 s.stopped = value != RUNNING;
@@ -132,6 +158,32 @@ pub async fn set_stopped(audit: &AuditDb, stopped: bool, by: &str) -> Result<(),
         )
     })
     .await
+}
+
+/// 練習の日付を決める (None なら実際の日付に戻す)。実際の今日より前と、先すぎる日は断る
+pub async fn set_clock(
+    audit: &AuditDb,
+    day: Option<NaiveDate>,
+    by: &str,
+) -> Result<(), &'static str> {
+    let today = now_at(None).date_naive();
+    if day.is_some_and(|d| d < today) {
+        return Err("実際の今日より前の日には戻せません");
+    }
+    if day.is_some_and(|d| today + Days::new(CLOCK_MAX_DAYS) < d) {
+        return Err("先の日すぎます。3 年先までにしてください");
+    }
+    let value = day.map(|d| d.to_string()).unwrap_or_default();
+    let by = by.to_string();
+    blocking(audit, move |t| {
+        t.execute(
+            "INSERT INTO flow_settings (key, value, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            &[&KEY_CLOCK, &value, &by, &now_iso8601()],
+        )
+    })
+    .await
+    .map_err(|_| "練習の日付を残せたか確かめられません。読み直してください")
 }
 
 /// 一覧を入れ替える。読んだ後にほかの保存が入っていれば何もせず `false`
@@ -197,7 +249,7 @@ pub(super) async fn add_made(
         (d.made_from, d.made_kind) = (from.into(), kind.id().into());
         if let Some(to) = kind.frame_stage().filter(|_| d.stage_label.is_empty()) {
             d.stage_label = to.label.clone();
-            enter(&mut d.values, DEAL_STAGE, &to);
+            enter(&mut d.values, DEAL_STAGE, &to, entered_at(s.clock));
         }
         s.deals.push(d);
         if save(audit, &s, by).await? {
@@ -214,7 +266,7 @@ pub async fn remove(audit: &AuditDb, deal_id: &str, by: &str) -> Result<bool, St
 }
 
 /// 枠の中だけで、取引か、取引に結び付いた応募のステージと値を進める
-pub(super) async fn advance(
+pub(in crate::flow) async fn advance(
     audit: &AuditDb,
     deal_id: &str,
     applicant: Option<&str>,
@@ -222,6 +274,7 @@ pub(super) async fn advance(
     values: &BTreeMap<String, Option<String>>,
 ) -> Result<bool, String> {
     let mut s = load(audit).await?;
+    let at = entered_at(s.clock);
     let d = (s.deals.iter_mut())
         .find(|d| d.id == deal_id)
         .ok_or("練習の一覧にありません")?;
@@ -237,7 +290,7 @@ pub(super) async fn advance(
     };
     into.extend(values.clone());
     if let Some(to) = stage {
-        enter(into, names, to);
+        enter(into, names, to, at);
     }
     save(audit, &s, actions::BY_AUTO).await
 }
@@ -275,6 +328,8 @@ pub(super) async fn log_start(
 /// [`log_only`] の行の印 (`task_key` の所に入れる。`flow_actions` に対になる行は無い)
 pub const REFUSED: &str = "";
 pub const SENT: &str = "sent";
+/// 送る時が来ているのに材料が足りず、送れなかった行の動作の名前
+pub const WAIT: &str = "practice_mail_wait";
 
 /// 動かさなかった・門のほかの道で動いた分を、結果まで入れて 1 行残す
 pub(super) async fn log_only(
@@ -293,7 +348,12 @@ pub(super) async fn log_only(
         by.to_string(),
         result.to_string(),
     );
-    let (kind, to, summary) = (act.kind(), act.to_text(), act.summary());
+    // 断った動作には、借りた録画の元の言葉が入っていることがある
+    let (kind, to) = (
+        act.kind(),
+        super::recording::safe_for_log(audit, &act.to_text()).await,
+    );
+    let summary = super::recording::safe_for_log(audit, &act.summary()).await;
     let saved = blocking(audit, move |t| {
         t.execute(
             "INSERT INTO flow_practice_log (op_id, deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made) \
@@ -304,6 +364,23 @@ pub(super) async fn log_only(
     .await;
     if saved.is_err() {
         tracing::warn!("flow: 練習の記録を残せませんでした");
+    }
+}
+
+/// 送る時が来ている文を送れない理由を 1 行残す
+pub(super) async fn log_wait(audit: &AuditDb, deal_id: &str, name: &str, why: &str) {
+    let op = uuid::Uuid::new_v4().to_string();
+    let (deal, name, why) = (deal_id.to_string(), name.to_string(), why.to_string());
+    let saved = blocking(audit, move |t| {
+        t.execute(
+            "INSERT INTO flow_practice_log (op_id, deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made) \
+             VALUES (?1, ?2, ?3, ?4, ?5, '', ?5, ?6, ?7, ?8, '')",
+            &[&op, &deal, &REFUSED, &WAIT, &name, &actions::BY_AUTO, &now_iso8601(), &why],
+        )
+    })
+    .await;
+    if saved.is_err() {
+        tracing::warn!("flow: 練習の文を送れない理由を残せませんでした");
     }
 }
 
@@ -357,16 +434,54 @@ pub struct LogRow {
 
 /// 新しい順の記録。今の結果は `flow_actions` から読む (途中で止まった・後から決まった分も正しく出す)
 pub async fn log(audit: &AuditDb, now: DateTime<Utc>) -> Result<Vec<LogRow>, String> {
-    let rows = blocking(audit, |t| {
+    log_of(audit, "", now).await
+}
+
+/// 取引 1 件の記録 (`deal_id` が空なら全部)
+pub async fn log_of(
+    audit: &AuditDb,
+    deal_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<LogRow>, String> {
+    let deal = deal_id.to_string();
+    let rows = blocking(audit, move |t| {
         t.query(
             &format!(
                 "SELECT deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made \
-                 FROM flow_practice_log ORDER BY started_at DESC, rowid DESC LIMIT {MAX_LOG}"
+                 FROM flow_practice_log WHERE ?1 = '' OR deal_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT {MAX_LOG}"
             ),
-            &[],
+            &[&deal],
         )
     })
     .await?;
+    with_results(audit, rows, now).await
+}
+
+/// 自動で送る文が見る記録: 取引 1 件のメールと会議の行の全部と、ほかの取引の応募の受付の行
+pub(super) async fn mail_log(
+    audit: &AuditDb,
+    deal_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<LogRow>, String> {
+    let deal = deal_id.to_string();
+    let rows = blocking(audit, move |t| {
+        t.query(
+            "SELECT deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made \
+             FROM flow_practice_log WHERE drafter IN ('practice_mail', 'practice_meeting', ?2) \
+             AND (deal_id = ?1 OR draft_id LIKE '応募の受付 %') ORDER BY started_at DESC, rowid DESC",
+            &[&deal, &WAIT],
+        )
+    })
+    .await?;
+    with_results(audit, rows, now).await
+}
+
+/// 記録の行に、`flow_actions` の今の結果を付ける
+async fn with_results(
+    audit: &AuditDb,
+    rows: Vec<std::collections::HashMap<String, Value>>,
+    now: DateTime<Utc>,
+) -> Result<Vec<LogRow>, String> {
     let mut now_of: BTreeMap<(String, String, String), FlowActionStatus> = BTreeMap::new();
     for key in rows
         .iter()
@@ -408,4 +523,108 @@ pub async fn log(audit: &AuditDb, now: DateTime<Utc>) -> Result<Vec<LogRow>, Str
             }
         })
         .collect())
+}
+
+// ---------------------------------------------------------------------------
+// HRハッカーに入れる CSV (練習の店舗・1 行)
+// ---------------------------------------------------------------------------
+
+const KEY_CSV: &str = "practice_hrhacker_csv:";
+
+fn csv_key(deal_id: &str, listing_id: &str) -> String {
+    format!("{KEY_CSV}{deal_id}:{listing_id}")
+}
+
+/// 作った CSV を残す (同じ求人は入れ替える)。中身は Shift_JIS のまま base64 で持つ
+pub(super) async fn save_hrhacker_csv(
+    audit: &AuditDb,
+    deal_id: &str,
+    listing_id: &str,
+    csv: &[u8],
+    by: &str,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    let (key, value, by) = (
+        csv_key(deal_id, listing_id),
+        base64::engine::general_purpose::STANDARD.encode(csv),
+        by.to_string(),
+    );
+    blocking(audit, move |t| {
+        t.execute(
+            "INSERT INTO flow_settings (key, value, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            &[&key, &value, &by, &now_iso8601()],
+        )
+    })
+    .await
+}
+
+/// 作った CSV (無ければ None)
+pub(super) async fn hrhacker_csv(
+    audit: &AuditDb,
+    deal_id: &str,
+    listing_id: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    Ok(hrhacker_csv_at(audit, deal_id, listing_id)
+        .await?
+        .map(|(csv, _)| csv))
+}
+
+/// 作った CSV と、残した時刻 (無ければ None)
+pub(super) async fn hrhacker_csv_at(
+    audit: &AuditDb,
+    deal_id: &str,
+    listing_id: &str,
+) -> Result<Option<(Vec<u8>, String)>, String> {
+    use base64::Engine as _;
+    let key = csv_key(deal_id, listing_id);
+    let rows = blocking(audit, move |t| {
+        t.query(
+            "SELECT value, updated_at FROM flow_settings WHERE key = ?1",
+            &[&key],
+        )
+    })
+    .await?;
+    rows.first()
+        .map(|r| {
+            base64::engine::general_purpose::STANDARD
+                .decode(text(r, "value"))
+                .map(|csv| (csv, text(r, "updated_at")))
+                .map_err(|_| "CSV の形が違います".to_string())
+        })
+        .transpose()
+}
+
+/// 作った CSV の一覧 (取引, 求人, 作った人, 時刻)。新しい順
+pub async fn hrhacker_csvs(audit: &AuditDb) -> Result<Vec<CsvRow>, String> {
+    let rows = blocking(audit, |t| {
+        t.query(
+            "SELECT key, updated_by, updated_at FROM flow_settings WHERE key LIKE 'practice_hrhacker_csv:%' \
+             ORDER BY updated_at DESC LIMIT 50",
+            &[],
+        )
+    })
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| {
+            let key = text(r, "key");
+            let (deal, listing) = key.strip_prefix(KEY_CSV)?.split_once(':')?;
+            Some(CsvRow {
+                deal_id: deal.into(),
+                listing_id: listing.into(),
+                by: text(r, "updated_by"),
+                at: text(r, "updated_at"),
+            })
+        })
+        .collect())
+}
+
+/// 作った CSV 1 つ
+#[derive(Debug, Clone)]
+pub struct CsvRow {
+    pub deal_id: String,
+    pub listing_id: String,
+    pub by: String,
+    pub at: String,
 }

@@ -26,20 +26,20 @@ use crate::hubspot::{ClientOptions, HubSpotClient};
 #[path = "create_tests.rs"]
 mod create;
 
-const DEAL: &str = "7001";
+pub(super) const DEAL: &str = "7001";
 /// 一覧に入れない取引
-const OTHER_DEAL: &str = "7002";
+pub(super) const OTHER_DEAL: &str = "7002";
 /// 一覧には入るが、名前に【練習】の無い取引
 const REAL_DEAL: &str = "7003";
-const BOSS: &str = "boss@f-a-c.co.jp";
-const ADMIN: &str = "admin@f-a-c.co.jp";
-const CUSTOMER: &str = "boss+kokyaku@f-a-c.co.jp";
+pub(super) const BOSS: &str = "boss@f-a-c.co.jp";
+pub(super) const ADMIN: &str = "admin@f-a-c.co.jp";
+pub(super) const CUSTOMER: &str = "boss+kokyaku@f-a-c.co.jp";
 const APPLICANT: &str = "boss+oubo@f-a-c.co.jp";
 const STRANGER: &str = "someone@f-a-c.co.jp";
 
 type Shared<T> = Arc<Mutex<T>>;
 
-fn penv() -> PracticeEnv {
+pub(super) fn penv() -> PracticeEnv {
     let list = format!("{CUSTOMER},{APPLICANT}");
     PracticeEnv::from_values(Some("1"), Some(&list), Some(BOSS), Some("501"), Some(BOSS))
 }
@@ -47,17 +47,49 @@ fn penv() -> PracticeEnv {
 #[derive(Default)]
 struct Hs {
     deals: HashMap<String, String>,
+    /// 求人票 (番号 → HRハッカーの本文)
+    listings: HashMap<String, String>,
+    /// 求人票 → 結び付いた取引
+    links: HashMap<String, Vec<String>>,
     down: bool,
     /// GET のほかに届いたもの
     writes: usize,
 }
 
 async fn hs_any(State(hs): State<Shared<Hs>>, req: Request<Body>) -> Response {
+    let path = req.uri().path().to_string();
+    // 求人票と取引の結び付き (読み取り)
+    if path == "/crm/v4/associations/0-420/deals/batch/read" {
+        let body = to_bytes(req.into_body(), 1 << 16).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let h = hs.lock().unwrap();
+        if h.down {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        let results: Vec<Value> = (v["inputs"].as_array().unwrap().iter())
+            .filter_map(|i| {
+                let id = i["id"].as_str()?;
+                let to: Vec<Value> = (h.links.get(id)?.iter())
+                    .map(|d| json!({"toObjectId": d, "associationTypes": []}))
+                    .collect();
+                Some(json!({"from": {"id": id}, "to": to}))
+            })
+            .collect();
+        return Json(json!({"status": "COMPLETE", "results": results})).into_response();
+    }
     let mut h = hs.lock().unwrap();
     if req.method() != "GET" {
         h.writes += 1;
     }
-    let id = req.uri().path().rsplit('/').next().unwrap().to_string();
+    let id = path.rsplit('/').next().unwrap().to_string();
+    if path.contains("/objects/0-420/") {
+        return match h.listings.get(&id) {
+            _ if h.down => StatusCode::BAD_GATEWAY.into_response(),
+            Some(body) => Json(json!({"id": id, "properties": {"hrh_kyuujinhyou_honbun": body}}))
+                .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
     match h.deals.get(&id) {
         _ if h.down => StatusCode::BAD_GATEWAY.into_response(),
         Some(name) => {
@@ -83,17 +115,17 @@ async fn hubspot(hs: Shared<Hs>) -> Arc<HubSpotClient> {
     Arc::new(HubSpotClient::new("fake-key".into(), &base, options).unwrap())
 }
 
-struct Kit {
-    audit: AuditDb,
+pub(super) struct Kit {
+    pub(super) audit: AuditDb,
     conn: SharedConn,
     hs: Shared<Hs>,
-    client: Arc<HubSpotClient>,
+    pub(super) client: Arc<HubSpotClient>,
     /// 外へ出す所に届いた動作
     did: Shared<Vec<Act>>,
     answer: Shared<Out>,
 }
 
-async fn kit() -> Kit {
+pub(super) async fn kit() -> Kit {
     let (audit, conn) = start_sqlite_audit().await;
     let hs: Shared<Hs> = Arc::default();
     hs.lock().unwrap().deals = HashMap::from([
@@ -120,7 +152,7 @@ async fn kit() -> Kit {
 }
 
 impl Kit {
-    fn gate_of(
+    pub(super) fn gate_of(
         &self,
         env: PracticeEnv,
         audit: Option<AuditDb>,
@@ -141,12 +173,17 @@ impl Kit {
         )
     }
 
-    fn gate(&self, env: PracticeEnv) -> Gate {
+    /// 本物の外へ出す所 (out.rs) を通る門
+    fn real_gate(&self, env: PracticeEnv) -> Gate {
+        Gate::for_test_real(env, Some(self.audit.clone()), Some(self.client.clone()))
+    }
+
+    pub(super) fn gate(&self, env: PracticeEnv) -> Gate {
         self.gate_of(env, Some(self.audit.clone()), Some(self.client.clone()))
     }
 
     /// 止まって、外へは 1 つも出ず、予約も残らない
-    async fn stops(&self, gate: &Gate, deal: &str, act: Act, why: &str) {
+    pub(super) async fn stops(&self, gate: &Gate, deal: &str, act: Act, why: &str) {
         let r = gate.run(deal, "t", act.clone(), BOSS).await;
         let Err(Stopped(m)) = r else {
             panic!("止まらなかった: {act:?}")
@@ -156,13 +193,13 @@ impl Kit {
         assert_eq!(self.count("flow_actions"), 0);
     }
 
-    fn count(&self, table: &str) -> i64 {
+    pub(super) fn count(&self, table: &str) -> i64 {
         let conn = self.conn.lock().unwrap();
         conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
             .unwrap()
     }
 
-    fn set(&self, key: &str, value: &str) {
+    pub(super) fn set(&self, key: &str, value: &str) {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO flow_settings (key, value, updated_by, updated_at) VALUES (?1, ?2, '', '') \
@@ -172,12 +209,12 @@ impl Kit {
         .unwrap();
     }
 
-    async fn log(&self) -> Vec<store::LogRow> {
+    pub(super) async fn log(&self) -> Vec<store::LogRow> {
         store::log(&self.audit, chrono::Utc::now()).await.unwrap()
     }
 }
 
-fn mail(to: &[&str], cc: &[&str], bcc: &[&str]) -> Act {
+pub(super) fn mail(to: &[&str], cc: &[&str], bcc: &[&str]) -> Act {
     let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect();
     Act::Mail {
         from: BOSS.into(),
@@ -189,7 +226,7 @@ fn mail(to: &[&str], cc: &[&str], bcc: &[&str]) -> Act {
     }
 }
 
-fn event(host: &str, guests: &[&str]) -> Act {
+pub(super) fn event(host: &str, guests: &[&str]) -> Act {
     Act::Event {
         host: host.into(),
         guests: guests.iter().map(|s| s.to_string()).collect(),
@@ -199,16 +236,17 @@ fn event(host: &str, guests: &[&str]) -> Act {
     }
 }
 
-fn meeting(host: &str, guests: &[&str]) -> Act {
+pub(super) fn meeting(host: &str, guests: &[&str]) -> Act {
     Act::Meeting {
         host: host.into(),
         guests: guests.iter().map(|s| s.to_string()).collect(),
         topic: "架空の商談".into(),
         starts_at: "2027-01-05T14:00".into(),
+        minutes: 60,
     }
 }
 
-fn change(property: &str, to: &str) -> Act {
+pub(super) fn change(property: &str, to: &str) -> Act {
     Act::HubSpotWrite(vec![Change {
         property: property.into(),
         label: "担当者".into(),
@@ -217,7 +255,7 @@ fn change(property: &str, to: &str) -> Act {
     }])
 }
 
-fn stage(id: &str) -> StageTo {
+pub(super) fn stage(id: &str) -> StageTo {
     StageTo {
         pipeline_id: "753186575".into(),
         stage_id: id.into(),
@@ -647,19 +685,19 @@ fn state_of(k: &Kit) -> Arc<crate::AppState> {
     state
 }
 
-fn app(k: &Kit, env: fn() -> PracticeEnv) -> Router {
+pub(super) fn app(k: &Kit, env: fn() -> PracticeEnv) -> Router {
     let access = CrmAccess::from_list("")
         .with_test_role(BOSS, CrmRole::Admin)
         .with_test_role(ADMIN, CrmRole::Admin)
         .with_test_role(STRANGER, CrmRole::Consultant);
     Router::new()
-        .merge(super::routes::router_with(access, env))
+        .merge(super::routes::router_with(access, env, Arc::default()))
         .route("/__test/session", routing::post(inject))
         .with_state(state_of(k))
         .layer(SessionManagerLayer::new(MemoryStore::default()))
 }
 
-async fn send(
+pub(super) async fn send(
     app: &Router,
     method: &str,
     path: &str,
@@ -685,7 +723,7 @@ async fn send(
     )
 }
 
-async fn login(app: &Router, email: &str) -> String {
+pub(super) async fn login(app: &Router, email: &str) -> String {
     let req = Request::post("/__test/session")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(json!({ "email": email }).to_string()))
@@ -695,12 +733,23 @@ async fn login(app: &Router, email: &str) -> String {
     c.split(';').next().unwrap().to_string()
 }
 
-const WRITES: [(&str, &str); 5] = [
+const WRITES: [(&str, &str); 16] = [
+    ("PUT", "/clock"),
+    ("POST", "/handover"),
+    ("POST", "/tasks/done"),
     ("POST", "/deals"),
     ("POST", "/deals/remove"),
     ("POST", "/make"),
     ("PUT", "/stop"),
     ("POST", "/settle"),
+    ("POST", "/recordings"),
+    ("POST", "/recordings/words"),
+    ("POST", "/recordings/read"),
+    ("POST", "/recordings/ok"),
+    ("POST", "/recordings/make"),
+    ("POST", "/recordings/note"),
+    ("POST", "/recordings/clear"),
+    ("POST", "/recordings/forget"),
 ];
 
 #[tokio::test(flavor = "multi_thread")]
@@ -713,6 +762,13 @@ async fn 画面はオーナーだけ() {
         let (s, v) = send(&app, "GET", "", &c, false, Value::Null).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{who}");
         assert!(v.get("deals").is_none() && v.get("log").is_none());
+        for p in [
+            "/recordings?deal_id=7001",
+            "/recordings/text?deal_id=7001&part=deal",
+        ] {
+            let (s, _) = send(&app, "GET", p, &c, false, Value::Null).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{who} {p}");
+        }
         for (m, p) in WRITES {
             let (s, _) = send(&app, m, p, &c, true, body.clone()).await;
             assert_eq!(s, StatusCode::FORBIDDEN, "{who} {p}");
@@ -786,10 +842,17 @@ async fn 足す_外す_止める_結果を入れる() {
         (&json!("unknown"), &json!(true))
     );
     let mut body = json!({"deal_id": DEAL, "drafter": l["drafter"], "draft_id": l["draft_id"], "done": true, "result": "作られていた", "made": "m-9"});
+    // 会議は、次の段で使う参加の URL が要る
+    let (s, _) = send(&app, "POST", "/settle", &c, true, body.clone()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    body["made"] = json!("https://zoom.example/j/9");
     let (s, v) = send(&app, "POST", "/settle", &c, true, body.clone()).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let l = &v["log"][0];
-    assert_eq!((&l["state"], &l["made"]), (&json!("done"), &json!("m-9")));
+    assert_eq!(
+        (&l["state"], &l["made"]),
+        (&json!("done"), &json!("https://zoom.example/j/9"))
+    );
     assert_eq!(l["can_settle"], false);
     let (s, _) = send(&app, "POST", "/settle", &c, true, body.clone()).await;
     assert_eq!(s, StatusCode::CONFLICT, "2 回は入れられない");
@@ -870,10 +933,198 @@ async fn 枠の中で進めても_hubspot_には書かず_値は重ねて見え�
     assert_ne!(p["hs_v2_date_entered_1095457875"].as_deref(), Some("元"));
     assert!(!p.contains_key("pipeline"), "読んでいない項目は足さない");
     // ほかの動作は、作るまで「できなかった」で終わる
-    let r = (g.run(DEAL, "x", mail(&[CUSTOMER], &[], &[]), BOSS))
+    let r = (g.run(DEAL, "x", event(BOSS, &[CUSTOMER]), BOSS))
         .await
         .unwrap();
     assert_eq!(r.action.state, FlowActionState::Failed);
+}
+
+// ---------------------------------------------------------------------------
+// メールを 1 通だけ送る (偽の Gmail)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Gm {
+    /// 署名。None は読めない
+    signature: Option<String>,
+    /// 送信への答え
+    status: u16,
+    /// 送信済みに出るか
+    listed: bool,
+    sent: Vec<String>,
+}
+
+async fn gm_any(State(g): State<Shared<Gm>>, req: Request<Body>) -> Response {
+    let path = req.uri().path().to_string();
+    let bytes = to_bytes(req.into_body(), 1 << 20).await.unwrap();
+    let mut g = g.lock().unwrap();
+    match path.as_str() {
+        "/token" => Json(json!({"access_token": "access-test"})).into_response(),
+        "/gmail/users/me/settings/sendAs/boss%40f-a-c.co.jp" => match &g.signature {
+            Some(s) => Json(json!({ "signature": s })).into_response(),
+            None => StatusCode::FORBIDDEN.into_response(),
+        },
+        "/gmail/users/me/messages/send" => {
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            g.sent.push(v["raw"].as_str().unwrap().into());
+            (
+                StatusCode::from_u16(g.status).unwrap(),
+                Json(json!({"id": "gm-1", "threadId": "t-1"})),
+            )
+                .into_response()
+        }
+        "/gmail/users/me/messages" if g.listed => {
+            Json(json!({"messages": [{"id": "gm-1", "threadId": "t-1"}]})).into_response()
+        }
+        "/gmail/users/me/messages" => Json(json!({})).into_response(),
+        _ => panic!("{path}"),
+    }
+}
+
+async fn gmail_gate(k: &Kit, gm: Shared<Gm>, granted: bool) -> Gate {
+    use crate::crm::email::{grants, EmailConfig, EmailService, SCOPES};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().fallback(gm_any).with_state(gm);
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    if granted {
+        let enc = grants::encrypt(&[7; 32], BOSS, "refresh-test").unwrap();
+        crate::crm::pending::blocking(&k.audit, move |t| {
+            grants::save(t, BOSS, &enc, &SCOPES.join(" "))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    let svc = move || {
+        EmailService::new(EmailConfig {
+            key: [7; 32],
+            google: crate::config::GoogleOidcConfig {
+                client_id: "c".into(),
+                client_secret: "s".into(),
+                redirect_url: String::new(),
+                hosted_domain: String::new(),
+            },
+            redirect_url: String::new(),
+            base_url: String::new(),
+            authorization_url: String::new(),
+            token_url: format!("{base}/token"),
+            revoke_url: String::new(),
+            gmail_url: format!("{base}/gmail"),
+        })
+    };
+    let audit = k.audit.clone();
+    Gate::for_test(
+        penv(),
+        Some(k.audit.clone()),
+        Some(k.client.clone()),
+        Arc::new(move |p: Pass| {
+            let (audit, svc) = (audit.clone(), svc());
+            Box::pin(async move { super::out::mail(&p, Some(audit), Some(svc)).await })
+        }),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn メールは署名つきで1通だけ送る() {
+    use super::mail::{send, Errand, Letter};
+    use base64::{engine::general_purpose as b64, Engine};
+    let k = kit().await;
+    let gm = Arc::new(Mutex::new(Gm {
+        signature: Some("<b>架空の署名</b>".into()),
+        status: 200,
+        ..Default::default()
+    }));
+    let g = gmail_gate(&k, gm.clone(), true).await;
+    let at = |d| {
+        chrono::NaiveDate::from_ymd_opt(2027, 1, d)
+            .unwrap()
+            .and_hms_opt(14, 0, 0)
+            .unwrap()
+    };
+    let letter = Letter {
+        from: BOSS.into(),
+        to: CUSTOMER.into(),
+        subject: "架空の件名".into(),
+        body: "架空 <様>\nURL：https://example.invalid/j/1?a=1&b=2。\n以上".into(),
+    };
+    let r = send(&g, DEAL, &Errand::Invite(at(5)), letter.clone(), BOSS).await;
+    let a = r.unwrap().action;
+    assert_eq!(a.state, FlowActionState::Done, "{a:?}");
+    assert!(a.result.contains("gm-1"));
+    let raw = b64::URL_SAFE_NO_PAD
+        .decode(&gm.lock().unwrap().sent[0])
+        .unwrap();
+    let raw = String::from_utf8(raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    assert!(head.contains(&format!(
+        "From: {BOSS}\r\nTo: {CUSTOMER}\r\nSubject: =?UTF-8?B?"
+    )));
+    let html = b64::STANDARD.decode(body.replace("\r\n", "")).unwrap();
+    assert_eq!(
+        String::from_utf8(html).unwrap(),
+        "<div>架空 &lt;様&gt;<br>\nURL：<a href=\"https://example.invalid/j/1?a=1&amp;b=2\">\
+         https://example.invalid/j/1?a=1&amp;b=2</a>。<br>\n以上</div><br><div><b>架空の署名</b></div>"
+    );
+    // 同じ用件は送らず、別の用件・別の日時は送る
+    let again = send(&g, DEAL, &Errand::Invite(at(5)), letter.clone(), BOSS).await;
+    assert!(again.unwrap().already);
+    assert_eq!(gm.lock().unwrap().sent.len(), 1);
+    for (n, e) in [
+        (2, Errand::Invite(at(6))),
+        (3, Errand::DayBefore(at(5))),
+        (4, Errand::Assigned),
+        (5, Errand::Applied("1".into())),
+        (6, Errand::Applied("2".into())),
+        (7, Errand::FirstMtg(at(5))),
+    ] {
+        send(&g, DEAL, &e, letter.clone(), BOSS).await.unwrap();
+        assert_eq!(gm.lock().unwrap().sent.len(), n, "{e:?}");
+    }
+    for (subject, body) in [("", "b"), ("s", " "), ("s\r\nBcc: x@x.jp", "b")] {
+        let l = Letter {
+            subject: subject.into(),
+            body: body.into(),
+            ..letter.clone()
+        };
+        let r = send(&g, DEAL, &Errand::Invite(at(7)), l, BOSS).await;
+        assert!(r.unwrap_err().0.contains("件名か本文"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 送れないとき_分からないときは送り直さない() {
+    let k = kit().await;
+    let gm: Shared<Gm> = Arc::default();
+    let act = || mail(&[CUSTOMER], &[], &[]);
+    // 許可が無い・署名が読めない・署名が空: 送っていない
+    let g = gmail_gate(&k, gm.clone(), false).await;
+    let a = g.run(DEAL, "a", act(), BOSS).await.unwrap().action;
+    assert_eq!(a.state, FlowActionState::Failed);
+    assert!(a.result.contains("許可"), "{a:?}");
+    let g = gmail_gate(&k, gm.clone(), true).await;
+    for (sig, why) in [(None, "読めません"), (Some(" "), "署名がありません")] {
+        gm.lock().unwrap().signature = sig.map(String::from);
+        let a = g.run(DEAL, "a", act(), BOSS).await.unwrap().action;
+        assert_eq!(a.state, FlowActionState::Failed);
+        assert!(a.result.contains(why), "{a:?}");
+    }
+    assert!(gm.lock().unwrap().sent.is_empty());
+    // 断られた (4xx) は送っていない
+    gm.lock().unwrap().signature = Some("架空の署名".into());
+    gm.lock().unwrap().status = 403;
+    let a = g.run(DEAL, "a", act(), BOSS).await.unwrap().action;
+    assert_eq!(a.state, FlowActionState::Failed);
+    // 5xx は分からない。もう一度呼んでも送らない
+    gm.lock().unwrap().status = 500;
+    let a = g.run(DEAL, "a", act(), BOSS).await.unwrap().action;
+    assert_eq!(a.state, FlowActionState::Unknown);
+    assert!(g.run(DEAL, "a", act(), BOSS).await.unwrap().already);
+    assert_eq!(gm.lock().unwrap().sent.len(), 2);
+    // 送信済みにあれば、送れたと分かる
+    gm.lock().unwrap().listed = true;
+    let a = g.run(DEAL, "b", act(), BOSS).await.unwrap().action;
+    assert_eq!(a.state, FlowActionState::Done);
 }
 
 // ---------------------------------------------------------------------------
@@ -917,6 +1168,8 @@ const OUTWARD: &[&str] = &[
     "associate_email",
     "chat_post",
     "send_raw",
+    "send_once",
+    "send_gmail",
     "create_meeting",
 ];
 
@@ -1003,6 +1256,7 @@ const OUTWARD_ANYWHERE: &[&str] = &[
     ".associate_email(",
     ".associate_listing_deal(",
     ".send_gmail(",
+    ".send_once(",
     "/messages/send",
     "chat.postMessage",
     "conversations.open",
@@ -1060,8 +1314,8 @@ const KNOWN_ANYWHERE: &[(&str, usize, &str)] = &[
     ),
     (
         "crm/email/gmail.rs",
-        2,
-        "Gmail を送る部品。CRM からは routes.rs、もう 1 つは顧客画面の確認コード (取引は通らない)",
+        3,
+        "Gmail を送る部品。CRM からは routes.rs、練習の枠からは out.rs、もう 1 つは顧客画面の確認コード (取引は通らない)",
     ),
     (
         "crm/email/mod.rs",
@@ -1127,3 +1381,377 @@ const KNOWN_ANYWHERE: &[(&str, usize, &str)] = &[
         "担当コンサルを求人と応募へ写す。練習の取引も通る (送信はしない)",
     ),
 ];
+
+// ---------------------------------------------------------------------------
+// HRハッカーに入れる CSV (練習の店舗・1 行・非公開)
+// ---------------------------------------------------------------------------
+
+const STORE: &str = "store-practice";
+const LISTING: &str = "8001";
+/// 練習の取引に結び付いていない求人
+const OTHER_LISTING: &str = "8002";
+
+fn csv_env() -> PracticeEnv {
+    penv().with_hrhacker_store(Some(STORE))
+}
+
+/// 架空の原稿 (求人id・店舗id・公開は、わざと本物らしい値にしておく)
+fn manuscript() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("求人id".to_string(), "123456".to_string()),
+        ("店舗id".to_string(), "store-customer".to_string()),
+        ("公開".to_string(), "公開".to_string()),
+        ("公開開始日時".to_string(), "2027-01-05 09:00".to_string()),
+        ("案件名".to_string(), "架空の倉庫スタッフ".to_string()),
+        ("仕事内容".to_string(), "架空の仕事\n2 行目".to_string()),
+    ])
+}
+
+fn csv_act(listing: &str) -> Act {
+    Act::HrhackerCsv {
+        listing_id: listing.into(),
+        csv: super::hrhacker::build(&manuscript(), STORE).unwrap(),
+    }
+}
+
+async fn csv_kit() -> Kit {
+    let k = kit().await;
+    {
+        let mut h = k.hs.lock().unwrap();
+        h.links.insert(LISTING.into(), vec![DEAL.into()]);
+        h.links
+            .insert(OTHER_LISTING.into(), vec![OTHER_DEAL.into()]);
+        h.listings.insert(
+            LISTING.into(),
+            crate::job_gen::drafts::compose_body(&manuscript()),
+        );
+    }
+    k.ok(LISTING);
+    k
+}
+
+impl Kit {
+    /// 掲載前の確認で OK を入れた記録
+    fn ok(&self, listing: &str) {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO flow_records (deal_id, kind, sub_id, value, by_email, at) VALUES (?1, ?2, ?3, '2027-01-05', ?4, '2027-01-05T00:00:00Z')",
+            [DEAL, crate::flow::records::PREPUBLISH_OK, listing, BOSS],
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn csv_は練習の取引に結び付いた求人だけ_門を通して作る() {
+    let k = csv_kit().await;
+    let g = k.gate(csv_env());
+    let r = g.run(DEAL, "t", csv_act(LISTING), BOSS).await.unwrap();
+    assert_eq!(r.action.state, FlowActionState::Done);
+    let did = k.did.lock().unwrap().clone();
+    let [Act::HrhackerCsv { listing_id, csv }] = did.as_slice() else {
+        panic!("{did:?}")
+    };
+    assert_eq!(listing_id, LISTING);
+    assert!(super::hrhacker::check(csv, STORE, &Default::default()).is_ok());
+    // HubSpot へは 1 回も書かない
+    assert_eq!(k.hs.lock().unwrap().writes, 0);
+}
+
+#[tokio::test]
+async fn csv_は_結び付いていない求人_一覧に無い取引_店舗の設定なしでは作らない() {
+    let k = csv_kit().await;
+    k.stops(
+        &k.gate(csv_env()),
+        DEAL,
+        csv_act(OTHER_LISTING),
+        "結び付いていません",
+    )
+    .await;
+    k.stops(
+        &k.gate(csv_env()),
+        OTHER_DEAL,
+        csv_act(OTHER_LISTING),
+        "一覧に無い",
+    )
+    .await;
+    k.stops(&k.gate(csv_env()), REAL_DEAL, csv_act(LISTING), "【練習】")
+        .await;
+    k.stops(
+        &k.gate(penv()),
+        DEAL,
+        csv_act(LISTING),
+        "FLOW_PRACTICE_HRHACKER_STORE",
+    )
+    .await;
+    // 店舗を別の番号にした CSV は、門が読み直して止める
+    let other = Act::HrhackerCsv {
+        listing_id: LISTING.into(),
+        csv: super::hrhacker::build(&manuscript(), "store-other").unwrap(),
+    };
+    k.stops(&k.gate(csv_env()), DEAL, other, "練習の店舗ではありません")
+        .await;
+    // 本物の顧客の取引にも付いた求人は、その顧客の原稿なので通さない
+    k.hs.lock()
+        .unwrap()
+        .links
+        .insert(LISTING.into(), vec![DEAL.into(), "7999".into()]);
+    k.stops(
+        &k.gate(csv_env()),
+        DEAL,
+        csv_act(LISTING),
+        "練習でない取引にも",
+    )
+    .await;
+    k.hs.lock()
+        .unwrap()
+        .links
+        .insert(LISTING.into(), vec![DEAL.into()]);
+    k.hs.lock().unwrap().down = true;
+    k.stops(
+        &k.gate(csv_env()),
+        DEAL,
+        csv_act(LISTING),
+        "読めませんでした",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn csv_は_4_つの確かめのどれが外れても門を通らない() {
+    let k = csv_kit().await;
+    let built = super::hrhacker::build(&manuscript(), STORE).unwrap();
+    let good = encoding_rs::SHIFT_JIS.decode(&built).0.into_owned();
+    let (header, row) = good.split_once("\r\n").unwrap();
+    let sjis = |t: &str| encoding_rs::SHIFT_JIS.encode(t).0.into_owned();
+    let bad = [
+        (format!("{header}\r\n{row}{row}"), "1 つではありません"),
+        (format!("{header}\r\n"), "1 つではありません"),
+        (
+            good.replacen("\"\",\"store-practice\"", "\"9\",\"store-practice\"", 1),
+            "求人id",
+        ),
+        (good.replace("\"非公開\"", "\"公開\""), "非公開"),
+    ];
+    for (csv, why) in bad {
+        let act = Act::HrhackerCsv {
+            listing_id: LISTING.into(),
+            csv: sjis(&csv),
+        };
+        k.stops(&k.gate(csv_env()), DEAL, act, why).await;
+    }
+}
+
+/// CSV を作った後に元の顧客の言葉を足したら、その CSV は渡さず、作り直しもしない
+#[tokio::test]
+async fn 作った後に足した元の顧客の言葉が入った_csv_は渡さない() {
+    use super::recording::{edit_words, save_borrow, Borrow};
+    let k = csv_kit().await;
+    let g = k.real_gate(csv_env());
+    let borrow = Borrow {
+        source_deal: "7999".into(),
+        company: "架空運輸".into(),
+        recs: BTreeMap::new(),
+        words: vec![],
+        short: vec![],
+        notes: vec![],
+    };
+    save_borrow(&k.audit, DEAL, borrow, BOSS).await.unwrap();
+    let r = g.run(DEAL, "t", csv_act(LISTING), BOSS).await.unwrap();
+    assert_eq!(r.action.state, FlowActionState::Done);
+    assert!(g.hand_hrhacker_csv(DEAL, LISTING).await.is_ok());
+    edit_words(&k.audit, DEAL, Some(("倉庫スタッフ", "")), None, BOSS)
+        .await
+        .unwrap();
+    let why = g.hand_hrhacker_csv(DEAL, LISTING).await.unwrap_err().0;
+    assert!(why.contains("元の顧客の言葉"), "{why}");
+    let again = g.run(DEAL, "t2", csv_act(LISTING), BOSS).await;
+    assert!(again.unwrap_err().0.contains("元の顧客の言葉"));
+}
+
+#[tokio::test]
+async fn 作った_csv_は_渡す前にも門と_4_つの確かめを通す() {
+    let k = csv_kit().await;
+    let g = k.gate(csv_env());
+    let csv = super::hrhacker::build(&manuscript(), STORE).unwrap();
+    let got = g.hand_hrhacker_csv(DEAL, LISTING).await;
+    assert!(got.unwrap_err().0.contains("まだ作っていません"));
+    store::save_hrhacker_csv(&k.audit, DEAL, LISTING, &csv, BOSS)
+        .await
+        .unwrap();
+    assert_eq!(g.hand_hrhacker_csv(DEAL, LISTING).await.unwrap(), csv);
+    // 店舗の設定を変えた後・止めた後は渡さない
+    let moved = k.gate(penv().with_hrhacker_store(Some("store-other")));
+    assert!(moved
+        .hand_hrhacker_csv(DEAL, LISTING)
+        .await
+        .unwrap_err()
+        .0
+        .contains("練習の店舗"));
+    store::set_stopped(&k.audit, true, BOSS).await.unwrap();
+    assert!(g
+        .hand_hrhacker_csv(DEAL, LISTING)
+        .await
+        .unwrap_err()
+        .0
+        .contains("止めています"));
+    store::set_stopped(&k.audit, false, BOSS).await.unwrap();
+    // 残した中身が後から変わっていれば渡さない
+    let rows = encoding_rs::SHIFT_JIS
+        .decode(&csv)
+        .0
+        .replace("\"\",\"store-practice\"", "\"777\",\"store-practice\"");
+    store::save_hrhacker_csv(
+        &k.audit,
+        DEAL,
+        LISTING,
+        &encoding_rs::SHIFT_JIS.encode(&rows).0,
+        BOSS,
+    )
+    .await
+    .unwrap();
+    assert!(g
+        .hand_hrhacker_csv(DEAL, LISTING)
+        .await
+        .unwrap_err()
+        .0
+        .contains("求人id"));
+    // 練習の取引に結び付いていない求人は渡さない
+    store::save_hrhacker_csv(&k.audit, DEAL, OTHER_LISTING, &csv, BOSS)
+        .await
+        .unwrap();
+    assert!(g
+        .hand_hrhacker_csv(DEAL, OTHER_LISTING)
+        .await
+        .unwrap_err()
+        .0
+        .contains("結び付いていません"));
+    let list = store::hrhacker_csvs(&k.audit).await.unwrap();
+    assert_eq!(list.len(), 2);
+}
+
+#[tokio::test]
+async fn 原稿から作ると_求人id_店舗_公開は決めた値になり_中身は原稿のまま() {
+    let k = csv_kit().await;
+    let g = k.gate(csv_env());
+    super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+        .await
+        .unwrap();
+    let did = k.did.lock().unwrap().clone();
+    let [Act::HrhackerCsv { csv, .. }] = did.as_slice() else {
+        panic!("{did:?}")
+    };
+    let text = encoding_rs::SHIFT_JIS.decode(csv).0.into_owned();
+    assert!(text.contains("\"架空の倉庫スタッフ\""), "{text}");
+    assert!(
+        !text.contains("123456") && !text.contains("store-customer"),
+        "{text}"
+    );
+    // 同じ原稿なら、もう一度押しても外へは 1 回だけ
+    super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+        .await
+        .unwrap();
+    assert_eq!(k.did.lock().unwrap().len(), 1);
+    // 原稿の無い求人は作らない
+    k.ok(OTHER_LISTING);
+    let r = super::hrhacker::make(&g, DEAL, OTHER_LISTING, BOSS).await;
+    assert!(r.is_err());
+    assert_eq!(k.did.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn 掲載前の確認で_ok_になっていない求人は_作り直しでも作らず_理由を記録に残す() {
+    let k = csv_kit().await;
+    k.conn
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM flow_records", [])
+        .unwrap();
+    let g = k.gate(csv_env());
+    let e = super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+        .await
+        .unwrap_err();
+    assert!(e.0.contains("OK になっていません"), "{}", e.0);
+    assert!(k.did.lock().unwrap().is_empty());
+    // 場で OK を押しても何も起きないように見えないよう、理由を練習の画面の記録に残す
+    let log = k.log().await;
+    assert!(
+        log.iter().any(|r| r.result.contains("OK になっていません")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn 書けない字は_字と場所を記録に残し_波ダッシュは置き換えて作る() {
+    let k = csv_kit().await;
+    let mut m = manuscript();
+    m.insert("勤務時間".into(), "9時〜18時".into());
+    m.insert("キャッチコピー".into(), "架空の寿司🍣".into());
+    k.hs.lock()
+        .unwrap()
+        .listings
+        .insert(LISTING.into(), crate::job_gen::drafts::compose_body(&m));
+    let g = k.gate(csv_env());
+    let e = super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+        .await
+        .unwrap_err();
+    assert!(
+        e.0.contains("「キャッチコピー」の 6 文字目の「🍣」"),
+        "{}",
+        e.0
+    );
+    assert!(!e.0.contains("勤務時間"), "{}", e.0);
+    assert!(k.log().await.iter().any(|r| r.result.contains("🍣")));
+    m.remove("キャッチコピー");
+    k.hs.lock()
+        .unwrap()
+        .listings
+        .insert(LISTING.into(), crate::job_gen::drafts::compose_body(&m));
+    super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+        .await
+        .unwrap();
+    let did = k.did.lock().unwrap().clone();
+    let [Act::HrhackerCsv { csv, .. }] = did.as_slice() else {
+        panic!("{did:?}")
+    };
+    assert!(encoding_rs::SHIFT_JIS.decode(csv).0.contains("9時～18時"));
+}
+
+#[tokio::test]
+async fn 原稿を直して元に戻すと_戻した版の_csv_に入れ替わる() {
+    let k = csv_kit().await;
+    // 本物の out.rs (CSV を残す) を通す
+    let g = k.real_gate(csv_env());
+    let body = |title: &str| {
+        let mut m = manuscript();
+        m.insert("案件名".into(), title.into());
+        crate::job_gen::drafts::compose_body(&m)
+    };
+    let kept = || async {
+        let csv = store::hrhacker_csv(&k.audit, DEAL, LISTING)
+            .await
+            .unwrap()
+            .unwrap();
+        encoding_rs::SHIFT_JIS.decode(&csv).0.into_owned()
+    };
+    for title in ["架空の版A", "架空の版B", "架空の版A"] {
+        k.hs.lock()
+            .unwrap()
+            .listings
+            .insert(LISTING.into(), body(title));
+        super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+            .await
+            .unwrap();
+        assert!(kept().await.contains(title), "{title}");
+        // 残した時刻が変わるよう、秒をまたぐ
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
+    // 同じ中身で続けて押しても、残すのは多くて 1 回
+    let before = k.count("flow_actions");
+    for _ in 0..3 {
+        super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+            .await
+            .unwrap();
+    }
+    assert!(k.count("flow_actions") <= before + 1);
+}
