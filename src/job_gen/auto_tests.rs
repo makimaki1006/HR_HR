@@ -371,7 +371,7 @@ async fn a_deal_id_that_is_not_a_number_is_refused_before_anything_is_written() 
     assert_eq!(count(&f, "jobgen_auto_run_deals"), 0);
 }
 
-/// 引き継ぎから作る初稿: 渡せるのは求人に使う欄だけで、その案件の行からだけ、全員で 1 日 20 件まで
+/// 引き継ぎから作る初稿: 渡せるのは決まった欄と全文だけで、その案件の行からだけ、全員で 1 日 20 件まで
 #[tokio::test]
 async fn a_first_draft_from_the_handover_takes_only_job_fields_and_stops_at_twenty_a_day() {
     let _g = guard().lock().await;
@@ -379,7 +379,7 @@ async fn a_first_draft_from_the_handover_takes_only_job_fields_and_stops_at_twen
     let task = format!("J19d:{DEAL}:1700000000");
     let fields =
         json!([{"label":"職種","value":"合成の職種"},{"label":"募集の人数","value":"2名"}]);
-    // 求人に使う欄でないもの (契約の金額・困りごと) は断る
+    // 知らない名前の欄は断る
     for bad in [
         json!([{"label":"プランと金額","value":"合成プラン"}]),
         json!([{"label":"困りごと","value":"合成の困りごと"}]),
@@ -469,8 +469,23 @@ fn the_handover_block_keeps_only_the_allowed_fields() {
     .unwrap();
     assert_eq!(
         block,
-        "【引き継ぎから渡す欄（求人に使う欄だけ）】\n職種：合成の 職種\n募集の人数：2名"
+        (
+            "【引き継ぎから渡す欄】\n職種：合成の 職種\n募集の人数：2名".to_string(),
+            String::new()
+        )
     );
+    // 引き継ぎの全文は、残してよい材料とは分け、改行も年齢の言葉も残して渡す
+    let (kept, full) = handover_block(
+        &[f("引き継ぎの全文", "1. 職種：合成\n2. 金額：30代")],
+        "J19d:901:1",
+        "901",
+    )
+    .unwrap();
+    assert_eq!(kept, "");
+    assert!(full.ends_with("】\n1. 職種：合成\n2. 金額：30代"), "{full}");
+    assert!(full.contains("求人に書かない"), "{full}");
+    let long = "あ".repeat(5001);
+    assert!(handover_block(&[f("引き継ぎの全文", &long)], "J19d:901:1", "901").is_err());
     assert!(handover_block(&[f("給与", "")], "J19d:901:1", "901").is_err());
     assert!(handover_block(&[f("職種", "a")], "J19d:901:1", "").is_err());
     // 性別・年齢の入った欄は断る
@@ -541,4 +556,32 @@ fn internal_words_in_the_made_text_are_flagged() {
         "{got:?}"
     );
     assert!(!got.iter().any(|w| w.contains("メリット")), "{got:?}");
+}
+
+/// 引き継ぎの全文を使った結果には、全文から写った所を残さない。できた文・確かめた事実の値・残してよい材料の引用は残す
+#[test]
+fn the_result_keeps_nothing_copied_from_the_full_handover() {
+    let secret = "合成の困りごとで前の会社とは終わった";
+    let out = json!({
+        "source_text": "職種：合成の職種", "strategy": {"pain": secret},
+        "persona_rewrite": {"used": true, "changed": ["merit"], "rejected": [format!("merit: {secret}")]},
+        "tidy_notes": [format!("給与: 外しました（{secret}）")], "review_notes": {"catch": secret},
+        "facts": {
+            "職種": {"value": "合成の職種", "evidence_quote": "職種：合成の職種", "status": "verified"},
+            "勤務地": {"value": "合成市", "evidence_quote": secret, "status": "verified"},
+            "給与": {"value": secret, "evidence_quote": "", "status": "rejected"},
+        },
+        "hrhacker": {
+            "row": {"仕事内容": "合成の文"}, "unsupported_numbers": [format!("再レビュー: {secret}")],
+            "generated_fields": {"catch": {"value": "", "issues": [format!("再レビュー（軽微）: {secret}"), "文字数が多い"]}},
+        },
+    });
+    let got = without_private(out, "職種：合成の職種");
+    assert!(!got.to_string().contains("困りごと"), "{got}");
+    assert_eq!(got["facts"]["勤務地"]["value"], "合成市");
+    assert_eq!(got["facts"]["職種"]["evidence_quote"], "職種：合成の職種");
+    assert_eq!(got["hrhacker"]["row"]["仕事内容"], "合成の文");
+    let issues = &got["hrhacker"]["generated_fields"]["catch"]["issues"];
+    assert_eq!(issues[1], "文字数が多い");
+    assert!(got["tidy_notes"][0].as_str().unwrap().starts_with("給与: "));
 }

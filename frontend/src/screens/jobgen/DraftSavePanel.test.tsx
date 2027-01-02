@@ -197,9 +197,9 @@ describe('案件つきの URL: テスターか確かめてから始めさせる'
   });
 });
 
-describe('「やること」の行から開いたとき (?from=): 引き継ぎから求人に使う欄だけを渡す', () => {
+describe('「やること」の行から開いたとき (?from=): 引き継ぎを渡す', () => {
   afterEach(() => { window.history.replaceState(null, '', '/'); });
-  // 全文 (契約の金額・困りごと入り) と、サーバが選んだ求人に使う欄
+  // 全文 (契約の金額・困りごと入り) と、初稿に渡す欄
   const full = '【引き継ぎ】合成の取引\n2. プランと金額：合成プラン／¥900,000\n4. 困りごと：合成の困りごと';
   const groups = (jobFields: boolean) => [{ drafter: 'handover', label: '引き継ぎ', error: null, drafts: [
     { id: 'handover', body_text: full, fields: [] },
@@ -207,6 +207,7 @@ describe('「やること」の行から開いたとき (?from=): 引き継ぎ�
       { label: '職種', current: '合成の職種', proposed: null, source: '商談メモの「職種」「合成の職種（合成の背景）」から取り出しました' },
       { label: '勤務地', current: null, proposed: null, source: '' },
       { label: '募集の人数', current: '2名', proposed: null, source: '' },
+      { label: '引き継ぎの全文', current: full, proposed: null, source: '' },
     ] }] : []),
   ], hidden_drafts: 0, actions: [] }];
   function open(search: string, draft: () => Promise<Response>) {
@@ -221,17 +222,17 @@ describe('「やること」の行から開いたとき (?from=): 引き継ぎ�
     render(<JobgenScreen />);
     return fetchMock;
   }
-  const READ = { name: '引き継ぎから求人に使う欄を読む' };
-  it('押すと求人に使う欄だけを並べ、引き継ぎの全文は欄に貼らない', async () => {
+  const READ = { name: '引き継ぎを読む' };
+  it('押すと求人に使う欄と引き継ぎの全文を並べ、求人票の欄は変えない', async () => {
     const f = open('?deal=901&from=J19d%3A901%3A1700000000', () => Promise.resolve(json({ key: 'J19d:901:1700000000', built_at: '', groups: groups(true) })));
     fireEvent.click(await screen.findByRole('button', READ));
     expect((await screen.findByRole<HTMLTextAreaElement>('textbox', { name: '職種' })).value).toBe('合成の職種');
     expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: '募集の人数' }).value).toBe('2名');
     // 元の言い回しは根拠として見せるだけ
     expect(screen.getByText(/根拠：商談メモの「職種」「合成の職種（合成の背景）」/)).toBeTruthy();
-    // 空の欄は並べない。全文 (金額・困りごと) はどこにも出さず、求人票の欄も変えない
+    expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: '引き継ぎの全文' }).value).toBe(full);
+    // 空の欄は並べない。求人票の欄は変えない
     expect(screen.queryByRole('textbox', { name: '勤務地' })).toBeNull();
-    expect(screen.queryByText(/900,000|合成の困りごと/)).toBeNull();
     expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: '顧客の求人票' }).value).toBe('');
     expect(f.mock.calls.map(([u]) => u)).toContain('/api/flow/tasks/J19d%3A901%3A1700000000/draft');
   });
@@ -244,7 +245,7 @@ describe('「やること」の行から開いたとき (?from=): 引き継ぎ�
     await waitFor(() => { expect(f.mock.calls.some(([u, i]) => u === '/api/jobgen/auto/runs' && i?.method === 'POST')).toBe(true); });
     const post = f.mock.calls.find(([u, i]) => u === '/api/jobgen/auto/runs' && i?.method === 'POST');
     const body = JSON.parse(post?.[1]?.body as string) as Record<string, unknown>;
-    expect(body.handover_fields).toEqual([{ label: '職種', value: '直した職種' }]);
+    expect(body.handover_fields).toEqual([{ label: '職種', value: '直した職種' }, { label: '引き継ぎの全文', value: full }]);
     expect(body.from_task).toBe('J19d:901:1700000000');
     expect(body.deal_id).toBe('901');
     expect(String(body.posting_text)).not.toMatch(/900,000|合成の困りごと/);

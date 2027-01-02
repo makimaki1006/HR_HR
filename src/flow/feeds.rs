@@ -293,6 +293,7 @@ fn cs_record(source: RecordSource, d: &FeedDeal, title: String, start: NaiveDate
             (source.start_property(), start.to_string()),
             ("consultant", d.consultant.clone()),
             ("hubspot_owner_id", d.owner.clone()),
+            (super::rules::CONTRACT_TYPE, d.contract_type.clone()),
         ],
     )
 }

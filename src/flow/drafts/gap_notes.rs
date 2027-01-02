@@ -1,4 +1,4 @@
-//! 6-6 通しの試験で見つかった切れ目の行 (J08c・J08e・J09b・J09c・J13c・J14c・J15d・J19c・J24b・J24c) に添える短い説明。
+//! 6-6 通しの試験で見つかった切れ目の行 (J08c・J08e・J09b・J09c・J13c・J14c・J15d・J24b・J24c) に添える短い説明。
 //!
 //! 何を見て、何をすれば行が消えるかを出す。担当ごとに 1 行にまとめた決まり (J08c・J08e・J09b・J14c) では、
 //! 数えた取引の一覧も出す。読むだけで、HubSpot に書かない・送らない。AI は呼ばない。
@@ -23,12 +23,10 @@ const ROWS: usize = 50;
 
 pub struct GapNotes;
 
-/// 契約の行に添える取引の項目 (最初の 2 つは日付。続きの契約の行だけ、条件の 2 つも出す)
-const CONTRACT_FIELDS: [(&str, &str); 4] = [
+/// 契約の行に添える取引の項目
+const CONTRACT_FIELDS: [(&str, &str); 2] = [
     ("契約開始日", "contract_start_date"),
     ("契約満了日", "contract_expiration_date"),
-    ("プラン", "contract_plan"),
-    ("金額", "amount"),
 ];
 
 /// (決まりID, 見る所, 消える条件)
@@ -74,11 +72,6 @@ const NOTES: &[(&str, &str, &str)] = &[
         "直して、1 次チェックのステージへ戻すと消えます。業務管理部に「計上の 1 次チェック」がもう一度出ます。",
     ),
     (
-        "J19c",
-        "同じ会社に、この契約の前まで続いていた納品管理の契約があるので、担当決定の案内・引き継ぎ・初回 MTG の行は出していません。前の契約から変わる条件と、次の MTG の日を確かめます。",
-        "確かめたら「済み」を押すか、運用中のステージへ移すと消えます。「済み」を押しても、契約が始まってから同じステージのままなら、もう一度出ます。新しいお客様や別の拠点の契約だったら、引き継ぎと初回 MTG を別に進めてください。",
-    ),
-    (
         "J24b",
         "契約の満了日を過ぎています（継続のヨミが入っていない契約も入ります）。継続のヨミのままの契約は、満了 14 日前から入ります。顧客の返事と、次の契約の申し込みがあるかを見ます。",
         "続けるなら「継続済」、終わるなら理由に合う「解約済」へ移すと消えます。満了日が違っていたら、契約満了日を直すと消えます。",
@@ -99,7 +92,7 @@ impl Drafter for GapNotes {
     }
     fn junctions(&self) -> &'static [&'static str] {
         &[
-            "J08c", "J08e", "J08d", "J09b", "J09c", "J13c", "J14c", "J15d", "J19c", "J24b", "J24c",
+            "J08c", "J08e", "J08d", "J09b", "J09c", "J13c", "J14c", "J15d", "J24b", "J24c",
         ]
     }
     fn build<'a>(
@@ -131,12 +124,7 @@ impl Drafter for GapNotes {
                 None if task.object_type == FlowObjectType::Deal && !task.object_id.is_empty() => {
                     let fields: &[(&str, &str)] = match task.junction.as_str() {
                         "J09c" | "J13c" | "J15d" => &[],
-                        // 金額が並ぶので、担当と管理者だけに見せる
-                        "J19c" => {
-                            d.audience = FlowAudience::Owner;
-                            &CONTRACT_FIELDS
-                        }
-                        _ => &CONTRACT_FIELDS[..2],
+                        _ => &CONTRACT_FIELDS,
                     };
                     if fields.is_empty() {
                         return Ok(vec![d]);

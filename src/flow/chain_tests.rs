@@ -119,7 +119,15 @@ const NO_DRAFT: &[(&str, &str)] = &[
         "架電の並びは架電一覧で見る。やることに付ける下書きは無い",
     ),
     ("J24d", "件数の行を開くと取引が並ぶ。足す材料は無い"),
+    (
+        "J19g",
+        "営業の担当に聞く行。候補日の下書きは営業の担当の行に付く",
+    ),
     ("J19f", "担当に聞く行。初回 MTG の下書きは担当の行に付く"),
+    (
+        "J19h",
+        "日が先の取引にだけ出る。下書きは準備の行 (J19d) に付く",
+    ),
     (
         "J16",
         "会計ソフトのファイルは、取引ごとでなく月の J16b で出す",
@@ -1534,28 +1542,35 @@ async fn to_listing(c: &mut Chain) {
     c.step(
         "MF計上済みにし、CS の担当を決めた",
         t,
-        &[("J18", "fs1", "2027-05-12"), ("J17b", "cs1", "2027-05-12")],
+        &[
+            ("J18", "fs1", "2027-05-12"),
+            ("J17b", "cs1", "2027-05-12"),
+            ("J19d", "cs1", "2027-05-20"),
+        ],
     )
     .await;
     c.done("J18");
     c.record(NOU_DEAL, "first_mtg_date", "", "2027-05-21").await;
-    c.step("引き継ぎ、初回 MTG の日を決めた", "2027-05-12T10:00", &[])
-        .await;
-    // 初回 MTG は 5/21 と記録してあるので、契約開始日からは出ない (記録が無い・過ぎた話は late_first_mtg)
-    // 予定日の 2 営業日前から準備 (D214)、契約開始の 3 営業日目を過ぎたらマネージャーにも (D215)
+    // 準備は担当が決まった日から。日が決まると、期限は予定日の前の営業日になる (D214)
     c.step(
-        "初回 MTG の 2 営業日前",
-        "2027-05-19T10:00",
+        "引き継ぎ、初回 MTG の日を決めた",
+        "2027-05-12T10:00",
         &[("J19d", "cs1", "2027-05-20")],
     )
     .await;
     c.done("J19d");
+    // 初回 MTG は 5/21 と記録してあるので、契約開始日からは出ない (記録が無い・過ぎた話は late_first_mtg)。
+    // 契約開始の 3 営業日目を過ぎたら、担当とマネージャーに出す (D215)
     c.step(
         "契約開始から 3 営業日目を過ぎた",
         "2027-05-20T10:00",
-        &[("J19f", "manager", "2027-05-20")],
+        &[
+            ("J19f", "manager", "2027-05-20"),
+            ("J19h", "cs1", "2027-05-20"),
+        ],
     )
     .await;
+    c.done("J19h");
     c.done("J19f");
     // 当日の朝: まとめの行は、初回 MTG の行に 1 行にまとめる (D215・D216)
     c.feed_cs(RecordSource::MtgDone, "2027-05-21", &[]);
@@ -2326,7 +2341,9 @@ async fn owner_left(c: &mut Chain) {
             ("J06c", "fs1", "2027-04-15"),
             ("J04e", "fs1", "2027-04-16"),
             ("J18", "fs2", "2027-04-16"),
-            ("J19e", "cs1", "2027-04-16"),
+            ("J19e", "fs2", "2027-04-16"),
+            ("J19g", "manager", "2027-04-16"),
+            ("J19d", "cs1", "2027-04-21"),
         ],
     )
     .await;
@@ -2338,13 +2355,15 @@ async fn owner_left(c: &mut Chain) {
         &[
             ("J06c", "head", "2027-04-15"),
             ("J04", "head", "2027-04-16"),
-            ("J19e", "manager", "2027-04-16"),
+            ("J19e", "fs2", "2027-04-16"),
+            ("J19g", "manager", "2027-04-16"),
+            ("J19d", "manager", "2027-04-21"),
         ],
     )
     .await;
     // 代わりの人は付け直すだけ。「済み」にして消せない
     for t in &c.flow.snapshot().tasks {
-        if ["J06c", "J04", "J19e"].contains(&t.junction.as_str())
+        if ["J06c", "J04", "J19d"].contains(&t.junction.as_str())
             && (t.can_mark_done || !t.junction_label.contains("付け直し"))
         {
             c.errors.push(format!("付け直しの行でない: {}", t.key));
@@ -2360,6 +2379,8 @@ async fn owner_left(c: &mut Chain) {
         &[
             ("J06c", "fs2", "2027-04-15"),
             ("J04e", "fs2", "2027-04-16"),
+            ("J19e", "fs2", "2027-04-16"),
+            ("J19g", "manager", "2027-04-16"),
             ("J19", "cs2", "2027-04-20"),
         ],
     )
@@ -2369,7 +2390,12 @@ async fn owner_left(c: &mut Chain) {
     c.step(
         "新しい担当が済みにした",
         "2027-04-20T11:00",
-        &[("J04e", "fs2", "2027-04-16"), ("J19", "cs2", "2027-04-20")],
+        &[
+            ("J04e", "fs2", "2027-04-16"),
+            ("J19e", "fs2", "2027-04-16"),
+            ("J19g", "manager", "2027-04-16"),
+            ("J19", "cs2", "2027-04-20"),
+        ],
     )
     .await;
 }
@@ -2655,35 +2681,46 @@ async fn late_first_mtg(c: &mut Chain) {
     c.step(
         "CS の担当が決まった",
         "2027-05-11T10:00",
-        &[("J17b", "cs1", "2027-05-10"), ("J18", "fs1", "2027-05-10")],
+        &[
+            ("J17b", "cs1", "2027-05-10"),
+            ("J18", "fs1", "2027-05-10"),
+            ("J19d", "cs1", "2027-05-20"),
+        ],
     )
     .await;
     c.done("J18");
-    // 日を決める行が出たら、案内の行は譲る。2 営業日後からは初回 MTG の行に移る (D215)
+    // 日が未定のまま契約が始まったら、営業の担当と責任者に出す。案内の行は譲る。
+    // 2 営業日後からは、担当に初回 MTG の行が出て、準備の行は譲る (D215)
+    let fs = ("J19e", "fs1", "2027-05-17");
+    let boss = ("J19g", "manager", "2027-05-17");
     c.step(
         "契約開始日",
         "2027-05-17T10:00",
-        &[("J19e", "cs1", "2027-05-17")],
+        &[fs, boss, ("J19d", "cs1", "2027-05-20")],
     )
     .await;
     c.step(
         "契約開始から 3 営業日目、日が決まらない",
         "2027-05-19T10:00",
-        &[("J19", "cs1", "2027-05-19")],
+        &[fs, boss, ("J19", "cs1", "2027-05-19")],
     )
     .await;
     let late = ("J19f", "manager", "2027-05-20");
     c.step(
         "3 営業日目を過ぎた",
         "2027-05-20T10:00",
-        &[("J19", "cs1", "2027-05-19"), late],
+        &[fs, ("J19", "cs1", "2027-05-19"), late],
     )
     .await;
     c.record(NOU_DEAL, "first_mtg_date", "", "2027-05-24").await;
     c.step(
         "初回 MTG の日を決めた",
         "2027-05-21T10:00",
-        &[("J19d", "cs1", "2027-05-21"), late],
+        &[
+            ("J19d", "cs1", "2027-05-21"),
+            ("J19h", "cs1", "2027-05-20"),
+            late,
+        ],
     )
     .await;
     c.step(
@@ -3219,11 +3256,16 @@ async fn one_deal(c: &mut Chain) {
     c.step(
         "CS の担当が決まった",
         t,
-        &[("J17b", "cs1", next), ("J18", "fs1", next)],
+        &[
+            ("J17b", "cs1", next),
+            ("J18", "fs1", next),
+            ("J19d", "cs1", "2027-05-20"),
+        ],
     )
     .await;
     // 記録を入れて行を消し、解約の後に同じ取引で 2 回目の契約に進む (D171)
     c.done("J18");
+    c.done("J19d");
     c.record(id, "order_sent", "", "2027-05-06").await;
     c.record_at(id, "order_returned", "2027-05-06", "2027-05-06T15:00")
         .await;
@@ -3260,7 +3302,11 @@ async fn one_deal(c: &mut Chain) {
     c.step(
         "2 回目の契約の担当が決まった。前の契約の予定日は数えない",
         t,
-        &[("J17b", "cs1", next), ("J18", "fs1", next)],
+        &[
+            ("J17b", "cs1", next),
+            ("J18", "fs1", next),
+            ("J19d", "cs1", "2027-07-08"),
+        ],
     )
     .await;
 }
@@ -3290,6 +3336,7 @@ async fn next_contract(c: &mut Chain) {
         &[
             owner,
             cs,
+            ("contract_type", "継続契約"),
             ("contract_start_date", "2027-11-17"),
             ("contract_expiration_date", "2028-05-16"),
         ],
@@ -3328,13 +3375,16 @@ async fn next_contract(c: &mut Chain) {
     c.with(|w| w.link(("deals", NEXT_DEAL), ("deals", KEI_DEAL)));
     c.stage(NEXT_DEAL, t, NOU, "52016153");
     c.stage(NOU_DEAL, t, NOU, "66848546");
-    let row = [("J19c", "cs1", "2027-11-15")];
-    c.step("納品管理へ移り、前の契約は継続済", t, &row).await;
-    // 契約開始から 3 営業日たっても、初回 MTG の行は出ない
-    c.step("契約が始まった", "2027-11-22T10:00", &row).await;
-    c.done("J19c");
-    c.step("条件と次の MTG を確かめた", "2027-11-22T15:00", &[])
-        .await;
+    // 担当決め・案内・引き継ぎ・初回 MTG の行は出ない
+    c.step("納品管理へ移り、前の契約は継続済", t, &[]).await;
+    c.step("契約が始まった", "2027-11-22T10:00", &[]).await;
+    // 定期 MTG だけを続ける
+    c.step(
+        "契約開始から 31 日",
+        "2027-12-20T10:00",
+        &[("J22", "cs1", "2027-12-20")],
+    )
+    .await;
 }
 
 /// 申込書の行の続き (D182): ヨミの行き来・遅い確かめ・締結から日がたった後・同じ取引の 2 回目の契約
@@ -3563,13 +3613,8 @@ fn says_again(c: &mut Chain, junction: &str) {
 /// D191: 「済み」にしても動いていない行は、5 営業日でもう一度出る。動いていれば出ない
 #[tokio::test]
 async fn 済みにしても動いていなければもう一度出る() {
-    let (a, b, c, d) = futures::join!(
-        redo_next_contract(),
-        redo_renewal(),
-        redo_payment(),
-        redo_first_notice()
-    );
-    let errors: Vec<String> = [a, b, c, d].into_iter().flat_map(|c| c.errors).collect();
+    let (a, b, c) = futures::join!(redo_next_contract(), redo_payment(), redo_first_notice());
+    let errors: Vec<String> = [a, b, c].into_iter().flat_map(|c| c.errors).collect();
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
@@ -3605,46 +3650,6 @@ async fn redo_next_contract() -> Chain {
     c.deal(NEXT_DEAL, t, SHO, "52035888", &[next, plan]);
     c.step("次の契約の取引ができた", "2027-12-14T10:00", &[])
         .await;
-    c
-}
-
-/// J19c: 済みから 5 営業日と、契約開始日の 3 営業日後の遅い方
-async fn redo_renewal() -> Chain {
-    let mut c = Chain::new("続きの契約の出し直し").await;
-    let cs = ("consultant", "201");
-    let t = "2027-11-01T10:00";
-    let old = [
-        cs,
-        ("contract_start_date", "2027-05-17"),
-        ("contract_expiration_date", "2027-11-16"),
-    ];
-    c.deal(NOU_DEAL, t, NOU, "66848546", &old);
-    let new = [cs, ("contract_start_date", "2027-11-17")];
-    c.deal(NEXT_DEAL, t, NOU, "52016153", &new);
-    // 11/3 は休み
-    c.step("続きの契約が入った", t, &[("J19c", "cs1", "2027-11-05")])
-        .await;
-    c.done("J19c");
-    c.step(
-        "済みから 5 営業日を過ぎたが、契約はまだ始まっていない",
-        "2027-11-10T10:00",
-        &[],
-    )
-    .await;
-    c.step("契約開始から 2 営業日", "2027-11-19T10:00", &[])
-        .await;
-    let row = [("J19c", "cs1", "2027-11-22")];
-    c.step("契約開始から 3 営業日", "2027-11-22T10:00", &row)
-        .await;
-    says_again(&mut c, "J19c");
-    c.done("J19c");
-    // 11/23 は休み。24・25・26・29・30 で 5 営業日
-    c.step("4 営業日", "2027-11-29T10:00", &[]).await;
-    let row = [("J19c", "cs1", "2027-11-30")];
-    c.step("同じステージのまま", "2027-11-30T10:00", &row).await;
-    let t = "2027-11-30T15:00";
-    c.stage(NEXT_DEAL, t, NOU, "52016155");
-    c.step("運用中へ進めた", t, &[]).await;
     c
 }
 
@@ -3688,10 +3693,15 @@ async fn redo_first_notice() -> Chain {
         ("contract_start_date", "2027-06-30"),
     ];
     c.deal(NOU_DEAL, t, NOU, "52016153", &props);
-    let rows = [("J17b", "cs1", "2027-05-11"), ("J18", "fs1", "2027-05-11")];
+    let rows = [
+        ("J17b", "cs1", "2027-05-11"),
+        ("J18", "fs1", "2027-05-11"),
+        ("J19d", "cs1", "2027-07-05"),
+    ];
     c.step("CS の担当が決まった", t, &rows).await;
     c.done("J17b");
     c.done("J18");
+    c.done("J19d");
     c.step("4 営業日", "2027-05-14T10:00", &[]).await;
     let row = [("J17b", "cs1", "2027-05-17")];
     c.step("5 営業日、日が決まらない", "2027-05-17T10:00", &row)
@@ -3703,12 +3713,10 @@ async fn redo_first_notice() -> Chain {
 }
 
 /// D236: 成約へ移す・キャンセルの計上は、90 日を過ぎても出し続ける。
-/// D192: 続きの契約の条件は、範囲 (90 日) を過ぎて出なくなった分のうち、条件に合うものだけを数えて注意に出す
 #[tokio::test]
-async fn 範囲を過ぎた成約へ移す_キャンセルは残り_続きの契約は件数が出る() {
+async fn 範囲を過ぎても成約へ移すとキャンセルは残る() {
     let mut c = Chain::new("範囲の外の件数").await;
     let t = "2027-01-20T10:00";
-    let cs = ("consultant", "201");
     let owner = ("hubspot_owner_id", "101");
     // A ヨミ 2 件のうち、申込書を確かめてあるのは 1 件
     c.deal(FS_DEAL, t, SHO, "52035891", &[owner]);
@@ -3721,17 +3729,6 @@ async fn 範囲を過ぎた成約へ移す_キャンセルは残り_続きの契
     c.deal("1018", t, KEI, "53282380", &[owner]);
     let ok = r#"{"approver":"架空部長","approved_on":"2026-12-01","reason":"契約の取り消し"}"#;
     c.record("1018", "cancel_approval", "", ok).await;
-    // 運用MTG実施前 2 件のうち、続きの契約は 1 件
-    let old = [
-        cs,
-        ("contract_start_date", "2026-08-17"),
-        ("contract_expiration_date", "2027-02-16"),
-    ];
-    c.deal(NOU_DEAL, t, NOU, "66848546", &old);
-    for (id, start) in [(NEXT_DEAL, "2027-02-17"), ("1006", "2027-03-20")] {
-        let new = [cs, ("contract_start_date", start)];
-        c.deal(id, t, NOU, "52016153", &new);
-    }
     c.flow
         .set_settings(StoredSettings {
             config: Some(table()),
@@ -3747,20 +3744,18 @@ async fn 範囲を過ぎた成約へ移す_キャンセルは残り_続きの契
             .await;
     }
     let r = c.flow.response(now, |_| true);
-    for (junction, label, shown) in [
-        ("J13c", "成約へ移す", true),
-        ("J15b", "キャンセルの計上と承認の記録", true),
-        ("J19c", "続きの契約の条件を確かめる", false),
+    for (junction, label) in [
+        ("J13c", "成約へ移す"),
+        ("J15b", "キャンセルの計上と承認の記録"),
     ] {
         let line = format!("「{label}」: 90 日より前から止まっている取引が全社で 1 件あります");
-        assert_eq!(
-            r.problems.iter().any(|p| p.starts_with(&line)),
-            !shown,
+        assert!(
+            !r.problems.iter().any(|p| p.starts_with(&line)),
             "{line}: {:?}",
             r.problems
         );
         let n = r.tasks.iter().filter(|t| t.junction == junction).count();
-        assert_eq!(n, usize::from(shown), "{junction}");
+        assert_eq!(n, 1, "{junction}");
     }
 }
 
@@ -4391,15 +4386,9 @@ const NOT_KEPT: &[(&str, &[&str], &[&str], &str)] = &[
     ),
     (
         "J22",
-        &["J19e", "J19", "J19b", "J20", "J20b"],
+        &["J20", "J20b"],
         &["regular_report"],
-        "初回 MTG か掲載の前なので、報告する成果がまだ無い",
-    ),
-    (
-        "J22d",
-        &["J19e", "J19", "J19b", "J19d"],
-        &["regular_report"],
-        "初回 MTG の前なので、報告する成果がまだ無い",
+        "掲載の前なので、報告する成果がまだ無い",
     ),
 ];
 

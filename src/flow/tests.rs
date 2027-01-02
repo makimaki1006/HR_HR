@@ -384,19 +384,16 @@ fn 既定の表の済みと範囲() {
     let want = [
         ("J16e", 5),
         ("J17b", 5),
+        ("J19g", 5),
         ("J19f", 5),
-        ("J19c", 5),
+        ("J19h", 5),
         ("J24c", 5),
     ];
     assert_eq!(redo, want);
     for (id, days) in [("J14b", 90), ("J24c", 90), ("J22", 365)] {
         assert_eq!(rule(id).lookback_days, Some(days), "{id}");
     }
-    let counted: Vec<&str> = (cfg.rules.iter())
-        .filter(|r| r.count_old)
-        .map(|r| r.id.as_str())
-        .collect();
-    assert_eq!(counted, ["J19c"]);
+    assert!(cfg.rules.iter().all(|r| !r.count_old));
     // 仕事が残っている間は消さない (D236)
     for id in ["J07c", "J10", "J13c", "J15", "J15b", "J15c"] {
         assert_eq!(rule(id).lookback_days, Some(3650), "{id}");
@@ -423,7 +420,7 @@ fn 既定の表の済みと範囲() {
 }
 
 #[test]
-fn 既定の決まりの表は形の検査を通り87行ある() {
+fn 既定の決まりの表は形の検査を通り88行ある() {
     let cfg = FlowConfig::default_rules();
     cfg.validate().unwrap();
     let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
@@ -435,9 +432,9 @@ fn 既定の決まりの表は形の検査を通り87行ある() {
             "J07b", "J07c", "J07d", "J08", "J08b", "J08c", "J08e", "J08f", "J08d", "J09", "J09b",
             "J09c", "J10", "J10c", "J13", "J13c", "J11", "J11c", "J11b", "J14b", "J14c", "J15",
             "J15b", "J15c", "J15d", "J15e", "J16", "J16b", "J16c", "J16d", "J16e", "J16f", "J17",
-            "J17b", "J18", "J19", "J19b", "J19d", "J19e", "J19f", "J19c", "J20b", "J20", "J20d",
-            "J20e", "J20f", "J21", "J21b", "J22", "J22b", "J22c", "J22d", "J23", "J24", "J24b",
-            "J24c", "J24d", "J25", "J26", "J26b", "J26c", "J26d", "J26e", "J26f", "J26g"
+            "J17b", "J18", "J19", "J19b", "J19d", "J19e", "J19g", "J19f", "J19h", "J20b", "J20",
+            "J20d", "J20e", "J20f", "J21", "J21b", "J22", "J22b", "J22c", "J22d", "J23", "J24",
+            "J24b", "J24c", "J24d", "J25", "J26", "J26b", "J26c", "J26d", "J26e", "J26f", "J26g"
         ]
     );
     // 役割は空 (誰が SV かを推測で埋めない)、fallback も空 (社員のアドレスを公開リポジトリに書かない)
@@ -468,7 +465,7 @@ fn 前に保存された表に架電禁止のステージが無ければ既定�
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 93);
+    assert_eq!(rules.len(), 94);
     assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
@@ -486,7 +483,7 @@ fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに�
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 91);
+    assert_eq!(rules.len(), 92);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
     // 番号 (J16) は出さず、やることの名前で書く
@@ -1385,7 +1382,11 @@ fn mtgの記録があってステージが前のままなら_ステージを進�
             "90",
             NOU,
             BEFORE_MTG,
-            &[("contract_start_date", "2026-12-11"), ("consultant", "201")],
+            &[
+                ("contract_start_date", "2026-12-11"),
+                ("consultant", "201"),
+                ("contract_type", "新規契約"),
+            ],
         )
     };
     let mark = |id: &str, mut r: FlowRecord, day: &str| {
@@ -2802,103 +2803,95 @@ fn other_deal(
     }
 }
 
-/// D167: 続きの契約には新しいお客様向けの 4 行 (J17b・J18・J19・J19b) を出さず、J19c だけを出す
+/// 続きの契約は契約種別だけで見分け、担当決め・案内・引き継ぎ・初回 MTG のどれも出さない。
+/// 「再契約」も続きの契約 (2027-01-03 オーナー)。空は新しい契約とみなして行にそう書き、
+/// 一覧に無い種別は行を出さずに知らせる。会社のほかの契約は見ない
 #[test]
-fn 続きの契約は1行だけにし_新しい契約と再契約は今までどおり出す() {
+fn 続きの契約には担当決めから初回mtgまで何も出さない() {
     let run = Run::new();
-    let deal = |others: Option<Vec<super::detect::CompanyDeal>>| {
-        let mut r = staged(
-            "70",
-            NOU,
-            "52016153",
-            "2026-12-08T01:00:00Z",
-            &[
-                ("consultant", "201"),
-                ("contract_start_date", "2026-12-10"),
-                ("hubspot_owner_id", "101"),
-            ],
-        );
-        r.company_deals = others.map(std::sync::Arc::new);
-        r
+    let days = ["2026-12-11", "2026-12-16"];
+    let shown = |kind: &str, consultant: &str, planned: &str| -> Vec<&str> {
+        let mut r = first_mtg_deal("2026-12-11", planned);
+        r.props.insert("consultant".into(), consultant.into());
+        r.props.insert("contract_type".into(), kind.into());
+        // 前の契約が直前に満了していても、種別が優先
+        let mut prior = other_deal(NOU, "66848546", 1, "2026-06-10");
+        prior.contract_end = NaiveDate::from_ymd_opt(2026, 12, 10);
+        r.company_deals = Some(std::sync::Arc::new(vec![prior]));
+        let ids = [
+            "J17", "J17b", "J18", "J19", "J19b", "J19d", "J19e", "J19g", "J19f", "J19h",
+        ];
+        (ids.into_iter())
+            .filter(|id| (days.iter()).any(|d| !rows_on(&run, &[id], d, &r).is_empty()))
+            .collect()
     };
-    let shown = |r: &FlowRecord| -> Vec<&str> {
-        let mut out: Vec<&str> = ["J17b", "J18", "J19", "J19c"]
-            .into_iter()
-            .filter(|id| {
-                // J18 は契約開始日の 2 営業日後まで、J19 はその日から。どちらかの日に出るかを見る
-                ["2026-12-11T10:00:00+09:00", "2026-12-16T10:00:00+09:00"]
-                    .iter()
-                    .any(|t| !run.at(id, t, std::slice::from_ref(r)).tasks.is_empty())
-            })
-            .collect();
-        out.sort();
-        out
-    };
-    let new = ["J17b", "J18", "J19"];
-    let prior = |stage: &str, start: &str, end: &str| {
-        let mut d = other_deal(NOU, stage, 1, start);
-        d.contract_end = NaiveDate::parse_from_str(end, "%Y-%m-%d").ok();
-        d
-    };
-    let with = |d: Vec<super::detect::CompanyDeal>| deal(Some(d));
-    // 続き (D178・D228): 解約済でない前の契約 (継続済・運用中) が、前の 30 日以内に満了
-    let mine = || prior("66848546", "2026-06-10", "2026-12-09");
-    let other_site_ended = prior("52016159", "2026-08-01", "2026-11-30");
-    let other_site_running = prior("52016156", "2026-08-01", "2027-01-31");
-    for others in [
-        vec![mine()],
-        vec![prior("52016156", "2026-06-10", "2026-12-09")],
-        // 3 日・30 日あいても続き
-        vec![prior("66848546", "2026-06-10", "2026-12-06")],
-        vec![prior("66848546", "2026-06-10", "2026-11-10")],
-        // 別の拠点の新しい契約が解約になっていても・運用中でも、自分の前の契約で見る
-        vec![mine(), other_site_ended.clone()],
-        vec![other_site_running.clone(), mine()],
-    ] {
-        assert_eq!(shown(&with(others.clone())), ["J19c"], "{others:?}");
+    for kind in ["", "新規契約", "CS - 新規契約深耕", "CS - 新規契約紹介"] {
+        let want = ["J17", "J19", "J19e", "J19g", "J19f", "J19h"];
+        assert_eq!(shown(kind, "", ""), want, "{kind}");
+        let want = ["J17b", "J18", "J19", "J19d", "J19e", "J19g", "J19f", "J19h"];
+        assert_eq!(shown(kind, "201", ""), want, "{kind}");
+        let want = ["J18", "J19b", "J19d", "J19f", "J19h"];
+        assert_eq!(shown(kind, "201", "2026-12-16"), want, "{kind}");
     }
-    let t = run.one("J19c", &[with(vec![mine()])]);
-    assert_eq!(t.assignee_email.as_deref(), Some("cs1@example.com"));
-    assert_eq!(t.due_on, "2026-12-11");
-    assert!(t.can_mark_done);
-    // 初回 MTG の予定日の記録が入っていても、続きの契約に J19b は出さない
-    let mut r = with(vec![mine()]);
-    r.props
-        .insert("record:first_mtg_date".into(), "2026-12-14".into());
-    run.none("J19b", &[r.clone()]);
-    r.company_deals = Some(Default::default());
-    run.one("J19b", &[r]);
-    // 新しい契約: 前の契約が無い・オプション・後から始まる・別のパイプライン
-    let mut later = prior("52016156", "2026-12-20", "");
-    later.id = "9".into();
-    for others in [
-        vec![],
-        vec![prior("1049738304", "2026-06-10", "")],
-        vec![later],
-        vec![other_deal(SHO, "52017683", 1, "2026-06-10")],
-        // 解約の後の再契約。前の日に満了していても、解約なら続きではない
-        vec![prior("52016159", "2026-06-10", "2026-12-09")],
-        vec![
-            prior("66848546", "2025-06-10", "2025-12-09"),
-            prior("52016159", "2025-12-10", "2026-09-30"),
-        ],
-        // 31 日あいたら新しい契約
-        vec![prior("66848546", "2026-06-10", "2026-11-09")],
-        // 始まりの日にまだ満了していない契約 (別の拠点)
-        vec![prior("52016156", "2026-06-10", "2026-12-10")],
-        vec![prior("52016156", "2026-07-05", "2027-01-04")],
-        vec![other_site_running, other_site_ended],
-        // 満了日が空
-        vec![prior("66848546", "2026-06-10", "")],
-    ] {
-        assert_eq!(shown(&with(others.clone())), new, "{others:?}");
+    for (consultant, planned) in [("", ""), ("201", ""), ("201", "2026-12-16")] {
+        for kind in ["継続契約", "再契約", "FS - 再契約", "その他", "CS - その他"] {
+            assert!(shown(kind, consultant, planned).is_empty(), "{kind}");
+        }
     }
-    // 調べられない・取引の多い会社は、新しい契約の行を落とさない
-    assert_eq!(shown(&deal(None)), new);
-    let mut many = with(vec![mine()]);
-    many.props
-        .insert(super::detect::MANY_COMPANY_DEALS.into(), "yes".into());
-    assert_eq!(shown(&many), new);
+    let now = "2026-12-11T10:00:00+09:00";
+    let of = |id: &str, kind: &str| {
+        let mut r = first_mtg_deal("2026-12-11", "");
+        r.props.insert("consultant".into(), String::new());
+        r.props.insert("contract_type".into(), kind.into());
+        run.with_ctx(now, |ctx| {
+            let rows = detect(run.rule(id), std::slice::from_ref(&r), ctx).tasks;
+            let unknown = super::detect::unknown_kinds(run.rule(id), &[r], ctx);
+            (
+                (rows.into_iter().map(|t| t.action)).collect::<String>(),
+                unknown.into_values().collect::<String>(),
+            )
+        })
+    };
+    let (blank, unknown) = of("J17", "");
+    assert!(blank.contains(super::detect::ASSUMED_NEW) && unknown.is_empty());
+    let (new, unknown) = of("J17", "新規契約");
+    assert!(!new.is_empty() && !new.contains("空なので") && unknown.is_empty());
+    for (kind, want) in [("その他", "その他"), ("再契約", ""), ("継続契約", "")] {
+        assert_eq!(of("J17", kind), (String::new(), want.to_string()), "{kind}");
+    }
+    // 定期 MTG の決まりでは数えない
+    assert_eq!(of("J22", "その他").1, "");
+}
+
+/// 続きの契約は、運用MTG実施前のままでも定期 MTG だけを続ける。新しい契約には出さない
+#[test]
+fn 続きの契約は運用mtg実施前でも定期mtgを出す() {
+    let run = Run::new();
+    let due = |kind: &str| {
+        let mut r = first_mtg_deal("2026-12-11", "");
+        r.props.insert("contract_type".into(), kind.into());
+        rows_on(&run, &["J22"], "2027-01-12", &r)
+    };
+    let want = ("J22".into(), "2027-01-12".into(), "cs1@example.com".into());
+    for kind in ["継続契約", "再契約", "FS - 再契約"] {
+        assert_eq!(due(kind), std::slice::from_ref(&want), "{kind}");
+    }
+    assert!(due("新規契約").is_empty() && due("").is_empty() && due("その他").is_empty());
+    // 予定日が分かる取引の準備の行 (J22d) も同じ
+    let prepare = |kind: &str| {
+        let props = [
+            ("consultant", "201"),
+            ("mtg_prepare_on", "2026-12-14"),
+            ("mtg_ready_by", "2026-12-15"),
+            ("contract_type", kind),
+        ];
+        let r = rec("92", NOU, BEFORE_MTG, &props);
+        rows_on(&run, &["J22d"], "2026-12-15", &r).len()
+    };
+    assert_eq!(
+        (prepare("継続契約"), prepare("再契約"), prepare("新規契約")),
+        (1, 1, 0)
+    );
 }
 
 /// D166: 「商談実施処理」のまま 2 営業日動かない BPO の取引。2026-12-01 より前に入った分は件数だけ
@@ -4244,7 +4237,7 @@ fn rows_on(run: &Run, ids: &[&str], day: &str, r: &FlowRecord) -> Vec<(String, S
 }
 
 #[test]
-fn 初回mtgの準備は予定日の2営業日前から_前営業日が期限() {
+fn 初回mtgの準備は担当が決まった日から_予定日の前営業日が期限() {
     let run = Run::new();
     let on = |day: &str, r: &FlowRecord| rows_on(&run, &["J19d"], day, r);
     let row = |due: &str| {
@@ -4254,66 +4247,93 @@ fn 初回mtgの準備は予定日の2営業日前から_前営業日が期限() 
             "cs1@example.com".to_string(),
         )]
     };
-    // 予定日 12/16 (水): 12/14 (月) から、期限は 12/15
-    let r = first_mtg_deal("2026-12-11", "2026-12-16");
-    assert!(on("2026-12-13", &r).is_empty());
-    assert_eq!(on("2026-12-14", &r), row("2026-12-15"));
-    assert_eq!(on("2026-12-16", &r), row("2026-12-15"));
+    let deal = |start: &str, planned: &str| {
+        let mut r = first_mtg_deal(start, planned);
+        r.props.insert(
+            super::detect::VALUE_SET_AT.into(),
+            "2026-12-07T10:00:00+09:00".into(),
+        );
+        r
+    };
+    // 担当が決まったのは 12/7。予定日 12/16 の前の営業日が期限
+    let r = deal("2026-12-11", "2026-12-16");
+    for day in ["2026-12-07", "2026-12-16"] {
+        assert_eq!(on(day, &r), row("2026-12-15"), "{day}");
+    }
     assert!(on("2026-12-17", &r).is_empty(), "予定日を過ぎたら消える");
-    // 年末年始をまたぐ: 1/5 (火) の 2 営業日前は 12/28 (月)、前の営業日は 1/4
-    let r = first_mtg_deal("2026-12-25", "2027-01-05");
-    assert!(on("2026-12-27", &r).is_empty());
+    // 年末年始をまたぐ: 1/5 (火) の前の営業日は 1/4
+    let r = deal("2026-12-25", "2027-01-05");
     assert_eq!(on("2026-12-28", &r), row("2027-01-04"));
-    // 予定日が空なら出さない (契約開始日の行 J19e に書く)・ステージが進めば消える
-    assert!(on("2026-12-28", &first_mtg_deal("2026-12-25", "")).is_empty());
-    let mut r = first_mtg_deal("2026-12-11", "2026-12-16");
+    // 予定日が空なら、契約開始日 12/25 (金) の 3 営業日後。遅れの行 (J19f) が出る日と同じ
+    let r = deal("2026-12-25", "");
+    assert_eq!(on("2026-12-07", &r), row("2027-01-05"));
+    assert!(rows_on(&run, &["J19f"], "2027-01-04", &r).is_empty());
+    assert_eq!(rows_on(&run, &["J19f"], "2027-01-05", &r).len(), 1);
+    // 契約開始日も空なら、担当が決まって 5 営業日
+    assert_eq!(on("2026-12-07", &deal("", "")), row("2026-12-14"));
+    // 担当が空・ステージが進んだ取引には出さない
+    let mut r = deal("2026-12-11", "2026-12-16");
+    r.props.remove("consultant");
+    assert!(on("2026-12-15", &r).is_empty());
+    let mut r = deal("2026-12-11", "2026-12-16");
     r.stage = "52016154".into();
     assert!(on("2026-12-15", &r).is_empty());
 }
 
+/// 契約開始日に日が未定なら取引の担当 (FS) と責任者に、3 営業日を過ぎても終わっていなければ CS の担当と責任者に出す
 #[test]
-fn 予定日が空なら契約開始日に当日の期限で出し_3営業日目から初回mtgの行に移る() {
+fn 初回mtgの日が未定ならfsと責任者に_3営業日を過ぎたら担当と責任者に出す() {
     let run = Run::new();
-    let ids = ["J17b", "J19e", "J19", "J19f"];
+    let ids = ["J17b", "J19e", "J19g", "J19", "J19f", "J19h"];
     let shown = |day: &str, r: &FlowRecord| -> Vec<(String, String, String)> {
         let now = format!("{day}T10:00:00+09:00");
         let mut tasks: Vec<FlowTask> = (ids.iter())
             .flat_map(|id| run.at(id, &now, std::slice::from_ref(r)).tasks)
             .collect();
         super::worker::apply_yield_to(&run.rules, None, &mut tasks);
+        super::worker::apply_fold_into(&run.rules, None, &mut tasks);
         (tasks.into_iter())
             .map(|t| (t.junction, t.due_on, t.assignee_email.unwrap_or_default()))
             .collect()
     };
-    let row = |j: &str, due: &str, who: &str| (j.to_string(), due.to_string(), who.to_string());
+    let row = |j: &str, due: &str, who: &str| {
+        let who = format!("{who}@example.com");
+        (j.to_string(), due.to_string(), who)
+    };
     // 契約開始日 12/25 (金)。3 営業日目は 1/4 (12/25・12/28・1/4)
     let mut r = first_mtg_deal("2026-12-25", "");
+    r.props.insert("hubspot_owner_id".into(), "101".into());
     r.props.insert(
         super::rules::CURRENT_STAGE_ENTERED.into(),
         "2026-12-21T01:00:00Z".into(),
     );
-    let cs = "cs1@example.com";
-    assert_eq!(shown("2026-12-24", &r), [row("J17b", "2026-12-22", cs)]);
-    assert_eq!(shown("2026-12-25", &r), [row("J19e", "2026-12-25", cs)]);
-    assert_eq!(shown("2026-12-28", &r), [row("J19e", "2026-12-25", cs)]);
-    assert_eq!(shown("2027-01-04", &r), [row("J19", "2027-01-04", cs)]);
-    // 過ぎた翌営業日に、マネージャーにも出す
-    let late = shown("2027-01-05", &r);
-    assert_eq!(late[0], row("J19", "2027-01-04", cs));
-    assert_eq!((late.len(), late[1].0.as_str()), (2, "J19f"));
-    assert_eq!(late[1].1, "2027-01-05");
-    assert_ne!(late[1].2, cs);
-    // 日が入れば、日を決める行は出ない。マネージャーの行は、日が先でも出る
+    let fs = row("J19e", "2026-12-25", "fs1");
+    let boss = row("J19g", "2026-12-25", "manager");
+    assert_eq!(shown("2026-12-24", &r), [row("J17b", "2026-12-22", "cs1")]);
+    for day in ["2026-12-25", "2026-12-28"] {
+        assert_eq!(shown(day, &r), [fs.clone(), boss.clone()], "{day}");
+    }
+    let first = row("J19", "2027-01-04", "cs1");
+    assert_eq!(shown("2027-01-04", &r), [fs.clone(), boss, first.clone()]);
+    // 過ぎた翌営業日: 担当の行は初回 MTG にまとめ、責任者の行は遅れに替わる
+    let late = row("J19f", "2027-01-05", "manager");
+    assert_eq!(shown("2027-01-05", &r), [fs, first, late.clone()]);
+    // 日が先に入っていれば、日を決める行は出ない。3 営業日を過ぎたら担当にも出す
     let planned = first_mtg_deal("2026-12-25", "2027-01-15");
     assert!(shown("2026-12-25", &planned).is_empty());
-    let got = shown("2027-01-05", &planned);
-    assert_eq!((got.len(), got[0].0.as_str()), (1, "J19f"));
+    let mine = row("J19h", "2027-01-05", "cs1");
+    assert_eq!(shown("2027-01-05", &planned), [late, mine]);
 }
 
 #[test]
 fn mtgの記録があれば日を決める行とマネージャーの行は出さない() {
     let run = Run::new();
-    for (id, day) in [("J19e", "2026-12-14"), ("J19f", "2026-12-16")] {
+    for (id, day) in [
+        ("J19e", "2026-12-14"),
+        ("J19g", "2026-12-14"),
+        ("J19f", "2026-12-16"),
+        ("J19h", "2026-12-16"),
+    ] {
         let now = format!("{day}T10:00:00+09:00");
         for (held, want) in [("2026-12-11", 0), ("2026-12-10", 1)] {
             let mut r = first_mtg_deal("2026-12-11", "");
@@ -5211,7 +5231,7 @@ fn j04e_次の日付が空の取引のステージと条件() {
 }
 
 // ---------------------------------------------------------------------------
-// ステージを通らない契約・定期 MTG の間隔・短い契約の継続の情報 (D238〜D241)
+// 定期 MTG の間隔・短い契約の継続の情報 (D238・D240・D241)
 // ---------------------------------------------------------------------------
 
 /// MTG の記録を読めた周回の印を付ける (`day` が空なら記録は無い)
@@ -5224,42 +5244,21 @@ fn with_mtg(run: &Run, id: &str, mut r: FlowRecord, day: &str) -> FlowRecord {
     r
 }
 
-/// D239: 「運用MTG実施前」を通らず「求人出稿完了」に直に置かれた新しい契約にも、引き継ぎ〜初回 MTG の行を出す
+/// 始まりの印はステージだけ。「運用MTG実施前」を通らず「求人出稿完了」に直に置かれた契約には出さない
 #[test]
-fn ステージを通らずに置かれた新しい契約にも引き継ぎから初回mtgの行を出す() {
+fn ステージを通らずに置かれた契約には引き継ぎから初回mtgの行を出さない() {
     let run = Run::new();
-    let direct = |planned: &str| {
+    for (day, planned) in [
+        ("2026-12-11", ""),
+        ("2026-12-16", ""),
+        ("2026-12-16", "2026-12-16"),
+    ] {
         let mut r = first_mtg_deal("2026-12-11", planned);
         r.stage = "52016155".into();
-        r
-    };
-    // (決まり, 出る日, 初回 MTG の予定日の記録)
-    let rows = [
-        ("J18", "2026-12-11", ""),
-        ("J17b", "2026-12-11", ""),
-        ("J19e", "2026-12-11", ""),
-        ("J19", "2026-12-15", ""),
-        ("J19f", "2026-12-16", ""),
-        ("J19d", "2026-12-14", "2026-12-16"),
-        ("J19b", "2026-12-16", "2026-12-16"),
-    ];
-    for (id, day, planned) in rows {
-        let now = format!("{day}T10:00:00+09:00");
-        let shown = |r: FlowRecord| run.at(id, &now, &[r]).tasks.len();
-        assert_eq!(shown(with_mtg(&run, id, direct(planned), "")), 1, "{id}");
-        // 契約の始まりより前の MTG (商談など) では消えない。後の MTG があれば消える
-        let before = with_mtg(&run, id, direct(planned), "2026-12-10");
-        assert_eq!(shown(before), 1, "{id}");
-        let after = with_mtg(&run, id, direct(planned), "2026-12-11");
-        assert_eq!(shown(after), 0, "{id}");
-        // ステージを通った契約は、MTG の記録が無くても済んだとみなす
-        for passed in ["hs_v2_date_entered_52016153", "hs_v2_date_entered_52016154"] {
-            let mut r = with_mtg(&run, id, direct(planned), "");
-            r.props.insert(passed.into(), "2026-12-09T01:00:00Z".into());
-            assert_eq!(shown(r), 0, "{id} {passed}");
-        }
-        // MTG の記録を読めない間は、済んだ契約まで並べない
-        assert_eq!(shown(direct(planned)), 0, "{id}");
+        let ids = [
+            "J17b", "J18", "J19", "J19b", "J19d", "J19e", "J19g", "J19f", "J19h",
+        ];
+        assert!(rows_on(&run, &ids, day, &r).is_empty(), "{day} {planned}");
     }
 }
 
@@ -5341,78 +5340,6 @@ fn 短い契約の初回の次の定期mtgに継続の情報を聞くことを�
         for want in ["報告書を直し", "成果", "採用の結果", "継続の情報"] {
             assert!(action.contains(want), "{end} {held}: {action}");
         }
-    }
-}
-
-/// D239: 範囲より前の件数は判定を通さないので、直に置かれたステージの分を数えない
-#[test]
-fn 範囲より前の件数には直に置かれたステージの分を入れない() {
-    let run = Run::new();
-    let today = NaiveDate::from_ymd_opt(2027, 1, 4).unwrap();
-    let body = |old: bool| {
-        let (rule, defs) = (run.rule("J19"), super::worker_tests::real_like());
-        let p = super::read::plan(rule, &defs, today, &run.cal, 90, old);
-        serde_json::to_string(&p.unwrap().searches[0].base).unwrap()
-    };
-    assert!(body(false).contains("52016155"));
-    assert!(!body(true).contains("52016155") && body(true).contains("52016153"));
-}
-
-/// D251: 契約種別が「新規」なら、前の契約が 30 日以内に満了していても新しい契約とする (同じ会社の別の拠点)
-#[test]
-fn 契約種別が新規なら30日以内に続いていても新しい契約とする() {
-    let run = Run::new();
-    // (決まり, 続きの契約に出すか)
-    let ids = ["J17b", "J18", "J19", "J19b", "J19d", "J19e", "J19f", "J19c"];
-    for id in ids {
-        let (day, planned) = match id {
-            "J19" => ("2026-12-15", ""),
-            "J19f" => ("2026-12-16", ""),
-            "J19d" => ("2026-12-14", "2026-12-16"),
-            "J19b" => ("2026-12-16", "2026-12-16"),
-            _ => ("2026-12-11", ""),
-        };
-        let now = format!("{day}T10:00:00+09:00");
-        for (kind, renewal) in [
-            ("継続契約", true),
-            ("再契約", true),
-            ("", true),
-            ("新規契約", false),
-            ("CS - 新規契約深耕", false),
-            ("CS - 新規契約紹介", false),
-        ] {
-            let mut r = first_mtg_deal("2026-12-11", planned);
-            r.props.insert("contract_type".into(), kind.into());
-            r.company_deals = Some(std::sync::Arc::new(vec![super::detect::CompanyDeal {
-                pipeline: NOU.into(),
-                stage: "66848546".into(),
-                contract_end: NaiveDate::from_ymd_opt(2026, 12, 3),
-                ..Default::default()
-            }]));
-            let shown = !run.at(id, &now, &[r]).tasks.is_empty();
-            assert_eq!(shown, renewal == (id == "J19c"), "{id} {kind}");
-        }
-    }
-}
-
-/// D254: 契約種別が「継続契約」なら、前の契約が見つからない・読めないときも続きの契約とする
-#[test]
-fn 契約種別が継続契約なら前の契約が無くても続きの契約とする() {
-    let run = Run::new();
-    for deals in [None, Some(std::sync::Arc::new(vec![]))] {
-        let shown = |id: &str, kind: &str| {
-            let mut r = first_mtg_deal("2026-12-11", "");
-            r.props.insert("contract_type".into(), kind.into());
-            r.company_deals = deals.clone();
-            !run.at(id, "2026-12-11T10:00:00+09:00", &[r])
-                .tasks
-                .is_empty()
-        };
-        for id in ["J17b", "J18", "J19e"] {
-            assert!(!shown(id, "継続契約"), "{id}");
-            assert!(shown(id, "再契約") && shown(id, ""), "{id}");
-        }
-        assert!(shown("J19c", "継続契約") && !shown("J19c", "再契約"));
     }
 }
 

@@ -2550,6 +2550,7 @@ impl FlowState {
         };
         let mut tasks = Vec::new();
         let mut redo: HashMap<String, DateTime<FixedOffset>> = HashMap::new();
+        let mut unknown_kinds: BTreeMap<String, String> = BTreeMap::new();
         let mut deal_owners: HashMap<String, String> = HashMap::new();
         let mut entered: HashMap<String, records::ContractFrom> = HashMap::new();
         let closed_at = |deal: &str| closed.get(deal).copied();
@@ -2722,6 +2723,7 @@ impl FlowState {
                 continue;
             }
             let mut out = detect(rule, &records, &ctx);
+            unknown_kinds.extend(super::detect::unknown_kinds(rule, &records, &ctx));
             // 数える分が 0 件で行が出ないときも、線より前の件数は残す (D273)
             let stale_only = records
                 .iter()
@@ -2849,6 +2851,14 @@ impl FlowState {
                 ));
             }
         }
+        // 同じ取引が何行にも当たるので、決まりごとでなく種別ごとに 1 行で知らせる
+        let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
+        for k in unknown_kinds.values() {
+            *by_kind.entry(k).or_default() += 1;
+        }
+        problems.extend(by_kind.iter().map(|(k, n)| {
+            format!("契約種別「{k}」が新しい契約か分からない取引が {n} 件あります（担当決めから初回 MTG までの行は出していません。HubSpot の契約種別を確かめてください）")
+        }));
         for rule in rules.iter().filter(|r| !covered_by_other(&rules, r)) {
             if let Some(head) = &rule.rule.old_as_count {
                 let cutoff = rule.cutoff(today, cfg.lookback_days);
@@ -3930,7 +3940,7 @@ pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
                 | Condition::In { .. }
                 // キャンセルになった契約は年に数件なので、混じっても目安の数を変えない
                 | Condition::ContractNotCancelled { .. }
-                // 数は目安なので、続きの契約が混じっても今までどおり数える (D167)
+                // 数は目安なので、続きの契約が混じっても数える
                 | Condition::Renewal { renewal: false, .. }
                 // 範囲より前に始まった行は、契約開始から何か月もたっているので必ず成り立つ (D139)
                 | Condition::DaysPassedSince { .. }

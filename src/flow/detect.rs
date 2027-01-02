@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use super::rules::{
     parse_weekday, unit_of_lead, Aggregate, Assignee, CalendarSpec, Condition, DateSource,
-    MonthWindow, ObjectKind, ResolvedRule, RuleKind, PROVISIONAL_UNIT, UNIT_LEAD,
+    MonthWindow, ObjectKind, ResolvedRule, RuleKind, CONTRACT_TYPE, PROVISIONAL_UNIT, UNIT_LEAD,
 };
 use super::{AssigneeSource, FlowObjectType, FlowTask};
 
@@ -365,16 +365,6 @@ fn in_scope(rule: &ResolvedRule, r: &FlowRecord, owners: &HashMap<String, OwnerI
     {
         return false;
     }
-    // ステージを通らずに先へ置かれた契約 (D239): 通っていれば初回 MTG は済んだとみなし、通っていなければ MTG の記録で見る。
-    // 記録を読めない間は、済んだ契約まで並ばないよう出さない
-    if (rule.rule.skipped.as_ref()).is_some_and(|s| {
-        s.stage_ids.contains(&r.stage)
-            && (s.passed.iter().any(|p| r.prop(p).is_some())
-                || r.prop(MTG_HELD).is_some()
-                || r.prop(MTG_READ).is_none())
-    }) {
-        return false;
-    }
     // 公開中の求人がある取引には出さない (D241。読めなければ印が無いので出る)。
     // 掲載前の確認がそろった取引だけは、ほかの媒体に載せる続きとして出す (D318)
     if (rule.rule.live_listing.as_ref()).is_some_and(|l| l.hide)
@@ -428,6 +418,51 @@ fn owner_in(
         .is_some_and(|o| o.teams.iter().any(|t| teams.iter().any(|x| x.trim() == t)))
 }
 
+/// 契約種別で見た、続きの契約か。空は新しい契約とみなす。どちらの一覧にも無い値なら None
+fn renewal_of(r: &FlowRecord, types: &[String], new_types: &[String]) -> Option<bool> {
+    let Some(kind) = r.prop(CONTRACT_TYPE).map(str::trim) else {
+        return Some(false);
+    };
+    if types.iter().any(|t| t == kind) {
+        return Some(true);
+    }
+    (new_types.is_empty() || new_types.iter().any(|t| t == kind)).then_some(false)
+}
+
+/// 新しい契約だけに出す決まりか
+fn for_new_contract(rule: &ResolvedRule) -> bool {
+    (rule.rule.conditions.iter()).any(|c| matches!(c, Condition::Renewal { renewal: false, .. }))
+}
+
+/// 契約種別が新しい契約か分からないために出さなかった取引 (ID → 契約種別)。
+/// 種別が空ならこの決まりの行が出る取引だけ
+pub fn unknown_kinds(
+    rule: &ResolvedRule,
+    records: &[FlowRecord],
+    ctx: &DetectCtx,
+) -> BTreeMap<String, String> {
+    if !for_new_contract(rule) {
+        return BTreeMap::new();
+    }
+    let (kinds, blank): (HashMap<String, String>, Vec<FlowRecord>) = records
+        .iter()
+        .filter(|r| {
+            (rule.rule.conditions.iter()).any(|c| {
+                matches!(c, Condition::Renewal { types, new_types, .. }
+                    if renewal_of(r, types, new_types).is_none())
+            }) && !in_scope(rule, r, ctx.owners)
+        })
+        .map(|r| {
+            let mut b = r.clone();
+            let kind = b.props.remove(CONTRACT_TYPE).unwrap_or_default();
+            ((r.id.clone(), kind.trim().to_string()), b)
+        })
+        .unzip();
+    (detect(rule, &blank, ctx).tasks.into_iter())
+        .filter_map(|t| Some((t.object_id.clone(), kinds.get(&t.object_id)?.clone())))
+        .collect()
+}
+
 /// 今いる所の条件 1 つ (時刻による条件は始まりが決まってから見るので、ここでは成り立つ)
 fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo>) -> bool {
     match c {
@@ -456,6 +491,15 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
             stage_ids,
             properties,
         } => !stage_ids.contains(&r.stage) || properties.iter().any(|p| r.prop(p).is_some()),
+        Condition::Renewal {
+            renewal,
+            types,
+            new_types,
+            stage_ids,
+        } => {
+            let here = stage_ids.is_empty() || stage_ids.contains(&r.stage);
+            !here || renewal_of(r, types, new_types) == Some(*renewal)
+        }
         Condition::AnyOf { conditions } => conditions.iter().any(|c| scope_holds(c, r, owners)),
         Condition::NoneOf { conditions } => !conditions.iter().any(|c| scope_holds(c, r, owners)),
         // 時刻による条件は始まりが決まってから見る
@@ -470,7 +514,6 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         | Condition::UnrecordedSinceGoLive { .. }
         | Condition::ContractNotCancelled { .. }
         | Condition::NoNextContract { .. }
-        | Condition::Renewal { .. }
         | Condition::DaysAfterStage { .. }
         | Condition::NoNewerCompanyDeal
         | Condition::NoBookingDeal
@@ -633,26 +676,6 @@ fn time_conditions_hold(
             Some(next) => !next,
             None => rule.rule.aggregate == Some(super::rules::Aggregate::Total),
         },
-        Condition::Renewal {
-            renewal,
-            pipeline,
-            ended_stage_ids,
-            not_stage_ids,
-            gap_days,
-            new_types,
-            renewal_types,
-        } => {
-            // 種別が入っていれば種別で決め、どちらでもなければ前の契約からの日数で決める
-            let kind = r.prop(super::rules::CONTRACT_TYPE).unwrap_or_default();
-            let is = if new_types.iter().any(|t| t == kind) {
-                false
-            } else {
-                renewal_types.iter().any(|t| t == kind)
-                    || is_renewal(r, pipeline, ended_stage_ids, not_stage_ids, *gap_days)
-                        .unwrap_or(false)
-            };
-            is == *renewal
-        }
         Condition::NoBookingDeal => r.prop(BOOKING_DEAL) == Some("no"),
         Condition::WinbackClear { .. } | Condition::NoCallClear { .. } => {
             r.prop(WINBACK) == Some("show")
@@ -707,28 +730,6 @@ fn has_next_contract(
         pipelines.contains(&d.pipeline)
             && !not_stage_ids.contains(&d.stage)
             && d.contract_start.is_some_and(|s| s > start)
-    }))
-}
-
-/// 同じ会社で続いている契約の、次の契約か ([`Condition::Renewal`])。
-/// 取引の多い会社・同じ会社の取引か契約開始日が分からない取引は None
-fn is_renewal(
-    r: &FlowRecord,
-    pipeline: &str,
-    ended: &[String],
-    not_stage_ids: &[String],
-    gap_days: u32,
-) -> Option<bool> {
-    if many_company_deals(r) {
-        return None;
-    }
-    let (deals, start) = (r.company_deals.as_ref()?, contract_start(r)?);
-    Some(deals.iter().any(|d| {
-        d.pipeline == pipeline
-            && !ended.contains(&d.stage)
-            && !not_stage_ids.contains(&d.stage)
-            && (d.contract_end)
-                .is_some_and(|e| (1..=i64::from(gap_days)).contains(&(start - e).num_days()))
     }))
 }
 
@@ -793,8 +794,6 @@ pub const WINBACK_CHECKED_AT: &str = "flow_winback_checked_at";
 pub const WINBACK_NOTES: &str = "flow_winback_notes";
 /// [`super::rules::Rule::mtg_held`] の決まりで、始まりの日以降に MTG の記録がある取引に、周回が入れる最後の MTG の日 (YYYY-MM-DD)
 pub const MTG_HELD: &str = "flow_mtg_held";
-/// MTG の記録を読めた周回の印 (読めて記録が無いのと、読めないのを分ける)
-pub const MTG_READ: &str = "flow_mtg_read";
 /// 周回が入れる、最後の MTG の日 ([`DateSource::LastMtg`])
 pub const LAST_MTG: &str = "flow_last_mtg";
 /// ステージに入ったのが最後の記録よりこの日数より後なら、記録の無い MTG が後にあったとみなす (仮)
@@ -827,7 +826,6 @@ pub(crate) fn mark_mtg_held(
     cal: &BusinessCalendar,
 ) {
     for r in records.iter_mut() {
-        r.props.insert(MTG_READ.into(), "yes".into());
         match last.get(&r.id) {
             Some(day) => r.props.insert(LAST_MTG.into(), day.to_string()),
             None => r.props.remove(LAST_MTG),
@@ -1229,7 +1227,16 @@ fn due_of(
         .and_then(parse_hubspot_time)
     {
         // 期限の日が出す日より前なら、出す日を期限にする (D180)
-        return deadline(d.date_naive(), ctx).max(visible);
+        let day = match rule.rule.due.before_business_days {
+            0 => deadline(d.date_naive(), ctx),
+            n => ctx.cal.sub(d.date_naive(), n),
+        };
+        return day.max(visible);
+    }
+    if let Some((e, d)) = (rule.rule.due.empty.as_ref())
+        .and_then(|e| Some((e, parse_hubspot_time(r?.prop(&e.property)?)?)))
+    {
+        return ctx.cal.add(d.date_naive(), e.business_days).max(visible);
     }
     if rule.rule.lead_business_days.is_some() {
         let day = (rule.rule.date_source())
@@ -1590,6 +1597,9 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
     }
 }
 
+/// 契約種別が空の取引の行に添える文
+pub const ASSUMED_NEW: &str = "契約種別が空なので、新しい契約とみなしています";
+
 /// 行のやること。公開中の求人がある取引は決まりの文を置き換え (D133)、別の契約を見分けられない取引には注意を添える (D134)
 fn row_action(rule: &ResolvedRule, r: Option<&FlowRecord>) -> String {
     let live = (rule.rule.live_listing.as_ref())
@@ -1632,6 +1642,9 @@ fn row_action(rule: &ResolvedRule, r: Option<&FlowRecord>) -> String {
     // 「再契約の先」の一覧と同じ、かける前に確かめること (D150)
     if let Some(notes) = r.and_then(|r| r.prop(WINBACK_NOTES)) {
         base = format!("{base}（{notes}）");
+    }
+    if for_new_contract(rule) && r.is_some_and(|r| r.prop(CONTRACT_TYPE).is_none()) {
+        base = format!("{base}（{ASSUMED_NEW}）");
     }
     match r {
         Some(r)

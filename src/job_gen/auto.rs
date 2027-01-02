@@ -1020,10 +1020,56 @@ pub struct RunInput {
     pub deny_words: Vec<String>,
     /// 確かめられなかったこと (取引を読めず、金額は見ていない など)
     pub deny_note: Option<String>,
+    /// 引き継ぎの全文。MiniMax に渡すだけで、結果・記録・Gemini・次の工程には残さない ([`without_private`])
+    pub private: String,
 }
 
-/// 引き継ぎから初稿に渡してよい欄 (求人に使う欄だけ。調整役の決定 2027-01-02)。
-/// それ以外 (契約の金額・予算・他社・困りごと・約束・担当の評価・社内の都合) は渡さない
+/// 引き継ぎの全文を使った結果から、全文が写っているかもしれない所を落とす。`kept` は残してよい材料。
+/// できた求人の文と、確かめを通った事実の値は残す
+fn without_private(mut v: Value, kept: &str) -> Value {
+    v["strategy"] = Value::Null;
+    v["persona_rewrite"]["rejected"] = json!([]);
+    for n in v["tidy_notes"].as_array_mut().into_iter().flatten() {
+        let name = (n.as_str().unwrap_or("").split(':').next()).unwrap_or("");
+        *n = json!(format!("{name}: {HIDDEN}"));
+    }
+    for (_, n) in v["review_notes"].as_object_mut().into_iter().flatten() {
+        *n = json!(HIDDEN);
+    }
+    let kept = fact_extract::normalize_text(kept);
+    for (_, f) in v["facts"].as_object_mut().into_iter().flatten() {
+        let quote = fact_extract::normalize_text(f["evidence_quote"].as_str().unwrap_or(""));
+        if !kept.contains(&quote) {
+            f["evidence_quote"] = json!("");
+        }
+        if f["status"] != "verified" {
+            f["value"] = json!("");
+        }
+    }
+    // 再レビューの指摘は、材料の文をそのまま引くことがある
+    let hide = |list: &mut Value| {
+        for i in list.as_array_mut().into_iter().flatten() {
+            if i.as_str().is_some_and(|s| s.starts_with("再レビュー")) {
+                *i = json!(format!("再レビュー: {HIDDEN}"));
+            }
+        }
+    };
+    hide(&mut v["hrhacker"]["unsupported_numbers"]);
+    let fields = v["hrhacker"]["generated_fields"].as_object_mut();
+    for (_, g) in fields.into_iter().flatten() {
+        hide(&mut g["issues"]);
+    }
+    v
+}
+
+/// 引き継ぎの全文を渡す欄 (2027-01-03 のオーナーの答え。D316)。契約の金額や社内の事情も入るので、
+/// できた文に出ていないかは [`handover_check`] と人が見る
+pub const HANDOVER_ALL: &str = "引き継ぎの全文";
+/// 全文を使った初稿で、全文から写ったかもしれない所の代わりに残す文
+const HIDDEN: &str = "引き継ぎの全文を使ったため、理由は残していません";
+/// 全文の欄の文字数の上限
+const HANDOVER_ALL_LIMIT: usize = 5000;
+/// 引き継ぎから初稿に渡す、求人に使う欄
 pub const HANDOVER_FIELDS: [&str; 11] = [
     "職種",
     "勤務地",
@@ -1158,12 +1204,13 @@ async fn run_pipeline(
         digest_info = json!({"quoted": d.quoted, "dropped": d.dropped});
         digest_text = d.text;
     }
-    let source = [posting.trim(), digest_text.trim()]
-        .iter()
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let join = |parts: &[&str]| {
+        let parts = parts.iter().map(|s| s.trim()).filter(|s| !s.is_empty());
+        parts.collect::<Vec<_>>().join("\n\n")
+    };
+    // 結果に残す材料と、MiniMax に渡す材料 (引き継ぎの全文を足したもの)
+    let kept = join(&[&posting, &digest_text]);
+    let source = join(&[&posting, &input.private, &digest_text]);
     if source.is_empty() {
         return Err("顧客の求人票か初回MTGの記録が必要です".into());
     }
@@ -1413,8 +1460,16 @@ async fn run_pipeline(
         .map(|(k, g)| (k.clone(), Value::String(g.value.clone())))
         .collect::<serde_json::Map<String, Value>>()));
     slots.retain(|s| !s.text.trim().is_empty());
-    let rewrite =
-        super::finish::rewrite_for_persona(mm, &source, &brief, &mut slots, &ng, &no_extra).await;
+    let rewrite = super::finish::rewrite_for_persona(
+        mm,
+        &source,
+        &brief,
+        &mut slots,
+        &ng,
+        &no_extra,
+        !from_handover,
+    )
+    .await;
     lap("ペルソナ向けに書き直す", &mut timings);
     let polish = if from_handover {
         json!({"used": false, "reason": "handover"})
@@ -1446,7 +1501,7 @@ async fn run_pipeline(
                 .join("\n");
         }
     }
-    let hr = super::handlers::hrhacker_ok_response(&source, &facts, &generated, 1);
+    let hr = super::handlers::hrhacker_ok_response(&kept, &facts, &generated, 1);
     let mut check = if from_handover {
         handover_check(&hr, &input.deny_words)
     } else {
@@ -1455,11 +1510,11 @@ async fn run_pipeline(
     if from_handover {
         check.extend(input.deny_note.clone());
     }
-    Ok(json!({
+    let out = json!({
         "from_handover": from_handover,
         "handover_check": check,
         "stage": input.stage,
-        "source_text": source,
+        "source_text": kept,
         "facts": facts,
         "facts_text": facts_text,
         "digest": digest_info,
@@ -1472,7 +1527,12 @@ async fn run_pipeline(
         "hrhacker": hr,
         "elapsed_sec": t0.elapsed().as_secs(),
         "timings": timings.iter().map(|(k, v)| json!({"step": k, "sec": v})).collect::<Vec<_>>(),
-    }))
+    });
+    Ok(if input.private.is_empty() {
+        out
+    } else {
+        without_private(out, &kept)
+    })
 }
 
 // ───────── 保存 (監査 Turso の表 jobgen_auto_runs) と HTTP ─────────
@@ -1583,7 +1643,7 @@ pub struct StartBody {
     /// 案件管理の案件から始めたときの取引 ID。空なら案件なし (従来どおり)。
     #[serde(default)]
     deal_id: String,
-    /// 引き継ぎから渡す欄 (求人に使う欄だけ。人が確かめて消す・直したもの)
+    /// 引き継ぎから渡す欄 (人が確かめて消す・直したもの)
     #[serde(default)]
     handover_fields: Vec<HandoverField>,
     /// 引き継ぎを読んだ「やること」の行の番号
@@ -1597,23 +1657,35 @@ pub struct HandoverField {
     value: String,
 }
 
-/// 引き継ぎから渡す欄を確かめて、材料の文にする。許す欄・文字数・行の番号が合わなければ理由を返す
+/// 引き継ぎから渡す欄を確かめて、(結果に残してよい材料, 引き継ぎの全文) の文にする。許す欄・文字数・行の番号が合わなければ理由を返す
 fn handover_block(
     fields: &[HandoverField],
     from_task: &str,
     deal_id: &str,
-) -> Result<String, &'static str> {
+) -> Result<(String, String), &'static str> {
     let mut parts = from_task.splitn(3, ':');
     let (_rule, id) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     if deal_id.is_empty() || id != deal_id || from_task.len() > 200 {
         return Err("引き継ぎは、その案件の「やること」の行からだけ使えます");
     }
     let mut seen = std::collections::BTreeSet::new();
-    let mut lines = vec!["【引き継ぎから渡す欄（求人に使う欄だけ）】".to_string()];
+    let mut lines = vec!["【引き継ぎから渡す欄】".to_string()];
+    let mut all = String::new();
     for f in fields {
         let label = f.label.trim();
+        if label == HANDOVER_ALL && seen.insert(label.to_string()) {
+            // 社内の文なので、性別・年齢の言葉が入っていても断らない (できた文の方で確かめる)
+            let value = f.value.trim();
+            if value.chars().count() > HANDOVER_ALL_LIMIT {
+                return Err("引き継ぎの全文が長すぎます");
+            }
+            if !value.is_empty() {
+                all = format!("【{HANDOVER_ALL}（社内の文。仕事の中身を知るために読む。契約の金額・プラン・予算・他社の名前・困りごと・約束と、性別・年齢は求人に書かない）】\n{value}");
+            }
+            continue;
+        }
         if !HANDOVER_FIELDS.contains(&label) || !seen.insert(label.to_string()) {
-            return Err("引き継ぎから渡せるのは、求人に使う欄だけです");
+            return Err("引き継ぎから渡せない欄が入っています");
         }
         let value = f.value.split_whitespace().collect::<Vec<_>>().join(" ");
         if value.chars().count() > HANDOVER_FIELD_LIMIT {
@@ -1627,9 +1699,12 @@ fn handover_block(
         }
     }
     if lines.len() == 1 {
-        return Err("引き継ぎから渡す欄がありません");
+        lines.clear();
+        if all.is_empty() {
+            return Err("引き継ぎから渡す欄がありません");
+        }
     }
-    Ok(lines.join("\n"))
+    Ok((lines.join("\n"), all))
 }
 
 /// 引き継ぎから作った今日 (日本時間) の初稿の数
@@ -1752,6 +1827,7 @@ async fn start_run(
         vec![]
     };
     let mut posting_text = body.posting_text.clone();
+    let mut private = String::new();
     // 引き継ぎからの実行は、1 日の数えと書き込みを続けて行う (上限を超えないように)
     static HANDOVER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _handover_guard = if from_handover {
@@ -1761,15 +1837,14 @@ async fn start_run(
                 "引き継ぎから作れるのは初稿だけです",
             );
         }
-        let block = match handover_block(&body.handover_fields, &body.from_task, &deal_id) {
+        let (block, all) = match handover_block(&body.handover_fields, &body.from_task, &deal_id) {
             Ok(b) => b,
             Err(why) => return err(StatusCode::BAD_REQUEST, why),
         };
-        posting_text = if posting_text.trim().is_empty() {
-            block
-        } else {
-            format!("{}\n\n{block}", posting_text.trim())
-        };
+        posting_text = format!("{}\n\n{block}", posting_text.trim())
+            .trim()
+            .to_string();
+        private = all;
         let guard = HANDOVER_LOCK.lock().await;
         match handover_runs_today(&audit).await {
             Ok(n) if n >= HANDOVER_DAILY_LIMIT => {
@@ -1787,7 +1862,7 @@ async fn start_run(
     };
     match body.stage.as_str() {
         "first" => {
-            if posting_text.trim().is_empty() {
+            if posting_text.trim().is_empty() && private.is_empty() {
                 return err(StatusCode::BAD_REQUEST, "顧客の求人票を貼ってください");
             }
         }
@@ -1880,6 +1955,7 @@ async fn start_run(
         from_handover,
         deny_words: vec![],
         deny_note: None,
+        private,
     };
     let rid = id.clone();
     tokio::spawn(async move {

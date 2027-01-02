@@ -180,7 +180,7 @@ pub async fn finish(
         }
     }
     // ④ ペルソナ向けの書き直し
-    let rewrite = rewrite_for_persona(mm, source, brief, slots, ng, extra).await;
+    let rewrite = rewrite_for_persona(mm, source, brief, slots, ng, extra, true).await;
     // ⑤ Gemini の仕上げ
     let polish = polish(source, slots, ng, extra).await;
     // メリットは 1 行に 1 つ、行の頭に「・」をそろえる (「- 」や頭の無い行が混じることがある)。
@@ -229,6 +229,7 @@ fn align_month_form(text: &str, source: &str) -> String {
 /// ④ ペルソナ向けの書き直し (12-16 ユーザー決定: 元の求人を少し変えただけでは AI を通した意味が無い)。
 /// 検査を通った訴求の列を主な対象に向けて書き直させ、検査と再レビューを通った列だけ差し替える。
 /// コードの検査で外れた列は、理由を添えて 1 回だけやり直す。
+/// `gemini` が偽なら、日本語以外の混じりを Gemini で直さない (資料を Gemini に渡さない)。
 pub async fn rewrite_for_persona(
     mm: &MiniMax,
     source: &str,
@@ -236,6 +237,7 @@ pub async fn rewrite_for_persona(
     slots: &mut [Slot],
     ng: &NgRules,
     extra: ExtraCheck<'_>,
+    gemini: bool,
 ) -> Value {
     if brief.trim().is_empty() {
         return json!({"used": false, "reason": "no_persona"});
@@ -323,7 +325,7 @@ pub async fn rewrite_for_persona(
             let why = check(&s.key, s.kind(), &t, s.max_len, source, ng, extra);
             if why.is_empty() {
                 passed.push((i, t));
-            } else if why.iter().all(|w| w.contains("日本語以外")) {
+            } else if gemini && why.iter().all(|w| w.contains("日本語以外")) {
                 // 日本語以外の混じりだけなら、Gemini でその部分だけ直して検査し直す (MiniMax は英単語などが混じりやすい)。
                 let mut tmp = vec![Slot {
                     text: t.clone(),

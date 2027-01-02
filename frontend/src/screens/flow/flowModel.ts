@@ -113,10 +113,11 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J18: "handover", // 担当が決まった → FS から CS へ引き継ぐ
   J19: "first", // 契約開始日 → 初回 MTG
   J19b: "first", // 初回 MTG の予定日 → 初回 MTG
-  J19d: "first", // 初回 MTG の予定日の 2 営業日前 → 準備
-  J19e: "first", // 契約開始日に予定日が空 → 初回 MTG の日を決める
+  J19d: "first", // 担当が決まった → 準備
+  J19e: "first", // 契約開始日に予定日が空 → 営業の担当が日を決める
+  J19g: "first", // 同じ取引を責任者にも
   J19f: "first", // 契約開始から 3 営業日目を過ぎた → マネージャーが確かめる
-  J19c: "first", // 続きの契約 → 条件と次の MTG を確かめる
+  J19h: "first", // 同じ取引を担当にも
   J20b: "listing", // 初回 MTG → 掲載前の確認
   J20: "listing", // 初回 MTG → 議事・宿題 → 求人の初稿 → 掲載
   J20c: "operation", // MTG で約束したこと（初回・定期のどちらの MTG も）

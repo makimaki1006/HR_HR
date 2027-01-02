@@ -123,9 +123,6 @@ fn d_cadence() -> u32 {
 fn d_lookback() -> u32 {
     DEFAULT_LOOKBACK_DAYS
 }
-fn d_gap_days() -> u32 {
-    30
-}
 fn d_true() -> bool {
     true
 }
@@ -326,27 +323,17 @@ pub enum Condition {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_stage_ids: Vec<String>,
     },
-    /// 同じ会社で続いている契約の、次の契約か (`renewal: true` なら続きの契約だけ、`false` なら続きでない契約だけ。D167)。
-    /// 続きとみなすのは、同じ会社の `pipeline` の取引のうち、`ended_stage_ids` (解約済) でないもののどれかが、
-    /// この契約の始まりの前の `gap_days` 日以内に満了しているとき (D178・D228)。満了が空・この契約の始まりの日より前に
-    /// 満了していないものは続きとみなさない。`not_stage_ids` (オプション) は数えない。
-    /// 読み取り側が調べて渡す。調べられなければ続きでないとみなす (新しいお客様の行を落とさない)
+    /// 続きの契約か。契約種別 ([`CONTRACT_TYPE`]) が `types` のどれかなら続き、`new_types` のどれかか空なら新しい契約
+    /// (`renewal: true` なら続きの契約だけ、`false` なら新しい契約だけに出す)。
+    /// どちらにも無い値はどちらにも出さず、周回が注意に出す (`new_types` を書かなければ新しい契約とみなす)。
+    /// `stage_ids` を書くと、そのステージの取引でだけ見る (ほかのステージではいつも成り立つ)
     Renewal {
         renewal: bool,
-        pipeline: String,
-        ended_stage_ids: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        not_stage_ids: Vec<String>,
-        /// 前の契約の満了から何日以内に始まれば続きとみなすか (仮。1 = 満了の翌日だけ)
-        #[serde(default = "d_gap_days")]
-        gap_days: u32,
-        /// 契約種別 ([`CONTRACT_TYPE`]) がこのどれかなら、日数によらず新しい契約とする
-        /// (同じ会社の別の拠点など。D251)。種別が空なら日数だけで見る
+        types: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         new_types: Vec<String>,
-        /// 契約種別がこのどれかなら、前の契約が見つからなくても続きの契約とする (D254)
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        renewal_types: Vec<String>,
+        stage_ids: Vec<String>,
     },
     /// 2 つの日付の項目 (始まり `property` と終わり `other`) の間が `days` 日より長い
     /// (どちらかが空・読めなければ成り立つ)。例: 120 日以下の短い契約には満了 90 日前の材料集めを出さない (D139)
@@ -465,16 +452,7 @@ impl Condition {
             Condition::ContractNotCancelled { .. } | Condition::NoNextContract { .. } => {
                 out.push(CONTRACT_START)
             }
-            Condition::Renewal {
-                new_types,
-                renewal_types,
-                ..
-            } => {
-                out.push(CONTRACT_START);
-                if !(new_types.is_empty() && renewal_types.is_empty()) {
-                    out.push(CONTRACT_TYPE);
-                }
-            }
+            Condition::Renewal { .. } => out.push(CONTRACT_TYPE),
             Condition::AnyOf { conditions } | Condition::NoneOf { conditions } => {
                 for c in conditions {
                     out.extend(c.properties());
@@ -489,9 +467,7 @@ impl Condition {
     pub fn needs_company_deals(&self) -> bool {
         matches!(
             self,
-            Condition::ContractNotCancelled { .. }
-                | Condition::NoNextContract { .. }
-                | Condition::Renewal { .. }
+            Condition::ContractNotCancelled { .. } | Condition::NoNextContract { .. }
         )
     }
 
@@ -560,6 +536,19 @@ pub struct Offset {
     pub business: bool,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// `property` が空の記録の期限 ([`Due::empty`])
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmptyDue {
+    pub property: String,
+    /// その日の n 営業日後
+    pub business_days: u32,
+}
+
 /// 期限。出た日から `business_days` 営業日後 (0 = 当日)。`month_end` ならその月の最後の営業日
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -571,6 +560,13 @@ pub struct Due {
     /// 期限にする日付の項目 (契約開始日など)。空の記録は `business_days` で数える
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub property: Option<String>,
+    /// `property` の日の n 営業日前を期限にする (例: 初回 MTG の準備は、予定日の前の営業日)
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub before_business_days: u32,
+    /// `property` が空の記録は、別の日付から数える (例: 初回 MTG の日が未定なら、契約開始日の 3 営業日後)。
+    /// その日付も空なら `business_days` で数える
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty: Option<EmptyDue>,
     /// 月の決まった日にまとめてする仕事 (計上など。D221)。出す日と期限を、その月の日で決める
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub month_window: Option<MonthWindow>,
@@ -918,10 +914,6 @@ pub struct Rule {
     /// 例: 商談の前日の確認 (J07) が出る日は、BPO のアポの受け取り (J06b) を別の行にしない
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fold_into: Option<FoldSpec>,
-    /// 決まったステージを通らずに先のステージへ置かれた契約も見る (D239)。`mtg_held` と一緒に書く。
-    /// その契約は、契約の始まりより後の MTG の記録が無いときだけ出す
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skipped: Option<SkippedSpec>,
     /// 別の担当に出したこの行を、取引の担当に出ている別の決まりの行に、件数と名前で添える (D222)。
     /// 例: 業務管理部に出した「申込書の返事を確かめる」を、商談の担当の「止まっている商談」に添える
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1175,16 +1167,6 @@ pub struct AfterCheckSpec {
     pub action: String,
     /// 期限は、確認した日の n 営業日後 (元の期限の方が遅ければ、そのまま)
     pub business_days: u32,
-}
-
-/// 決まったステージを通らずに、先のステージへ直に置かれた契約の見方 ([`Rule::skipped`]。D239)
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SkippedSpec {
-    /// 直に置かれる先のステージの ID (`stages` にも書く)
-    pub stage_ids: Vec<String>,
-    /// 「そのステージに入った日時」の項目。どれかに値があれば、通ったものとして出さない
-    pub passed: Vec<String>,
 }
 
 /// 短い契約の取引での行の形 ([`Rule::short_contract`])
@@ -1670,12 +1652,16 @@ impl Rule {
                         ))
                     }
                     Condition::Renewal {
-                        pipeline,
-                        ended_stage_ids,
-                        ..
-                    } if pipeline.is_empty() || ended_stage_ids.is_empty() => e.push(p(
-                        "renewal の条件にパイプラインと、終わった契約のステージの ID がありません"
-                            .into(),
+                        types, new_types, ..
+                    } if types.is_empty()
+                        || types.iter().chain(new_types).any(|t| t.trim().is_empty()) =>
+                    {
+                        e.push(p("renewal の条件に契約種別がありません".into()))
+                    }
+                    Condition::Renewal {
+                        types, new_types, ..
+                    } if types.iter().any(|t| new_types.contains(t)) => e.push(p(
+                        "renewal の条件で、同じ契約種別が続きと新しい契約の両方にあります".into(),
                     )),
                     Condition::NoNextContract { pipelines, .. } if pipelines.is_empty() => {
                         e.push(p("no_next_contract の条件にパイプラインがありません".into()))
@@ -1705,6 +1691,7 @@ impl Rule {
             props.push(x);
         }
         props.extend(self.due.property.as_deref());
+        props.extend(self.due.empty.as_ref().map(|e| e.property.as_str()));
         props.extend(self.done_per_date.as_deref());
         if let Some(x) = &self.redo_after_done {
             let days = |n: u32| (1..=60).contains(&n);
@@ -1830,7 +1817,6 @@ impl Rule {
                 "record: の記録を使う決まりは、取引で、ステージを書いてください".into(),
             ));
         }
-        props.extend((self.skipped.iter()).flat_map(|s| s.passed.iter().map(String::as_str)));
         for x in props {
             if !valid_property(x) {
                 e.push(p(format!(
@@ -1946,18 +1932,6 @@ impl Rule {
                 "mtg_held の redo_business_days は、action と一緒に 1〜60 で書いてください".into(),
             ));
         }
-        if let Some(s) = &self.skipped {
-            let ok = !s.stage_ids.is_empty()
-                && !s.passed.is_empty()
-                && self.mtg_held.is_some()
-                && self.object == ObjectKind::Deal;
-            if !ok {
-                e.push(p(
-                    "skipped は取引の決まりに、stage_ids と passed を mtg_held と一緒に書いてください"
-                        .into(),
-                ));
-            }
-        }
         if let Some(sc) = &self.short_contract {
             if sc.action.trim().is_empty()
                 || sc.property.trim().is_empty()
@@ -2051,6 +2025,13 @@ impl Rule {
         if self.show_properties.iter().any(|x| !valid_property(x)) {
             e.push(p(
                 "show_properties は HubSpot の項目名で書いてください".into()
+            ));
+        }
+        if (self.due.before_business_days > 0 || self.due.empty.is_some())
+            && self.due.property.is_none()
+        {
+            e.push(p(
+                "due.before_business_days・due.empty は property と一緒に書いてください".into(),
             ));
         }
         if self.due.business_days > 60 {
@@ -2436,6 +2417,7 @@ impl ResolvedRule {
             out.insert(CURRENT_STAGE_ENTERED.into());
         }
         out.extend(self.rule.due.property.clone());
+        out.extend(self.rule.due.empty.as_ref().map(|e| e.property.clone()));
         out.extend(self.rule.keep_if_on_or_after_go_live.clone());
         out.extend(self.rule.done_per_date.clone());
         let redo = self.rule.redo_after_done.as_ref();
@@ -2454,7 +2436,6 @@ impl ResolvedRule {
             // 契約の始まりから後に登録された求人だけを確かめるため (D318)
             out.insert(CONTRACT_START.into());
         }
-        out.extend(self.rule.skipped.iter().flat_map(|s| s.passed.clone()));
         match self.rule.mtg_held.as_ref().and_then(|m| m.since.as_ref()) {
             Some(DateSource::Property { property }) => {
                 out.insert(property.clone());
