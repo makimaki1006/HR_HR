@@ -211,6 +211,11 @@ pub(crate) fn check(
             "入金か出金か分からない行が {} 行あるので、入金が無い請求は出していません",
             s.unknown
         ))
+    } else if s.unread > 0 {
+        Some(format!(
+            "日付か金額を読めない行が {} 行あるので、入金が無い請求は出していません",
+            s.unread
+        ))
     } else if s.deposits.is_empty() {
         Some("入金の行が 1 行も読めていないので、入金が無い請求は出していません".to_string())
     } else {
@@ -295,6 +300,12 @@ mod tests {
             ..s.clone()
         });
         assert!(odd.late.is_empty() && odd.late_hidden.is_some());
+        let unread = run(&Statement {
+            unread: 2,
+            ..s.clone()
+        });
+        assert!(unread.late.is_empty());
+        assert!(unread.late_hidden.unwrap().contains("2 行"));
         let none = run(&Statement {
             deposits: vec![],
             ..s
