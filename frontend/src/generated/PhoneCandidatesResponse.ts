@@ -32,6 +32,10 @@ blocked_phones: number,
  */
 unsure_phones: number, 
 /**
+ * 担当者に番号があるかを読み切れず、行に出していない会社
+ */
+unchecked_companies: number, 
+/**
  * この回にサイトを読み終えた会社 / 読む会社
  */
 sites_done: number, sites_total: number, message: string | null, rows: Array<PhoneRow>, };

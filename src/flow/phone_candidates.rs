@@ -7,7 +7,8 @@
 //! - 使わないもの: `SalesNow_` で始まる項目 (もう更新していないため)、求人媒体から取った番号の項目、検索・名簿・求人媒体のサイト
 //! - 始まり: 管理者が「リストの受け取り」の画面で押したときだけ。起動時・定期には動かない。
 //!   スイッチ `FLOW_PHONE_CANDIDATES` が `button` のときだけ押せる
-//! - 対象 (仮): 「未済」(BPO とアポ前) の取引のうち、この [`DAYS`] 日に作られ、取引にも会社にも電話番号が無いもの
+//! - 対象 (仮): 「未済」(BPO とアポ前) の取引のうち、この [`DAYS`] 日に作られ、取引にも、付いている担当者にも、会社にも電話番号が無いもの。
+//!   担当者は架電一覧と同じ見方 ([`deals_with_contact_phone`])。読み切れなかった会社は対象に残さず、数だけ出す (D319)
 //! - 1 回に読むサイトは [`MAX_SITES`] 社、1 日 [`MAX_PER_DAY`] 社まで (仮)。残りは「続きのサイトを読む」で進める
 //! - 携帯の番号・FAX は出さない
 //! - 架電禁止 (仮の決め): 架電禁止・ブロックの印がある取引は対象にせず、印のある取引に付いた番号は候補から外す。
@@ -44,7 +45,9 @@ use super::list_intake::{
 use super::rules::NoCallStage;
 use super::worker::FlowState;
 use crate::audit::AuditDb;
-use crate::crm::call_queue::{deal_mark, notices_of_companies, stopped, MARK_PROPS};
+use crate::crm::call_queue::{
+    deal_mark, deals_with_contact_phone, notices_of_companies, stopped, MARK_PROPS,
+};
 use crate::crm::talk_review::store::blocking;
 use crate::hubspot::deep_link::{hubspot_portal_id, record_url};
 use crate::hubspot::{HubSpotClient, HubSpotError, HubSpotRecord, RecordType};
@@ -188,6 +191,8 @@ pub struct PhoneCandidatesResponse {
     pub blocked_phones: u32,
     /// 同じ番号の取引が多すぎて、架電禁止の印が無いかを確かめきれず、外した番号
     pub unsure_phones: u32,
+    /// 担当者に番号があるかを読み切れず、行に出していない会社
+    pub unchecked_companies: u32,
     /// この回にサイトを読み終えた会社 / 読む会社
     pub sites_done: u32,
     pub sites_total: u32,
@@ -424,12 +429,21 @@ async fn deals_without_phone(hs: &HubSpotClient, since_ms: i64) -> Result<Vec<De
     Ok(out)
 }
 
-/// 番号の無い会社 (新しい取引の順) と、その会社の取引のうち架電禁止の印があって外した数
+/// 対象の会社と、外した数
+struct Targets {
+    /// 番号の無い会社 (新しい取引の順)
+    list: Vec<Target>,
+    /// 会社に番号の無い取引のうち、架電禁止の印があって外した数
+    stopped: u32,
+    /// 担当者に番号があるかを読み切れず、対象に入れていない会社の数
+    unchecked: u32,
+}
+
 async fn targets(
     hs: &HubSpotClient,
     deals: &[Deal],
     blocked: &[String],
-) -> Result<(Vec<Target>, u32), HubSpotError> {
+) -> Result<Targets, HubSpotError> {
     let ids: Vec<String> = deals.iter().map(|d| d.id.clone()).collect();
     let refs = hs.batch_associations("deals", "companies", &ids).await?;
     let company_of = |d: &Deal| refs.get(&d.id).and_then(|r| primary_company(r).ok()?);
@@ -450,16 +464,26 @@ async fn targets(
     let mut companies = by_id(hs, "companies", &ids, &props).await?;
     // 番号のある会社は、架電一覧から掛けられる
     companies.retain(|_, c| !has_phone(c));
+    let (off, open): (Vec<_>, Vec<_>) = (deals.iter())
+        .filter_map(|d| {
+            let id = company_of(d)?;
+            companies.get(&id).map(|c| (d, id, c))
+        })
+        .partition(|(d, _, _)| d.stopped);
+    // 担当者に番号があれば、架電一覧から掛けられる
+    let ids: Vec<String> = open.iter().map(|(d, _, _)| d.id.clone()).collect();
+    let contact = deals_with_contact_phone(hs, &ids).await;
     let mut out = Vec::new();
-    let mut stopped = 0;
     let mut seen = HashSet::new();
-    for d in deals {
-        let Some((id, c)) = company_of(d).and_then(|id| companies.get(&id).map(|c| (id, c))) else {
-            continue;
-        };
-        if d.stopped {
-            stopped += 1;
-            continue;
+    let mut unread = HashSet::new();
+    for (d, id, c) in open {
+        match contact.get(&d.id) {
+            Some(true) => continue,
+            Some(false) => {}
+            None => {
+                unread.insert(id);
+                continue;
+            }
         }
         if !seen.insert(id.clone()) {
             continue;
@@ -475,7 +499,11 @@ async fn targets(
             company_id: id,
         });
     }
-    Ok((out, stopped))
+    Ok(Targets {
+        list: out,
+        stopped: off.len() as u32,
+        unchecked: unread.difference(&seen).count() as u32,
+    })
 }
 
 /// 会社の番号の欄のどれかに値がある
@@ -1004,6 +1032,7 @@ struct Slot {
     deals: u32,
     stopped_deals: u32,
     dropped: Dropped,
+    unchecked: u32,
     sites_done: u32,
     sites_total: u32,
     message: Option<String>,
@@ -1025,6 +1054,7 @@ impl Slot {
                 blocked: 0,
                 unsure: 0,
             },
+            unchecked: 0,
             sites_done: 0,
             sites_total: 0,
             message: None,
@@ -1044,6 +1074,7 @@ impl Slot {
             stopped_deals: self.stopped_deals,
             blocked_phones: self.dropped.blocked,
             unsure_phones: self.dropped.unsure,
+            unchecked_companies: self.unchecked,
             sites_done: self.sites_done,
             sites_total: self.sites_total,
             message: self.message.clone(),
@@ -1317,7 +1348,11 @@ async fn search_hubspot(
 ) -> Result<(), HubSpotError> {
     let since = chrono::Utc::now() - chrono::Duration::days(DAYS);
     let deals = deals_without_phone(hs, since.timestamp_millis()).await?;
-    let (list, stopped) = targets(hs, &deals, blocked).await?;
+    let Targets {
+        list,
+        stopped,
+        unchecked,
+    } = targets(hs, &deals, blocked).await?;
     let mut known = known_phones(hs, &list, no_call).await?;
     let items: Vec<(String, Vec<String>)> = list
         .iter()
@@ -1341,6 +1376,7 @@ async fn search_hubspot(
         s.deals = deals.len() as u32;
         s.stopped_deals = stopped;
         s.dropped = dropped;
+        s.unchecked = unchecked;
         s.rows = rows;
         s.waiting = waiting;
     });
