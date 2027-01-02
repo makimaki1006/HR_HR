@@ -590,6 +590,8 @@ fn 記録の値が日付でなければwarningsに出す() {
         Some("2026-12-22（cs@example.com・2026-12-20T10:00:00+09:00）")
     );
     assert!(out[1].warnings.is_empty());
+    // 予定日が入った後の行 (J19d) では、候補日の文をいつ使うかを先頭に出す
+    assert!(out[0].warnings[0].contains("（2026-12-22）がもう入っています"));
 
     input.record = Some(record("12月22日"));
     let out = assemble(&task(), &input, &defaults());

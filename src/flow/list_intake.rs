@@ -736,7 +736,7 @@ const VARIANT_CHARS: &[(char, char)] = &[
 ];
 
 /// 空白や区切り (社名の比較では無視する)。長音「ー」は社名の一部なので区切りにしない。
-fn is_separator(c: char) -> bool {
+pub(super) fn is_separator(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
@@ -916,7 +916,7 @@ fn places() -> &'static HashSet<String> {
     })
 }
 
-fn fold_variants(raw: &str) -> String {
+pub(super) fn fold_variants(raw: &str) -> String {
     raw.chars()
         .map(|c| {
             VARIANT_CHARS
@@ -1016,7 +1016,7 @@ fn squash(folded: &str) -> String {
 ///
 /// 取引名は「(種類)＿会社名＿拠点名」の形が多いので、最後の「＿」の後ろを拠点の名前とみなす。
 /// 会社名とつながっていて切り分けられないときは、会社名ごと返す。
-fn site_name(raw: &str) -> Option<String> {
+pub(super) fn site_name(raw: &str) -> Option<String> {
     let folded = fold_variants(&raw.nfkc().collect::<String>().to_lowercase());
     let parts: Vec<&str> = folded
         .split('_')
@@ -1071,7 +1071,7 @@ pub fn normalize_company_name(raw: &str) -> String {
 /// 電話番号の欄の、最初の番号の数字。国番号の `81` は国内の形 (`0` 始まり) に直す。
 ///
 /// 1 つの欄に番号が 2 つある・内線が付いているときに、数字を全部つなぐと違う番号になるため。
-fn first_number(raw: &str) -> String {
+pub(super) fn first_number(raw: &str) -> String {
     let folded: String = raw.nfkc().collect::<String>().to_lowercase();
     let main = ["内線", "ext"]
         .iter()
@@ -2083,7 +2083,7 @@ pub const NO_PHONE_CSV_HEADERS: [&str; 8] = [
     "確かめること",
 ];
 
-/// 番号なしの会社の一覧 (D101)。番号を調べるのは人。HR_HR は新しいサイトを読みに行かない。
+/// 番号なしの会社の一覧 (D101)。この一覧の番号を調べるのは人 (HubSpot にある会社の番号の候補は [`super::phone_candidates`])。
 pub fn to_no_phone_csv(rows: &[ClassifiedRow]) -> String {
     csv_text(
         &NO_PHONE_CSV_HEADERS,
@@ -2387,6 +2387,9 @@ fn respond(
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     ListIntakeResponse::export_all(cfg).expect("ListIntakeResponse");
     ListIntakeErrorResponse::export_all(cfg).expect("ListIntakeErrorResponse");
+    super::phone_candidates::PhoneCandidatesResponse::export_all(cfg)
+        .expect("PhoneCandidatesResponse");
+    super::phone_candidates::PhoneCheckResponse::export_all(cfg).expect("PhoneCheckResponse");
     hubspot::ListIntakeCheckResponse::export_all(cfg).expect("ListIntakeCheckResponse");
 }
 

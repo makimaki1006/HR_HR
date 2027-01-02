@@ -442,7 +442,7 @@ impl Drafter for ListingForecast {
     }
     fn junctions(&self) -> &'static [&'static str] {
         // 初回 MTG の準備 (D214) と、初稿を作る行
-        &["J19d", "J19e", "J19", "J20"]
+        &["J19d", "J19e", "J19", "J19b", "J20"]
     }
     fn settings(&self) -> Vec<&'static SettingSpec> {
         vec![
@@ -743,7 +743,7 @@ mod tests {
         assert!(check_percentiles(&json!([60, 80])).is_err());
         assert!(check_percentiles(&json!([25])).is_err());
         assert!(check_percentiles(&json!("25")).is_err());
-        assert_eq!(DRAFTER.junctions(), &["J19d", "J19e", "J19", "J20"]);
+        assert_eq!(DRAFTER.junctions(), &["J19d", "J19e", "J19", "J19b", "J20"]);
         assert_eq!(DRAFTER.id(), "listing_forecast");
     }
 }

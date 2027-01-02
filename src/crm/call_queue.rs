@@ -100,6 +100,7 @@ pub use list_segments::ListSegmentsResponse;
 #[path = "company_notice.rs"]
 mod company_notice;
 pub(super) use company_notice::get_company_notices;
+pub(crate) use company_notice::{deal_mark, notices_of_companies, MARK_PROPS};
 pub use company_notice::{CompanyNotice, CompanyNoticeDeal, CompanyNoticesResponse, NoticeCache};
 #[path = "winback_queue.rs"]
 mod winback_queue;
@@ -149,7 +150,7 @@ pub(super) fn prohibited_of(deal: &HubSpotRecord) -> Option<String> {
 }
 
 /// 架電禁止理由・ブロック理由・架電禁止先の印のどれかがある (架電一覧に出さない)
-pub(super) fn stopped(deal: &HubSpotRecord) -> bool {
+pub(crate) fn stopped(deal: &HubSpotRecord) -> bool {
     prohibited_of(deal).is_some() || nz(deal, "bpo_4").is_some()
 }
 const CONTACT_PROPS: &[&str] = &["firstname", "lastname", "phone", "mobilephone", "jobtitle"];

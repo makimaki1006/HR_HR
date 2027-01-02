@@ -15,11 +15,13 @@ use crate::flow::hand;
 use crate::flow::order::billing::{
     effective_due_on, overdue_notices, yen_text, BillingSettings, OverdueAction, OverdueNotice,
 };
-use crate::flow::order::payments::{match_deposits, MatchReport, MatchSettings, Verdict};
+use crate::flow::order::payments::{match_deposits_until, MatchReport, MatchSettings, Verdict};
 use crate::flow::order::{settings as order_settings, source};
 use crate::flow::receivables::{self, By, OfBooking, Receivable, Stages};
 use crate::flow::records::{self, FlowRecordValue};
 use std::collections::{BTreeSet, HashSet};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 pub static DRAFTER: Payments = Payments;
 /// 催促の文面を並べる数の上限 (仮)
@@ -28,6 +30,61 @@ const MAX_REMINDERS: usize = 20;
 const MAX_ROWS: usize = 100;
 
 pub struct Payments;
+
+/// 照らしの計算にかける時間の上限 (仮)。CSV と朝の計算は、順番もこの時間まで待つ
+pub(super) const MATCH_LIMIT: Duration = Duration::from_secs(20);
+/// 下書きを開いた人が順番を待つ時間の上限 (仮)
+pub(super) const DRAFT_WAIT: Duration = Duration::from_secs(5);
+/// 下書きで、シートを読んで照らし終わるのを待つ上限 (仮)。1 つの部品が待てる 40 秒のうちに、印の欄も作るため
+const DRAFT_CHECK: Duration = Duration::from_secs(28);
+/// 照らしの計算は重いことがあるので、CSV とシートを合わせて同時に 1 つまで
+static MATCH_GATE: Semaphore = Semaphore::const_new(1);
+
+/// 照らしの計算を、画面の要求を受ける所の外で 1 つずつ行う。
+/// `f` は渡した時刻を過ぎたら計算をやめて None を返す。待っている人がいなくなっても、上限で必ず止まる
+/// `wait` は順番を待つ上限
+pub(super) async fn match_alone<T: Send + 'static>(
+    wait: Duration,
+    f: impl FnOnce(Instant) -> Option<T> + Send + 'static,
+) -> Result<T, &'static str> {
+    alone(&MATCH_GATE, wait, MATCH_LIMIT, f).await
+}
+
+async fn alone<T: Send + 'static>(
+    gate: &'static Semaphore,
+    wait: Duration,
+    limit: Duration,
+    f: impl FnOnce(Instant) -> Option<T> + Send + 'static,
+) -> Result<T, &'static str> {
+    let Ok(Ok(turn)) = tokio::time::timeout(wait, gate.acquire()).await else {
+        return Err("いまほかの照合中です。少し待ってから、もう一度試してください");
+    };
+    let done = tokio::task::spawn_blocking(move || {
+        // 計算が終わるまで次を始めない (要求が先に切れても同じ)
+        let _turn = turn;
+        f(Instant::now() + limit)
+    });
+    match done.await {
+        Ok(Some(v)) => Ok(v),
+        Ok(None) => {
+            tracing::warn!("flow: 入金の照らしが時間の上限で止まりました");
+            Err("入金と請求の組み合わせが多く、時間内に照らし終わらなかったので止めました。明細の期間を短くして試してください")
+        }
+        Err(_) => Err("入金を照らせませんでした"),
+    }
+}
+
+/// 待ちきれなければ理由にする (照らせなくても、印の欄は出すため)
+async fn in_time<T>(
+    limit: Duration,
+    f: impl std::future::Future<Output = Result<T, DraftError>>,
+) -> Result<T, DraftError> {
+    tokio::time::timeout(limit, f).await.unwrap_or_else(|_| {
+        Err(DraftError(
+            "経理のシートとの照らしに時間がかかっているため、照らさずに出しています。少し待ってから、もう一度試してください".into(),
+        ))
+    })
+}
 
 /// 照らした結果
 pub(super) struct Matched {
@@ -55,8 +112,9 @@ fn work(
     cal: &BusinessCalendar,
     settings: &BillingSettings,
     matching: &MatchSettings,
-) -> Matched {
-    let rep = match_deposits(&data.deposits, &data.receivables, matching);
+    until: Instant,
+) -> Option<Matched> {
+    let rep = match_deposits_until(&data.deposits, &data.receivables, matching, until)?;
     let mut state = rep.deposit_state(None);
     // 部品は、渡さなければ「見つかった入金の一番新しい日」で代わりにする。それは仕訳の済んだ分だけのことが
     // あるので使わず、銀行の明細の最後の日だけを使う (明細が無ければ「分からない」= 催促しない)
@@ -89,12 +147,12 @@ fn work(
         }
     }
 
-    Matched {
+    Some(Matched {
         read_until: state.read_until,
         data,
         rep,
         notices,
-    }
+    })
 }
 
 /// 経理が入金を「確かめた」とした請求には、シートの照らしにかかわらず催促の案を出さない。
@@ -596,10 +654,11 @@ async fn marks_draft(
 }
 
 /// シートを読んで照らし、催促の案を出す請求は HubSpot の今のステージで確かめる (D68・D93)。
-/// 返すのは (照らした結果, HubSpot で回収前でなくなっていて外した数)。期日を過ぎた入金の行 (J16e) も使う
+/// 返すのは (照らした結果, HubSpot で回収前でなくなっていて外した数)。`wait` は計算の順番を待つ上限。期日を過ぎた入金の行 (J16e) も使う
 pub(super) async fn checked(
     ctx: &DraftCtx,
     sheet: &dyn SheetSource,
+    wait: Duration,
 ) -> Result<(Matched, usize), DraftError> {
     let settings = order_settings::billing(ctx);
     let data = source::read_payments(sheet, &settings)
@@ -607,10 +666,11 @@ pub(super) async fn checked(
         .map_err(DraftError)?;
     let matching: MatchSettings = order_settings::read(ctx, &order_settings::MATCH);
     let (cal, today) = (ctx.flow_rules().await.1, ctx.now.date_naive());
-    // 組み合わせの探索は重いことがあるので、ほかの処理を止めない所で行う
-    let mut m = tokio::task::spawn_blocking(move || work(data, today, &cal, &settings, &matching))
-        .await
-        .map_err(|_| DraftError("入金を照らせませんでした".into()))?;
+    let mut m = match_alone(wait, move |until| {
+        work(data, today, &cal, &settings, &matching, until)
+    })
+    .await
+    .map_err(|e| DraftError(e.into()))?;
     let ids: Vec<String> = m
         .notices
         .iter()
@@ -653,7 +713,7 @@ pub(crate) async fn overdue(
     ctx: &DraftCtx,
     sheet: &dyn SheetSource,
 ) -> Result<Overdue, DraftError> {
-    let (m, dropped) = checked(ctx, sheet).await?;
+    let (m, dropped) = checked(ctx, sheet, MATCH_LIMIT).await?;
     to_overdue(m, dropped)
 }
 
@@ -712,19 +772,26 @@ impl Drafter for Payments {
         ctx: &'a DraftCtx,
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
-            let read = match sheet() {
-                Ok(sheet) => checked(ctx, &sheet).await,
-                Err(e) => Err(e),
+            // 照らしを待つ間に、印と債権管理を読んでおく
+            let read = async {
+                match sheet() {
+                    Ok(sheet) => in_time(DRAFT_CHECK, checked(ctx, &sheet, DRAFT_WAIT)).await,
+                    Err(e) => Err(e),
+                }
             };
-            let marks = read_marks(ctx).await;
-            let hub = match &marks {
-                Ok(m) => Hub::read(ctx, m).await,
-                Err(e) => Err(DraftError(e.0.clone())),
+            let hubspot = async {
+                let marks = read_marks(ctx).await;
+                let hub = match &marks {
+                    Ok(m) => Hub::read(ctx, m).await,
+                    Err(e) => Err(DraftError(e.0.clone())),
+                };
+                let more = match &hub {
+                    Ok(h) => stuck_draft(ctx, h).await,
+                    Err(_) => Ok(None),
+                };
+                (marks, hub, more)
             };
-            let more = match &hub {
-                Ok(h) => stuck_draft(ctx, h).await,
-                Err(_) => Ok(None),
-            };
+            let (read, (marks, hub, more)) = tokio::join!(read, hubspot);
             let hub = hub.ok();
             let mut out: Vec<FlowDraft> = match read {
                 Ok((mut m, dropped)) => {

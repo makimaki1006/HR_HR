@@ -147,6 +147,7 @@ async fn listings_of(ctx: &DraftCtx, deals: &[String]) -> Result<Vec<Listing>, D
                 title: prop(r, "hs_name").unwrap_or_default(),
                 status: prop(r, "kyuujin_status").unwrap_or_default(),
                 entered_at: prop(r, "hs_v2_date_entered_current_stage").unwrap_or_default(),
+                ..Default::default()
             },
             seen: prop(r, LAST_SEEN).and_then(|v| parse_day(&v)),
             media: match ["id_hrhakkaa", "id_airwork", "id_reclogi"].map(|k| prop(r, k).is_some()) {

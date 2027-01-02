@@ -76,10 +76,9 @@ impl Drafter for Handover {
         "引き継ぎの 4 行"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        // J17b・J19・J19b: コンサル担当の行でもそのまま読めるようにする (D169)。
-        // J19d・J19e: 初回 MTG の準備の行。初稿の画面で、この文を材料に入れるため (A24、仮の決め)。
+        // J17b・J19〜J19e: コンサル担当の行でもそのまま読めるようにする (D169)。
         // 商談メモの中身なので、見せるのは今までどおり担当と管理者だけ (`audience` は既定のまま)
-        &["J17b", "J18", "J19", "J19b", "J19d", "J19e"]
+        &["J17b", "J18", "J19e", "J19d", "J19", "J19b"]
     }
     fn settings(&self) -> Vec<&'static SettingSpec> {
         vec![&TEMPLATE]
@@ -468,7 +467,7 @@ mod tests {
     async fn cs_の行でも同じ四行を担当だけに出す() {
         assert_eq!(
             DRAFTER.junctions(),
-            ["J17b", "J18", "J19", "J19b", "J19d", "J19e"]
+            ["J17b", "J18", "J19e", "J19d", "J19", "J19b"]
         );
         let (fs, _) = build_with(routes(&note_html(&[]), deal_props(&[]))).await;
         let (hs, _) = spawn(routes(&note_html(&[]), deal_props(&[]))).await;

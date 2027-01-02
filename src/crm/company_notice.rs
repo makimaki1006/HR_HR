@@ -440,6 +440,57 @@ fn notice_of(
     out
 }
 
+/// 番号の候補 (`flow::phone_candidates`) に出す注意。架電一覧の行と同じ決まり・同じ言葉で返す (`items` の順)。
+/// `items` は (取引, その取引に付く会社)。控えは使わず、読み直す
+pub(crate) async fn notices_of_companies(
+    client: &HubSpotClient,
+    items: &[(String, Vec<String>)],
+    no_call: &[NoCallStage],
+) -> Vec<CompanyNotice> {
+    let mut ids: Vec<String> = items.iter().flat_map(|(_, c)| c.iter().cloned()).collect();
+    ids.sort();
+    ids.dedup();
+    let mut marks: HashMap<String, Arc<CompanyMarks>> = HashMap::new();
+    for chunk in ids.chunks(MAX_LIMIT as usize) {
+        let read = read_marks(client, chunk, no_call).await;
+        marks.extend(read.into_iter().map(|(c, m)| (c, Arc::new(m))));
+    }
+    let portal = hubspot_portal_id();
+    items
+        .iter()
+        .map(|(d, c)| notice_of(d, Some(c), &marks, true, &portal))
+        .collect()
+}
+
+/// 番号が付いている取引 1 件の印 (`flow::phone_candidates`)
+pub(crate) struct DealMark {
+    /// 架電禁止・ブロック (この番号は候補にしない)
+    pub blocked: bool,
+    /// 「かけるな」ではない印と、契約中など。候補に添える文
+    pub notes: Vec<String>,
+}
+
+/// 印を読むのに要る取引の項目
+pub(crate) const MARK_PROPS: &[&str] = OTHER_PROPS;
+
+pub(crate) fn deal_mark(d: &HubSpotRecord, no_call: &[NoCallStage]) -> DealMark {
+    let m = marks_of(d, no_call);
+    let mut notes = Vec::new();
+    for x in m.iter().flat_map(|m| &m.soft) {
+        notes.push(format!("「{x}」の取引にある番号です。かける前に確かめる"));
+    }
+    if is_suspect(d) {
+        notes.push("担当者ブロックの疑いの取引にある番号です。かける前に確かめてください".into());
+    }
+    if is_contracted(d) {
+        notes.push("契約中の取引にある番号です".into());
+    }
+    DealMark {
+        blocked: m.is_some_and(|m| !m.hard.is_empty()),
+        notes,
+    }
+}
+
 const NO_COMPANY: &str = "会社では確かめられていません（取引に会社が付いていません）";
 const UNREAD: &str = "会社では確かめられていません（読み取れませんでした）";
 const CUT: &str = "同じ会社の取引が多く、確かめきれていません";

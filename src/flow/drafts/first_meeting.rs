@@ -1,4 +1,4 @@
-//! 6-2 初回 MTG の会議と案内 (J17b・J19、D100)。
+//! 6-2 初回 MTG の会議と案内 (J17b・J19e・J19d・J19・J19b、D100)。
 //!
 //! 1. CS が、顧客の返信を見て決まった日時を入れる (HR_HR の記録 `first_mtg_at`)
 //! 2. その日時で、Zoom の会議を作る案と、顧客への案内の文を出す
@@ -97,7 +97,7 @@ impl Drafter for FirstMeeting {
         "初回 MTG の日時・会議・案内"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        &["J17b", "J19", "J19b"]
+        &["J17b", "J19e", "J19d", "J19", "J19b"]
     }
     fn settings(&self) -> Vec<&'static SettingSpec> {
         vec![&SUBJECT, &BODY]

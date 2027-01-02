@@ -607,26 +607,17 @@ async fn list(
     }))
 }
 
-/// 元の求人を読んで案を作り、保存する。すでに案があるのに `replaces` が合わなければ断る（手直しを消さない）。
-async fn create(
-    State(state): State<Arc<AppState>>,
-    Extension(access): Extension<Access>,
-    session: Session,
-    Path((id, medium)): Path<(String, String)>,
-    headers: HeaderMap,
-    Json(body): Json<CreateBody>,
-) -> Result<Response, ReadError> {
-    let actor = tester_user(&state, &access, &session).await?.to_lowercase();
-    valid_id(&id)?;
-    known_medium(&medium)?;
-    csrf(&headers)?;
-    if state.audit.is_none() {
-        return Err(unavailable());
-    }
-    let service = access.service.as_ref().ok_or(ReadError(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "hubspot_not_configured",
-    ))?;
+/// 元の求人を読んで案を作り、保存する (画面の「作る」と、掲載前の確認の後の用意で同じものを使う)。
+/// すでに案があるのに `replaces` が合わなければ断る（手直しを消さない）。
+async fn make(
+    state: &AppState,
+    service: &JobReadService,
+    id: String,
+    medium: String,
+    actor: String,
+    updated_by: Option<&str>,
+    replaces: Option<String>,
+) -> Result<Saved, ReadError> {
     let mut source = service.transfer_source(&id).await?;
     // 会社をたどれなくても案は作る。候補が減り、アカウントは人が入れる。
     let scope = service.transfer_scope(&id).await;
@@ -642,7 +633,9 @@ async fn create(
     // 会社が決まらないときは、この求人の前の案（作り直すとき）だけを使う。
     let own = [id.clone()];
     let ids = scope.as_ref().map_or(&own[..], |s| &s.listing_ids[..]);
-    let mut saved = priors(&state, &medium, ids).await?;
+    let mut saved = priors(state, &medium, ids).await?;
+    // 自動で用意しただけの案の値は、人が決めた値ではないので引き継がない (人が確認した案は引き継ぐ)
+    saved.retain(|s| s.updated_by != AUTO_BY || s.confirmation.is_some());
     if core::needs_account(&medium) {
         saved.retain(|s| usable(s, &account));
     }
@@ -679,6 +672,7 @@ async fn create(
     let values = core::initial_values(&medium, &source).ok_or_else(unavailable)?;
     let encode = |v: Value| v.to_string();
     let now = now();
+    let updated_by = updated_by.map_or_else(|| actor.clone(), str::to_string);
     let mut params = vec![
         id,
         medium,
@@ -687,25 +681,116 @@ async fn create(
         actor,
         now,
         encode(json!(account)),
+        updated_by,
     ];
-    let on_conflict = match body.replaces {
+    let on_conflict = match replaces {
         None => "DO NOTHING",
         Some(base) => {
             params.push(base);
-            "DO UPDATE SET source=excluded.source,field_values=excluded.field_values,account=excluded.account,confirmation=NULL,created_by=excluded.created_by,created_at=excluded.created_at,updated_by=excluded.updated_by,updated_at=excluded.updated_at WHERE job_copy_transfer_drafts.updated_at=?8"
+            "DO UPDATE SET source=excluded.source,field_values=excluded.field_values,account=excluded.account,confirmation=NULL,created_by=excluded.created_by,created_at=excluded.created_at,updated_by=excluded.updated_by,updated_at=excluded.updated_at WHERE job_copy_transfer_drafts.updated_at=?9"
         }
     };
     let saved = run(
-        &state,
+        state,
         format!(
             "INSERT INTO job_copy_transfer_drafts(source_listing_id,medium,source,field_values,created_by,created_at,updated_by,updated_at,account) \
-             VALUES(?1,?2,?3,?4,?5,?6,?5,?6,?7) ON CONFLICT(source_listing_id,medium) {on_conflict} RETURNING {COLUMNS}"
+             VALUES(?1,?2,?3,?4,?5,?6,?8,?6,?7) ON CONFLICT(source_listing_id,medium) {on_conflict} RETURNING {COLUMNS}"
         ),
         params,
     )
     .await?
     .pop()
     .ok_or_else(conflict)?;
+    Ok(saved)
+}
+
+/// 自動で用意した案の「最後に保存した人」。人が保存・確認するまで、確認の数に入れない・前の案として引き継がない
+pub(crate) const AUTO_BY: &str = "自動で用意（掲載前の確認の後）";
+/// 掲載前の確認で見た原稿 (保存してある求人の案) が、まだ HubSpot の本文に入っていない
+pub(crate) const DRAFT_NOT_IN_BODY: &str = "draft_not_in_body";
+
+/// 掲載前の確認が OK になった求人の転載案を、まだ無い媒体の分だけ用意する (A30)。
+/// 作るのは画面の「作る」と同じ案 (確認はまだ)。すでにある媒体は触らない。媒体には入れない・公開しない。
+/// 確認した原稿 (保存してある求人の案) がまだ本文に入っていなければ、古い本文から作らないよう、どれも作らない。
+/// 返すのは (媒体, 作った・すでにあった・作れなかった)。
+pub(crate) async fn prepare_all(
+    state: &AppState,
+    service: &JobReadService,
+    id: &str,
+    actor: &str,
+) -> Vec<(&'static str, Result<bool, &'static str>)> {
+    let mut out = Vec::new();
+    if valid_id(id).is_err() || state.audit.is_none() {
+        return out;
+    }
+    let checked = service
+        .batch(
+            "0-420",
+            &[id.to_owned()],
+            &["hrh_kyuujinhyou_honbun", crate::job_gen::drafts::FACTS],
+        )
+        .await
+        .and_then(|r| {
+            r.into_iter()
+                .next()
+                .ok_or_else(|| err(StatusCode::NOT_FOUND, "not_found"))
+        });
+    let stop = match &checked {
+        Ok(r) => crate::flow::drafts::prepublish_check::saved_draft_not_in_body(
+            r.value(crate::job_gen::drafts::FACTS).unwrap_or(""),
+            r.value("hrh_kyuujinhyou_honbun").unwrap_or(""),
+        )
+        .then_some(DRAFT_NOT_IN_BODY),
+        Err(ReadError(_, code)) => Some(*code),
+    };
+    if let Some(code) = stop {
+        return core::media().iter().map(|(m, _)| (*m, Err(code))).collect();
+    }
+    for (medium, _) in core::media() {
+        let got = make(
+            state,
+            service,
+            id.to_string(),
+            medium.to_string(),
+            actor.to_lowercase(),
+            Some(AUTO_BY),
+            None,
+        )
+        .await;
+        out.push((
+            medium,
+            match got {
+                Ok(_) => Ok(true),
+                // 前からある案 (人が作った・直した案) はそのまま
+                Err(ReadError(StatusCode::CONFLICT, _)) => Ok(false),
+                Err(ReadError(_, code)) => Err(code),
+            },
+        ));
+    }
+    out
+}
+
+/// 元の求人を読んで案を作り、保存する (画面の「作る」)。
+async fn create(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    session: Session,
+    Path((id, medium)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<CreateBody>,
+) -> Result<Response, ReadError> {
+    let actor = tester_user(&state, &access, &session).await?.to_lowercase();
+    valid_id(&id)?;
+    known_medium(&medium)?;
+    csrf(&headers)?;
+    if state.audit.is_none() {
+        return Err(unavailable());
+    }
+    let service = access.service.as_ref().ok_or(ReadError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "hubspot_not_configured",
+    ))?;
+    let saved = make(&state, service, id, medium, actor, None, body.replaces).await?;
     Ok(json_no_store(draft(saved)?))
 }
 

@@ -183,6 +183,7 @@ mod tests {
                 title: format!("架空の求人{id}"),
                 status: status.into(),
                 entered_at: at.into(),
+                ..Default::default()
             },
             seen: None,
             media: "hrh",

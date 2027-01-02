@@ -10,7 +10,7 @@
 //! ## 画面
 //! 共通の見せ方（`DraftPanel`）で足りるので、専用の画面は作らない。
 
-use chrono::{Days, NaiveDate};
+use chrono::{Datelike, Days, NaiveDate};
 use serde_json::{json, Value};
 
 use super::contract_numbers::{self, mask_quote, DealFacts};
@@ -175,6 +175,8 @@ impl Drafter for RegularReport {
                     property: REPORT_PROP.into(),
                     from: facts.saved_report.clone(),
                     to,
+                    from_text: saved_text(facts.saved_report.as_deref()),
+                    to_text: Some(new_text(facts.saved_report.as_deref(), &periods)),
                     ..Default::default()
                 }),
                 None => warnings.push(
@@ -646,6 +648,78 @@ fn saved_value(
     Ok(text)
 }
 
+/// 期間の表示（例「2026/12/02〜2027/01/02」。年が同じなら終わりの年を省く）。
+fn period_text(from: NaiveDate, to: NaiveDate) -> String {
+    let end = if from.year() == to.year() {
+        to.format("%m/%d")
+    } else {
+        to.format("%Y/%m/%d")
+    };
+    format!("{}〜{end}", from.format("%Y/%m/%d"))
+}
+
+/// 書く値（JSON）の代わりに画面に出す文。
+fn new_text(current: Option<&str>, periods: &Periods) -> String {
+    let mut text = format!(
+        "今回の期間 {}、前回の期間 {}",
+        period_text(periods.from, periods.to),
+        period_text(periods.previous_from, periods.previous_to)
+    );
+    if let Some(mtg) = periods.mtg {
+        text.push_str(&format!("、前回の MTG {}", mtg.format("%Y/%m/%d")));
+    }
+    text.push_str("。文章と数字は空のまま");
+    let humans = read_saved(current).iter().filter(|i| !is_auto(i)).count();
+    if humans > 0 {
+        text.push_str(&format!("。人が保存した {humans} 件は残ります"));
+    }
+    text
+}
+
+/// 今の値（JSON）の代わりに画面に出す文（保存した日と件数）。項目が空なら `None`。
+fn saved_text(raw: Option<&str>) -> Option<String> {
+    let raw = raw.filter(|r| !r.trim().is_empty())?;
+    let Some(all) = serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v["items"].as_array().map(Vec::len))
+    else {
+        return Some("中身を読めない値が入っています（書くと消えます）".into());
+    };
+    let readable = read_saved(Some(raw));
+    let days = |auto: bool| -> Vec<String> {
+        readable
+            .iter()
+            .filter(|i| is_auto(i) == auto)
+            .map(|i| {
+                chrono::DateTime::parse_from_rfc3339(i["savedAt"].as_str().unwrap_or_default())
+                    .map(|t| {
+                        t.with_timezone(&crate::flow::detect::jst())
+                            .format("%Y/%m/%d")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|_| "日付が読めない".into())
+            })
+            .collect()
+    };
+    let mut parts = Vec::new();
+    for (name, days) in [("人が保存", days(false)), ("自動の下書き", days(true))] {
+        if !days.is_empty() {
+            parts.push(format!("{name} {} 件（{}）", days.len(), days.join("、")));
+        }
+    }
+    // 読めない分・枠を超えた分は、書く値に入らない
+    if all > readable.len() {
+        parts.push(format!(
+            "ほかに読めないか古い {} 件（書くと消えます）",
+            all - readable.len()
+        ));
+    }
+    if parts.is_empty() {
+        return Some("保存した下書きは 0 件".into());
+    }
+    Some(parts.join("、"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,6 +766,51 @@ mod tests {
             json!(["changes", "applicants", "reasons", "around"])
         );
         assert_eq!(parsed["items"][0]["savedBy"], AUTO_BY);
+    }
+
+    #[test]
+    fn 書く値は期間を読める文で出す() {
+        let mut p = periods("2026-12-02", "2027-01-02");
+        p.previous_from = day("2026-11-04");
+        p.previous_to = day("2026-12-01");
+        assert_eq!(
+            new_text(None, &p),
+            "今回の期間 2026/12/02〜2027/01/02、前回の期間 2026/11/04〜12/01、前回の MTG 2026/12/02。文章と数字は空のまま"
+        );
+        let current = json!({"items": [
+            saved("2026-11-01T00:00:00+09:00", Some("担当")),
+            saved("2026-12-01T00:00:00+09:00", Some(AUTO_BY)),
+        ]})
+        .to_string();
+        assert!(new_text(Some(&current), &p).ends_with("。人が保存した 1 件は残ります"));
+    }
+
+    #[test]
+    fn 今の値は保存した日と件数で出す() {
+        assert_eq!(saved_text(None), None);
+        assert_eq!(saved_text(Some(" ")), None);
+        assert_eq!(
+            saved_text(Some("{\"items\": []}")).as_deref(),
+            Some("保存した下書きは 0 件")
+        );
+        for broken in ["{", "{\"items\": 1}"] {
+            assert_eq!(
+                saved_text(Some(broken)).as_deref(),
+                Some("中身を読めない値が入っています（書くと消えます）")
+            );
+        }
+        // 画面は UTC で保存する。日付は日本時間で出す
+        let current = json!({"items": [
+            saved("2026-11-30T16:00:00.000Z", Some("担当")),
+            saved("2026-10-05T01:00:00.000Z", None),
+            saved("2026-12-02T09:00:00+09:00", Some(AUTO_BY)),
+            {"savedAt": "2026-09-01T00:00:00Z"},
+        ]})
+        .to_string();
+        assert_eq!(
+            saved_text(Some(&current)).as_deref(),
+            Some("人が保存 2 件（2026/12/01、2026/10/05）、自動の下書き 1 件（2026/12/02）、ほかに読めないか古い 1 件（書くと消えます）")
+        );
     }
 
     #[test]

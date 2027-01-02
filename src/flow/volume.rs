@@ -15,7 +15,7 @@ use ts_rs::TS;
 use super::detect::{BusinessCalendar, OwnerInfo, INSTEAD_LABEL, TOTAL_KEY};
 use super::members::{parse_key, FlowMember};
 use super::rules::{people_of_role, Aggregate, ResolvedRule};
-use super::worker::is_carried;
+use super::worker::{is_carried, FoldedRow};
 use super::{AssigneeSource, FlowTask};
 use crate::audit::AuditDb;
 use crate::db::turso_http::ToSqlTurso;
@@ -541,18 +541,20 @@ fn part(t: &FlowTask, go_live: Option<NaiveDate>) -> FlowMemberPart {
 
 /// 「前から残っているもの」の行を、同じ取引・同じ担当に出ている別の決まりの行にまとめる。
 /// 次の MTG の予定が分かっている取引 (`waiting`) は、準備の行が出るまで隠す。
-/// `done` は、まとめる先の行を「済み」にした取引 (戻さない)。まとめる先の無い取引の行は残す
+/// `done` は、まとめる先の行を「済み」にした取引 (戻さない)。まとめる先の無い取引の行は残す。
+/// `folded` には、まとめた先の行に下書きも並べるため、消えた行を足す
 pub(crate) fn fold_carried(
     rule: &ResolvedRule,
     tasks: &mut Vec<FlowTask>,
     go_live: Option<NaiveDate>,
     waiting: &HashSet<String>,
     done: &HashSet<String>,
+    folded: &mut HashMap<String, Vec<FoldedRow>>,
 ) -> usize {
     let Some(spec) = &rule.rule.fold_carried_into else {
         return 0;
     };
-    let mut into: HashMap<String, String> = HashMap::new();
+    let mut into: HashMap<String, FoldedRow> = HashMap::new();
     let mut gone: HashSet<String> = HashSet::new();
     let mut hidden = 0;
     for t in (tasks.iter()).filter(|t| t.junction == rule.rule.id && is_carried(t, go_live)) {
@@ -565,7 +567,13 @@ pub(crate) fn fold_carried(
             })
         });
         if let Some(p) = partner {
-            into.insert(p.key.clone(), t.key.clone());
+            into.insert(
+                p.key.clone(),
+                FoldedRow {
+                    rule: t.junction.clone(),
+                    started_at: t.started_at.clone(),
+                },
+            );
         } else if !waiting.contains(&t.object_id) && !done.contains(&t.object_id) {
             continue;
         } else if !done.contains(&t.object_id) {
@@ -574,8 +582,11 @@ pub(crate) fn fold_carried(
         gone.insert(t.key.clone());
     }
     tasks.retain(|t| !gone.contains(&t.key));
-    for t in tasks.iter_mut().filter(|t| into.contains_key(&t.key)) {
-        t.title = format!("{}（{}）", t.title, spec.note);
+    for t in tasks.iter_mut() {
+        if let Some(from) = into.remove(&t.key) {
+            t.title = format!("{}（{}）", t.title, spec.note);
+            folded.entry(t.key.clone()).or_default().push(from);
+        }
     }
     hidden
 }
