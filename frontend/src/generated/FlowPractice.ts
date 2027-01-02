@@ -23,6 +23,10 @@ stop_by: string, stop_at: string,
  */
 problems: Array<string>, deals: Array<FlowPracticeDeal>, 
 /**
+ * 借りた録画の文か言葉の一覧が残っている取引の番号 (一覧から外した取引も入る)
+ */
+borrowed: Array<string>, 
+/**
  * 新しい順
  */
 log: Array<FlowPracticeLog>, };

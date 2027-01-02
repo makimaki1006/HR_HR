@@ -252,6 +252,94 @@ pub fn name_hints(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// 欄に「なし」「本社」などと入っているだけで、元の顧客を表さない言葉。集めても「使わない」から始める
+pub fn is_common(word: &str) -> bool {
+    const COMMON: &[&str] = &[
+        "なし",
+        "無し",
+        "無",
+        "不明",
+        "未定",
+        "未確認",
+        "未記入",
+        "該当なし",
+        "同上",
+        "同じ",
+        "本社",
+        "本店",
+        "支店",
+        "支社",
+        "営業所",
+        "事業所",
+        "事務所",
+        "工場",
+        "倉庫",
+        "店舗",
+        "全拠点",
+        "全店舗",
+        "本人",
+        "代表",
+        "代表取締役",
+        "代表取締役社長",
+        "取締役",
+        "社長",
+        "部長",
+        "課長",
+        "工場長",
+        "所長",
+        "店長",
+        "総務",
+        "総務部",
+        "人事",
+        "人事部",
+    ];
+    COMMON.iter().any(|c| same(c, word))
+}
+
+/// 1 つの欄にいくつか書いてある電話番号を分ける。番号らしい形が無ければ、欄をそのまま返す
+pub fn phones(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in value.split(['/', '／', '、', ',', '，', ';', '\n']) {
+        let one: Vec<&str> = part.split_whitespace().collect();
+        // 空白で区切っただけの 1 つの番号 (03 1234 5678) は分けない
+        let pieces = if one.iter().any(|p| NUMBERS.is_match(p)) {
+            one
+        } else {
+            vec![part]
+        };
+        for p in pieces {
+            let found: Vec<String> = NUMBERS.find_iter(p).map(|m| m.as_str().into()).collect();
+            if found.is_empty() {
+                out.push(p.trim().to_string());
+            } else {
+                out.extend(found);
+            }
+        }
+    }
+    out.retain(|p| !p.is_empty() && p != "+81");
+    out
+}
+
+/// 名前のうち、短すぎて機械では探せない部分 (「森」など。「森さん」は探せるが「森と申します」は探せない)
+pub fn short_parts(full: &str) -> Vec<String> {
+    let full: String = full.nfkc().collect();
+    (full.split(|c: char| !c.is_alphanumeric() && c != '々'))
+        .map(no_title)
+        .filter(|p| !p.is_empty() && !usable(p))
+        .map(str::to_string)
+        .collect()
+}
+
+/// 名前の後ろの「様」などを除く
+fn no_title(part: &str) -> &str {
+    for t in ["さん", "さま", "様", "氏", "殿"] {
+        if let Some(p) = part.strip_suffix(t).filter(|p| !p.is_empty()) {
+            return p;
+        }
+    }
+    part
+}
+
 /// 人の名前から、探す形を作る (姓名・姓・名)。1 字の姓は「さん」などの付いた形だけにする
 pub fn name_forms(full: &str) -> Vec<String> {
     const GENERIC: &[&str] = &[
@@ -270,6 +358,7 @@ pub fn name_forms(full: &str) -> Vec<String> {
     let full: String = full.nfkc().collect();
     let parts: Vec<&str> = full
         .split(|c: char| c.is_whitespace() || "・()/_@,、【】[]".contains(c))
+        .map(no_title)
         .filter(|p| !p.is_empty() && !GENERIC.contains(&p.to_lowercase().as_str()))
         .collect();
     let mut out: Vec<String> = Vec::new();

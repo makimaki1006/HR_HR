@@ -65,6 +65,7 @@ function Register({ data, busy, save }: { data: FlowPracticeRecordings; busy: bo
 function Words({ data, busy, save }: { data: FlowPracticeRecordings; busy: boolean; save: Save }) {
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
+  const [open, setOpen] = useState(false);
   const row = (w: FlowPracticeWord) => (
     <tr key={w.from} style={w.off ? { opacity: 0.6 } : undefined}>
       <td>{w.off ? <s>{w.from}</s> : w.from}</td><td>{w.to}</td><td>{w.source}</td>
@@ -84,16 +85,25 @@ function Words({ data, busy, save }: { data: FlowPracticeRecordings; busy: boole
         <label>置き換え先 <input value={to} placeholder="（伏せた言葉）" onChange={(e) => { setTo(e.target.value); }} /></label>
         <button type="submit" className="w8-button" disabled={busy || from.trim() === ''}>足す</button>
       </form>
-      <details>
-        <summary>言葉の一覧</summary>
-        <p className="w8-subtle">「使わない」にすると、読んだ文は消えて読み直しになります。</p>
+      {data.short.length > 0 && (
+        <p className="w8-alert">△ 短すぎるなどで、機械では探せない言葉が {data.short.length} 個あります。人が見てください（下の一覧の先頭に出ます）。「森さん」のように前後を付けて足すと、探せるようになります。</p>
+      )}
+      <p>
+        <button type="button" className="w8-button" aria-expanded={open} onClick={() => { setOpen(!open); }}>{open ? '言葉の一覧を伏せる' : '言葉の一覧を見る'}</button>{' '}
+        <span className="w8-subtle">元の顧客の名前・電話・メールがそのまま出ます。人に画面を見せているときは開かないでください。</span>
+      </p>
+      {open && <div>
+        {data.short.length > 0 && (
+          <><p><strong>機械では探せない言葉</strong></p><ul>{data.short.map((w) => <li key={w}>{w}</li>)}</ul></>
+        )}
+        <p className="w8-subtle">「使わない」にすると、読んだ文は消えて読み直しになります。足す・戻すと、作ったメモと議事は消えます。</p>
         <div className="w8-table-wrap">
           <table className="w8-table w8-table-dense">
             <thead><tr><th>元の言葉</th><th>置き換え先</th><th>出どころ</th><th /></tr></thead>
             <tbody>{data.words.map(row)}</tbody>
           </table>
         </div>
-      </details>
+      </div>}
     </div>
   );
 }
@@ -156,7 +166,26 @@ function PartRow({ deal, p, busy, save, fail, note }: { deal: string; p: FlowPra
   );
 }
 
-export function PracticeRecordings({ deals, fixture, onWritten }: { deals: FlowPracticeDeal[]; fixture: FlowPracticeRecordings | undefined; onWritten: () => void }) {
+/** 借りたものが残っている取引。スイッチが切でも、一覧から外した後でも消せる */
+function Left({ deals, borrowed, busy, wipe }: { deals: FlowPracticeDeal[]; borrowed: string[]; busy: boolean; wipe: (deal: string, all: boolean) => void }) {
+  const nameOf = (id: string) => { const name = deals.find((d) => d.id === id)?.name ?? ''; return name === '' ? `番号 ${id}` : name; };
+  if (borrowed.length === 0) return null;
+  return (
+    <div data-testid="borrowed">
+      <h3 className="w8-h3">いま残しているもの</h3>
+      <p>練習の場が終わったら「全部消す」を押してください。置き換えた文・メモ・議事と、元の顧客の言葉の一覧が消えます。取引を練習の一覧から外しても消えます。</p>
+      {borrowed.map((id) => (
+        <p key={id}>
+          {nameOf(id)}{' '}
+          <button type="button" className="w8-button" disabled={busy} onClick={() => { wipe(id, true); }}>全部消す（言葉の一覧も）</button>{' '}
+          <button type="button" className="w8-button" disabled={busy} onClick={() => { wipe(id, false); }}>文・メモ・議事だけ消す</button>
+        </p>
+      ))}
+    </div>
+  );
+}
+
+export function PracticeRecordings({ deals, borrowed, fixture, onWritten }: { deals: FlowPracticeDeal[]; borrowed: string[]; fixture: FlowPracticeRecordings | undefined; onWritten: () => void }) {
   const [deal, setDeal] = useState('');
   const [data, setData] = useState<FlowPracticeRecordings | null>(null);
   const [busy, setBusy] = useState(false);
@@ -181,7 +210,22 @@ export function PracticeRecordings({ deals, fixture, onWritten }: { deals: FlowP
   const save: Save = (path, body) => {
     if (stop()) return;
     setBusy(true); setError(''); setDone('');
-    void apiPost<FlowPracticeRecordings>(`${PATH}${path}`, { deal_id: deal, ...body }, WAIT).then(take);
+    void apiPost<FlowPracticeRecordings>(`${PATH}${path}`, { deal_id: deal, ...body }, WAIT).then((r) => {
+      take(r);
+      // 登録したら「いま残しているもの」に出す
+      if (r.ok && path === '') onWritten();
+    });
+  };
+  const wipe = (id: string, all: boolean) => {
+    if (stop()) return;
+    setBusy(true); setError(''); setDone('');
+    void apiPost<{ deal_id: string }>(`${PATH}/${all ? 'forget' : 'clear'}`, { deal_id: id }, WAIT).then((r) => {
+      setBusy(false);
+      if (!r.ok) { setError(messageOf(r.error)); return; }
+      if (id === deal) { setDeal(''); setData(null); }
+      setDone(all ? '文・メモ・議事と、言葉の一覧を消しました' : '文・メモ・議事を消しました。言葉の一覧は残っています');
+      onWritten();
+    });
   };
   const note = () => {
     if (stop()) return;
@@ -203,22 +247,24 @@ export function PracticeRecordings({ deals, fixture, onWritten }: { deals: FlowP
     return () => { window.clearInterval(t); };
   }, [making, deal]);
 
+  // 一覧から外した取引の中身は出したままにしない
+  const chosen = deals.some((d) => d.id === deal && d.blocked === '') ? deal : '';
   const used = data?.parts.filter((p) => p.uuid !== '') ?? [];
   return (
     <div className="w8-card" style={{ marginBottom: 16 }}>
       <h2 className="w8-h2">過去の録画を借りる</h2>
       <p className="w8-subtle">過去の商談・MTG の文字起こしを、名前などを置き換えて練習に使います。人が読んで OK を押した文だけを使います。</p>
       <label>練習の取引{' '}
-        <select value={deal} disabled={busy} onChange={(e) => { choose(e.target.value); }}>
+        <select value={chosen} disabled={busy} onChange={(e) => { choose(e.target.value); }}>
           <option value="">選ぶ</option>
           {deals.filter((d) => d.blocked === '').map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
         </select>
       </label>{' '}
-      {deal !== '' && <button type="button" className="w8-button" disabled={busy} onClick={() => { load(deal); }}>画面を更新</button>}
+      {chosen !== '' && <button type="button" className="w8-button" disabled={busy} onClick={() => { load(deal); }}>画面を更新</button>}
       {busy && <p role="status">処理しています…</p>}
       {error !== '' && <p className="w8-alert w8-alert-red" role="alert">{error}</p>}
       {done !== '' && <p className="w8-flash" role="status">{done}</p>}
-      {data !== null && (
+      {data !== null && chosen !== '' && (
         <>
           <Register key={data.source_deal} data={data} busy={busy} save={save} />
           {data.source_deal !== '' && (
@@ -226,20 +272,17 @@ export function PracticeRecordings({ deals, fixture, onWritten }: { deals: FlowP
               <Words data={data} busy={busy} save={save} />
               <h3 className="w8-h3">3. 読んで OK を押し、メモと議事を作る</h3>
               {used.map((p) => <PartRow key={p.part} deal={deal} p={p} busy={busy} save={save} fail={setError} note={note} />)}
-              <p>
-                <button type="button" className="w8-button" disabled={busy} onClick={() => { save('/clear', {}); }}>置き換えた文・メモ・議事を消す</button>{' '}
-                <span className="w8-subtle">練習が終わったら押してください。言葉の一覧は残り、送る前の止めは効き続けます。</span>
-              </p>
             </>
           )}
         </>
       )}
+      <Left deals={deals} borrowed={borrowed} busy={busy} wipe={wipe} />
     </div>
   );
 }
 
 export const RECORDINGS_FIXTURE: FlowPracticeRecordings = {
-  deal_id: '7001', source_deal: '8001', notes: ['初回 MTGの録画の参加者を読めませんでした。名前を人が足してください'],
+  deal_id: '7001', source_deal: '8001', short: ['森（取引の決裁者名）'], notes: ['初回 MTGの録画の参加者を読めませんでした。名前を人が足してください'],
   words: [
     { from: '株式会社ひかり精工', to: '架空運輸', source: '会社', off: false },
     { from: '星野', to: 'お客様A', source: '担当者', off: false },

@@ -1,4 +1,5 @@
-//! 録画を借りる画面の API。**オーナーだけ** (`routes` と同じ確かめ)。スイッチが切なら、どの口も何も読まない・変えない。
+//! 録画を借りる画面の API。**オーナーだけ** (`routes` と同じ確かめ)。スイッチが切なら、消す 2 つのほかは、
+//! 何も読まない・変えない。
 //!
 //! - `GET /api/flow/practice/recordings?deal_id=`: 借りている録画・言葉の一覧・段ごとの進み
 //! - `POST /api/flow/practice/recordings`: 元の取引と録画の番号を登録し、言葉を集める
@@ -9,6 +10,9 @@
 //! - `POST .../make`: OK の付いた文から、商談メモか議事を裏で作る
 //! - `POST .../note`: 作った商談メモを、門を通して練習の取引に付ける
 //! - `POST .../clear`: 置き換えた文と作ったものを消す (言葉の一覧は残す)
+//! - `POST .../forget`: 言葉の一覧も含めて全部消す
+//!
+//! 消す 2 つは、スイッチが切でも、練習の一覧に無い取引でも使える (消し残しを作らないため)
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -46,6 +50,10 @@ pub(super) fn router() -> Router<Arc<AppState>> {
         .route("/api/flow/practice/recordings/make", routing::post(make))
         .route("/api/flow/practice/recordings/note", routing::post(note))
         .route("/api/flow/practice/recordings/clear", routing::post(clear))
+        .route(
+            "/api/flow/practice/recordings/forget",
+            routing::post(forget),
+        )
 }
 
 /// 練習の取引 1 件が借りている録画
@@ -55,6 +63,8 @@ pub struct FlowPracticeRecordings {
     /// 元の取引の番号。まだ登録していなければ空
     pub source_deal: String,
     pub words: Vec<Word>,
+    /// 機械では探せない言葉 (短すぎるなど) と出どころ。人が見る
+    pub short: Vec<String>,
     /// 集めるときに読めなかったもの
     pub notes: Vec<String>,
     /// 段の順。登録していない段も入る
@@ -168,6 +178,7 @@ async fn view_of(audit: &AuditDb, deal: &str) -> Result<FlowPracticeRecordings, 
     }
     if let Some(b) = b {
         (v.source_deal, v.words, v.notes) = (b.source_deal, b.words, b.notes);
+        v.short = b.short;
     }
     Ok(v)
 }
@@ -292,7 +303,13 @@ async fn register(
         return refuse("HubSpot か Zoom の鍵がありません");
     };
     let r = match recording::collect(&hs, &zoom, &env, source, company, recs).await {
-        Ok(v) => recording::save_borrow(&audit, &b.deal_id, v, &email).await,
+        Ok(v) => {
+            // 集めている間に一覧から外されていれば、残さない
+            if let Err(r) = listed(&ctx, &audit, &b.deal_id).await {
+                return r;
+            }
+            recording::save_borrow(&audit, &b.deal_id, v, &email).await
+        }
         Err(e) => Err(e),
     };
     after(r, &audit, &b.deal_id).await
@@ -467,17 +484,45 @@ async fn clear(
     session: Session,
     request: Request,
 ) -> Response {
+    wipe(false, state, ctx, session, request).await
+}
+
+async fn forget(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    request: Request,
+) -> Response {
+    wipe(true, state, ctx, session, request).await
+}
+
+/// 消すだけ。返すのは番号だけで、残っているものの中身は返さない
+async fn wipe(
+    all: bool,
+    state: Arc<AppState>,
+    ctx: Arc<Ctx>,
+    session: Session,
+    request: Request,
+) -> Response {
     let (_, audit, b) = match write::<DealQuery>(&session, &state, &ctx, request).await {
         Ok(v) => v,
         Err(r) => return r,
     };
-    if let Err(r) = listed(&ctx, &audit, &b.deal_id).await {
-        return r;
+    let r = if all {
+        recording::forget(&audit, &b.deal_id).await
+    } else {
+        recording::clear(&audit, &b.deal_id).await
+    };
+    match r {
+        Ok(()) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "deal_id": b.deal_id })),
+        )
+            .into_response(),
+        Err(_) => err(
+            UNAVAILABLE,
+            "save_failed",
+            "消せたか確かめられません。もう一度押してください",
+        ),
     }
-    after(
-        recording::clear(&audit, &b.deal_id).await,
-        &audit,
-        &b.deal_id,
-    )
-    .await
 }

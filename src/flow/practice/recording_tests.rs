@@ -123,7 +123,18 @@ async fn fake(State(seen): State<Shared>, req: Request<Body>) -> Response {
             {"name": "星野 大樹", "user_email": "hoshino@hikari-seiko.example.jp"},
         ]}),
         "/crm/v3/objects/deals/8001" => json!({"id": SOURCE, "properties": {
-            "dealname": "新規＿株式会社ひかり精工＿みどり町工場", "consultant": "601", "tanntousya": "星野"
+            "dealname": "新規＿株式会社ひかり精工＿みどり町工場", "consultant": "601", "tanntousya": "星野",
+            "kessaishamei": "森 一", "daihyou": "代表取締役 雪村 要", "representative_name_kana": "ユキムラ カナメ",
+            "honsya": "本条様", "name_of_person_in_charge": "星野 大樹", "hurigana_": "ホシノ ダイキ",
+            "bpo_48": "不明", "jizenanketo_tantou_namae": "千早 (AB)", "office_name": "青葉製作所",
+            "name_sub": "本社", "jizenanketo_kyoten": "若草センター", "shokaianketo_kyoten": "白波センター",
+            "risuto_adoresu": "list@one.example.jp", "ai__": "ai@two.example.jp",
+            "invoice_mail_address_1": "seikyu@three.example.jp、keiri@four.example.jp",
+            "invoice_mail_address_2": "b@five.example.jp", "invoice_mail_address_3": "c@six.example.jp",
+            "sending_address_of_cloud_sign": "sign@seven.example.jp",
+            "telephone_number": "03-9876-5432 / 045 987 6543", "tel_top": "0120-111-222 受付",
+            "mailing_address": "架空県架空市9-8", "head_office_address_kana": "カクウケンミドリマチ",
+            "istantousha": "602"
         }}),
         "/crm/v3/objects/deals/7001" => {
             json!({"id": DEAL, "properties": {"dealname": "【練習】架空運輸", "dealstage": "1"}})
@@ -297,6 +308,111 @@ fn 書き方が違っても見つけて_そこだけ置き換える() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn 元の取引の名前_拠点_メール_電話を全部集め_短い言葉は人に見せる() {
+    let b = borrowed().await;
+    b.collect().await.unwrap();
+    let got = recording::load(&b.k.audit, DEAL).await.unwrap().unwrap();
+    for t in [
+        "雪村です",
+        "ゆきむらと申します",
+        "森さんに確かめます",
+        "本条と申します",
+        "ほしの",
+        "千早",
+        "青葉製作所の件",
+        "若草センター",
+        "白波センター",
+        "list@one.example.jp",
+        "ai@two.example.jp",
+        "seikyu@three.example.jp",
+        "keiri@four.example.jp",
+        "b@five.example.jp",
+        "c@six.example.jp",
+        "sign@seven.example.jp",
+        "0398765432",
+        "045-987-6543",
+        "0120111222",
+        "架空県架空市9-8",
+        "かくうけんみどりまち",
+    ] {
+        assert!(words::remains(t, &got.words), "{t}: {:?}", got.words);
+    }
+    // 組が違う人は、別の「お客様〇」になる
+    let to = |w: &str| got.words.iter().find(|x| x.from == w).unwrap().to.clone();
+    assert_eq!(to("星野"), "お客様A");
+    assert_eq!(to("雪村"), to("ユキムラ"));
+    assert!(to("雪村") != to("星野") && to("雪村") != to("本条"));
+    // 機械では探せない言葉は、出どころを付けて残す
+    for s in [
+        "森（取引の決裁者名）",
+        "要（取引の代表者名）",
+        "AB（取引の担当者名）",
+        "受付（取引の電話）",
+    ] {
+        assert!(got.short.iter().any(|x| x == s), "{s}: {:?}", got.short);
+    }
+    // 「本社」「不明」は、元の顧客を表さないので「使わない」から始める
+    for w in ["本社", "不明"] {
+        assert!(got.words.iter().any(|x| x.from == w && x.off), "{w}");
+    }
+    // HubSpot で見つからない弊社の人は、知らせる
+    assert!(got.notes.iter().any(|n| n.contains("見つからない人")));
+}
+
+#[test]
+fn 電話の欄にいくつあっても分ける() {
+    let p = words::phones;
+    assert_eq!(p("03 1234 5678"), ["03 1234 5678"]);
+    assert_eq!(p("+81 3-1234-5678"), ["3-1234-5678"]);
+    assert_eq!(
+        p("03-1234-5678 090-1234-5678"),
+        ["03-1234-5678", "090-1234-5678"]
+    );
+    assert!(p(" ").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 全部消すと言葉の一覧も残らない_スイッチが切でも_一覧から外しても() {
+    let b = borrowed().await;
+    let a = &b.k.audit;
+    let fill = || async {
+        b.collect().await.unwrap();
+        b.read(Part::Deal).await;
+        b.ok(Part::Deal).await;
+        b.make(Part::Deal).await;
+        assert_eq!(recording::left(a).await.unwrap(), [DEAL]);
+    };
+    // スイッチが切でも、残っている取引が分かり、消せる。中身は返さない
+    fill().await;
+    let off = app(&b.k, || {
+        PracticeEnv::from_values(None, None, None, None, Some(BOSS))
+    });
+    let c = login(&off, BOSS).await;
+    let (_, v) = send(&off, "GET", "", &c, false, Value::Null).await;
+    assert_eq!(v["borrowed"], json!([DEAL]));
+    clean(&v.to_string());
+    let body = json!({ "deal_id": DEAL });
+    let (s, v) = send(&off, "POST", "/recordings/clear", &c, true, body.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(recording::load(a, DEAL).await.unwrap().is_some());
+    let (s, v) = send(&off, "POST", "/recordings/forget", &c, true, body.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    clean(&v.to_string());
+    assert!(recording::left(a).await.unwrap().is_empty());
+    // 一覧から外すと、一緒に消える
+    fill().await;
+    let on = app(&b.k, penv);
+    let c = login(&on, BOSS).await;
+    let (s, v) = send(&on, "POST", "/deals/remove", &c, true, body).await;
+    assert_eq!((s, &v["borrowed"]), (StatusCode::OK, &json!([])), "{v}");
+    assert!(recording::load(a, DEAL).await.unwrap().is_none());
+    assert!(recording::load_text(a, DEAL, Part::Deal)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn 借りた録画からメモを作って付けるまで_元の言葉は残らず_元の取引には書かない() {
     let b = borrowed().await;
     b.collect().await.unwrap();
@@ -439,11 +555,16 @@ async fn 文や言葉を変えると_ok_は消える() {
         .is_err());
     b.ok(Part::Deal).await;
     assert!(recording::approved(a, DEAL, Part::Deal).await.is_ok());
-    // 聞き間違いを足すと、もう置き換えた文にも効き、OK が消える
+    // 聞き間違いを足すと、もう置き換えた文にも効き、OK と作ったメモが消える
+    assert_eq!(b.make(Part::Deal).await.state, MakeState::Done);
     recording::edit_words(a, DEAL, Some(("配送の方", "")), None, BOSS)
         .await
         .unwrap();
     assert!(!b.text(Part::Deal).await.contains("配送の方"));
+    assert!(recording::load_made(a, DEAL, Part::Deal)
+        .await
+        .unwrap()
+        .is_none());
     assert!(recording::approved(a, DEAL, Part::Deal).await.is_err());
     // 練習の会社名に入る言葉を足そうとしたら断る (練習の文まで全部止まるため)
     assert!(
@@ -491,7 +612,7 @@ async fn スイッチが切なら_録画の口は何も読まない() {
         "deal_id": DEAL, "source_deal": SOURCE, "part": "deal", "from": "架空", "ok": true,
         "recs": [{"part": "deal", "uuid": "rec==", "starts_at": "2027-01-06T14:00"}]
     });
-    for p in ["", "/words", "/read", "/ok", "/make", "/note", "/clear"] {
+    for p in ["", "/words", "/read", "/ok", "/make", "/note"] {
         let path = format!("/recordings{p}");
         let (s, v) = send(&app, "POST", &path, &c, true, body.clone()).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{p}");

@@ -67,6 +67,26 @@ describe('練習の枠', () => {
     expect(screen.getByTestId('practice-state').textContent).toContain('まだ動きません');
   });
 
+  it('録画: 言葉の一覧は伏せて始まり、場の後に全部消せる', async () => {
+    await show();
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method ?? 'GET', body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
+      const body = url.endsWith('/forget') ? { deal_id: '7001' } : url.includes('/recordings') ? RECORDINGS_FIXTURE : { ...PRACTICE_FIXTURE, borrowed: [] };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }));
+    fireEvent.change(screen.getByLabelText('練習の取引'), { target: { value: '7001' } });
+    await screen.findByTestId('part-first');
+    expect(document.body.textContent).not.toContain('星野');
+    expect(document.body.textContent).not.toContain('森（');
+    expect(document.body.textContent).toContain('機械では探せない言葉が 1 個');
+    click('言葉の一覧を見る');
+    expect(document.body.textContent).toContain('星野');
+    click('全部消す（言葉の一覧も）');
+    await vi.waitFor(() => { expect(screen.queryByTestId('borrowed')).toBeNull(); });
+    expect(calls.find((c) => c.url.endsWith('/forget'))?.body).toEqual({ deal_id: '7001' });
+    expect(document.body.textContent).not.toContain('星野');
+  });
+
   it('録画: 取引を選ぶと進みを並べ、最後まで読むまで OK は押せない', async () => {
     await show();
     vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {

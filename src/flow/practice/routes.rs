@@ -1,7 +1,7 @@
 //! 練習の画面の API。**オーナーだけ** (管理者のうち `NOTICE_DM_OWNER_EMAIL` の 1 人)。
 //!
 //! - `GET /api/flow/practice`: 今の状態・練習の取引・実行の記録
-//! - `POST /api/flow/practice/deals`・`POST /api/flow/practice/deals/remove`: 練習の取引を足す・外す
+//! - `POST /api/flow/practice/deals`・`POST /api/flow/practice/deals/remove`: 練習の取引を足す・外す (外すと、借りた録画の文と言葉の一覧も消える)
 //! - `PUT /api/flow/practice/stop`: 止める・再開する
 //! - `POST /api/flow/practice/settle`: 「分からない」の結果を、相手の画面で確かめて入れる
 //!
@@ -23,6 +23,7 @@ use ts_rs::TS;
 
 use super::config::PracticeEnv;
 use super::gate::{action_id, Act, Gate};
+use super::recording;
 use super::store;
 use super::MARK;
 use crate::audit::AuditDb;
@@ -68,6 +69,8 @@ pub struct FlowPractice {
     /// 足りない設定・読めなかったもの
     pub problems: Vec<String>,
     pub deals: Vec<FlowPracticeDeal>,
+    /// 借りた録画の文か言葉の一覧が残っている取引の番号 (一覧から外した取引も入る)
+    pub borrowed: Vec<String>,
     /// 新しい順
     pub log: Vec<FlowPracticeLog>,
 }
@@ -213,6 +216,12 @@ async fn view(state: &Arc<AppState>, ctx: &Ctx, audit: &AuditDb) -> Response {
             .problems
             .push("練習の一覧を読めませんでした。何も動きません".into()),
     }
+    match recording::left(audit).await {
+        Ok(ids) => v.borrowed = ids,
+        Err(_) => v
+            .problems
+            .push("借りた録画が残っているかを読めませんでした".into()),
+    }
     match store::log(audit, Utc::now()).await {
         Ok(rows) => {
             v.log = (rows.into_iter())
@@ -319,13 +328,16 @@ async fn remove(
         Ok(v) => v,
         Err(r) => return r,
     };
-    saved(
-        store::remove(&audit, &b.deal_id, &email).await,
-        &state,
-        &ctx,
-        &audit,
-    )
-    .await
+    let r = store::remove(&audit, &b.deal_id, &email).await;
+    // 外した取引の文と言葉を残さない。先に消すと、外せなかったときに文だけ失う
+    if matches!(r, Ok(true)) && recording::forget(&audit, &b.deal_id).await.is_err() {
+        return err(
+            UNAVAILABLE,
+            "save_failed",
+            "一覧からは外しました。借りた録画の文と言葉の一覧は、消せたか確かめられません。画面を開き直して「全部消す」を押してください",
+        );
+    }
+    saved(r, &state, &ctx, &audit).await
 }
 
 #[derive(Deserialize)]

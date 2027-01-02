@@ -692,7 +692,7 @@ pub(super) async fn login(app: &Router, email: &str) -> String {
     c.split(';').next().unwrap().to_string()
 }
 
-const WRITES: [(&str, &str); 11] = [
+const WRITES: [(&str, &str); 12] = [
     ("POST", "/deals"),
     ("POST", "/deals/remove"),
     ("PUT", "/stop"),
@@ -704,6 +704,7 @@ const WRITES: [(&str, &str); 11] = [
     ("POST", "/recordings/make"),
     ("POST", "/recordings/note"),
     ("POST", "/recordings/clear"),
+    ("POST", "/recordings/forget"),
 ];
 
 #[tokio::test(flavor = "multi_thread")]

@@ -11,6 +11,10 @@ export type FlowPracticeRecordings = { deal_id: string,
  */
 source_deal: string, words: Array<FlowPracticeWord>, 
 /**
+ * 機械では探せない言葉 (短すぎるなど) と出どころ。人が見る
+ */
+short: Array<string>, 
+/**
  * 集めるときに読めなかったもの
  */
 notes: Array<string>, 

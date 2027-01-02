@@ -9,7 +9,8 @@
 //!
 //! 保存先は監査 Turso の `flow_settings`。鍵は練習の取引ごとに、言葉 `practice_words:取引`・
 //! 置き換えた文 `practice_text:取引:段`・作ったもの `practice_made:取引:段`。
-//! 言葉は、文を消した後も残す (もう写した文が外へ出るのを止めるため)。
+//! 言葉は元の名前や電話そのままなので、残すのは場の間だけ。場が終わったら [`forget`] で文と一緒に消す
+//! (取引を練習の一覧から外したときも消える)。文だけを消したとき ([`clear`]) は、止めに使うので残す。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -96,6 +97,9 @@ pub struct Borrow {
     pub company: String,
     pub recs: BTreeMap<Part, Rec>,
     pub words: Vec<Word>,
+    /// 機械では探せない言葉 (短すぎるなど) と出どころ。人が見る
+    #[serde(default)]
+    pub short: Vec<String>,
     /// 集めるときに読めなかったもの
     #[serde(default)]
     pub notes: Vec<String>,
@@ -151,6 +155,12 @@ pub struct Made {
     /// 画面に出す行
     #[serde(default)]
     pub lines: Vec<String>,
+}
+
+impl Made {
+    fn remains(&self, list: &[Word]) -> bool {
+        words::remains(&self.html, list) || self.lines.iter().any(|l| words::remains(l, list))
+    }
 }
 
 pub fn hash(text: &str) -> String {
@@ -232,13 +242,81 @@ pub async fn clear(audit: &AuditDb, deal: &str) -> Result<(), String> {
     drop_texts(audit, deal).await
 }
 
+/// 借りたものを全部消す (置き換えた文・作ったもの・言葉の一覧)。1 文で消すので、文だけが残ることは無い
+pub async fn forget(audit: &AuditDb, deal: &str) -> Result<(), String> {
+    let _g = LOCK.lock().await;
+    let (w, t1, m) = (
+        format!("{WORDS}{deal}"),
+        format!("{TEXT}{deal}:"),
+        format!("{MADE}{deal}:"),
+    );
+    blocking(audit, move |t| {
+        t.execute(
+            "DELETE FROM flow_settings WHERE key = ?1 OR substr(key, 1, length(?2)) = ?2 \
+             OR substr(key, 1, length(?3)) = ?3",
+            &[&w, &t1, &m],
+        )
+    })
+    .await
+}
+
+/// 借りたものが残っている取引の番号。練習の一覧に無いものも入る
+pub async fn left(audit: &AuditDb) -> Result<Vec<String>, String> {
+    let rows = blocking(audit, |t| {
+        t.query(
+            "SELECT key FROM flow_settings WHERE substr(key, 1, 9) = ?1",
+            &[&"practice_"],
+        )
+    })
+    .await?;
+    let deals: BTreeSet<String> = rows
+        .iter()
+        .filter_map(|r| r.get("key").and_then(Value::as_str))
+        .filter_map(|k| {
+            let rest = [WORDS, TEXT, MADE].iter().find_map(|p| k.strip_prefix(p))?;
+            rest.split(':').next().map(str::to_string)
+        })
+        .collect();
+    Ok(deals.into_iter().collect())
+}
+
 async fn drop_texts(audit: &AuditDb, deal: &str) -> Result<(), String> {
     for part in Part::ALL {
-        let (a, b) = (text_key(deal, part), made_key(deal, part));
-        blocking(audit, move |t| {
-            t.execute("DELETE FROM flow_settings WHERE key IN (?1, ?2)", &[&a, &b])
-        })
-        .await?;
+        drop_keys(audit, text_key(deal, part), made_key(deal, part)).await?;
+    }
+    Ok(())
+}
+
+async fn drop_keys(audit: &AuditDb, a: String, b: String) -> Result<(), String> {
+    blocking(audit, move |t| {
+        t.execute("DELETE FROM flow_settings WHERE key IN (?1, ?2)", &[&a, &b])
+    })
+    .await
+}
+
+/// 新しい言葉の一覧を、もう置き換えた文と作ったものに効かせる。文が変われば OK を消す。
+/// 作ったものは、`all` なら全部、そうでなければ元の言葉が残っているものだけを消す
+async fn apply_words(
+    audit: &AuditDb,
+    deal: &str,
+    list: &[Word],
+    all: bool,
+    by: &str,
+) -> Result<(), String> {
+    for part in Part::ALL {
+        let key = made_key(deal, part);
+        let bad = all || (read::<Made>(audit, key.clone()).await?).is_some_and(|m| m.remains(list));
+        if bad {
+            drop_keys(audit, key.clone(), key).await?;
+        }
+        if let Some(mut m) = load_text(audit, deal, part).await? {
+            let new = words::replace(&m.text, list);
+            if new != m.text {
+                m.text = new;
+                m.clear_ok();
+                write(audit, text_key(deal, part), &m, by).await?;
+            }
+        }
     }
     Ok(())
 }
@@ -308,12 +386,57 @@ const DEAL_PEOPLE: &[&str] = &[
     "aposyutokusya",
     "bpo_26",
     "fstantousha",
+    "istantousha",
 ];
 /// 元の取引の項目のうち、会社・人・連絡先・住所がそのまま入るもの
 const DEAL_COMPANY: &[&str] = &["company_name", "company_name_kana"];
-const DEAL_NAMES: &[&str] = &["tanntousya", "bpo_21", "bpo_22", "representative_name"];
-const DEAL_CONTACTS: &[&str] = &["dennwa", "dennwabangou", "bpo_29"];
-const DEAL_PLACES: &[&str] = &["head_office_address"];
+/// 人の名前。同じ人を指す項目ごとに 1 組 (組の中は同じ「お客様〇」に替える)。先頭の組は担当者
+const DEAL_NAMES: &[(&str, &[&str])] = &[
+    (
+        "取引の担当者名",
+        &[
+            "tanntousya",
+            "bpo_21",
+            "bpo_22",
+            "name_of_person_in_charge",
+            "hurigana_",
+            "bpo_48",
+            "jizenanketo_tantou_namae",
+        ],
+    ),
+    ("取引の決裁者名", &["kessaishamei"]),
+    (
+        "取引の代表者名",
+        &["daihyou", "representative_name", "representative_name_kana"],
+    ),
+    ("取引の本社担当者名", &["honsya"]),
+];
+const DEAL_OFFICES: &[&str] = &[
+    "office_name",
+    "name_sub",
+    "jizenanketo_kyoten",
+    "shokaianketo_kyoten",
+];
+const DEAL_MAILS: &[&str] = &[
+    "risuto_adoresu",
+    "ai__",
+    "invoice_mail_address_1",
+    "invoice_mail_address_2",
+    "invoice_mail_address_3",
+    "sending_address_of_cloud_sign",
+];
+const DEAL_CONTACTS: &[&str] = &[
+    "dennwa",
+    "dennwabangou",
+    "bpo_29",
+    "telephone_number",
+    "tel_top",
+];
+const DEAL_PLACES: &[&str] = &[
+    "head_office_address",
+    "head_office_address_kana",
+    "mailing_address",
+];
 const FREE_MAIL: &[&str] = &[
     "gmail.com",
     "yahoo.co.jp",
@@ -328,24 +451,59 @@ const FREE_MAIL: &[&str] = &[
     "softbank.ne.jp",
 ];
 
+/// 集めている途中の (言葉, 短すぎて使えない言葉)
 #[derive(Default)]
-struct Bag(Vec<Word>);
+struct Bag(Vec<Word>, Vec<String>);
 
 impl Bag {
     fn add(&mut self, from: &str, to: &str, source: &str) {
         let from = from.trim();
-        if words::usable(from) && !self.0.iter().any(|w| words::same(&w.from, from)) {
+        if !words::usable(from) {
+            self.too_short(from, source);
+        } else if !self.0.iter().any(|w| words::same(&w.from, from)) {
             self.0.push(Word {
                 from: from.into(),
                 to: to.into(),
                 source: source.into(),
-                off: false,
+                off: words::is_common(from),
             });
+        }
+    }
+    /// 機械では探せない言葉。黙って捨てず、人に見てもらう
+    fn too_short(&mut self, from: &str, source: &str) {
+        let line = format!("{from}（{source}）");
+        if from.chars().any(char::is_alphanumeric) && !self.1.contains(&line) {
+            self.1.push(line);
+        }
+    }
+    fn phone(&mut self, value: &str, source: &str) {
+        for p in words::phones(value) {
+            if p.chars().any(char::is_numeric) {
+                self.add(&p, CONTACT, source);
+            } else {
+                self.look(&p, source);
+            }
+        }
+    }
+    /// 番号やメールの欄に入っていた、ほかの言葉
+    fn look(&mut self, value: &str, source: &str) {
+        if !words::is_common(value) {
+            self.too_short(value, source);
+        }
+    }
+    /// 拠点の名前。区切った部分だけでも見つける
+    fn office(&mut self, value: &str, source: &str) {
+        self.add(value, PLACE, source);
+        for part in value.split(is_sep) {
+            self.add(part, PLACE, source);
         }
     }
     fn person(&mut self, name: &str, to: &str, source: &str) {
         for f in words::name_forms(name) {
             self.add(&f, to, source);
+        }
+        for p in words::short_parts(name) {
+            self.too_short(&p, source);
         }
     }
     fn mail(&mut self, mail: &str, source: &str) {
@@ -369,6 +527,11 @@ impl Bag {
             self.add(head, HIDDEN, source);
         }
     }
+}
+
+/// 取引名・拠点名の区切り
+fn is_sep(c: char) -> bool {
+    c.is_whitespace() || "_＿/／|｜()（）【】[]・-－、,".contains(c)
 }
 
 /// 前に同じ名前を足していれば、その置き換え先
@@ -421,11 +584,15 @@ pub async fn collect(
     for more in [
         DEAL_PEOPLE,
         DEAL_COMPANY,
-        DEAL_NAMES,
+        DEAL_OFFICES,
+        DEAL_MAILS,
         DEAL_CONTACTS,
         DEAL_PLACES,
     ] {
         props.extend(more);
+    }
+    for (_, names) in DEAL_NAMES {
+        props.extend(*names);
     }
     let deal = (hs.get_object_fresh("deals", source_deal, &props).await).map_err(hs_err)?;
     let get = |p: &BTreeMap<String, Option<String>>, k: &str| {
@@ -476,7 +643,7 @@ pub async fn collect(
                 for k in ["domain", "website"] {
                     bag.site(&v(k), "会社のサイト");
                 }
-                bag.add(&v("phone"), CONTACT, "会社の電話");
+                bag.phone(&v("phone"), "会社の電話");
                 for k in ["address", "address2", "city"] {
                     bag.add(&v(k), PLACE, "会社の住所");
                 }
@@ -490,7 +657,7 @@ pub async fn collect(
                 );
                 bag.mail(&v("email"), "担当者のメール");
                 for k in ["phone", "mobilephone"] {
-                    bag.add(&v(k), CONTACT, "担当者の電話");
+                    bag.phone(&v(k), "担当者の電話");
                 }
             }
         }
@@ -500,19 +667,49 @@ pub async fn collect(
     for k in DEAL_COMPANY {
         bag.add(&get(p, k), company, "取引の会社名");
     }
-    for k in DEAL_NAMES {
-        bag.person(&get(p, k), &guest_name(0), "取引の担当者名");
+    for (i, (source, keys)) in DEAL_NAMES.iter().enumerate() {
+        let names: Vec<String> = (keys.iter().map(|k| get(p, k)))
+            .filter(|n| !n.trim().is_empty())
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        // HubSpot の担当者と同じ名前なら、同じ「お客様〇」にする
+        let to = names.iter().find_map(|n| known(&bag.0, n));
+        let to = to.unwrap_or_else(|| {
+            if i == 0 {
+                guests = guests.max(1);
+                return guest_name(0);
+            }
+            guests += 1;
+            guest_name(guests - 1)
+        });
+        for n in &names {
+            bag.person(n, &to, source);
+        }
+    }
+    for k in DEAL_MAILS {
+        for one in get(p, k).split(|c: char| c.is_whitespace() || "、,，;/<>＜＞".contains(c)) {
+            if !one.contains(['@', '＠']) {
+                bag.look(one, "取引のメール");
+            } else if !env.is_boss(one) {
+                bag.mail(&one.replace('＠', "@"), "取引のメール");
+            }
+        }
     }
     for k in DEAL_CONTACTS {
-        bag.add(&get(p, k), CONTACT, "取引の電話");
+        bag.phone(&get(p, k), "取引の電話");
     }
     for k in DEAL_PLACES {
         bag.add(&get(p, k), PLACE, "取引の住所");
     }
     let name = get(p, "dealname");
     bag.add(&name, company, "取引名");
-    for part in name.split(|c: char| c.is_whitespace() || "_＿/／|｜()（）【】[]・-－".contains(c))
-    {
+    // 取引名の部分より先に集める (同じ拠点の名前は「（場所）」に替える)
+    for k in DEAL_OFFICES {
+        bag.office(&get(p, k), "取引の拠点名");
+    }
+    for part in name.split(is_sep) {
         bag.add(part, HIDDEN, "取引名");
     }
 
@@ -520,11 +717,23 @@ pub async fn collect(
     let mut owners: BTreeSet<String> = DEAL_PEOPLE.iter().map(|k| get(p, k)).collect();
     owners.remove("");
     for id in owners {
+        // 番号でなく、名前がそのまま入っている
+        if !id.bytes().all(|b| b.is_ascii_digit()) {
+            bag.person(&id, &staff_name(staff), "弊社の担当");
+            staff += 1;
+            continue;
+        }
         let o = match hs.owner_by_id(&id, false).await {
             Err(HubSpotError::NotFound) => hs.owner_by_id(&id, true).await,
             r => r,
         };
-        let o = o.map_err(|_| "HubSpot の社員の名前を読めませんでした")?;
+        let o = match o {
+            Err(HubSpotError::NotFound) => {
+                notes.push("元の取引の弊社の担当に、HubSpot で見つからない人がいます。名前を人が足してください".into());
+                continue;
+            }
+            r => r.map_err(|_| "HubSpot の社員の名前を読めませんでした")?,
+        };
         let s = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         if !env.is_boss(&s("email")) {
             let full = format!("{} {}", s("lastName"), s("firstName"));
@@ -569,6 +778,7 @@ pub async fn collect(
         company: company.into(),
         recs,
         words: bag.0,
+        short: bag.1,
         notes,
     })
 }
@@ -602,12 +812,18 @@ pub async fn save_borrow(
                 None => b.words.push(w),
             }
         }
+        for s in old.short {
+            if !b.short.contains(&s) {
+                b.short.push(s);
+            }
+        }
     }
     drop_texts(audit, deal).await?;
     write(audit, format!("{WORDS}{deal}"), &b, by).await
 }
 
-/// 人が言葉を足す・外す・戻す。足したら、もう置き換えた文にもすぐ効かせ、OK を消す。
+/// 人が言葉を足す・外す・戻す。足したら、もう置き換えた文にもすぐ効かせて OK を消し、
+/// 作ったメモと議事も消す (足した言葉が残っているかもしれないため)。
 /// 外したら、伏せすぎた文を戻せないので、文を消して読み直してもらう
 pub async fn edit_words(
     audit: &AuditDb,
@@ -652,17 +868,7 @@ pub async fn edit_words(
     if drop {
         return drop_texts(audit, deal).await;
     }
-    for part in Part::ALL {
-        if let Some(mut m) = load_text(audit, deal, part).await? {
-            let new = words::replace(&m.text, &b.words);
-            if new != m.text {
-                m.text = new;
-                m.clear_ok();
-                write(audit, text_key(deal, part), &m, by).await?;
-            }
-        }
-    }
-    Ok(())
+    apply_words(audit, deal, &b.words, true, by).await
 }
 
 // ---------------------------------------------------------------------------
@@ -672,7 +878,7 @@ pub async fn edit_words(
 /// 1 本を置き換える。一覧に無い話し手の名前も「話者A」に替え、その名前を言葉に足す
 fn mask(raw: &str, people: &[(String, String)], env: &PracticeEnv, b: &mut Borrow) -> Masked {
     let plain = |s: &str| minutes::normalize(s);
-    let mut bag = Bag(std::mem::take(&mut b.words));
+    let mut bag = Bag(std::mem::take(&mut b.words), std::mem::take(&mut b.short));
     let mut alias: Vec<(String, String, bool)> = Vec::new();
     let utt = minutes::utterances(raw);
     let mut unknown = 0;
@@ -697,7 +903,7 @@ fn mask(raw: &str, people: &[(String, String)], env: &PracticeEnv, b: &mut Borro
         alias.push((plain(speaker), to, zoom::is_internal(mail)));
     }
     turn_off_common(&mut bag.0, &b.company);
-    b.words = bag.0;
+    (b.words, b.short) = (bag.0, bag.1);
     let lines: Vec<String> = utt
         .iter()
         .map(|(speaker, said)| {
@@ -771,14 +977,16 @@ pub async fn read_part(
     if b.recs.get(&part) != Some(&rec) {
         return Err("読んでいる間に録画の登録が変わりました。もう一度押してください".into());
     }
-    let before = b.words.len();
+    let before = b.clone();
     let mut m = mask(&raw, &people, env, &mut b);
     m.minutes = body["duration"].as_i64().unwrap_or(0);
     if words::remains(&m.text, &b.words) {
         return Err("置き換えた後にも元の言葉が残りました。残していません".into());
     }
-    if b.words.len() != before {
+    if b != before {
         write(audit, format!("{WORDS}{deal}"), &b, by).await?;
+        // 話し手の名前が増えたので、ほかの段の文と作ったものにも効かせる
+        apply_words(audit, deal, &b.words, false, by).await?;
     }
     write(audit, text_key(deal, part), &m, by).await?;
     Ok(m.text.chars().count())
@@ -862,7 +1070,7 @@ pub async fn make(audit: &AuditDb, mm: &MiniMax, deal: &str, part: Part, by: &st
         Ok((h, html, lines)) => (MakeState::Done, h, html, lines, String::new()),
         Err(e) => (MakeState::Failed, String::new(), String::new(), vec![], e),
     };
-    let made = Made {
+    let mut made = Made {
         state,
         at: now_iso8601(),
         text_hash,
@@ -871,9 +1079,22 @@ pub async fn make(audit: &AuditDb, mm: &MiniMax, deal: &str, part: Part, by: &st
         lines,
     };
     let _g = LOCK.lock().await;
-    // 作っている間に文を消していれば、作ったものも残さない
-    if !matches!(load_text(audit, deal, part).await, Ok(Some(_))) {
+    // 作っている間に文か言葉を消していれば、作ったものも残さない
+    let (Ok(Some(b)), Ok(Some(m))) = (load(audit, deal).await, load_text(audit, deal, part).await)
+    else {
         return;
+    };
+    // 作っている間に文か言葉が変わっていれば、中身は残さない
+    if made.state == MakeState::Done && (made.text_hash != hash(&m.text) || made.remains(&b.words))
+    {
+        made = Made {
+            state: MakeState::Failed,
+            text_hash: String::new(),
+            error: "作っている間に文か言葉が変わりました。もう一度押してください".into(),
+            html: String::new(),
+            lines: vec![],
+            ..made
+        };
     }
     if write(audit, made_key(deal, part), &made, by).await.is_err() {
         tracing::warn!("flow: 練習の録画から作ったものを残せませんでした");
