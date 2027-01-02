@@ -1,12 +1,13 @@
 // /app/admin?view=flow-practice: 練習の枠。【練習】の取引だけで、自動の実行を見せる。オーナーだけが開ける。
 // メニューには出さない (ほかの管理者に見せないため)。&mode=fixture で架空の見本。
 import { useState } from 'react';
-import { ApiHttpError, apiPost, apiPut, type ApiResult } from '../../api/client';
+import { ApiHttpError, apiGet, apiPost, apiPut, type ApiResult } from '../../api/client';
 import type { FlowActionState } from '../../generated/FlowActionState';
 import type { FlowPractice } from '../../generated/FlowPractice';
 import type { FlowPracticeDeal } from '../../generated/FlowPracticeDeal';
 import type { FlowPracticeLog } from '../../generated/FlowPracticeLog';
 import { jstText } from './CalendarPanel';
+import { PracticeRecordings, RECORDINGS_FIXTURE } from './PracticeRecordings';
 import { describeApiError, useApiGet } from './useApiGet';
 
 const PATH = '/api/flow/practice';
@@ -110,6 +111,7 @@ function Deals({ data, busy, send }: { data: FlowPractice; busy: boolean; send: 
         <strong>HubSpot の画面でステージを移すと、社内に本物の知らせが出ます。HubSpot は見るだけにしてください。</strong>
         社内に知らせが出るステージは、この枠の中だけで進めます。外すと、枠の中で進めた分は消えます。
         一覧にある間は、アポ数・成績・KPI・朝の知らせに数えません。外すのは、HubSpot の取引を消した後にしてください。
+        外すと、借りた録画の文・メモ・議事と、元の顧客の言葉の一覧も消えます。
       </p>
       <p className="w8-note">
         「取引を作る」は、1 回押すごとに HubSpot へ 1 件だけ作り、会社・担当者・元の取引と結び付けます。名前には必ず【練習】が付きます。
@@ -189,13 +191,14 @@ function View({ initial, fixture }: { initial: FlowPractice; fixture: boolean })
       {error !== '' && <p className="w8-alert w8-alert-red" role="alert">{error}</p>}
       <StopCard data={data} busy={busy} send={send} />
       <Deals data={data} busy={busy} send={send} />
+      <PracticeRecordings deals={data.deals} borrowed={data.borrowed} fixture={fixture ? RECORDINGS_FIXTURE : undefined} onWritten={() => { send(() => apiGet<FlowPractice>(PATH, WAIT)); }} />
       <Log data={data} busy={busy} send={send} />
     </>
   );
 }
 
 export const PRACTICE_FIXTURE: FlowPractice = {
-  ready: true, on: true, stopped: false, stop_by: '', stop_at: '', problems: [],
+  ready: true, on: true, stopped: false, stop_by: '', stop_at: '', problems: [], borrowed: ['7001'],
   deals: [
     { id: '7001', made: '', can_make: [], name: '【練習】架空運輸', blocked: '', frame_stage: 'アポ日確定', hubspot_stage: '未済', added_by: 'owner@example.com', added_at: '2027-01-05T01:00:00Z', hubspot_url: 'https://app.hubspot.com/' },
     { id: '7002', made: '', can_make: [], name: '', blocked: '取引名に【練習】が入っていません', frame_stage: '', hubspot_stage: '', added_by: 'owner@example.com', added_at: '2027-01-05T01:05:00Z', hubspot_url: 'https://app.hubspot.com/' },

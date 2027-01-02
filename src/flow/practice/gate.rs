@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::config::PracticeEnv;
 use super::create::NewDeal;
-use super::{out, store, MARK};
+use super::{out, recording, store, MARK};
 use crate::audit::AuditDb;
 use crate::flow::actions::{self, ActionId, ActionKind, FlowActResponse, What};
 use crate::flow::drafts::SendOutcome;
@@ -70,6 +70,12 @@ pub enum Act {
         subject: String,
         body: String,
     },
+    /// 練習の取引に、録画から作った商談メモを付ける
+    Note {
+        html: String,
+        /// 商談の日時 (UTC)
+        at: String,
+    },
 }
 
 /// 取引を作る動作の名前 (結果を入れるときに、できた取引を一覧に足す)
@@ -117,6 +123,7 @@ impl Act {
             Self::Meeting { .. } => "practice_meeting",
             Self::Event { .. } => "practice_event",
             Self::Mail { .. } => "practice_mail",
+            Self::Note { .. } => "practice_note",
         }
     }
 
@@ -130,6 +137,7 @@ impl Act {
             "practice_meeting" => "Zoom の会議を作る",
             "practice_event" => "カレンダーに招待する",
             "practice_mail" => "メールを送る",
+            "practice_note" => "取引に商談メモを付ける",
             _ => "不明",
         }
     }
@@ -140,6 +148,7 @@ impl Act {
             Self::Frame { .. }
             | Self::HubSpotStage(_)
             | Self::HubSpotWrite(_)
+            | Self::Note { .. }
             | Self::NewDeal(_) => return None,
             Self::Meeting { host, guests, .. } | Self::Event { host, guests, .. } => {
                 (host, vec![guests])
@@ -151,6 +160,50 @@ impl Act {
         Some((host, to.into_iter().flatten().map(String::as_str).collect()))
     }
 
+    /// この動作で外へ出る文の全部。**動作を足したら、ここにも必ず足す** (元の顧客の言葉をここで探す)
+    pub(super) fn texts(&self) -> Vec<&str> {
+        fn stage(s: &StageTo) -> Vec<&str> {
+            vec![&s.pipeline_id, &s.stage_id, &s.label]
+        }
+        let mut v: Vec<&str> = match self {
+            Self::Frame {
+                applicant,
+                stage: to,
+                values,
+            } => {
+                let each = values.iter().flat_map(|(k, v)| [Some(k), v.as_ref()]);
+                let each = each.chain([applicant.as_ref()]);
+                let to = to.iter().flat_map(stage);
+                to.chain(each.flatten().map(String::as_str)).collect()
+            }
+            Self::HubSpotStage(s) => stage(s),
+            Self::HubSpotWrite(v) => (v.iter())
+                .flat_map(|c| [&c.property, &c.label, &c.to, &c.to_text])
+                .map(String::as_str)
+                .collect(),
+            Self::Meeting {
+                topic, starts_at, ..
+            } => vec![topic, starts_at],
+            Self::Event {
+                title,
+                starts_at,
+                body,
+                ..
+            } => vec![title, starts_at, body],
+            Self::Mail { subject, body, .. } => vec![subject, body],
+            Self::Note { html, at } => vec![html, at],
+            Self::NewDeal(d) => std::iter::once(&d.name)
+                .chain(d.values.values())
+                .map(String::as_str)
+                .collect(),
+        };
+        if let Some((host, to)) = self.addresses() {
+            v.push(host);
+            v.extend(to);
+        }
+        v
+    }
+
     /// 記録の「相手」
     pub(super) fn to_text(&self) -> String {
         let list = |v: &[String]| v.join("、");
@@ -160,7 +213,9 @@ impl Act {
                 ..
             } => format!("練習の枠（応募 {id}）"),
             Self::Frame { .. } => "練習の枠".into(),
-            Self::HubSpotStage(_) | Self::HubSpotWrite(_) => "HubSpot の取引".into(),
+            Self::HubSpotStage(_) | Self::HubSpotWrite(_) | Self::Note { .. } => {
+                "HubSpot の取引".into()
+            }
             Self::NewDeal(d) => format!("HubSpot の新しい取引（{}）", d.kind.label()),
             Self::Meeting { host, guests, .. } | Self::Event { host, guests, .. } => {
                 if guests.is_empty() {
@@ -204,6 +259,10 @@ impl Act {
                 title, starts_at, ..
             } => format!("{title}（{starts_at}）"),
             Self::Mail { subject, body, .. } => format!("{subject}\n{body}"),
+            Self::Note { html, .. } => {
+                let text = super::words::plain(&html.replace("</p>", "\n"));
+                text.chars().take(300).collect()
+            }
         }
     }
 
@@ -236,6 +295,7 @@ impl Act {
             Self::NewDeal(d) => d.check(),
             Self::Event { guests, .. } if guests.is_empty() => Err("招待する相手が空です"),
             Self::Mail { to, .. } if to.is_empty() => Err("宛先が空です"),
+            Self::Note { html, at } if empty(&[html, at]) => Err("メモの中身が空です"),
             _ => Ok(()),
         }
     }
@@ -401,7 +461,7 @@ impl Gate {
         Ok(audit)
     }
 
-    /// 5 つの確かめ。1 つでも外れれば理由を返す
+    /// 6 つの確かめ。1 つでも外れれば理由を返す
     async fn check(&self, deal_id: &str, act: &Act) -> Result<&AuditDb, Stopped> {
         act.check()?;
         let (Some(addresses), Some(hosts), Some(owners)) =
@@ -430,6 +490,7 @@ impl Gate {
             }
         }
         let audit = self.open_for(deal_id).await?;
+        recording::stop_if_borrowed(audit, deal_id, act).await?;
         self.practice_deal(deal_id).await?;
         if let Act::NewDeal(d) = act {
             if !d.deals.iter().any(|id| id == deal_id) {
@@ -505,9 +566,13 @@ impl Gate {
             if (store::log_start(&a, &op, &i, &deal, &act, &who).await).is_err() {
                 return SendOutcome::Failed("記録を残せなかったので、動かしていません".into());
             }
-            // 確かめてから予約するまでの間に止められていないか、動かす直前にもう一度見る
-            let out = match me.open_for(&deal).await {
-                Ok(_) => {
+            // 確かめてから予約するまでの間に、止められていないか・言葉が足されていないかを、動かす直前にもう一度見る
+            let open = match me.open_for(&deal).await {
+                Ok(a) => recording::stop_if_borrowed(a, &deal, &act).await,
+                Err(e) => Err(e),
+            };
+            let out = match open {
+                Ok(()) => {
                     let pass = Pass {
                         deal_id: deal,
                         act,

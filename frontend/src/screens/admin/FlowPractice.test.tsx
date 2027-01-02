@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FlowPractice } from '../../generated/FlowPractice';
 import { FlowPracticePanel, PRACTICE_FIXTURE } from './FlowPractice';
+import { RECORDINGS_FIXTURE } from './PracticeRecordings';
 import { parseAdminRoute } from './route';
 
 const calls: { url: string; method: string; body: unknown }[] = [];
@@ -75,5 +76,49 @@ describe('練習の枠', () => {
     await show({ ready: false, on: false, problems: ['全体のスイッチが切れています'] });
     expect(screen.getByRole('alert').textContent).toContain('スイッチが切れています');
     expect(screen.getByTestId('practice-state').textContent).toContain('まだ動きません');
+  });
+
+  it('録画: 言葉の一覧は伏せて始まり、場の後に全部消せる', async () => {
+    await show();
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method ?? 'GET', body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
+      const body = url.endsWith('/forget') ? { deal_id: '7001' } : url.includes('/recordings') ? RECORDINGS_FIXTURE : { ...PRACTICE_FIXTURE, borrowed: [] };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }));
+    fireEvent.change(screen.getByLabelText('練習の取引'), { target: { value: '7001' } });
+    await screen.findByTestId('part-first');
+    expect(document.body.textContent).not.toContain('星野');
+    expect(document.body.textContent).not.toContain('森（');
+    expect(document.body.textContent).toContain('機械では探せない言葉が 1 個');
+    click('言葉の一覧を見る');
+    expect(document.body.textContent).toContain('星野');
+    click('全部消す（言葉の一覧も）');
+    await vi.waitFor(() => { expect(screen.queryByTestId('borrowed')).toBeNull(); });
+    expect(calls.find((c) => c.url.endsWith('/forget'))?.body).toEqual({ deal_id: '7001' });
+    expect(document.body.textContent).not.toContain('星野');
+  });
+
+  it('録画: 取引を選ぶと進みを並べ、最後まで読むまで OK は押せない', async () => {
+    await show();
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method ?? 'GET', body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
+      const body = url.includes('/text') ? { text: 'お客様A: 架空の発言', hash: 'h-1', hints: ['佐々さん（2 回）'] } : RECORDINGS_FIXTURE;
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }));
+    // jsdom は高さを持たないので、まだ下に続きがある形にする
+    const height = vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(1000);
+    fireEvent.change(screen.getByLabelText('練習の取引'), { target: { value: '7001' } });
+    const first = within(await screen.findByTestId('part-first'));
+    expect(first.queryByRole('button', { name: /作る/ })).toBeNull();
+    fireEvent.click(first.getByRole('button', { name: '読む' }));
+    const ok = await first.findByRole('button', { name: /残っていない。OK/ });
+    expect((ok as HTMLButtonElement).disabled).toBe(true);
+    expect(document.body.textContent).toContain('佐々さん（2 回）');
+    height.mockReturnValue(0);
+    fireEvent.scroll(first.getByRole('region'));
+    fireEvent.click(ok);
+    await vi.waitFor(() => { expect(calls.at(-1)?.url).toBe('/api/flow/practice/recordings/ok'); });
+    expect(calls.at(-1)?.body).toEqual({ deal_id: '7001', part: 'first', hash: 'h-1', ok: true });
+    height.mockRestore();
   });
 });

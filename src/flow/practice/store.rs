@@ -293,7 +293,12 @@ pub(super) async fn log_only(
         by.to_string(),
         result.to_string(),
     );
-    let (kind, to, summary) = (act.kind(), act.to_text(), act.summary());
+    // 断った動作には、借りた録画の元の言葉が入っていることがある
+    let (kind, to) = (
+        act.kind(),
+        super::recording::safe_for_log(audit, &act.to_text()).await,
+    );
+    let summary = super::recording::safe_for_log(audit, &act.summary()).await;
     let saved = blocking(audit, move |t| {
         t.execute(
             "INSERT INTO flow_practice_log (op_id, deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made) \
