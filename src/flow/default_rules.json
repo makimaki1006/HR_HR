@@ -1272,7 +1272,10 @@
     "property": "scheduled_business_meeting_date",
     "label": "今日は商談",
     "action": "今日は商談。Zoom で商談し、終わったら結果を入れる"
-   }
+   },
+   "show_properties": [
+    "hs_v2_date_entered_current_stage"
+   ]
   },
   {
    "id": "J07b",

@@ -13,6 +13,7 @@ use super::rules::{
     DEFAULT_RULES_JSON, HOLDER,
 };
 use super::{AssigneeSource, FlowObjectType, FlowTask};
+use crate::crm::apo_judge::trial::{ApoTrial, Trials};
 
 const NOU: &str = "21596025";
 const BPO: &str = "753186575";
@@ -4492,12 +4493,21 @@ fn j07d_同席の判断はユニット長ごとに1行で_後から入ったア�
         }
         r
     };
+    let took = "2026-12-10T01:00:00Z";
+    // 1 件目だけ、試しの判定が同席推奨
+    let trials = Trials::for_test(vec![ApoTrial {
+        deal_id: "1".into(),
+        entered_ms: parse_hubspot_time(took).unwrap().timestamp_millis(),
+        grade: "attend".into(),
+        score: Some(4),
+        detail: String::new(),
+        judged_at: String::new(),
+    }]);
     let rows = |run: &Run, now: &str, recs: &[FlowRecord]| {
         run.with_ctx(now, |ctx| {
-            super::unit_rows::attend_rows(run.rule("J07d"), recs, ctx, &units)
+            super::unit_rows::attend_rows(run.rule("J07d"), recs, ctx, &units, &trials)
         })
     };
-    let took = "2026-12-10T01:00:00Z";
     let ranked = [
         ("jikan", "14:00"),
         ("talk_apo_rank", "A"),
@@ -4528,7 +4538,12 @@ fn j07d_同席の判断はユニット長ごとに1行で_後から入ったア�
     let list: Vec<&str> = out.lists[&t.key].iter().map(|m| m.title.as_str()).collect();
     assert!(list
         .iter()
-        .any(|x| x.contains("12/21 14:00・担当 担当fs1・ランク A")));
+        .any(|x| x.contains("12/21 14:00・担当 担当fs1・ランク A・試しの判定 同席推奨 4/5 点")));
+    assert!(
+        t.action.ends_with("（試しの判定で同席推奨: 1 件）"),
+        "{}",
+        t.action
+    );
     assert!(list
         .iter()
         .any(|x| x.contains("時刻なし") && !x.contains("ランク")));

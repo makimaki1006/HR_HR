@@ -216,6 +216,11 @@ const TABLE_DDL: &[&str] = &[
         recording_uuid TEXT PRIMARY KEY, deal_id TEXT NOT NULL, met_at TEXT NOT NULL,
         ours_sec INTEGER NOT NULL, theirs_sec INTEGER NOT NULL, unknown_sec INTEGER NOT NULL, saved_at TEXT NOT NULL
     )"#,
+    // A10: アポの自動判定の結果を、HubSpot に書く前に「やること」で見るための控え。取引 1 件に 1 行 (1 年で消す)
+    r#"CREATE TABLE IF NOT EXISTS apo_judge_trials (
+        deal_id TEXT PRIMARY KEY, entered_ms TEXT NOT NULL, grade TEXT NOT NULL, score TEXT NOT NULL,
+        detail TEXT NOT NULL, judged_at TEXT NOT NULL
+    )"#,
     // D151: 人が集めた Indeed の求人の一覧。調べもの 1 つに 1 行。求人は名前・勤務地・給与・URL だけを持つ (1 年で消す)
     r#"CREATE TABLE IF NOT EXISTS flow_indeed_sets (
         set_key TEXT PRIMARY KEY, base_key TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, company_name TEXT NOT NULL,

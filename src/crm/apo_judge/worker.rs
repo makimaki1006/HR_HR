@@ -17,6 +17,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use super::judge::{included_turns, judge_apo, ApoJudgement, FailKind, JudgeFailure};
+use super::trial::{self, ApoTrial};
 use super::{ApoJudgeConfig, PROP_CALL_ID, PROP_GRADE, PROP_JUDGED_AT, PROP_REASON, PROP_SCORE};
 use crate::crm::caller_metrics::flt;
 use crate::crm::talk_review::judge::{Completer, MiniMaxJudge};
@@ -617,6 +618,8 @@ pub struct Cycle {
     quota_until: Option<DateTime<Utc>>,
     /// 続けて枠切れになった回数 (判定できたら 0 に戻す)
     quota_streak: u32,
+    /// この周回で出た結果 (「試しの判定」として控える分。呼び出し側が取り出す)
+    pub(super) trials: Vec<ApoTrial>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -768,6 +771,8 @@ impl Cycle {
                     }
                 }
             };
+            self.trials
+                .push(ApoTrial::new(&deal.id, deal.entered_ms, &verdict, now));
             if cfg.dry_run {
                 // 件数・区分・判定の材料の ID と真偽値だけログに出す (本文・理由は出さない)
                 let (grade, score) = match &verdict {
@@ -847,6 +852,7 @@ pub fn spawn_worker(state: Arc<AppState>) {
     };
     tracing::info!(model = %cfg.model, stages = ?cfg.stages, dry_run = cfg.dry_run, "apo judge worker started");
     let bg = client.background();
+    let audit = state.audit.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(90)).await;
         let mut cycle = Cycle::default();
@@ -863,6 +869,7 @@ pub fn spawn_worker(state: Arc<AppState>) {
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "apo judge cycle failed"),
             }
+            trial::record(audit.as_ref(), std::mem::take(&mut cycle.trials)).await;
             tokio::time::sleep(cfg.interval).await;
         }
     });

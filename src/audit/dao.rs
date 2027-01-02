@@ -571,6 +571,10 @@ pub fn purge_old_activity(audit: &AuditDb) -> Result<(), String> {
         &[&cutoff],
     )?;
     audit.turso().execute(
+        "DELETE FROM apo_judge_trials WHERE judged_at < ?1",
+        &[&cutoff],
+    )?;
+    audit.turso().execute(
         "DELETE FROM flow_indeed_sets WHERE imported_at < ?1",
         &[&cutoff],
     )?;
