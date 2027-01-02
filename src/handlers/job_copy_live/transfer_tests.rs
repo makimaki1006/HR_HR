@@ -1274,8 +1274,16 @@ async fn after_the_prepublish_check_every_medium_gets_a_draft_and_a_persons_draf
     .await
     .unwrap();
     let got = prepare_all(&state, &service, "1001", "Checker@Example.test").await;
-    let made: Vec<&str> = got.iter().filter(|(_, r)| *r == Ok(true)).map(|(m, _)| *m).collect();
-    let kept: Vec<&str> = got.iter().filter(|(_, r)| *r == Ok(false)).map(|(m, _)| *m).collect();
+    let made: Vec<&str> = got
+        .iter()
+        .filter(|(_, r)| *r == Ok(true))
+        .map(|(m, _)| *m)
+        .collect();
+    let kept: Vec<&str> = got
+        .iter()
+        .filter(|(_, r)| *r == Ok(false))
+        .map(|(m, _)| *m)
+        .collect();
     // 人が作った案は消さず、残りの媒体の案を用意する (確認はまだ)
     assert_eq!(kept, ["aidem"]);
     assert_eq!(made.len(), core::media().len() - 1, "{got:?}");
