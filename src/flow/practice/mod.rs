@@ -6,7 +6,8 @@
 //! 1. 全体のスイッチ `FLOW_PRACTICE=1`
 //! 2. 止めるボタンが押されていない
 //! 3. 取引の番号が練習の一覧にあり、**今 HubSpot から読んだ取引名に【練習】が入っている**
-//! 4. 送り先 (宛先・CC・カレンダーのゲスト・会議の持ち主の全部) が `FLOW_PRACTICE_ADDRESSES` と 1 文字も違わない
+//! 4. 送り先 (宛先・CC・カレンダーのゲストの全部) が `FLOW_PRACTICE_ADDRESSES`、会議の持ち主と送り主が
+//!    `FLOW_PRACTICE_HOSTS` と 1 文字も違わない
 //! 5. 替える先の担当が `FLOW_PRACTICE_OWNERS` の人
 //!
 //! - [`config`]: 環境変数。既定は全部切
@@ -14,6 +15,7 @@
 //! - [`gate`]: 門と、通った印 [`gate::Pass`] (門だけが作れる)
 //! - [`crm`]: CRM の画面・下書きの書き込みを、HubSpot へ送らず枠の記録に回す所
 //! - [`handover`]: アポの引き渡し (担当替え → Zoom の会議) を続けて動かす所
+//! - [`cycle`]: 枠の中のステージと値から作る、練習の取引だけの「やること」(読むだけ)
 //! - [`out`]: 外へ出す所。`Pass` が無いと呼べない。**外へ出す処理はこのファイルにだけ足す** (試験で見張る)
 //! - [`routes`]: オーナーだけの画面の API
 //!
@@ -23,6 +25,7 @@
 
 pub mod config;
 pub mod crm;
+pub mod cycle;
 pub mod gate;
 pub mod handover;
 mod out;

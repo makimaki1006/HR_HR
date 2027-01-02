@@ -594,6 +594,9 @@ use tower_sessions::{MemoryStore, Session, SessionManagerLayer};
 
 #[derive(Default)]
 struct Fake {
+    /// 取引の名前と、担当者のアドレスを `+` の付いた別名にするか (練習の試験)
+    deal_name: String,
+    aliases: bool,
     profile_reads: usize,
     history_reads: Vec<String>,
     history_pages: HashMap<String, Value>,
@@ -750,7 +753,10 @@ async fn fake(
                 .unwrap_or(Value::Null)
         }
         "/crm/v3/objects/deals/700" => {
-            json!({"id":"700","properties":{},"archived":false,"associations":{"contacts":{"results":[{"id":"800","type":"deal_to_contact"},{"id":"801","type":"deal_to_contact"}]}}})
+            json!({"id":"700","properties":{"dealname":f.deal_name},"archived":false,"associations":{"contacts":{"results":[{"id":"800","type":"deal_to_contact"},{"id":"801","type":"deal_to_contact"}]}}})
+        }
+        "/crm/v3/objects/contacts/batch/read" if f.aliases => {
+            json!({"results":[{"id":"800","properties":{"email":ALIAS_TO},"archived":false},{"id":"801","properties":{"email":ALIAS_CC},"archived":false}]})
         }
         "/crm/v3/objects/contacts/batch/read" => {
             json!({"results":[{"id":"800","properties":{"email":"contact@example.invalid"},"archived":false},{"id":"801","properties":{"email":"cc@example.invalid"},"archived":false}]})
@@ -820,6 +826,15 @@ async fn env(granted: bool) -> Env {
     env_client(granted, false).await
 }
 async fn env_client(granted: bool, dedicated: bool) -> Env {
+    env_practice(granted, dedicated, Default::default()).await
+}
+const ALIAS_TO: &str = "contact+kokyaku@example.invalid";
+const ALIAS_CC: &str = "cc+kokyaku@example.invalid";
+async fn env_practice(
+    granted: bool,
+    dedicated: bool,
+    practice: crate::flow::practice::config::PracticeEnv,
+) -> Env {
     let fake_state = Arc::new(Mutex::new(Fake::default()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -911,6 +926,7 @@ async fn env_client(granted: bool, dedicated: bool) -> Env {
     let oidc = state.google_oidc.clone().unwrap();
     let write = WriteConfig {
         email: Some(service.clone()),
+        practice,
         ..WriteConfig::default()
     };
     let app = Router::new()
@@ -1781,4 +1797,133 @@ async fn gmail_dedicated_audience_keeps_company_domain_and_signature_verificatio
             "{update}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 練習の枠 (ADR-051): 練習の取引のメールは門を通し、通らなければ Gmail にも HubSpot にも出さない
+// ---------------------------------------------------------------------------
+
+fn practice_env(addresses: &str) -> crate::flow::practice::config::PracticeEnv {
+    crate::flow::practice::config::PracticeEnv::from_values(
+        Some("1"),
+        Some(addresses),
+        Some("taro@example.com"),
+        Some("501"),
+        Some("taro@example.com"),
+    )
+}
+
+/// 練習の取引 (一覧にも入っている) で、宛先は別名
+async fn practice(addresses: &str) -> Env {
+    let e = env_practice(true, false, practice_env(addresses)).await;
+    {
+        let mut f = e.fake.lock().unwrap();
+        f.deal_name = "【練習】架空案件".into();
+        f.aliases = true;
+    }
+    use crate::flow::practice::store;
+    assert!(store::add(&e.audit, "700", "taro@example.com")
+        .await
+        .unwrap());
+    e
+}
+
+fn alias_request() -> SendEmailRequest {
+    SendEmailRequest {
+        to: ALIAS_TO.into(),
+        cc: vec![ALIAS_CC.into()],
+        ..request()
+    }
+}
+
+/// Gmail にも HubSpot にも出ていない
+fn nothing_out(e: &Env) {
+    let f = e.fake.lock().unwrap();
+    assert_eq!((f.send_attempts, f.create_calls), (0, 0));
+    assert!(f.associations.is_empty() && f.token_requests.is_empty());
+}
+
+async fn practice_log(e: &Env) -> Vec<(crate::flow::actions::FlowActionState, String)> {
+    let log = crate::flow::practice::store::log(&e.audit, chrono::Utc::now()).await;
+    let rows = log.unwrap().into_iter();
+    rows.map(|l| (l.state, l.result)).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 練習の取引のメールは_許したアドレスだけに送り_止めたら送らない() {
+    use crate::flow::actions::FlowActionState::{Done, Failed};
+    // CC が許した一覧に無い
+    let e = practice(ALIAS_TO).await;
+    let (s, v) = send(&e, &alias_request()).await;
+    assert_eq!((s, &v["error_kind"]), (403, &json!("practice_refused")));
+    nothing_out(&e);
+    let log = practice_log(&e).await;
+    assert_eq!(log.len(), 1);
+    assert!(log[0].0 == Failed && log[0].1.contains("許していない送り先"));
+
+    let e = practice(&format!("{ALIAS_TO},{ALIAS_CC}")).await;
+    let store_stop = |on| crate::flow::practice::store::set_stopped(&e.audit, on, "x");
+    store_stop(true).await.unwrap();
+    let (s, v) = send(&e, &alias_request()).await;
+    assert_eq!((s, &v["error_kind"]), (403, &json!("practice_refused")));
+    nothing_out(&e);
+    // 全部そろえば送り、記録にも残る
+    store_stop(false).await.unwrap();
+    let (s, v) = send(&e, &alias_request()).await;
+    assert_eq!((s, &v["status"]), (200, &json!("saved")), "{v}");
+    assert_eq!(e.fake.lock().unwrap().sends, 1);
+    assert_eq!(practice_log(&e).await[0].0, Done);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 名前に練習が付いた取引は_一覧に無くても_スイッチが切でも送らない() {
+    for env in [practice_env(ALIAS_TO), Default::default()] {
+        let e = env_practice(true, false, env).await;
+        e.fake.lock().unwrap().deal_name = "【練習】架空案件".into();
+        let (s, v) = send(&e, &request()).await;
+        assert_eq!((s, &v["error_kind"]), (403, &json!("practice_unlisted")));
+        let f = e.fake.lock().unwrap();
+        assert_eq!((f.send_attempts, f.create_calls), (0, 0));
+    }
+    // 【練習】の無い取引は、スイッチが入っていても今までどおり送る
+    let e = env_practice(true, false, practice_env(ALIAS_TO)).await;
+    e.fake.lock().unwrap().deal_name = "架空案件".into();
+    assert_eq!(send(&e, &request()).await.0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 送ったメールの記録の再送も_門が通すまで待つ() {
+    let e = practice(&format!("{ALIAS_TO},{ALIAS_CC}")).await;
+    // 送れたが、HubSpot への記録だけ失敗した
+    e.fake.lock().unwrap().fail_search = 1;
+    assert_eq!(send(&e, &alias_request()).await.0, 202);
+    crate::flow::practice::store::set_stopped(&e.audit, true, "x")
+        .await
+        .unwrap();
+    let waiting = row(&e).await;
+    assert!(crate::crm::write::process_op(&e.audit, &e.client, &e.write, &waiting).await);
+    let held = row(&e).await;
+    assert_eq!(
+        (
+            held.status.as_str(),
+            held.last_error_code.as_str(),
+            held.attempts
+        ),
+        ("pending", "practice_refused", waiting.attempts)
+    );
+    assert_eq!(e.fake.lock().unwrap().create_calls, 0);
+    // スイッチが切でも、名前に【練習】があれば待つ
+    let off = WriteConfig {
+        practice: Default::default(),
+        ..e.write.clone()
+    };
+    crate::crm::write::process_op(&e.audit, &e.client, &off, &held).await;
+    assert_eq!(e.fake.lock().unwrap().create_calls, 0);
+    // 再開すれば記録する
+    crate::flow::practice::store::set_stopped(&e.audit, false, "x")
+        .await
+        .unwrap();
+    crate::crm::write::process_op(&e.audit, &e.client, &e.write, &held).await;
+    assert_eq!(row(&e).await.status, "saved");
+    assert_eq!(e.fake.lock().unwrap().create_calls, 1);
 }

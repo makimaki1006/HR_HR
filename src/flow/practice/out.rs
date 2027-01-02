@@ -23,11 +23,23 @@ pub(super) struct Tools {
 
 pub(super) async fn perform(pass: Pass, tools: &Tools) -> Out {
     match pass.act() {
-        Act::Frame { stage, values } => {
+        Act::Frame {
+            applicant,
+            stage,
+            values,
+        } => {
             let Some(audit) = &tools.audit else {
                 return Out::Failed("記録を残せません".into());
             };
-            match store::advance(audit, pass.deal_id(), stage.as_ref(), values).await {
+            match store::advance(
+                audit,
+                pass.deal_id(),
+                applicant.as_deref(),
+                stage.as_ref(),
+                values,
+            )
+            .await
+            {
                 Ok(true) => Out::Done {
                     text: "練習の枠の中だけで進めました（HubSpot は変えていません）".into(),
                     made: String::new(),
