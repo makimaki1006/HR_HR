@@ -48,10 +48,8 @@ pub(crate) fn router_with(access: CrmAccess, env: EnvOf) -> Router<Arc<AppState>
         .route("/api/flow/practice/deals/remove", routing::post(remove))
         .route("/api/flow/practice/stop", routing::put(stop))
         .route("/api/flow/practice/settle", routing::post(settle))
-        .route(
-            "/api/flow/practice/handover",
-            routing::get(handover_get).post(handover_run),
-        )
+        .route("/api/flow/practice/handover", routing::get(handover_get))
+        .route("/api/flow/practice/handover", routing::post(handover_run))
         .layer(Extension(Arc::new(Ctx { access, env })))
 }
 
