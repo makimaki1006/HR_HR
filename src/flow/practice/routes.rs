@@ -6,6 +6,7 @@
 //! - `PUT /api/flow/practice/stop`: 止める・再開する
 //! - `GET /api/flow/practice/tasks?fresh=1`: 練習の取引だけの「やること」([`super::cycle`])
 //! - `POST /api/flow/practice/tasks/done`: その行を「済み」にする・戻す (HR_HR の印だけ。HubSpot には書かない)
+//! - `PUT /api/flow/practice/clock`: 練習の日付を進める・実際の日付に戻す
 //! - `POST /api/flow/practice/settle`: 「分からない」の結果を、相手の画面で確かめて入れる
 //! - `POST /api/flow/practice/resend`: 「できなかった」文を、今の材料でもう一度送る
 //!
@@ -25,7 +26,7 @@ use ts_rs::TS;
 
 use super::config::PracticeEnv;
 use super::create::{can_make, plan, NewKind};
-use super::cycle::PracticeFlow;
+use super::cycle::{FlowPracticeStep, PracticeFlow};
 use super::gate::{action_id, stage_label, Act, Gate, Stopped, KIND_NEW_DEAL};
 use super::letters::Us;
 use super::MARK;
@@ -33,10 +34,9 @@ use super::{auto, store};
 use crate::audit::AuditDb;
 use crate::crm::rbac::{self, CrmAccess};
 use crate::flow::actions::{self, FlowActionState};
-use crate::flow::detect::jst;
 use crate::flow::records::Who;
 use crate::flow::roles::csrf_ok;
-use crate::flow::worker::{save_mark, undo_mark, Undo};
+use crate::flow::worker::Undo;
 use crate::flow::{FlowTask, FlowTasksResponse};
 use crate::AppState;
 
@@ -65,6 +65,7 @@ pub(crate) fn router_with(
         .route("/api/flow/practice/stop", routing::put(stop))
         .route("/api/flow/practice/settle", routing::post(settle))
         .route("/api/flow/practice/resend", routing::post(resend))
+        .route("/api/flow/practice/clock", routing::put(put_clock))
         .route("/api/flow/practice/tasks", routing::get(get_tasks))
         .route("/api/flow/practice/tasks/done", routing::post(mark_task))
         .layer(Extension(Arc::new(Ctx { access, env, tasks })))
@@ -142,6 +143,12 @@ pub struct FlowPracticeTasks {
     pub list: FlowTasksResponse,
     /// 「済み」にした行 (戻せる)
     pub done: Vec<FlowTask>,
+    /// 練習の日付 (YYYY-MM-DD)。実際の日付のままなら空
+    pub clock: String,
+    /// 実際の今日 (YYYY-MM-DD)
+    pub today: String,
+    /// 「次へ進める」の行き先 (近い順)
+    pub next: Vec<FlowPracticeStep>,
 }
 
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
@@ -593,10 +600,18 @@ async fn task_list(
         )
     })?;
     let domains = &state.config.allowed_domains;
-    (ctx.tasks.refresh(&client, audit, &s.deals, domains, force)).await;
+    (ctx.tasks.refresh(&client, audit, &s, domains, force)).await;
     let flow = ctx.tasks.flow();
+    let mut list = flow.response(store::now_at(s.clock), |_| true);
+    let next = (ctx.tasks.steps(&client, audit, &s).await).unwrap_or_else(|why| {
+        list.problems.push(why);
+        Vec::new()
+    });
     Ok(FlowPracticeTasks {
-        list: flow.response(Utc::now().with_timezone(&jst()), |_| true),
+        clock: s.clock.map(|d| d.to_string()).unwrap_or_default(),
+        today: store::now_at(None).date_naive().to_string(),
+        next,
+        list,
         done: (flow.snapshot().tasks.into_iter())
             .filter(|t| flow.is_hidden(t))
             .collect(),
@@ -655,13 +670,25 @@ async fn mark_task(
             "その行は今の一覧にありません。読み直してください。何も変わっていません",
         );
     }
+    // 出し直しの日数は練習の時計で数えるので、印も練習の時刻で付ける
+    let at = match store::load(&audit).await {
+        Ok(s) => store::now_at(s.clock),
+        Err(_) => {
+            return err(
+                UNAVAILABLE,
+                "practice_unreadable",
+                "練習の日付を読めないため、止めました。何も変わっていません",
+            )
+        }
+    };
     let (db, key, done) = (audit.clone(), b.key.clone(), b.done);
     let again = flow.is_done(&key);
+    let marks = flow.clone();
     let saved = tokio::task::spawn_blocking(move || {
         if done {
-            save_mark(&db, &key, &email, again).is_ok()
+            (marks.save_mark(&db, &key, &email, again, at.with_timezone(&Utc))).is_ok()
         } else {
-            matches!(undo_mark(&db, &key, &email, true), Ok(Undo::Undone))
+            matches!(marks.undo_mark(&db, &key, &email, true), Ok(Undo::Undone))
         }
     })
     .await;
@@ -673,9 +700,42 @@ async fn mark_task(
         );
     }
     if done {
-        flow.mark_done_local(&b.key);
+        flow.mark_done_at(&b.key, at);
     } else {
         flow.unmark_done_local(&b.key);
+    }
+    tasks_reply(task_list(&state, &ctx, &audit, true).await)
+}
+
+#[derive(Deserialize)]
+struct ClockBody {
+    /// YYYY-MM-DD。空なら実際の日付に戻す
+    date: String,
+}
+
+async fn put_clock(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    request: axum::extract::Request,
+) -> Response {
+    let (email, audit, b) = match write::<ClockBody>(&session, &state, &ctx, request).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let refuse = |m: &str| err(StatusCode::UNPROCESSABLE_ENTITY, "bad_date", m);
+    if !(ctx.env)().on {
+        return refuse("練習のスイッチが切れています。何も変わっていません");
+    }
+    let day = match b.date.trim() {
+        "" => None,
+        d => match d.parse() {
+            Ok(d) => Some(d),
+            Err(_) => return refuse("日付を読めません。何も変わっていません"),
+        },
+    };
+    if let Err(why) = store::set_clock(&audit, day, &email).await {
+        return refuse(why);
     }
     tasks_reply(task_list(&state, &ctx, &audit, true).await)
 }

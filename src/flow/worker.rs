@@ -614,9 +614,12 @@ impl FlowState {
         }
     }
 
-    /// 読んだ記録を捨て、次の周回で全部読み直す (パイプラインの定義・項目の名前・担当者は残す)
-    pub(crate) async fn start_over(&self) {
+    /// 読んだ記録を捨て、次の周回で全部読み直す。`keep_defs` なら、パイプラインの定義・項目の名前・担当者は残す
+    pub(crate) async fn start_over(&self, keep_defs: bool) {
         let mut inner = self.inner.lock().await;
+        if !keep_defs {
+            *inner = Inner::default();
+        }
         *inner = Inner {
             pipelines: inner.pipelines.take(),
             properties: inner.properties.take(),
@@ -1180,6 +1183,7 @@ impl FlowState {
     pub async fn load_marks(&self, audit: &AuditDb) -> bool {
         let audit = audit.clone();
         let since = (chrono::Utc::now() - chrono::Duration::days(MARK_KEEP_DAYS)).to_rfc3339();
+        let practice = self.practice;
         let keys = tokio::task::spawn_blocking(move || {
             audit
                 .turso()
@@ -1195,7 +1199,14 @@ impl FlowState {
                             let at = text("marked_at")
                                 .and_then(super::detect::parse_hubspot_time)
                                 .unwrap_or_default();
-                            Some((text("key")?.to_string(), at))
+                            // 練習と本物は、互いの印を見ない
+                            let key = text("key")?;
+                            let key = match key.strip_prefix(PRACTICE_MARK) {
+                                Some(k) if practice => k,
+                                None if !practice => key,
+                                _ => return None,
+                            };
+                            Some((key.to_string(), at))
                         })
                         .collect::<Vec<_>>()
                 })
@@ -4109,15 +4120,37 @@ pub fn save_settings(
     })
 }
 
-/// 「済み」の印を 1 行足す
-pub fn save_mark(audit: &AuditDb, key: &str, by: &str, again: bool) -> Result<(), String> {
-    let at = chrono::Utc::now().to_rfc3339();
-    audit.turso().execute(
-        "INSERT INTO flow_task_marks (key, marked_by, marked_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET marked_by = excluded.marked_by, marked_at = excluded.marked_at
-         WHERE ?4 = '1'",
-        &[&key, &by, &at, &if again { "1" } else { "0" }],
-    )
+/// 練習の見張り役が付けた「済み」の印の頭。月に 1 回の行などは、行の番号に取引の番号が入らず、
+/// 練習と本物で同じになるので、残す番号のほうを全部の行で分ける
+pub(crate) const PRACTICE_MARK: &str = "practice|";
+
+impl FlowState {
+    /// 「済み」の印を残すときの番号
+    fn mark_key(&self, key: &str) -> String {
+        if self.practice {
+            format!("{PRACTICE_MARK}{key}")
+        } else {
+            key.to_string()
+        }
+    }
+
+    /// 「済み」の印を 1 行足す。`at` は本物では実際の時刻、練習では練習の時計の時刻
+    pub fn save_mark(
+        &self,
+        audit: &AuditDb,
+        key: &str,
+        by: &str,
+        again: bool,
+        at: DateTime<chrono::Utc>,
+    ) -> Result<(), String> {
+        let (key, at) = (self.mark_key(key), at.to_rfc3339());
+        audit.turso().execute(
+            "INSERT INTO flow_task_marks (key, marked_by, marked_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET marked_by = excluded.marked_by, marked_at = excluded.marked_at
+             WHERE ?4 = '1'",
+            &[&key, &by, &at, &if again { "1" } else { "0" }],
+        )
+    }
 }
 
 /// 「済み」を戻した印の頭。戻した印は、同じ表の同じ行の key を
@@ -4132,23 +4165,36 @@ pub enum Undo {
     NotYours,
 }
 
-/// 「済み」の印を戻す (1 文で書き換える)。印がもう無ければ、戻し終えたものとして扱う。
-/// `any` はその行の担当のとき: ほかの人が付けた印も戻す
-pub fn undo_mark(audit: &AuditDb, key: &str, by: &str, any: bool) -> Result<Undo, String> {
-    let at = chrono::Utc::now().to_rfc3339();
-    let undone = format!("{UNDONE}{at}|{by}|{key}");
-    audit.turso().execute(
-        "UPDATE flow_task_marks SET key = ?1 WHERE key = ?2 AND (?4 = '1' OR lower(marked_by) = lower(?3))",
-        &[&undone, &key, &by, &if any { "1" } else { "0" }],
-    )?;
-    let left = audit
-        .turso()
-        .query("SELECT key FROM flow_task_marks WHERE key = ?1", &[&key])?;
-    Ok(if left.is_empty() {
-        Undo::Undone
-    } else {
-        Undo::NotYours
-    })
+impl FlowState {
+    /// 「済み」の印を戻す (1 文で書き換える)。印がもう無ければ、戻し終えたものとして扱う。
+    /// `any` はその行の担当のとき: ほかの人が付けた印も戻す
+    pub fn undo_mark(
+        &self,
+        audit: &AuditDb,
+        key: &str,
+        by: &str,
+        any: bool,
+    ) -> Result<Undo, String> {
+        // 本物の口に練習の印の番号を渡されても、触らない
+        if !self.practice && key.starts_with(PRACTICE_MARK) {
+            return Ok(Undo::NotYours);
+        }
+        let key = self.mark_key(key);
+        let at = chrono::Utc::now().to_rfc3339();
+        let undone = format!("{UNDONE}{at}|{by}|{key}");
+        audit.turso().execute(
+            "UPDATE flow_task_marks SET key = ?1 WHERE key = ?2 AND (?4 = '1' OR lower(marked_by) = lower(?3))",
+            &[&undone, &key, &by, &if any { "1" } else { "0" }],
+        )?;
+        let left = audit
+            .turso()
+            .query("SELECT key FROM flow_task_marks WHERE key = ?1", &[&key])?;
+        Ok(if left.is_empty() {
+            Undo::Undone
+        } else {
+            Undo::NotYours
+        })
+    }
 }
 
 /// 「済み」の印 1 つ
@@ -4160,7 +4206,7 @@ pub struct Mark {
 }
 
 /// その人が済みにした最近の印と、`mine` (その人が担当の行の key) に付いた最近の印。
-/// 新しい順に `limit` 件まで
+/// 新しい順に `limit` 件まで。練習の印は入れない
 pub fn recent_marks(
     audit: &AuditDb,
     by: &str,
@@ -4173,7 +4219,9 @@ pub fn recent_marks(
         &format!(
             "SELECT key, marked_by, marked_at FROM flow_task_marks
              WHERE marked_at >= ?1 AND lower(marked_by) = lower(?2) AND substr(key, 1, 7) <> '{UNDONE}'
-             ORDER BY marked_at DESC, key LIMIT {limit}"
+             AND substr(key, 1, {}) <> '{PRACTICE_MARK}'
+             ORDER BY marked_at DESC, key LIMIT {limit}",
+            PRACTICE_MARK.len()
         ),
         &[&since, &by],
     )?;

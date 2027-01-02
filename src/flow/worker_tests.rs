@@ -3217,7 +3217,7 @@ async fn 出し直した行の済みは前の印を置き換える() {
         let audit = audit.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                super::worker::save_mark(&audit, "J24c:1:1", by, again)
+                FlowState::new(true).save_mark(&audit, "J24c:1:1", by, again, chrono::Utc::now())
             })
             .await
             .unwrap()
@@ -3244,10 +3244,12 @@ async fn 対象から外れた済みも一覧に出し_印を読む前は戻さ�
     let flow = flow_with_config().await;
     for key in ["J23:41:1796000000", "J20c:42:2026-12-01:abc"] {
         let audit = audit.clone();
-        tokio::task::spawn_blocking(move || super::worker::save_mark(&audit, key, TESTER, false))
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::task::spawn_blocking(move || {
+            FlowState::new(true).save_mark(&audit, key, TESTER, false, chrono::Utc::now())
+        })
+        .await
+        .unwrap()
+        .unwrap();
     }
     let app = app_with_audit(flow, None, Some(audit));
     let tester = login(&app, TESTER).await;
@@ -4714,8 +4716,8 @@ async fn 練習の行は枠の中のステージから出て_hubspotの取引は
             .collect()
     };
 
-    let deals = store::load(&audit).await.unwrap().deals;
-    pf.refresh(&client, &audit, &deals, &[], false).await;
+    let s = store::load(&audit).await.unwrap();
+    pf.refresh(&client, &audit, &s, &[], false).await;
     let snap = pf.flow().snapshot();
     assert!(snap.as_of.is_some(), "{:?}", snap.problems);
     assert!(rows("J06").is_empty(), "HubSpot では未済のまま");
@@ -4731,8 +4733,8 @@ async fn 練習の行は枠の中のステージから出て_hubspotの取引は
         .await
         .unwrap());
     let before = st.lock().unwrap().requests.len();
-    let deals = store::load(&audit).await.unwrap().deals;
-    pf.refresh(&client, &audit, &deals, &[], false).await;
+    let s = store::load(&audit).await.unwrap();
+    pf.refresh(&client, &audit, &s, &[], false).await;
     let j06 = rows("J06");
     assert_eq!(j06.len(), 1, "{:?}", pf.flow().snapshot().problems);
     assert_eq!(j06[0].object_id, "7001");
@@ -4743,7 +4745,7 @@ async fn 練習の行は枠の中のステージから出て_hubspotの取引は
 
     // 枠が変わらなければ回さない
     let before = st.lock().unwrap().requests.len();
-    pf.refresh(&client, &audit, &deals, &[], false).await;
+    pf.refresh(&client, &audit, &s, &[], false).await;
     assert_eq!(st.lock().unwrap().requests.len(), before);
 
     let titles: Vec<String> = (pf.flow().snapshot().tasks.iter())
@@ -4874,4 +4876,265 @@ async fn 練習の取引は本物の一覧と件数から外れる() {
             (&json!(39), &json!("9001"))
         );
     }
+}
+
+/// 契約日は変えず、練習の日付だけを満了の 60 日前へ進めると継続の行が出る。戻すと消える
+#[tokio::test(flavor = "multi_thread")]
+async fn 練習の日付を満了の60日前へ進めると継続の行が出る() {
+    use super::practice::cycle::PracticeFlow;
+    use super::practice::{gate::StageTo, store};
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let today = store::now_at(None).date_naive();
+    let end = today + chrono::Duration::days(180);
+    let props = json!({
+        "dealname": "【練習】架空運輸", "pipeline": "21596025", "dealstage": "52016155",
+        "consultant": "201", "hubspot_owner_id": "101",
+        "contract_start_date": today.to_string(), "contract_expiration_date": end.to_string(),
+        "hs_v2_date_entered_current_stage": chrono::Utc::now().to_rfc3339()
+    });
+    let (client, _st) = start_fake(Fake {
+        objects: vec![(("deals".into(), "7001".into()), props)],
+        ..Default::default()
+    })
+    .await;
+    assert!(store::add(&audit, "7001", "boss@example.com")
+        .await
+        .unwrap());
+    let pf = PracticeFlow::default();
+    let stored = StoredSettings {
+        config: Some(config()),
+        ..Default::default()
+    };
+    pf.flow().set_settings(stored).await;
+    let j24 = || {
+        let snap = pf.flow().snapshot();
+        assert!(snap.as_of.is_some(), "{:?}", snap.problems);
+        (snap.tasks.iter()).any(|t| t.junction == "J24" && t.object_id == "7001")
+    };
+
+    let s = store::load(&audit).await.unwrap();
+    pf.refresh(&client, &audit, &s, &[], false).await;
+    assert!(!j24());
+    let steps = pf.steps(&client, &audit, &s).await.unwrap();
+    assert!(steps.windows(2).all(|w| w[0].date <= w[1].date));
+    let to = (steps.iter().find(|x| x.label == "満了の 60 日前")).unwrap();
+    assert_eq!(to.date, (end - chrono::Duration::days(60)).to_string());
+
+    // 進める: 枠の中で入ったステージの時刻も、練習の日付になる
+    let day = to.date.parse().unwrap();
+    store::set_clock(&audit, Some(day), "boss@example.com")
+        .await
+        .unwrap();
+    let s = store::load(&audit).await.unwrap();
+    pf.refresh(&client, &audit, &s, &[], false).await;
+    assert!(j24(), "{:?}", pf.flow().snapshot().problems);
+    let steps = pf.steps(&client, &audit, &s).await.unwrap();
+    assert!(steps.iter().all(|x| x.date > to.date), "過ぎた日は出さない");
+    let stage = StageTo {
+        pipeline_id: "21596025".into(),
+        stage_id: "52016155".into(),
+        label: "架空".into(),
+    };
+    let none = Default::default();
+    assert!(store::advance(&audit, "7001", None, Some(&stage), &none)
+        .await
+        .unwrap());
+    let s = store::load(&audit).await.unwrap();
+    let at = s.deals[0].values["hs_v2_date_entered_current_stage"].clone();
+    let at = super::detect::parse_hubspot_time(&at.unwrap()).unwrap();
+    assert_eq!(
+        at.with_timezone(&super::detect::jst()).date_naive(),
+        s.clock.unwrap()
+    );
+
+    // 戻す
+    assert!(
+        store::set_clock(&audit, Some(today - chrono::Duration::days(1)), "b")
+            .await
+            .is_err()
+    );
+    store::set_clock(&audit, None, "boss@example.com")
+        .await
+        .unwrap();
+    let s = store::load(&audit).await.unwrap();
+    pf.refresh(&client, &audit, &s, &[], false).await;
+    assert!(!j24());
+}
+
+/// 月に 1 回の行は、行の番号に取引の番号が入らず、練習と本物で同じになる。
+/// 練習の画面で押せる行を全部済みにしても、残す番号は全部分かれ、本物の側には何も付かない
+#[tokio::test(flavor = "multi_thread")]
+async fn 練習で付けた済みは_どの行でも本物と分かれる() {
+    use super::practice::{config::PracticeEnv, routes::router_with, store};
+    use super::worker::{recent_marks, Undo, PRACTICE_MARK};
+    use chrono::Datelike;
+    let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let (now, old) = (chrono::Utc::now(), chrono::Duration::days(20));
+    let entered = (now - old).to_rfc3339();
+    // 止めている先 (月に 1 回の行) と、満了の前の契約 (取引ごとの行)
+    let blocked = json!({
+        "dealname": "【練習】架空運輸", "pipeline": "753186575", "dealstage": "1095387444",
+        "createdate": entered, "hubspot_owner_id": "101",
+        "hs_v2_date_entered_current_stage": entered
+    });
+    let (start, end) = (
+        store::now_at(None).date_naive() - chrono::Duration::days(60),
+        store::now_at(None).date_naive() + chrono::Duration::days(70),
+    );
+    let running = json!({
+        "dealname": "【練習】架空倉庫", "pipeline": "21596025", "dealstage": "52016155",
+        "consultant": "201", "hubspot_owner_id": "101", "createdate": entered,
+        "contract_start_date": start.to_string(), "contract_expiration_date": end.to_string(),
+        "hs_v2_date_entered_current_stage": entered
+    });
+    let (client, _st) = start_fake(Fake {
+        objects: vec![
+            (("deals".into(), "7001".into()), blocked),
+            (("deals".into(), "7002".into()), running),
+        ],
+        ..Default::default()
+    })
+    .await;
+    for id in ["7001", "7002"] {
+        assert!(store::add(&audit, id, ADMIN).await.unwrap());
+    }
+    // 月の行が必ず出ている日 (来月の 20 日) まで進める
+    let day = store::now_at(None).date_naive().with_day(1).unwrap() + chrono::Months::new(1);
+    store::set_clock(&audit, day.with_day(20), ADMIN)
+        .await
+        .unwrap();
+
+    let pf: Arc<super::practice::cycle::PracticeFlow> = Arc::default();
+    let stored = StoredSettings {
+        config: Some(config()),
+        ..Default::default()
+    };
+    pf.flow().set_settings(stored).await;
+    let env: fn() -> PracticeEnv = || {
+        PracticeEnv::from_values(
+            Some("1"),
+            Some("x+1@example.com"),
+            Some(ADMIN),
+            None,
+            Some(ADMIN),
+        )
+    };
+    let mut state = crate::handlers::admin::contract_tests::test_state(Some(audit.clone()));
+    let inner = Arc::get_mut(&mut state).unwrap();
+    inner.hubspot = Some(client);
+    inner.config.allowed_domains = vec!["example.com".into()];
+    let access = CrmAccess::from_list("").with_test_role(ADMIN, CrmRole::Admin);
+    let app = Router::new()
+        .merge(router_with(access, env, pf.clone()))
+        .route("/__test/session", routing::post(inject))
+        .with_state(state)
+        .layer(SessionManagerLayer::new(MemoryStore::default()));
+    let boss = login(&app, ADMIN).await;
+    let uri = "/api/flow/practice/tasks";
+    let (s, v) = call(&app, "GET", uri, Some(&boss), false, "").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let keys: Vec<String> = (v["list"]["tasks"].as_array().unwrap().iter())
+        .filter(|t| t["can_mark_done"] == true)
+        .map(|t| t["key"].as_str().unwrap().to_string())
+        .collect();
+    let monthly = (keys.iter().find(|k| k.starts_with("J04h:owner:all:month:")))
+        .unwrap_or_else(|| panic!("月に 1 回の行が出ていない: {keys:?}"))
+        .clone();
+    assert!(keys.iter().any(|k| k.contains("7002")), "{keys:?}");
+
+    // 本物で先に済みにした月の行は、練習の画面では済みにならない
+    let real = Arc::new(FlowState::new(true));
+    let (r, a, k) = (real.clone(), audit.clone(), monthly.clone());
+    tokio::task::spawn_blocking(move || r.save_mark(&a, &k, TESTER, false, now))
+        .await
+        .unwrap()
+        .unwrap();
+    let again = FlowState::for_practice();
+    assert!(again.load_marks(&audit).await && !again.is_done(&monthly));
+
+    let post = |key: String, done: bool| {
+        let (app, boss) = (app.clone(), boss.clone());
+        async move {
+            let body = json!({ "key": key, "done": done }).to_string();
+            let uri = "/api/flow/practice/tasks/done";
+            let (s, v) = call(&app, "POST", uri, Some(&boss), true, &body).await;
+            assert_eq!(s, StatusCode::OK, "{key}: {v}");
+        }
+    };
+    for k in &keys {
+        post(k.clone(), true).await;
+    }
+    let saved = || -> Vec<String> {
+        let c = conn.lock().unwrap();
+        let mut q = c
+            .prepare("SELECT key FROM flow_task_marks WHERE marked_by <> ?1")
+            .unwrap();
+        let rows = q.query_map([TESTER], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    assert_eq!(saved().len(), keys.len());
+    assert!(
+        saved().iter().all(|k| k.starts_with(PRACTICE_MARK)),
+        "{:?}",
+        saved()
+    );
+    // 本物の側: 再起動しても、済みなのは本物で付けた 1 行だけ。「済みにしたもの」にも出ない
+    let after = FlowState::new(true);
+    assert!(after.load_marks(&audit).await);
+    for k in &keys {
+        assert_eq!(after.is_done(k), *k == monthly, "{k}");
+    }
+    let (a, old) = (audit.clone(), now - old);
+    let seen = tokio::task::spawn_blocking(move || recent_marks(&a, ADMIN, &[], old, 50))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(seen.is_empty(), "{seen:?}");
+    // 練習の側: 再起動しても済みのまま
+    let again = FlowState::for_practice();
+    assert!(again.load_marks(&audit).await && keys.iter().all(|k| again.is_done(k)));
+
+    // 本物の口からは、練習の印を戻せない。練習で戻しても、本物の印は残る
+    let (r, a, k) = (real, audit.clone(), format!("{PRACTICE_MARK}{monthly}"));
+    let undo = tokio::task::spawn_blocking(move || r.undo_mark(&a, &k, ADMIN, true));
+    assert_eq!(undo.await.unwrap(), Ok(Undo::NotYours));
+    post(monthly.clone(), false).await;
+    let after = FlowState::new(true);
+    assert!(after.load_marks(&audit).await && after.is_done(&monthly));
+    let again = FlowState::for_practice();
+    assert!(again.load_marks(&audit).await && !again.is_done(&monthly));
+}
+
+/// 「済み」の表に書くのは、番号を分ける [`FlowState::save_mark`]・[`FlowState::undo_mark`] だけ。
+/// 直接書く所が増えると、練習の分け忘れになる
+#[test]
+fn 済みの表に直接書く所が増えていない() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("worker_tests.rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                let words: Vec<&str> = text.split_whitespace().collect();
+                for w in words.windows(3) {
+                    let w = w.join(" ").to_uppercase();
+                    if w.contains("INTO FLOW_TASK_MARKS") || w.contains("UPDATE FLOW_TASK_MARKS") {
+                        out.push(p.file_name().unwrap().to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut out,
+    );
+    out.sort();
+    out.dedup();
+    assert_eq!(out, ["worker.rs"]);
+    let worker = include_str!("worker.rs");
+    assert_eq!(worker.matches("INTO flow_task_marks").count(), 1);
+    assert_eq!(worker.matches("UPDATE flow_task_marks").count(), 1);
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Days, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -11,10 +11,15 @@ use super::gate::{Act, StageTo};
 use crate::audit::{now_iso8601, AuditDb};
 use crate::crm::talk_review::store::blocking;
 use crate::flow::actions::{self, FlowActionState, FlowActionStatus};
+use crate::flow::detect::jst;
 
 const KEY_DEALS: &str = "practice_deals";
 /// 一覧の保存とぶつからず、いつでも押せるように鍵を分ける
 const KEY_STOP: &str = "practice_stop";
+/// 練習の日付 (YYYY-MM-DD)。空なら実際の日付
+const KEY_CLOCK: &str = "practice_clock";
+/// 練習の日付を進められる先 (仮)
+const CLOCK_MAX_DAYS: u64 = 3 * 366;
 const RUNNING: &str = "running";
 const STOPPED: &str = "stopped";
 pub const MAX_DEALS: usize = 20;
@@ -57,8 +62,8 @@ fn enter(
     into: &mut BTreeMap<String, Option<String>>,
     (pipeline, stage): (&str, &str),
     to: &StageTo,
+    at: String,
 ) {
-    let at = now_iso8601();
     for (k, v) in [
         (pipeline.to_string(), to.pipeline_id.clone()),
         (stage.to_string(), to.stage_id.clone()),
@@ -67,6 +72,11 @@ fn enter(
     ] {
         into.insert(k, Some(v));
     }
+}
+
+/// 枠の中でステージに入った時刻。翌営業日・90 日後などの行が出るよう、練習の時計で付ける
+fn entered_at(clock: Option<NaiveDate>) -> String {
+    (now_at(clock).with_timezone(&Utc)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 const DEAL_STAGE: (&str, &str) = ("pipeline", "dealstage");
@@ -89,8 +99,18 @@ pub struct PracticeState {
     pub stop_by: String,
     pub stop_at: String,
     pub deals: Vec<PracticeDeal>,
+    /// 練習の日付。None なら実際の日付
+    pub clock: Option<NaiveDate>,
     /// 読んだときの一覧の中身 (保存するとき、変わっていないことを確かめる)
     raw: String,
+}
+
+/// 練習の時計が指す今。日付だけを替え、時刻は実際のまま
+pub fn now_at(clock: Option<NaiveDate>) -> DateTime<FixedOffset> {
+    let now = Utc::now().with_timezone(&jst());
+    clock
+        .and_then(|d| d.and_time(now.time()).and_local_timezone(jst()).single())
+        .unwrap_or(now)
 }
 
 fn text(r: &std::collections::HashMap<String, Value>, k: &str) -> String {
@@ -101,8 +121,8 @@ fn text(r: &std::collections::HashMap<String, Value>, k: &str) -> String {
 pub async fn load(audit: &AuditDb) -> Result<PracticeState, String> {
     blocking(audit, |t| {
         let rows = t.query(
-            "SELECT key, value, updated_by, updated_at FROM flow_settings WHERE key IN (?1, ?2)",
-            &[&KEY_DEALS, &KEY_STOP],
+            "SELECT key, value, updated_by, updated_at FROM flow_settings WHERE key IN (?1, ?2, ?3)",
+            &[&KEY_DEALS, &KEY_STOP, &KEY_CLOCK],
         )?;
         let mut s = PracticeState::default();
         for r in &rows {
@@ -110,6 +130,11 @@ pub async fn load(audit: &AuditDb) -> Result<PracticeState, String> {
             if text(r, "key") == KEY_DEALS {
                 s.deals = serde_json::from_str(&value).map_err(|_| "練習の一覧の形が違います")?;
                 s.raw = value;
+            } else if text(r, "key") == KEY_CLOCK {
+                if !value.is_empty() {
+                    let d = value.parse().map_err(|_| "練習の日付の形が違います")?;
+                    s.clock = Some(d);
+                }
             } else {
                 // 知らない値は止まっているとみなす
                 s.stopped = value != RUNNING;
@@ -132,6 +157,32 @@ pub async fn set_stopped(audit: &AuditDb, stopped: bool, by: &str) -> Result<(),
         )
     })
     .await
+}
+
+/// 練習の日付を決める (None なら実際の日付に戻す)。実際の今日より前と、先すぎる日は断る
+pub async fn set_clock(
+    audit: &AuditDb,
+    day: Option<NaiveDate>,
+    by: &str,
+) -> Result<(), &'static str> {
+    let today = now_at(None).date_naive();
+    if day.is_some_and(|d| d < today) {
+        return Err("実際の今日より前の日には戻せません");
+    }
+    if day.is_some_and(|d| today + Days::new(CLOCK_MAX_DAYS) < d) {
+        return Err("先の日すぎます。3 年先までにしてください");
+    }
+    let value = day.map(|d| d.to_string()).unwrap_or_default();
+    let by = by.to_string();
+    blocking(audit, move |t| {
+        t.execute(
+            "INSERT INTO flow_settings (key, value, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            &[&KEY_CLOCK, &value, &by, &now_iso8601()],
+        )
+    })
+    .await
+    .map_err(|_| "練習の日付を残せたか確かめられません。読み直してください")
 }
 
 /// 一覧を入れ替える。読んだ後にほかの保存が入っていれば何もせず `false`
@@ -197,7 +248,7 @@ pub(super) async fn add_made(
         (d.made_from, d.made_kind) = (from.into(), kind.id().into());
         if let Some(to) = kind.frame_stage().filter(|_| d.stage_label.is_empty()) {
             d.stage_label = to.label.clone();
-            enter(&mut d.values, DEAL_STAGE, &to);
+            enter(&mut d.values, DEAL_STAGE, &to, entered_at(s.clock));
         }
         s.deals.push(d);
         if save(audit, &s, by).await? {
@@ -222,6 +273,7 @@ pub(in crate::flow) async fn advance(
     values: &BTreeMap<String, Option<String>>,
 ) -> Result<bool, String> {
     let mut s = load(audit).await?;
+    let at = entered_at(s.clock);
     let d = (s.deals.iter_mut())
         .find(|d| d.id == deal_id)
         .ok_or("練習の一覧にありません")?;
@@ -237,7 +289,7 @@ pub(in crate::flow) async fn advance(
     };
     into.extend(values.clone());
     if let Some(to) = stage {
-        enter(into, names, to);
+        enter(into, names, to, at);
     }
     save(audit, &s, actions::BY_AUTO).await
 }
