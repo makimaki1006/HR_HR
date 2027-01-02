@@ -78,6 +78,7 @@ pub(crate) fn router_with(
         .route("/api/flow/tasks/{key}/draft/act", routing::post(act))
         .route("/api/flow/tasks/{key}/draft/settle", routing::post(settle))
         .route("/api/flow/tasks/{key}/draft/file", routing::get(file))
+        .route("/api/flow/tasks/{key}/draft/ai", routing::post(ai_note))
         .route("/api/flow/records/{deal_id}", routing::get(get_records))
         .route(
             "/api/flow/records/{deal_id}/{kind}",
@@ -296,6 +297,38 @@ async fn file(
         ),
     ];
     (headers, f.content().to_vec()).into_response()
+}
+
+/// 1on1 の材料で開いた 1 人分の AI のまとめ。見られるのは、その下書きの担当 (ユニット長) と管理者だけ
+async fn ai_note(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Path(key): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Err(r) = csrf(&request) {
+        return r;
+    }
+    let v = match who(&session, &state, &ctx, false).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let task = match task_of(&ctx, &key) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if !access::is_owner(&state, &ctx.flow, &task, &v).await {
+        return owner_only();
+    }
+    let req: FlowAiRequest = match read_json(request).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    match one_on_one::ai_for(&key, &req.draft_id).await {
+        Some(note) => ok(note),
+        None => draft_changed(),
+    }
 }
 
 fn owner_only() -> Response {

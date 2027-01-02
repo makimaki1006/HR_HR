@@ -1400,6 +1400,27 @@ async fn ユニットごとの下書きは今のユニット長だけが見ら�
     assert_eq!(d["viewer_is_owner"], true, "{d}");
     // 一覧の担当でも、今の対応で確かめていないユニットは見られない
     assert_eq!(open(two.clone(), "第2").await["viewer_is_owner"], false);
+    // AI のまとめの口も同じ範囲
+    let ai = |who: String| {
+        let uri = format!(
+            "/api/flow/tasks/{}/draft/ai",
+            urlencoding::encode("J05b:cal:第1:2026-12-18")
+        );
+        let e = &e;
+        async move {
+            e.send(
+                "POST",
+                &uri,
+                Some(&who),
+                true,
+                json!({"draft_id": "person_1"}),
+            )
+            .await
+            .0
+        }
+    };
+    assert_eq!(ai(one.clone()).await, StatusCode::OK);
+    assert_eq!(ai(two.clone()).await, StatusCode::FORBIDDEN);
     // 第1 のユニット長を替えた (一覧はまだ前の人のまま)
     lead("第1", TESTER2);
     let d = open(one.clone(), "第1").await;

@@ -1,26 +1,18 @@
 // 案件の記録。「やること」の行が消えた後でも、取引 1 件の HR_HR 側の記録を開いて直す所（/app/flow?records=取引ID）。
 // 直した人と前の値・作った会議も並べる。見られるのは担当と管理者だけ（API が断る）。HubSpot には書かない。
 import { useCallback, useEffect, useState } from "react";
-import { apiGet, apiPut, ApiHttpError, type ApiError, type ApiResult } from "../../api/client";
+import { apiGet, apiPut, type ApiResult } from "../../api/client";
 import type { FlowDealRecords } from "../../generated/FlowDealRecords";
 import type { FlowRecordKind } from "../../generated/FlowRecordKind";
 import type { FlowTask } from "../../generated/FlowTask";
 import { formatDateTimeJst } from "../job-copy/format";
 import { OutLink } from "../job-copy/Pressable";
 import { safeHref } from "./draftParts";
-import { formatCount } from "./flowModel";
+import { errorText, formatCount } from "./flowModel";
 import { dealRecordsUrl, parseDealId } from "./dealRecordsUrl";
 import CancelApproval from "./drafts/CancelApproval";
 import { BookingForm, cancelValueText, DecisionForm, ReasonForm, RefundedForm, RequestForm, type ReasonKind } from "./drafts/cancelForms";
 import "./drafts.css";
-
-function errorText(error: ApiError, fallback: string): string {
-  if (error instanceof ApiHttpError) {
-    const body = error.body as { message?: unknown } | null | undefined;
-    if (typeof body?.message === "string") return body.message;
-  }
-  return fallback;
-}
 
 /** 記録の値を人が読む形にする。 */
 function valueText(kind: FlowRecordKind | undefined, value: string): string {

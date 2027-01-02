@@ -729,7 +729,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `FLOW_MAEKAKU_SLACK` | `button`・`auto` | 前日確認のまとめの投稿 | `FLOW_ENABLED=1`・監査 DB・Bot のトークン・投稿先のチャンネル (Bot を入れておく)。`auto` で、営業日の朝に今日と翌営業日の商談を、夕方に翌営業日の商談を 1 通ずつ送る (時刻は設定 `maekaku.slack_time` 既定 08:00 と `maekaku.evening_time` 既定 16:00。夕方は空にすると送らない)。「送れた」と言えない日 (出ていない・届いたか分からない・始められない) は、理由を付けて管理者の「土台の止まりの見張り」とオーナーの朝の知らせに出る | `src/flow/drafts/premeeting.rs` |
 | `FLOW_MAEKAKU_AI` | `auto` (`button` では呼ばない) | 前日確認の判定に MiniMax を使う。通話の文字起こしが HubSpot に残っていなければ Zoom から取る (HubSpot には書かない)。呼ぶのは、人が下書きを開いたときと、`FLOW_MAEKAKU_SLACK=auto` のまとめを作るとき。1 通話につき 1〜2 回 | `MINIMAX_API_KEY`・`ZOOM_ACCOUNT_ID`・`ZOOM_CLIENT_ID`・`ZOOM_CLIENT_SECRET` (Zoom が無いと、多くの取引が「要確認」になる) | `src/flow/drafts/premeeting.rs` |
 | `FLOW_MEETING_PREP_AI` | `button`・`auto` | 商談の下調べの 1 枚に MiniMax を使い、会社のサイトも読む | `MINIMAX_API_KEY` | `src/flow/drafts/meeting_prep.rs` |
-| `FLOW_ONE_ON_ONE_AI` | `auto` (`button` では呼ばない) | 1on1 の材料に MiniMax のまとめを足す | `MINIMAX_API_KEY` | `src/flow/drafts/one_on_one.rs` |
+| `FLOW_ONE_ON_ONE_AI` | `auto` (`button` では呼ばない) | 1on1 の材料で、名前を開いた人の分だけ MiniMax のまとめを作る (同じ人は 1 日 1 回、同時に 2 人まで) | `MINIMAX_API_KEY` | `src/flow/drafts/one_on_one.rs` |
 | `FLOW_WRITE_OWNER` | なし (何を書いても `off`) | 取引の担当は書かない。案を見せるだけで、人が HubSpot で直す | - | `src/flow/drafts/apo_handover.rs` |
 | `FLOW_WRITE_TARGETS` | なし (何を書いても `off`) | 目標の表には書かない。案をファイルで渡すだけ | - | `src/flow/drafts/targets.rs` |
 

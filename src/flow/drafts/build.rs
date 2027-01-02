@@ -338,8 +338,6 @@ impl Drafts {
         let normal =
             Duration::from_secs(60 * dc.setting(&DRAFT_CACHE_MINUTES).as_u64().unwrap_or(30));
         let failed = groups.iter().any(|g| g.error.is_some());
-        // 裏で AI の答えを待っている下書きは長く覚えない (答えが出た後も、前の「作っています」を出し続けないため)
-        let pending = groups.iter().any(|g| g.drafts.iter().any(|d| d.pending));
         let problems = if dc.unread {
             vec!["HR_HR 側の記録（予定日・前に押した結果など）を読めませんでした。「入っていない」とは限りません。1 分ほど待ってから作り直してください".to_string()]
         } else {
@@ -347,7 +345,7 @@ impl Drafts {
         };
         Entry {
             at: Instant::now(),
-            ttl: view_ttl(failed || pending || dc.unread, normal),
+            ttl: view_ttl(failed || dc.unread, normal),
             act_ttl: if dc.unread {
                 ERROR_TTL.min(normal)
             } else {

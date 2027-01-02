@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, it } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
 import type { FlowDraft } from "../../../generated/FlowDraft";
 import type { FlowTask } from "../../../generated/FlowTask";
 import OneOnOne from "./OneOnOne";
@@ -26,7 +26,11 @@ function show(n: number) {
   );
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 it("人が多いときは名前だけを並べ、探して開いた人の分を出す", () => {
   show(20);
@@ -41,8 +45,28 @@ it("人が多いときは名前だけを並べ、探して開いた人の分を�
   expect(screen.getByText("中身15番")).toBeTruthy();
 });
 
-it("ユニットの人数なら、今までどおり全員分を並べる", () => {
+it("AI のまとめは、開いた人の分だけを頼み、できるまで聞き直す", async () => {
+  vi.useFakeTimers();
+  const answers = [
+    { state: "making", text: "作っています", lines: [] },
+    { state: "ready", text: "読み違いがあり得ます", lines: ["架空の話題"] },
+  ];
+  const sent: unknown[] = [];
+  vi.stubGlobal("fetch", (_: string, init: RequestInit) => {
+    sent.push(JSON.parse(init.body as string));
+    return Promise.resolve(Response.json(answers[sent.length - 1]));
+  });
   show(3);
-  expect(screen.getByText("中身2番")).toBeTruthy();
   expect(screen.queryByRole("searchbox")).toBeNull();
+  expect(sent).toEqual([]);
+  const box = screen.getByText(/架空 2号さん/).closest("details");
+  if (box === null) throw new Error("details");
+  box.open = true;
+  fireEvent(box, new Event("toggle"));
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(screen.getByText("作っています")).toBeTruthy();
+  await act(() => vi.advanceTimersByTimeAsync(20_000));
+  expect(screen.getByText("架空の話題")).toBeTruthy();
+  expect(screen.getByText("読み違いがあり得ます")).toBeTruthy();
+  expect(sent).toEqual([{ draft_id: "person_2" }, { draft_id: "person_2" }]);
 });
