@@ -97,9 +97,26 @@ impl Stages {
         ids.into_iter().cloned().collect()
     }
 
+    fn label(&self, stage: &str) -> String {
+        (self.0.get(stage)).map_or("名前の分からないステージ".into(), |(_, l)| {
+            l.clone()
+        })
+    }
+
     fn kind(&self, stage: &str) -> Kind {
         self.0.get(stage).map_or(Kind::Other, |(k, _)| *k)
     }
+}
+
+/// 請求書をもう送ったか
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sent {
+    /// まだ送っていない
+    No,
+    /// 送ったか分からない
+    Unsure,
+    /// 送った・入金済み
+    Yes,
 }
 
 /// 債権 1 件 (支払い 1 回分)
@@ -108,6 +125,9 @@ pub(crate) struct Receivable {
     pub(crate) id: String,
     pub(crate) company: String,
     pub(crate) kind: Kind,
+    /// 今のステージの名前 (人に見せる)
+    pub(crate) stage: String,
+    pub(crate) plan: String,
     /// 何回目の支払いか (名前から。読めなければ None)
     pub(crate) nth: Option<usize>,
     /// 請求金額 (税込、1 回分)
@@ -127,6 +147,19 @@ pub(crate) struct Receivable {
 }
 
 impl Receivable {
+    /// 請求書をもう送ったか。発送のステージと、番号 (ふつうは請求書を出した後に入る) が入っている請求の前のものは、
+    /// 言い切れないので「分からない」にする
+    pub(crate) fn sent(&self) -> Sent {
+        match self.kind {
+            Kind::Before if self.stage == "請求書発送" || self.invoice_no.is_some() => {
+                Sent::Unsure
+            }
+            Kind::Before => Sent::No,
+            Kind::Waiting | Kind::Unpaid | Kind::Paid => Sent::Yes,
+            Kind::Other => Sent::Unsure,
+        }
+    }
+
     /// 約束日が先なら、その日
     pub(crate) fn waits_until(&self, today: NaiveDate) -> Option<NaiveDate> {
         self.promised_on.filter(|d| *d >= today)
@@ -185,6 +218,7 @@ fn properties(stages: &Stages) -> Vec<String> {
         "seikyuushobangou",
         "planned_deposit_date",
         "consultant",
+        "contract_plan",
     ]
     .map(String::from)
     .into();
@@ -230,6 +264,8 @@ fn parse(id: &str, get: impl Fn(&str) -> Option<String>, stages: &Stages) -> Opt
         id: id.into(),
         company: text("company_name").unwrap_or_else(|| format!("取引 {id}")),
         kind,
+        stage: stages.label(&stage),
+        plan: text("contract_plan").unwrap_or_default(),
         nth,
         amount,
         invoice_no: text("seikyuushobangou"),
@@ -316,7 +352,71 @@ pub(crate) async fn before_billing(
     by: By,
     until: NaiveDate,
 ) -> Result<(Vec<Receivable>, bool), HubSpotError> {
-    let ids = stages.ids(&[Kind::Before]);
+    dated(client, stages, &[Kind::Before], by, None, until).await
+}
+
+/// 請求日が `from` から `to` まで (両端を含む) の請求の全部。キャンセル・請求無し・回収不能は入らない
+pub(crate) async fn billed_between(
+    client: &HubSpotClient,
+    stages: &Stages,
+    (from, to): (NaiveDate, NaiveDate),
+) -> Result<(Vec<Receivable>, bool), HubSpotError> {
+    let kinds = [Kind::Before, Kind::Waiting, Kind::Unpaid, Kind::Paid];
+    dated(client, stages, &kinds, By::Billed, Some(from), to).await
+}
+
+/// `from` から後に「着金済み」に入った債権
+pub(crate) async fn paid_since(
+    client: &HubSpotClient,
+    stages: &Stages,
+    from: NaiveDate,
+) -> Result<(Vec<Receivable>, bool), HubSpotError> {
+    let ms = (from.and_hms_opt(0, 0, 0))
+        .and_then(|t| t.and_local_timezone(super::detect::jst()).single())
+        .map_or(0, |t| t.timestamp_millis());
+    let groups = (stages.ids(&[Kind::Paid]).iter())
+        .map(|s| {
+            json!({"filters": [
+                {"propertyName": "dealstage", "operator": "EQ", "value": s},
+                {"propertyName": format!("hs_v2_date_entered_{s}"), "operator": "GTE", "value": ms.to_string()},
+            ]})
+        })
+        .collect();
+    search(client, stages, groups, &mut ReadStats::default()).await
+}
+
+/// 計上の取引 `ids` の債権の中身。債権の無い取引は空の一覧
+pub(crate) async fn bills_of(
+    client: &HubSpotClient,
+    stages: &Stages,
+    ids: &[String],
+) -> Result<HashMap<String, Vec<Receivable>>, HubSpotError> {
+    let linked = client
+        .batch_association_ids_complete("deals", "deals", ids)
+        .await?;
+    let all: BTreeSet<String> = linked.values().flatten().cloned().collect();
+    let rows = by_ids(client, stages, &all.into_iter().collect::<Vec<_>>()).await?;
+    let rows: HashMap<&str, &Receivable> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
+    Ok(ids
+        .iter()
+        .map(|id| {
+            let to = linked.get(id).into_iter().flatten();
+            let of = to.filter_map(|t| rows.get(t.as_str()).map(|r| (*r).clone()));
+            (id.clone(), of.collect())
+        })
+        .collect())
+}
+
+/// `by` の日が `from` (無ければいつからでも) から `until` までの債権 (古い順)
+async fn dated(
+    client: &HubSpotClient,
+    stages: &Stages,
+    kinds: &[Kind],
+    by: By,
+    from: Option<NaiveDate>,
+    until: NaiveDate,
+) -> Result<(Vec<Receivable>, bool), HubSpotError> {
+    let ids = stages.ids(kinds);
     if ids.is_empty() {
         return Ok((vec![], false));
     }
@@ -325,16 +425,21 @@ pub(crate) async fn before_billing(
         By::Due => "nyuukin",
     };
     // 日付型の項目は UTC 0 時のミリ秒で比べる
-    let ms = until
-        .and_hms_opt(0, 0, 0)
-        .map_or(0, |t| t.and_utc().timestamp_millis())
-        .to_string();
+    let ms = |d: NaiveDate| {
+        d.and_hms_opt(0, 0, 0)
+            .map_or(0, |t| t.and_utc().timestamp_millis())
+            .to_string()
+    };
     let all: Vec<Value> = names(prefix)
         .map(|p| {
-            json!({"filters": [
-                {"propertyName": "dealstage", "operator": "IN", "values": ids},
-                {"propertyName": p, "operator": "LTE", "value": ms},
-            ]})
+            let mut filters = vec![
+                json!({"propertyName": "dealstage", "operator": "IN", "values": ids}),
+                json!({"propertyName": p, "operator": "LTE", "value": ms(until)}),
+            ];
+            if let Some(from) = from {
+                filters.push(json!({"propertyName": p, "operator": "GTE", "value": ms(from)}));
+            }
+            json!({ "filters": filters })
         })
         .collect();
     let (mut out, mut cut, mut stats) = (Vec::new(), false, ReadStats::default());
@@ -349,7 +454,8 @@ pub(crate) async fn before_billing(
         By::Due => r.due_on,
     };
     let mut seen = HashSet::new();
-    out.retain(|r| on(r).is_some_and(|d| d <= until) && seen.insert(r.id.clone()));
+    let fits = |d: NaiveDate| d <= until && from.is_none_or(|f| d >= f);
+    out.retain(|r| on(r).is_some_and(fits) && seen.insert(r.id.clone()));
     out.sort_by_key(|r| (on(r), r.company.clone(), r.id.clone()));
     Ok((out, cut))
 }
@@ -446,11 +552,10 @@ async fn kinds(
                 return None;
             }
             let stage = v("dealstage");
-            let label = stages.0.get(&stage).map(|(_, l)| l.clone());
             let of = Linked {
                 id: r.id.clone(),
                 kind: stages.kind(&stage),
-                stage: label.unwrap_or_else(|| "名前の分からないステージ".into()),
+                stage: stages.label(&stage),
             };
             Some((r.id, of))
         })

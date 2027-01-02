@@ -40,7 +40,13 @@
 //! - 担当者の食い違い (HubSpot の Call の担当者と印の担当者が違う) は、いまは件数を [`RankStatus`] に出すだけ。
 //!
 //! ## 外に出る動き
-//! なし (HubSpot と監査 Turso の読み取りだけ。点はプロセス内に持ち、保存しない)。
+//! なし (HubSpot と監査 Turso の読み取りだけ)。
+//!
+//! ## 再起動しても点が消えないように
+//! 作った表 (枠ごとの件数だけ。取引・人・会社の名前は入らない) を、監査 Turso の `flow_settings` の 1 行
+//! ([`SAVED_KEY`]) に残し、起動したときに戻す。書くのは作り直すたびに 1 回 (ふつう 1 日 1 回)。
+//! 設定が変わった・作ってから [`SAVED_DAYS`] 日を過ぎた表は使わない。発信そのものは残さないので、
+//! 起動の後の読み直しは今までどおり (時間帯も同じ)。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -248,6 +254,8 @@ pub struct ContactScore {
     pub prior_contacts: u32,
     /// 寄せた先の枠 (`slot` / `industry` / `overall`)。枠をそのまま使ったときは空
     pub prior_basis: String,
+    /// 点の表を作った日 (JST。YYYY-MM-DD)
+    pub built_on: String,
 }
 
 /// 枠ごとの接触率の表
@@ -323,6 +331,7 @@ impl Table {
                 prior_dials: 0,
                 prior_contacts: 0,
                 prior_basis: String::new(),
+                built_on: String::new(),
             });
         }
         let by_slot = self
@@ -353,6 +362,7 @@ impl Table {
                 prior_dials: prior.dials,
                 prior_contacts: prior.contacts,
                 prior_basis: prior_basis.to_string(),
+                built_on: String::new(),
             });
         }
         let rate = (f64::from(cell.contacts) + w * prior.rate()) / (f64::from(cell.dials) + w);
@@ -364,6 +374,7 @@ impl Table {
             prior_dials: prior.dials,
             prior_contacts: prior.contacts,
             prior_basis: prior_basis.to_string(),
+            built_on: String::new(),
         })
     }
 }
@@ -1416,6 +1427,147 @@ async fn build(
     })
 }
 
+/// 残した表の鍵 (`flow_settings`)
+const SAVED_KEY: &str = "call_rank_table";
+/// 残した表を使う日数 (仮。表は 90 日分なので、数日古くても点はほとんど変わらない)
+const SAVED_DAYS: i64 = 7;
+/// 残す大きさの上限 (監査 Turso の 1 行に入る大きさ)
+const SAVED_MAX_BYTES: usize = 900_000;
+
+/// 残す形。件数だけを持つ
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    /// 点の作り方 ([`saved_rule`])。違えば使わない
+    rule: String,
+    built_at: DateTime<Utc>,
+    from: NaiveDate,
+    to: NaiveDate,
+    marks: usize,
+    /// (業種, 曜日, 時間帯, 発信, 接触)
+    cells: Vec<(String, u8, u8, u32, u32)>,
+    /// (曜日, 時間帯, 発信, 接触)
+    slots: Vec<(u8, u8, u32, u32)>,
+    /// (業種, 発信, 接触)
+    industries: Vec<(String, u32, u32)>,
+    overall: (u32, u32),
+}
+
+/// 表の中身が変わる設定。最低件数・寄せる強さは点を出すときに使うので入れない
+fn saved_rule(cfg: &RankConfig) -> String {
+    format!(
+        "1|{}|{}|{}|{}",
+        cfg.lookback_days, cfg.slot_hours, cfg.industry_property, cfg.settle_days
+    )
+}
+
+impl Saved {
+    fn of(b: &Built, cfg: &RankConfig) -> Self {
+        let t = &b.table;
+        Self {
+            rule: saved_rule(cfg),
+            built_at: b.built_at,
+            from: b.from,
+            to: b.to,
+            marks: b.marks,
+            cells: (t.cells.iter())
+                .map(|((i, w, h), n)| (i.clone(), *w, *h, n.dials, n.contacts))
+                .collect(),
+            slots: (t.slots.iter())
+                .map(|((w, h), n)| (*w, *h, n.dials, n.contacts))
+                .collect(),
+            industries: (t.industries.iter())
+                .map(|(i, n)| (i.clone(), n.dials, n.contacts))
+                .collect(),
+            overall: (t.overall.dials, t.overall.contacts),
+        }
+    }
+
+    /// 使ってよければ表に戻す
+    fn restore(self, cfg: &RankConfig, now: DateTime<Utc>) -> Option<Built> {
+        let age = now - self.built_at;
+        if self.rule != saved_rule(cfg)
+            || age < ChronoDuration::zero()
+            || age > ChronoDuration::days(SAVED_DAYS)
+            || self.overall.0 == 0
+        {
+            return None;
+        }
+        let n = |dials, contacts| Tally { dials, contacts };
+        let table = Table {
+            cells: (self.cells.into_iter())
+                .map(|(i, w, h, d, c)| ((i, w, h), n(d, c)))
+                .collect(),
+            slots: (self.slots.into_iter())
+                .map(|(w, h, d, c)| ((w, h), n(d, c)))
+                .collect(),
+            industries: (self.industries.into_iter())
+                .map(|(i, d, c)| (i, n(d, c)))
+                .collect(),
+            overall: n(self.overall.0, self.overall.1),
+        };
+        Some(Built {
+            kept: table.overall,
+            table,
+            built_at: self.built_at,
+            from: self.from,
+            to: self.to,
+            marks: self.marks,
+            owner_mismatch: 0,
+            before_marks: 0,
+            repeats: 0,
+            first_mark_day: None,
+        })
+    }
+}
+
+/// 今の表を残す。残せなくても、点はそのまま使える
+async fn save_table(audit: &AuditDb, cfg: &RankConfig) {
+    let Some(text) = table().and_then(|b| serde_json::to_string(&Saved::of(&b, cfg)).ok()) else {
+        return;
+    };
+    if text.len() > SAVED_MAX_BYTES {
+        tracing::warn!(
+            bytes = text.len(),
+            "[call rank] 表が大きいので残しませんでした"
+        );
+        return;
+    }
+    let bytes = text.len();
+    let saved = blocking(audit, move |t| {
+        t.execute(
+            "INSERT INTO flow_settings (key, value, updated_by, updated_at) VALUES (?1, ?2, 'call_rank', ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by,
+               updated_at = excluded.updated_at",
+            &[&SAVED_KEY, &text, &Utc::now().to_rfc3339()],
+        )
+    })
+    .await;
+    match saved {
+        Ok(()) => tracing::info!(bytes, "[call rank] 点の表を残した"),
+        Err(e) => tracing::warn!(error = %e, "[call rank] 点の表を残せなかった"),
+    }
+}
+
+/// 残してある表を読む。無い・使えない・読めないときは `None` (作り直しを待つ)
+async fn load_table(audit: &AuditDb, cfg: &RankConfig, now: DateTime<Utc>) -> Option<Built> {
+    let rows = blocking(audit, |t| {
+        t.query(
+            "SELECT value FROM flow_settings WHERE key = ?1",
+            &[&SAVED_KEY],
+        )
+    })
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "[call rank] 残した表を読めなかった");
+            return None;
+        }
+    };
+    let saved: Saved = serde_json::from_str(&s(rows.first()?, "value")?).ok()?;
+    saved.restore(cfg, now)
+}
+
 /// 作った表を使ってよいか。表に入った発信が 0 本なら作れなかった扱いにする
 /// (前の表を残す。前の表も無ければ、架電一覧は「まだ用意できていない」と出す)。
 /// 印がまだ無い・読めた発信が無いときに、空の表で「できた」とすると、点の無い行が何も知らせずに元の順で並ぶ
@@ -1490,6 +1642,23 @@ pub fn until_off_hours(now: DateTime<Utc>) -> Duration {
     (target - now).to_std().unwrap_or(Duration::ZERO)
 }
 
+/// 前の起動の表を戻せたとき: 夜の空いた時間 (3:20〜6:00 JST) まで待つ。その間なら 0。
+/// 0:10〜3:15 (コンサルKPI の夜の更新など) と 7:00〜9:30 は、ほかの読み取りと重なるので使わない
+fn until_night(now: DateTime<Utc>) -> Duration {
+    let jst = (now + ChronoDuration::hours(9)).naive_utc();
+    let at = |h, m| chrono::NaiveTime::from_hms_opt(h, m, 0).expect("time");
+    let start = jst.date().and_time(at(3, 20));
+    if jst >= start && jst.time() < at(6, 0) {
+        return Duration::ZERO;
+    }
+    let next = if jst < start {
+        start
+    } else {
+        start + ChronoDuration::days(1)
+    };
+    (next - jst).to_std().unwrap_or(Duration::ZERO)
+}
+
 /// 次の作り直しの時刻 (JST の `hour` 時) までの時間
 pub fn until_next_rebuild(now: DateTime<Utc>, hour: u32) -> Duration {
     let jst = now + ChronoDuration::hours(9);
@@ -1528,12 +1697,24 @@ pub fn spawn_worker(state: Arc<AppState>) {
         "[call rank] 架電の点の作り直しを始める"
     );
     tokio::spawn(async move {
-        // 初回の 90 日分は、朝の業務時間 (8〜19 時 JST) には始めない
-        let wait = until_off_hours(Utc::now());
+        // 前の起動で残した表があれば、読み直しを待たずに使う
+        let saved = load_table(&audit, &cfg, Utc::now()).await;
+        let restored = saved.is_some();
+        if let Some(b) = saved {
+            tracing::info!(built_at = %b.built_at, dials = b.kept.dials, "[call rank] 残した表を戻した");
+            *store().built.lock().expect("call rank built") = Some(Arc::new(b));
+        }
+        // 初回の 90 日分は、表を戻せていれば夜の空いた時間まで、無ければ業務時間 (8〜19 時 JST) の後まで待つ
+        let wait = if restored {
+            until_night(Utc::now())
+        } else {
+            until_off_hours(Utc::now())
+        };
         if !wait.is_zero() {
             tracing::info!(
                 secs = wait.as_secs(),
-                "[call rank] 初回の読み込みは 19 時を過ぎてから始める"
+                restored,
+                "[call rank] 初回の読み込みは空いた時間まで待つ"
             );
             tokio::time::sleep(wait).await;
         }
@@ -1559,6 +1740,7 @@ pub fn spawn_worker(state: Arc<AppState>) {
                             industries = s.industries,
                             "[call rank] 点の表を作り直した"
                         );
+                        save_table(&audit, &cfg).await;
                         break;
                     }
                     Err(e) => {
@@ -1612,6 +1794,7 @@ pub async fn rank_items(
     }
     let deals = store().deals.lock().expect("call rank deals");
     let slot = Slot::of(now.timestamp_millis(), cfg.slot_hours);
+    let built_on = jst_date(built.built_at).to_string();
     let mut keyed: Vec<(Option<ContactScore>, usize, CallQueueItem)> = items
         .drain(..)
         .enumerate()
@@ -1622,7 +1805,13 @@ pub async fn rank_items(
                 .ok()
                 .and_then(|d| deals.get(&d))
                 .and_then(|info| info.industry.clone());
-            let score = built.table.score(industry.as_deref(), slot, cfg);
+            let score = built
+                .table
+                .score(industry.as_deref(), slot, cfg)
+                .map(|s| ContactScore {
+                    built_on: built_on.clone(),
+                    ..s
+                });
             item.contact_score = score.clone();
             (score, i, item)
         })
@@ -2173,5 +2362,60 @@ mod tests {
             .unwrap()
             .and_utc();
         assert_eq!(until_off_hours(jst7), Duration::ZERO, "7 時");
+    }
+
+    #[test]
+    fn 表を戻せたときの読み直しは_夜の空いた時間まで待つ() {
+        let wait = |h, m| until_night(DateTime::from_timestamp_millis(jst(5, h, m)).unwrap());
+        let mins = |m: u64| Duration::from_secs(m * 60);
+        assert_eq!(wait(1, 30), mins(110));
+        assert_eq!(wait(3, 20), Duration::ZERO);
+        assert_eq!(wait(5, 59), Duration::ZERO);
+        assert_eq!(wait(7, 0), mins(20 * 60 + 20));
+        assert_eq!(wait(19, 5), mins(8 * 60 + 15));
+    }
+
+    #[test]
+    fn 残した表は同じ点に戻り_設定が違うか古ければ使わない() {
+        let c = cfg();
+        let mut t = Table::default();
+        for i in 0..6 {
+            t.add(Some("物流"), slot(1, 10), i % 2 == 0);
+            t.add(None, slot(2, 11), i == 0);
+        }
+        let now = DateTime::from_timestamp(1_798_000_000, 0).unwrap();
+        let built = Built {
+            kept: t.overall(),
+            table: t,
+            built_at: now,
+            from: jst_date(now),
+            to: jst_date(now),
+            marks: 3,
+            owner_mismatch: 0,
+            before_marks: 0,
+            repeats: 0,
+            first_mark_day: None,
+        };
+        let text = serde_json::to_string(&Saved::of(&built, &c)).unwrap();
+        let back = |c: &RankConfig, days: i64| {
+            serde_json::from_str::<Saved>(&text)
+                .unwrap()
+                .restore(c, now + ChronoDuration::days(days))
+        };
+        let b = back(&c, 7).unwrap();
+        for (i, at) in [
+            (Some("物流"), slot(1, 10)),
+            (None, slot(2, 11)),
+            (Some("物流"), slot(3, 9)),
+        ] {
+            assert_eq!(b.table.score(i, at, &c), built.table.score(i, at, &c));
+        }
+        assert_eq!(b.kept, built.kept);
+        assert!(back(&c, 8).is_none() && back(&c, -1).is_none());
+        let other = RankConfig {
+            slot_hours: 2,
+            ..cfg()
+        };
+        assert!(back(&other, 1).is_none());
     }
 }

@@ -217,6 +217,9 @@ pub struct ReceivedRow {
     /// 従業員数 (読めなければ null)。配る基準を設定したときだけ使う
     #[serde(default)]
     pub employees: Option<u32>,
+    /// 人が「新しい」と決めた (「判断が要る」行の一覧を読み込み直したとき)
+    #[serde(default)]
+    pub decided_new: bool,
 }
 
 /// 読めた範囲。
@@ -280,6 +283,7 @@ const JOB_HEADERS: &[&str] = &[
     "job",
 ];
 
+const DECISION_HEADERS: &[&str] = &["判断"];
 const INDUSTRY_HEADERS: &[&str] = &["業種", "業種大分類", "業界", "industry"];
 const EMPLOYEE_HEADERS: &[&str] = &[
     "従業員数",
@@ -427,6 +431,11 @@ fn cell(record: &[String], index: Option<usize>) -> String {
         .unwrap_or_default()
 }
 
+/// 番号の欄。こちらが付けた先頭の `'` ([`csv_number`]) は外す。
+fn number_cell(record: &[String], index: Option<usize>) -> String {
+    cell(record, index).trim_start_matches('\'').to_string()
+}
+
 /// 求人の有無を読む。読めない値は null (推測で埋めない)。
 pub fn parse_has_job(raw: &str) -> Option<bool> {
     match header_key(raw).as_str() {
@@ -484,6 +493,7 @@ pub fn parse_received(bytes: &[u8], limits: &IntakeLimits) -> Result<ParsedList,
     let job_idx = find_column(&headers, JOB_HEADERS);
     let industry_idx = find_column(&headers, INDUSTRY_HEADERS);
     let employees_idx = find_column(&headers, EMPLOYEE_HEADERS);
+    let decision_idx = find_column(&headers, DECISION_HEADERS);
 
     let mut rows = Vec::new();
     let mut skipped_rows = Vec::new();
@@ -540,11 +550,16 @@ pub fn parse_received(bytes: &[u8], limits: &IntakeLimits) -> Result<ParsedList,
             row_no,
             company_name,
             address: cell(&record, address_idx),
-            phone: cell(&record, phone_idx),
-            houjin: cell(&record, houjin_idx),
+            phone: number_cell(&record, phone_idx),
+            houjin: number_cell(&record, houjin_idx),
             has_job: parse_has_job(&cell(&record, job_idx)),
             industry: cell(&record, industry_idx),
             employees: parse_employees(&cell(&record, employees_idx)),
+            decided_new: cell(&record, decision_idx)
+                .nfkc()
+                .collect::<String>()
+                .trim()
+                == "新しい",
         });
     }
     if counted != lines.len() {
@@ -1449,9 +1464,10 @@ pub fn classify(
             seen_phone.entry(t.clone()).or_insert(row.row_no);
         }
 
+        let broken = broken_numbers(&row.phone, &row.houjin);
         let bucket = if houjin_hit {
             reasons.push(
-                "法人番号が HubSpot の取引と同じ（支店・拠点の名前の違いも無い）".to_string(),
+                "法人番号が HubSpot の会社か取引と同じ（支店・拠点の名前の違いも無い）".to_string(),
             );
             OverlapBucket::Existing
         } else if both_same_entry {
@@ -1474,6 +1490,7 @@ pub fn classify(
                     "社名を正規化すると空になる（法人格だけの表記。社名の確認が要る）".to_string(),
                 );
             }
+            reasons.extend(broken.iter().map(|r| r.to_string()));
             match existing {
                 None => reasons.push(
                     "HubSpot の会社・取引と照らしていない（照合のデータが無いため、新しいとは判定しない）"
@@ -1496,7 +1513,7 @@ pub fn classify(
                     }
                     if houjin_branch_hit {
                         reasons.push(
-                            "法人番号は HubSpot の取引と同じだが、支店・拠点の名前が違う（同じ会社の別の拠点の可能性）"
+                            "法人番号は HubSpot の会社か取引と同じだが、支店・拠点の名前が違う（同じ会社の別の拠点の可能性）"
                                 .to_string(),
                         );
                     }
@@ -1534,7 +1551,17 @@ pub fn classify(
                 // ここに落ちることは無いはずだが、理由の無い行を作らない
                 reasons.push("判定の理由を作れなかった（要確認）".to_string());
             }
-            if name_exact
+            // 人が見て決めた行は、似た記録があっても新しいにする (照らしていない・番号なし・社名が読めない行は別)
+            if row.decided_new
+                && existing.is_some()
+                && !no_phone
+                && !name.is_empty()
+                && broken.is_empty()
+            {
+                reasons.insert(0, "人が「新しい」と決めた".to_string());
+                duplicate_of = None;
+                OverlapBucket::New
+            } else if name_exact
                 || phone_hit
                 || prefix_hit
                 || branch_hit
@@ -1542,6 +1569,7 @@ pub fn classify(
                 || duplicate_of.is_some()
                 || no_phone
                 || name.is_empty()
+                || !broken.is_empty()
                 || existing.is_none()
             {
                 OverlapBucket::NeedsReview
@@ -1844,6 +1872,43 @@ pub fn guard_csv_value(value: &str) -> String {
     }
 }
 
+/// 人が表計算ソフトで開いて保存し直す一覧に書く番号。
+///
+/// 数字だけの番号は、そのまま書くと保存し直したときに頭の 0 が消えたり `1.23457E+12` になったりする。
+/// 先頭に `'` を付けて文字として残す (読み込むときに [`number_cell`] が外す)。
+fn csv_number(value: &str) -> String {
+    let digits: String = value.nfkc().collect();
+    if !digits.is_empty() && digits.trim().chars().all(|c| c.is_ascii_digit()) {
+        format!("'{value}")
+    } else {
+        guard_csv_value(value)
+    }
+}
+
+/// 保存し直したときに壊れたと思われる番号か (`1.23E+12` の形)。
+fn exponent_form(raw: &str) -> bool {
+    static EXP: OnceLock<regex::Regex> = OnceLock::new();
+    let folded: String = raw.nfkc().collect();
+    EXP.get_or_init(|| regex::Regex::new(r"(?i)^\s*\d+(?:\.\d+)?e\+?\d+\s*$").expect("正規表現"))
+        .is_match(&folded)
+}
+
+/// 取り込みに回してはいけない番号の理由。元の値が分からないので、直さずに止めて知らせる。
+///
+/// - 電話番号: 9 桁以上あるのに 0 で始まらない (頭の 0 が消えた)・指数の形
+/// - 法人番号: 値があるのに 13 桁で読めない (法人番号が同じ会社を見落とす)
+fn broken_numbers(phone: &str, houjin: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let digits = first_number(phone);
+    if exponent_form(phone) || (digits.len() >= 9 && !digits.starts_with('0')) {
+        out.push("電話番号が 0 で始まっていない（表計算ソフトで保存し直して頭の 0 が消えた可能性。元のファイルの番号に直す）");
+    }
+    if houjin.nfkc().any(|c| c.is_ascii_digit()) && norm_houjin(houjin).is_none() {
+        out.push("法人番号が 13 桁で読めない（保存し直して壊れた可能性。元のファイルの番号に直すか、分からなければ空にする）");
+    }
+    out
+}
+
 /// 取り込み用の CSV に書く電話番号。
 ///
 /// 受け取ったままの値が数字・ハイフン・括弧・空白だけで、数字か括弧で始まればそのまま書く。
@@ -1864,42 +1929,146 @@ pub fn phone_for_csv(raw: &str) -> String {
     first_number(raw)
 }
 
-/// 取り込み用の CSV の見出し。
-pub const CSV_HEADERS: [&str; 6] = ["会社名", "所在地", "電話番号", "求人", "配る先", "担当"];
+/// 取り込み用の CSV の見出し。1 行で会社と取引を入れる。「会社_」「取引_」の後ろは HubSpot の項目の表示名
+/// (前の新規候補の取り込みと同じ書き方。最後の 1 列は取り込まない)。
+pub const CSV_HEADERS: [&str; 16] = [
+    "会社_会社名",
+    "会社_電話番号",
+    "会社_住所",
+    "会社_法人番号",
+    "会社_従業員数",
+    "取引_取引名",
+    "取引_パイプライン",
+    "取引_取引ステージ",
+    "取引_担当者",
+    "取引_インポート名",
+    "取引_電話",
+    "取引_本社住所",
+    "取引_法人番号",
+    "取引_企業全体人数（従業員数）",
+    "取引_産業分類",
+    "参考_求人（取り込まない）",
+];
 
-/// 取り込み用の CSV を作る (新しい行だけ。判断が要る行は混ぜない)。
-///
-/// 文字コードは UTF-8 (BOM 付き。表計算ソフトで日本語が化けないように)。
-pub fn to_csv(rows: &[ClassifiedRow]) -> String {
-    let mut writer = csv::WriterBuilder::new().from_writer(Vec::new());
-    let _ = writer.write_record(CSV_HEADERS);
-    for row in rows {
-        if row.bucket != OverlapBucket::New {
-            continue;
+/// 取り込み先のステージ (どちらのパイプラインも同じ名前)。「配ったリストに架電する」(J04) が数えるステージ
+const IMPORT_STAGE: &str = "未済";
+
+impl Team {
+    /// 取り込み先のパイプラインの ID と名前 (HubSpot の取り込みは名前で合わせる。名前が変わったら試験が落ちる)
+    fn pipeline(self) -> (&'static str, &'static str) {
+        match self {
+            Team::Fs => ("default", "リクロジ受注管理_アポ前"),
+            Team::Bpo => ("753186575", "bpo_リクロジ"),
         }
-        let team = match row.team {
-            Some(Team::Fs) => "FS",
-            Some(Team::Bpo) => "BPO",
-            None => "",
-        };
-        let job = match row.has_job {
-            Some(true) => "あり",
-            Some(false) => "なし",
-            None => "",
-        };
-        let _ = writer.write_record([
-            guard_csv_value(&row.company_name),
-            guard_csv_value(&row.address),
-            guard_csv_value(&phone_for_csv(&row.phone)),
-            job.to_string(),
-            team.to_string(),
-            guard_csv_value(row.assignee.as_deref().unwrap_or("")),
-        ]);
+    }
+}
+
+fn csv_text(headers: &[&str], rows: impl Iterator<Item = Vec<String>>) -> String {
+    let mut writer = csv::WriterBuilder::new().from_writer(Vec::new());
+    let _ = writer.write_record(headers);
+    for row in rows {
+        let _ = writer.write_record(row);
     }
     let body = writer.into_inner().unwrap_or_default();
-    let mut out = String::from("\u{feff}");
-    out.push_str(&String::from_utf8_lossy(&body));
-    out
+    format!("\u{feff}{}", String::from_utf8_lossy(&body))
+}
+
+fn job_text(v: Option<bool>) -> String {
+    match v {
+        Some(true) => "あり",
+        Some(false) => "なし",
+        None => "",
+    }
+    .to_string()
+}
+
+/// 取り込み用の CSV に入れる行か。
+///
+/// 担当が空のまま取り込むと、「取り込んだリストを配る」にも「配ったリストに架電する」にも数えられず、だれにも
+/// 見えなくなる。HubSpot の取り込みは担当をメールアドレスで合わせるので、メールの形でない担当も空になる。
+fn importable(row: &ClassifiedRow) -> bool {
+    row.bucket == OverlapBucket::New
+        && row.team.is_some()
+        && row.assignee.as_deref().is_some_and(|a| a.contains('@'))
+}
+
+/// 取り込み用の CSV を作る (担当の決まった新しい行だけ。判断が要る行は混ぜない)。
+///
+/// 文字コードは UTF-8 (BOM 付き。表計算ソフトで日本語が化けないように)。
+pub fn to_csv(rows: &[ClassifiedRow], import_name: &str) -> String {
+    let new = rows.iter().filter(|r| importable(r));
+    csv_text(
+        &CSV_HEADERS,
+        new.map(|row| {
+            let name = guard_csv_value(&row.company_name);
+            let address = guard_csv_value(&row.address);
+            let phone = guard_csv_value(&phone_for_csv(&row.phone));
+            // 13 桁でない番号は、HubSpot の法人番号に入れない
+            let houjin = norm_houjin(&row.houjin).unwrap_or_default();
+            let employees = row.employees.map(|n| n.to_string()).unwrap_or_default();
+            let team = row.team.map(Team::pipeline);
+            vec![
+                name.clone(),
+                phone.clone(),
+                address.clone(),
+                houjin.clone(),
+                employees.clone(),
+                name,
+                team.map_or("", |(_, label)| label).to_string(),
+                team.map_or("", |_| IMPORT_STAGE).to_string(),
+                guard_csv_value(row.assignee.as_deref().unwrap_or("")),
+                import_name.to_string(),
+                phone,
+                address,
+                houjin,
+                employees,
+                guard_csv_value(&row.industry),
+                job_text(row.has_job),
+            ]
+        }),
+    )
+}
+
+/// 「判断が要る」行の一覧の見出し。人が「判断」に「新しい」と書いて、そのまま読み込み直す
+pub const REVIEW_CSV_HEADERS: [&str; 10] = [
+    "会社名",
+    "所在地",
+    "電話番号",
+    "法人番号",
+    "求人",
+    "業種",
+    "従業員数",
+    "判断",
+    "確かめること",
+    "似ている HubSpot の記録",
+];
+
+/// 「判断が要る」行のうち、番号のあるもの (番号なしは別の一覧)
+fn in_review(row: &&ClassifiedRow) -> bool {
+    row.bucket == OverlapBucket::NeedsReview && !row.no_phone
+}
+
+pub fn to_review_csv(rows: &[ClassifiedRow]) -> String {
+    csv_text(
+        &REVIEW_CSV_HEADERS,
+        rows.iter().filter(in_review).map(|row| {
+            let matched: Vec<String> = (row.matched.iter().take(5))
+                .map(|m| format!("{} {}", m.name, m.url))
+                .collect();
+            vec![
+                guard_csv_value(&row.company_name),
+                guard_csv_value(&row.address),
+                csv_number(&row.phone),
+                csv_number(&row.houjin),
+                job_text(row.has_job),
+                guard_csv_value(&row.industry),
+                row.employees.map(|n| n.to_string()).unwrap_or_default(),
+                String::new(),
+                guard_csv_value(&row.reasons.join("／")),
+                guard_csv_value(&matched.join("／")),
+            ]
+        }),
+    )
 }
 
 /// 番号なしの会社の一覧の見出し。電話番号を入れて、そのままもう一度読み込める ([`parse_received`])。
@@ -1916,27 +2085,21 @@ pub const NO_PHONE_CSV_HEADERS: [&str; 8] = [
 
 /// 番号なしの会社の一覧 (D101)。番号を調べるのは人。HR_HR は新しいサイトを読みに行かない。
 pub fn to_no_phone_csv(rows: &[ClassifiedRow]) -> String {
-    let mut writer = csv::WriterBuilder::new().from_writer(Vec::new());
-    let _ = writer.write_record(NO_PHONE_CSV_HEADERS);
-    for row in rows.iter().filter(|r| r.no_phone) {
-        let job = match row.has_job {
-            Some(true) => "あり",
-            Some(false) => "なし",
-            None => "",
-        };
-        let _ = writer.write_record([
-            guard_csv_value(&row.company_name),
-            guard_csv_value(&row.address),
-            guard_csv_value(&row.phone),
-            guard_csv_value(&row.houjin),
-            job.to_string(),
-            guard_csv_value(&row.industry),
-            row.employees.map(|n| n.to_string()).unwrap_or_default(),
-            guard_csv_value(&row.reasons.join("／")),
-        ]);
-    }
-    let body = writer.into_inner().unwrap_or_default();
-    format!("\u{feff}{}", String::from_utf8_lossy(&body))
+    csv_text(
+        &NO_PHONE_CSV_HEADERS,
+        rows.iter().filter(|r| r.no_phone).map(|row| {
+            vec![
+                guard_csv_value(&row.company_name),
+                guard_csv_value(&row.address),
+                csv_number(&row.phone),
+                csv_number(&row.houjin),
+                job_text(row.has_job),
+                guard_csv_value(&row.industry),
+                row.employees.map(|n| n.to_string()).unwrap_or_default(),
+                guard_csv_value(&row.reasons.join("／")),
+            ]
+        }),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1983,10 +2146,14 @@ pub struct ListIntakeResponse {
     pub counts: IntakeCounts,
     pub rows: Vec<ClassifiedRow>,
     pub plan: Plan,
-    /// 取り込み用の CSV (新しい行だけ)。本物の HubSpot と照らし終わるまで空 (D60)
+    /// 取り込み用の CSV (担当の決まった新しい行だけ)。本物の HubSpot と照らし終わるまで空 (D60)
     pub csv: String,
+    /// 取り込み用の CSV に入れた行の数
+    pub import_count: u32,
     /// 番号なしの会社の一覧の CSV (人が番号を調べる。1 件も無ければ空)
     pub no_phone_csv: String,
+    /// 「判断が要る」行の一覧の CSV (人が「判断」に「新しい」と書いて読み込み直す。照らし終わるまで・1 件も無ければ空)
+    pub review_csv: String,
     /// 人に見せる注意 (読まなかった行・上限など)
     pub problems: Vec<String>,
 }
@@ -2054,6 +2221,12 @@ pub fn build_response(
     ))
 }
 
+/// 取り込みの名前 (取引の「インポート名」。あとで、どのリストから来た取引かを探せるように)
+fn import_name(now: chrono::DateTime<chrono::Utc>) -> String {
+    let day = now.with_timezone(&crate::flow::detect::jst());
+    format!("リストの受け取り_{}", day.format("%Y-%m-%d"))
+}
+
 /// 読めた行から応答を作る (純粋な部分。口からも試験からも同じ道を通す)。
 ///
 /// `existing_count` は照らした記録の数 (`existing` には当たりうる記録だけが入っていることがある)。
@@ -2071,8 +2244,14 @@ fn respond(
     let counts = counts_of(&rows, parsed.skipped_rows.len() as u32);
     // 確かめ用の記録は HubSpot の一部かもしれず、そのまま取り込むと重複ができる。
     // 本物の HubSpot と照らすまで、取り込み用の CSV は作らない (D60)
-    let csv = if source == HubspotSource::Hubspot && counts.new > 0 {
-        to_csv(&rows)
+    let checked = source == HubspotSource::Hubspot;
+    let import_count = if checked {
+        rows.iter().filter(|r| importable(r)).count() as u32
+    } else {
+        0
+    };
+    let csv = if import_count > 0 {
+        to_csv(&rows, &import_name(chrono::Utc::now()))
     } else {
         String::new()
     };
@@ -2082,7 +2261,40 @@ fn respond(
         String::new()
     };
 
+    let reviews = rows.iter().filter(in_review).count();
+    let review_csv = if source == HubspotSource::Hubspot && reviews > 0 {
+        to_review_csv(&rows)
+    } else {
+        String::new()
+    };
+
     let mut problems = Vec::new();
+    let held = counts.new - import_count;
+    if checked && held > 0 {
+        let why = match (plan.unassigned, held.saturating_sub(plan.unassigned)) {
+            (_, 0) => "担当が決まっていません".to_string(),
+            (0, _) => "担当がメールアドレスの形ではありません".to_string(),
+            (a, b) => format!("担当が決まっていない {a} 件・担当がメールアドレスの形でない {b} 件"),
+        };
+        problems.push(format!(
+            "新しい会社のうち {held} 件は、取り込み用の CSV に入れていません（{why}）。担当が空のまま取り込むと、「取り込んだリストを配る」にも「配ったリストに架電する」にも出なくなるためです。設定（FLOW_LIST_INTAKE_ASSIGN）に担当をメールアドレスで入れて、もう一度照らしてください"
+        ));
+    }
+    let broken: Vec<u32> = (rows.iter())
+        .filter(|r| r.bucket == OverlapBucket::NeedsReview)
+        .filter(|r| !broken_numbers(&r.phone, &r.houjin).is_empty())
+        .map(|r| r.row_no)
+        .collect();
+    if !broken.is_empty() {
+        let shown: Vec<String> = broken.iter().take(10).map(u32::to_string).collect();
+        let rest = broken.len() - shown.len();
+        problems.push(format!(
+            "電話番号か法人番号が壊れている行が {} 件あります（データの {} 行目{}）。表計算ソフトで保存し直すと、頭の 0 が消えたり 1.23E+12 の形になったりします。「新しい」と書いてあっても取り込みに回していません。元のファイルの番号に直して、もう一度照らしてください",
+            broken.len(),
+            shown.join("・"),
+            if rest > 0 { format!(" ほか {rest} 件") } else { String::new() }
+        ));
+    }
     if !parsed.skipped_rows.is_empty() {
         problems.push(format!(
             "会社名が空の行が {} 件ありました（読まずに数だけ出しました）",
@@ -2113,7 +2325,7 @@ fn respond(
         .iter()
         .filter(|r| r.bucket == OverlapBucket::New)
         .filter(|r| {
-            [&r.company_name, &r.address]
+            [&r.company_name, &r.address, &r.industry]
                 .into_iter()
                 .any(|v| guard_csv_value(v) != *v)
         })
@@ -2137,7 +2349,7 @@ fn respond(
             counts.no_phone
         ));
     }
-    if plan.total > 0 && plan.unassigned > 0 {
+    if !checked && plan.unassigned > 0 {
         problems.push(format!(
             "配る案のうち {} 件は担当が設定されていません（設定で担当を足せます）",
             plan.unassigned
@@ -2160,7 +2372,9 @@ fn respond(
         rows,
         plan,
         csv,
+        import_count,
         no_phone_csv,
+        review_csv,
         problems: problems
             .iter()
             .map(|p| crate::handlers::helpers::group_counts(p))

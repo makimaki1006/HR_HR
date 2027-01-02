@@ -104,3 +104,26 @@ fn 印との食い違いは言い切れるときだけ() {
     let before = (Kind::Before, "請求書日付入力");
     assert_eq!(conflict(NOT_PAID, &of(&[before])), said("請求書日付入力"));
 }
+
+/// 請求金額だけの債権 1 件 (ほかの部品の試験用)
+pub(crate) fn bill(amount: i64) -> Receivable {
+    deal(&[
+        ("dealstage", "52019780"),
+        ("billing_amount", &amount.to_string()),
+    ])
+}
+
+/// 番号・会社・金額・ステージ・期日のある債権 1 件 (請求日は 2026-11-30)
+pub(crate) fn bill_of(id: &str, company: &str, amount: i64, stage: &str, due: &str) -> Receivable {
+    Receivable {
+        id: id.into(),
+        ..deal(&[
+            ("company_name", company),
+            ("dealname", "架空 分割①"),
+            ("dealstage", stage),
+            ("billing_amount", &amount.to_string()),
+            ("nyuukin_1", due),
+            ("claim_day_1", "2026-11-30"),
+        ])
+    }
+}

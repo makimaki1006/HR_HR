@@ -12,7 +12,9 @@
 pub mod accounting_file;
 pub mod billing;
 pub mod cloudsign;
+pub mod deposits_csv;
 pub mod first_check;
+pub mod form_record;
 pub mod payments;
 pub mod read_form;
 pub mod settings;
@@ -44,15 +46,16 @@ pub enum Rounding {
     Ceil,
 }
 
-/// 取引の金額の意味（**仮**）。請求書の下書きと会計ソフトのファイルで**同じ設定を使う**
+/// 取引の金額の意味。請求書の下書きと会計ソフトのファイルで**同じ設定を使う**
 /// （片方だけ変えると、請求書と会計の金額が食い違う）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AmountBasis {
-    /// 税込（仮の既定。取引の金額が税込の意味）
-    #[default]
+    /// 税込（取引の金額が税込の意味）
     Inclusive,
-    /// 税抜（取引の金額が税抜の意味）
+    /// 税抜（取引の金額が税抜の意味）。既定。計上の取引の売上額と、HubSpot の債権管理の請求金額（税込）を
+    /// 突き合わせて決めた（2027-01-02。請求の合計は、売上額に消費税を足した額とほぼ全部で一致した）
+    #[default]
     Exclusive,
 }
 
@@ -85,7 +88,7 @@ impl TaxClass {
 pub struct MoneySettings {
     /// 端数の決まり（仮）
     pub rounding: Rounding,
-    /// 取引の金額の意味（仮: 税込）。請求書と会計ファイルで同じ設定を使う
+    /// 取引の金額の意味（税抜）。請求書と会計ファイルで同じ設定を使う
     pub amount_basis: AmountBasis,
     /// 税区分（キー → 名前と税率）
     pub tax_classes: BTreeMap<String, TaxClass>,
@@ -101,7 +104,7 @@ impl Default for MoneySettings {
         tax_classes.insert("taxable_10".to_string(), TaxClass::new("課税売上10%", 1000));
         Self {
             rounding: Rounding::Floor,
-            amount_basis: AmountBasis::Inclusive,
+            amount_basis: AmountBasis::Exclusive,
             tax_classes,
             default_tax_class: "taxable_10".to_string(),
         }
@@ -158,18 +161,17 @@ impl MoneySettings {
         }
     }
 
-    /// 取引の金額が税込か税抜か未確認である注意（決まるまで出す）
+    /// 取引の金額を税込とみなすか税抜とみなすか（人に見せる文）
     pub fn amount_basis_note(&self) -> String {
         match self.amount_basis {
             AmountBasis::Inclusive => {
-                "取引の金額が税込か税抜かは未確認です（設定の amount_basis = 税込 で計算しています）"
-                    .to_string()
+                "売上額を税込とみなす設定です。HubSpot の債権管理の請求金額とは、税抜とみなすと合います"
             }
             AmountBasis::Exclusive => {
-                "取引の金額が税込か税抜かは未確認です（設定の amount_basis = 税抜 で計算しています）"
-                    .to_string()
+                "売上額は税抜とみなしています（仮。HubSpot の債権管理の請求金額（税込）と突き合わせて決めました）"
             }
         }
+        .to_string()
     }
 
     /// 割り算の結果を端数の決まりで丸める（負の値は符号を保ったまま）
@@ -256,7 +258,10 @@ mod tests {
 
     #[test]
     fn 税込と税抜は同じ設定から出す() {
-        let mut m = MoneySettings::default();
+        let mut m = MoneySettings {
+            amount_basis: AmountBasis::Inclusive,
+            ..Default::default()
+        };
         // 税込 110,000 → 税抜 100,000 + 税 10,000
         assert_eq!(m.split_amount(110_000, 1000), (100_000, 10_000, 110_000));
         // 税抜 100,000 → 税 10,000、税込 110,000

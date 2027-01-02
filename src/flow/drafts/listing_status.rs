@@ -718,21 +718,13 @@ fn fourth_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
             source: SOURCE,
             done: true,
         }
-    } else if posted > 0 && input.listings.iter().any(|l| l.status == LIVE) {
-        // 非公開で入れた記録だけでも、HubSpot の求人票で掲載中と分かれば止めない (公開はそちらで確かめられる)
-        Step {
-            label: "媒体に入れる",
-            state: format!("非公開で入れた記録が {private} 件（HubSpot の求人票は掲載中）"),
-            next: None,
-            source: SOURCE,
-            done: true,
-        }
     } else if posted > 0 {
         // 非公開で入れただけでは、掲載まで済んだことにしない
         Step {
             label: "媒体に入れる",
             state: format!("非公開で入れた記録だけが {private} 件"),
-            next: Some("媒体で公開し、公開した記録（「公開されている」）を入れます".into()),
+            // 元の求人が掲載中でも、転載先で公開した証拠にはならない (記録から転載先の求人は決まらない)
+            next: Some(format!("非公開の記録が {private} 件残っています。媒体で公開したか確かめ、公開した記録（「公開されている」）を入れます")),
             source: SOURCE,
             done: false,
         }

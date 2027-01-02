@@ -1656,3 +1656,60 @@ fn status_errors_are_classified() {
     );
     assert!(e.to_string().contains("bad_request"));
 }
+
+/// 実物の申込書の並び (中身は架空): 宛名の行に発行日・「税額（10%）」・使っていない行の 0
+#[test]
+fn reads_the_layout_of_the_real_form() {
+    let text = "\
+「リクロジ」サービス利用申込書兼見積書
+株式会社架空御中 2026/08/01　発行
+見積金額： 495,000円（税込）
+商品名 利用期間／詳細 単価（税別） 利用月数／数量 合計
+リクロジ 架空プラン（準委任） 2026/8/10 ～ 2026/11/9 150,000 3 か月 450,000
+　 0
+　 0
+小計（税別） ¥450,000
+税額（10%） ¥45,000
+総計（税込） ¥495,000
+各役務は、甲の要望に応じて個別に決めます。実施しない場合や、ほか
+のサービスを足す場合があります。
+初月無料とします。
+";
+    let mut l = FormLabels::default();
+    l.known_lines.push(
+        "各役務は、甲の要望に応じて個別に決めます。実施しない場合や、ほかのサービスを足す場合があります。".into(),
+    );
+    let f = read_form_text(text, &l);
+    assert_eq!(f.addressee.as_deref(), Some("株式会社架空御中"));
+    assert_eq!(
+        (f.subtotal, f.tax, f.total),
+        (Some(450_000), Some(45_000), Some(495_000))
+    );
+    assert_eq!(f.lines.len(), 1);
+    assert_eq!(
+        (f.lines[0].unit_price, f.lines[0].months),
+        (Some(150_000), Some(3))
+    );
+    let left = |w: &str| f.unread.iter().any(|u| u.contains(w));
+    // 折り返された決まった文は数えず、決まった文に無い条件は残す
+    assert!(
+        !left("各役務") && !left("サービスを足す") && !left("発行"),
+        "{:?}",
+        f.unread
+    );
+    assert!(left("初月無料"), "{:?}", f.unread);
+    // 決まった文の一部だけを、別の所に書き足した行は残す
+    let text = text.replace(
+        "初月無料とします。\n",
+        "初月無料とします。\n各役務は、甲の要望\n",
+    );
+    let f = read_form_text(&text, &l);
+    assert!(
+        f.unread.iter().any(|u| u == "各役務は、甲の要望"),
+        "{:?}",
+        f.unread
+    );
+    // 御中の後ろに発行日でない文字があれば、宛名と決めない
+    let f = read_form_text("株式会社架空御中 の件\n", &l);
+    assert_eq!(f.addressee, None);
+}

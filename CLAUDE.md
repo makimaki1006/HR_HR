@@ -382,6 +382,7 @@ Panel 5 の emp_type は `condition_gap.rs` で `emp_classifier::from_ui_value` 
 | `AUDIT_IP_SALT` | `hellowork-default-salt` | IP ハッシュ用 salt | ⚠ デフォルトのままだとレインボーテーブル攻撃容易、本番では必須変更 |
 | `ADMIN_EMAILS` | "" | 管理者メール | role=admin 付与なし |
 | `CONSULTING_TESTER_EMAILS` | "" | コンサル側の自動化を見せるテスターのメール（カンマ区切り。`src/auth/consulting_testers.rs`） | 誰にも見せない |
+| `FLOW_WRITE_ALLOWED_EMAILS` | "" | 「やること」の書くボタン・会議のボタンと、週 1 の見直しの保存を使える人のメール（カンマ区切り。管理者も要る。`src/auth/flow_writers.rs`） | 誰も押せない（1 つでも誤りがあっても同じ） |
 
 ### 8.2 main.rs 直接読出 (4 個、🔴 config.rs 統合違反、P0)
 

@@ -634,8 +634,8 @@ async fn make(
     let own = [id.clone()];
     let ids = scope.as_ref().map_or(&own[..], |s| &s.listing_ids[..]);
     let mut saved = priors(state, &medium, ids).await?;
-    // 自動で用意しただけの案の値は、人が決めた値ではないので引き継がない
-    saved.retain(|s| s.updated_by != AUTO_BY);
+    // 自動で用意しただけの案の値は、人が決めた値ではないので引き継がない (人が確認した案は引き継ぐ)
+    saved.retain(|s| s.updated_by != AUTO_BY || s.confirmation.is_some());
     if core::needs_account(&medium) {
         saved.retain(|s| usable(s, &account));
     }

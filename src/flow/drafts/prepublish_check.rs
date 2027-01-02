@@ -154,9 +154,10 @@ fn prop<'a>(r: &'a HubSpotRecord, name: &str) -> &'a str {
 }
 
 /// 保存してある求人の案 (掲載前の検査が見る原稿) が、今の HubSpot の本文 (HRハッカー) に入っていないか。
-/// 案が無い・読めない・見送りなら false (検査も本文を見るので、ずれない)。番号の列は、案が空なら比べない
+/// 案が無い・読めない・見送りなら false (検査も本文を見るので、ずれない)。
+/// 比べるのは原稿の文の欄だけ (番号・制作メモ・公開の設定と日時・応募の知らせ先・画像は比べない)。
+/// 空白・改行・HTML の書き方の違いは無視する
 pub(crate) fn saved_draft_not_in_body(facts: &str, body: &str) -> bool {
-    const ID_COLUMNS: [&str; 3] = ["求人id", "店舗id", "職種id"];
     let facts = facts.trim();
     if facts.is_empty() {
         return false;
@@ -171,14 +172,27 @@ pub(crate) fn saved_draft_not_in_body(facts: &str, body: &str) -> bool {
         return false;
     }
     let now = listing_salary_check::parse_body(body);
-    let norm = |v: &str| v.replace("\r\n", "\n").trim().to_string();
-    crate::job_gen::hrhacker::HRHACKER_COLUMNS.iter().any(|c| {
-        let saved = norm(d.row.get(*c).map_or("", String::as_str));
-        if saved.is_empty() && ID_COLUMNS.contains(c) {
-            return false;
-        }
-        saved != norm(now.get(*c).map_or("", String::as_str))
-    })
+    crate::job_gen::hrhacker::HRHACKER_COLUMNS
+        .iter()
+        .filter(|c| !crate::job_gen::transfer::NOT_CONDITIONS.contains(c) && !c.starts_with("画像"))
+        .any(|c| {
+            plain_text(d.row.get(*c).map_or("", String::as_str))
+                != plain_text(now.get(*c).map_or("", String::as_str))
+        })
+}
+
+/// 比べるための文: HTML のタグと文字の参照を外し、空白と改行を全部除く
+fn plain_text(v: &str) -> String {
+    static TAG: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"<[^>]*>").unwrap());
+    let v = TAG.replace_all(v, "");
+    v.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
 }
 
 fn manuscript(record: Option<&HubSpotRecord>) -> Copy {

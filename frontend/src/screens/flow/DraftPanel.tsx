@@ -1,7 +1,7 @@
 // 「やること」1 件の下書き。行を開いたときに読み（サーバーが 30 分覚える）、部品ごとに並べる。
 // 作るのは自動、押すのは人。押せるのは、スイッチが「人が押す」のときだけ（サーバーでも確かめる）。
 import { Suspense, useCallback, useEffect, useState } from "react";
-import { apiGet, apiPost, apiPut, ApiHttpError, type ApiError, type ApiResult } from "../../api/client";
+import { apiGet, apiPost, apiPut, type ApiResult } from "../../api/client";
 import type { FlowActRequest } from "../../generated/FlowActRequest";
 import type { FlowActResponse } from "../../generated/FlowActResponse";
 import type { FlowDraft } from "../../generated/FlowDraft";
@@ -12,20 +12,12 @@ import type { FlowSettleRequest } from "../../generated/FlowSettleRequest";
 import type { FlowTask } from "../../generated/FlowTask";
 import { formatDateTimeJst } from "../job-copy/format";
 import { DraftCard, hasContent, OWNER_ONLY, type DraftViewProps, type PaymentMark } from "./draftParts";
-import { formatCount } from "./flowModel";
+import { errorText, formatCount } from "./flowModel";
 import "./drafts.css";
 import { draftTops, draftViews } from "./drafts";
 
 /** 下書きは HubSpot を何回か読むので、普通の画面より長く待つ。 */
 const BUILD_TIMEOUT_MS = 60_000;
-
-function errorText(error: ApiError, fallback: string): string {
-  if (error instanceof ApiHttpError) {
-    const body = error.body as { message?: unknown } | null | undefined;
-    if (typeof body?.message === "string") return body.message;
-  }
-  return fallback;
-}
 
 /** 行ごとに別の部品にする（別のやることに替わったとき、前の下書きを残さない）。 */
 export function DraftPanel({ task }: { task: FlowTask }) {

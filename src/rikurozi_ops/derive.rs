@@ -789,8 +789,36 @@ fn member_of_role(tx: &Transaction, deal_id: i64, role: &str, at: &str) -> Resul
     }
 }
 
+/// 接触の印が付いた後、接触入力者が入るのを待つ時間。
+///
+/// 印が付くと、HubSpot のワークフローが数秒後に接触入力者を入れる。印の時刻の値は、前に接触した人のまま。
+const RECORDER_SETTLE: &str = "+10 minutes";
+
+/// 接触の印から [`RECORDER_SETTLE`] の間に最初に入った接触入力者。入らなければ `None`（前と同じ人のときは記録が増えない）。
+fn recorder_after(tx: &Transaction, deal_id: i64, at: &str) -> Result<Option<Option<String>>> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT member_id FROM ops_deal_roles
+              WHERE deal_id = ?1 AND role = 'contact_recorder'
+                AND valid_from_at > ?2
+                AND julianday(valid_from_at) <= julianday(?2, ?3)
+                AND (member_id IS NOT NULL OR external_owner_id IS NOT NULL)
+              ORDER BY valid_from_at
+              LIMIT 1",
+        )?
+        .query_row(params![deal_id, at, RECORDER_SETTLE], |row| row.get(0))
+        .optional()?)
+}
+
 /// 出来事の成果を持つ人（取得日の月を見る行は、月が同じときだけ `credit_role` の人）。
+///
+/// 接触の印から作った接触は、印の後に入った接触入力者を先に見る。
 fn credit_member(tx: &Transaction, event: &Candidate) -> Result<Option<String>> {
+    if event.credit_role == "contact_recorder" && !event.from_stage {
+        if let Some(member) = recorder_after(tx, event.deal_id, &event.occurred_at)? {
+            return Ok(member);
+        }
+    }
     let role = match &event.credit_date_property {
         Some(name) => {
             let value = property_at(tx, event.deal_id, name, &event.occurred_at)?;

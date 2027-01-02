@@ -343,6 +343,25 @@ pub(crate) fn judged_calls_of(
         .collect())
 }
 
+/// [`judged_calls_of`] の全員分 (担当者の番号ごと)。1 人ずつ読むと、そのたびに期間の全部の行を見るので 1 回で読む
+pub(crate) fn judged_calls_by_owner(
+    t: &TursoDb,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<HashMap<String, Vec<ReviewRow>>, String> {
+    let (from, to) = utc_bounds(from, to);
+    let rows = store::rows_in(t, &from, &to, None)?;
+    let (mfrom, mto) = marks_window(&from, &to);
+    let marks = contact_store::contacted_marks(t, &mfrom, &mto)?;
+    let mut out: HashMap<String, Vec<ReviewRow>> = HashMap::new();
+    for r in super::target::contacted_rows(rows, &marks) {
+        if r.status == ST_JUDGED && !super::apo_call::only(&r) {
+            out.entry(r.owner_id.clone()).or_default().push(r);
+        }
+    }
+    Ok(out)
+}
+
 /// 変更前の読み方: 行は全部の列を 1 回で、印は全員分を 1 回で読む。軽い読み方・ページ読みの答えの基準と、
 /// メモリ計測の「前」に使う (テスト専用)
 #[cfg(test)]

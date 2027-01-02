@@ -8,6 +8,10 @@
 //! - ユニットごとの行 (J05b): **今の**そのユニットのユニット長だけ。一覧や覚えている下書きが前の人のままでも、
 //!   見せる直前に保存された役割を読んで確かめる
 //! - 決まらない・読めないときは見せない側に倒す
+//!
+//! HubSpot への書き込みと Zoom の会議のボタンは、上に加えて、押せる人の一覧
+//! (`FLOW_WRITE_ALLOWED_EMAILS`) にいる人だけ。一覧に無い人には、スイッチが切のときと同じに見せる。
+//! 下書きは人をまたいで覚えるので、覚えている分は変えず、人ごとの応答 ([`view`]) だけを直す
 
 use std::sync::Arc;
 
@@ -23,6 +27,27 @@ use crate::handlers::job_copy_live::deal_access::deal_access;
 pub(super) struct Viewer {
     pub email: String,
     pub admin: bool,
+    /// 押せる人の一覧 (`FLOW_WRITE_ALLOWED_EMAILS`) にいるか。管理者でも、一覧に無ければ false
+    pub writer: bool,
+}
+
+/// 押せる人の一覧で絞るボタンのスイッチ
+const WRITER_SWITCHES: [&str; 5] = [
+    "FLOW_WRITE_REPORT_DRAFT",
+    "FLOW_WRITE_YOMI",
+    "FLOW_WRITE_STAGES",
+    "FLOW_ZOOM_CREATE",
+    "FLOW_ZOOM_CREATE_FIRST_MTG",
+];
+
+/// 押せる人の一覧で絞る下書きか。上の名前に足し忘れても、HubSpot に書くもの・会議を作るものは必ず絞る。
+/// 社内の Slack への投稿 (前日確認のまとめ) は絞らない
+pub(in crate::flow) fn writers_only(d: &FlowDraft) -> bool {
+    !d.would_write.is_empty()
+        || d.would_send.iter().any(|s| s.channel == FlowChannel::Zoom)
+        || d.switch
+            .as_ref()
+            .is_some_and(|s| WRITER_SWITCHES.contains(&s.name.as_str()))
 }
 
 /// 全社の売上・請求・入金が並ぶ決まり。確かめた担当と管理者だけに見せる
@@ -94,10 +119,20 @@ pub(super) async fn is_owner(
     assignee_is(task, &v.email) || same(flow.deal_owner_email(&task.key).as_deref(), &v.email)
 }
 
-/// 見ている人に合わせた応答。担当でなければ、担当だけの下書き・根拠・その結果を外す
-pub(super) fn view(mut body: FlowDraftResponse, owner: bool, admin: bool) -> FlowDraftResponse {
+/// 見ている人に合わせた応答。担当でなければ、担当だけの下書き・根拠・その結果を外す。
+/// 押せる人の一覧に無ければ、スイッチを切として返す (下書きの中身は変えない)
+pub(super) fn view(mut body: FlowDraftResponse, owner: bool, v: &Viewer) -> FlowDraftResponse {
     body.viewer_is_owner = owner;
-    body.viewer_can_settle = admin;
+    body.viewer_can_settle = v.admin;
+    if !v.writer {
+        for d in body.groups.iter_mut().flat_map(|g| &mut g.drafts) {
+            if writers_only(d) {
+                if let Some(s) = &mut d.switch {
+                    s.mode = switch::FlowSwitchMode::Off;
+                }
+            }
+        }
+    }
     if owner {
         return body;
     }

@@ -133,14 +133,19 @@ mod tests {
             records: vec![record("{}"), other],
             ..Default::default()
         };
+        let viewer = super::super::access::Viewer {
+            email: String::new(),
+            admin: false,
+            writer: false,
+        };
         assert_eq!(
-            super::super::access::view(body.clone(), true, false)
+            super::super::access::view(body.clone(), true, &viewer)
                 .records
                 .len(),
             2
         );
         // ほかの記録も、値と入れた人のメールが入るので返さない
-        assert!(super::super::access::view(body, false, false)
+        assert!(super::super::access::view(body, false, &viewer)
             .records
             .is_empty());
     }

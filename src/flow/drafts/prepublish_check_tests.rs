@@ -386,6 +386,26 @@ fn 保存した案が本文に入っているかを見分ける() {
     let old_body = crate::job_gen::drafts::compose_body(&old);
     assert!(saved_draft_not_in_body(&facts, &old_body));
     assert!(saved_draft_not_in_body(&facts, ""));
+    // 公開の設定・日時・画像・番号だけが違う、空白・改行・HTML の書き方だけが違うなら、入っているとみなす
+    let mut published = draft.row.clone();
+    for (c, v) in [
+        ("公開", "公開"),
+        ("公開開始日時", "2027/01/05 00:00"),
+        ("公開終了日時", "2027/04/05 00:00"),
+        ("画像1", "https://example.test/a.jpg"),
+        ("求人id", "12345"),
+        ("制作メモ", "入れた"),
+    ] {
+        published.insert(c.into(), v.into());
+    }
+    if let Some(v) = published.get_mut("仕事内容") {
+        *v = format!("  {}<br>\n", v.replace('\n', "<br />\n"));
+    }
+    let published_body = crate::job_gen::drafts::compose_body(&published);
+    assert!(
+        !saved_draft_not_in_body(&facts, &published_body),
+        "{published_body}"
+    );
     // 案が無い・読めない・見送りなら、検査も本文を見るので止めない
     assert!(!saved_draft_not_in_body("", &old_body));
     assert!(!saved_draft_not_in_body("{壊れた", &old_body));

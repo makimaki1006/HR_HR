@@ -175,7 +175,7 @@ fn 全部進んでいれば止まっている所は無い() {
             Some(vec![run("done")]),
             Some(TransferRows {
                 drafts: vec![draft_row(CONFIRMED)],
-                posts: vec![post_row("p1", "posted", "private", "")],
+                posts: vec![post_row("p1", "posted", "public", "")],
             }),
         ),
     );
@@ -196,7 +196,7 @@ fn 全部進んでいれば止まっている所は無い() {
     );
     assert_eq!(
         field(d, "媒体に入れる").current.as_deref(),
-        Some("非公開で入れた記録が 1 件（HubSpot の求人票は掲載中）")
+        Some("公開した記録が 1 件")
     );
     assert_eq!(
         field(d, "掲載中の求人").current.as_deref(),
@@ -874,10 +874,9 @@ fn 非公開で入れただけでは掲載まで済んだことにしない() {
         put.current.as_deref(),
         Some("非公開で入れた記録だけが 1 件")
     );
-    assert!(put
-        .proposed
-        .as_deref()
-        .is_some_and(|p| p.contains("媒体で公開し、公開した記録")));
+    assert!(put.proposed.as_deref().is_some_and(
+        |p| p.contains("非公開の記録が 1 件残っています") && p.contains("公開した記録")
+    ));
     // 非公開の記録では、掲載中の段も進めない
     let live = field(d, "掲載中の求人");
     assert!(
@@ -995,4 +994,31 @@ fn 直した案が本文に入っていなければ転載案を作らずそう�
         .warnings
         .iter()
         .any(|w| w.contains("直した案がまだ求人票の本文に入っていません")));
+}
+
+#[test]
+fn 別の求人が掲載中でも非公開で入れた記録は済みにしない() {
+    let mut aidem = post_row("p1", "posted", "private", "");
+    aidem.medium = "aidem".into();
+    let mut air = post_row("p2", "posted", "private", "");
+    air.listing_id = "1001".into();
+    let out = assemble(
+        &task(),
+        &inputs(
+            // 同じ案件の別の求人が HubSpot で掲載中
+            vec![listing("1001", "公開前"), listing("1002", "公開中")],
+            Some(vec![run("done")]),
+            Some(TransferRows {
+                drafts: vec![draft_row(CONFIRMED)],
+                posts: vec![aidem, air],
+            }),
+        ),
+    );
+    let d = &out[0];
+    let put = field(d, "媒体に入れる");
+    assert_eq!(
+        put.current.as_deref(),
+        Some("非公開で入れた記録だけが 2 件")
+    );
+    assert!(!d.title.contains("すべて進んでいます"), "{}", d.title);
 }

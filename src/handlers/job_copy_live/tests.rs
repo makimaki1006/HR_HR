@@ -358,6 +358,7 @@ pub(super) fn moc_state() -> Arc<AppState> {
             hellowork_db_path: String::new(),
             hellowork_db_enabled: false,
             consulting_testers: Default::default(),
+            flow_writers: Default::default(),
             indeed_db_path: String::new(),
             cache_ttl_secs: 60,
             cache_max_entries: 10,

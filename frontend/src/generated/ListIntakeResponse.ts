@@ -18,13 +18,21 @@ existing_count: number,
  */
 encoding: string, counts: IntakeCounts, rows: Array<ClassifiedRow>, plan: Plan, 
 /**
- * 取り込み用の CSV (新しい行だけ)。本物の HubSpot と照らし終わるまで空 (D60)
+ * 取り込み用の CSV (担当の決まった新しい行だけ)。本物の HubSpot と照らし終わるまで空 (D60)
  */
 csv: string, 
+/**
+ * 取り込み用の CSV に入れた行の数
+ */
+import_count: number, 
 /**
  * 番号なしの会社の一覧の CSV (人が番号を調べる。1 件も無ければ空)
  */
 no_phone_csv: string, 
+/**
+ * 「判断が要る」行の一覧の CSV (人が「判断」に「新しい」と書いて読み込み直す。照らし終わるまで・1 件も無ければ空)
+ */
+review_csv: string, 
 /**
  * 人に見せる注意 (読まなかった行・上限など)
  */
