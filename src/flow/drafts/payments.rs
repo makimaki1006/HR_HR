@@ -15,11 +15,13 @@ use crate::flow::hand;
 use crate::flow::order::billing::{
     effective_due_on, overdue_notices, yen_text, BillingSettings, OverdueAction, OverdueNotice,
 };
-use crate::flow::order::payments::{match_deposits, MatchReport, MatchSettings, Verdict};
+use crate::flow::order::payments::{match_deposits_until, MatchReport, MatchSettings, Verdict};
 use crate::flow::order::{settings as order_settings, source};
 use crate::flow::receivables::{self, By, OfBooking, Receivable, Stages};
 use crate::flow::records::{self, FlowRecordValue};
 use std::collections::{BTreeSet, HashSet};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 pub static DRAFTER: Payments = Payments;
 /// 催促の文面を並べる数の上限 (仮)
@@ -28,6 +30,42 @@ const MAX_REMINDERS: usize = 20;
 const MAX_ROWS: usize = 100;
 
 pub struct Payments;
+
+/// 照らしの計算にかける時間の上限 (仮)。順番を待つ時間の上限も同じ
+const MATCH_LIMIT: Duration = Duration::from_secs(20);
+/// 照らしの計算は重いことがあるので、CSV とシートを合わせて同時に 1 つまで
+static MATCH_GATE: Semaphore = Semaphore::const_new(1);
+
+/// 照らしの計算を、画面の要求を受ける所の外で 1 つずつ行う。
+/// `f` は渡した時刻を過ぎたら計算をやめて None を返す。待っている人がいなくなっても、上限で必ず止まる
+pub(super) async fn match_alone<T: Send + 'static>(
+    f: impl FnOnce(Instant) -> Option<T> + Send + 'static,
+) -> Result<T, &'static str> {
+    alone(&MATCH_GATE, MATCH_LIMIT, f).await
+}
+
+async fn alone<T: Send + 'static>(
+    gate: &'static Semaphore,
+    limit: Duration,
+    f: impl FnOnce(Instant) -> Option<T> + Send + 'static,
+) -> Result<T, &'static str> {
+    let Ok(Ok(turn)) = tokio::time::timeout(limit, gate.acquire()).await else {
+        return Err("ほかの入金の照らしが続いています。少し待ってから、もう一度試してください");
+    };
+    let done = tokio::task::spawn_blocking(move || {
+        // 計算が終わるまで次を始めない (要求が先に切れても同じ)
+        let _turn = turn;
+        f(Instant::now() + limit)
+    });
+    match done.await {
+        Ok(Some(v)) => Ok(v),
+        Ok(None) => {
+            tracing::warn!("flow: 入金の照らしが時間の上限で止まりました");
+            Err("入金と請求の組み合わせが多く、時間内に照らし終わらなかったので止めました。明細の期間を短くして試してください")
+        }
+        Err(_) => Err("入金を照らせませんでした"),
+    }
+}
 
 /// 照らした結果
 pub(super) struct Matched {
@@ -55,8 +93,9 @@ fn work(
     cal: &BusinessCalendar,
     settings: &BillingSettings,
     matching: &MatchSettings,
-) -> Matched {
-    let rep = match_deposits(&data.deposits, &data.receivables, matching);
+    until: Instant,
+) -> Option<Matched> {
+    let rep = match_deposits_until(&data.deposits, &data.receivables, matching, until)?;
     let mut state = rep.deposit_state(None);
     // 部品は、渡さなければ「見つかった入金の一番新しい日」で代わりにする。それは仕訳の済んだ分だけのことが
     // あるので使わず、銀行の明細の最後の日だけを使う (明細が無ければ「分からない」= 催促しない)
@@ -89,12 +128,12 @@ fn work(
         }
     }
 
-    Matched {
+    Some(Matched {
         read_until: state.read_until,
         data,
         rep,
         notices,
-    }
+    })
 }
 
 /// 経理が入金を「確かめた」とした請求には、シートの照らしにかかわらず催促の案を出さない。
@@ -607,10 +646,9 @@ pub(super) async fn checked(
         .map_err(DraftError)?;
     let matching: MatchSettings = order_settings::read(ctx, &order_settings::MATCH);
     let (cal, today) = (ctx.flow_rules().await.1, ctx.now.date_naive());
-    // 組み合わせの探索は重いことがあるので、ほかの処理を止めない所で行う
-    let mut m = tokio::task::spawn_blocking(move || work(data, today, &cal, &settings, &matching))
+    let mut m = match_alone(move |until| work(data, today, &cal, &settings, &matching, until))
         .await
-        .map_err(|_| DraftError("入金を照らせませんでした".into()))?;
+        .map_err(|e| DraftError(e.into()))?;
     let ids: Vec<String> = m
         .notices
         .iter()

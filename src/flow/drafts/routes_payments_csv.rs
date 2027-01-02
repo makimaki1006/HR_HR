@@ -3,7 +3,7 @@
 //! 使えるのは、入金の確かめの行 ([`PAYMENT_ROW`]) の担当と管理者だけ。CSV も結果も残さず、HubSpot は読むだけ。
 
 use super::*;
-use crate::flow::drafts::payments_csv;
+use crate::flow::drafts::{payments, payments_csv};
 use crate::flow::order::deposits_csv::{self, MAX_CSV_BYTES};
 use crate::flow::order::payments::MatchSettings;
 use crate::flow::order::settings::MATCH;
@@ -71,13 +71,14 @@ async fn check(
         crate::flow::worker::FlowState::effective(&ctx.flow.settings(state.audit.as_ref()).await);
     let (days, yearly) = cfg.holiday_set();
     let cal = crate::flow::detect::BusinessCalendar::new(days, yearly);
-    // 組み合わせの探索は重いことがあるので、ほかの処理を止めない所で行う
-    let done = tokio::task::spawn_blocking(move || {
-        payments_csv::check(&statement, &bills, cut, today, &cal, &billing, &matching)
+    let done = payments::match_alone(move |until| {
+        payments_csv::check(
+            &statement, &bills, cut, today, &cal, &billing, &matching, until,
+        )
     });
     match done.await {
         Ok(body) => ok(body),
-        Err(_) => invalid("入金を照らせませんでした"),
+        Err(m) => err(StatusCode::SERVICE_UNAVAILABLE, "not_matched", m),
     }
 }
 
