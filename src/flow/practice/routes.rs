@@ -10,6 +10,8 @@
 //! - `POST /api/flow/practice/settle`: 「分からない」の結果を、相手の画面で確かめて入れる
 //! - `POST /api/flow/practice/resend`: 「できなかった」文を、今の材料でもう一度送る
 //! - `GET`・`POST /api/flow/practice/handover`: アポの引き渡しの今と、FS を選ぶ・続きを動かす
+//! - `POST /api/flow/practice/hrhacker`: 求人の原稿から、HRハッカーの練習の店舗に入れる CSV を作る (門を通る)
+//! - `GET /api/flow/practice/hrhacker-csv?deal=&listing=`: 作った CSV を渡す。渡す前に門と 4 つの確かめをもう一度通す
 //!
 //! 書く口は、変えた後の全体 (「やること」の口は一覧) を返す。
 
@@ -70,6 +72,8 @@ pub(crate) fn router_with(
         .route("/api/flow/practice/handover", routing::post(handover_run))
         .route("/api/flow/practice/tasks", routing::get(get_tasks))
         .route("/api/flow/practice/tasks/done", routing::post(mark_task))
+        .route("/api/flow/practice/hrhacker", routing::post(make_csv))
+        .route("/api/flow/practice/hrhacker-csv", routing::get(hand_csv))
         .layer(Extension(Arc::new(Ctx { access, env, tasks })))
 }
 
@@ -89,6 +93,17 @@ pub struct FlowPractice {
     pub deals: Vec<FlowPracticeDeal>,
     /// 新しい順
     pub log: Vec<FlowPracticeLog>,
+    /// HRハッカーに入れる CSV (作った物。新しい順)
+    pub csvs: Vec<FlowPracticeCsv>,
+}
+
+/// HRハッカーの練習の店舗に入れる CSV 1 つ (1 行・非公開)
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct FlowPracticeCsv {
+    pub deal_id: String,
+    pub listing_id: String,
+    pub by: String,
+    pub at: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
@@ -344,6 +359,21 @@ async fn view(state: &Arc<AppState>, ctx: &Ctx, audit: &AuditDb) -> Response {
                 .collect();
         }
         Err(_) => v.problems.push("実行の記録を読めませんでした".into()),
+    }
+    match store::hrhacker_csvs(audit).await {
+        Ok(rows) => {
+            v.csvs = (rows.into_iter())
+                .map(|r| FlowPracticeCsv {
+                    deal_id: r.deal_id,
+                    listing_id: r.listing_id,
+                    by: r.by,
+                    at: r.at,
+                })
+                .collect();
+        }
+        Err(_) => v
+            .problems
+            .push("HRハッカーの CSV の一覧を読めませんでした".into()),
     }
     ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
 }
@@ -881,4 +911,87 @@ async fn put_clock(
         return refuse(why);
     }
     tasks_reply(task_list(&state, &ctx, &audit, true).await)
+}
+
+#[derive(Deserialize)]
+struct CsvBody {
+    deal_id: String,
+    listing_id: String,
+}
+
+/// 求人の原稿から CSV を作る (OK を入れたときにも裏で作る。これは作り直し・入れ直し用)
+async fn make_csv(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    request: axum::extract::Request,
+) -> Response {
+    let (email, audit, b) = match write::<CsvBody>(&session, &state, &ctx, request).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let gate = Gate::with_env(&state, (ctx.env)());
+    match super::hrhacker::make(&gate, b.deal_id.trim(), b.listing_id.trim(), &email).await {
+        Ok(r) if r.action.state == crate::flow::actions::FlowActionState::Done => {
+            view(&state, &ctx, &audit).await
+        }
+        // 残せなかった・分からないときは、成功と同じ応答にしない
+        Ok(r) => err(
+            StatusCode::CONFLICT,
+            "not_made",
+            &format!("{}（記録の表で確かめてください）", r.action.result),
+        ),
+        Err(e) => err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "not_made",
+            &format!("{}。CSV は作っていません", e.0),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct CsvQuery {
+    deal: String,
+    listing: String,
+}
+
+/// 作った CSV を渡す。門と 4 つの確かめを通らなければ渡さない
+async fn hand_csv(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    axum::extract::Query(q): axum::extract::Query<CsvQuery>,
+) -> Response {
+    if let Err(r) = boss(&session, &state, &ctx).await {
+        return r;
+    }
+    let gate = Gate::with_env(&state, (ctx.env)());
+    match gate
+        .hand_hrhacker_csv(q.deal.trim(), q.listing.trim())
+        .await
+    {
+        Ok(bytes) => (
+            [
+                (header::CACHE_CONTROL, "no-store".to_string()),
+                (
+                    header::CONTENT_TYPE,
+                    "text/csv; charset=Shift_JIS".to_string(),
+                ),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!(
+                        "attachment; filename=\"practice_hrhacker_{}.csv\"",
+                        q.listing.trim()
+                    ),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "not_handed",
+            &format!("{}。CSV は渡していません", e.0),
+        ),
+    }
 }

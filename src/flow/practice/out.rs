@@ -102,6 +102,20 @@ pub(super) async fn perform(pass: Pass, tools: &Tools) -> Out {
             new_deal(&pass, d, audit, hubspot).await
         }
         Act::Mail { .. } => mail(&pass, tools.audit.clone(), EmailService::from_env()).await,
+        // 作った CSV を残すだけ。HRハッカーに入れる操作は、人が先に 1 件試した後に作る
+        Act::HrhackerCsv { listing_id, csv } => {
+            let Some(audit) = &tools.audit else {
+                return Out::Failed("記録を残せません".into());
+            };
+            match store::save_hrhacker_csv(audit, pass.deal_id(), listing_id, csv, pass.by()).await
+            {
+                Ok(()) => Out::Done {
+                    text: "HRハッカーに入れる CSV（練習の店舗・1 行・非公開）を作りました。HRハッカーにはまだ入れていません".into(),
+                    made: String::new(),
+                },
+                Err(_) => Out::Unknown("CSV を残せたかどうか確かめられません".into()),
+            }
+        }
         // 予定・ステージの移動は、この枠の上に順に作る
         Act::Event { .. } | Act::HubSpotStage(_) => {
             Out::Failed("この動作は、まだ作っていません".into())

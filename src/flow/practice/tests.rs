@@ -47,17 +47,49 @@ fn penv() -> PracticeEnv {
 #[derive(Default)]
 struct Hs {
     deals: HashMap<String, String>,
+    /// 求人票 (番号 → HRハッカーの本文)
+    listings: HashMap<String, String>,
+    /// 求人票 → 結び付いた取引
+    links: HashMap<String, Vec<String>>,
     down: bool,
     /// GET のほかに届いたもの
     writes: usize,
 }
 
 async fn hs_any(State(hs): State<Shared<Hs>>, req: Request<Body>) -> Response {
+    let path = req.uri().path().to_string();
+    // 求人票と取引の結び付き (読み取り)
+    if path == "/crm/v4/associations/0-420/deals/batch/read" {
+        let body = to_bytes(req.into_body(), 1 << 16).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let h = hs.lock().unwrap();
+        if h.down {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        let results: Vec<Value> = (v["inputs"].as_array().unwrap().iter())
+            .filter_map(|i| {
+                let id = i["id"].as_str()?;
+                let to: Vec<Value> = (h.links.get(id)?.iter())
+                    .map(|d| json!({"toObjectId": d, "associationTypes": []}))
+                    .collect();
+                Some(json!({"from": {"id": id}, "to": to}))
+            })
+            .collect();
+        return Json(json!({"status": "COMPLETE", "results": results})).into_response();
+    }
     let mut h = hs.lock().unwrap();
     if req.method() != "GET" {
         h.writes += 1;
     }
-    let id = req.uri().path().rsplit('/').next().unwrap().to_string();
+    let id = path.rsplit('/').next().unwrap().to_string();
+    if path.contains("/objects/0-420/") {
+        return match h.listings.get(&id) {
+            _ if h.down => StatusCode::BAD_GATEWAY.into_response(),
+            Some(body) => Json(json!({"id": id, "properties": {"hrh_kyuujinhyou_honbun": body}}))
+                .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
     match h.deals.get(&id) {
         _ if h.down => StatusCode::BAD_GATEWAY.into_response(),
         Some(name) => {
@@ -139,6 +171,11 @@ impl Kit {
                 })
             }),
         )
+    }
+
+    /// 本物の外へ出す所 (out.rs) を通る門
+    fn real_gate(&self, env: PracticeEnv) -> Gate {
+        Gate::for_test_real(env, Some(self.audit.clone()), Some(self.client.clone()))
     }
 
     fn gate(&self, env: PracticeEnv) -> Gate {
@@ -1329,3 +1366,350 @@ const KNOWN_ANYWHERE: &[(&str, usize, &str)] = &[
         "担当コンサルを求人と応募へ写す。練習の取引も通る (送信はしない)",
     ),
 ];
+
+// ---------------------------------------------------------------------------
+// HRハッカーに入れる CSV (練習の店舗・1 行・非公開)
+// ---------------------------------------------------------------------------
+
+const STORE: &str = "store-practice";
+const LISTING: &str = "8001";
+/// 練習の取引に結び付いていない求人
+const OTHER_LISTING: &str = "8002";
+
+fn csv_env() -> PracticeEnv {
+    penv().with_hrhacker_store(Some(STORE))
+}
+
+/// 架空の原稿 (求人id・店舗id・公開は、わざと本物らしい値にしておく)
+fn manuscript() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("求人id".to_string(), "123456".to_string()),
+        ("店舗id".to_string(), "store-customer".to_string()),
+        ("公開".to_string(), "公開".to_string()),
+        ("公開開始日時".to_string(), "2027-01-05 09:00".to_string()),
+        ("案件名".to_string(), "架空の倉庫スタッフ".to_string()),
+        ("仕事内容".to_string(), "架空の仕事\n2 行目".to_string()),
+    ])
+}
+
+fn csv_act(listing: &str) -> Act {
+    Act::HrhackerCsv {
+        listing_id: listing.into(),
+        csv: super::hrhacker::build(&manuscript(), STORE).unwrap(),
+    }
+}
+
+async fn csv_kit() -> Kit {
+    let k = kit().await;
+    {
+        let mut h = k.hs.lock().unwrap();
+        h.links.insert(LISTING.into(), vec![DEAL.into()]);
+        h.links
+            .insert(OTHER_LISTING.into(), vec![OTHER_DEAL.into()]);
+        h.listings.insert(
+            LISTING.into(),
+            crate::job_gen::drafts::compose_body(&manuscript()),
+        );
+    }
+    k.ok(LISTING);
+    k
+}
+
+impl Kit {
+    /// 掲載前の確認で OK を入れた記録
+    fn ok(&self, listing: &str) {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO flow_records (deal_id, kind, sub_id, value, by_email, at) VALUES (?1, ?2, ?3, '2027-01-05', ?4, '2027-01-05T00:00:00Z')",
+            [DEAL, crate::flow::records::PREPUBLISH_OK, listing, BOSS],
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn csv_は練習の取引に結び付いた求人だけ_門を通して作る() {
+    let k = csv_kit().await;
+    let g = k.gate(csv_env());
+    let r = g.run(DEAL, "t", csv_act(LISTING), BOSS).await.unwrap();
+    assert_eq!(r.action.state, FlowActionState::Done);
+    let did = k.did.lock().unwrap().clone();
+    let [Act::HrhackerCsv { listing_id, csv }] = did.as_slice() else {
+        panic!("{did:?}")
+    };
+    assert_eq!(listing_id, LISTING);
+    assert!(super::hrhacker::check(csv, STORE, &Default::default()).is_ok());
+    // HubSpot へは 1 回も書かない
+    assert_eq!(k.hs.lock().unwrap().writes, 0);
+}
+
+#[tokio::test]
+async fn csv_は_結び付いていない求人_一覧に無い取引_店舗の設定なしでは作らない() {
+    let k = csv_kit().await;
+    k.stops(
+        &k.gate(csv_env()),
+        DEAL,
+        csv_act(OTHER_LISTING),
+        "結び付いていません",
+    )
+    .await;
+    k.stops(
+        &k.gate(csv_env()),
+        OTHER_DEAL,
+        csv_act(OTHER_LISTING),
+        "一覧に無い",
+    )
+    .await;
+    k.stops(&k.gate(csv_env()), REAL_DEAL, csv_act(LISTING), "【練習】")
+        .await;
+    k.stops(
+        &k.gate(penv()),
+        DEAL,
+        csv_act(LISTING),
+        "FLOW_PRACTICE_HRHACKER_STORE",
+    )
+    .await;
+    // 店舗を別の番号にした CSV は、門が読み直して止める
+    let other = Act::HrhackerCsv {
+        listing_id: LISTING.into(),
+        csv: super::hrhacker::build(&manuscript(), "store-other").unwrap(),
+    };
+    k.stops(&k.gate(csv_env()), DEAL, other, "練習の店舗ではありません")
+        .await;
+    // 本物の顧客の取引にも付いた求人は、その顧客の原稿なので通さない
+    k.hs.lock()
+        .unwrap()
+        .links
+        .insert(LISTING.into(), vec![DEAL.into(), "7999".into()]);
+    k.stops(
+        &k.gate(csv_env()),
+        DEAL,
+        csv_act(LISTING),
+        "練習でない取引にも",
+    )
+    .await;
+    k.hs.lock()
+        .unwrap()
+        .links
+        .insert(LISTING.into(), vec![DEAL.into()]);
+    k.hs.lock().unwrap().down = true;
+    k.stops(
+        &k.gate(csv_env()),
+        DEAL,
+        csv_act(LISTING),
+        "読めませんでした",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn csv_は_4_つの確かめのどれが外れても門を通らない() {
+    let k = csv_kit().await;
+    let built = super::hrhacker::build(&manuscript(), STORE).unwrap();
+    let good = encoding_rs::SHIFT_JIS.decode(&built).0.into_owned();
+    let (header, row) = good.split_once("\r\n").unwrap();
+    let sjis = |t: &str| encoding_rs::SHIFT_JIS.encode(t).0.into_owned();
+    let bad = [
+        (format!("{header}\r\n{row}{row}"), "1 つではありません"),
+        (format!("{header}\r\n"), "1 つではありません"),
+        (
+            good.replacen("\"\",\"store-practice\"", "\"9\",\"store-practice\"", 1),
+            "求人id",
+        ),
+        (good.replace("\"非公開\"", "\"公開\""), "非公開"),
+    ];
+    for (csv, why) in bad {
+        let act = Act::HrhackerCsv {
+            listing_id: LISTING.into(),
+            csv: sjis(&csv),
+        };
+        k.stops(&k.gate(csv_env()), DEAL, act, why).await;
+    }
+}
+
+#[tokio::test]
+async fn 作った_csv_は_渡す前にも門と_4_つの確かめを通す() {
+    let k = csv_kit().await;
+    let g = k.gate(csv_env());
+    let csv = super::hrhacker::build(&manuscript(), STORE).unwrap();
+    let got = g.hand_hrhacker_csv(DEAL, LISTING).await;
+    assert!(got.unwrap_err().0.contains("まだ作っていません"));
+    store::save_hrhacker_csv(&k.audit, DEAL, LISTING, &csv, BOSS)
+        .await
+        .unwrap();
+    assert_eq!(g.hand_hrhacker_csv(DEAL, LISTING).await.unwrap(), csv);
+    // 店舗の設定を変えた後・止めた後は渡さない
+    let moved = k.gate(penv().with_hrhacker_store(Some("store-other")));
+    assert!(moved
+        .hand_hrhacker_csv(DEAL, LISTING)
+        .await
+        .unwrap_err()
+        .0
+        .contains("練習の店舗"));
+    store::set_stopped(&k.audit, true, BOSS).await.unwrap();
+    assert!(g
+        .hand_hrhacker_csv(DEAL, LISTING)
+        .await
+        .unwrap_err()
+        .0
+        .contains("止めています"));
+    store::set_stopped(&k.audit, false, BOSS).await.unwrap();
+    // 残した中身が後から変わっていれば渡さない
+    let rows = encoding_rs::SHIFT_JIS
+        .decode(&csv)
+        .0
+        .replace("\"\",\"store-practice\"", "\"777\",\"store-practice\"");
+    store::save_hrhacker_csv(
+        &k.audit,
+        DEAL,
+        LISTING,
+        &encoding_rs::SHIFT_JIS.encode(&rows).0,
+        BOSS,
+    )
+    .await
+    .unwrap();
+    assert!(g
+        .hand_hrhacker_csv(DEAL, LISTING)
+        .await
+        .unwrap_err()
+        .0
+        .contains("求人id"));
+    // 練習の取引に結び付いていない求人は渡さない
+    store::save_hrhacker_csv(&k.audit, DEAL, OTHER_LISTING, &csv, BOSS)
+        .await
+        .unwrap();
+    assert!(g
+        .hand_hrhacker_csv(DEAL, OTHER_LISTING)
+        .await
+        .unwrap_err()
+        .0
+        .contains("結び付いていません"));
+    let list = store::hrhacker_csvs(&k.audit).await.unwrap();
+    assert_eq!(list.len(), 2);
+}
+
+#[tokio::test]
+async fn 原稿から作ると_求人id_店舗_公開は決めた値になり_中身は原稿のまま() {
+    let k = csv_kit().await;
+    let g = k.gate(csv_env());
+    super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+        .await
+        .unwrap();
+    let did = k.did.lock().unwrap().clone();
+    let [Act::HrhackerCsv { csv, .. }] = did.as_slice() else {
+        panic!("{did:?}")
+    };
+    let text = encoding_rs::SHIFT_JIS.decode(csv).0.into_owned();
+    assert!(text.contains("\"架空の倉庫スタッフ\""), "{text}");
+    assert!(
+        !text.contains("123456") && !text.contains("store-customer"),
+        "{text}"
+    );
+    // 同じ原稿なら、もう一度押しても外へは 1 回だけ
+    super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+        .await
+        .unwrap();
+    assert_eq!(k.did.lock().unwrap().len(), 1);
+    // 原稿の無い求人は作らない
+    k.ok(OTHER_LISTING);
+    let r = super::hrhacker::make(&g, DEAL, OTHER_LISTING, BOSS).await;
+    assert!(r.is_err());
+    assert_eq!(k.did.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn 掲載前の確認で_ok_になっていない求人は_作り直しでも作らず_理由を記録に残す() {
+    let k = csv_kit().await;
+    k.conn
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM flow_records", [])
+        .unwrap();
+    let g = k.gate(csv_env());
+    let e = super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+        .await
+        .unwrap_err();
+    assert!(e.0.contains("OK になっていません"), "{}", e.0);
+    assert!(k.did.lock().unwrap().is_empty());
+    // 場で OK を押しても何も起きないように見えないよう、理由を練習の画面の記録に残す
+    let log = k.log().await;
+    assert!(
+        log.iter().any(|r| r.result.contains("OK になっていません")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn 書けない字は_字と場所を記録に残し_波ダッシュは置き換えて作る() {
+    let k = csv_kit().await;
+    let mut m = manuscript();
+    m.insert("勤務時間".into(), "9時〜18時".into());
+    m.insert("キャッチコピー".into(), "架空の寿司🍣".into());
+    k.hs.lock()
+        .unwrap()
+        .listings
+        .insert(LISTING.into(), crate::job_gen::drafts::compose_body(&m));
+    let g = k.gate(csv_env());
+    let e = super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+        .await
+        .unwrap_err();
+    assert!(
+        e.0.contains("「キャッチコピー」の 6 文字目の「🍣」"),
+        "{}",
+        e.0
+    );
+    assert!(!e.0.contains("勤務時間"), "{}", e.0);
+    assert!(k.log().await.iter().any(|r| r.result.contains("🍣")));
+    m.remove("キャッチコピー");
+    k.hs.lock()
+        .unwrap()
+        .listings
+        .insert(LISTING.into(), crate::job_gen::drafts::compose_body(&m));
+    super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+        .await
+        .unwrap();
+    let did = k.did.lock().unwrap().clone();
+    let [Act::HrhackerCsv { csv, .. }] = did.as_slice() else {
+        panic!("{did:?}")
+    };
+    assert!(encoding_rs::SHIFT_JIS.decode(csv).0.contains("9時～18時"));
+}
+
+#[tokio::test]
+async fn 原稿を直して元に戻すと_戻した版の_csv_に入れ替わる() {
+    let k = csv_kit().await;
+    // 本物の out.rs (CSV を残す) を通す
+    let g = k.real_gate(csv_env());
+    let body = |title: &str| {
+        let mut m = manuscript();
+        m.insert("案件名".into(), title.into());
+        crate::job_gen::drafts::compose_body(&m)
+    };
+    let kept = || async {
+        let csv = store::hrhacker_csv(&k.audit, DEAL, LISTING)
+            .await
+            .unwrap()
+            .unwrap();
+        encoding_rs::SHIFT_JIS.decode(&csv).0.into_owned()
+    };
+    for title in ["架空の版A", "架空の版B", "架空の版A"] {
+        k.hs.lock()
+            .unwrap()
+            .listings
+            .insert(LISTING.into(), body(title));
+        super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+            .await
+            .unwrap();
+        assert!(kept().await.contains(title), "{title}");
+        // 残した時刻が変わるよう、秒をまたぐ
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
+    // 同じ中身で続けて押しても、残すのは多くて 1 回
+    let before = k.count("flow_actions");
+    for _ in 0..3 {
+        super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+            .await
+            .unwrap();
+    }
+    assert!(k.count("flow_actions") <= before + 1);
+}

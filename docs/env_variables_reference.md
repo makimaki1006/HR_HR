@@ -747,6 +747,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `FLOW_PRACTICE_OWNERS` | - | 替えてよい担当 (HubSpot の担当者の番号、カンマ区切り) | 空か 1 つでも数字でなければ、全部止まる | 同上 |
 | `FLOW_PRACTICE_MAIL` | - | `auto` で、練習の取引に決まった文 (前日の知らせ・担当決定・初回 MTG の案内・応募の受付) を自動で送る。上の 4 つと、下の 2 つも要る。変更後は再起動 | 自動では送らない (何も読まない) | `src/flow/practice/auto.rs` |
 | `FLOW_MAIL_COMPANY`・`FLOW_MAIL_DIVISION` | - | 文の名乗りに入れる当社の名前と事業部。値はリポジトリに書かない | どちらかが空なら送らない (起動時にログを出す) | `src/flow/practice/letters.rs` |
+| `FLOW_PRACTICE_HRHACKER_STORE` | - | HRハッカーの練習の店舗の番号 (CSV の「店舗id」。英数字と `-` `_`、完全一致)。練習の取引の求人で掲載前の確認に OK を入れると、原稿から CSV を 1 行作る。行が 1 つ・求人id が空・店舗がこの番号・公開が「非公開」(公開開始日時も空) のどれかが外れれば、作らず渡さない。職種id・制作メモ・公開終了日時は空、応募時の通知先は空か `FLOW_PRACTICE_ADDRESSES` のアドレスだけ。練習でない取引にも付いた求人・OK の記録の無い求人は作らない。HRハッカーには入れない | CSV を作らない (OK を入れても何も読まない) | `src/flow/practice/hrhacker.rs` |
 
 メールを送る動作は、CRM のメールと同じ設定 (`CRM_EMAIL_ENABLED=1` ほか) を使う。送る人が CRM の画面で Gmail の許可を押し、Gmail に署名を作ってあること。どちらかが無ければ送らない。
 

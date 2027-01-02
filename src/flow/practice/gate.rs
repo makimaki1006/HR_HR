@@ -72,10 +72,16 @@ pub enum Act {
         subject: String,
         body: String,
     },
+    /// HRハッカーの練習の店舗に入れる CSV (1 行・非公開) を作って残す。HRハッカーにはまだ入れない。
+    /// 門が CSV を読み直し、[`super::hrhacker::check`] の 4 つと、求人が練習の取引に結び付いていることを確かめる
+    HrhackerCsv { listing_id: String, csv: Vec<u8> },
 }
 
 /// 取引を作る動作の名前 (結果を入れるときに、できた取引を一覧に足す)
 pub(super) const KIND_NEW_DEAL: &str = "practice_new_deal";
+
+/// 求人票のオブジェクト
+const LISTING: &str = "0-420";
 
 /// 取引の担当にあたる項目。替える先は `FLOW_PRACTICE_OWNERS` の人だけ
 const OWNER_FIELDS: &[&str] = &["hubspot_owner_id", "consultant"];
@@ -119,6 +125,7 @@ impl Act {
             Self::Meeting { .. } => "practice_meeting",
             Self::Event { .. } => "practice_event",
             Self::Mail { .. } => "practice_mail",
+            Self::HrhackerCsv { .. } => "practice_hrhacker_csv",
         }
     }
 
@@ -133,6 +140,7 @@ impl Act {
             "practice_event" => "カレンダーに招待する",
             "practice_mail" => "メールを送る",
             store::WAIT => "メールを送れずに待っている",
+            "practice_hrhacker_csv" => "HRハッカーに入れる CSV を作る（練習の店舗・非公開）",
             _ => "不明",
         }
     }
@@ -143,7 +151,8 @@ impl Act {
             Self::Frame { .. }
             | Self::HubSpotStage(_)
             | Self::HubSpotWrite(_)
-            | Self::NewDeal(_) => return None,
+            | Self::NewDeal(_)
+            | Self::HrhackerCsv { .. } => return None,
             Self::Meeting { host, guests, .. } | Self::Event { host, guests, .. } => {
                 (host, vec![guests])
             }
@@ -165,6 +174,7 @@ impl Act {
             Self::Frame { .. } => "練習の枠".into(),
             Self::HubSpotStage(_) | Self::HubSpotWrite(_) => "HubSpot の取引".into(),
             Self::NewDeal(d) => format!("HubSpot の新しい取引（{}）", d.kind.label()),
+            Self::HrhackerCsv { .. } => "HRハッカーの練習の店舗（まだ入れていません）".into(),
             Self::Meeting { host, guests, .. } | Self::Event { host, guests, .. } => {
                 if guests.is_empty() {
                     host.clone()
@@ -207,6 +217,9 @@ impl Act {
                 title, starts_at, ..
             } => format!("{title}（{starts_at}）"),
             Self::Mail { subject, body, .. } => format!("{subject}\n{body}"),
+            Self::HrhackerCsv { listing_id, .. } => {
+                format!("求人 {listing_id} の CSV（1 行・非公開）")
+            }
         }
     }
 
@@ -240,6 +253,13 @@ impl Act {
             Self::Meeting { minutes: 0, .. } => Err("会議の長さがありません"),
             Self::Event { guests, .. } if guests.is_empty() => Err("招待する相手が空です"),
             Self::Mail { to, .. } if to.is_empty() => Err("宛先が空です"),
+            Self::HrhackerCsv { listing_id, csv }
+                if listing_id.is_empty()
+                    || !listing_id.bytes().all(|b| b.is_ascii_digit())
+                    || csv.is_empty() =>
+            {
+                Err("求人の番号か CSV が空です")
+            }
             _ => Ok(()),
         }
     }
@@ -251,6 +271,8 @@ pub struct Pass {
     act: Act,
     /// 実行の記録の番号 (予約 1 回につき 1 つ)
     op: String,
+    /// 押した人
+    by: String,
 }
 
 impl Pass {
@@ -262,6 +284,9 @@ impl Pass {
     }
     pub fn op(&self) -> &str {
         &self.op
+    }
+    pub fn by(&self) -> &str {
+        &self.by
     }
 }
 
@@ -311,7 +336,16 @@ impl Gate {
         env: PracticeEnv,
         zoom: Option<Arc<dyn MeetingCreator>>,
     ) -> Self {
-        let (audit, hubspot) = (state.audit.clone(), state.crm_hubspot());
+        Self::real(env, state.audit.clone(), state.crm_hubspot(), zoom)
+    }
+
+    /// 外へ出す所 ([`out`]) を持つ門
+    fn real(
+        env: PracticeEnv,
+        audit: Option<AuditDb>,
+        hubspot: Option<Arc<HubSpotClient>>,
+        zoom: Option<Arc<dyn MeetingCreator>>,
+    ) -> Self {
         let tools = Arc::new(out::Tools {
             audit: audit.clone(),
             hubspot: hubspot.clone(),
@@ -340,6 +374,16 @@ impl Gate {
         (self.hubspot.as_deref()).ok_or_else(|| "HubSpot の鍵がありません".into())
     }
 
+    /// 試験用: 本物の外へ出す所を持つ門 (偽の HubSpot と監査 DB につなぐ)
+    #[cfg(test)]
+    pub(super) fn for_test_real(
+        env: PracticeEnv,
+        audit: Option<AuditDb>,
+        hubspot: Option<Arc<HubSpotClient>>,
+    ) -> Self {
+        Self::real(env, audit, hubspot, None)
+    }
+
     /// 通してよいかを見るだけの門 (外へ出す所を持たない)
     pub(super) fn reader(env: PracticeEnv, audit: &AuditDb, hubspot: &HubSpotClient) -> Self {
         Self {
@@ -365,6 +409,11 @@ impl Gate {
             hubspot,
             hands,
         }
+    }
+
+    /// HRハッカーの練習の店舗 (設定が無ければ None)
+    pub(super) fn hrhacker_store(&self) -> Option<&str> {
+        self.env.hrhacker_store.as_deref()
     }
 
     /// 取引を今読み、名前に【練習】が入っているかを確かめる。入っていれば (取引名, HubSpot のステージの番号) を返す
@@ -460,6 +509,12 @@ impl Gate {
                 return Err("許していない担当が入っています".into());
             }
         }
+        if let Act::HrhackerCsv { csv, .. } = act {
+            let store = (self.env.hrhacker_store.as_deref()).ok_or(
+                "HRハッカーの練習の店舗（FLOW_PRACTICE_HRHACKER_STORE）が設定されていません",
+            )?;
+            super::hrhacker::check(csv, store, addresses).map_err(Stopped)?;
+        }
         let audit = self.open_for(deal_id).await?;
         self.practice_deal(deal_id).await?;
         if let Act::NewDeal(d) = act {
@@ -481,7 +536,73 @@ impl Gate {
                 );
             }
         }
+        if let Act::HrhackerCsv { listing_id, .. } = act {
+            self.listing_of(audit, deal_id, listing_id).await?;
+        }
         Ok(audit)
+    }
+
+    /// 求人が、この練習の取引に結び付いていて、結び付いた取引が**全部**練習の一覧にあるか (今 HubSpot から読む)。
+    /// 本物の顧客の取引にも付いた求人は、その顧客の原稿なので通さない
+    async fn listing_of(
+        &self,
+        audit: &AuditDb,
+        deal_id: &str,
+        listing_id: &str,
+    ) -> Result<(), Stopped> {
+        let hs = self.hubspot.as_ref().ok_or("HubSpot の鍵がありません")?;
+        let linked = hs
+            .batch_association_ids_strict(LISTING, "deals", &[listing_id.to_string()])
+            .await
+            .map_err(|_| Stopped::from("求人と取引の結び付きを読めませんでした"))?;
+        let deals = linked.get(listing_id).cloned().unwrap_or_default();
+        if !deals.iter().any(|d| d == deal_id) {
+            return Err("この求人は、練習の取引に結び付いていません".into());
+        }
+        let listed = (store::load(audit).await)
+            .map_err(|_| Stopped::from("練習の一覧を読めませんでした"))?;
+        if deals
+            .iter()
+            .any(|d| !listed.deals.iter().any(|p| &p.id == d))
+        {
+            return Err("この求人は、練習でない取引にも結び付いています".into());
+        }
+        Ok(())
+    }
+
+    /// 門より前で止めた理由を、練習の画面の記録に残す (スイッチが切・監査 DB が無いときは残さない)
+    pub(super) async fn note_refused(
+        &self,
+        deal_id: &str,
+        name: &str,
+        act: &Act,
+        by: &str,
+        why: &str,
+    ) {
+        if let (Some(audit), true) = (&self.audit, self.env.on) {
+            store::log_only(audit, store::REFUSED, deal_id, name, act, by, why).await;
+        }
+    }
+
+    /// 作った HRハッカーの CSV を渡す前に、門をもう一度通す (スイッチ・止めるボタン・練習の一覧・取引名・
+    /// 求人の結び付き) うえで、CSV を読み直して 4 つを確かめる。1 つでも外れれば渡さない
+    pub async fn hand_hrhacker_csv(
+        &self,
+        deal_id: &str,
+        listing_id: &str,
+    ) -> Result<Vec<u8>, Stopped> {
+        let store = (self.env.hrhacker_store.as_deref())
+            .ok_or("HRハッカーの練習の店舗（FLOW_PRACTICE_HRHACKER_STORE）が設定されていません")?;
+        let addresses = (self.env.addresses.as_ref())
+            .ok_or("送ってよいアドレス（FLOW_PRACTICE_ADDRESSES）の設定が足りません")?;
+        let audit = self.open_for(deal_id).await?;
+        self.practice_deal(deal_id).await?;
+        self.listing_of(audit, deal_id, listing_id).await?;
+        let csv = (store::hrhacker_csv(audit, deal_id, listing_id).await)
+            .map_err(|_| Stopped::from("作った CSV を読めませんでした"))?
+            .ok_or("この求人の CSV は、まだ作っていません")?;
+        super::hrhacker::check(&csv, store, addresses).map_err(Stopped)?;
+        Ok(csv)
     }
 
     /// 門が今この動作を通すか。記録は残さない
@@ -540,6 +661,7 @@ impl Gate {
                         deal_id: deal,
                         act,
                         op: op.clone(),
+                        by: who.clone(),
                     };
                     (me.hands)(pass).await
                 }

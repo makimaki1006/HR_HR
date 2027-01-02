@@ -18,6 +18,7 @@
 //! - [`crm`]: CRM の画面・下書きの書き込みを、HubSpot へ送らず枠の記録に回す所
 //! - [`handover`]: アポの引き渡し (担当替え → Zoom の会議) を続けて動かす所
 //! - [`cycle`]: 枠の中のステージと値から作る、練習の取引だけの「やること」(読むだけ)
+//! - [`hrhacker`]: HRハッカーの練習の店舗に入れる CSV (1 行・非公開)。原稿に OK が出たら作る
 //! - [`out`]: 外へ出す所。`Pass` が無いと呼べない。**外へ出す処理はこのファイルにだけ足す** (試験で見張る)
 //! - [`mail`]: 決まった文をメールで 1 通だけ送る口 (用件ごとに 1 通)
 //! - [`letters`]: 自動で送る 5 本の文
@@ -36,6 +37,7 @@ pub mod cycle;
 pub mod exclude;
 pub mod gate;
 pub mod handover;
+pub mod hrhacker;
 pub mod letters;
 pub mod mail;
 mod out;
