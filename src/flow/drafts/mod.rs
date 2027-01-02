@@ -67,6 +67,7 @@ pub mod bpo_outcome;
 pub mod meeting_followup;
 
 // 2-6 申込書の準備
+mod order_form;
 pub mod order_prep;
 
 // 2-7 引き継ぎ
