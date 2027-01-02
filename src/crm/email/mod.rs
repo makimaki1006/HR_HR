@@ -498,8 +498,8 @@ pub async fn process_pending(
             to: vec![e.to.clone()],
             cc: e.cc.clone(),
             bcc: vec![],
-            subject: String::new(),
-            body: String::new(),
+            subject: e.subject.clone(),
+            body: e.html.clone(),
         };
         let env = &write.practice;
         if crate::flow::practice::crm::mail_record_waits(env, audit, client, &fresh.deal_id, &act)
