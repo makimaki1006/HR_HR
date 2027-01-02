@@ -78,6 +78,10 @@ async fn main() {
             eprintln!("HubSpot のクライアントを作れません: {e}");
             std::process::exit(2)
         });
+    eprintln!(
+        "{}",
+        rust_dashboard::flow::practice::exclude::load_once().await
+    );
     let scope = match value("--scope").as_deref() {
         None | Some("writable") => Scope::Writable,
         Some("all") => Scope::All,

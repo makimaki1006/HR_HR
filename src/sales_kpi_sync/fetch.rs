@@ -64,11 +64,10 @@ impl<'a> Hs<'a> {
     pub async fn count(&mut self, filters: Value) -> Result<i64, HubSpotError> {
         let body = json!({"filterGroups": [{"filters": filters}], "limit": 1});
         let j = self.search(&body).await?;
-        let out = crate::flow::practice::exclude::in_total(self.client, &body).await;
-        j.get("total")
-            .and_then(Value::as_i64)
-            .map(|n| (n - out as i64).max(0))
-            .ok_or_else(|| HubSpotError::Decode("count without total".into()))
+        let total = (j.get("total").and_then(Value::as_u64))
+            .ok_or_else(|| HubSpotError::Decode("count without total".into()))?;
+        let n = crate::flow::practice::exclude::from_total(self.client, &body, total).await;
+        Ok(n as i64)
     }
 
     /// アポ前パイプライン (default) のステージ ID を表示順で
