@@ -1,0 +1,64 @@
+//! 練習の枠。【練習】の取引 1 件で、送信・会議の発行・担当替えなどの自動の実行を見せるための囲い。
+//!
+//! 外へ何かをする処理は、必ず [`gate::Gate::run`] を通る。次の 5 つが全部そろったときだけ通し、
+//! 1 つでも空・不正・読めないなら何もしない。
+//!
+//! 1. 全体のスイッチ `FLOW_PRACTICE=1`
+//! 2. 止めるボタンが押されていない
+//! 3. 取引の番号が練習の一覧にあり、**今 HubSpot から読んだ取引名に【練習】が入っている**
+//! 4. 送り先 (宛先・CC・カレンダーのゲストの全部) が `FLOW_PRACTICE_ADDRESSES`、会議の持ち主と送り主が
+//!    `FLOW_PRACTICE_HOSTS` と 1 文字も違わない
+//! 5. 替える先の担当が `FLOW_PRACTICE_OWNERS` の人
+//!
+//! - [`config`]: 環境変数。既定は全部切
+//! - [`store`]: 練習の一覧・止めるボタン・実行の記録 (監査 Turso)
+//! - [`gate`]: 門と、通った印 [`gate::Pass`] (門だけが作れる)
+//! - [`crm`]: CRM の画面・下書きの書き込みを、HubSpot へ送らず枠の記録に回す所
+//! - [`out`]: 外へ出す所。`Pass` が無いと呼べない。**外へ出す処理はこのファイルにだけ足す** (試験で見張る)
+//! - [`routes`]: オーナーだけの画面の API
+//!
+//! HubSpot のワークフローは動かさない。知らせの出るステージへは HubSpot では移さず、枠の中だけで「移した」とみなす。
+//!
+//! 二重に動かさない仕組みは [`super::actions`] を使う。「分からない」は自動でやり直さず、管理者が結果を入れる。
+
+pub mod config;
+pub mod crm;
+pub mod gate;
+mod out;
+pub mod routes;
+pub mod store;
+
+#[cfg(test)]
+mod tests;
+
+use crate::audit::AuditDb;
+use config::PracticeEnv;
+
+/// 取引名に入っていなければならない印
+pub const MARK: &str = "【練習】";
+
+/// この中に練習の取引があるか。スイッチが切なら、何も読まずに `false` (今までの動きのまま)
+pub async fn any_listed(
+    env: &PracticeEnv,
+    audit: &AuditDb,
+    deal_ids: &[&str],
+) -> Result<bool, String> {
+    if !env.on {
+        return Ok(false);
+    }
+    let s = store::load(audit).await?;
+    Ok(s.deals.iter().any(|d| deal_ids.contains(&d.id.as_str())))
+}
+
+/// 練習の取引の会議・投稿は、練習の門のほかから出さない。「やること」のボタンが送る前に呼ぶ
+pub async fn refuse_other_ways(
+    env: &PracticeEnv,
+    audit: &AuditDb,
+    deal_ids: &[&str],
+) -> Result<(), &'static str> {
+    match any_listed(env, audit, deal_ids).await {
+        Ok(false) => Ok(()),
+        Ok(true) => Err("練習の取引なので、ここからは動かせません。何も変わっていません"),
+        Err(_) => Err("練習の一覧を読めないため、止めました。何も変わっていません"),
+    }
+}

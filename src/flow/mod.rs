@@ -15,6 +15,8 @@
 //! - [`drafts`]: 「やること」に添える下書きの共通の口、[`actions`]: 一度だけの記録、[`records`]: HR_HR 側の記録、
 //!   [`deal_records`]: 案件 1 件の記録を開いて直す所
 //!
+//! - [`practice`]: 【練習】の取引だけで、送信・担当替えなどの自動の実行を見せる枠 (既定は切)
+//!
 //! `FLOW_ENABLED=1` のときだけ動く (無ければ HubSpot を 1 回も読まない)。
 
 pub mod actions;
@@ -35,6 +37,7 @@ pub mod members;
 pub mod numbers;
 pub mod order;
 pub mod phone_candidates;
+pub mod practice;
 pub mod read;
 pub(crate) mod recall;
 pub(crate) mod receivables;
@@ -204,6 +207,7 @@ pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     watch::WatchResponse::export_all(cfg).expect("WatchResponse");
     deal_records::FlowDealRecords::export_all(cfg).expect("FlowDealRecords");
     indeed::export_ts(cfg);
+    practice::routes::export_ts(cfg);
 }
 
 #[cfg(test)]

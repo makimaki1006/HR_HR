@@ -12,6 +12,7 @@
 //   /app/admin?view=deal-note-holds -> 商談メモの保留の録画に取引を選ぶ (2026-12-14; add &mode=fixture for fake data)
 //   /app/admin?view=talk&from=&to=&team=&owner=&call=&tab= -> トークの振り返り (ADR-033; add &mode=fixture for fake data)
 //   /app/admin?view=flow-roles   -> 担当の対応表の候補を確かめる (仕様の 3-2。オーナーと管理者だけ; add &mode=fixture for fake data)
+//   /app/admin?view=flow-practice -> 練習の枠 (オーナーだけ。メニューには出さない; add &mode=fixture for fake data)
 
 export type AdminRoute =
   | { view: 'usage'; days: number }
@@ -24,6 +25,7 @@ export type AdminRoute =
   | { view: 'calendar' }
   | { view: 'deal-note-holds' }
   | { view: 'flow-roles' }
+  | { view: 'flow-practice' }
   | { view: 'talk'; from: string; to: string; team: string; subteams: string; owner: string; call: string; people: string; only: string; cmp_from: string; cmp_to: string; vs_team: string; tab: string };
 
 /** Same default as the Rust handler (`q.days.unwrap_or(30)`). */
@@ -52,6 +54,8 @@ export function parseAdminRoute(search: string): AdminRoute {
       return { view: 'deal-note-holds' };
     case 'flow-roles':
       return { view: 'flow-roles' };
+    case 'flow-practice':
+      return { view: 'flow-practice' };
     case 'talk':
       return {
         view: 'talk',
@@ -116,6 +120,8 @@ export function adminApiPath(route: AdminRoute): string {
       return '/api/admin/deal-note/holds';
     case 'flow-roles':
       return '/api/flow/roles/candidates';
+    case 'flow-practice':
+      return '/api/flow/practice';
     case 'talk':
       return '/api/crm/talk-review/summary';
   }
