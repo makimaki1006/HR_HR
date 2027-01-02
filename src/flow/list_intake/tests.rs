@@ -901,8 +901,12 @@ fn 受け取った件数と配る案の合計が合う() {
     assert!(response.rows.iter().all(|r| !r.reasons.is_empty()));
     // 確かめ用の記録で照らしただけでは、取り込み用の CSV を作らない
     assert_eq!(response.csv, "");
-    // CSV には新しい行だけ
-    let csv = to_csv(&response.rows, "試し");
+    // 担当が空の行は CSV に入れない
+    assert_eq!(to_csv(&response.rows, "試し").lines().count(), 1);
+    // CSV には、担当の決まった新しい行だけ
+    let cfg = assign(r#"{"fs_assignees":["fs@example.com"]}"#);
+    let assigned = build_response(&data, Some(&hs), &cfg, &limits(), PORTAL).unwrap();
+    let csv = to_csv(&assigned.rows, "試し");
     let body = &csv['\u{feff}'.len_utf8()..];
     assert_eq!(body.lines().count(), 1 + response.counts.new as usize);
     assert!(body.contains("テスト商事"));
