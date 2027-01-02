@@ -45,6 +45,7 @@ test.describe('AppShell', () => {
     await page.goto('/app/crm?mode=fixture');
     const nav = page.locator('#site-menu-slot .sm-nav');
     await nav.waitFor({ state: 'attached' });
+    await page.locator('#app-root > .crm-app').waitFor(); // 読み込み中の文は余白を持つので、画面が出てから測る
     await page.mouse.move(600, 400);
     await expect(nav).not.toBeInViewport();
     expect(await page.locator('#app-root').evaluate((e) => e.getBoundingClientRect().top)).toBe(0);
