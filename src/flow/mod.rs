@@ -32,6 +32,7 @@ pub mod links;
 pub mod list_intake;
 pub mod maekaku;
 pub mod members;
+pub mod numbers;
 pub mod order;
 pub mod read;
 pub(crate) mod recall;

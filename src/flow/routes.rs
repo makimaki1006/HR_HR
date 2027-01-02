@@ -9,6 +9,7 @@
 //! - `GET /api/flow/rules`・`PUT /api/flow/rules`: 決まりの表と役割の対応 (管理者だけ。保存の前に形とステージ名を確かめる)
 //! - `GET /api/flow/watch`: 土台の止まりの見張りの表 (管理者だけ。2-14)
 //! - `POST /api/flow/heartbeat`: GAS の心拍 (鍵つき。ログインの外。2-14)
+//! - `POST /api/flow/numbers`: 毎朝の数の集計 (鍵つき。ログインの外。中身を返す口は無い)
 //!
 //! 認可は CRM と同じ (Google ログイン・会社ドメイン・無効化されていない) うえで、テスター (`CONSULTING_TESTER_EMAILS`) か管理者。
 //! `auth_middleware` の外に置き、未ログインは JSON の 401 で返す。
@@ -53,6 +54,13 @@ pub(crate) fn router_with(access: CrmAccess, flow: Arc<FlowState>) -> Router<Arc
             "/api/flow/heartbeat",
             routing::post(super::heartbeat::post).layer(axum::extract::DefaultBodyLimit::max(
                 super::heartbeat::BODY_LIMIT,
+            )),
+        )
+        // 毎朝の数の集計を受け取る口 (A01・A15)。ログインの外で、鍵 (FLOW_NUMBERS_TOKEN) が無ければ開かない
+        .route(
+            "/api/flow/numbers",
+            routing::post(super::numbers::post).layer(axum::extract::DefaultBodyLimit::max(
+                super::numbers::BODY_LIMIT,
             )),
         )
         // 土台の止まりの見張りの表 (2-14)。管理者だけ

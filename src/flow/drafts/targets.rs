@@ -1,7 +1,10 @@
 //! 3-3 目標の案: 直近 3 か月の実績の月平均を、部門 → ユニット → 個人に割る。
 //!
-//! - 月の最後の営業日の決まり (J01b) に出す。目標の月はその翌月、もとにするのは、その日のある月より前の 3 か月
-//! - 元は毎朝の数の DB (`RIKUROZI_OPS_DB_PATH`)。無い・3 か月そろっていないときは「材料が無い」と出し、数を推測しない
+//! - 月の最後の営業日の決まり (J01b、目標の月はその翌月) と、月初の決まり (J01、目標の月はその月) に出す。
+//!   もとにするのは、その日のある月より前の 3 か月
+//! - 元は毎朝の数 ([`crate::flow::numbers`])。無い・3 か月そろっていないときは「材料が無い」と出し、数を推測しない
+//! - 毎朝の数の側に組織の対応表が無い (全員が 1 つの仮のチーム) 間は、確かめた所属、無ければ HubSpot のチームで
+//!   仮にユニットに分け、仮と出す (仮の決め)
 //! - 割り方は設定 `target_split`。どの段でも、下の合計が上の数と必ず合う (端数は大きい順に 1 ずつ足す)
 //! - 人は名前の順に並べる。順位は作らない
 //! - 書き込みはしない。`rikurozi_ops` の `targets.csv` と同じ形のファイルを渡す
@@ -14,9 +17,10 @@ use serde_json::json;
 use super::settings::SettingSpec;
 use super::switch::Switch;
 use super::*;
-use crate::rikurozi_ops::targets::{
-    db_path_from_env, read_actuals, Actuals, MemberActual, METRICS,
-};
+use crate::flow::detect::OwnerInfo;
+use crate::flow::read::{read_owners, ReadStats};
+use crate::flow::{numbers, units};
+use crate::rikurozi_ops::targets::{Actuals, MemberActual, METRICS};
 
 pub static DRAFTER: Targets = Targets;
 /// 毎朝の数の DB に書く道がまだ無いので、開けられない
@@ -38,7 +42,8 @@ pub struct Targets;
 fn window(key: &str) -> Option<(NaiveDate, NaiveDate, NaiveDate)> {
     let day = NaiveDate::parse_from_str(key.rsplit(':').next()?, "%Y-%m-%d").ok()?;
     let to = day.with_day(1)?;
-    Some((to - Months::new(3), to, to + Months::new(1)))
+    let next = u32::from(key.starts_with("J01b:"));
+    Some((to - Months::new(3), to, to + Months::new(next)))
 }
 
 /// `total` を重みで割る。合計は必ず `total` (重みが全部 0 なら割れないので全部 0)。
@@ -212,7 +217,7 @@ fn plan(
         in_file: true,
     }];
     for (g, ((unit, unit_id), ms)) in groups.iter().enumerate() {
-        let unit = if unit_id.is_empty() {
+        let unit = if unit.is_empty() {
             "（ユニット未定）"
         } else {
             unit
@@ -399,6 +404,72 @@ fn drafts(
     Ok(out)
 }
 
+/// 毎朝の数の側に組織の対応表がまだ無いか (全員が 1 つのチームか、ユニットなし)
+fn one_team(a: &Actuals) -> bool {
+    a.members
+        .windows(2)
+        .all(|w| (&w[0].department, &w[0].unit_id) == (&w[1].department, &w[1].unit_id))
+}
+
+/// 仮のユニット: 確かめた所属、無ければ HubSpot のチーム。取り込みのファイルには、ユニットの行を入れない
+/// (対応表に無いユニットなので)。分けられなければ、1 つのチームのまま出す
+async fn provisional_units(a: &mut Actuals, ctx: &DraftCtx) -> Option<String> {
+    let owners = match ctx.hubspot() {
+        Ok(hs) => read_owners(hs, &mut ReadStats::default()).await.ok(),
+        Err(_) => None,
+    };
+    let Some(owners) = owners else {
+        return Some(
+            "組織の対応表がまだ無く、HubSpot のチームも読めなかったため、全員を 1 つのチームとして出しています"
+                .into(),
+        );
+    };
+    let confirmed = match ctx.audit.clone() {
+        Some(audit) => {
+            let now = owners.clone();
+            tokio::task::spawn_blocking(move || units::load(&audit, &now))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        }
+        None => None,
+    };
+    put_units(a, &owners, confirmed.as_ref());
+    // 対応表が無い間は HubSpot の担当者の全員が「所属あり」になるので、実績の無い人の数は当てにならない (下の文だけを出す)
+    a.no_actuals.clear();
+    Some(
+        "ユニットは仮です。組織の対応表がまだ無いため、管理画面で確かめた所属、無ければ HubSpot のチームで分けています。取り込み用のファイルには、ユニットの行は入っていません。実績が 1 件も無い人 (新しく入った人など) は、表に入っていません"
+            .into(),
+    )
+}
+
+fn put_units(
+    a: &mut Actuals,
+    owners: &std::collections::HashMap<String, OwnerInfo>,
+    confirmed: Option<&units::Units>,
+) {
+    for m in &mut a.members {
+        let hit = (m.owners.iter())
+            .filter_map(|id| owners.get(id))
+            .max_by_key(|o| o.active);
+        // 毎朝の数の名前は「担当 番号」のままのことがあるので、HubSpot の名前にそろえる
+        if let Some(o) = hit.filter(|o| !o.name.trim().is_empty()) {
+            m.name = o.name.clone();
+        }
+        m.unit_id = String::new();
+        m.unit_name = match hit {
+            None => "HubSpot の担当者なし".into(),
+            Some(o) => match confirmed.and_then(|u| u.unit_of(&o.email)) {
+                Some(u) => u.to_string(),
+                None if o.teams.is_empty() => "チームなし（仮）".into(),
+                None => format!("{}（仮）", o.teams.join("・")),
+            },
+        };
+        // 退職の日は毎朝の数に入っていないので、HubSpot で止めた人を抜けた人とみなす
+        m.left |= hit.is_some_and(|o| !o.active);
+    }
+}
+
 impl Drafter for Targets {
     fn id(&self) -> &'static str {
         "targets"
@@ -407,7 +478,7 @@ impl Drafter for Targets {
         "目標の案"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        &["J01b"]
+        &["J01b", "J01"]
     }
     fn settings(&self) -> Vec<&'static SettingSpec> {
         vec![&TARGET_SPLIT]
@@ -421,26 +492,41 @@ impl Drafter for Targets {
             let w = window(&task.key)
                 .ok_or_else(|| DraftError("このやることの日付を読めません".into()))?;
             let month = w.2.format("%Y-%m").to_string();
-            let Some(path) = db_path_from_env() else {
+            let unread = |e: String| {
+                tracing::warn!(reason = %e, "flow: 目標の案の実績を読めませんでした");
+                DraftError(if ctx.audit.is_none() {
+                    "監査 DB につながっていないため、毎朝の数を読めませんでした".into()
+                } else {
+                    "毎朝の数を読めませんでした".into()
+                })
+            };
+            let Some(source) = numbers::source(ctx.audit.as_ref()).await.map_err(unread)? else {
                 return Ok(no_material(
                     &month,
-                    "毎朝の数は、まだこのアプリから読めません".into(),
+                    "毎朝の数が、まだこのアプリに届いていません".into(),
                 ));
             };
             let even = ctx.setting(&TARGET_SPLIT).as_str() == Some("even");
-            let read = tokio::task::spawn_blocking(move || {
-                read_actuals(&path, &w.0.to_string(), &w.1.to_string(), &w.2.to_string())
-            })
-            .await;
-            match read {
-                Ok(Ok(a)) => drafts(&a, w, even),
-                e => {
-                    if let Ok(Err(e)) = e {
-                        tracing::warn!(reason = %e, "flow: 目標の案の実績を読めませんでした");
-                    }
-                    Err(DraftError("毎朝の数を読めませんでした".into()))
+            let mut a = source
+                .actuals(w.0, w.1, w.2)
+                .await
+                .map_err(|e| unread(e.to_string()))?;
+            let note = if one_team(&a) {
+                provisional_units(&mut a, ctx).await
+            } else {
+                None
+            };
+            let mut out = drafts(&a, w, even)?;
+            for d in out.iter_mut().filter(|d| d.body_text.is_some()) {
+                if let Some(n) = &note {
+                    d.title = format!("{month} の目標の案（全員・仮のユニット）");
+                    d.warnings.insert(0, n.clone());
+                }
+                if let (Some(until), Some(s)) = (source.until(), d.sources.first_mut()) {
+                    s.label = format!("{}・{until} までの数", s.label);
                 }
             }
+            Ok(out)
         })
     }
 }
@@ -459,6 +545,7 @@ mod tests {
             left: false,
             months: vec!["2026-09".into(), "2026-10".into(), "2026-11".into()],
             totals,
+            owners: vec![],
         }
     }
 
@@ -479,6 +566,8 @@ mod tests {
             window("J01b:cal:2026-12-28").unwrap(),
             (d("2026-09-01"), d("2026-12-01"), d("2027-01-01"))
         );
+        // 月初の行は、その月の目標
+        assert_eq!(window("J01:cal:2027-01-04").unwrap().2, d("2027-01-01"));
         assert!(window("J01b").is_none());
     }
 
@@ -594,8 +683,8 @@ mod tests {
     #[ignore = "手元の DB が要る"]
     fn 本物の数で合計が合う() {
         let w = window("J01b:cal:2026-12-28").unwrap();
-        let a = read_actuals(
-            &db_path_from_env().expect("RIKUROZI_OPS_DB_PATH"),
+        let a = crate::rikurozi_ops::targets::read_actuals(
+            &crate::rikurozi_ops::targets::db_path_from_env().expect("RIKUROZI_OPS_DB_PATH"),
             &w.0.to_string(),
             &w.1.to_string(),
             &w.2.to_string(),
