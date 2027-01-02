@@ -16,6 +16,7 @@ use super::detect::{
 };
 use super::drafts::listing_status::{listed_on, LISTING_CREATED, LISTING_OPENED};
 use super::drafts::prepublish::{after_previous, check_from, is_target};
+use super::practice::exclude;
 use super::rules::{
     Aggregate, Condition, DateSource, ObjectKind, ObjectProperties, PipelineDef, Pipelines,
     ResolvedRule, RuleKind, CONTRACT_END, CONTRACT_START, CURRENT_STAGE_ENTERED,
@@ -1504,16 +1505,28 @@ async fn count_once(
     if !props.iter().any(|p| p == time_prop) {
         props.push(time_prop.to_string());
     }
-    let mut b = body_of(groups, &props, 1, None);
+    // 練習の取引は数えない。一番早い 1 件がそれなら次を見るので、その数だけ多く読む
+    let deals = rule.rule.object == ObjectKind::Deal;
+    let practice = if deals { exclude::ids().len() } else { 0 };
+    let mut b = body_of(groups, &props, 1 + practice, None);
     // 一番早い始まりの 1 件を返させる (期限はそこから数える)
     b["sorts"] = json!([{ "propertyName": time_prop, "direction": "ASCENDING" }]);
     stats.searches += 1;
-    let v = client.search(rule.rule.object.api_name(), b).await?;
+    let out = if practice > 0 {
+        stats.searches += 1;
+        exclude::in_total(client, &b).await
+    } else {
+        0
+    };
+    let mut v = client.search(rule.rule.object.api_name(), b).await?;
+    if practice > 0 {
+        v = exclude::rows(v);
+    }
     let r = (v.get("results").and_then(Value::as_array))
         .and_then(|a| a.first())
         .and_then(|r| record_of(rule, r));
     Ok(Count {
-        n: total_of(&v),
+        n: total_of(&v).saturating_sub(out),
         first: r.map(|r| {
             let t = (r.props.get(time_prop))
                 .and_then(|s| parse_hubspot_time(s))

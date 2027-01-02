@@ -1243,6 +1243,15 @@ fn j11_商談済リードから90日で担当に出て架電で消える() {
     // 失注の前の架電は残る、始まりより後に架電したら消える
     run.one("J11", &[lost("2026-09-01", "102")]);
     run.none("J11", &[lost("2026-12-10", "102")]);
+    // 練習の取引は件数に入れない。1 件ずつの行は、練習で見せるので出す
+    {
+        use super::practice::exclude::tests::{these, ONLY};
+        let a = staged("50", SHO, "52035891", "2026-12-14T01:00:00Z", &[]);
+        ONLY.sync_scope(these(&["50", "60"]), || {
+            run.none("J11", &[lost("", "102")]);
+            run.one("J10", &[a]);
+        });
+    }
     // 担当がいなければ事業部長
     let t = run.one("J11", &[lost("", "")]);
     assert_eq!(t.assignee_email.as_deref(), Some("head@example.com"));

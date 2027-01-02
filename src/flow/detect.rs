@@ -1763,6 +1763,13 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
     let views = held_views(rule, records, ctx.marked);
     for r in &views {
         let r = r.as_ref();
+        // 件数で出す行には、練習の取引を数えない (1 件ずつの行は、練習で見せるので出す)
+        if rule.rule.aggregate.is_some()
+            && rule.rule.object == super::rules::ObjectKind::Deal
+            && super::practice::exclude::is_out(&r.id)
+        {
+            continue;
+        }
         if !seen.insert((
             r.id.as_str(),
             r.key_suffix.as_str(),

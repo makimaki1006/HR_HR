@@ -797,7 +797,11 @@ pub(super) fn read(
         return None;
     }
     let now = now.with_timezone(&jst());
-    let response = flow.response(now, |_| true);
+    let mut response = flow.response(now, |_| true);
+    // 練習の取引の行は、画面には出すが、知らせには数えない
+    let real = |t: &FlowTask| !crate::flow::practice::exclude::is_out(&t.object_id);
+    response.tasks.retain(real);
+    response.carried.retain(real);
     // `response.stale` は「一部を読めなかった」も含むので、分けて見る。
     let snapshot = flow.snapshot();
     let (partial, stale) = (snapshot.failed, snapshot.is_old(now));

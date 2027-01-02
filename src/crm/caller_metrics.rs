@@ -652,7 +652,7 @@ async fn fetch_flag_counts(
         if let Some(a) = &after {
             body["after"] = json!(a);
         }
-        let v = client.search("deals", body).await?;
+        let v = crate::flow::practice::exclude::rows(client.search("deals", body).await?);
         let results = v
             .get("results")
             .and_then(Value::as_array)
@@ -675,7 +675,7 @@ async fn fetch_flag_counts(
 }
 
 /// 今日アポ日確定に入った取引をアポ獲得者 (空なら担当者) ごとに数える
-async fn fetch_appointments(
+pub(super) async fn fetch_appointments(
     client: &HubSpotClient,
     day_start: i64,
     day_end: i64,
@@ -703,7 +703,7 @@ async fn fetch_appointments(
             if let Some(a) = &after {
                 body["after"] = json!(a);
             }
-            let v = client.search("deals", body).await?;
+            let v = crate::flow::practice::exclude::rows(client.search("deals", body).await?);
             let results = v
                 .get("results")
                 .and_then(Value::as_array)

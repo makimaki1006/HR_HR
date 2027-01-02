@@ -274,7 +274,7 @@ async fn search(
         if let Some(a) = &after {
             body["after"] = json!(a);
         }
-        let v = hs.search("deals", body).await?;
+        let v = crate::flow::practice::exclude::rows(hs.search("deals", body).await?);
         for r in v["results"].as_array().into_iter().flatten() {
             let Some(id) = r["id"].as_str() else {
                 continue;
