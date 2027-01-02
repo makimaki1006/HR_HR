@@ -937,6 +937,36 @@ async fn one(
     One::Done(Box::new(Value::Object(res)), captured, vtt)
 }
 
+/// 手元の文字起こしを 1 本読む (練習の枠で使う)。夜の回の [`one`] と同じ読み方・検査で、Zoom は読まず、何も残さない
+pub async fn read_text(
+    mm: &MiniMax,
+    row: &Value,
+    text: &str,
+) -> Result<Map<String, Value>, String> {
+    let utt = utterances(text);
+    let strict = super::strict::enabled();
+    let prompt = build_prompt(row, &number_transcript(&utt));
+    let prompt = if strict {
+        super::strict::with_rule(&prompt)
+    } else {
+        prompt
+    };
+    let (reply, _, _, rule) = ask_planned(mm, &prompt, &model_plan(), strict).await;
+    let mut res = reply.obj.ok_or("LLM応答なし")?;
+    if rule {
+        hiring::check(&mut res, &utt);
+    }
+    resolve(&mut res, &utt, row);
+    if strict {
+        let smap = side_map(row);
+        super::strict::fix_greeting_contract(&mut res, &utt, |sp| speaker_side(sp, &smap));
+    }
+    match broken_reason(&res) {
+        why if why.is_empty() => Ok(res),
+        why => Err(why),
+    }
+}
+
 /// MiniMax に新しい件を投げてよいか (呼んではいけない理由)
 async fn gate(mm: &MiniMax) -> Option<String> {
     if mm.exhausted() {
