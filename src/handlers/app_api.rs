@@ -109,6 +109,7 @@ mod tests {
         crate::flow::roles::export_ts(&cfg);
         crate::flow::units::export_ts(&cfg);
         crate::flow::order::form_record::export_ts(&cfg);
+        crate::flow::drafts::payments_csv::export_ts(&cfg);
         crate::flow::list_intake::export_ts(&cfg);
         AppPingResponse::export_all(&cfg).expect("AppPingResponse の TS 型を書き出せない");
         crate::handlers::crm_metadata::CrmMetadataResponse::export_all(&cfg)

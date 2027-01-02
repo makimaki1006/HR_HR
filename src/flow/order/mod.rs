@@ -12,6 +12,7 @@
 pub mod accounting_file;
 pub mod billing;
 pub mod cloudsign;
+pub mod deposits_csv;
 pub mod first_check;
 pub mod form_record;
 pub mod payments;

@@ -365,6 +365,26 @@ pub(crate) async fn billed_between(
     dated(client, stages, &kinds, By::Billed, Some(from), to).await
 }
 
+/// `from` から後に「着金済み」に入った債権
+pub(crate) async fn paid_since(
+    client: &HubSpotClient,
+    stages: &Stages,
+    from: NaiveDate,
+) -> Result<(Vec<Receivable>, bool), HubSpotError> {
+    let ms = (from.and_hms_opt(0, 0, 0))
+        .and_then(|t| t.and_local_timezone(super::detect::jst()).single())
+        .map_or(0, |t| t.timestamp_millis());
+    let groups = (stages.ids(&[Kind::Paid]).iter())
+        .map(|s| {
+            json!({"filters": [
+                {"propertyName": "dealstage", "operator": "EQ", "value": s},
+                {"propertyName": format!("hs_v2_date_entered_{s}"), "operator": "GTE", "value": ms.to_string()},
+            ]})
+        })
+        .collect();
+    search(client, stages, groups, &mut ReadStats::default()).await
+}
+
 /// 計上の取引 `ids` の債権の中身。債権の無い取引は空の一覧
 pub(crate) async fn bills_of(
     client: &HubSpotClient,

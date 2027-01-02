@@ -2270,16 +2270,21 @@ async fn 閉じないは入れた本人が取り消せ_番号の入れ間違い�
     assert_eq!(s, StatusCode::OK, "{r}");
 }
 
-/// 申込書の PDF を読む口。形の違うものは断り、確かめた値だけを記録に残す
+/// 申込書の PDF と口座の CSV を読む口。担当と管理者だけが使え、形の違うものは断り、どこにも残さない
 #[tokio::test(flavor = "multi_thread")]
-async fn 選んだ申込書のpdfは形の違うものを断り_確かめた値だけを残す() {
+async fn 選んだファイルを読む口は担当だけが使え_形の違うものは断る() {
     let _sw = Switches::set(None).await;
     let e = env().await;
     let mut j13 = task(DEAL);
     j13.junction = "J13".into();
-    e.flow.set_tasks_for_test(vec![j13]);
-    let me = e.login(TESTER).await;
+    let mut acct = task("");
+    acct.junction = "J16d".into();
+    acct.key = "J16d:cal:2026-12-14".into();
+    acct.assignee_email = Some(TESTER2.into());
+    e.flow.set_tasks_for_test(vec![j13, acct]);
+    let (me, acct) = (e.login(TESTER).await, e.login(TESTER2).await);
     let pdf = format!("/api/flow/order-form/{DEAL}/read");
+    let csv = "/api/flow/payments/check";
     let body = || json!("not a pdf");
     let (s, v) = e.send("POST", &pdf, Some(&me), true, body()).await;
     assert_eq!(
@@ -2291,6 +2296,16 @@ async fn 選んだ申込書のpdfは形の違うものを断り_確かめた値�
     );
     let (s, _) = e.send("POST", &pdf, Some(&me), false, body()).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, v) = e.send("POST", csv, Some(&me), true, body()).await;
+    assert_eq!(
+        (s, &v["code"]),
+        (StatusCode::FORBIDDEN, &json!("owner_only"))
+    );
+    let (s, v) = e.send("POST", csv, Some(&acct), true, body()).await;
+    assert_eq!(
+        (s, &v["code"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid"))
+    );
     // 確かめた値だけを記録に残す。形の違う値は残さない
     let uri = format!("/api/flow/records/{DEAL}/order_form");
     let values = crate::flow::order::form_record::FlowOrderFormValues {

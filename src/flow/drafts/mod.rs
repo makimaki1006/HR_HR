@@ -123,6 +123,7 @@ pub mod accounting_file;
 // 4-4 請求書・入金・未入金
 pub mod billing;
 pub mod payments;
+pub mod payments_csv;
 
 // 5-2 架電の順
 

@@ -8,6 +8,7 @@
 //! - `GET /api/flow/records/{deal_id}`: 案件の記録の全部と、直した跡・作った会議 (担当と管理者だけ。行が消えた後でも開ける)
 //! - `GET /api/flow/draft-settings`・`PUT /api/flow/draft-settings/{key}`: 部品の設定
 //! - `POST /api/flow/order-form/{deal_id}/read`: 人が選んだ申込書の PDF を読む ([`order_form_routes`])
+//! - `POST /api/flow/payments/check`: 人が選んだ口座の明細の CSV を照らす ([`payments_csv_routes`])
 //! - `/api/flow/indeed/{deal_id}`: 人が集めた Indeed の一覧を入れる・付ける ([`indeed_routes`])
 //!
 //! ## 押したときの順番
@@ -53,6 +54,8 @@ pub(crate) type DealWriter = Arc<
 mod indeed_routes;
 #[path = "routes_order_form.rs"]
 mod order_form_routes;
+#[path = "routes_payments_csv.rs"]
+mod payments_csv_routes;
 
 struct Ctx {
     access: CrmAccess,
@@ -91,6 +94,7 @@ pub(crate) fn router_with(
         .route("/api/flow/draft-settings/{key}", routing::put(put_setting))
         .merge(indeed_routes::router())
         .merge(order_form_routes::router())
+        .merge(payments_csv_routes::router())
         .layer(Extension(Arc::new(Ctx {
             access,
             flow,
@@ -859,6 +863,19 @@ fn deal_unreadable(e: &HubSpotError) -> Response {
     )
 }
 
+/// 入金の確かめの行 ([`PAYMENT_ROW`]) の担当か管理者か
+async fn sees_payments(state: &Arc<AppState>, ctx: &Ctx, v: &Viewer) -> bool {
+    if v.admin {
+        return true;
+    }
+    for t in &ctx.flow.snapshot().tasks {
+        if t.junction == PAYMENT_ROW && access::is_owner(state, &ctx.flow, t, v).await {
+            return true;
+        }
+    }
+    false
+}
+
 /// 入金の印を入れてよいか。行は取引に付かないので、入金の確かめの行 ([`PAYMENT_ROW`]) の担当と管理者だけ
 /// (取引の担当 (営業) は入れられない。D179・D185)。取引は計上のパイプラインのものだけ
 #[allow(clippy::result_large_err)]
@@ -868,13 +885,7 @@ async fn may_mark_payment(
     v: &Viewer,
     deal_ids: &[String],
 ) -> Result<(), Response> {
-    let mut allowed = v.admin;
-    for t in &ctx.flow.snapshot().tasks {
-        if !allowed && t.junction == PAYMENT_ROW {
-            allowed = access::is_owner(state, &ctx.flow, t, v).await;
-        }
-    }
-    if !allowed {
+    if !sees_payments(state, ctx, v).await {
         return Err(owner_only());
     }
     let Some(client) = state.crm_hubspot() else {
