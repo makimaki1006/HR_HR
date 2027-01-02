@@ -49,7 +49,7 @@
     border-bottom-color: #3b82f6;
     font-weight: 700;
 }
-.sm-nav .sm-caret { font-size: 11px; }
+.sm-nav .sm-caret { font-size: 15px; line-height: 1; }
 .sm-nav .sm-group { position: relative; margin: 0; padding: 0; border: 0; background: none; }
 
 .sm-nav .sm-panel {
@@ -96,7 +96,7 @@
 .sm-nav .sm-item:focus-visible { outline: 2px solid #93c5fd; outline-offset: -2px; }
 
 /* メニューを自分で描かない画面の差し込み口。読み込みの前後で中身がずれないよう高さを取っておく */
-#site-menu-slot { min-height: 41px; background: #0f172a; }
+#site-menu-slot { min-height: 44px; background: #0f172a; }
 body:has(> #site-menu-slot) { margin: 0; }
 
 /* 狭い画面: 上の段は折り返し、開いた中身は画面の幅いっぱいに出す */
@@ -106,6 +106,10 @@ body:has(> #site-menu-slot) { margin: 0; }
     .sm-nav .sm-group { position: static; }
     .sm-nav .sm-panel { left: 8px; right: 8px; width: auto; }
     .sm-nav .sm-item { padding: 9px 12px; }
+}
+@media (max-width: 480px) {
+    .sm-nav { gap: 0; }
+    .sm-nav .sm-top { gap: 3px; padding: 9px 6px; font-size: 13px; }
 }
 @media print {
     .sm-nav, #site-menu-slot { display: none !important; }
