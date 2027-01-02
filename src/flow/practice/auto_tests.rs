@@ -9,7 +9,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone};
 use serde_json::json;
 
-use super::auto::{tick, Applicant, Facts};
+use super::auto::{can_resend, resend, tick, Applicant, Facts};
 use super::config::PracticeEnv;
 use super::gate::{Act, Gate, Out, Pass};
 use super::letters::{self, Customer, Me, Slot, Us};
@@ -124,7 +124,7 @@ fn 四本の文() {
         .contains("このメールへのご返信でご希望の日時をお知らせください"));
     let s = Slot { minutes: 90, ..s };
     let form = Some("https://example.com/enquete");
-    let l = letters::first_mtg(&u, &fs, &c, &s, false, form);
+    let l = letters::first_mtg(&u, &fs, &c, &s, None, form);
     assert_eq!(
         l.subject,
         "【担当のご挨拶と初回お打ち合わせのご案内】架空株式会社 見本 太郎"
@@ -138,7 +138,16 @@ fn 四本の文() {
          ご都合が合わなくなった場合は、このメールへのご返信でご希望の日時をお知らせください。\n\n\
          ご不明点やご相談等ございましたら、どうぞお気軽にご連絡くださいませ。\n見本 花子様とお話しできますことを心より楽しみにしております。\n何卒よろしくお願い申し上げます。"
     ), "{}", l.body);
-    let l = letters::first_mtg(&u, &fs, &c, &s, true, None);
+    let change = |time, person| Some(letters::Change { time, person });
+    for (c2, want) in [
+        (change(false, true), "担当変更と"),
+        (change(true, true), "担当変更と"),
+        (change(false, false), "URL変更の"),
+    ] {
+        let l = letters::first_mtg(&u, &fs, &c, &s, c2, None);
+        assert!(l.subject.contains(want), "{}", l.subject);
+    }
+    let l = letters::first_mtg(&u, &fs, &c, &s, change(true, false), None);
     assert!(l.subject.contains("日時変更") && l.body.contains("変更いたします"));
     assert!(!l.body.contains("アンケート") && !l.body.contains("このたび"));
     let l = letters::applied(
@@ -262,57 +271,8 @@ fn 応募の受付() {
 /// 材料を読んで送る所まで。本物の顧客・応募者のアドレスが混ざっていても、許した 2 つにだけ送る
 #[tokio::test(flavor = "multi_thread")]
 async fn 読んで送るのは_許した相手にだけ() {
-    async fn hs(req: Request<Body>) -> Response {
-        let path = req.uri().path().to_string();
-        let assoc = |from: &str, to: &[&str]| {
-            let to: Vec<_> = to
-                .iter()
-                .map(|i| json!({"toObjectId": i.parse::<u64>().unwrap(), "associationTypes": []}))
-                .collect();
-            json!({"results": [{"from": {"id": from}, "to": to}]})
-        };
-        Json(match path.as_str() {
-            "/crm/v3/objects/deals/7001" => json!({"id": "7001", "properties": {
-                "dealname": "【練習】架空", "consultant": "501",
-                "hubspot_owner_id": null, "scheduled_business_meeting_date": null, "bpo_23": null, "jikan": null},
-                "associations": {"contacts": {"results": [{"id": "31", "type": "deal_to_contact"}, {"id": "32", "type": "deal_to_contact"}]},
-                                 "companies": {"results": [{"id": "41", "type": "deal_to_company"}]}}}),
-            "/crm/v3/objects/companies/batch/read" => json!({"results": [{"id": "41", "properties": {"name": "株式会社みほん食品"}}]}),
-            "/crm/v3/objects/contacts/batch/read" => json!({"results": [
-                {"id": "31", "properties": {"lastname": "見本", "firstname": "花子", "email": "boss+kokyaku@example.com"}},
-                {"id": "32", "properties": {"lastname": "別人", "firstname": null, "email": "real@example.jp"}}]}),
-            "/crm/v3/owners/501" => json!({"id": "501", "lastName": "練習", "firstName": "花子", "email": "boss@example.com"}),
-            p if p.ends_with("/0-420/batch/read") => assoc("7001", &["61"]),
-            p if p.ends_with("/0-421/batch/read") && p.contains("associations") => assoc("61", &["71", "72", "73"]),
-            "/crm/v3/objects/0-421/batch/read" => {
-                let a = |id: &str, mail: &str, at: &str| json!({"id": id, "properties": {"ouboshashimei": "練習 一郎",
-                    "meeruadoresu": mail, "oubosaki_kyuujin_title": "架空の求人", "hs_createdate": at}});
-                json!({"results": [a("71", "boss+oubo@example.com", "2099-01-01T00:00:00Z"),
-                    a("72", "real@example.jp", "2099-01-01T00:00:00Z"), a("73", "boss+oubo@example.com", "2020-01-01T00:00:00Z")]})
-            }
-            p => panic!("{p}"),
-        })
-        .into_response()
-    }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        axum::serve(listener, Router::new().fallback(hs))
-            .await
-            .unwrap()
-    });
-    let client = Arc::new(
-        HubSpotClient::new(
-            "k".into(),
-            &base,
-            ClientOptions {
-                max_retries: 0,
-                ..Default::default()
-            },
-        )
-        .unwrap(),
-    );
-    let (audit, conn) = start_sqlite_audit().await;
+    let client = fake_hubspot().await;
+    let (audit, _conn) = start_sqlite_audit().await;
     store::add(&audit, "7001", "boss@example.com")
         .await
         .unwrap();
@@ -346,32 +306,8 @@ async fn 読んで送るのは_許した相手にだけ() {
     for _ in 0..2 {
         tick(&gate, &us(), &calendar(&[])).await.unwrap();
     }
-    // 初回 MTG の日時と会議がそろっていても、ここからは案内を送らない (2 つの所から送らない)
-    let at = (store::now_at(None).date_naive() + chrono::Days::new(5))
-        .and_hms_opt(14, 0, 0)
-        .unwrap();
-    let text = at.format("%Y-%m-%dT%H:%M").to_string();
-    conn.lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO flow_records (deal_id, kind, sub_id, value, by_email, at) VALUES ('7001', 'first_mtg_at', '', ?1, 'b', '')",
-            [&text],
-        )
-        .unwrap();
-    let meeting = Act::Meeting {
-        host: "boss@example.com".into(),
-        guests: vec![],
-        topic: "初回".into(),
-        starts_at: text.clone(),
-        minutes: 90,
-    };
-    (gate
-        .run("7001", &format!("初回@{text}"), meeting, "boss@example.com")
-        .await)
-        .unwrap();
-    tick(&gate, &us(), &calendar(&[])).await.unwrap();
-    assert_eq!(sent.lock().unwrap().len(), 2, "応募の受付と、会議だけ");
     let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 1, "2 回まわしても 1 通");
     let Act::Mail { from, to, body, .. } = &sent[0] else {
         panic!()
     };
@@ -380,4 +316,154 @@ async fn 読んで送るのは_許した相手にだけ() {
         ("boss@example.com", "boss+oubo@example.com")
     );
     assert!(body.contains("株式会社みほん食品の応募受付を担当しております、架空株式会社と申します"));
+}
+
+fn env() -> PracticeEnv {
+    PracticeEnv::from_values(
+        Some("1"),
+        Some("boss+kokyaku@example.com,boss+oubo@example.com"),
+        Some("boss@example.com"),
+        Some("501"),
+        None,
+    )
+}
+
+/// PR #925 のレビューの 4 点
+#[tokio::test(flavor = "multi_thread")]
+async fn 二つの取引に付いた応募は1通_できなかった文は押して送り直せる() {
+    let (audit, conn) = start_sqlite_audit().await;
+    for d in ["7001", "7003"] {
+        store::add(&audit, d, "boss@example.com").await.unwrap();
+    }
+    let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+    let ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (s, o) = (sent.clone(), ok.clone());
+    let gate = Gate::for_test(
+        env(),
+        Some(audit.clone()),
+        Some(fake_hubspot().await),
+        Arc::new(move |p: Pass| {
+            s.lock().unwrap().push(p.deal_id().to_string());
+            let ok = o.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if ok {
+                    Out::Done {
+                        text: "ok".into(),
+                        made: "https://example.com/zoom/9".into(),
+                    }
+                } else {
+                    Out::Failed("署名がありません".into())
+                }
+            })
+        }),
+    );
+    let (u, cal) = (us(), calendar(&[]));
+    let name = Errand::Applied("71".into()).name();
+    let count = || sent.lock().unwrap().len();
+    tick(&gate, &u, &cal).await.unwrap();
+    assert_eq!(count(), 2, "確かに送っていないので、どちらの取引も試す");
+    // 直した後に押すと、その場で 1 通。もう一方の取引からは出ない
+    ok.store(true, std::sync::atomic::Ordering::SeqCst);
+    let again = |deal: &'static str, name: String| {
+        let (gate, u, cal) = (&gate, &u, &cal);
+        async move { resend(gate, u, cal, deal, &name, "boss@example.com").await }
+    };
+    again("7003", name.clone()).await.unwrap();
+    assert_eq!(count(), 3);
+    assert!(again("7001", name.clone())
+        .await
+        .unwrap_err()
+        .contains("別の文で"));
+    assert!(again("7003", name.clone())
+        .await
+        .unwrap_err()
+        .contains("「できなかった」文では"));
+    // ほかの動作の記録が 200 行を超えても、送ったことを忘れない
+    {
+        let c = conn.lock().unwrap();
+        for i in 0..250 {
+            c.execute(
+                "INSERT INTO flow_practice_log (op_id, deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made) \
+                 VALUES (?1, '7001', 'x', 'practice_frame', ?1, '', '', '', '2099-01-01T00:00:00Z', '', '')",
+                [format!("f{i}")],
+            )
+            .unwrap();
+        }
+    }
+    let log = store::mail_log(&audit, "7001", chrono::Utc::now()).await;
+    let states: Vec<_> = log.unwrap().iter().map(|r| r.state).collect();
+    assert_eq!(
+        states,
+        [Done, Failed, Failed],
+        "応募の受付の行だけ、ほかの取引の分も読む"
+    );
+    // 10 分の間でなく、ほかの取引から送ったことで止まる
+    let old =
+        "UPDATE flow_practice_log SET started_at = '2020-01-01T00:00:00Z' WHERE deal_id = '7001'";
+    conn.lock().unwrap().execute(old, []).unwrap();
+    tick(&gate, &u, &cal).await.unwrap();
+    assert_eq!(count(), 3);
+}
+
+#[test]
+fn 材料が足りなければ_理由を1回だけ残す() {
+    let cal = calendar(&[]);
+    let why = |f: &Facts, n| -> Vec<String> {
+        let w = f.waits(&us(), &cal, n, n);
+        w.into_iter().map(|(n, w)| format!("{n}: {w}")).collect()
+    };
+    let (fri, before) = (now(1, 15, 9), now(1, 14, 12));
+    let f = invited(false, Done);
+    assert!(why(&f, fri).is_empty(), "そろっていれば理由は無い");
+    for (f, want) in [
+        (
+            Facts {
+                sales: None,
+                ..f.clone()
+            },
+            "取引の担当が空か",
+        ),
+        (
+            Facts {
+                customer: None,
+                no_customer: "2 人以上".into(),
+                ..f.clone()
+            },
+            "2 人以上",
+        ),
+        (
+            Facts {
+                meeting_at: Some(t(1, 18, 15)),
+                ..f.clone()
+            },
+            "この日時の商談の案内を、まだ",
+        ),
+        (
+            Facts {
+                meeting_at: None,
+                meeting_day: NaiveDate::from_ymd_opt(2027, 1, 18),
+                ..f.clone()
+            },
+            "商談の時刻が空か",
+        ),
+        (invited(false, Unknown), "届いたか分からないまま"),
+    ] {
+        assert!(why(&f, before).is_empty(), "まだ時が来ていない: {want}");
+        let got = why(&f, fri);
+        assert!(got.len() == 1 && got[0].contains(want), "{got:?}");
+        // 同じ理由は重ねない。理由が変わればもう 1 回
+        let (name, text) = got[0].split_once(": ").unwrap();
+        let mut g = f.clone();
+        let mut note = row(store::WAIT, name.into(), "", "", fri, Failed);
+        note.result = format!("動かしていません: {text}");
+        g.log.insert(0, note);
+        assert!(why(&g, fri).is_empty());
+        g.log[0].result = "動かしていません: 別の理由".into();
+        assert_eq!(why(&g, fri).len(), 1);
+    }
+    // 送った後に担当が空になっても、理由は出さない
+    let mut g = Facts { sales: None, ..f };
+    let name = Errand::DayBefore(g.meeting_at.unwrap()).name();
+    g.log.push(row("practice_mail", name, "", "", fri, Done));
+    assert!(why(&g, fri).is_empty());
 }

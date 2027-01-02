@@ -170,7 +170,12 @@ async fn plan(
         .filter(|_| !needs_pick)
         .map(|t| meeting_id(&format!("{BASE}{owner}"), t));
     let errand = start.map(|t| Errand::Invite(t.with_timezone(&jst()).naive_local()));
-    let tail = Tail::read(&rows, BASE, name, errand.as_ref());
+    let tail = Tail::read(
+        &rows,
+        BASE,
+        name,
+        errand.as_ref().map(Errand::name).as_deref(),
+    );
     p.steps.extend(tail.steps([
         "FS の Zoom で会議を作る",
         "FS のカレンダーに予定を入れる",

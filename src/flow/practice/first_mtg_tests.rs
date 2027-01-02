@@ -78,6 +78,7 @@ async fn 選ぶと_担当から案内まで1回ずつ動く() {
         (p.when.as_str(), p.fs.as_str(), p.message.as_str()),
         ("2099/01/06 14:00", "架空 太郎", "案内まで送りました")
     );
+    assert!(p.notes[0].contains("契約種別が空なので"), "{p:?}");
     let asked = k.zoom.asked.lock().unwrap()[0].clone();
     assert_eq!((asked.host_email.as_str(), asked.minutes), (BOSS, 90));
     assert_eq!(asked.topic, "初回お打ち合わせ（架空運輸 様）");
@@ -228,34 +229,36 @@ async fn 選び直すと新しい分を出し_前の会議は残して知らせ�
     let p = k.pick("501", LATER).await.unwrap();
     assert_eq!(states(&p), ALL);
     assert_eq!((k.did(), k.sent()), ((0, 2), (2, 2)));
-    assert_eq!(p.notes.len(), 1);
     assert!(p.notes[0].contains("カレンダーの予定") && p.notes[0].contains("2099/01/06 14:00"));
     assert_eq!(k.record(FIRST_MTG_DATE).await, "2099-01-07");
-    {
-        let sent = k.sent.lock().unwrap();
-        let subjects: Vec<_> = (sent.iter())
-            .filter_map(|a| match a {
-                Act::Mail { subject, .. } => Some(subject.contains("日時変更")),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(subjects, [false, true]);
-    }
-    // 人だけが変わった: 同じ日時の案内は 2 通送らず、人に知らせてもらう
+    // 人だけが変わった: 新しい担当の会議で、案内をもう 1 通
     let p = k.pick("601", LATER).await.unwrap();
-    assert_eq!(p.fs, "架空 花子");
+    assert_eq!((states(&p), p.fs.as_str()), (ALL.to_vec(), "架空 花子"));
     assert_eq!(k.zoom.asked.lock().unwrap()[2].host_email, CS2);
-    assert_eq!((k.did(), k.sent()), ((0, 3), (3, 2)));
-    assert!(p.notes.iter().any(|n| n.contains("2 通送らない")));
-    // 元の組に戻しても、前の会議を使い、増えない
-    let p = k.pick("501", AT).await.unwrap();
-    assert_eq!(states(&p), ALL);
-    assert_eq!(p.steps[1].url, "https://zoom.example/j/1");
-    assert!(p
-        .notes
-        .iter()
-        .any(|n| n.contains("別の日時（2099/01/07 10:00）")));
-    assert_eq!((k.did(), k.sent()), ((0, 3), (3, 2)));
+    assert_eq!((k.did(), k.sent()), ((0, 3), (3, 3)));
+    // 元の組に戻した: 前の会議を使い、案内だけがもう 1 通。同じ組を選び直しても増えない
+    for _ in 0..2 {
+        let p = k.pick("501", AT).await.unwrap();
+        assert_eq!(states(&p), ALL);
+        assert_eq!(p.steps[1].url, "https://zoom.example/j/1");
+        k.push().await;
+        assert_eq!((k.did(), k.sent()), ((0, 3), (3, 4)));
+    }
+    let sent = k.sent.lock().unwrap();
+    let mails: Vec<_> = (sent.iter())
+        .filter_map(|a| match a {
+            Act::Mail { subject, body, .. } => Some((subject, body)),
+            _ => None,
+        })
+        .collect();
+    for ((subject, body), (title, url)) in mails.iter().zip([
+        ("担当のご挨拶", "j/1"),
+        ("日時変更", "j/2"),
+        ("担当変更", "j/3"),
+        ("担当変更", "j/1"),
+    ]) {
+        assert!(subject.contains(title) && body.contains(url), "{subject}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -272,15 +275,20 @@ async fn 進めてはいけない組は_何も変えずに断る() {
             vec![("contract_start_date", "2099-01-07")],
             "契約開始日",
         ),
-        ("501", AT, vec![("contract_type", "継続契約")], "続きの契約"),
-        ("501", AT, vec![("contract_type", "再契約")], "続きの契約"),
+        (
+            "501",
+            AT,
+            vec![("contract_type", "継続契約")],
+            "「継続契約」",
+        ),
+        ("501", AT, vec![("contract_type", "再契約")], "「再契約」"),
         (
             "501",
             AT,
             vec![("contract_type", "FS - 再契約")],
-            "続きの契約",
+            "定期 MTG だけ",
         ),
-        ("501", AT, vec![("contract_type", "その他")], "「その他」が"),
+        ("501", AT, vec![("contract_type", "知らない")], "分からない"),
     ];
     // 練習の日付が、その日を過ぎている
     k.hs.lock().unwrap().extra = vec![];
@@ -314,13 +322,28 @@ async fn 進めてはいけない組は_何も変えずに断る() {
         assert_eq!((k.did(), k.sent()), ((0, 0), (0, 0)));
     }
     // 開始日の当日は進む。スイッチが切なら何も読まない
-    k.hs.lock().unwrap().extra = vec![("contract_start_date", "2099-01-06"), ("contract_type", "")];
+    k.hs.lock().unwrap().extra = vec![
+        ("contract_start_date", "2099-01-06"),
+        ("contract_type", "新規契約"),
+    ];
     let p = k.pick("501", AT).await.unwrap();
-    assert_eq!(states(&p), ALL);
-    assert!(p.notes.iter().any(|n| n.contains("空なので")));
+    assert_eq!((states(&p), p.notes.len()), (ALL.to_vec(), 0));
     let off = kit_with(env("0"), "602").await;
     assert!(off.pick("501", AT).await.is_err());
     assert_eq!(off.hs.lock().unwrap().reads, 0);
+}
+
+/// 選んだ後に契約種別が入ったら、残りの段も止める
+#[tokio::test(flavor = "multi_thread")]
+async fn 途中で再契約と分かったら_案内を送らない() {
+    let k = kit("602").await;
+    k.hs.lock().unwrap().customer = "stranger@example.com";
+    k.pick("501", AT).await.unwrap();
+    k.hs.lock().unwrap().customer = CUSTOMER;
+    k.hs.lock().unwrap().extra = vec![("contract_type", "再契約")];
+    let p = k.push().await;
+    assert!(!p.can_run() && p.message.contains("「再契約」"), "{p:?}");
+    assert_eq!(k.sent(), (1, 0));
 }
 
 /// 選んだ後に、担当か日時だけが別の所で変わったら、食い違った組のまま案内を送らない

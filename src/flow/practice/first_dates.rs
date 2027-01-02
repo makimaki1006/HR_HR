@@ -17,7 +17,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::first_mtg::{kind_stops, rows_of, ASSUMED_NEW, MINUTES};
+use super::first_mtg::{not_new, rows_of, ASSUMED, MINUTES};
 use super::gate::{Act, Gate, Stopped};
 use super::steps::{is_done, FRAME};
 use super::store;
@@ -284,7 +284,7 @@ impl Deal {
                 "契約の手続きの間（A ヨミ・成約）と、運用MTG実施前にいる間だけ出ます".into(),
             );
         }
-        kind_stops(self.prop(CONTRACT_TYPE))
+        self.prop(CONTRACT_TYPE).and_then(not_new)
     }
 
     /// この候補日を使えるか。使えなければ理由
@@ -359,8 +359,8 @@ pub(super) async fn view(
     );
     if open && deal.prop(CONTRACT_TYPE).is_none() {
         v.message = match v.message.as_str() {
-            "" => ASSUMED_NEW.into(),
-            m => format!("{ASSUMED_NEW}。{m}"),
+            "" => ASSUMED.into(),
+            m => format!("{ASSUMED}。{m}"),
         };
     }
     Ok(v)

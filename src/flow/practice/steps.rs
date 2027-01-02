@@ -2,7 +2,7 @@
 //!
 //! - 後ろの 3 段 (Zoom の会議 → 持ち主のカレンダー → 顧客へのメール 1 通) の、今の状態と次の 1 つを、実行の記録から決める
 //! - 「できた」でなければ止まり、次に呼ばれたときは止まった段から続く (進み具合の表は持たない)
-//! - 「分からない」が 1 つでもあれば進まない。メールは用件と日時ごとに 1 通で、自動では「できなかった」もやり直さない
+//! - 「分からない」が 1 つでもあれば進まない。同じ中身のメールは 2 通送らず、自動では「できなかった」もやり直さない
 
 use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
 
@@ -107,23 +107,23 @@ impl<'a> Tail<'a> {
         rows: &'a [LogRow],
         base: &'static str,
         name: Option<String>,
-        errand: Option<&Errand>,
+        mail: Option<&str>,
     ) -> Self {
         let of = |kind: &str, name: Option<&str>| {
             (rows.iter()).find(|r| r.drafter == kind && Some(r.draft_id.as_str()) == name)
         };
-        let mail = errand.map(Errand::name);
         Self {
             rows,
             base,
             meeting: of(MEETING, name.as_deref()),
             event: of(EVENT, name.as_deref()),
-            mail: of(MAIL, mail.as_deref()),
+            mail: of(MAIL, mail),
             name,
         }
     }
 
-    fn url(&self) -> String {
+    /// できた会議の URL (無ければ空)
+    pub fn url(&self) -> String {
         self.meeting
             .filter(|r| is_done(r))
             .map(url_of)
@@ -230,6 +230,11 @@ impl<'a> Tail<'a> {
             }));
         }
         let url = self.url();
+        if url.is_empty() {
+            return Ok(Err(
+                "会議の参加の URL が記録に見つからないため、予定も案内も出せません".into(),
+            ));
+        }
         if !self.event.is_some_and(is_done) {
             let record = record_url(&hubspot_portal_id(), RecordType::Deal, deal_id);
             return Ok(Ok(Next {
@@ -257,7 +262,7 @@ impl<'a> Tail<'a> {
             .map_err(|_| Stopped::from("HubSpot から取引の担当者を読めませんでした"))?;
         let to = (customer(gate, hs, &assoc).await).map_err(Stopped)?;
         Ok(match (gate.us(), to) {
-            (Some(us), Some(to)) => {
+            (Some(us), Ok(to)) => {
                 let slot = Slot { at, minutes, url };
                 Ok(Next {
                     name: errand.name(),
@@ -270,7 +275,9 @@ impl<'a> Tail<'a> {
                 letters::COMPANY,
                 letters::DIVISION
             )),
-            _ => Err("会社か、送ってよいアドレスの担当者（コンタクト）が 1 人に決まらないため、案内を送れません".into()),
+            (_, Err(why)) => Err(format!(
+                "案内の宛先が 1 人に決まらないため、送れません。{why}"
+            )),
         })
     }
 }

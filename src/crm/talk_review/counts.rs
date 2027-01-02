@@ -169,8 +169,19 @@ impl Inner {
         added
     }
 
-    /// その日のアポ。控えと HubSpot の数えを合わせる (同じ取引は控えを使う)。数え終わっていなければ None
+    /// その日のアポ ([`Self::day_all`]) から、練習の取引を除いたもの。
+    /// 一覧に足す前に控えた分も、数えるときに除く
     fn day_deals(&self, d: NaiveDate, today: NaiveDate) -> Option<Vec<ApoDeal>> {
+        let mut v = self.day_all(d, today)?;
+        let practice = crate::flow::practice::exclude::ids();
+        if !practice.is_empty() {
+            v.retain(|x| !practice.contains(&x.deal_id));
+        }
+        Some(v)
+    }
+
+    /// 控えと HubSpot の数えを合わせる (同じ取引は控えを使う)。数え終わっていなければ None
+    fn day_all(&self, d: NaiveDate, today: NaiveDate) -> Option<Vec<ApoDeal>> {
         let start = super::apo_events::start_day();
         let Some(live) = self.apo.get(&d) else {
             // HubSpot でまだ数えていない日。控えがそろっていて今日より前なら、控えだけで答える
