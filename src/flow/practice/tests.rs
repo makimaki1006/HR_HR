@@ -192,6 +192,7 @@ fn event(host: &str, guests: &[&str]) -> Act {
         guests: guests.iter().map(|s| s.to_string()).collect(),
         title: "架空の商談".into(),
         starts_at: "2027-01-05T14:00".into(),
+        minutes: 60,
         body: String::new(),
     }
 }
@@ -202,6 +203,7 @@ fn meeting(host: &str, guests: &[&str]) -> Act {
         guests: guests.iter().map(|s| s.to_string()).collect(),
         topic: "架空の商談".into(),
         starts_at: "2027-01-05T14:00".into(),
+        minutes: 60,
     }
 }
 
@@ -435,7 +437,6 @@ async fn 許していない相手は_どの欄に入っても止まる() {
     }
     k.stops(&g, DEAL, mail(&[], &[CUSTOMER], &[]), "宛先が空")
         .await;
-    k.stops(&g, DEAL, event(BOSS, &[]), "相手が空").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -650,7 +651,7 @@ fn app(k: &Kit, env: fn() -> PracticeEnv) -> Router {
         .with_test_role(ADMIN, CrmRole::Admin)
         .with_test_role(STRANGER, CrmRole::Consultant);
     Router::new()
-        .merge(super::routes::router_with(access, env))
+        .merge(super::routes::router_with(access, env, Arc::default()))
         .route("/__test/session", routing::post(inject))
         .with_state(state_of(k))
         .layer(SessionManagerLayer::new(MemoryStore::default()))
@@ -692,7 +693,9 @@ async fn login(app: &Router, email: &str) -> String {
     c.split(';').next().unwrap().to_string()
 }
 
-const WRITES: [(&str, &str); 4] = [
+const WRITES: [(&str, &str); 6] = [
+    ("POST", "/handover"),
+    ("POST", "/tasks/done"),
     ("POST", "/deals"),
     ("POST", "/deals/remove"),
     ("PUT", "/stop"),
@@ -782,10 +785,17 @@ async fn 足す_外す_止める_結果を入れる() {
         (&json!("unknown"), &json!(true))
     );
     let mut body = json!({"deal_id": DEAL, "drafter": l["drafter"], "draft_id": l["draft_id"], "done": true, "result": "作られていた", "made": "m-9"});
+    // 会議は、次の段で使う参加の URL が要る
+    let (s, _) = send(&app, "POST", "/settle", &c, true, body.clone()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    body["made"] = json!("https://zoom.example/j/9");
     let (s, v) = send(&app, "POST", "/settle", &c, true, body.clone()).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let l = &v["log"][0];
-    assert_eq!((&l["state"], &l["made"]), (&json!("done"), &json!("m-9")));
+    assert_eq!(
+        (&l["state"], &l["made"]),
+        (&json!("done"), &json!("https://zoom.example/j/9"))
+    );
     assert_eq!(l["can_settle"], false);
     let (s, _) = send(&app, "POST", "/settle", &c, true, body.clone()).await;
     assert_eq!(s, StatusCode::CONFLICT, "2 回は入れられない");
@@ -866,10 +876,198 @@ async fn 枠の中で進めても_hubspot_には書かず_値は重ねて見え�
     assert_ne!(p["hs_v2_date_entered_1095457875"].as_deref(), Some("元"));
     assert!(!p.contains_key("pipeline"), "読んでいない項目は足さない");
     // ほかの動作は、作るまで「できなかった」で終わる
-    let r = (g.run(DEAL, "x", mail(&[CUSTOMER], &[], &[]), BOSS))
+    let r = (g.run(DEAL, "x", event(BOSS, &[CUSTOMER]), BOSS))
         .await
         .unwrap();
     assert_eq!(r.action.state, FlowActionState::Failed);
+}
+
+// ---------------------------------------------------------------------------
+// メールを 1 通だけ送る (偽の Gmail)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Gm {
+    /// 署名。None は読めない
+    signature: Option<String>,
+    /// 送信への答え
+    status: u16,
+    /// 送信済みに出るか
+    listed: bool,
+    sent: Vec<String>,
+}
+
+async fn gm_any(State(g): State<Shared<Gm>>, req: Request<Body>) -> Response {
+    let path = req.uri().path().to_string();
+    let bytes = to_bytes(req.into_body(), 1 << 20).await.unwrap();
+    let mut g = g.lock().unwrap();
+    match path.as_str() {
+        "/token" => Json(json!({"access_token": "access-test"})).into_response(),
+        "/gmail/users/me/settings/sendAs/boss%40f-a-c.co.jp" => match &g.signature {
+            Some(s) => Json(json!({ "signature": s })).into_response(),
+            None => StatusCode::FORBIDDEN.into_response(),
+        },
+        "/gmail/users/me/messages/send" => {
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            g.sent.push(v["raw"].as_str().unwrap().into());
+            (
+                StatusCode::from_u16(g.status).unwrap(),
+                Json(json!({"id": "gm-1", "threadId": "t-1"})),
+            )
+                .into_response()
+        }
+        "/gmail/users/me/messages" if g.listed => {
+            Json(json!({"messages": [{"id": "gm-1", "threadId": "t-1"}]})).into_response()
+        }
+        "/gmail/users/me/messages" => Json(json!({})).into_response(),
+        _ => panic!("{path}"),
+    }
+}
+
+async fn gmail_gate(k: &Kit, gm: Shared<Gm>, granted: bool) -> Gate {
+    use crate::crm::email::{grants, EmailConfig, EmailService, SCOPES};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().fallback(gm_any).with_state(gm);
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    if granted {
+        let enc = grants::encrypt(&[7; 32], BOSS, "refresh-test").unwrap();
+        crate::crm::pending::blocking(&k.audit, move |t| {
+            grants::save(t, BOSS, &enc, &SCOPES.join(" "))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    let svc = move || {
+        EmailService::new(EmailConfig {
+            key: [7; 32],
+            google: crate::config::GoogleOidcConfig {
+                client_id: "c".into(),
+                client_secret: "s".into(),
+                redirect_url: String::new(),
+                hosted_domain: String::new(),
+            },
+            redirect_url: String::new(),
+            base_url: String::new(),
+            authorization_url: String::new(),
+            token_url: format!("{base}/token"),
+            revoke_url: String::new(),
+            gmail_url: format!("{base}/gmail"),
+        })
+    };
+    let audit = k.audit.clone();
+    Gate::for_test(
+        penv(),
+        Some(k.audit.clone()),
+        Some(k.client.clone()),
+        Arc::new(move |p: Pass| {
+            let (audit, svc) = (audit.clone(), svc());
+            Box::pin(async move { super::out::mail(&p, Some(audit), Some(svc)).await })
+        }),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn メールは署名つきで1通だけ送る() {
+    use super::mail::{send, Errand, Letter};
+    use base64::{engine::general_purpose as b64, Engine};
+    let k = kit().await;
+    let gm = Arc::new(Mutex::new(Gm {
+        signature: Some("<b>架空の署名</b>".into()),
+        status: 200,
+        ..Default::default()
+    }));
+    let g = gmail_gate(&k, gm.clone(), true).await;
+    let at = |d| {
+        chrono::NaiveDate::from_ymd_opt(2027, 1, d)
+            .unwrap()
+            .and_hms_opt(14, 0, 0)
+            .unwrap()
+    };
+    let letter = Letter {
+        from: BOSS.into(),
+        to: CUSTOMER.into(),
+        subject: "架空の件名".into(),
+        body: "架空 <様>\nURL：https://example.invalid/j/1?a=1&b=2。\n以上".into(),
+    };
+    let r = send(&g, DEAL, &Errand::Invite(at(5)), letter.clone(), BOSS).await;
+    let a = r.unwrap().action;
+    assert_eq!(a.state, FlowActionState::Done, "{a:?}");
+    assert!(a.result.contains("gm-1"));
+    let raw = b64::URL_SAFE_NO_PAD
+        .decode(&gm.lock().unwrap().sent[0])
+        .unwrap();
+    let raw = String::from_utf8(raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    assert!(head.contains(&format!(
+        "From: {BOSS}\r\nTo: {CUSTOMER}\r\nSubject: =?UTF-8?B?"
+    )));
+    let html = b64::STANDARD.decode(body.replace("\r\n", "")).unwrap();
+    assert_eq!(
+        String::from_utf8(html).unwrap(),
+        "<div>架空 &lt;様&gt;<br>\nURL：<a href=\"https://example.invalid/j/1?a=1&amp;b=2\">\
+         https://example.invalid/j/1?a=1&amp;b=2</a>。<br>\n以上</div><br><div><b>架空の署名</b></div>"
+    );
+    // 同じ用件は送らず、別の用件・別の日時は送る
+    let again = send(&g, DEAL, &Errand::Invite(at(5)), letter.clone(), BOSS).await;
+    assert!(again.unwrap().already);
+    assert_eq!(gm.lock().unwrap().sent.len(), 1);
+    for (n, e) in [
+        (2, Errand::Invite(at(6))),
+        (3, Errand::DayBefore(at(5))),
+        (4, Errand::Assigned),
+        (5, Errand::Applied("1".into())),
+        (6, Errand::Applied("2".into())),
+        (7, Errand::FirstMtg(at(5))),
+    ] {
+        send(&g, DEAL, &e, letter.clone(), BOSS).await.unwrap();
+        assert_eq!(gm.lock().unwrap().sent.len(), n, "{e:?}");
+    }
+    for (subject, body) in [("", "b"), ("s", " "), ("s\r\nBcc: x@x.jp", "b")] {
+        let l = Letter {
+            subject: subject.into(),
+            body: body.into(),
+            ..letter.clone()
+        };
+        let r = send(&g, DEAL, &Errand::Invite(at(7)), l, BOSS).await;
+        assert!(r.unwrap_err().0.contains("件名か本文"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 送れないとき_分からないときは送り直さない() {
+    let k = kit().await;
+    let gm: Shared<Gm> = Arc::default();
+    let act = || mail(&[CUSTOMER], &[], &[]);
+    // 許可が無い・署名が読めない・署名が空: 送っていない
+    let g = gmail_gate(&k, gm.clone(), false).await;
+    let a = g.run(DEAL, "a", act(), BOSS).await.unwrap().action;
+    assert_eq!(a.state, FlowActionState::Failed);
+    assert!(a.result.contains("許可"), "{a:?}");
+    let g = gmail_gate(&k, gm.clone(), true).await;
+    for (sig, why) in [(None, "読めません"), (Some(" "), "署名がありません")] {
+        gm.lock().unwrap().signature = sig.map(String::from);
+        let a = g.run(DEAL, "a", act(), BOSS).await.unwrap().action;
+        assert_eq!(a.state, FlowActionState::Failed);
+        assert!(a.result.contains(why), "{a:?}");
+    }
+    assert!(gm.lock().unwrap().sent.is_empty());
+    // 断られた (4xx) は送っていない
+    gm.lock().unwrap().signature = Some("架空の署名".into());
+    gm.lock().unwrap().status = 403;
+    let a = g.run(DEAL, "a", act(), BOSS).await.unwrap().action;
+    assert_eq!(a.state, FlowActionState::Failed);
+    // 5xx は分からない。もう一度呼んでも送らない
+    gm.lock().unwrap().status = 500;
+    let a = g.run(DEAL, "a", act(), BOSS).await.unwrap().action;
+    assert_eq!(a.state, FlowActionState::Unknown);
+    assert!(g.run(DEAL, "a", act(), BOSS).await.unwrap().already);
+    assert_eq!(gm.lock().unwrap().sent.len(), 2);
+    // 送信済みにあれば、送れたと分かる
+    gm.lock().unwrap().listed = true;
+    let a = g.run(DEAL, "b", act(), BOSS).await.unwrap().action;
+    assert_eq!(a.state, FlowActionState::Done);
 }
 
 // ---------------------------------------------------------------------------
@@ -913,6 +1111,8 @@ const OUTWARD: &[&str] = &[
     "associate_email",
     "chat_post",
     "send_raw",
+    "send_once",
+    "send_gmail",
     "create_meeting",
 ];
 
@@ -999,6 +1199,7 @@ const OUTWARD_ANYWHERE: &[&str] = &[
     ".associate_email(",
     ".associate_listing_deal(",
     ".send_gmail(",
+    ".send_once(",
     "/messages/send",
     "chat.postMessage",
     "conversations.open",
@@ -1056,8 +1257,8 @@ const KNOWN_ANYWHERE: &[(&str, usize, &str)] = &[
     ),
     (
         "crm/email/gmail.rs",
-        2,
-        "Gmail を送る部品。CRM からは routes.rs、もう 1 つは顧客画面の確認コード (取引は通らない)",
+        3,
+        "Gmail を送る部品。CRM からは routes.rs、練習の枠からは out.rs、もう 1 つは顧客画面の確認コード (取引は通らない)",
     ),
     (
         "crm/email/mod.rs",

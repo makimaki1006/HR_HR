@@ -4668,3 +4668,112 @@ async fn キャンセルの相談で行が入れ替わり_役割が無くても�
     );
     assert!(flow.cancel_approval_of("51").is_some() && flow.cancel_approval_of("52").is_none());
 }
+
+// ---------------------------------------------------------------------------
+// 練習の枠の「やること」 (practice::cycle)
+// ---------------------------------------------------------------------------
+
+/// 練習の取引は HubSpot では「未済」のまま。枠の中でアポ日確定へ進めると、SV の行が出る。
+/// 印の無い取引は一覧に入っていても出さず、取引の検索は 1 回も HubSpot に送らない
+#[tokio::test(flavor = "multi_thread")]
+async fn 練習の行は枠の中のステージから出て_hubspotの取引は検索しない() {
+    use super::practice::cycle::PracticeFlow;
+    use super::practice::store;
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let now = chrono::Utc::now();
+    let deal = |name: &str| {
+        json!({
+            "dealname": name, "pipeline": "753186575", "dealstage": "1095387442",
+            "createdate": now.to_rfc3339(), "hubspot_owner_id": "101", "bpo_26": "101",
+            "hs_v2_date_entered_current_stage": now.to_rfc3339()
+        })
+    };
+    let objects = [("7001", "【練習】架空運輸"), ("7002", "架空商事")];
+    let (client, st) = start_fake(Fake {
+        objects: objects
+            .map(|(id, n)| (("deals".to_string(), id.to_string()), deal(n)))
+            .into(),
+        // 検索を HubSpot に送ったら、本物の取引が混ざる形にしておく
+        results: vec![("dealstage".into(), bpo_apo("9001"))],
+        ..Default::default()
+    })
+    .await;
+    for (id, _) in objects {
+        assert!(store::add(&audit, id, "boss@example.com").await.unwrap());
+    }
+    let pf = PracticeFlow::default();
+    let stored = StoredSettings {
+        config: Some(config()),
+        ..Default::default()
+    };
+    pf.flow().set_settings(stored).await;
+    let sv = config().roles["SV"].clone();
+    let rows = |junction: &str| -> Vec<super::FlowTask> {
+        (pf.flow().snapshot().tasks.into_iter())
+            .filter(|t| t.junction == junction)
+            .collect()
+    };
+
+    let deals = store::load(&audit).await.unwrap().deals;
+    pf.refresh(&client, &audit, &deals, &[], false).await;
+    let snap = pf.flow().snapshot();
+    assert!(snap.as_of.is_some(), "{:?}", snap.problems);
+    assert!(rows("J06").is_empty(), "HubSpot では未済のまま");
+
+    // 枠の中だけでアポ日確定へ
+    let to = super::practice::gate::StageTo {
+        pipeline_id: "753186575".into(),
+        stage_id: "1095457875".into(),
+        label: "アポ日確定".into(),
+    };
+    let none = Default::default();
+    assert!(store::advance(&audit, "7001", None, Some(&to), &none)
+        .await
+        .unwrap());
+    let before = st.lock().unwrap().requests.len();
+    let deals = store::load(&audit).await.unwrap().deals;
+    pf.refresh(&client, &audit, &deals, &[], false).await;
+    let j06 = rows("J06");
+    assert_eq!(j06.len(), 1, "{:?}", pf.flow().snapshot().problems);
+    assert_eq!(j06[0].object_id, "7001");
+    assert_eq!(j06[0].title, "【練習】架空運輸");
+    assert_eq!(j06[0].assignee_email.as_deref(), Some(sv.as_str()));
+    let calls = st.lock().unwrap().requests.len() - before;
+    assert!(calls <= 15, "2 回目は項目をまとめて読む: {calls}");
+
+    // 枠が変わらなければ回さない
+    let before = st.lock().unwrap().requests.len();
+    pf.refresh(&client, &audit, &deals, &[], false).await;
+    assert_eq!(st.lock().unwrap().requests.len(), before);
+
+    let titles: Vec<String> = (pf.flow().snapshot().tasks.iter())
+        .map(|t| format!("{}{}", t.object_id, t.title))
+        .collect();
+    assert!(
+        !titles
+            .iter()
+            .any(|t| t.contains("7002") || t.contains("9001")),
+        "{titles:?}"
+    );
+    let asked: Vec<String> = (st.lock().unwrap().requests.iter())
+        .filter(|(_, p, _)| p.starts_with("/crm/v3/objects/deals/search"))
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert!(asked.is_empty(), "{asked:?}");
+    // 本物の見張り役の一覧には何も入らない
+    assert!(FlowState::global().snapshot().tasks.is_empty());
+}
+
+/// 見え方を付けた複製からは、HubSpot に書けない
+#[tokio::test]
+async fn 見え方を付けた複製は書き込みを断る() {
+    use crate::hubspot::lens::DealLens;
+    let (client, st) = start_fake(Fake::default()).await;
+    let lens = DealLens::new(vec![], "【練習】", Default::default());
+    let seen = client.with_lens(Arc::new(lens));
+    let change = [("dealstage".to_string(), Some("1".to_string()))].into();
+    let r = seen.patch_object("deals", "7001", &change).await;
+    assert!(r.is_err());
+    assert!(st.lock().unwrap().requests.is_empty());
+    assert!(client.sees_deal("7001") && !seen.sees_deal("7001"));
+}

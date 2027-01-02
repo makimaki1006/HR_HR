@@ -3,6 +3,8 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FlowPractice } from '../../generated/FlowPractice';
 import { FlowPracticePanel, PRACTICE_FIXTURE } from './FlowPractice';
+import { HANDOVER_FIXTURE } from './PracticeHandover';
+import { PracticeTasks, TASKS_FIXTURE } from './FlowPracticeTasks';
 import { parseAdminRoute } from './route';
 
 const calls: { url: string; method: string; body: unknown }[] = [];
@@ -12,7 +14,11 @@ async function show(data: Partial<FlowPractice> = {}, write?: { status: number; 
   calls.length = 0;
   vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
+    if (url.includes('/handover')) return Promise.resolve(new Response(JSON.stringify(HANDOVER_FIXTURE), { status: 200, headers: { 'content-type': 'application/json' } }));
     calls.push({ url, method, body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
+    if (url.startsWith('/api/flow/practice/tasks')) {
+      return Promise.resolve(new Response(JSON.stringify(TASKS_FIXTURE), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }
     const r = method === 'GET' || write === undefined ? { status: 200, body: { ...PRACTICE_FIXTURE, ...data } } : write;
     return Promise.resolve(new Response(JSON.stringify(r.body), { status: r.status, headers: { 'content-type': 'application/json' } }));
   }));
@@ -64,5 +70,36 @@ describe('練習の枠', () => {
     await show({ ready: false, on: false, problems: ['全体のスイッチが切れています'] });
     expect(screen.getByRole('alert').textContent).toContain('スイッチが切れています');
     expect(screen.getByTestId('practice-state').textContent).toContain('まだ動きません');
+  });
+});
+
+describe('練習の「やること」', () => {
+  async function open(list: typeof TASKS_FIXTURE, post: typeof TASKS_FIXTURE = list) {
+    calls.length = 0;
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method ?? 'GET', body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
+      return Promise.resolve(new Response(JSON.stringify(init?.method === 'POST' ? post : list), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }));
+    render(<PracticeTasks fixture={false} />);
+    await vi.waitFor(() => { expect(screen.queryByText('作っています…')).toBeNull(); });
+  }
+
+  it('だれに・いつまでに・何をする行かを並べ、済みにすると返ってきた一覧に変わる', async () => {
+    const [sv, fs] = TASKS_FIXTURE.list.tasks;
+    if (sv === undefined || fs === undefined) throw new Error('見本がありません');
+    await open(TASKS_FIXTURE, { list: { ...TASKS_FIXTURE.list, tasks: [sv] }, done: [fs] });
+    expect(document.body.textContent).toContain('架空 責任者');
+    expect(screen.getAllByRole('button', { name: '済みにする' })).toHaveLength(1);
+    click('済みにする');
+    expect(await screen.findByText('済みにしたもの（1 件）')).toBeTruthy();
+    expect(calls.at(-1)).toEqual({ url: '/api/flow/practice/tasks/done', method: 'POST', body: { key: fs.key, done: true } });
+  });
+
+  it('行が無いことと、まだ作れていないことを分けて出す', async () => {
+    await open({ list: { ...TASKS_FIXTURE.list, tasks: [], as_of: '' }, done: [] });
+    expect(document.body.textContent).toContain('まだ作れていません');
+    cleanup();
+    await open({ list: { ...TASKS_FIXTURE.list, tasks: [] }, done: [] });
+    expect(document.body.textContent).toContain('今のステージで出る行はありません');
   });
 });

@@ -15,21 +15,37 @@
 //! - [`gate`]: 門と、通った印 [`gate::Pass`] (門だけが作れる)
 //! - [`exclude`]: 練習の取引を、アポ数・成績・KPI・朝の知らせの数から外す
 //! - [`crm`]: CRM の画面・下書きの書き込みを、HubSpot へ送らず枠の記録に回す所
+//! - [`handover`]: アポの引き渡し (担当替え → Zoom の会議 → FS のカレンダー → 案内のメール) を続けて動かす所
+//! - [`calendar`]: FS 本人のカレンダーの許可
+//! - [`cycle`]: 枠の中のステージと値から作る、練習の取引だけの「やること」(読むだけ)
 //! - [`out`]: 外へ出す所。`Pass` が無いと呼べない。**外へ出す処理はこのファイルにだけ足す** (試験で見張る)
+//! - [`mail`]: 決まった文をメールで 1 通だけ送る口 (用件ごとに 1 通)
+//! - [`letters`]: 自動で送る 5 本の文
+//! - [`auto`]: 決まった時が来た文を送る周回 (`FLOW_PRACTICE_MAIL=auto`)
 //! - [`routes`]: オーナーだけの画面の API
 //!
 //! HubSpot のワークフローは動かさない。知らせの出るステージへは HubSpot では移さず、枠の中だけで「移した」とみなす。
 //!
 //! 二重に動かさない仕組みは [`super::actions`] を使う。「分からない」は自動でやり直さず、管理者が結果を入れる。
 
+pub mod auto;
+pub mod calendar;
 pub mod config;
 pub mod crm;
+pub mod cycle;
 pub mod exclude;
 pub mod gate;
+pub mod handover;
+pub mod letters;
+pub mod mail;
 mod out;
 pub mod routes;
 pub mod store;
 
+#[cfg(test)]
+mod auto_tests;
+#[cfg(test)]
+mod handover_tests;
 #[cfg(test)]
 mod tests;
 

@@ -1,12 +1,14 @@
 // /app/admin?view=flow-practice: 練習の枠。【練習】の取引だけで、自動の実行を見せる。オーナーだけが開ける。
 // メニューには出さない (ほかの管理者に見せないため)。&mode=fixture で架空の見本。
 import { useState } from 'react';
-import { ApiHttpError, apiPost, apiPut, type ApiResult } from '../../api/client';
+import { ApiHttpError, apiGet, apiPost, apiPut, type ApiResult } from '../../api/client';
 import type { FlowActionState } from '../../generated/FlowActionState';
 import type { FlowPractice } from '../../generated/FlowPractice';
 import type { FlowPracticeDeal } from '../../generated/FlowPracticeDeal';
 import type { FlowPracticeLog } from '../../generated/FlowPracticeLog';
 import { jstText } from './CalendarPanel';
+import { PracticeHandover } from './PracticeHandover';
+import { PracticeTasks } from './FlowPracticeTasks';
 import { describeApiError, useApiGet } from './useApiGet';
 
 const PATH = '/api/flow/practice';
@@ -111,7 +113,7 @@ function Settle({ row, busy, send }: { row: FlowPracticeLog; busy: boolean; send
     <div style={{ marginTop: 6 }}>
       <p className="w8-subtle" style={{ margin: '0 0 4px' }}>自動ではやり直しません。相手の画面で確かめて、結果を入れてください。</p>
       <label>確かめたこと <input value={result} onChange={(e) => { setResult(e.target.value); }} /></label>{' '}
-      <label>できた物の番号 <input value={made} onChange={(e) => { setMade(e.target.value); }} /></label>{' '}
+      <label>できた物の番号（会議は参加の URL） <input value={made} onChange={(e) => { setMade(e.target.value); }} /></label>{' '}
       <button type="button" className="w8-button" disabled={busy} onClick={() => { put(true); }}>できていた</button>{' '}
       <button type="button" className="w8-button" disabled={busy} onClick={() => { put(false); }}>できていなかった</button>
     </div>
@@ -171,13 +173,42 @@ function View({ initial, fixture }: { initial: FlowPractice; fixture: boolean })
       {error !== '' && <p className="w8-alert w8-alert-red" role="alert">{error}</p>}
       <StopCard data={data} busy={busy} send={send} />
       <Deals data={data} busy={busy} send={send} />
+      <CalendarCard state={data.calendar} fixture={fixture} />
+      {data.deals.filter((d) => d.blocked === '' && d.frame_stage !== '').map((d) => (
+        <PracticeHandover
+          key={d.id}
+          dealId={d.id}
+          dealName={d.name}
+          refreshKey={data.log}
+          fixture={fixture}
+          onDone={() => { send(() => apiGet<FlowPractice>(PATH, WAIT)); }}
+        />
+      ))}
+      {data.on && data.deals.length > 0 && <PracticeTasks fixture={fixture} />}
       <Log data={data} busy={busy} send={send} />
     </>
   );
 }
 
+const CALENDAR: Record<string, string> = {
+  granted: '✓ 許可済み', none: '× まだ許可していません', expired: '× 許可が切れています', unset: '× 許可の設定がそろっていません', unknown: '？ 読めませんでした',
+};
+
+/** アポの引き渡しで、自分のカレンダーに予定を入れるための許可 */
+function CalendarCard({ state, fixture }: { state: string; fixture: boolean }) {
+  return (
+    <div className="w8-card" style={{ marginBottom: 16 }}>
+      <p style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', margin: 0 }}>
+        <span>自分のカレンダーに予定を入れる許可: <strong>{CALENDAR[state] ?? state}</strong></span>
+        {(state === 'none' || state === 'expired') && !fixture && <a className="w8-button" href={`${PATH}/calendar/authorize`}>許可する</a>}
+        <span className="w8-subtle">顧客は予定に招待しません。取り消すときは、Google アカウントの画面で行います。</span>
+      </p>
+    </div>
+  );
+}
+
 export const PRACTICE_FIXTURE: FlowPractice = {
-  ready: true, on: true, stopped: false, stop_by: '', stop_at: '', problems: [],
+  ready: true, on: true, stopped: false, stop_by: '', stop_at: '', problems: [], calendar: 'none',
   deals: [
     { id: '7001', name: '【練習】架空運輸', blocked: '', frame_stage: 'アポ日確定', hubspot_stage: '未済', added_by: 'owner@example.com', added_at: '2027-01-05T01:00:00Z', hubspot_url: 'https://app.hubspot.com/' },
     { id: '7002', name: '', blocked: '取引名に【練習】が入っていません', frame_stage: '', hubspot_stage: '', added_by: 'owner@example.com', added_at: '2027-01-05T01:05:00Z', hubspot_url: 'https://app.hubspot.com/' },
