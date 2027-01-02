@@ -34,6 +34,8 @@ pub struct MemberActual {
     /// 実績が 1 件でもある月 (YYYY-MM、古い順)
     pub months: Vec<String>,
     pub totals: [u64; 5],
+    /// HubSpot の担当者の番号
+    pub owners: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -114,6 +116,15 @@ fn missing_days(
         .into_iter()
         .map(|(s, a, b)| Ok((s, a.parse()?, b.parse()?)))
         .collect::<Result<_>>()?;
+    Ok(gaps(&done, from, to))
+}
+
+/// 取り込みの台帳 (元, 始まり, 終わり) から、`[from, to)` のうち、どちらかの元が済んでいない期間を出す
+pub fn gaps(
+    done: &[(String, NaiveDate, NaiveDate)],
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Vec<(NaiveDate, NaiveDate)> {
     let mut out: Vec<(NaiveDate, NaiveDate)> = Vec::new();
     for day in from.iter_days().take_while(|d| *d < to) {
         let ok = ["hubspot", "zoom_phone"].iter().all(|s| {
@@ -128,7 +139,7 @@ fn missing_days(
             _ => out.push((day, day)),
         }
     }
-    Ok(out)
+    out
 }
 
 /// `[from, to)` (YYYY-MM-DD) の人ごとの実績。所属は `month_start` (目標の月の初日) のもの
@@ -180,6 +191,7 @@ pub fn read_actuals(path: &Path, from: &str, to: &str, month_start: &str) -> Res
                     left: r.get(6)?,
                     months: vec![],
                     totals,
+                    owners: vec![],
                 },
             ))
         };
@@ -200,6 +212,21 @@ pub fn read_actuals(path: &Path, from: &str, to: &str, month_start: &str) -> Res
                 }
             }
             _ => out.members.push(m),
+        }
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT external_id, member_id FROM ops_member_identities WHERE source = 'hubspot_owner'",
+        )
+        .map_err(bad)?;
+    let owners: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(bad)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(bad)?;
+    for (owner, id) in owners {
+        if let Some(m) = out.members.iter_mut().find(|m| m.member_id == id) {
+            m.owners.push(owner);
         }
     }
     let mut stmt = conn
