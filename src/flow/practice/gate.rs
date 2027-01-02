@@ -358,6 +358,7 @@ impl Gate {
             hands: Arc::new(|_| {
                 Box::pin(async { Out::Failed("ここからは動かせません".into()) })
             }),
+            us: None,
         }
     }
 
