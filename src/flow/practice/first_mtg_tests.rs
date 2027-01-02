@@ -271,17 +271,8 @@ async fn 進めてはいけない組は_何も変えずに断る() {
             vec![("contract_start_date", "2099-01-07")],
             "契約開始日",
         ),
-        (
-            "501",
-            AT,
-            vec![("contract_type", "継続契約")],
-            "新しい契約ではない",
-        ),
+        ("501", AT, vec![("contract_type", "継続契約")], "続きの契約"),
     ];
-    for t in ["再契約", "知らない種別"] {
-        k.hs.lock().unwrap().extra = vec![("contract_type", t)];
-        assert!(k.pick("501", AT).await.is_err(), "{t}");
-    }
     // 練習の日付が、その日を過ぎている
     k.hs.lock().unwrap().extra = vec![];
     let day = chrono::NaiveDate::from_ymd_opt(2028, 1, 5);
@@ -316,7 +307,7 @@ async fn 進めてはいけない組は_何も変えずに断る() {
     // 開始日の当日は進む。スイッチが切なら何も読まない
     k.hs.lock().unwrap().extra = vec![
         ("contract_start_date", "2099-01-06"),
-        ("contract_type", "新規契約"),
+        ("contract_type", "再契約"),
     ];
     assert_eq!(states(&k.pick("501", AT).await.unwrap()), ALL);
     let off = kit_with(env("0"), "602").await;

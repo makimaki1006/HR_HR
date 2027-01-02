@@ -6,7 +6,7 @@
 //! - 選んだ後に、枠の中の担当か記録の日時 (`first_mtg_at`) が別の値になっていれば進まず、選び直してもらう
 //!   (前の担当と新しい日時の組で、会議や案内を出さない)
 //! - 段の進め方・止まり方・「分からない」の扱いは [`super::steps`]。メールは日時ごとに 1 通
-//! - 新しい契約 (契約種別の欄。空も含む) だけに出す。過ぎた日時かは練習の日付で見る
+//! - 契約種別が「継続契約」なら何も出さない。ほか (再契約・空も) は新しい契約と同じ (仮)。過ぎた日時かは練習の日付で見る
 
 use std::collections::BTreeMap;
 
@@ -31,15 +31,10 @@ pub(super) const MINUTES: u32 = 90;
 const BASE: &str = "初回";
 /// 選んだ記録の名前の頭
 const PICK: &str = "cs-";
-/// 新しい契約の種別。空も新しい契約とみなす。ほか (継続契約・再契約・知らない値) には何も出さない
-const NEW_CONTRACT: [&str; 3] = ["新規契約", "CS - 新規契約深耕", "CS - 新規契約紹介"];
+/// 続きの契約の種別。ほか (再契約・空も) は新しい契約と同じに扱う (仮)
+pub(super) const RENEWAL: &str = "継続契約";
 const AGAIN: &str =
     "選んだ後に、担当か初回 MTG の日時が変わっています。担当の CS と日時を選び直してください";
-
-/// 新しい契約か (契約種別の欄だけで見る)
-pub(super) fn is_new(kind: Option<&str>) -> bool {
-    kind.is_none_or(|t| NEW_CONTRACT.contains(&t))
-}
 
 /// 責任者が選んだ 1 組
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,9 +130,9 @@ impl Deal {
 
     /// この人とこの日時で進めてよいか。よければ会議を持つ人
     fn host(&self, p: &Pick) -> Result<Me, String> {
-        if !is_new(self.prop(CONTRACT_TYPE)) {
+        if self.prop(CONTRACT_TYPE) == Some(RENEWAL) {
             return Err(
-                "新しい契約ではない（契約種別の欄）ので、初回 MTG の会議も案内も出しません".into(),
+                "続きの契約（契約種別の欄）なので、初回 MTG の会議も案内も出しません".into(),
             );
         }
         if p.at <= self.now {

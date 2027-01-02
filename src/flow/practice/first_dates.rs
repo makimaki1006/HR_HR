@@ -17,7 +17,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::first_mtg::{is_new, rows_of, MINUTES};
+use super::first_mtg::{rows_of, MINUTES, RENEWAL};
 use super::gate::{Act, Gate, Stopped};
 use super::steps::{is_done, FRAME};
 use super::store;
@@ -282,8 +282,8 @@ impl Deal {
         if !self.prop("dealstage").is_some_and(|s| STAGES.contains(&s)) {
             return Some("契約の手続きの間（A ヨミ・成約）と、運用MTG実施前にいる間だけ出ます");
         }
-        (!is_new(self.prop(CONTRACT_TYPE)))
-            .then_some("新しい契約ではない（契約種別の欄）ので、初回 MTG の候補日は聞きません")
+        (self.prop(CONTRACT_TYPE) == Some(RENEWAL))
+            .then_some("続きの契約（契約種別の欄）なので、初回 MTG の候補日は聞きません")
     }
 
     /// この候補日を使えるか。使えなければ理由
