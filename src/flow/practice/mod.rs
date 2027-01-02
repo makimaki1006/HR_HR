@@ -18,22 +18,28 @@
 //! - [`crm`]: CRM の画面・下書きの書き込みを、HubSpot へ送らず枠の記録に回す所
 //! - [`out`]: 外へ出す所。`Pass` が無いと呼べない。**外へ出す処理はこのファイルにだけ足す** (試験で見張る)
 //! - [`mail`]: 決まった文をメールで 1 通だけ送る口 (用件ごとに 1 通)
+//! - [`letters`]: 自動で送る 5 本の文
+//! - [`auto`]: 決まった時が来た文を送る周回 (`FLOW_PRACTICE_MAIL=auto`)
 //! - [`routes`]: オーナーだけの画面の API
 //!
 //! HubSpot のワークフローは動かさない。知らせの出るステージへは HubSpot では移さず、枠の中だけで「移した」とみなす。
 //!
 //! 二重に動かさない仕組みは [`super::actions`] を使う。「分からない」は自動でやり直さず、管理者が結果を入れる。
 
+pub mod auto;
 pub mod config;
 pub mod create;
 pub mod crm;
 pub mod exclude;
 pub mod gate;
+pub mod letters;
 pub mod mail;
 mod out;
 pub mod routes;
 pub mod store;
 
+#[cfg(test)]
+mod auto_tests;
 #[cfg(test)]
 mod tests;
 

@@ -71,6 +71,13 @@ describe('練習の枠', () => {
     expect(posts).toEqual([{ url: '/api/flow/practice/make', method: 'POST', body: { deal_id: '7001', kind: 'delivery' } }]);
   });
 
+  it('「できなかった」文は、もう一度送れる', async () => {
+    await show();
+    click('もう一度送る');
+    await vi.waitFor(() => { expect(calls.at(-1)?.url).toBe('/api/flow/practice/resend'); });
+    expect(calls.at(-1)?.body).toEqual({ deal_id: '7001', draft_id: '担当決定の知らせ' });
+  });
+
   it('足りない設定を並べる', async () => {
     await show({ ready: false, on: false, problems: ['全体のスイッチが切れています'] });
     expect(screen.getByRole('alert').textContent).toContain('スイッチが切れています');

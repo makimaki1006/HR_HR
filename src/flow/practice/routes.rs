@@ -5,6 +5,7 @@
 //! - `POST /api/flow/practice/make`: 納品管理・計上・次の契約の取引を、HubSpot に 1 件作る
 //! - `PUT /api/flow/practice/stop`: 止める・再開する
 //! - `POST /api/flow/practice/settle`: 「分からない」の結果を、相手の画面で確かめて入れる
+//! - `POST /api/flow/practice/resend`: 「できなかった」文を、今の材料でもう一度送る
 //!
 //! どの口も、変えた後の全体を返す。
 
@@ -23,8 +24,9 @@ use ts_rs::TS;
 use super::config::PracticeEnv;
 use super::create::{can_make, plan, NewKind};
 use super::gate::{action_id, stage_label, Act, Gate, Stopped, KIND_NEW_DEAL};
-use super::store;
+use super::letters::Us;
 use super::MARK;
+use super::{auto, store};
 use crate::audit::AuditDb;
 use crate::crm::rbac::{self, CrmAccess};
 use crate::flow::actions::{self, FlowActionState};
@@ -51,6 +53,7 @@ pub(crate) fn router_with(access: CrmAccess, env: EnvOf) -> Router<Arc<AppState>
         .route("/api/flow/practice/make", routing::post(make))
         .route("/api/flow/practice/stop", routing::put(stop))
         .route("/api/flow/practice/settle", routing::post(settle))
+        .route("/api/flow/practice/resend", routing::post(resend))
         .layer(Extension(Arc::new(Ctx { access, env })))
 }
 
@@ -116,6 +119,8 @@ pub struct FlowPracticeLog {
     pub drafter: String,
     pub draft_id: String,
     pub can_settle: bool,
+    /// 「もう一度送る」を押せる
+    pub can_resend: bool,
 }
 
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
@@ -243,8 +248,14 @@ async fn view(state: &Arc<AppState>, ctx: &Ctx, audit: &AuditDb) -> Response {
     }
     match store::log(audit, Utc::now()).await {
         Ok(rows) => {
+            // 押せるのは、同じ文の一番新しい行だけ
+            let mut seen = std::collections::HashSet::new();
             v.log = (rows.into_iter())
                 .map(|r| FlowPracticeLog {
+                    can_resend: r.drafter == "practice_mail"
+                        && seen.insert((r.deal_id.clone(), r.draft_id.clone()))
+                        && r.state == FlowActionState::Failed
+                        && auto::can_resend(&r.draft_id),
                     at: r.started_at,
                     deal_id: r.deal_id,
                     act: Act::kind_label(&r.drafter).into(),
@@ -496,6 +507,41 @@ async fn settle(
             UNAVAILABLE,
             "save_failed",
             "結果を残せませんでした。開き直して確かめてください",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ResendBody {
+    deal_id: String,
+    draft_id: String,
+}
+
+async fn resend(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    request: axum::extract::Request,
+) -> Response {
+    let (email, audit, b) = match write::<ResendBody>(&session, &state, &ctx, request).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sent = match Us::from_env() {
+        Some(us) => {
+            let gate = Gate::with_env(&state, (ctx.env)());
+            let cal = crate::flow::drafts::cs_assigned::calendar(&[]);
+            let now = Utc::now().with_timezone(&crate::flow::detect::jst());
+            auto::resend(&gate, &us, &cal, now, &b.deal_id, &b.draft_id, &email).await
+        }
+        None => Err("当社の名前か事業部の設定が空です".into()),
+    };
+    match sent {
+        Ok(()) => view(&state, &ctx, &audit).await,
+        Err(why) => err(
+            StatusCode::CONFLICT,
+            "not_sent",
+            &format!("送っていません。{why}"),
         ),
     }
 }
