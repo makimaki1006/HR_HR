@@ -1,7 +1,7 @@
 //! 練習の画面の API。**オーナーだけ** (管理者のうち `NOTICE_DM_OWNER_EMAIL` の 1 人)。
 //!
 //! - `GET /api/flow/practice`: 今の状態・練習の取引・実行の記録
-//! - `POST /api/flow/practice/deals`・`POST /api/flow/practice/deals/remove`: 練習の取引を足す・外す
+//! - `POST /api/flow/practice/deals`・`POST /api/flow/practice/deals/remove`: 練習の取引を足す・外す (外すと、借りた録画の文と言葉の一覧も消える)
 //! - `POST /api/flow/practice/make`: 納品管理・計上・次の契約の取引を、HubSpot に 1 件作る
 //! - `PUT /api/flow/practice/stop`: 止める・再開する
 //! - `GET /api/flow/practice/tasks?fresh=1`: 練習の取引だけの「やること」([`super::cycle`])
@@ -12,6 +12,8 @@
 //! - `GET`・`POST /api/flow/practice/handover`: アポの引き渡しの今と、FS を選ぶ・続きを動かす
 //! - `POST /api/flow/practice/hrhacker`: 求人の原稿から、HRハッカーの練習の店舗に入れる CSV を作る (門を通る)
 //! - `GET /api/flow/practice/hrhacker-csv?deal=&listing=`: 作った CSV を渡す。渡す前に門と 4 つの確かめをもう一度通す
+//!
+//! 録画を借りる口は [`super::recording_routes`]。
 //!
 //! 書く口は、変えた後の全体 (「やること」の口は一覧) を返す。
 
@@ -32,7 +34,7 @@ use super::create::{can_make, plan, NewKind};
 use super::cycle::{FlowPracticeStep, PracticeFlow};
 use super::gate::{action_id, stage_label, Act, Gate, Stopped, KIND_NEW_DEAL};
 use super::letters::Us;
-use super::{auto, handover, store, MARK};
+use super::{auto, handover, recording, store, MARK};
 use crate::audit::AuditDb;
 use crate::crm::rbac::{self, CrmAccess};
 use crate::flow::actions::{self, FlowActionState};
@@ -44,9 +46,9 @@ use crate::AppState;
 
 type EnvOf = fn() -> PracticeEnv;
 
-struct Ctx {
+pub(super) struct Ctx {
     access: CrmAccess,
-    env: EnvOf,
+    pub(super) env: EnvOf,
     tasks: Arc<PracticeFlow>,
 }
 
@@ -74,6 +76,7 @@ pub(crate) fn router_with(
         .route("/api/flow/practice/tasks/done", routing::post(mark_task))
         .route("/api/flow/practice/hrhacker", routing::post(make_csv))
         .route("/api/flow/practice/hrhacker-csv", routing::get(hand_csv))
+        .merge(super::recording_routes::router())
         .layer(Extension(Arc::new(Ctx { access, env, tasks })))
 }
 
@@ -91,6 +94,8 @@ pub struct FlowPractice {
     /// 足りない設定・読めなかったもの
     pub problems: Vec<String>,
     pub deals: Vec<FlowPracticeDeal>,
+    /// 借りた録画の文か言葉の一覧が残っている取引の番号 (一覧から外した取引も入る)
+    pub borrowed: Vec<String>,
     /// 新しい順
     pub log: Vec<FlowPracticeLog>,
     /// HRハッカーに入れる CSV (作った物。新しい順)
@@ -212,9 +217,10 @@ pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     FlowPracticeHandover::export_all(cfg).expect("FlowPracticeHandover");
     FlowPractice::export_all(cfg).expect("FlowPractice");
     FlowPracticeTasks::export_all(cfg).expect("FlowPracticeTasks");
+    super::recording_routes::export_ts(cfg);
 }
 
-fn err(status: StatusCode, code: &str, message: &str) -> Response {
+pub(super) fn err(status: StatusCode, code: &str, message: &str) -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
@@ -223,11 +229,11 @@ fn err(status: StatusCode, code: &str, message: &str) -> Response {
         .into_response()
 }
 
-const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+pub(super) const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
 /// オーナーか (管理者でもあること)。監査 DB が要る
 #[allow(clippy::result_large_err)]
-async fn boss(
+pub(super) async fn boss(
     session: &Session,
     state: &Arc<AppState>,
     ctx: &Ctx,
@@ -250,7 +256,7 @@ async fn boss(
 
 /// 書き込みの前の確かめと、本文
 #[allow(clippy::result_large_err)]
-async fn write<T: serde::de::DeserializeOwned>(
+pub(super) async fn write<T: serde::de::DeserializeOwned>(
     session: &Session,
     state: &Arc<AppState>,
     ctx: &Ctx,
@@ -332,6 +338,12 @@ async fn view(state: &Arc<AppState>, ctx: &Ctx, audit: &AuditDb) -> Response {
         Err(_) => v
             .problems
             .push("練習の一覧を読めませんでした。何も動きません".into()),
+    }
+    match recording::left(audit).await {
+        Ok(ids) => v.borrowed = ids,
+        Err(_) => v
+            .problems
+            .push("借りた録画が残っているかを読めませんでした".into()),
     }
     match store::log(audit, Utc::now()).await {
         Ok(rows) => {
@@ -460,13 +472,16 @@ async fn remove(
         Ok(v) => v,
         Err(r) => return r,
     };
-    saved(
-        store::remove(&audit, &b.deal_id, &email).await,
-        &state,
-        &ctx,
-        &audit,
-    )
-    .await
+    let r = store::remove(&audit, &b.deal_id, &email).await;
+    // 外した取引の文と言葉を残さない。先に消すと、外せなかったときに文だけ失う
+    if matches!(r, Ok(true)) && recording::forget(&audit, &b.deal_id).await.is_err() {
+        return err(
+            UNAVAILABLE,
+            "save_failed",
+            "一覧からは外しました。借りた録画の文と言葉の一覧は、消せたか確かめられません。画面を開き直して「全部消す」を押してください",
+        );
+    }
+    saved(r, &state, &ctx, &audit).await
 }
 
 #[derive(Deserialize)]

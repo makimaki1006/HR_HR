@@ -753,6 +753,8 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 
 アポの引き渡しで会議を作るには、`ZOOM_ACCOUNT_ID` / `ZOOM_CLIENT_ID` / `ZOOM_CLIENT_SECRET` の鍵に `meeting:write:meeting:admin` と `meeting:read:list_meetings:admin` が要る (`FLOW_ZOOM_CREATE` は使わない)。
 
+過去の録画を借りる欄も同じ画面にある。新しい変数は無く、今ある `ZOOM_ACCOUNT_ID` / `ZOOM_CLIENT_ID` / `ZOOM_CLIENT_SECRET` (文字起こしを読む) と `MINIMAX_API_KEY` (商談メモと議事を作る) を使う。録画の番号と元の取引の番号は画面で入れ、リポジトリには書かない。
+
 画面を開ける・練習の取引を動かせるのは、管理者のうち `NOTICE_DM_OWNER_EMAIL` の人だけ。`FLOW_PRACTICE` が入っていれば、同じ画面に、枠の中のステージから作った練習の取引だけの「やること」も出る (ほかの人の一覧には出ない)。その間、練習の取引は本物の「やること」と件数から外れる。同じ画面で、練習の取引だけの日付を先へ進められる (HubSpot の契約日は変えない)。
 
 ### 補助の値

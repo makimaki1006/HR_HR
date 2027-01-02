@@ -26,20 +26,20 @@ use crate::hubspot::{ClientOptions, HubSpotClient};
 #[path = "create_tests.rs"]
 mod create;
 
-const DEAL: &str = "7001";
+pub(super) const DEAL: &str = "7001";
 /// 一覧に入れない取引
-const OTHER_DEAL: &str = "7002";
+pub(super) const OTHER_DEAL: &str = "7002";
 /// 一覧には入るが、名前に【練習】の無い取引
 const REAL_DEAL: &str = "7003";
-const BOSS: &str = "boss@f-a-c.co.jp";
-const ADMIN: &str = "admin@f-a-c.co.jp";
-const CUSTOMER: &str = "boss+kokyaku@f-a-c.co.jp";
+pub(super) const BOSS: &str = "boss@f-a-c.co.jp";
+pub(super) const ADMIN: &str = "admin@f-a-c.co.jp";
+pub(super) const CUSTOMER: &str = "boss+kokyaku@f-a-c.co.jp";
 const APPLICANT: &str = "boss+oubo@f-a-c.co.jp";
 const STRANGER: &str = "someone@f-a-c.co.jp";
 
 type Shared<T> = Arc<Mutex<T>>;
 
-fn penv() -> PracticeEnv {
+pub(super) fn penv() -> PracticeEnv {
     let list = format!("{CUSTOMER},{APPLICANT}");
     PracticeEnv::from_values(Some("1"), Some(&list), Some(BOSS), Some("501"), Some(BOSS))
 }
@@ -115,17 +115,17 @@ async fn hubspot(hs: Shared<Hs>) -> Arc<HubSpotClient> {
     Arc::new(HubSpotClient::new("fake-key".into(), &base, options).unwrap())
 }
 
-struct Kit {
-    audit: AuditDb,
+pub(super) struct Kit {
+    pub(super) audit: AuditDb,
     conn: SharedConn,
     hs: Shared<Hs>,
-    client: Arc<HubSpotClient>,
+    pub(super) client: Arc<HubSpotClient>,
     /// 外へ出す所に届いた動作
     did: Shared<Vec<Act>>,
     answer: Shared<Out>,
 }
 
-async fn kit() -> Kit {
+pub(super) async fn kit() -> Kit {
     let (audit, conn) = start_sqlite_audit().await;
     let hs: Shared<Hs> = Arc::default();
     hs.lock().unwrap().deals = HashMap::from([
@@ -152,7 +152,7 @@ async fn kit() -> Kit {
 }
 
 impl Kit {
-    fn gate_of(
+    pub(super) fn gate_of(
         &self,
         env: PracticeEnv,
         audit: Option<AuditDb>,
@@ -178,12 +178,12 @@ impl Kit {
         Gate::for_test_real(env, Some(self.audit.clone()), Some(self.client.clone()))
     }
 
-    fn gate(&self, env: PracticeEnv) -> Gate {
+    pub(super) fn gate(&self, env: PracticeEnv) -> Gate {
         self.gate_of(env, Some(self.audit.clone()), Some(self.client.clone()))
     }
 
     /// 止まって、外へは 1 つも出ず、予約も残らない
-    async fn stops(&self, gate: &Gate, deal: &str, act: Act, why: &str) {
+    pub(super) async fn stops(&self, gate: &Gate, deal: &str, act: Act, why: &str) {
         let r = gate.run(deal, "t", act.clone(), BOSS).await;
         let Err(Stopped(m)) = r else {
             panic!("止まらなかった: {act:?}")
@@ -193,13 +193,13 @@ impl Kit {
         assert_eq!(self.count("flow_actions"), 0);
     }
 
-    fn count(&self, table: &str) -> i64 {
+    pub(super) fn count(&self, table: &str) -> i64 {
         let conn = self.conn.lock().unwrap();
         conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
             .unwrap()
     }
 
-    fn set(&self, key: &str, value: &str) {
+    pub(super) fn set(&self, key: &str, value: &str) {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO flow_settings (key, value, updated_by, updated_at) VALUES (?1, ?2, '', '') \
@@ -209,12 +209,12 @@ impl Kit {
         .unwrap();
     }
 
-    async fn log(&self) -> Vec<store::LogRow> {
+    pub(super) async fn log(&self) -> Vec<store::LogRow> {
         store::log(&self.audit, chrono::Utc::now()).await.unwrap()
     }
 }
 
-fn mail(to: &[&str], cc: &[&str], bcc: &[&str]) -> Act {
+pub(super) fn mail(to: &[&str], cc: &[&str], bcc: &[&str]) -> Act {
     let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect();
     Act::Mail {
         from: BOSS.into(),
@@ -226,7 +226,7 @@ fn mail(to: &[&str], cc: &[&str], bcc: &[&str]) -> Act {
     }
 }
 
-fn event(host: &str, guests: &[&str]) -> Act {
+pub(super) fn event(host: &str, guests: &[&str]) -> Act {
     Act::Event {
         host: host.into(),
         guests: guests.iter().map(|s| s.to_string()).collect(),
@@ -236,7 +236,7 @@ fn event(host: &str, guests: &[&str]) -> Act {
     }
 }
 
-fn meeting(host: &str, guests: &[&str]) -> Act {
+pub(super) fn meeting(host: &str, guests: &[&str]) -> Act {
     Act::Meeting {
         host: host.into(),
         guests: guests.iter().map(|s| s.to_string()).collect(),
@@ -246,7 +246,7 @@ fn meeting(host: &str, guests: &[&str]) -> Act {
     }
 }
 
-fn change(property: &str, to: &str) -> Act {
+pub(super) fn change(property: &str, to: &str) -> Act {
     Act::HubSpotWrite(vec![Change {
         property: property.into(),
         label: "担当者".into(),
@@ -255,7 +255,7 @@ fn change(property: &str, to: &str) -> Act {
     }])
 }
 
-fn stage(id: &str) -> StageTo {
+pub(super) fn stage(id: &str) -> StageTo {
     StageTo {
         pipeline_id: "753186575".into(),
         stage_id: id.into(),
@@ -685,7 +685,7 @@ fn state_of(k: &Kit) -> Arc<crate::AppState> {
     state
 }
 
-fn app(k: &Kit, env: fn() -> PracticeEnv) -> Router {
+pub(super) fn app(k: &Kit, env: fn() -> PracticeEnv) -> Router {
     let access = CrmAccess::from_list("")
         .with_test_role(BOSS, CrmRole::Admin)
         .with_test_role(ADMIN, CrmRole::Admin)
@@ -697,7 +697,7 @@ fn app(k: &Kit, env: fn() -> PracticeEnv) -> Router {
         .layer(SessionManagerLayer::new(MemoryStore::default()))
 }
 
-async fn send(
+pub(super) async fn send(
     app: &Router,
     method: &str,
     path: &str,
@@ -723,7 +723,7 @@ async fn send(
     )
 }
 
-async fn login(app: &Router, email: &str) -> String {
+pub(super) async fn login(app: &Router, email: &str) -> String {
     let req = Request::post("/__test/session")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(json!({ "email": email }).to_string()))
@@ -733,7 +733,7 @@ async fn login(app: &Router, email: &str) -> String {
     c.split(';').next().unwrap().to_string()
 }
 
-const WRITES: [(&str, &str); 8] = [
+const WRITES: [(&str, &str); 16] = [
     ("PUT", "/clock"),
     ("POST", "/handover"),
     ("POST", "/tasks/done"),
@@ -742,6 +742,14 @@ const WRITES: [(&str, &str); 8] = [
     ("POST", "/make"),
     ("PUT", "/stop"),
     ("POST", "/settle"),
+    ("POST", "/recordings"),
+    ("POST", "/recordings/words"),
+    ("POST", "/recordings/read"),
+    ("POST", "/recordings/ok"),
+    ("POST", "/recordings/make"),
+    ("POST", "/recordings/note"),
+    ("POST", "/recordings/clear"),
+    ("POST", "/recordings/forget"),
 ];
 
 #[tokio::test(flavor = "multi_thread")]
@@ -754,6 +762,13 @@ async fn 画面はオーナーだけ() {
         let (s, v) = send(&app, "GET", "", &c, false, Value::Null).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{who}");
         assert!(v.get("deals").is_none() && v.get("log").is_none());
+        for p in [
+            "/recordings?deal_id=7001",
+            "/recordings/text?deal_id=7001&part=deal",
+        ] {
+            let (s, _) = send(&app, "GET", p, &c, false, Value::Null).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{who} {p}");
+        }
         for (m, p) in WRITES {
             let (s, _) = send(&app, m, p, &c, true, body.clone()).await;
             assert_eq!(s, StatusCode::FORBIDDEN, "{who} {p}");

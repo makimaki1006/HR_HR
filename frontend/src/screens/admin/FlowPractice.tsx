@@ -9,6 +9,7 @@ import type { FlowPracticeLog } from '../../generated/FlowPracticeLog';
 import { jstText } from './CalendarPanel';
 import { PracticeHandover } from './PracticeHandover';
 import { PracticeTasks } from './FlowPracticeTasks';
+import { PracticeRecordings, RECORDINGS_FIXTURE } from './PracticeRecordings';
 import { describeApiError, useApiGet } from './useApiGet';
 
 const PATH = '/api/flow/practice';
@@ -112,6 +113,7 @@ function Deals({ data, busy, send }: { data: FlowPractice; busy: boolean; send: 
         <strong>HubSpot の画面でステージを移すと、社内に本物の知らせが出ます。HubSpot は見るだけにしてください。</strong>
         社内に知らせが出るステージは、この枠の中だけで進めます。外すと、枠の中で進めた分は消えます。
         一覧にある間は、アポ数・成績・KPI・朝の知らせに数えません。外すのは、HubSpot の取引を消した後にしてください。
+        外すと、借りた録画の文・メモ・議事と、元の顧客の言葉の一覧も消えます。
       </p>
       <p className="w8-note">
         「取引を作る」は、1 回押すごとに HubSpot へ 1 件だけ作り、会社・担当者・元の取引と結び付けます。名前には必ず【練習】が付きます。
@@ -277,13 +279,14 @@ function View({ initial, fixture }: { initial: FlowPractice; fixture: boolean })
       ))}
       {data.on && data.deals.length > 0 && <PracticeTasks fixture={fixture} />}
       <Csvs data={data} busy={busy} send={send} fixture={fixture} />
+      <PracticeRecordings deals={data.deals} borrowed={data.borrowed} fixture={fixture ? RECORDINGS_FIXTURE : undefined} onWritten={() => { send(() => apiGet<FlowPractice>(PATH, WAIT)); }} />
       <Log data={data} busy={busy} send={send} />
     </>
   );
 }
 
 export const PRACTICE_FIXTURE: FlowPractice = {
-  ready: true, on: true, stopped: false, stop_by: '', stop_at: '', problems: [],
+  ready: true, on: true, stopped: false, stop_by: '', stop_at: '', problems: [], borrowed: ['7001'],
   csvs: [{ deal_id: '7001', listing_id: '8001', by: 'owner@example.com', at: '2027-01-05T02:20:00Z' }],
   deals: [
     { id: '7001', made: '', can_make: [], name: '【練習】架空運輸', blocked: '', frame_stage: 'アポ日確定', hubspot_stage: '未済', added_by: 'owner@example.com', added_at: '2027-01-05T01:00:00Z', hubspot_url: 'https://app.hubspot.com/' },
