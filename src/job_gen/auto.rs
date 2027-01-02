@@ -2061,4 +2061,3 @@ pub fn spawn_recover(state: Arc<AppState>) {
 #[cfg(test)]
 #[path = "auto_tests.rs"]
 mod tests;
-
