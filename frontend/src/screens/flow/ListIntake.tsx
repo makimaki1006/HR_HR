@@ -364,7 +364,7 @@ export function ListIntakeScreen({ pollMs = POLL_MS }: { pollMs?: number }) {
                 判断が要る会社の一覧を保存する
               </button>
               <p className="li-note">
-                似ている HubSpot の記録を見て、別の会社なら「判断」の列に「新しい」と書きます。そのファイルを上で選んで照らし直すと、取り込み用の CSV に入ります。書かない会社は入りません。
+                似ている HubSpot の記録を見て、別の会社なら「判断」の列に「新しい」と書きます。そのファイルを上で選んで照らし直すと、取り込み用の CSV に入ります。書かない会社は入りません。同じ法人の別の拠点に「新しい」と書くと、HubSpot に会社がもう 1 つできます。今ある会社に取引だけを足すときは、書かずに、HubSpot のその会社の画面で取引を作ります。
               </p>
             </>
           )}
@@ -381,7 +381,11 @@ export function ListIntakeScreen({ pollMs = POLL_MS }: { pollMs?: number }) {
           </button>
           {hasImportRows(response) ? (
             <p className="li-note">
-              新しい行 {formatCount(response.counts.new)} 件だけが入っています（判断が要る行は入りません）。
+              担当の決まった新しい行 {formatCount(response.import_count)} 件だけが入っています（判断が要る行・担当の決まっていない行は入りません）。
+            </p>
+          ) : response.hubspot_source === "hubspot" && response.counts.new > 0 ? (
+            <p className="li-warning">
+              新しい会社はありますが、担当が決まっていないため、取り込み用の CSV は作っていません（上の注意を見てください）。
             </p>
           ) : response.hubspot_source === "hubspot" ? (
             <p className="li-note">新しい会社が無いので、取り込み用の CSV はありません。</p>

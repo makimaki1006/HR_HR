@@ -42,7 +42,7 @@ const DEADLINE: Duration = Duration::from_secs(60 * 60);
 /// 結果を持つ時間
 const KEEP: Duration = Duration::from_secs(2 * 60 * 60);
 
-const COMPANY_PROPS: &[&str] = &["name", "phone"];
+const COMPANY_PROPS: &[&str] = &["name", "phone", "houjinnbanngou"];
 /// 取引の電話番号は「電話」(リストの取り込みで入る番号) と「担当者接続電話番号」の 2 つ
 const DEAL_PROPS: &[&str] = &["dealname", "company_name", "dennwa", "bpo_29", "houjin"];
 
@@ -143,7 +143,11 @@ fn entries_of(kind: ExistingKind, record: &Value) -> Vec<ExistingEntry> {
         return Vec::new();
     };
     let (names, phones, houjin) = match kind {
-        ExistingKind::Company => (vec![prop("name")], vec![prop("phone")], ""),
+        ExistingKind::Company => (
+            vec![prop("name")],
+            vec![prop("phone")],
+            prop("houjinnbanngou"),
+        ),
         ExistingKind::Deal => (
             vec![prop("dealname"), prop("company_name")],
             vec![prop("dennwa"), prop("bpo_29")],
@@ -713,11 +717,17 @@ mod tests {
             ("見本運輸", "03-0000-0004"),
             ("今の名前の会社", "03-0000-0005"),
             ("無い会社", "03-0000-0006"),
+            ("会社の側にだけ法人番号", "03-0000-0007"),
         ]);
+        rows[6].houjin = "9876543210987".into();
         rows[4].houjin = "1234567890123".into();
         let deal = |id: &str, name: &str, phone: &str, houjin: &str| json!({ "id": id, "properties": { "dealname": name, "bpo_29": phone, "houjin": houjin } });
         let fake = Fake {
-            companies: vec![company(1, "架空工業株式会社 大阪営業所", "06-0000-0009")],
+            companies: vec![
+                company(1, "架空工業株式会社 大阪営業所", "06-0000-0009"),
+                // 取引に法人番号が無くても、会社の法人番号で当たる
+                json!({ "id": "6", "properties": { "name": "前の名前", "houjinnbanngou": "9876543210987" } }),
+            ],
             deals: vec![
                 deal("2", "テスト商事株式会社＿本社", "", ""),
                 deal("3", "別の名前", "+810300000003", ""),
@@ -729,7 +739,7 @@ mod tests {
             ..Default::default()
         };
         let (kept, read) = check(fake, &rows).await.unwrap();
-        assert_eq!(read, 5);
+        assert_eq!(read, 6);
         let out = classify(&rows, Some(&kept), "1");
         let buckets: Vec<_> = out.iter().map(|r| r.bucket).collect();
         use OverlapBucket::{Existing, NeedsReview, New};
@@ -741,7 +751,8 @@ mod tests {
                 NeedsReview,
                 NeedsReview,
                 Existing,
-                New
+                New,
+                Existing
             ]
         );
     }

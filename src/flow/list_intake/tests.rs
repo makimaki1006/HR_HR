@@ -809,7 +809,7 @@ fn 取り込み用のcsvは新しい行だけで式として読まれない() {
     rows[2].bucket = OverlapBucket::NeedsReview;
     let cfg = AssignConfig {
         bpo_share_percent: Some(0),
-        fs_assignees: vec!["-fs".to_string()],
+        fs_assignees: vec!["-fs@example.com".to_string()],
         bpo_assignees: vec![],
         ..AssignConfig::default()
     };
@@ -829,11 +829,11 @@ fn 取り込み用のcsvは新しい行だけで式として読まれない() {
         "{:?}",
         lines[1]
     );
-    assert!(lines[1].contains("'-fs"), "{:?}", lines[1]);
+    assert!(lines[1].contains("'-fs@example.com"), "{:?}", lines[1]);
     // 2 行目: そのまま
     assert_eq!(
         lines[2],
-        "サンプル測量,06-0000-0002,大阪府,,,サンプル測量,リクロジ受注管理_アポ前,未済,'-fs,試し,06-0000-0002,大阪府,,,,"
+        "サンプル測量,06-0000-0002,大阪府,,,サンプル測量,リクロジ受注管理_アポ前,未済,'-fs@example.com,試し,06-0000-0002,大阪府,,,,"
     );
     // 判断が要る行は入らない
     assert_eq!(lines.len(), 3);
@@ -1277,12 +1277,71 @@ fn 番号なしの一覧は番号を入れてそのまま読み込み直せる()
 fn 取り込み用のcsvはhubspotを読み切ったときだけ作る() {
     let data = csv(&["サンプル測量,東京都,03-0000-0001,あり"]);
     let parsed = parse_received(&data, &limits()).unwrap();
-    let cfg = AssignConfig::default();
-    let of = |source| respond(&parsed, Some(&[]), source, 500, &cfg, &limits(), PORTAL);
-    let res = of(HubspotSource::Hubspot);
+    let of = |source, cfg: &AssignConfig| {
+        respond(&parsed, Some(&[]), source, 500, cfg, &limits(), PORTAL)
+    };
+    let cfg = assign(r#"{"fs_assignees":["fs@example.com"]}"#);
+    let res = of(HubspotSource::Hubspot, &cfg);
     assert!(res.csv.contains("サンプル測量"));
-    assert_eq!(res.existing_count, 500);
-    assert!(of(HubspotSource::Request).csv.is_empty());
+    assert_eq!((res.existing_count, res.import_count), (500, 1));
+    assert!(of(HubspotSource::Request, &cfg).csv.is_empty());
+
+    // 担当が空・メールの形でない行は、取り込むとどの行にも出なくなるので入れない
+    for (cfg, why) in [
+        (AssignConfig::default(), "担当が決まっていません"),
+        (
+            assign(r#"{"fs_assignees":["架空"]}"#),
+            "メールアドレスの形ではありません",
+        ),
+    ] {
+        let res = of(HubspotSource::Hubspot, &cfg);
+        assert_eq!((res.counts.new, res.import_count), (1, 0));
+        assert!(res.csv.is_empty());
+        let p = res.problems.join("");
+        assert!(
+            p.contains("1 件は、取り込み用の CSV に入れていません") && p.contains(why),
+            "{p}"
+        );
+    }
+}
+
+/// 保存し直して壊れた番号は、人が「新しい」と書いても取り込みに回さない。黙って直さない
+#[test]
+fn 壊れた番号の行は止めて知らせる() {
+    let cfg = assign(r#"{"fs_assignees":["fs@example.com"]}"#);
+    let run = |data: &str| {
+        let parsed = parse_received(data.as_bytes(), &limits()).unwrap();
+        let hs = HubspotSource::Hubspot;
+        respond(&parsed, Some(&[]), hs, 0, &cfg, &limits(), PORTAL)
+    };
+    let head = "会社名,電話番号,法人番号,判断";
+    for (bad, part) in [
+        ("架空工業,300000001,,新しい", "頭の 0"),
+        ("架空工業,9000000001,,新しい", "頭の 0"),
+        ("架空工業,3.0E+09,,新しい", "頭の 0"),
+        ("架空工業,03-0000-0001,1.23457E+12,新しい", "13 桁"),
+    ] {
+        let res = run(&format!("{head}\n{bad}\n"));
+        assert_eq!((res.counts.new, res.import_count), (0, 0), "{bad}");
+        assert!(res.rows[0].reasons.join("").contains(part), "{bad}");
+        assert!(
+            res.problems.join("").contains("壊れている行が 1 件"),
+            "{bad}"
+        );
+    }
+    for good in [
+        "架空工業,+81 3-0000-0001,,",
+        "架空工業,03-0000-0001,不明,",
+        "架空工業,(03)0000-0001,1234567890123,",
+    ] {
+        assert_eq!(run(&format!("{head}\n{good}\n")).import_count, 1, "{good}");
+    }
+    // 保存し直す一覧の番号は、文字として残る形で書き、読み込むと元に戻る
+    assert_eq!(csv_number("0300000001"), "'0300000001");
+    assert_eq!(csv_number("03-0000-0001"), "03-0000-0001");
+    let again = run(&format!("{head}\n架空工業,'0300000001,'1234567890123,\n"));
+    assert_eq!(again.rows[0].phone, "0300000001");
+    assert_eq!(again.rows[0].houjin, "1234567890123");
 }
 
 /// 法人番号が同じ取引があれば、社名も電話番号も違っても「ある」。違うだけでは「無い」とも「ある」とも決めない
@@ -1311,7 +1370,8 @@ fn 法人番号が同じ取引があればhubspotにあるにする() {
     assert_eq!(r[0].matched[0].id, "9001");
     assert_eq!(r[0].matched[0].matched_on, ["houjin"]);
     assert_eq!(r[1].bucket, OverlapBucket::NeedsReview);
-    assert_eq!(r[2].bucket, OverlapBucket::New);
+    // 13 桁で読めない法人番号では照らせないので、新しいとは決めない
+    assert_eq!(r[2].bucket, OverlapBucket::NeedsReview);
     assert_eq!(res.counts.no_phone, 0, "ある会社の番号は調べなくてよい");
 }
 
