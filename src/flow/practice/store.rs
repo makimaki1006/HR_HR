@@ -6,6 +6,7 @@ use chrono::{DateTime, Days, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::create::NewKind;
 use super::gate::{Act, StageTo};
 use crate::audit::{now_iso8601, AuditDb};
 use crate::crm::talk_review::store::blocking;
@@ -40,6 +41,11 @@ pub struct PracticeDeal {
     /// この取引に結び付いた応募 (0-421) の、枠の中だけで変えた値
     #[serde(default)]
     pub applicants: BTreeMap<String, BTreeMap<String, Option<String>>>,
+    /// HR_HR が作った取引なら、元の取引の番号と種類 ([`NewKind::id`])。人が足したものは空
+    #[serde(default)]
+    pub made_from: String,
+    #[serde(default)]
+    pub made_kind: String,
 }
 
 /// HubSpot から読んだ項目に、枠の中の値を重ねる (読んでいない項目は足さない)
@@ -50,6 +56,31 @@ fn lay(over: &BTreeMap<String, Option<String>>, properties: &mut BTreeMap<String
         }
     }
 }
+
+/// HubSpot で移したときに付く値と同じ形にする
+fn enter(
+    into: &mut BTreeMap<String, Option<String>>,
+    (pipeline, stage): (&str, &str),
+    to: &StageTo,
+    at: &str,
+) {
+    for (k, v) in [
+        (pipeline.to_string(), to.pipeline_id.clone()),
+        (stage.to_string(), to.stage_id.clone()),
+        (
+            format!("hs_v2_date_entered_{}", to.stage_id),
+            at.to_string(),
+        ),
+        (
+            "hs_v2_date_entered_current_stage".to_string(),
+            at.to_string(),
+        ),
+    ] {
+        into.insert(k, Some(v));
+    }
+}
+
+const DEAL_STAGE: (&str, &str) = ("pipeline", "dealstage");
 
 impl PracticeDeal {
     pub fn overlay(&self, properties: &mut BTreeMap<String, Option<String>>) {
@@ -81,6 +112,11 @@ pub fn now_at(clock: Option<NaiveDate>) -> DateTime<FixedOffset> {
     clock
         .and_then(|d| d.and_time(now.time()).and_local_timezone(jst()).single())
         .unwrap_or(now)
+}
+
+/// 練習の時計の今を、HubSpot の日時の形で
+fn clock_text(clock: Option<NaiveDate>) -> String {
+    (now_at(clock).with_timezone(&Utc)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 fn text(r: &std::collections::HashMap<String, Value>, k: &str) -> String {
@@ -186,8 +222,47 @@ pub async fn add(audit: &AuditDb, deal_id: &str, by: &str) -> Result<bool, Strin
         stage_label: String::new(),
         values: BTreeMap::new(),
         applicants: BTreeMap::new(),
+        made_from: String::new(),
+        made_kind: String::new(),
     });
     save(audit, &s, by).await
+}
+
+/// HR_HR が作った取引を一覧に足す。ほかの保存と重なったら、読み直して足し直す
+pub(super) async fn add_made(
+    audit: &AuditDb,
+    deal_id: &str,
+    from: &str,
+    kind: NewKind,
+    by: &str,
+) -> Result<bool, String> {
+    for _ in 0..5 {
+        let mut s = load(audit).await?;
+        let at = clock_text(s.clock);
+        // 人が先に足していたら、枠の中で進めた分は残す
+        let had = s.deals.iter().position(|d| d.id == deal_id);
+        let old = had.map(|i| s.deals.remove(i));
+        let mut d = old.unwrap_or_else(|| PracticeDeal {
+            id: deal_id.into(),
+            added_by: by.into(),
+            added_at: now_iso8601(),
+            stage_label: String::new(),
+            values: BTreeMap::new(),
+            applicants: BTreeMap::new(),
+            made_from: String::new(),
+            made_kind: String::new(),
+        });
+        (d.made_from, d.made_kind) = (from.into(), kind.id().into());
+        if let Some(to) = kind.frame_stage().filter(|_| d.stage_label.is_empty()) {
+            d.stage_label = to.label.clone();
+            enter(&mut d.values, DEAL_STAGE, &to, &at);
+        }
+        s.deals.push(d);
+        if save(audit, &s, by).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub async fn remove(audit: &AuditDb, deal_id: &str, by: &str) -> Result<bool, String> {
@@ -206,33 +281,23 @@ pub(in crate::flow) async fn advance(
 ) -> Result<bool, String> {
     let mut s = load(audit).await?;
     // 翌営業日・90 日後などの行が出るよう、入った時刻は練習の時計で付ける
-    let at =
-        (now_at(s.clock).with_timezone(&Utc)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let at = clock_text(s.clock);
     let d = (s.deals.iter_mut())
         .find(|d| d.id == deal_id)
         .ok_or("練習の一覧にありません")?;
     if let (None, Some(to)) = (applicant, stage) {
         d.stage_label = to.label.clone();
     }
-    let (into, pipeline, now_in) = match applicant {
+    let (into, names) = match applicant {
         Some(id) => (
             d.applicants.entry(id.to_string()).or_default(),
-            "hs_pipeline",
-            "hs_pipeline_stage",
+            ("hs_pipeline", "hs_pipeline_stage"),
         ),
-        None => (&mut d.values, "pipeline", "dealstage"),
+        None => (&mut d.values, DEAL_STAGE),
     };
     into.extend(values.clone());
     if let Some(to) = stage {
-        // HubSpot で移したときに付く値と同じ形にする
-        for (k, v) in [
-            (pipeline.to_string(), to.pipeline_id.clone()),
-            (now_in.to_string(), to.stage_id.clone()),
-            (format!("hs_v2_date_entered_{}", to.stage_id), at.clone()),
-            ("hs_v2_date_entered_current_stage".to_string(), at),
-        ] {
-            into.insert(k, Some(v));
-        }
+        enter(into, names, to, &at);
     }
     save(audit, &s, actions::BY_AUTO).await
 }

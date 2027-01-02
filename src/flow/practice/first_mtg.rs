@@ -12,12 +12,14 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 
+use super::create::{delivery_of, home_of};
 use super::gate::{Act, Gate, Stopped};
 use super::handover::Plan;
 use super::letters::{self, survey_from_env, Customer, Me, Slot, Us};
 use super::mail::{Errand, FIRST_MTG};
 use super::steps::{is_done, run_one, unsure, Step, Tail, Talk, FRAME, MAIL, MAX_STEPS};
 use super::store::{self, LogRow};
+use crate::audit::AuditDb;
 use crate::flow::actions::{FlowActionState, BY_AUTO};
 use crate::flow::detect::parse_hubspot_time;
 use crate::flow::drafts::apo_handover::{read_owners, OwnerRow};
@@ -31,6 +33,8 @@ pub(super) const MINUTES: u32 = 90;
 const BASE: &str = "初回";
 /// 選んだ記録の名前の頭
 const PICK: &str = "cs-";
+/// 納品管理の取引へ写した記録の名前の頭 (選んだ記録とは分ける。会議と案内は元の取引だけが出す)
+const CARRY: &str = "carry-";
 /// 続きの契約の種別。ほか (再契約・空も) は新しい契約と同じに扱う (仮)
 pub(super) const RENEWAL: &str = "継続契約";
 const AGAIN: &str =
@@ -85,6 +89,8 @@ struct Deal {
     owners: Vec<OwnerRow>,
     /// 記録の日時 (無ければ空)
     at: String,
+    /// 納品管理の取引の、枠の中の担当と日時の記録 (無ければ None)
+    mate: (Option<String>, Option<String>),
     /// 練習の日付での今
     now: NaiveDateTime,
 }
@@ -106,15 +112,19 @@ impl Deal {
             .map_err(|_| Stopped::from("HubSpot から取引を読めませんでした"))?;
         frame.overlay(&mut deal.properties);
         let (owners, _) = (read_owners(hs).await).map_err(|e| Stopped(e.0))?;
-        let at = (records::of_deal(audit, deal_id).await)
-            .map_err(|_| Stopped::from("初回 MTG の日時の記録を読めませんでした"))?
-            .into_iter()
-            .find(|r| r.kind == FIRST_MTG_AT)
-            .map_or_else(String::new, |r| r.value);
+        let at = recorded_at(audit, deal_id).await?.unwrap_or_default();
+        let mate = match delivery_of(&state, deal_id) {
+            Some(m) => (
+                m.values.get("consultant").cloned().flatten(),
+                recorded_at(audit, &m.id).await?,
+            ),
+            None => (None, None),
+        };
         Ok(Self {
             props: deal.properties,
             owners,
             at,
+            mate,
             now: store::now_at(state.clock).naive_local(),
         })
     }
@@ -126,6 +136,12 @@ impl Deal {
 
     fn has(&self, p: &Pick) -> bool {
         self.prop("consultant") == Some(p.cs.as_str()) && self.at == p.at_text()
+    }
+
+    /// 納品管理の取引だけが、別の担当か日時に変わっていないか (まだ写していないのは、食い違いではない)
+    fn mate_has(&self, p: &Pick) -> bool {
+        let (cs, at) = &self.mate;
+        cs.as_ref().is_none_or(|v| *v == p.cs) && at.as_ref().is_none_or(|v| *v == p.at_text())
     }
 
     /// この人とこの日時で進めてよいか。よければ会議を持つ人
@@ -165,6 +181,58 @@ impl Deal {
             |c| format!("初回お打ち合わせ（{c} 様）"),
         )
     }
+}
+
+/// 記録の日時 (取り消しは空。入れたことが無ければ None)
+async fn recorded_at(audit: &AuditDb, deal_id: &str) -> Result<Option<String>, Stopped> {
+    Ok((records::of_deal(audit, deal_id).await)
+        .map_err(|_| Stopped::from("初回 MTG の日時の記録を読めませんでした"))?
+        .into_iter()
+        .find(|r| r.kind == FIRST_MTG_AT)
+        .map(|r| r.value))
+}
+
+/// 担当と日時を決める取引の番号 ([`home_of`])
+pub(super) async fn home(gate: &Gate, deal_id: &str) -> Result<String, Stopped> {
+    let s = (store::load(gate.audit()?).await)
+        .map_err(|_| Stopped::from("練習の一覧を読めませんでした"))?;
+    Ok(home_of(&s, deal_id).to_string())
+}
+
+/// 選んだ担当と日時を、商談の取引から納品管理の取引へ写す。どちらが先にできていてもよく、何度呼んでも同じ。
+/// 写すのは枠の中の担当と日時の記録だけで、会議・予定・案内は元の取引だけが出す
+pub(super) async fn carry(gate: &Gate, deal_id: &str, who: &Who) -> Result<(), Stopped> {
+    let s = (store::load(gate.audit()?).await)
+        .map_err(|_| Stopped::from("練習の一覧を読めませんでした"))?;
+    let home = home_of(&s, deal_id);
+    let Some(mate) = delivery_of(&s, home) else {
+        return Ok(());
+    };
+    let now = Utc::now();
+    let (_, Some(pick)) = rows_of(gate, home, now).await? else {
+        return Ok(());
+    };
+    // 元の取引で食い違っている間は写さない (選び直したときに写る)
+    if !Deal::read(gate, home).await?.has(&pick) {
+        return Ok(());
+    }
+    if mate.values.get("consultant").cloned().flatten().as_ref() != Some(&pick.cs) {
+        let (rows, _) = rows_of(gate, &mate.id, now).await?;
+        let n = (rows.iter())
+            .filter(|r| r.drafter == FRAME && r.draft_id.starts_with(CARRY) && is_done(r))
+            .count();
+        let name = format!("{CARRY}{}@{}#{n}", pick.cs, pick.at_text());
+        let act = Act::Frame {
+            applicant: None,
+            stage: None,
+            values: [("consultant".to_string(), Some(pick.cs.clone()))].into(),
+        };
+        let r = gate.run(&mate.id, &name, act, &who.email).await?;
+        if r.action.state != FlowActionState::Done {
+            return Err(Stopped(r.action.result));
+        }
+    }
+    save_at(gate, &mate.id, &pick, who).await
 }
 
 async fn plan(gate: &Gate, deal_id: &str) -> Result<Plan, Stopped> {
@@ -209,7 +277,7 @@ async fn plan(gate: &Gate, deal_id: &str) -> Result<Plan, Stopped> {
     p.notes.extend(tail.behind(FIRST_MTG));
     if let Some(why) = unsure(&rows, is_mine) {
         p.message = why.into();
-    } else if !deal.has(&pick) {
+    } else if !(deal.has(&pick) && deal.mate_has(&pick)) {
         p.message = AGAIN.into();
     } else if tail.finished() {
         p.message = "案内まで送りました".into();
@@ -276,6 +344,8 @@ pub(super) async fn choose(
     who: &Who,
 ) -> Result<(), Stopped> {
     let now = Utc::now();
+    let deal_id = home(gate, deal_id).await?;
+    let deal_id = deal_id.as_str();
     let at = records::date_time(at.trim()).ok_or("初回 MTG の日時を読めません")?;
     let want = Pick {
         cs: cs_id.trim().into(),
@@ -312,11 +382,14 @@ pub(super) async fn choose(
             return Err(Stopped(r.action.result));
         }
     }
-    save_at(gate, deal_id, &want, who).await
+    save_at(gate, deal_id, &want, who).await?;
+    carry(gate, deal_id, who).await
 }
 
 /// 動かせる所まで続けて動かす。`Err` は、動かす前に止まった理由
 pub(super) async fn advance(gate: &Gate, deal_id: &str, by: &str) -> Result<(), Stopped> {
+    let deal_id = home(gate, deal_id).await?;
+    let deal_id = deal_id.as_str();
     for _ in 0..MAX_STEPS {
         let p = plan(gate, deal_id).await?;
         let Some(next) = p.next else { break };
@@ -329,6 +402,12 @@ pub(super) async fn advance(gate: &Gate, deal_id: &str, by: &str) -> Result<(), 
 
 /// 画面に出す今の状態
 pub(super) async fn view(gate: &Gate, deal_id: &str) -> Result<Plan, Stopped> {
+    if home(gate, deal_id).await? != deal_id {
+        return Ok(Plan {
+            message: "担当の CS と日時は、元の商談の取引で決めます".into(),
+            ..Default::default()
+        });
+    }
     plan(gate, deal_id).await
 }
 
@@ -338,8 +417,28 @@ pub(super) async fn resume_all(gate: &Gate) {
     let Ok(s) = store::load(audit).await else {
         return;
     };
-    // 枠の中で担当を決めた取引だけ
-    for d in (s.deals.iter()).filter(|d| !s.stopped && d.values.contains_key("consultant")) {
+    let picked = |d: &&store::PracticeDeal| {
+        !s.stopped && d.values.contains_key("consultant") && home_of(&s, &d.id) == d.id
+    };
+    // 枠の中で担当を決めた取引だけ (納品管理の取引は、元の取引で続ける)
+    for d in s.deals.iter().filter(picked) {
+        // 写す前に止まっていた分だけ写す。写した後に人が変えた値は戻さない
+        if let Some(m) = delivery_of(&s, &d.id) {
+            let none = m.values.get("consultant").cloned().flatten().is_none();
+            if none && matches!(recorded_at(audit, &m.id).await, Ok(None)) {
+                let who = Who {
+                    email: BY_AUTO.into(),
+                    account_id: BY_AUTO.into(),
+                    session_id: String::new(),
+                };
+                if let Err(Stopped(why)) = carry(gate, &d.id, &who).await {
+                    tracing::info!(
+                        why,
+                        "flow: 練習の納品管理の取引へ、担当と日時を写せませんでした"
+                    );
+                }
+            }
+        }
         if let Err(Stopped(why)) = advance(gate, &d.id, BY_AUTO).await {
             tracing::info!(why, "flow: 練習の初回 MTG を自動で続けられませんでした");
         }

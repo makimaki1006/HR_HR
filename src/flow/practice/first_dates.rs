@@ -17,7 +17,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::first_mtg::{rows_of, MINUTES, RENEWAL};
+use super::first_mtg::{home, rows_of, MINUTES, RENEWAL};
 use super::gate::{Act, Gate, Stopped};
 use super::steps::{is_done, FRAME};
 use super::store;
@@ -303,6 +303,8 @@ pub(super) async fn save(
     dates: &[String],
     by: &str,
 ) -> Result<(), Stopped> {
+    let deal_id = home(gate, deal_id).await?;
+    let deal_id = deal_id.as_str();
     let deal = Deal::read(gate, deal_id).await?;
     if let Some(why) = deal.closed() {
         return Err(why.into());
@@ -350,11 +352,15 @@ pub(super) async fn view(
     look: &Look,
     loads: Option<BTreeMap<String, u32>>,
 ) -> Result<FlowPracticeDates, Stopped> {
-    let deal = Deal::read(gate, deal_id).await?;
     let mut v = FlowPracticeDates {
         deal_id: deal_id.into(),
         ..Default::default()
     };
+    if home(gate, deal_id).await? != deal_id {
+        v.message = "候補日と担当は、元の商談の取引で決めます".into();
+        return Ok(v);
+    }
+    let deal = Deal::read(gate, deal_id).await?;
     if let Some(why) = deal.closed() {
         v.message = why.into();
         return Ok(v);

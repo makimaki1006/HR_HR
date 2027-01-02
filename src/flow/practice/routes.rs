@@ -2,6 +2,7 @@
 //!
 //! - `GET /api/flow/practice`: 今の状態・練習の取引・実行の記録
 //! - `POST /api/flow/practice/deals`・`POST /api/flow/practice/deals/remove`: 練習の取引を足す・外す
+//! - `POST /api/flow/practice/make`: 納品管理・計上・次の契約の取引を、HubSpot に 1 件作る
 //! - `PUT /api/flow/practice/stop`: 止める・再開する
 //! - `GET /api/flow/practice/tasks?fresh=1`: 練習の取引だけの「やること」([`super::cycle`])
 //! - `POST /api/flow/practice/tasks/done`: その行を「済み」にする・戻す (HR_HR の印だけ。HubSpot には書かない)
@@ -27,8 +28,9 @@ use tower_sessions::Session;
 use ts_rs::TS;
 
 use super::config::PracticeEnv;
+use super::create::{can_make, plan, NewKind};
 use super::cycle::{FlowPracticeStep, PracticeFlow};
-use super::gate::{action_id, Act, Gate, Stopped};
+use super::gate::{action_id, stage_label, Act, Gate, Stopped, KIND_NEW_DEAL};
 use super::{calendar, first_dates, first_mtg, handover, store, MARK};
 use crate::audit::AuditDb;
 use crate::crm::applicant_calendar::google::SCOPE;
@@ -62,6 +64,7 @@ pub(crate) fn router_with(
         .route("/api/flow/practice", routing::get(get))
         .route("/api/flow/practice/deals", routing::post(add))
         .route("/api/flow/practice/deals/remove", routing::post(remove))
+        .route("/api/flow/practice/make", routing::post(make))
         .route("/api/flow/practice/stop", routing::put(stop))
         .route("/api/flow/practice/settle", routing::post(settle))
         .route(
@@ -114,6 +117,17 @@ pub struct FlowPracticeDeal {
     pub added_by: String,
     pub added_at: String,
     pub hubspot_url: String,
+    /// HR_HR が作った取引なら、その種類 (画面に出す文)。人が足したものは空
+    pub made: String,
+    /// この取引から、いま作れる取引
+    pub can_make: Vec<FlowPracticeMake>,
+}
+
+/// 新しく作れる取引の種類
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct FlowPracticeMake {
+    pub kind: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -317,27 +331,45 @@ async fn view(state: &Arc<AppState>, ctx: &Ctx, audit: &AuditDb) -> Response {
     };
     match store::load(audit).await {
         Ok(s) => {
-            (v.stopped, v.stop_by, v.stop_at) = (s.stopped, s.stop_by, s.stop_at);
+            (v.stopped, v.stop_by, v.stop_at) = (s.stopped, s.stop_by.clone(), s.stop_at.clone());
             v.ready = v.problems.is_empty() && !v.stopped;
             let gate = Gate::with_env(state, env.clone());
             let portal = crate::hubspot::deep_link::hubspot_portal_id();
-            for d in s.deals {
-                let (name, hubspot_stage, blocked) = match gate.practice_deal(&d.id).await {
+            for d in &s.deals {
+                let (name, stage_id, blocked) = match gate.practice_deal(&d.id).await {
                     Ok((n, s)) => (n, s, String::new()),
                     Err(e) => (String::new(), String::new(), e.0),
                 };
+                let frame = d.values.get("dealstage").cloned().flatten();
+                let now_in = frame.unwrap_or_else(|| stage_id.clone());
+                let can_make = if name.is_empty() {
+                    vec![]
+                } else {
+                    can_make(&s, d, &now_in)
+                };
                 v.deals.push(FlowPracticeDeal {
+                    made: NewKind::of(&d.made_kind).map_or_else(String::new, |k| k.label().into()),
+                    can_make: (can_make.into_iter())
+                        .map(|k| FlowPracticeMake {
+                            kind: k.id().into(),
+                            label: k.label().into(),
+                        })
+                        .collect(),
                     hubspot_url: format!(
                         "https://app.hubspot.com/contacts/{portal}/record/0-3/{}",
                         d.id
                     ),
-                    id: d.id,
+                    id: d.id.clone(),
                     name,
-                    hubspot_stage,
+                    hubspot_stage: if stage_id.is_empty() {
+                        stage_id
+                    } else {
+                        stage_label(&stage_id)
+                    },
                     blocked,
-                    frame_stage: d.stage_label,
-                    added_by: d.added_by,
-                    added_at: d.added_at,
+                    frame_stage: d.stage_label.clone(),
+                    added_by: d.added_by.clone(),
+                    added_at: d.added_at.clone(),
                 });
             }
         }
@@ -462,6 +494,80 @@ async fn remove(
 }
 
 #[derive(Deserialize)]
+struct MakeBody {
+    deal_id: String,
+    kind: String,
+}
+
+/// 取引を 1 件作る。結果 (できた・できなかった・分からない) は実行の記録に残る
+async fn make(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    request: axum::extract::Request,
+) -> Response {
+    let (email, audit, b) = match write::<MakeBody>(&session, &state, &ctx, request).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(kind) = NewKind::of(&b.kind) else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "作る取引の種類が違います",
+        );
+    };
+    let env = (ctx.env)();
+    let r = async {
+        if !env.on {
+            return Err(Stopped::from("練習のスイッチが切れています"));
+        }
+        let hs = state.crm_hubspot().ok_or("HubSpot の鍵がありません")?;
+        let d = plan(&hs, &audit, &b.deal_id, kind).await?;
+        (Gate::with_env(&state, env.clone()))
+            .run(&b.deal_id, kind.id(), Act::NewDeal(d), &email)
+            .await
+    }
+    .await;
+    match r {
+        Ok(r) if r.already => err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "already",
+            "この取引からは、もう一度押されています。実行の記録を見てください",
+        ),
+        Ok(_) => {
+            let who = Who::of(&session, &email).await;
+            match carry(&state, env, &b.deal_id, kind, &who).await {
+                Some(r) => r,
+                None => view(&state, &ctx, &audit).await,
+            }
+        }
+        Err(Stopped(m)) => err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "not_made",
+            &format!("{m}。取引は作っていません"),
+        ),
+    }
+}
+
+/// 納品管理の取引ができたら、もう決めてある初回 MTG の担当と日時を写す。写せなければ、その知らせ
+async fn carry(
+    state: &Arc<AppState>,
+    env: PracticeEnv,
+    deal_id: &str,
+    kind: NewKind,
+    who: &Who,
+) -> Option<Response> {
+    if kind != NewKind::Delivery {
+        return None;
+    }
+    let r = first_mtg::carry(&Gate::with_env(state, env), deal_id, who).await;
+    let Stopped(m) = r.err()?;
+    let m = format!("納品管理の取引はできていますが、初回 MTG の担当と日時を写せませんでした（{m}）。担当の CS と日時をもう一度選ぶと写ります");
+    Some(err(StatusCode::UNPROCESSABLE_ENTITY, "not_carried", &m))
+}
+
+#[derive(Deserialize)]
 struct StopBody {
     stopped: bool,
 }
@@ -519,6 +625,24 @@ async fn settle(
             "会議ができていたときは、「できた物の番号」に参加の URL（https:// から）を入れてください。何も変わっていません",
         );
     }
+    // できていた取引は、確かめてから先に練習の一覧へ足す (足さないと枠の外の取引になる)
+    if b.drafter == KIND_NEW_DEAL && b.done {
+        let (made, kind) = (b.made.trim(), NewKind::of(&b.draft_id));
+        let found = Gate::with_env(&state, (ctx.env)())
+            .practice_deal(made)
+            .await;
+        let (Some(kind), Ok(_), true) = (kind, found, made != b.deal_id) else {
+            return err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "made_needed",
+                "できた取引の番号を入れてください（取引名に【練習】が入っているもの）。何も変わっていません",
+            );
+        };
+        match store::add_made(&audit, made, &b.deal_id, kind, &email).await {
+            Ok(true) => {}
+            _ => return saved(Ok(false), &state, &ctx, &audit).await,
+        }
+    }
     let id = action_id(&b.deal_id, &b.drafter, &b.draft_id);
     let who = Who::of(&session, &email).await;
     match actions::settle(&audit, &id, b.done, &b.result, &who, Utc::now()).await {
@@ -529,6 +653,12 @@ async fn settle(
             } else {
                 Ok(())
             };
+            let kind = NewKind::of(&b.draft_id).filter(|_| b.done && b.drafter == KIND_NEW_DEAL);
+            if let Some(kind) = kind {
+                if let Some(r) = carry(&state, (ctx.env)(), &b.deal_id, kind, &who).await {
+                    return r;
+                }
+            }
             saved(r.map(|()| true), &state, &ctx, &audit).await
         }
         Ok(None) => err(

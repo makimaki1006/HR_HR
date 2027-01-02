@@ -86,7 +86,9 @@ async fn hs(State(f): State<Shared<Fake>>, req: Request) -> Response {
         let p = json!({"lastname": "見本", "firstname": "一郎", "email": f.customer});
         return Json(json!({"results": [{"id": "901", "properties": p}]})).into_response();
     }
-    let mut deal = json!({"id": DEAL, "associations": {
+    // 読まれた番号の取引として返す
+    let id = path.rsplit('/').next().unwrap_or(DEAL);
+    let mut deal = json!({"id": id, "associations": {
         "contacts": {"results": [{"id": "901", "type": "deal_to_contact"}]},
         "companies": {"results": [{"id": "801", "type": "deal_to_company"}]},
     }, "properties": {
