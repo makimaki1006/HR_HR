@@ -839,6 +839,11 @@ pub fn build_app(state: Arc<AppState>) -> Router {
                 .get(flow::list_intake::hubspot::api_admin_list_intake_check)
                 .layer(DefaultBodyLimit::max(flow::list_intake::BODY_LIMIT_BYTES)),
         )
+        // 電話番号の無い会社の、番号の候補 (A04)。押したときだけ読む。HubSpot には書かない
+        .route(
+            "/api/admin/flow/phone-candidates",
+            post(flow::phone_candidates::api_start).get(flow::phone_candidates::api_status),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_admin_mw,
