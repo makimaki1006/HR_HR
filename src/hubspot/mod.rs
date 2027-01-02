@@ -6,6 +6,7 @@
 //! - `consultant_webhook`: 取引の担当コンサルの変更を求人・アポへ写す webhook の受け口 (ADR-039)
 //! - `deep_link`: HubSpot 画面へのリンク (`record/0-1|0-2|0-3/{id}/`) と portal ID
 //! - `gateway`: プロセス共有の関所 (流量制限・優先度・待ちの上限・429 の全員停止・観測)
+//! - `lens`: 決まった取引だけを、値を重ねて見せる見え方 (練習の枠だけが使う)
 //! - `types`: レコード・エラーの型 (`crm` モジュールとの契約)
 //!
 //! 書き込みは `HubSpotClient::patch_object` (プロパティの PATCH 1 回。retry なし) だけ。何を書いてよいか・
@@ -16,6 +17,7 @@ pub mod consultant_poll;
 pub mod consultant_webhook;
 pub mod deep_link;
 pub mod gateway;
+pub(crate) mod lens;
 pub mod types;
 
 pub use client::{
