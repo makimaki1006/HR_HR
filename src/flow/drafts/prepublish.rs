@@ -29,11 +29,31 @@ pub const NOT_TARGET_STATUS: &str = "公開終了";
 /// 契約の始まりが分からないとき、もう公開中の求人は、この日数の間に始まった分だけを対象にする（仮。D318）
 const DAYS_WITHOUT_START: i64 = 30;
 
-/// もう公開中の求人を対象にする、始まりの日（公開の開始日。空なら登録日）の下限: 契約の始まり。分からない・まだ始まっていなければ直近 30 日（D318）。
+/// 契約の始まりの何日前からの求人を、この契約のものとみなすか（仮。D322）
+const DAYS_BEFORE_START: i64 = 14;
+
+/// もう公開中の求人を対象にする、始まりの日（公開の開始日。空なら登録日）の下限: 契約の始まりの 14 日前（D322）。
+/// 分からない・まだ始まっていなければ直近 30 日（D318）。前の契約と重なるときは [`after_previous`] で詰める
 pub fn check_from(contract_start: Option<NaiveDate>, today: NaiveDate) -> NaiveDate {
     contract_start
         .filter(|d| *d <= today)
-        .unwrap_or(today - chrono::Duration::days(DAYS_WITHOUT_START))
+        .map_or(today - chrono::Duration::days(DAYS_WITHOUT_START), |d| {
+            d - chrono::Duration::days(DAYS_BEFORE_START)
+        })
+}
+
+/// 前の契約の終わりが `from` から後なら、その翌日からにする（前の契約の求人を混ぜない。D322）。
+/// 契約の始まりから後の求人は、いつも対象。始まりの 14 日後より先まで続く契約は、並んで動く別の契約（別の拠点など）とみなして見ない（仮）
+pub fn after_previous(
+    from: NaiveDate,
+    start: NaiveDate,
+    ends: impl Iterator<Item = NaiveDate>,
+) -> NaiveDate {
+    let last = start + chrono::Duration::days(DAYS_BEFORE_START);
+    (ends.filter(|d| *d >= from && *d <= last))
+        .filter_map(|d| d.succ_opt())
+        .max()
+        .map_or(from, |d| d.min(start).max(from))
 }
 
 /// 掲載前の確認の対象か。周回（行を出すか・そろったか）と下書きが、この 1 つの決まりを使う。
@@ -53,7 +73,7 @@ pub(super) struct Checked {
     pub listings: Vec<(ListingRow, bool)>,
     pub truncated: bool,
     pub missing: usize,
-    /// 公開中の求人があるのに、契約の始まりが分からないときの注意
+    /// 公開中の求人があるのに、契約の始まりか、前の契約の終わりが分からないときの注意
     pub note: Option<String>,
 }
 
@@ -79,7 +99,24 @@ pub(super) async fn read_checked(ctx: &DraftCtx, deal_id: &str) -> Result<Checke
             format!("{w}ので、公開中の求人は直近 {DAYS_WITHOUT_START} 日に始まった分だけを見ています（仮の決め）。")
         });
     }
-    let from = check_from(start, ctx.now.date_naive());
+    let today = ctx.now.date_naive();
+    let days = (rows.iter().filter(|l| l.status == LIVE))
+        .filter_map(|l| l.listed_on)
+        .collect();
+    let deal = [(deal_id.to_string(), start, days)];
+    let (from, sure) =
+        match crate::flow::read::check_froms(ctx.hubspot()?, &deal, today, &mut Default::default())
+            .await
+        {
+            Ok(found) => found[deal_id],
+            Err(_) => (check_from(start, today), false),
+        };
+    if !sure {
+        note = Some(format!(
+            "{}前の契約の終わりを確かめられないので、前の契約で公開した求人が混ざっていることがあります。",
+            note.unwrap_or_default()
+        ));
+    }
     Ok(Checked {
         listings: rows
             .into_iter()
@@ -214,7 +251,7 @@ pub fn assemble(task: &FlowTask, rows: &[Row], truncated: bool, unread: bool) ->
     for row in rows {
         if !row.target {
             let why = if row.listing.status == LIVE {
-                "この契約の前から公開中"
+                "この契約より前に公開した求人"
             } else {
                 NOT_TARGET_STATUS
             };

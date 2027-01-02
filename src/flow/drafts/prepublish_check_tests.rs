@@ -193,7 +193,8 @@ async fn 契約の後に登録された公開中の求人も検査する() {
         (Some("2026-08-01"), vec!["listing-11", "listing-12"]),
         // 始まりが分からなければ、直近 30 日 (今日は 12/15)
         (None, vec!["listing-11"]),
-        (Some("2026-12-14"), vec!["none"]),
+        // 始まりの 14 日前から (D322)。前の契約を確かめられないことは注意に書く
+        (Some("2026-12-14"), vec!["listing-11"]),
     ] {
         let mut f = fake::FakeHubSpot::default();
         f.link("deals", LISTING, "9001", &["11", "12"]);
@@ -219,10 +220,8 @@ async fn 契約の後に登録された公開中の求人も検査する() {
             start.is_none(),
             "{warnings}"
         );
-        if want == ["none"] {
-            assert!(warnings.contains("確かめる求人がまだ登録されていません"));
-            continue;
-        }
+        let early = start == Some("2026-12-14");
+        assert_eq!(warnings.contains("前の契約の終わりを"), early, "{warnings}");
         assert_eq!(field(&out[0], "公開の状態"), "もう公開中です");
         assert!(out[0].title.ends_with("公開中）"), "{}", out[0].title);
         assert!(warnings.contains("直しが要る求人です"), "{warnings}");

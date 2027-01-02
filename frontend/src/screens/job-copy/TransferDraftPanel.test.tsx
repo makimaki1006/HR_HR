@@ -23,7 +23,7 @@ it('案を作り、要確認を出し、直して保存し、確認するまで�
   vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     calls.push({ method, url, body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
-    if (method === 'GET') return Promise.resolve(json({ media: [['aidem', 'アイデム'], ['airwork', 'AirWork']], drafts: [], posts: [], me: 'a@example.test', live: [], live_unread: false }));
+    if (method === 'GET') return Promise.resolve(json({ media: [['aidem', 'アイデム'], ['airwork', 'AirWork']], drafts: [], posts: [], me: 'a@example.test', live: [], live_unread: false, live_company_unread: false }));
     if (url.endsWith('/confirm')) return Promise.resolve(json(draft({ updated_at: 't2', confirmation: { by: 'a@example.test', at: '2026-12-22T04:00:00Z', content_hash: 'h' } })));
     if (method === 'POST') return Promise.resolve(json(draft()));
     if (conflict) { conflict = false; return Promise.resolve(json({ code: 'transfer_conflict' }, 409)); }
@@ -71,7 +71,7 @@ it('AirWork は、アカウントを入れて確認した案だけを転載作�
   vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     calls.push({ method, url, body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
-    if (method === 'GET') return Promise.resolve(json({ media: [['airwork', 'AirWork']], drafts: [airwork], posts: [], me: 'a@example.test', live: [], live_unread: false }));
+    if (method === 'GET') return Promise.resolve(json({ media: [['airwork', 'AirWork']], drafts: [airwork], posts: [], me: 'a@example.test', live: [], live_unread: false, live_company_unread: false }));
     if (method === 'PUT') return Promise.resolve(json(saved));
     return Promise.resolve(json({ ...saved, confirmation: { by: 'b@example.test', at: '2026-12-22T04:00:00Z', content_hash: 'h' } }));
   }));
@@ -99,7 +99,7 @@ it('AirWork は、アカウントを入れて確認した案だけを転載作�
 
 it('7日を過ぎた確認は、確認し直しと出して渡させない', async () => {
   const old = draft({ medium: 'airwork', account: { client_code: 'C-SAMPLE', login_id: 'login-sample', login_note: '' }, confirmation: { by: 'b@example.test', at: '2026-12-01T04:00:00Z', content_hash: 'h' }, confirmation_expired: true });
-  vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(json({ media: [['airwork', 'AirWork']], drafts: [old], posts: [], me: 'a@example.test', live: [], live_unread: false }))));
+  vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(json({ media: [['airwork', 'AirWork']], drafts: [old], posts: [], me: 'a@example.test', live: [], live_unread: false, live_company_unread: false }))));
   render(<TransferDraftPanel listingId="1001" />);
   expect(await screen.findByText(/確認から7日を過ぎました/)).toBeTruthy();
   fireEvent.click(screen.getByLabelText('職種の番号の要確認を見ました'));
@@ -111,7 +111,7 @@ const airworkDraft = (over: Partial<TransferDraft>) => draft({ medium: 'airwork'
 
 it('直すまで確認できない項目があると確認させず、見た印も付けさせない', async () => {
   const item = airworkDraft({ files: [['xlsx', 'Excelを出す']], fields: [field({ key: 'holiday', label: '休日', need: 'yes', checks: ['必ず書く項目が空です。'], stops: ['必ず書く項目が空です。'] })] });
-  vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(json({ media: [['airwork', 'AirWork']], drafts: [item], posts: [], me: 'a@example.test', live: [], live_unread: false }))));
+  vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(json({ media: [['airwork', 'AirWork']], drafts: [item], posts: [], me: 'a@example.test', live: [], live_unread: false, live_company_unread: false }))));
   render(<TransferDraftPanel listingId="1001" />);
   expect(await screen.findByText('お客様の直接の募集として載せます。')).toBeTruthy();
   expect(await screen.findByText('直すまで確認できない')).toBeTruthy();
@@ -122,7 +122,7 @@ it('直すまで確認できない項目があると確認させず、見た印�
 
 it('変えた文章は元の文と並べ、違うところに印を付ける', async () => {
   const item = draft({ fields: [field({ key: 'body', label: '仕事内容', kind: 'text', original: '夜勤なし。\n荷物の仕分け。', value: '夜勤あり。\n荷物の仕分け。', checks: ['元の文から消えた条件の言葉：夜勤なし'] })] });
-  vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(json({ media: [['aidem', 'アイデム']], drafts: [item], posts: [], me: 'a@example.test', live: [], live_unread: false }))));
+  vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(json({ media: [['aidem', 'アイデム']], drafts: [item], posts: [], me: 'a@example.test', live: [], live_unread: false, live_company_unread: false }))));
   const { container } = render(<TransferDraftPanel listingId="1001" />);
   expect(await screen.findByText('元の文')).toBeTruthy();
   expect([...container.querySelectorAll('mark')].map(mark => mark.textContent)).toEqual(['夜勤なし。', '夜勤あり。']);
@@ -132,7 +132,7 @@ it('元の求人が変わっていたら、確認を断られた理由と違い�
   const item = airworkDraft({ fields: [], source_findings: ['写していない元の項目　メリット：制服貸与'] });
   vi.stubGlobal('fetch', vi.fn().mockImplementation((_url: string, init?: RequestInit) => Promise.resolve(init?.method === 'POST'
     ? json({ code: 'transfer_source_changed', changes: [{ label: '基本給与 最小', before: '250000', after: '240000' }] }, 409)
-    : json({ media: [['airwork', 'AirWork']], drafts: [item], posts: [], me: 'a@example.test', live: [], live_unread: false }))));
+    : json({ media: [['airwork', 'AirWork']], drafts: [item], posts: [], me: 'a@example.test', live: [], live_unread: false, live_company_unread: false }))));
   render(<TransferDraftPanel listingId="1001" />);
   const confirm = await screen.findByRole<HTMLButtonElement>('button', { name: 'この内容で確認した' });
   expect(confirm.disabled).toBe(true);
@@ -149,7 +149,7 @@ it('ジモティーのコピーは、確認のあとに、サーバで確かめ�
   vi.stubGlobal('navigator', { clipboard: { writeText } });
   vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string, init?: RequestInit) => {
     if (init?.method === 'POST') return Promise.resolve(json({ ...item, confirmation: { by: 'a@example.test', at: '2026-12-22T04:00:00Z', content_hash: 'h' } }));
-    if (!url.endsWith('/files/copy')) return Promise.resolve(json({ media: [['jmty', 'ジモティー']], drafts: [item], posts: [], me: 'a@example.test', live: [], live_unread: false }));
+    if (!url.endsWith('/files/copy')) return Promise.resolve(json({ media: [['jmty', 'ジモティー']], drafts: [item], posts: [], me: 'a@example.test', live: [], live_unread: false, live_company_unread: false }));
     return Promise.resolve(changed ? json({ code: 'transfer_source_changed', changes: [] }, 409) : json({ values: { body: 'サーバの文' } }));
   }));
   render(<TransferDraftPanel listingId="1001" />);
@@ -175,7 +175,7 @@ it('根拠のはっきりした候補は一覧で1回で確認し、弱い候補
   const posts: unknown[] = [];
   vi.stubGlobal('fetch', vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
     if (init?.method === 'POST') { posts.push(JSON.parse(init.body as string)); return Promise.resolve(json({ ...item, confirmation: { by: 'b@example.test', at: '2026-12-24T04:00:00Z', content_hash: 'h' } })); }
-    return Promise.resolve(json({ media: [['airwork', 'AirWork']], drafts: [item], posts: [], me: 'a@example.test', live: [], live_unread: false }));
+    return Promise.resolve(json({ media: [['airwork', 'AirWork']], drafts: [item], posts: [], me: 'a@example.test', live: [], live_unread: false, live_company_unread: false }));
   }));
   render(<TransferDraftPanel listingId="1001" />);
   const table = within(await screen.findByRole('region', { name: 'まとめて確かめる候補' }));
@@ -210,7 +210,7 @@ it('入れた記録があれば知らせ、見たと印を付けるまでファ�
   vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string) => {
     urls.push(url);
     return Promise.resolve(url.includes('/files/') ? json({ code: 'transfer_already_posted', posts: [post({}), newer] }, 409)
-      : json({ media: [['aidem', 'アイデム']], drafts: [ready()], posts: [post({}), post({ id: 'p0', voided: { by: 'b@example.test', at: '2026-12-23T04:00:00Z' } })], me: 'a@example.test', live: [], live_unread: false }));
+      : json({ media: [['aidem', 'アイデム']], drafts: [ready()], posts: [post({}), post({ id: 'p0', voided: { by: 'b@example.test', at: '2026-12-23T04:00:00Z' } })], me: 'a@example.test', live: [], live_unread: false, live_company_unread: false }));
   }));
   render(<TransferDraftPanel listingId="1001" />);
   expect(await screen.findByText('この求人は、もうアイデムに入れた記録があります。')).toBeTruthy();
@@ -233,7 +233,7 @@ it('入れ始めと入れたことを記録し、押し直しは同じ番号で�
   let fail = true;
   const mine = post({ posted: false, private: null, media_ref: '', by: 'a@example.test' });
   vi.stubGlobal('fetch', vi.fn().mockImplementation((_: string, init?: RequestInit) => {
-    if (typeof init?.body !== 'string') return Promise.resolve(json({ media: [['aidem', 'アイデム']], drafts: [ready()], posts: [], me: 'a@example.test', live: [], live_unread: false }));
+    if (typeof init?.body !== 'string') return Promise.resolve(json({ media: [['aidem', 'アイデム']], drafts: [ready()], posts: [], me: 'a@example.test', live: [], live_unread: false, live_company_unread: false }));
     const body = JSON.parse(init.body) as Record<string, unknown>;
     bodies.push(body);
     if (body.kind === 'started') return Promise.resolve(json([mine]));
@@ -269,7 +269,7 @@ it('画面に1件ずつ入れる媒体は、確認のあとに入力用の一覧
   const writeText = vi.fn().mockResolvedValue(undefined);
   vi.stubGlobal('navigator', { clipboard: { writeText } });
   vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string) => {
-    if (!url.endsWith('/files/copy')) return Promise.resolve(json({ media: [['aidem', 'アイデム']], drafts: [item], posts: [], me: 'a@example.test', live: [], live_unread: false }));
+    if (!url.endsWith('/files/copy')) return Promise.resolve(json({ media: [['aidem', 'アイデム']], drafts: [item], posts: [], me: 'a@example.test', live: [], live_unread: false, live_company_unread: false }));
     return Promise.resolve(changed ? json({ code: 'transfer_source_changed', changes: [{ label: '基本給与 最小', before: '250000', after: '240000' }] }, 409)
       : json({ values: {}, entries: [{ group: '仕事', label: '給与の種類', text: '月給' }, { group: '仕事', label: '仕事内容', text: '荷物の仕分け。\n運搬。' }] }));
   }));
@@ -300,7 +300,7 @@ it('入力用の一覧も、記録を見た印を付けてから開き、記録�
   vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string, init?: RequestInit) => {
     urls.push(url);
     if (init?.method === 'POST') return Promise.resolve(json([old, newer]));
-    if (!url.includes('/files/copy')) return Promise.resolve(json({ media: [['aidem', 'アイデム']], drafts: [item], posts: [old], me: 'a@example.test', live: [], live_unread: false }));
+    if (!url.includes('/files/copy')) return Promise.resolve(json({ media: [['aidem', 'アイデム']], drafts: [item], posts: [old], me: 'a@example.test', live: [], live_unread: false, live_company_unread: false }));
     return Promise.resolve(more ? json({ code: 'transfer_already_posted', posts: [old, newer, post({ id: 'p3', by: 'c@example.test' })] }, 409)
       : json({ values: {}, entries: [{ group: '仕事', label: '仕事内容', text: '荷物の仕分け' }] }));
   }));
@@ -330,9 +330,9 @@ it('入力用の一覧も、記録を見た印を付けてから開き、記録�
 });
 
 it('同じ求人がもう公開中の媒体は案を作らせず、決めきれない・読めないときは先頭で知らせる', async () => {
-  const live = (same: boolean) => [{ medium: 'airwork', same, jobs: [{ listing_id: '3003', title: '合成の公開中の求人', place: '見本市' }] }];
+  const live = (same: boolean) => [{ medium: 'airwork', same, more: 0, jobs: [{ listing_id: '3003', title: '合成の公開中の求人', place: '見本市', other_deal: !same, matched: true }] }];
   const show = async (over: object) => {
-    vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(json({ media: [['airwork', 'AirWork'], ['aidem', 'アイデム']], drafts: [], posts: [], me: 'a@example.test', live: [], live_unread: false, ...over }))));
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(json({ media: [['airwork', 'AirWork'], ['aidem', 'アイデム']], drafts: [], posts: [], me: 'a@example.test', live: [], live_unread: false, live_company_unread: false, ...over }))));
     render(<TransferDraftPanel listingId="1001" />);
     await screen.findByRole('group', { name: '媒体' });
   };
@@ -344,7 +344,9 @@ it('同じ求人がもう公開中の媒体は案を作らせず、決めきれ�
   fireEvent.click(screen.getByRole('button', { name: /アイデム/ }));
   expect(screen.getByText(/ここでは見られません/)).toBeTruthy();
   cleanup();
-  await show({ live: live(false) });
+  await show({ live: live(false), live_company_unread: true });
+  expect(screen.getByText(/別の取引の求人。求人名と勤務地が同じ/)).toBeTruthy();
+  expect(screen.getByText(/ほかの取引の求人は見られませんでした/)).toBeTruthy();
   expect(screen.getByText(/同じ求人でないか確かめてください/)).toBeTruthy();
   expect(create()).not.toBeNull();
   cleanup();

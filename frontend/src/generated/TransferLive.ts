@@ -8,4 +8,12 @@ export type TransferLive = { medium: string,
 /**
  * 同じ求人がもう公開中（案を作らない）。false なら、同じ求人か決めきれない。
  */
-same: boolean, jobs: Array<TransferLiveJob>, };
+same: boolean, 
+/**
+ * 両方合うもの、同じ取引のものから先に、[`JOBS_MAX`] 件まで。
+ */
+jobs: Array<TransferLiveJob>, 
+/**
+ * 並べきれなかった数。
+ */
+more: number, };

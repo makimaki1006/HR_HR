@@ -1943,16 +1943,15 @@ impl FlowState {
                     .iter()
                     .flat_map(|r| r.iter().map(|x| x.id.as_str()))
                     .collect();
-                let starts = (now_in.iter())
+                let froms = (now_in.iter())
                     .flat_map(|r| r.iter())
-                    .filter_map(|x| Some((x.id.clone(), read::contract_start(x)?)))
+                    .map(|x| (x.id.clone(), read::checked_from(x, today)))
                     .collect();
                 let mut s = ReadStats::default();
                 match read::complete_listing_records(
                     client,
                     &records::listings_with_records(&own, &deals),
-                    &starts,
-                    today,
+                    &froms,
                     &mut s,
                 )
                 .await
@@ -3682,7 +3681,7 @@ pub(crate) async fn apply_winback(
 
 /// 求人の公開の状態を読めなかった取引に、前に読めた状態を写す (D133。前も無ければ今の形のまま出す)
 pub(crate) fn carry_listing_states(records: &mut [FlowRecord], prev: Option<&[FlowRecord]>) {
-    use super::detect::{CHECK_LISTINGS, LIVE_LISTING, PENDING_LISTING};
+    use super::detect::{CHECK_FROM, CHECK_LISTINGS, LIVE_LISTING, PENDING_LISTING};
     for r in records
         .iter_mut()
         .filter(|r| !r.props.contains_key(LIVE_LISTING))
@@ -3690,7 +3689,7 @@ pub(crate) fn carry_listing_states(records: &mut [FlowRecord], prev: Option<&[Fl
         let Some(p) = (prev.into_iter().flatten()).find(|p| p.id == r.id) else {
             continue;
         };
-        for k in [LIVE_LISTING, PENDING_LISTING, CHECK_LISTINGS] {
+        for k in [LIVE_LISTING, PENDING_LISTING, CHECK_LISTINGS, CHECK_FROM] {
             if let Some(v) = p.props.get(k) {
                 r.props.insert(k.into(), v.clone());
             }

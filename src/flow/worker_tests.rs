@@ -3582,22 +3582,63 @@ async fn 求人ごとの記録は_確かめる求人の全部にあるときだ�
         ("6", has(&["61"])),
     ]);
     let day = |s: &str| s.parse::<chrono::NaiveDate>().unwrap();
-    let starts = ["2", "6"].map(|d| (d.to_string(), day("2026-12-01")));
-    let starts = std::collections::HashMap::from(starts);
+    let froms = ["1", "2", "3", "4", "5", "6"].map(|d| (d.to_string(), day("2026-12-01")));
+    let froms = std::collections::HashMap::from(froms);
     let mut stats = Default::default();
-    let done = super::read::complete_listing_records(
-        &client,
-        &recorded,
-        &starts,
-        day("2026-12-31"),
-        &mut stats,
-    )
-    .await
-    .unwrap();
+    let done = super::read::complete_listing_records(&client, &recorded, &froms, &mut stats)
+        .await
+        .unwrap();
     let mut done: Vec<_> = done.into_iter().collect();
     done.sort();
     assert_eq!(done, ["1", "2", "3"]);
     assert_eq!(stats.other_calls, 2);
+}
+
+/// D322: 前の契約が始まりの直前に終わっていれば、その翌日から。読むのは、始まりの前に公開した求人がある取引だけ
+#[tokio::test]
+async fn 前の契約の終わりは_要る取引だけ会社をたどって見る() {
+    let app = Router::new().fallback(|req: Request<Body>| async move {
+        let link = |from: &str, to: &[i64]| json!({"from": {"id": from}, "to": to.iter().map(|t| json!({"toObjectId": t})).collect::<Vec<_>>()});
+        let path = req.uri().path().to_string();
+        let body = to_bytes(req.into_body(), 1 << 20).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!body.contains("\"2\""), "要らない取引まで読んだ: {body}");
+        let deal = |id: &str, pipeline: &str, start: &str, end: &str| {
+            json!({"id": id, "properties": {"pipeline": pipeline, "dealname": "見本",
+                "contract_start_date": start, "contract_expiration_date": end}})
+        };
+        Json(match path.as_str() {
+            "/crm/v4/associations/deals/companies/batch/read" => {
+                json!({"results": [link("1", &[701])]})
+            }
+            "/crm/v4/associations/companies/deals/batch/read" => {
+                json!({"results": [link("701", &[1, 11, 12, 13])]})
+            }
+            "/crm/v3/objects/deals/batch/read" => json!({"results": [
+                deal("1", "21596025", "2026-12-10", "2027-06-09"),
+                deal("11", "21596025", "2026-06-01", "2026-12-01"),
+                // 並んで動く別の契約と、納品管理でない取引は見ない
+                deal("12", "21596025", "2026-06-01", "2027-05-31"),
+                deal("13", "default", "2026-06-01", "2026-12-05"),
+            ]}),
+            p => panic!("想定外: {p}"),
+        })
+    });
+    let base = spawn(app).await;
+    let client = HubSpotClient::new("fake-key".into(), &base, ClientOptions::default()).unwrap();
+    let day = |s: &str| s.parse::<chrono::NaiveDate>().unwrap();
+    let start = Some(day("2026-12-10"));
+    let deals = [
+        ("1".to_string(), start, vec![day("2026-12-05")]),
+        ("2".to_string(), start, vec![day("2026-12-11")]),
+    ];
+    let mut stats = Default::default();
+    let got = super::read::check_froms(&client, &deals, day("2026-12-31"), &mut stats)
+        .await
+        .unwrap();
+    assert_eq!(got["1"], (day("2026-12-02"), true));
+    assert_eq!(got["2"], (day("2026-11-26"), true));
+    assert_eq!(stats.searches, 0);
 }
 
 /// 同じ会社の取引: 1 = 全部読めた / 2 = 返らない取引がある / 3 = 会社が無い / 9 = 関連を読めない

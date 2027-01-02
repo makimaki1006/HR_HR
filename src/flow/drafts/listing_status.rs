@@ -26,7 +26,7 @@ use super::switch::{FlowSwitchMode, Switch};
 use super::*;
 use crate::crm::pending;
 use crate::db::turso_http::ToSqlTurso;
-use crate::handlers::job_copy_live::transfer::live::{self, TransferLive};
+use crate::handlers::job_copy_live::transfer::live;
 use crate::hubspot::deep_link;
 use crate::hubspot::RecordType;
 
@@ -109,7 +109,7 @@ pub struct Inputs {
     pub runs: Option<Vec<AutoRun>>,
     pub transfer: Option<TransferRows>,
     /// 元の求人ごとの、転載先の媒体で公開中の求人（D321）。読めなかったとき None
-    pub live: Option<HashMap<String, Vec<TransferLive>>>,
+    pub live: Option<live::Found>,
     pub now: DateTime<FixedOffset>,
 }
 
@@ -902,6 +902,9 @@ fn already_live(input: &Inputs, warnings: &mut Vec<String>) -> (Vec<FlowDraftFie
         warnings.push("AirWork・リクロジで公開中の求人を読めませんでした。二重に載せないよう、この 2 つの媒体の転載案は作りません。少し待ってから作り直してください".into());
         return (vec![], kept);
     };
+    if !live.company_unread.is_empty() {
+        warnings.push("同じ会社のほかの取引の求人を見られませんでした（会社が付いていないか、読めませんでした）。そこで公開中の AirWork・リクロジの求人は、媒体の画面で確かめてください".into());
+    }
     let media: HashMap<_, _> = crate::job_gen::transfer::media().into_iter().collect();
     let posted = |listing: &str, medium: &str| {
         (input.transfer.iter().flat_map(live_posts))
@@ -909,15 +912,25 @@ fn already_live(input: &Inputs, warnings: &mut Vec<String>) -> (Vec<FlowDraftFie
     };
     let mut fields = Vec::new();
     for l in &input.listings {
-        for m in live.get(&l.id).into_iter().flatten() {
+        for m in live.media.get(&l.id).into_iter().flatten() {
             if posted(&l.id, &m.medium) {
                 continue;
             }
             let name = media.get(m.medium.as_str()).copied().unwrap_or(&m.medium);
             let jobs: Vec<String> = (m.jobs.iter())
-                .map(|j| format!("{}（{}・求人 {}）", j.title, j.place, j.listing_id))
+                .map(|j| {
+                    let other = match (j.other_deal, j.matched) {
+                        (true, true) => "・別の取引の求人。求人名と勤務地が同じ",
+                        (true, false) => "・別の取引の求人",
+                        _ => "",
+                    };
+                    format!("{}（{}・求人 {}{other}）", j.title, j.place, j.listing_id)
+                })
                 .collect();
-            let jobs = jobs.join("、");
+            let mut jobs = jobs.join("、");
+            if m.more > 0 {
+                jobs.push_str(&format!("、ほか {} 件", m.more));
+            }
             if !m.same {
                 warnings.push(format!(
                     "{name}に公開中の求人があります。「{}」と同じ求人でないか確かめてください: {jobs}",

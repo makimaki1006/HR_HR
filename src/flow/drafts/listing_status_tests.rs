@@ -92,7 +92,7 @@ fn inputs(
         listings_truncated: false,
         runs,
         transfer,
-        live: Some(HashMap::new()),
+        live: Some(live::Found::default()),
         now: now(),
     }
 }
@@ -236,19 +236,29 @@ fn 公開中の求人は初稿で止めず_転載案を作れない求人票な�
 /// D321: 同じ求人がもう公開中の媒体は「もう公開中です」と出して案を数えず、決めきれない・読めないときは先頭に書く
 #[test]
 fn もう公開中の媒体は載せるよう促さない() {
-    use crate::handlers::job_copy_live::transfer::live::TransferLiveJob;
-    let live = |same| {
+    use crate::handlers::job_copy_live::transfer::live::{TransferLive, TransferLiveJob};
+    let live = |same: bool| {
         let job = TransferLiveJob {
             listing_id: "2001".into(),
             title: "架空の求人".into(),
             place: "見本市".into(),
+            other_deal: !same,
+            matched: true,
         };
         let medium = TransferLive {
             medium: "airwork".into(),
             same,
             jobs: vec![job],
+            more: 0,
         };
-        Some(HashMap::from([("1001".to_string(), vec![medium])]))
+        Some(live::Found {
+            media: HashMap::from([("1001".to_string(), vec![medium])]),
+            company_unread: if same {
+                Default::default()
+            } else {
+                ["1001".to_string()].into()
+            },
+        })
     };
     let made = |live, posts| {
         let mut i = inputs(
@@ -268,10 +278,18 @@ fn もう公開中の媒体は載せるよう促さない() {
     assert!(note.starts_with("もう公開中です: 架空の求人"), "{note}");
     assert_eq!(current(&d, "確認"), "確認する案がありません");
     let d = made(live(false), vec![]);
+    let notes = d.warnings.join("\n");
     assert!(
-        d.warnings[0].contains("同じ求人でないか確かめてください"),
-        "{:?}",
-        d.warnings
+        notes.contains("同じ求人でないか確かめてください"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("別の取引の求人。求人名と勤務地が同じ"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("ほかの取引の求人を見られませんでした"),
+        "{notes}"
     );
     assert_eq!(current(&d, "確認"), "確認済み（2026-12-14）");
     let d = made(None, vec![]);
