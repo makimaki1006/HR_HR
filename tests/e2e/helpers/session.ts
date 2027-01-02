@@ -64,7 +64,7 @@ export async function login(page: Page, baseUrl?: string): Promise<void> {
     ]);
   }
   // ダッシュボード初期描画を待つ
-  await page.waitForSelector('.tab-btn', { timeout: 90_000 });
+  await page.waitForSelector('.sm-nav .tab-btn', { state: 'attached', timeout: 90_000 });
   await page.waitForFunction(
     () => {
       const el = document.querySelector('#content');
@@ -87,6 +87,11 @@ export async function clickNavTab(
   expectedText?: string,
 ): Promise<void> {
   const btn = page.locator(`.tab-btn:has-text("${label}")`).first();
+  // まとまりの中のボタンは、開いてから押す
+  await btn.evaluate((el) => {
+    const group = el.closest('details');
+    if (group) group.open = true;
+  });
   await expect(btn).toBeVisible({ timeout: 30_000 });
 
   const alreadyActive = await btn.evaluate((el) => el.classList.contains('active'));

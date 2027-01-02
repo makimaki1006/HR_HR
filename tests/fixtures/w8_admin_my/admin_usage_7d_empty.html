@@ -6,8 +6,12 @@
 <script src="https://cdn.tailwindcss.com"></script>
 <script src="/static/js/vendor/htmx-v2.0.3.min.js"></script>
 <style>body{background:#0f172a;color:#e2e8f0;font-family:ui-sans-serif,system-ui;}</style>
+<link rel="stylesheet" href="/static/css/site_menu.css?v=ASSET_V">
+<script src="/static/js/site_menu.js?v=ASSET_V" defer></script>
 </head>
-<body class="min-h-screen p-6">
+<body class="min-h-screen">
+<div id="site-menu-slot"></div>
+<div class="p-6">
 <nav class="mb-6 flex items-center gap-4 text-sm">
   <a href="/" class="text-slate-400 hover:text-white">← ダッシュボード</a>
   <span class="text-slate-600">|</span>
@@ -47,5 +51,6 @@
   </tr></thead><tbody><tr><td colspan="4" class="py-4 px-3 text-slate-500">この期間の記録はまだありません。</td></tr></tbody>
 </table></div>
 <p class="text-slate-600 text-xs mt-4">日時は協定世界時(UTC)です。ログは1年で自動削除されます。</p>
+</div>
 </body>
 </html>

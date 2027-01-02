@@ -6,8 +6,12 @@
 <script src="https://cdn.tailwindcss.com"></script>
 <script src="/static/js/vendor/htmx-v2.0.3.min.js"></script>
 <style>body{background:#0f172a;color:#e2e8f0;font-family:ui-sans-serif,system-ui;}</style>
+<link rel="stylesheet" href="/static/css/site_menu.css?v=ASSET_V">
+<script src="/static/js/site_menu.js?v=ASSET_V" defer></script>
 </head>
-<body class="min-h-screen p-6">
+<body class="min-h-screen">
+<div id="site-menu-slot"></div>
+<div class="p-6">
 <nav class="mb-6 flex items-center gap-4 text-sm">
   <a href="/" class="text-slate-400 hover:text-white">← ダッシュボード</a>
   <span class="text-slate-600">|</span>
@@ -56,5 +60,6 @@
     <tbody><tr class="border-b border-slate-700"><td class="py-1 px-2 text-xs">2099-01-02T09:30:00Z</td><td class="py-1 px-2">view_company_profile</td><td class="py-1 px-2 text-xs text-slate-400">company</td><td class="py-1 px-2 text-xs">1234567890123</td></tr><tr class="border-b border-slate-700"><td class="py-1 px-2 text-xs">2099-01-02T09:20:00Z</td><td class="py-1 px-2">view_tab</td><td class="py-1 px-2 text-xs text-slate-400">tab</td><td class="py-1 px-2 text-xs">/tab/survey</td></tr><tr class="border-b border-slate-700"><td class="py-1 px-2 text-xs">2099-01-02T09:10:00Z</td><td class="py-1 px-2">view_company_profile</td><td class="py-1 px-2 text-xs text-slate-400">company</td><td class="py-1 px-2 text-xs">9876543210987</td></tr><tr class="border-b border-slate-700"><td class="py-1 px-2 text-xs">2000-01-01T00:00:00Z</td><td class="py-1 px-2">login</td><td class="py-1 px-2 text-xs text-slate-400"></td><td class="py-1 px-2 text-xs"></td></tr></tbody>
   </table></div>
 </section>
+</div>
 </body>
 </html>

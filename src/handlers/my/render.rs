@@ -15,8 +15,9 @@ fn layout(title: &str, body: &str) -> String {
 <title>{title}</title>
 <script src="https://cdn.tailwindcss.com"></script>
 <style>body{{background:#0f172a;color:#e2e8f0;font-family:ui-sans-serif,system-ui;}}</style>
-</head>
-<body class="min-h-screen p-6">
+{menu_assets}</head>
+<body class="min-h-screen">
+{menu_slot}<div class="p-6">
 <nav class="mb-6 flex items-center gap-4 text-sm">
   <a href="/" class="text-slate-400 hover:text-white">← ダッシュボード</a>
   <span class="text-slate-600">|</span>
@@ -25,9 +26,12 @@ fn layout(title: &str, body: &str) -> String {
   <a href="/logout" class="text-slate-400 hover:text-white ml-auto">ログアウト</a>
 </nav>
 {body}
+</div>
 </body>
 </html>"#,
-        title = escape_html(title)
+        title = escape_html(title),
+        menu_assets = crate::handlers::spa_shell::menu_assets(),
+        menu_slot = crate::handlers::spa_shell::MENU_SLOT,
     )
 }
 

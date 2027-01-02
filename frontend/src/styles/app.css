@@ -97,6 +97,7 @@ html {
   }
   .hr-autohide:has(.hr-autohide-hot:hover) .hr-autohide-panel,
   .hr-autohide-panel:hover,
+  .hr-autohide:has(.sm-group[open]) .hr-autohide-panel,
   .hr-autohide:has(:focus-visible) .hr-autohide-panel {
     transform: translateY(0);
     pointer-events: auto;
@@ -111,56 +112,6 @@ html {
     .hr-autohide {
       display: none;
     }
-  }
-
-  /* ---- Nav (dashboard.css .tab-btn / .tab-btn-group / #explore-subnav) ---- */
-  .hr-nav {
-    display: flex;
-    gap: 0.25rem;
-    padding: 0 1.5rem;
-    overflow-x: auto;
-    background-color: var(--color-navy-800);
-    border-bottom: 1px solid var(--color-slate-700);
-    scrollbar-width: thin;
-  }
-  .hr-subnav {
-    background-color: rgb(15 23 42 / 0.8);
-  }
-  .hr-tab {
-    flex-shrink: 0;
-    display: inline-flex;
-    align-items: center;
-    padding: 0.625rem 1rem;
-    font-size: 0.875rem;
-    line-height: 1.2;
-    color: var(--color-slate-400);
-    background: transparent;
-    border: none;
-    border-bottom: 2px solid transparent;
-    cursor: pointer;
-    white-space: nowrap;
-    transition:
-      color 0.2s ease,
-      border-color 0.2s ease,
-      background-color 0.2s ease;
-  }
-  .hr-tab:hover {
-    color: var(--color-slate-200);
-    background-color: rgb(51 65 85 / 0.3);
-  }
-  .hr-tab-active {
-    color: var(--color-blue-400);
-    border-bottom-color: var(--color-blue-500);
-    font-weight: 600;
-  }
-  .hr-tab:focus-visible {
-    outline: 2px solid var(--color-blue-400);
-    outline-offset: -2px;
-    border-radius: 4px;
-  }
-  .hr-tab-sub {
-    font-size: 0.8125rem;
-    padding: 0.5rem 0.875rem;
   }
 
   /* ---- Header filters (dashboard.css .filter-*) ---- */
@@ -441,9 +392,6 @@ html {
   }
 
   @media (max-width: 700px) {
-    .hr-nav {
-      padding: 0 0.75rem;
-    }
     .hr-filter-group {
       gap: 6px 8px;
       padding: 5px 8px 6px;

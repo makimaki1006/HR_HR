@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { E2E_EMAIL } from './helpers/fixture_values';
 import { login } from './helpers/login';
 
@@ -11,44 +11,63 @@ test.describe('AppShell', () => {
     await expect(page.locator('#app-root header')).toContainText(E2E_EMAIL);
   });
 
-  test('React のナビは /api/nav の hidden=false と同じ並びで、旧シェルのナビとも一致する', async ({ page }) => {
-    await login(page);
-    // 旧シェル (/) のトップ行 (グループボタンを除く) とサブナビ「調べる」のラベル
-    const legacyTop = (
-      await page.locator('nav[aria-label="ダッシュボードタブ"] .tab-btn').allInnerTexts()
-    ).map((t) => t.trim());
-    const legacyExplore = (await page.locator('#explore-subnav .tab-btn').allTextContents()).map((t) =>
-      t.trim(),
+  // 上の段と、まとまりごとの中身を [名前, [中の画面...]] にする
+  const menu = (page: Page) =>
+    page.locator('nav.sm-nav').evaluate((nav) =>
+      Array.from(nav.children).map((el) => [
+        (el.querySelector('summary') ?? el).textContent?.replace('▾', '').trim(),
+        Array.from(el.querySelectorAll('.sm-item .sm-label')).map((i) => i.textContent),
+      ]),
     );
 
-    const res = await page.request.get('/api/nav', { headers: { Accept: 'application/json' } });
-    expect(res.status()).toBe(200);
-    const nav = (await res.json()) as {
-      items: { id: string; label: string; kind: string; href: string; group: string | null; hidden: boolean }[];
-    };
-    const visible = nav.items.filter((i) => !i.hidden);
-    const topLabels = visible.filter((i) => i.group === null).map((i) => i.label);
-    const exploreLabels = visible.filter((i) => i.group === 'explore').map((i) => i.label);
-    // fixture のサーバは GEMINI/キーワード系 env 無し・非 admin なので、隠しタブ・CRM・求人票作成は出ない
-    expect(topLabels).toEqual(['媒体分析', '競合調査', '営業KPI', 'コンサルKPI', 'コンサルKPI v2', '案件管理', '求人チェック']);
-    const jobCopy = visible.filter((item) => item.id === 'job-copy');
-    expect(jobCopy).toEqual([expect.objectContaining({ kind: 'app', href: '/app/job-copy', group: null })]);
-    const legacyJobCopy = page.locator('nav[aria-label="ダッシュボードタブ"] a[href="/app/job-copy"]');
-    await expect(legacyJobCopy).toHaveCount(1);
-    await expect(legacyJobCopy).toHaveText('案件管理');
-    expect(exploreLabels).toEqual(['地図', '地域分析', '企業検索', '職種辞典', '資格辞書', '採用市場']);
-    expect(visible.map((i) => i.label)).not.toContain('市場概況');
+  test('旧シェル・React・独立ページのメニューが同じになる', async ({ page }) => {
+    await login(page);
+    const legacy = await menu(page);
+    // fixture のサーバは GEMINI/キーワード系 env 無し・非 admin・パスワードログイン
+    expect(legacy).toEqual([
+      ['案件管理', []],
+      ['求人チェック', []],
+      ['調べる', ['媒体分析', '競合調査', '採用市場', '地域分析', '地図', '企業検索', '職種辞典', '資格辞書']],
+      ['数字', ['営業KPI', 'コンサルKPI', 'コンサルKPI（前の画面）']],
+    ]);
+    for (const path of ['/app/dummy', '/app/consulting-v2', '/sales-kpi', '/consulting']) {
+      await page.goto(path);
+      await page.locator('nav.sm-nav').waitFor();
+      expect(await menu(page), path).toEqual(legacy);
+    }
+    // 今の画面とまとまりに印が付く
+    await expect(page.locator('.sm-nav .sm-current summary')).toContainText('数字');
+    await expect(page.locator('.sm-nav [aria-current=page] .sm-label')).toHaveText('コンサルKPI（前の画面）');
+  });
 
+  test('キーボードで開いて選べ、Esc と外のクリックで閉じ、狭い画面でもはみ出さない', async ({ page }) => {
+    await login(page);
     await page.goto('/app/dummy');
-    const reactTop = page.locator('#app-root nav.hr-nav:not(.hr-subnav) a[data-nav-id]');
-    await expect(reactTop).toHaveText(topLabels);
-    await expect(reactTop.filter({ hasText: '案件管理' })).toHaveCount(1);
-    await expect(page.locator('#app-root a[data-nav-id="job-copy"]')).toHaveAttribute('href', '/app/job-copy');
-    await page.locator('#app-root button[data-group-id="explore"]').click();
-    await expect(page.locator('#hr-subnav a[data-nav-id]')).toHaveText(exploreLabels);
-    // 旧シェルも同じ定義から描いているので、ラベルの並びが一致する
-    expect(legacyTop).toEqual(topLabels);
-    expect(legacyExplore).toEqual(exploreLabels);
+    const group = page.locator('.sm-nav [data-group-id="numbers"]');
+    await group.locator('summary').focus();
+    await page.keyboard.press('Enter');
+    await expect(group).toHaveAttribute('open');
+    await page.keyboard.press('ArrowDown');
+    await expect(group.getByRole('link', { name: '営業KPI' })).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(group).not.toHaveAttribute('open');
+    await expect(group.locator('summary')).toBeFocused();
+    await group.locator('summary').click();
+    await page.locator('#app-root h1').first().click();
+    await expect(group).not.toHaveAttribute('open');
+
+    await page.setViewportSize({ width: 375, height: 700 });
+    for (const g of await page.locator('.sm-nav summary').all()) {
+      await g.click();
+      const over = await page.evaluate(() => {
+        const wide = document.documentElement.clientWidth;
+        return Array.from(document.querySelectorAll('.sm-nav .sm-top, .sm-nav [open] .sm-panel')).filter((e) => {
+          const r = e.getBoundingClientRect();
+          return r.left < 0 || r.right > wide;
+        }).length;
+      });
+      expect(over).toBe(0);
+    }
   });
 
   test('/app/dummy の React シェルが配信される (未ビルドの注記ではない)', async ({ page }) => {

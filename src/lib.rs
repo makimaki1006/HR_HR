@@ -1860,7 +1860,7 @@ async fn dashboard_page(State(state): State<Arc<AppState>>, session: Session) ->
     // CRM は利用者の認可 (/api/crm/* と同じ rbac) で決まるので、/api/nav と同じ関数でフラグを作る。
     let nav_features = handlers::nav::features_for_session(&session, &state).await;
     let nav_items = handlers::nav::nav_items(handlers::nav::NAV_DEFS, &nav_features);
-    let legacy_nav = handlers::nav::render_legacy_nav(&nav_items);
+    let menu = handlers::nav::render_menu(&nav_items, handlers::nav::MenuHost::Shell);
     // 2026-08-10: 「履歴」(自分の操作履歴だけが見える画面) はヘッダーから外し、
     // 管理者にだけ「管理」リンクを出す。他ユーザーを含む利用状況は /admin/usage で見る。
     // 管理者判定は handlers::nav::is_admin_user (/api/nav と共通)。
@@ -1870,8 +1870,7 @@ async fn dashboard_page(State(state): State<Arc<AppState>>, session: Session) ->
 
     let html = include_str!("../templates/dashboard_inline.html")
         .replace("{{ASSET_V}}", asset_version())
-        .replace("{{NAV_TOP_ITEMS}}", &legacy_nav.top)
-        .replace("{{NAV_EXPLORE_ITEMS}}", &legacy_nav.explore)
+        .replace("{{NAV_MENU}}", &menu)
         .replace("{{ADMIN_LINK}}", &admin_link)
         .replace("{{PREF_OPTIONS}}", &pref_options)
         .replace("{{MUNI_OPTIONS}}", &muni_options)

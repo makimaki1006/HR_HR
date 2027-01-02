@@ -27,7 +27,7 @@ describe('job copy shared application shell', () => {
       throw new Error('Unexpected endpoint in isolated shell test');
     }));
     const { container } = render(<JobCopyApp />);
-    const navigation = await screen.findByRole('navigation', { name: 'ダッシュボードナビ' });
+    const navigation = await screen.findByRole('navigation', { name: 'メニュー' });
     expect(within(navigation).getByRole('link', { name: '求人文面' }).getAttribute('aria-current')).toBe('page');
     expect(container.querySelectorAll('.hr-header')).toHaveLength(1);
     expect(container.querySelectorAll('.jc-topbar')).toHaveLength(0);
@@ -47,7 +47,7 @@ describe('job copy shared application shell', () => {
       return Promise.resolve(response(nav));
     }));
     const { container } = render(<JobCopyApp />);
-    await screen.findByRole('navigation', { name: 'ダッシュボードナビ' });
+    await screen.findByRole('navigation', { name: 'メニュー' });
     expect(container.querySelectorAll('.jc-job')).toHaveLength(jobs.length);
     expect(container.querySelector('.jc-demo')?.textContent).toContain('すべて架空');
     expect(container.querySelectorAll('.hr-header')).toHaveLength(1);

@@ -18,7 +18,10 @@ test('タブの503を表示し、同じタブを再取得できる', async ({ pa
   });
   await page.goto('/?tab=/tab/company');
   await page.locator('#company-search-input').waitFor();
-  await page.getByRole('tab', { name: '地域分析', exact: true }).click();
+  const explore = page.locator('.sm-nav [data-group-id="explore"]');
+  await explore.locator('summary').click();
+  await explore.getByRole('button', { name: '地域分析', exact: true }).click();
+  await expect(explore).not.toHaveAttribute('open'); // 選んだら閉じる
   const alert = page.locator('#content [role="alert"]');
   await expect(alert).toContainText('503');
   await expect(page.locator('#content .skeleton')).toHaveCount(0);
@@ -42,7 +45,8 @@ test('職種と資格の詳細の遷移・失敗・履歴で選択タブが本�
     : route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<h2>運転免許</h2>' + link(job, '関連職業') }));
   async function check(heading: string, tab: string) {
     await expect(page.getByRole('heading', { name: heading })).toBeVisible();
-    await expect(page.locator('#explore-subnav [aria-selected=true]')).toHaveText(tab);
+    await expect(page.locator('.sm-nav [aria-current=page] .sm-label')).toHaveText(tab);
+    await expect(page.locator('.sm-nav .sm-current summary')).toContainText('調べる');
   }
   await page.goto('/?tab=' + job);
   await check('運転職', '職種辞典');

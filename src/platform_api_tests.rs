@@ -187,7 +187,13 @@ async fn api_navはログイン済みなら定義どおりのjsonを返す() {
     assert_eq!(v["header_links"][1]["href"], "/logout");
     assert_eq!(
         v["groups"],
-        serde_json::json!([{"id": "explore", "label": "調べる"}])
+        serde_json::json!([
+            {"id": "sales", "label": "営業"},
+            {"id": "consulting-work", "label": "コンサル"},
+            {"id": "jobs", "label": "求人"},
+            {"id": "explore", "label": "調べる"},
+            {"id": "numbers", "label": "数字"}
+        ])
     );
 
     // items は handlers::nav の定義そのもの (環境変数の出し分けは NavFeatures::from_env)
@@ -219,7 +225,6 @@ async fn api_navはログイン済みなら定義どおりのjsonを返す() {
         hidden, 16,
         "隠し対象 16 件 (8 タブ + 求人検索 + dead route 4 + proposal-mock + 架電 + 架電の練習)"
     );
-    // 表示順: 既存の営業・コンサルKPIの順序を保持し、求人文面を末尾に追加。
     let visible: Vec<&str> = v["items"]
         .as_array()
         .unwrap()
@@ -227,16 +232,10 @@ async fn api_navはログイン済みなら定義どおりのjsonを返す() {
         .filter(|i| i["hidden"] == false)
         .map(|i| i["id"].as_str().unwrap())
         .collect();
-    assert_eq!(visible.first(), Some(&"survey"));
+    assert_eq!(visible.first(), Some(&"job-copy"));
     assert_eq!(
-        &visible[visible.len() - 5..],
-        &[
-            "sales-kpi",
-            "consulting",
-            "consulting-v2",
-            "job-copy",
-            "listing-check"
-        ]
+        &visible[visible.len() - 3..],
+        &["sales-kpi", "consulting-v2", "consulting"]
     );
 }
 
@@ -297,10 +296,7 @@ async fn 旧シェルのナビとapi_navは同じ定義から描く() {
     let res = send(&app, "GET", "/", Some(&cookie), &[], None).await;
     assert_eq!(res.status(), StatusCode::OK);
     let html = body_string(res).await;
-    assert!(
-        !html.contains("{{NAV_TOP_ITEMS}}") && !html.contains("{{NAV_EXPLORE_ITEMS}}"),
-        "差し込み口が残っている"
-    );
+    assert!(!html.contains("{{NAV_MENU}}"), "差し込み口が残っている");
     for i in v["items"].as_array().unwrap() {
         let id = i["id"].as_str().unwrap();
         let href = i["href"].as_str().unwrap();
@@ -332,13 +328,9 @@ async fn 旧シェルのナビとapi_navは同じ定義から描く() {
         assert_eq!(in_json, in_html, "{id}: JSON={in_json} HTML={in_html}");
     }
     // 旧 JS が頼る骨組み
-    assert!(html.contains(r#"id="explore-group-btn""#));
-    assert!(html.contains(r#"id="explore-subnav""#));
-    assert!(html.contains(
-        r#"class="tab-btn active" role="tab" aria-selected="true" hx-get="/tab/survey""#
-    ));
+    assert!(html.contains(r#"class="sm-item tab-btn active" hx-get="/tab/survey""#));
     assert!(html.contains("function setActiveTab(el)"));
-    assert!(html.contains("function toggleExploreGroup()"));
+    assert!(html.contains("function syncNavGroups()"));
     // 管理リンクは admin だけ (dashboard_page と /api/nav が同じ is_admin を使う)
     assert!(!html.contains(r#"href="/admin/usage""#));
     let admin_cookie = login(&app, ADMIN).await;

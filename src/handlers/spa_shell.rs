@@ -205,7 +205,7 @@ fn render_screen(manifest: Option<&AppManifest>, screen: &str) -> Response {
     }
     match manifest.and_then(|m| m.entry_for(screen).map(|e| (m, e))) {
         Some((m, entry)) => {
-            let mut html = shell_html(entry, &m.css_for(entry));
+            let mut html = shell_html(screen, entry, &m.css_for(entry));
             if screen == "crm" && crate::crm::email::EmailConfig::from_env().is_some() {
                 html = html.replace(
                     "id=\"app-root\"",
@@ -222,12 +222,34 @@ fn render_screen(manifest: Option<&AppManifest>, screen: &str) -> Response {
 /// エントリが無ければ「フロントエンド未ビルド」の注記。
 pub fn entry_page(manifest: Option<&AppManifest>, entry: &str) -> Response {
     match manifest.and_then(|m| m.entry_for(entry).map(|e| (m, e))) {
-        Some((m, e)) => Html(shell_html(e, &m.css_for(e))).into_response(),
+        Some((m, e)) => Html(shell_html("portal", e, &m.css_for(e))).into_response(),
         None => Html(not_built_html(entry)).into_response(),
     }
 }
 
-fn shell_html(entry: &ManifestEntry, css: &[String]) -> String {
+/// 上のメニューを自分で描く画面 (`AppShell` を使う画面)。ほかの画面には差し込み口を置く。
+const OWN_MENU: &[&str] = &["dummy", "flow", "job-copy", "recruitment-diag"];
+/// 社内のメニューを出さない画面 (顧客の画面と、顧客の見え方を試す画面)。
+const NO_MENU: &[&str] = &["portal", "portal-test"];
+
+/// 上のメニューの見た目と開閉の補助 (`site_menu.js`)。独立ページと同じものを読む。
+pub fn menu_assets() -> String {
+    let v = crate::asset_version();
+    format!(
+        "<link rel=\"stylesheet\" href=\"/static/css/site_menu.css?v={v}\">\n\
+<script src=\"/static/js/site_menu.js?v={v}\" defer></script>\n"
+    )
+}
+
+/// メニューの差し込み口。中身は `site_menu.js` が `GET /api/nav/menu` から入れる。
+pub const MENU_SLOT: &str = "<div id=\"site-menu-slot\"></div>\n";
+
+fn shell_html(screen: &str, entry: &ManifestEntry, css: &[String]) -> String {
+    let (menu, slot) = match screen {
+        s if NO_MENU.contains(&s) => (String::new(), ""),
+        s if OWN_MENU.contains(&s) => (menu_assets(), ""),
+        _ => (menu_assets(), MENU_SLOT),
+    };
     let css_links: String = css
         .iter()
         .map(|c| {
@@ -240,9 +262,9 @@ fn shell_html(entry: &ManifestEntry, css: &[String]) -> String {
     format!(
         "<!DOCTYPE html>\n<html lang=\"ja\">\n<head>\n<meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-<title>HR_HR</title>\n{css_links}\
+<title>HR_HR</title>\n{css_links}{menu}\
 <script type=\"module\" src=\"{ASSET_BASE}{}\"></script>\n\
-</head>\n<body>\n<div id=\"app-root\"></div>\n</body>\n</html>\n",
+</head>\n<body>\n{slot}<div id=\"app-root\"></div>\n</body>\n</html>\n",
         escape_html(&entry.file)
     )
 }
@@ -329,7 +351,9 @@ mod tests {
             "{body}"
         );
         assert_eq!(body.matches("/static/app/assets/").count(), 1, "{body}");
-        assert_eq!(body.matches("<script").count(), 1, "{body}");
+        // 画面の JS のほかは、メニューの補助だけ
+        assert_eq!(body.matches("<script").count(), 2, "{body}");
+        assert!(body.contains("/static/js/site_menu.js?v="), "{body}");
         assert!(!body.contains(NOT_BUILT_HEADING));
     }
 
@@ -377,7 +401,8 @@ mod tests {
             "{body}"
         );
         assert_eq!(
-            body.matches("<link rel=\"stylesheet\"").count(),
+            body.matches("<link rel=\"stylesheet\" href=\"/static/app/")
+                .count(),
             2,
             "{body}"
         );
@@ -481,6 +506,28 @@ mod tests {
         assert!(!is_valid_screen_name(&"a".repeat(65)));
     }
 
+    /// メニューは、自分で描く画面には差し込まず、顧客の画面には一切出さない。
+    #[test]
+    fn メニューの差し込み口は画面ごとに決まる() {
+        let entry = ManifestEntry {
+            file: "assets/x.js".into(),
+            css: vec![],
+            imports: vec![],
+            is_entry: true,
+        };
+        for screen in KNOWN_SCREENS.iter().copied().chain(["portal"]) {
+            let html = shell_html(screen, &entry, &[]);
+            let customer = screen == "portal" || screen == "portal-test";
+            let own = ["dummy", "flow", "job-copy", "recruitment-diag"].contains(&screen);
+            assert_eq!(html.contains("site_menu.css"), !customer, "{screen}");
+            assert_eq!(
+                html.contains("site-menu-slot"),
+                !customer && !own,
+                "{screen}"
+            );
+        }
+    }
+
     #[test]
     fn manifestのファイル名はエスケープされる() {
         let entry = ManifestEntry {
@@ -489,8 +536,8 @@ mod tests {
             imports: vec![],
             is_entry: true,
         };
-        let html = shell_html(&entry, &entry.css);
-        assert_eq!(html.matches("<script").count(), 1, "{html}");
+        let html = shell_html("dummy", &entry, &entry.css);
+        assert!(!html.contains("<script>alert"), "{html}");
         assert!(html.contains("&quot;&gt;&lt;script&gt;"), "{html}");
     }
 }

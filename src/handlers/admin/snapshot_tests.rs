@@ -54,7 +54,9 @@ fn check_file(file: &str, kind: &str, content: &str) {
 }
 
 pub(crate) fn check_snapshot(name: &str, html: &str) {
-    check_file(&format!("{name}.html"), "html", html);
+    // メニューの CSS / JS に付く版は起動ごとに変わる
+    let html = html.replace(&format!("?v={}", crate::asset_version()), "?v=ASSET_V");
+    check_file(&format!("{name}.html"), "html", &html);
 }
 
 pub(crate) fn check_json<T: serde::Serialize>(name: &str, value: &T) {

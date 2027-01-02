@@ -16,15 +16,16 @@ test.describe('smoke', () => {
     const header = page.getByText(`ログイン: ${E2E_EMAIL}`);
     await expect(header).toBeVisible();
     // templates/dashboard_inline.html のトップ段 (キーワード需要/求人票作成は env 依存なので対象外)
-    const nav = page.locator('nav[aria-label="ダッシュボードタブ"]');
-    await expect(nav.locator('.tab-btn, .tab-btn-group')).toHaveText(['媒体分析', '競合調査', '調べる ▾', '営業KPI', 'コンサルKPI', 'コンサルKPI v2', '案件管理', '求人チェック']);
+    // パスワードログインでは CRM なども出ない。中の画面が 1 つだけの「コンサル」「求人」は、画面の名前が直接出る
+    const nav = page.locator('nav[aria-label="メニュー"]');
+    await expect(nav.locator('.sm-top')).toHaveText(['案件管理', '求人チェック', '調べる▾', '数字▾']);
     await expect(nav.locator('a[href="/app/job-copy"]')).toHaveCount(1);
     await expect(nav.locator('a[href="/app/job-copy"]')).toHaveText('案件管理');
-    // 「調べる」配下 (初期は非表示だが DOM にある)
-    const sub = page.locator('#explore-subnav .tab-btn');
-    await expect(sub).toHaveText(['地図', '地域分析', '企業検索', '職種辞典', '資格辞書', '採用市場']);
+    // 「調べる」配下 (閉じているが DOM にある)
+    const sub = nav.locator('[data-group-id="explore"] .sm-item .sm-label');
+    await expect(sub).toHaveText(['媒体分析', '競合調査', '採用市場', '地域分析', '地図', '企業検索', '職種辞典', '資格辞書']);
     // 旧「市場概況」タブは UI に無い
-    await expect(page.getByRole('tab', { name: '市場概況' })).toHaveCount(0);
+    await expect(nav.getByText('市場概況')).toHaveCount(0);
   });
 
   test('未ログインで /api/nav (Accept: application/json) は 401 auth_required', async ({ request }) => {
@@ -45,7 +46,7 @@ test.describe('smoke', () => {
 
   test('求人文面の導線はReact画面へ移動しパスワードログインでは実データを拒否する', async ({ page }) => {
     await login(page);
-    await page.locator('nav[aria-label="ダッシュボードタブ"] a[href="/app/job-copy"]').click();
+    await page.locator('nav[aria-label="メニュー"] a[href="/app/job-copy"]').click();
     await expect(page).toHaveURL(/\/app\/job-copy$/);
     await expect(page.locator('#app-root header').first()).toContainText(E2E_EMAIL);
     await expect(page.locator('#app-root a[data-nav-id="job-copy"]')).toHaveAttribute('href', '/app/job-copy');

@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { ConsultingTesterContext, NavAdminContext } from "./consultingTester";
 import { FiltersContext } from "./filters";
 import { HeaderFilters } from "./HeaderFilters";
@@ -35,7 +35,6 @@ function ShellTop({
 export function AppShell({ screen, filters = false, children }: AppShellProps) {
   const nav = useNav();
   const filterState = useFilterState(filters);
-  const [openGroup, setOpenGroup] = useState<string | null>(null);
 
   return (
     <FiltersContext.Provider value={filterState}>
@@ -70,14 +69,7 @@ export function AppShell({ screen, filters = false, children }: AppShellProps) {
             </div>
           </header>
           {nav ? (
-            <NavBar
-              nav={nav}
-              screen={screen}
-              openGroup={openGroup}
-              onToggleGroup={(id) => {
-                setOpenGroup((cur) => (cur === id ? null : id));
-              }}
-            />
+            <NavBar nav={nav} screen={screen} />
           ) : null}
         </ShellTop>
         <main id="content" className="p-6">

@@ -5,8 +5,12 @@
 <title>プロフィール</title>
 <script src="https://cdn.tailwindcss.com"></script>
 <style>body{background:#0f172a;color:#e2e8f0;font-family:ui-sans-serif,system-ui;}</style>
+<link rel="stylesheet" href="/static/css/site_menu.css?v=ASSET_V">
+<script src="/static/js/site_menu.js?v=ASSET_V" defer></script>
 </head>
-<body class="min-h-screen p-6">
+<body class="min-h-screen">
+<div id="site-menu-slot"></div>
+<div class="p-6">
 <nav class="mb-6 flex items-center gap-4 text-sm">
   <a href="/" class="text-slate-400 hover:text-white">← ダッシュボード</a>
   <span class="text-slate-600">|</span>
@@ -45,6 +49,7 @@
       <button type="submit" class="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded">保存</button>
     </form>
   </section>
+</div>
 </div>
 </body>
 </html>

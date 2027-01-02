@@ -246,8 +246,11 @@ th.grp{text-align:center; color:var(--accent); background:var(--accent-soft)}
 .hsstatus.loading{border-color:var(--accent); background:var(--accent-soft)}
 .hsstatus.stale{border-color:var(--warn); background:var(--warn-soft)}
 </style>
+<link rel="stylesheet" href="/static/css/site_menu.css?v={{ crate::asset_version() }}">
+<script src="/static/js/site_menu.js?v={{ crate::asset_version() }}" defer></script>
 </head>
 <body>
+<div id="site-menu-slot"></div>
 <div class="wrap">
 <div class="loadstate" id="loadstate">データを読み込んでいます…</div>
 

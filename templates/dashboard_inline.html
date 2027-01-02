@@ -9,6 +9,8 @@
     <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js" integrity="sha384-Mx5lkUEQPM1pOJCwFtUICyX45KNojXbkWdYhkKUKsbv391mavbfoAmONbzkgYPzR" crossorigin="anonymous" defer></script>
     <script src="/static/js/survey_explore.js?v={{ASSET_V}}" defer></script>
     <link rel="stylesheet" href="/static/css/dashboard.css?v={{ASSET_V}}">
+    <link rel="stylesheet" href="/static/css/site_menu.css?v={{ASSET_V}}">
+    <script src="/static/js/site_menu.js?v={{ASSET_V}}" defer></script>
     <script>
     // Leaflet 遅延ローダー（地図タブ初回表示時にのみロード）
     window.ensureLeaflet = (function() {
@@ -140,71 +142,11 @@
         </div>
     </header>
 
-    <!-- 2026-09-11: このナビ 2 段に付いていた scrollbar-thin は precompiled に定義が無く、
-         何もしていなかったので外した。細くしているのは下の style 属性の方で、
-         幅 420px でサブタブ列を溢れさせて実測したところ:
-           ・この 2 段（style="scrollbar-width:thin" あり） … 11px
-           ・inline を持たない要素 … 6px（static/css/dashboard.css の
-             ::-webkit-scrollbar { width:6px; height:6px } が効く）
-           ・CSS が何も無いとき … 15px
-         Chrome は標準プロパティ scrollbar-width が指定されていると
-         ::-webkit-scrollbar の指定を無視するので、この 2 段では 6px ではなく
-         11px になる。いずれにせよ既定の 15px より細く、外したクラスは無関係。
-         .scrollbar-thin を CSS 側に新設しても同じ値になるだけなので足していない。 -->
-    <nav class="bg-navy-800 border-b border-slate-700 px-6 flex gap-1 overflow-x-auto" role="tablist" aria-label="ダッシュボードタブ" style="-webkit-overflow-scrolling:touch;scrollbar-width:thin">
-        <!--
-        2026-05-15: 未使用 8 タブ (市場概況/地域カルテ/詳細分析/総合診断/トレンド/
-            都道府県比較/条件診断/採用診断) を UI から非表示。
-            handler/route コードは温存 (将来 V2 ダッシュボード再設計で再利用可能)。
-            URL 直接アクセス (/tab/market 等) は引き続き動作する。
-        -->
-        <!-- 2026-07-28: タブ再編 (ユーザー指定順)。求人検索 (/tab/competitive) は UI 非表示
-             (handler/URL 直アクセスは温存、上記 2026-05-15 の非表示タブと同じ扱い)。
-             職種カルテ→職種辞典、資格カルテ→資格辞書に改名 (URL・handler は不変)。 -->
-        <!-- 2026-08-10: タブを 4 つに集約（認知負荷削減）。
-             地図 / 地域分析 / 企業検索 / 職種辞典 / 資格辞書 は「調べる」1 タブの
-             中のサブタブに移動した。URL・handler は不変で、サブタブは従来どおり
-             #content を直接 swap する（reloadActiveTab / ?tab= 復元 / tabcache が
-             .tab-btn.active の hx-get に依存しているため、この構造を崩さない）。 -->
-        <!-- 2026-09-30: ナビの項目は src/handlers/nav.rs の NAV_DEFS から Rust が組み立てて
-             ここに差し込む（React シェルの /api/nav も同じ定義を返す）。出るもの:
-               媒体分析 / キーワード需要（Google Ads 資格情報がある環境のみ）/
-               求人票作成（Gemini キーがある環境のみ）/ 調べる ▾（#explore-subnav の開閉）/
-               区切り / 営業KPI / コンサルKPI
-             営業KPI・コンサルKPI は #content に差し込むのではなく独立したページへ移動する
-             <a>（中身がフル HTML で、HTMX で swap すると <html> が二重になる）。
-             営業が毎朝見るものなので「調べる」の中には入れず、表に出している。
-             上の 2026-05-15 / 2026-07-28 の非表示タブ、架電クオリティ (/call-quality、
-             「まだ見えなくてよい」ユーザー判断 2026-09-07)、proposal-mock は NAV_DEFS で
-             hidden にしてあり、hidden を外せばここと /api/nav の両方に戻る。
-             要素の形（class / role / hx-get / onclick / title の並び）は差し替え前と同じ
-             （src/handlers/nav.rs のテストが置き換え前の HTML と要素列で照合する）。 -->
-{{NAV_TOP_ITEMS}}
-    </nav>
-
-    <!-- 「調べる」グループのサブタブ列（既定は非表示）
-         2026-09-11: 背景は bg-navy-800/70 と書かれていたが precompiled に /70 は
-         無く（あるのは /60 と /80）、指定が無効で背景が透明のままだった。
-         /70 に一番近い /80 に寄せてある。
-
-         🔴 ここで色を変えても 2 段のナビは見分けられない。測ってあるので
-            もう一度調べ直さないこと。スクショの実ピクセルで:
-              直す前（/70 が無効・透明）… 上のナビ rgb(15,23,42) / この段 rgb(13,21,37)
-              直した後（/80）          … 上のナビ rgb(15,23,42) / この段 rgb(15,22,41)
-            下地が navy-900 (#0d1525) で navy-800 (#0f172a) とほぼ同じ色なので、
-            /60 でも /70 でも /80 でも合成結果は 2/255 以内に収まる。
-            （皮肉なことに、壊れていたとき（透明＝下地の色がそのまま出る）の方が
-            上のナビとの差は大きかった。それでも 2/255 で、どちらも見分けられない。）
-            2 段を見分けられるようにしたいなら不透明度ではなく別の色か区切り線が要る。
-            それは「実在しないクラスをなくす」という今回の趣旨とは別の話なので
-            手を付けていない（2026-09-11 の判断）。 -->
-    <div id="explore-subnav" class="hidden bg-navy-800/80 border-b border-slate-700 px-6 flex gap-1 overflow-x-auto"
-         role="tablist" aria-label="調べる（サブタブ）" style="-webkit-overflow-scrolling:touch;scrollbar-width:thin">
-        <!-- 2026-09-30: 中身（地図 / 地域分析 / 企業検索 / 職種辞典 / 資格辞書 / 採用市場）は
-             src/handlers/nav.rs の NAV_DEFS で group: "explore" の項目。上のナビと同じく Rust が差し込む。 -->
-{{NAV_EXPLORE_ITEMS}}
-    </div>
-
+    <!-- 上のメニュー。中身は src/handlers/nav.rs の NAV_DEFS から render_menu() が組み立てる
+         （React の画面・独立ページも同じ定義、同じ static/css/site_menu.css）。
+         /tab/* の項目は .tab-btn[hx-get] のまま。reloadActiveTab / ?tab= 復元 / tabcache が
+         .tab-btn.active の hx-get に頼っているので、この形を崩さない。 -->
+{{NAV_MENU}}
     <!-- ブレッドクラム: 現在の選択状態を表示 -->
     <div id="breadcrumb-bar" class="bg-navy-800/60 border-b border-slate-700/50 px-6 py-2 flex items-center gap-2 text-sm">
         <span class="text-slate-500">現在の表示:</span>
@@ -499,11 +441,8 @@
                     // 媒体分析に戻る）。
                     var isMatch = !!hxGet && (hxGet === basePath || pathOnly === hxGet || pathOnly.startsWith(hxGet + '/'));
                     b.classList.toggle('active', isMatch);
-                    if (isMatch) b.setAttribute('aria-selected', 'true');
-                    else b.setAttribute('aria-selected', 'false');
                 });
-                // 復元でサブタブが選ばれた場合は「調べる」列を開く
-                if (typeof syncExploreGroup === 'function') syncExploreGroup();
+                if (typeof syncNavGroups === 'function') syncNavGroups();
             }
             window._applyActiveTab = applyActiveTab;
 
@@ -583,7 +522,7 @@
                     applyActiveTab(targetUrl);
                 }
             }
-            if (typeof syncExploreGroup === 'function') syncExploreGroup();
+            if (typeof syncNavGroups === 'function') syncNavGroups();
             htmx.ajax('GET', targetUrl, {target: '#content', swap: 'innerHTML'});
 
             // ==== 戻る / 進む で履歴の最初に着いたときの復帰 (2026-09-10) ====
@@ -715,10 +654,10 @@
                 if (raw.indexOf('/tab/') !== 0 || raw.indexOf('?') !== -1) return;
                 var elt = e.detail.elt;
                 if (!elt || !elt.classList || !elt.classList.contains('tab-btn')) return;
-                // 上部ナビ (と「調べる」のサブタブ列) のボタンだけが対象。
+                // 上のメニューのボタンだけが対象。
                 // タブの中にある絞り込み（採用市場の県・並べ替え）は hx-include で
                 // view/sort を送ってくるので、ここで URL にも足すと二重に付く。
-                if (!elt.closest || !elt.closest('nav, #explore-subnav')) return;
+                if (!elt.closest || !elt.closest('.sm-nav')) return;
                 var remembered = rememberedFor(raw);
                 if (remembered && remembered !== raw) e.detail.path = remembered;
             }, true);
@@ -1441,53 +1380,24 @@
         function setActiveTab(el) {
             document.querySelectorAll('.tab-btn').forEach(function(btn) {
                 btn.classList.remove('active');
-                btn.setAttribute('aria-selected', 'false');
             });
             el.classList.add('active');
-            el.setAttribute('aria-selected', 'true');
             var url = el.getAttribute('hx-get');
             window._lastTab = url;
             if (typeof window.showTabSkeleton === 'function') window.showTabSkeleton(url);
-            syncExploreGroup();
+            syncNavGroups();
         }
 
-        // ==== 「調べる」グループタブ (2026-08-10) ====
-        // サブタブが選択されている間はグループボタンを active 表示にし、
-        // サブタブ列を開いたままにする。グループボタン自体は .tab-btn を
-        // 持たないので reloadActiveTab() の hx-get 参照を邪魔しない。
-        function syncExploreGroup() {
-            var subnav = document.getElementById('explore-subnav');
-            var groupBtn = document.getElementById('explore-group-btn');
-            if (!subnav || !groupBtn) return;
-            var inGroup = !!subnav.querySelector('.tab-btn.active');
-            groupBtn.classList.toggle('active', inGroup);
-            if (inGroup) {
-                subnav.classList.remove('hidden');
-                groupBtn.setAttribute('aria-expanded', 'true');
-            }
+        // 今のタブの印 (aria-current) と、それが入っているまとまりの印を .active に合わせる
+        function syncNavGroups() {
+            document.querySelectorAll('.sm-nav .tab-btn').forEach(function(b) {
+                if (b.classList.contains('active')) b.setAttribute('aria-current', 'page');
+                else b.removeAttribute('aria-current');
+            });
+            document.querySelectorAll('.sm-nav .sm-group').forEach(function(g) {
+                g.classList.toggle('sm-current', !!g.querySelector('.tab-btn.active'));
+            });
         }
-        function toggleExploreGroup() {
-            var subnav = document.getElementById('explore-subnav');
-            var groupBtn = document.getElementById('explore-group-btn');
-            if (!subnav || !groupBtn) return;
-            // すでにグループ内のタブを表示中なら、開閉トグルのみ
-            if (subnav.querySelector('.tab-btn.active')) {
-                var willHide = !subnav.classList.contains('hidden');
-                subnav.classList.toggle('hidden', willHide);
-                groupBtn.setAttribute('aria-expanded', willHide ? 'false' : 'true');
-                return;
-            }
-            subnav.classList.remove('hidden');
-            groupBtn.setAttribute('aria-expanded', 'true');
-            // 前回開いていたサブタブ、なければ先頭（地図）を開く
-            var last = window._lastExploreTab;
-            var btn = last ? subnav.querySelector('.tab-btn[hx-get="' + last + '"]') : null;
-            (btn || subnav.querySelector('.tab-btn')).click();
-        }
-        document.addEventListener('click', function(e) {
-            var b = e.target && e.target.closest ? e.target.closest('#explore-subnav .tab-btn') : null;
-            if (b) window._lastExploreTab = b.getAttribute('hx-get');
-        }, true);
         // クロスナビ: 他タブへのリンクからタブ遷移
         function navigateToTab(tabUrl) {
             var btn = document.querySelector('.tab-btn[hx-get="' + tabUrl + '"]');

@@ -1094,8 +1094,11 @@ body.dd-page .lede.dd-open + *{ margin-top:0; }
 }
 .first-gate{white-space:nowrap;font-size:13px}.first-achieved{color:#647381}.first-unknown{color:#9ca3af}.first-overdue{color:#b42318;font-weight:700}[data-first-deal]{cursor:pointer}
 </style>
+<link rel="stylesheet" href="/static/css/site_menu.css?v={{ crate::asset_version() }}">
+<script src="/static/js/site_menu.js?v={{ crate::asset_version() }}" defer></script>
 </head>
 <body>
+<div id="site-menu-slot"></div>
 <div class="wrap">
 <!-- 本文へ飛ぶ（M-6）。Tab の 1 つ目。押すと #cs-main へフォーカスを移す（ハッシュは画面の場所に使っているので、
      followUrl は #cs-main を画面でないハッシュとして無視する）。2026-09-28 診断: 本題まで Tab 10〜15 回でスキップリンクが無かった -->

@@ -2,7 +2,7 @@
 .jc-app { font-family: "Segoe UI", "Noto Sans JP", Meiryo, sans-serif; color: #25394c; background: #f3f6f8; font-synthesis: none; --jc-ink: #25394c; --jc-muted: #52697a; --jc-border: #d4dfe7; --jc-paper: #fff; --jc-accent: #007c91; --jc-soft: #eaf5f7; --jc-added: #e5f4eb; --jc-removed: #fff0ee; font-size: 13px; line-height: 1.65; }
 .jc-page-heading { display: flex; align-items: center; gap: 12px; padding: 12px 25px; background: #fff; border-bottom: 1px solid var(--jc-border); }
 .jc-page-heading h1 { font-size: 19px; font-weight: 700; }
-@media print { .jc-shell .hr-header, .jc-shell .hr-nav, .jc-shell .hr-subnav, .jc-page-heading, .jc-shell .jc-snapshot-summary, .jc-shell .jc-live-panel { display: none !important; } .jc-shell > div { background: white !important; } }
+@media print { .jc-shell .hr-header, .jc-page-heading, .jc-shell .jc-snapshot-summary, .jc-shell .jc-live-panel { display: none !important; } .jc-shell > div { background: white !important; } }
 .jc-app * { box-sizing: border-box; min-width: 0; }
 .jc-app h1, .jc-app h2, .jc-app h3, .jc-app p { margin: 0; }
 .jc-app h1, .jc-app h2, .jc-app h3 { font-weight: 600; }

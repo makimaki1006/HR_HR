@@ -166,46 +166,31 @@ describe('AppShell header / nav', () => {
         <p>child</p>
       </AppShell>,
     );
-    const nav = await screen.findByRole('navigation', { name: 'ダッシュボードナビ' });
+    const nav = await screen.findByRole('navigation', { name: 'メニュー' });
     const entries = Array.from(nav.children).map((el) => [
       el.tagName,
-      el.textContent,
+      (el.querySelector('summary') ?? el).textContent,
       el.getAttribute('href'),
     ]);
     expect(entries).toEqual([
       ['A', '媒体分析', '/?tab=/tab/survey'],
       ['A', '採用診断', '/app/recruitment-diag'],
-      ['BUTTON', '調べる ▾', null],
+      ['DETAILS', '調べる▾', null],
       ['A', 'コンサルKPI', '/consulting'],
     ]);
-    expect(screen.queryByText('地図')).toBeNull();
     expect(within(nav).getByRole('link', { name: 'コンサルKPI' }).getAttribute('title')).toBe(
       'コンサル用',
     );
-  });
-
-  it('opens the sub nav with the group items on click and closes on the second click', async () => {
-    mockFetch();
-    render(
-      <AppShell screen="nothing">
-        <p>child</p>
-      </AppShell>,
-    );
-    const btn = await screen.findByRole('button', { name: /調べる/ });
-    expect(btn.getAttribute('aria-expanded')).toBe('false');
-    fireEvent.click(btn);
-    const sub = screen.getByRole('navigation', { name: '調べる' });
+    // まとまりは閉じた <details> で、中に自分の画面だけを持つ
+    const group = nav.querySelector('details');
+    expect(group?.open).toBe(false);
+    expect(group?.className).toBe('sm-group');
     expect(
-      within(sub)
-        .getAllByRole('link')
-        .map((a) => [a.textContent, a.getAttribute('href')]),
+      Array.from(group?.querySelectorAll('a') ?? []).map((a) => [a.textContent, a.getAttribute('href')]),
     ).toEqual([
       ['地図', '/?tab=/tab/jobmap'],
       ['企業検索', '/?tab=/tab/company'],
     ]);
-    expect(btn.getAttribute('aria-expanded')).toBe('true');
-    fireEvent.click(btn);
-    expect(screen.queryByRole('navigation', { name: '調べる' })).toBeNull();
   });
 
   it('marks only the kind=app item whose href is /app/<screen> as current', async () => {
@@ -236,12 +221,12 @@ describe('AppShell header / nav', () => {
     expect(link.getAttribute('aria-current')).toBeNull();
   });
 
-  it('opens the group holding the active app item by default', async () => {
+  it('marks the group holding the current screen, and describes its items', async () => {
     mockFetch({
       nav: {
         ...NAV,
         items: [
-          item('x', '画面X', 'app', '/app/x', 'g'),
+          item('x', '画面X', 'app', '/app/x', 'g', 'Xの説明'),
           item('y', '画面Y', 'app', '/app/y', 'g'),
         ],
         groups: [{ id: 'g', label: 'グループ' }],
@@ -252,12 +237,16 @@ describe('AppShell header / nav', () => {
         <p>child</p>
       </AppShell>,
     );
-    const sub = await screen.findByRole('navigation', { name: 'グループ' });
-    expect(within(sub).getByRole('link', { name: '画面Y' }).getAttribute('aria-current')).toBe(
-      'page',
-    );
-    expect(within(sub).getByRole('link', { name: '画面X' }).getAttribute('aria-current')).toBeNull();
+    const nav = await screen.findByRole('navigation', { name: 'メニュー' });
+    const group = nav.querySelector('details');
+    expect(group?.className).toBe('sm-group sm-current');
+    const [x, y] = Array.from(nav.querySelectorAll('a'));
+    expect(y?.getAttribute('aria-current')).toBe('page');
+    expect(x?.getAttribute('aria-current')).toBeNull();
+    expect(x?.getAttribute('aria-label')).toBe('画面X');
+    expect(nav.querySelector(`#${x?.getAttribute('aria-describedby') ?? ''}`)?.textContent).toBe('Xの説明');
   });
+
 
   it('does not render hidden items (top level or inside a group) but keeps visible ones', async () => {
     const hiddenTop: NavItem = {
@@ -282,9 +271,8 @@ describe('AppShell header / nav', () => {
     expect(document.querySelector('[data-nav-id="insight"]')).toBeNull();
     expect(document.querySelector('[data-nav-id="trend"]')).toBeNull();
     expect(document.querySelector('[data-nav-id="survey"]')).not.toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: /調べる/ }));
-    const sub = await screen.findByRole('navigation', { name: '調べる' });
-    expect(within(sub).getAllByRole('link').map((a) => a.textContent)).toEqual([
+    const sub = Array.from(document.querySelectorAll('details[data-group-id="explore"] a'));
+    expect(sub.map((a) => a.textContent)).toEqual([
       '地図',
       '企業検索',
     ]);

@@ -106,7 +106,7 @@ test('candidate shared navigation, exact captured full body, company filter and 
   await open(page);
   await expect(page.locator('.hr-header')).toHaveCount(1);
   await expect(page.locator('.jc-topbar')).toHaveCount(0);
-  const nav = page.getByRole('navigation', { name: 'ダッシュボードナビ' });
+  const nav = page.getByRole('navigation', { name: 'メニュー' });
   await expect(nav.getByRole('link', { name: '求人文面', exact: true })).toHaveAttribute('aria-current', 'page');
   expect(await page.locator('.jc-body').first().textContent() === jobs[0].body).toBe(true);
   expect(await page.locator('.jc-app').evaluate(node => getComputedStyle(node).color)).toBe('rgb(37, 57, 76)');

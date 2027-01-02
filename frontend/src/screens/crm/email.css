@@ -22,7 +22,7 @@
 .crm-email-failed, .crm-email-discarded { background: #fee2e2; color: #7f1d1d; }
 
 /* Independent editor: never increases the pinned overview's height or changes dock layout. */
-.crm-email-compose { position: fixed; z-index: 60; top: 88px; bottom: 16px; left: 16px; width: min(560px, calc(100vw - 32px)); display: flex; flex-direction: column; min-height: 0; border: 1px solid #afbdd0; border-radius: 8px; box-shadow: 0 8px 32px #1f2a3538; font-family: sans-serif; color: #243b53; }
+.crm-email-compose { position: fixed; z-index: 60; top: calc(88px + var(--site-menu-h, 0px)); bottom: 16px; left: 16px; width: min(560px, calc(100vw - 32px)); display: flex; flex-direction: column; min-height: 0; border: 1px solid #afbdd0; border-radius: 8px; box-shadow: 0 8px 32px #1f2a3538; font-family: sans-serif; color: #243b53; }
 .crm-email-compose-head { flex: none; border-bottom: 1px solid #d8e1eb; padding-bottom: 8px; }
 .crm-email-compose h2 { margin: 0 0 6px; font-size: 16px; }
 .crm-email-context { display: flex; gap: 8px 16px; align-items: center; flex-wrap: wrap; font-size: 13px; }

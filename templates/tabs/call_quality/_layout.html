@@ -100,6 +100,9 @@
 {% endblock %}
 
 {% block body %}
+<link rel="stylesheet" href="/static/css/site_menu.css?v={{ crate::asset_version() }}">
+<script src="/static/js/site_menu.js?v={{ crate::asset_version() }}" defer></script>
+<div id="site-menu-slot"></div>
 <div class="cq-shell" id="cq-shell">
 
   <!-- ==================== ヘッダー ==================== -->

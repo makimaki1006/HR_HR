@@ -63,29 +63,6 @@
     border-radius: 4px;
 }
 
-/* 2026-08-10: 「調べる」グループタブ。
-   .tab-btn を付けないのは、reloadActiveTab() 等が
-   document.querySelector('.tab-btn.active') の hx-get を読むため。
-   hx-get を持たないこのボタンが先にマッチすると再読込が壊れる。 */
-.tab-btn-group {
-    padding: 0.625rem 1rem;
-    font-size: 0.875rem;
-    color: #94a3b8;
-    background: transparent;
-    border: none;
-    border-bottom: 2px solid transparent;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: color 0.2s ease, border-color 0.2s ease, background-color 0.2s ease;
-    flex-shrink: 0;
-}
-.tab-btn-group:hover { color: #e2e8f0; background-color: rgba(51, 65, 85, 0.3); }
-.tab-btn-group.active { color: #60a5fa; border-bottom-color: #3b82f6; font-weight: 600; }
-.tab-btn-group:focus-visible { outline: 2px solid #60a5fa; outline-offset: -2px; border-radius: 4px; }
-
-/* 「調べる」内のサブタブ列 */
-#explore-subnav .tab-btn { font-size: 0.8125rem; padding: 0.5rem 0.875rem; }
-
 /* 分析タブ内サブタブナビゲーション */
 /* グループナビ（詳細分析タブ: 構造分析/トレンド/総合診断） */
 .analysis-group {
@@ -1322,25 +1299,6 @@ select.filter-control {
      半透明の .hover:bg-slate-600/40 とは別物（あちらは合成すると地より暗くなる）。 */
 .hover\:text-slate-200:hover { color: #e2e8f0; }
 .hover\:bg-slate-600:hover { background-color: #475569; }
-
-/* 別ページへ移動するタブ。中身がフルHTMLなので HTMX では差し込めず <a> にしている。
-   button と並べても違和感が無いよう、見た目だけ tab-btn に揃える。 */
-.tab-btn.tab-link {
-    display: inline-flex;
-    align-items: center;
-    text-decoration: none;
-    line-height: 1.2;
-}
-
-/* 「ここから先は別ページ」の区切り。装飾なので読み上げからは外す。 */
-.tab-sep {
-    width: 1px;
-    align-self: center;
-    height: 1.25rem;
-    margin: 0 0.5rem;
-    background: #334155;
-    flex-shrink: 0;
-}
 
 /* 採用市場タブの左の並び（面の選択 + その面の節）。
    指針: templates/tabs/cs_dashboard.html:174-214（コンサルKPI）に合わせる。

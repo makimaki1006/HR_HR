@@ -15,8 +15,8 @@
   --cq-accent: #0d7680;
   --cq-accent-weak: #e3f2f3;
   --cq-radius: 6px;
-  height: 100vh;
-  height: 100dvh;
+  height: calc(100vh - var(--site-menu-h, 0px));
+  height: calc(100dvh - var(--site-menu-h, 0px));
   display: flex;
   flex-direction: column;
   overflow: hidden;

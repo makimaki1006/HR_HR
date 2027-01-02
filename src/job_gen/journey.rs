@@ -7626,19 +7626,21 @@ https://maps.google.com/r/1,2026-08-03,残業が多く休みも取りづらい�
         // タブボタンは setActiveTab を呼ばないとハイライトが切り替わらない
         // (2026-08-04 本番検証で発見した実バグの回帰)
         // 2026-09-30: ナビは handlers::nav の定義から生成するので、生成 HTML で見る
-        let nav = crate::handlers::nav::render_legacy_nav(&crate::handlers::nav::nav_items(
-            crate::handlers::nav::NAV_DEFS,
-            &crate::handlers::nav::NavFeatures {
-                keyword_tools: true,
-                jobgen_tools: true,
-                crm: false,
-                ask: false,
-                flow: false,
-                list_intake: false,
-            },
-        ));
+        let nav = crate::handlers::nav::render_menu(
+            &crate::handlers::nav::nav_items(
+                crate::handlers::nav::NAV_DEFS,
+                &crate::handlers::nav::NavFeatures {
+                    keyword_tools: true,
+                    jobgen_tools: true,
+                    crm: false,
+                    ask: false,
+                    flow: false,
+                    list_intake: false,
+                },
+            ),
+            crate::handlers::nav::MenuHost::Shell,
+        );
         let tab_buttons: Vec<&str> = nav
-            .top
             .split("</button>")
             .filter(|b| b.contains("/tab/keyword_tools") || b.contains("/tab/jobgen_tools"))
             .collect();
