@@ -7,6 +7,7 @@ import type { FlowPractice } from '../../generated/FlowPractice';
 import type { FlowPracticeDeal } from '../../generated/FlowPracticeDeal';
 import type { FlowPracticeLog } from '../../generated/FlowPracticeLog';
 import { jstText } from './CalendarPanel';
+import { PracticeTasks } from './FlowPracticeTasks';
 import { describeApiError, useApiGet } from './useApiGet';
 
 const PATH = '/api/flow/practice';
@@ -199,6 +200,7 @@ function View({ initial, fixture }: { initial: FlowPractice; fixture: boolean })
       {error !== '' && <p className="w8-alert w8-alert-red" role="alert">{error}</p>}
       <StopCard data={data} busy={busy} send={send} />
       <Deals data={data} busy={busy} send={send} />
+      {data.on && data.deals.length > 0 && <PracticeTasks fixture={fixture} />}
       <Log data={data} busy={busy} send={send} />
     </>
   );

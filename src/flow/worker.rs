@@ -561,6 +561,8 @@ pub(crate) type MtgDates = HashMap<String, chrono::NaiveDate>;
 /// 見張り役の状態 (プロセスに 1 つ)
 pub struct FlowState {
     pub enabled: bool,
+    /// 練習の取引だけを見る見張り役 ([`FlowState::for_practice`])
+    practice: bool,
     inner: Mutex<Inner>,
     snapshot: std::sync::RwLock<Snapshot>,
     /// 「済み」の印 (key → 済みにした時刻)
@@ -587,6 +589,7 @@ impl FlowState {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
+            practice: false,
             inner: Mutex::new(Inner::default()),
             marks_loaded: std::sync::atomic::AtomicBool::new(false),
             snapshot: std::sync::RwLock::new(Snapshot::default()),
@@ -600,6 +603,27 @@ impl FlowState {
             mtg_dates: std::sync::Mutex::new(None),
             domains: std::sync::RwLock::new(Vec::new()),
         }
+    }
+
+    /// 練習の取引だけを見る見張り役。本物とは状態を分ける (一覧・読んだ記録・件数が混ざらない)。
+    /// 暦の決まりと、HR_HR の中の計算・シートから受け取る決まりは出さない
+    pub(crate) fn for_practice() -> Self {
+        Self {
+            practice: true,
+            ..Self::new(true)
+        }
+    }
+
+    /// 読んだ記録を捨て、次の周回で全部読み直す (パイプラインの定義・項目の名前・担当者は残す)
+    pub(crate) async fn start_over(&self) {
+        let mut inner = self.inner.lock().await;
+        *inner = Inner {
+            pipelines: inner.pipelines.take(),
+            properties: inner.properties.take(),
+            owners: inner.owners.take(),
+            dirty: true,
+            ..Default::default()
+        };
     }
 
     /// 次の周回で使う記録を渡す (HubSpot の Search で読まない決まりの分)
@@ -1327,7 +1351,13 @@ impl FlowState {
                     .to_string(),
             );
         }
-        let cfg = Self::effective(&settings);
+        let mut cfg = Self::effective(&settings);
+        if self.practice {
+            // 動かし始める日より前の分を畳まず、取引の無い行 (暦) は出さない
+            cfg.go_live_date = None;
+            cfg.rules.retain(|r| r.kind != RuleKind::Calendar);
+        }
+        let cfg = cfg;
         let (hd, hy) = cfg.holiday_set();
         let cal = BusinessCalendar::new(hd, hy);
         let today = now.with_timezone(&jst()).date_naive();
@@ -1831,6 +1861,11 @@ impl FlowState {
             .lock()
             .map(|mut m| std::mem::take(&mut *m))
             .unwrap_or_default();
+        if self.practice {
+            // 本物の記録から作る計算は受け取らない。「まだ確かめていない」ではなく、無いものとする
+            let sources = rules.iter().filter_map(|r| r.rule.source);
+            fed = sources.map(|s| (s, Ok((vec![], vec![])))).collect();
+        }
         for rule in &rules {
             let Some(source) = rule.rule.source else {
                 continue;
@@ -1919,7 +1954,10 @@ impl FlowState {
         {
             match audit {
                 Some(a) => match records::all(a).await {
-                    Ok(v) => inner.own_records = Some(v),
+                    Ok(mut v) => {
+                        v.retain(|r| client.sees_deal(&r.deal_id));
+                        inner.own_records = Some(v)
+                    }
                     Err(_) => {
                         failed |= need_records;
                         old_records = need_records;

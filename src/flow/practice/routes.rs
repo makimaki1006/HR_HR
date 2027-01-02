@@ -4,14 +4,16 @@
 //! - `POST /api/flow/practice/deals`・`POST /api/flow/practice/deals/remove`: 練習の取引を足す・外す
 //! - `POST /api/flow/practice/make`: 納品管理・計上・次の契約の取引を、HubSpot に 1 件作る
 //! - `PUT /api/flow/practice/stop`: 止める・再開する
+//! - `GET /api/flow/practice/tasks?fresh=1`: 練習の取引だけの「やること」([`super::cycle`])
+//! - `POST /api/flow/practice/tasks/done`: その行を「済み」にする・戻す (HR_HR の印だけ。HubSpot には書かない)
 //! - `POST /api/flow/practice/settle`: 「分からない」の結果を、相手の画面で確かめて入れる
 //! - `POST /api/flow/practice/resend`: 「できなかった」文を、今の材料でもう一度送る
 //!
-//! どの口も、変えた後の全体を返す。
+//! 書く口は、変えた後の全体 (「やること」の口は一覧) を返す。
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{routing, Extension, Json, Router};
@@ -23,6 +25,7 @@ use ts_rs::TS;
 
 use super::config::PracticeEnv;
 use super::create::{can_make, plan, NewKind};
+use super::cycle::PracticeFlow;
 use super::gate::{action_id, stage_label, Act, Gate, Stopped, KIND_NEW_DEAL};
 use super::letters::Us;
 use super::MARK;
@@ -30,8 +33,11 @@ use super::{auto, store};
 use crate::audit::AuditDb;
 use crate::crm::rbac::{self, CrmAccess};
 use crate::flow::actions::{self, FlowActionState};
+use crate::flow::detect::jst;
 use crate::flow::records::Who;
 use crate::flow::roles::csrf_ok;
+use crate::flow::worker::{save_mark, undo_mark, Undo};
+use crate::flow::{FlowTask, FlowTasksResponse};
 use crate::AppState;
 
 type EnvOf = fn() -> PracticeEnv;
@@ -39,13 +45,18 @@ type EnvOf = fn() -> PracticeEnv;
 struct Ctx {
     access: CrmAccess,
     env: EnvOf,
+    tasks: Arc<PracticeFlow>,
 }
 
 pub fn router(access: CrmAccess) -> Router<Arc<AppState>> {
-    router_with(access, PracticeEnv::from_env)
+    router_with(access, PracticeEnv::from_env, PracticeFlow::global())
 }
 
-pub(crate) fn router_with(access: CrmAccess, env: EnvOf) -> Router<Arc<AppState>> {
+pub(crate) fn router_with(
+    access: CrmAccess,
+    env: EnvOf,
+    tasks: Arc<PracticeFlow>,
+) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/flow/practice", routing::get(get))
         .route("/api/flow/practice/deals", routing::post(add))
@@ -54,7 +65,9 @@ pub(crate) fn router_with(access: CrmAccess, env: EnvOf) -> Router<Arc<AppState>
         .route("/api/flow/practice/stop", routing::put(stop))
         .route("/api/flow/practice/settle", routing::post(settle))
         .route("/api/flow/practice/resend", routing::post(resend))
-        .layer(Extension(Arc::new(Ctx { access, env })))
+        .route("/api/flow/practice/tasks", routing::get(get_tasks))
+        .route("/api/flow/practice/tasks/done", routing::post(mark_task))
+        .layer(Extension(Arc::new(Ctx { access, env, tasks })))
 }
 
 /// 練習の画面の全部
@@ -123,8 +136,17 @@ pub struct FlowPracticeLog {
     pub can_resend: bool,
 }
 
+/// 練習の取引だけの「やること」
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct FlowPracticeTasks {
+    pub list: FlowTasksResponse,
+    /// 「済み」にした行 (戻せる)
+    pub done: Vec<FlowTask>,
+}
+
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     FlowPractice::export_all(cfg).expect("FlowPractice");
+    FlowPracticeTasks::export_all(cfg).expect("FlowPracticeTasks");
 }
 
 fn err(status: StatusCode, code: &str, message: &str) -> Response {
@@ -544,4 +566,116 @@ async fn resend(
             &format!("送っていません。{why}"),
         ),
     }
+}
+
+/// 今の枠に合わせた一覧
+async fn task_list(
+    state: &Arc<AppState>,
+    ctx: &Ctx,
+    audit: &AuditDb,
+    force: bool,
+) -> Result<FlowPracticeTasks, Response> {
+    if !(ctx.env)().on {
+        return Ok(FlowPracticeTasks::default());
+    }
+    let client = (state.crm_hubspot()).ok_or_else(|| {
+        err(
+            UNAVAILABLE,
+            "hubspot_unavailable",
+            "いまは HubSpot を読めません",
+        )
+    })?;
+    let s = store::load(audit).await.map_err(|_| {
+        err(
+            UNAVAILABLE,
+            "practice_unreadable",
+            "練習の一覧を読めないため、やることを作れません",
+        )
+    })?;
+    let domains = &state.config.allowed_domains;
+    (ctx.tasks.refresh(&client, audit, &s.deals, domains, force)).await;
+    let flow = ctx.tasks.flow();
+    Ok(FlowPracticeTasks {
+        list: flow.response(Utc::now().with_timezone(&jst()), |_| true),
+        done: (flow.snapshot().tasks.into_iter())
+            .filter(|t| flow.is_hidden(t))
+            .collect(),
+    })
+}
+
+fn tasks_reply(r: Result<FlowPracticeTasks, Response>) -> Response {
+    match r {
+        Ok(v) => ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response(),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct TasksQuery {
+    #[serde(default)]
+    fresh: String,
+}
+
+async fn get_tasks(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Query(q): Query<TasksQuery>,
+) -> Response {
+    match boss(&session, &state, &ctx).await {
+        Ok((_, audit)) => tasks_reply(task_list(&state, &ctx, &audit, q.fresh == "1").await),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct MarkBody {
+    key: String,
+    done: bool,
+}
+
+async fn mark_task(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    request: axum::extract::Request,
+) -> Response {
+    let (email, audit, b) = match write::<MarkBody>(&session, &state, &ctx, request).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    // 練習の一覧に今ある行だけ (ほかの行の印を、この口から変えない)
+    let flow = ctx.tasks.flow().clone();
+    let snap = flow.snapshot();
+    let task = (snap.tasks.iter()).find(|t| t.key == b.key && flow.is_hidden(t) != b.done);
+    if !(ctx.env)().on || !task.is_some_and(|t| t.can_mark_done) {
+        return err(
+            StatusCode::CONFLICT,
+            "not_found",
+            "その行は今の一覧にありません。読み直してください。何も変わっていません",
+        );
+    }
+    let (db, key, done) = (audit.clone(), b.key.clone(), b.done);
+    let again = flow.is_done(&key);
+    let saved = tokio::task::spawn_blocking(move || {
+        if done {
+            save_mark(&db, &key, &email, again).is_ok()
+        } else {
+            matches!(undo_mark(&db, &key, &email, true), Ok(Undo::Undone))
+        }
+    })
+    .await;
+    if !matches!(saved, Ok(true)) {
+        return err(
+            UNAVAILABLE,
+            "save_failed",
+            "残せたか確かめられません。読み直して確かめてください",
+        );
+    }
+    if done {
+        flow.mark_done_local(&b.key);
+    } else {
+        flow.unmark_done_local(&b.key);
+    }
+    tasks_reply(task_list(&state, &ctx, &audit, true).await)
 }
