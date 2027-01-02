@@ -187,3 +187,58 @@ async fn applicant_scope_off_csrf_and_operation_target_boundary() {
     assert_eq!(patch(&e, body("app-target-0001")).await.0, StatusCode::OK);
     assert_eq!(e.patch(json!({"operation_id":"app-target-0001","base":{"bpo_50":"旧メモ"},"set":{"bpo_50":"次"}})).await.0,StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+/// 応募 → 求人票 → 練習の取引
+async fn practice_applicant(linked: bool, name: &str) -> Env {
+    let mut f = fake_applicant();
+    let a = f.objects.get_mut(&("0-421".into(), DEAL.into())).unwrap();
+    a.insert("ouboshashimei".into(), name.into());
+    let practice = BTreeMap::from([("dealname".into(), "【練習】架空案件".into())]);
+    f.objects.insert(("deals".into(), "9700".into()), practice);
+    if linked {
+        f.links = HashMap::from([
+            (("0-421".into(), DEAL.into()), vec!["55".into()]),
+            (("0-420".into(), "55".into()), vec!["9700".into()]),
+        ]);
+    }
+    let e = env_with(f, practice_cfg(OPERATOR), true).await;
+    use crate::flow::practice::store;
+    assert!(store::add(&e.audit, "9700", OPERATOR).await.unwrap());
+    e
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 練習の取引に付いた応募の保存は_枠に回り_hubspot_には書かない() {
+    let e = practice_applicant(true, "架空 花子").await;
+    let (s, v) = patch(&e, body("app-practice-0001")).await;
+    assert_eq!(
+        (s, &v["values"]["hs_pipeline_stage"]),
+        (StatusCode::OK, &json!("1431574804")),
+        "{v}"
+    );
+    assert_eq!((e.calls("PATCH"), e.ledger_count()), (0, 0));
+    let url = format!("/api/crm/applicants/{DEAL}");
+    let (_, v) = call(&e.app, Method::GET, &url, Some(&e.op), None, false).await;
+    assert_eq!(v["values"]["hs_pipeline_stage"], "1431574804");
+    assert!(v["values"]["renrakukakuninmokuteki"]
+        .as_str()
+        .unwrap()
+        .contains("10/19"));
+    // 取引のステージは動かない
+    let s = crate::flow::practice::store::load(&e.audit).await.unwrap();
+    assert!(s.deals[0].values.is_empty() && s.deals[0].stage_label.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 名前に練習が付いた応募は_結び付いていなければ断り_ほかの応募は今までどおり() {
+    let e = practice_applicant(false, "【練習】架空 花子").await;
+    let (s, v) = patch(&e, body("app-practice-0011")).await;
+    assert_eq!(
+        (s, &v["error_kind"]),
+        (StatusCode::FORBIDDEN, &json!("practice_unlisted"))
+    );
+    assert_eq!((e.calls("PATCH"), e.ledger_count()), (0, 0));
+    let e = practice_applicant(false, "架空 花子").await;
+    let (s, _) = patch(&e, body("app-practice-0012")).await;
+    assert_eq!((s, e.calls("PATCH")), (StatusCode::OK, 1));
+}

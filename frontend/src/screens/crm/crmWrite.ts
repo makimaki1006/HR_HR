@@ -44,6 +44,8 @@ const FORBIDDEN_MESSAGES: Partial<Record<string, string>> = {
   not_owner: 'この取引はあなたの担当ではないため保存できません。何も保存されていません。',
   owner_not_found: 'あなたのアカウントが HubSpot の担当者と結び付いていないため保存できません。何も保存されていません。',
   practice_refused: '練習の取引なので止めました。理由は練習の画面で確かめてください。何も保存されていません。',
+  practice_unlisted: '名前に【練習】が付いています。練習の一覧に足してから保存してください。何も保存されていません。',
+  practice_unreadable: '練習の一覧を確かめられないため、止めました。少し待ってから保存し直してください。何も保存されていません。',
 };
 
 /** HTTP の結果 → PatchOutcome (テストできるよう分けてある) */

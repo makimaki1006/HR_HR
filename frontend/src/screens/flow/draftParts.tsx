@@ -390,7 +390,8 @@ export function DraftCard({
       />
       {draft.hidden_sources > 0 && (
         <p className="flow-off">
-          根拠 {formatCount(draft.hidden_sources)} 件は、{OWNER_ONLY}
+          根拠 {formatCount(draft.hidden_sources)} 件は、
+          {response.viewer_is_owner ? "取引の担当と管理者だけが見られます。" : OWNER_ONLY}
         </p>
       )}
       {draft.sources.length > 0 && (
