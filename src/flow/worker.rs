@@ -2608,8 +2608,8 @@ impl FlowState {
                 Arc::make_mut(&mut records).extend(old.iter().cloned());
             }
             // 練習の取引は本物の一覧に出さない (読んだ後に練習の一覧へ足した分・計算から受け取った分も)
-            if records.iter().any(|r| client.hides_deal(&r.id)) {
-                Arc::make_mut(&mut records).retain(|r| !client.hides_deal(&r.id));
+            if records.iter().any(|r| client.hides_deal(&r.id, &r.title)) {
+                Arc::make_mut(&mut records).retain(|r| !client.hides_deal(&r.id, &r.title));
             }
             // キャンセルの相談が入っている取引には出さない (D286)
             if rule.rule.hold_on_cancel && records.iter().any(|r| cancel.hold.contains(&r.id)) {
@@ -2931,7 +2931,7 @@ impl FlowState {
             }
         }
         if let Ok(p) = self.promises.lock() {
-            let hidden = |x: &ExternalPromise| client.hides_deal(&x.deal_id);
+            let hidden = |x: &ExternalPromise| client.hides_deal(&x.deal_id, &x.deal_name);
             let shown: Vec<ExternalPromise>;
             let list = if p.list.iter().any(hidden) {
                 shown = p.list.iter().filter(|x| !hidden(x)).cloned().collect();
