@@ -110,6 +110,7 @@ export function buildFixtureResponse(): ListIntakeResponse {
     },
     csv: "",
     no_phone_csv: "会社名,所在地,電話番号\n番号なし工業,福岡県福岡市,\n",
+    review_csv: "会社名,判断\n似た工業,\n",
     problems: [
       "電話番号が無い会社が 1 件あります（番号なし。配る案には入れていません。一覧を保存して番号を入れ、もう一度読み込めます）",
       "配る案のうち 1 件は担当が設定されていません（設定で担当を足せます）",
@@ -157,6 +158,7 @@ export function buildUncheckedResponse(): ListIntakeResponse {
     plan: { total: 0, fs_count: 0, bpo_count: 0, per_assignee: [], unassigned: 0, same_company: 0 },
     csv: "",
     no_phone_csv: "",
+    review_csv: "",
     problems: [
       "HubSpot の会社・取引と照らしていません。全ての行が「判断が要る」になります。",
     ],

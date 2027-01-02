@@ -352,6 +352,23 @@ export function ListIntakeScreen({ pollMs = POLL_MS }: { pollMs?: number }) {
             </>
           )}
 
+          {response.review_csv !== "" && (
+            <>
+              <h2>判断が要る会社（番号のあるもの）</h2>
+              <button
+                type="button"
+                onClick={() => {
+                  save(response.review_csv, "list-review", "判断が要る会社の一覧");
+                }}
+              >
+                判断が要る会社の一覧を保存する
+              </button>
+              <p className="li-note">
+                似ている HubSpot の記録を見て、別の会社なら「判断」の列に「新しい」と書きます。そのファイルを上で選んで照らし直すと、取り込み用の CSV に入ります。書かない会社は入りません。
+              </p>
+            </>
+          )}
+
           <h2>取り込み用の CSV</h2>
           <button
             type="button"
@@ -373,6 +390,23 @@ export function ListIntakeScreen({ pollMs = POLL_MS }: { pollMs?: number }) {
               本物の HubSpot と照らし終わるまで、取り込み用の CSV は作りません（確かめ用の記録は
               HubSpot の一部かもしれず、そのまま取り込むと重複ができるためです）。
             </p>
+          )}
+          {hasImportRows(response) && (
+            <details className="li-check">
+              <summary>HubSpot への取り込み方と、その後</summary>
+              <ol>
+                <li>HubSpot の「インポート」で、会社と取引を 1 つのファイルで取り込むを選びます。</li>
+                <li>
+                  「会社_」の列は会社、「取引_」の列は取引の、同じ名前の項目に合わせます。「参考_」の列は取り込みません。
+                </li>
+                <li>
+                  取引は、FS の分が「リクロジ受注管理_アポ前」、BPO の分が「bpo_リクロジ」の「未済」に、担当が付いて入ります。
+                </li>
+                <li>
+                  預かり役の人を担当にした分は「取り込んだリストを配る」に、ほかの担当の分は、5 営業日たっても架電が無いと「配ったリストに架電する」に出ます（件数は朝 1 回数えます）。担当には、取り込んだらすぐ架電一覧に並びます。
+                </li>
+              </ol>
+            </details>
           )}
           {downloadNote !== "" && <p className="li-note">{downloadNote}</p>}
 
