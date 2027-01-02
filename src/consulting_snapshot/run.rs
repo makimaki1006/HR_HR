@@ -168,6 +168,8 @@ pub async fn fetch_deals(
             out.len()
         )));
     }
+    // 総数と照らした後に外す (先に外すと「取り切れない」と読む)
+    out.retain(|(id, _)| !crate::flow::practice::exclude::is_out(id));
     Ok(out)
 }
 

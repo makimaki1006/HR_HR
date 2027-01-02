@@ -242,3 +242,37 @@ async fn 名前に練習が付いた応募は_結び付いていなければ断�
     let (s, _) = patch(&e, body("app-practice-0012")).await;
     assert_eq!((s, e.calls("PATCH")), (StatusCode::OK, 1));
 }
+
+/// 応募の結び付きを読めない間は送らず、すぐには試し直さない。読めるようになれば、ふつうの応募は送る
+#[tokio::test(flavor = "multi_thread")]
+async fn 結び付きを読めない再送は_いつもの間隔をあけて待つ() {
+    use super::super::pending;
+    let e = practice_applicant(false, "架空 花子").await;
+    e.hs.lock().unwrap().patch_fail = vec![503];
+    let (s, _) = patch(&e, body("app-practice-0021")).await;
+    assert_eq!((s, e.calls("PATCH")), (StatusCode::ACCEPTED, 1));
+    let row = || async {
+        pending::blocking(&e.audit, |t| pending::get_op(t, "app-practice-0021"))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    };
+    e.hs.lock().unwrap().links_fail = true;
+    let before = row().await;
+    assert!(write::process_op(&e.audit, &e.client, &e.write, &before).await);
+    let r = row().await;
+    assert_eq!(
+        (r.status.as_str(), r.attempts),
+        ("pending", before.attempts + 1)
+    );
+    let soon = pending::iso(chrono::Utc::now() + chrono::Duration::seconds(50));
+    assert!(r.next_retry_at > soon, "{}", r.next_retry_at);
+    assert_eq!(e.calls("PATCH"), 1, "読めない間は送らない");
+    e.hs.lock().unwrap().links_fail = false;
+    assert!(write::process_op(&e.audit, &e.client, &e.write, &r).await);
+    assert_eq!(
+        (row().await.status.as_str(), e.calls("PATCH")),
+        ("saved", 2)
+    );
+}

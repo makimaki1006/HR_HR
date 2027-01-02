@@ -434,7 +434,11 @@ async fn fetch_deals(hs: &mut Hs<'_>) -> Result<Vec<DealRaw>, C1Error> {
         return Err(C1Error::Stopped("HubSpot が取引を 0 件と返しました".into()));
     }
     match total {
-        Some(t) if t == out.len() as u64 => Ok(out),
+        Some(t) if t == out.len() as u64 => {
+            // 総数と照らした後に外す (先に外すと「取り切れない」と読む)
+            out.retain(|d| !crate::flow::practice::exclude::is_out(&d.id));
+            Ok(out)
+        }
         Some(t) => Err(C1Error::Stopped(format!(
             "取引を取り切れませんでした (検索の総数 {t}・取れた数 {})",
             out.len()
