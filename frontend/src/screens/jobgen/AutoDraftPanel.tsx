@@ -127,7 +127,9 @@ export function AutoDraftPanel({
   const [jobs, setJobs] = useState<NormalizedJob[]>([]);
   const [pick, setPick] = useState(0);
   /** 引き継ぎから初稿に渡す欄 (人が消す・直す)。null なら使わない */
-  const [handover, setHandover] = useState<{ label: string; value: string; source: string }[] | null>(null);
+  const [handover, setHandover] = useState<
+    { label: string; value: string; source: string }[] | null
+  >(null);
   /** 引き継ぎの欄の注意 (性別・年齢を外したなど) */
   const [handoverNotes, setHandoverNotes] = useState<string[]>([]);
 
@@ -191,9 +193,18 @@ export function AutoDraftPanel({
       const draft = r.data.groups
         .find((g) => g.drafter === "handover")
         ?.drafts.find((d) => d.id === "job_fields");
+      // 値のある欄と、元の文はあったが取り出せずに空にした欄 (人が入れる) を並べる
       const fields = (draft?.fields ?? [])
-        .filter((f) => f.current?.trim())
-        .map((f) => ({ label: f.label, value: f.current ?? "", source: f.source }));
+        .filter(
+          (f) =>
+            Boolean(f.current?.trim()) ||
+            f.source.includes("から取り出せませんでした"),
+        )
+        .map((f) => ({
+          label: f.label,
+          value: f.current ?? "",
+          source: f.source,
+        }));
       setHandoverNotes(draft?.warnings ?? []);
       if (!fields.length) {
         setHandover(null);
@@ -354,7 +365,11 @@ export function AutoDraftPanel({
       />
       <label>顧客の求人票</label>
       {fromTask ? (
-        <div className="jg-handover" role="group" aria-label="引き継ぎから渡す欄">
+        <div
+          className="jg-handover"
+          role="group"
+          aria-label="引き継ぎから渡す欄"
+        >
           <p>
             <button
               type="button"
@@ -370,13 +385,13 @@ export function AutoDraftPanel({
               職種・人数・入社の時期など、求人に使う欄だけを読みます。契約の金額・予算・他社・困りごと・約束は渡しません。
             </span>
           </p>
+          {handoverNotes.map((n) => (
+            <p key={n} className="note">
+              {n}
+            </p>
+          ))}
           {handover ? (
             <>
-              {handoverNotes.map((n) => (
-                <p key={n} className="note">
-                  {n}
-                </p>
-              ))}
               <p className="note">
                 初稿に渡すのは下の欄だけです。求人に載せない内容は消すか直してから、「この欄で初稿を作る」を押してください（仮の決め）。
               </p>
@@ -392,17 +407,23 @@ export function AutoDraftPanel({
                     onChange={(e) => {
                       const v = e.target.value;
                       setHandover((cur) =>
-                        (cur ?? []).map((x, j) => (j === i ? { ...x, value: v } : x)),
+                        (cur ?? []).map((x, j) =>
+                          j === i ? { ...x, value: v } : x,
+                        ),
                       );
                     }}
                   />
-                  {f.source ? <span className="note">根拠：{f.source}</span> : null}
+                  {f.source ? (
+                    <span className="note">根拠：{f.source}</span>
+                  ) : null}
                   <button
                     type="button"
                     className="btn"
                     disabled={busy}
                     onClick={() => {
-                      setHandover((cur) => (cur ?? []).filter((_, j) => j !== i));
+                      setHandover((cur) =>
+                        (cur ?? []).filter((_, j) => j !== i),
+                      );
                     }}
                   >
                     {f.label}を消す
@@ -413,7 +434,9 @@ export function AutoDraftPanel({
                 <button
                   type="button"
                   className="btn primary"
-                  disabled={busy || dealStops || !handover.some((f) => f.value.trim())}
+                  disabled={
+                    busy || dealStops || !handover.some((f) => f.value.trim())
+                  }
                   onClick={() => {
                     void (async () => {
                       const ok = await start({
@@ -426,7 +449,10 @@ export function AutoDraftPanel({
                           .map((f) => ({ label: f.label, value: f.value })),
                         from_task: fromTask,
                       });
-                      if (ok) setHandover(null);
+                      if (ok) {
+                        setHandover(null);
+                        setHandoverNotes([]);
+                      }
                     })();
                   }}
                 >
