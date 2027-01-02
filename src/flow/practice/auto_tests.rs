@@ -354,7 +354,8 @@ async fn 読んで送るのは_許した相手にだけ() {
     let s = sent.clone();
     let env = PracticeEnv::from_values(
         Some("1"),
-        Some("boss@example.com,boss+kokyaku@example.com,boss+oubo@example.com"),
+        Some("boss+kokyaku@example.com,boss+oubo@example.com"),
+        Some("boss@example.com"),
         Some("501"),
         None,
     );

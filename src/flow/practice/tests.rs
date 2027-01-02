@@ -1199,6 +1199,7 @@ const OUTWARD_ANYWHERE: &[&str] = &[
     ".associate_email(",
     ".associate_listing_deal(",
     ".send_gmail(",
+    ".send_once(",
     "/messages/send",
     "chat.postMessage",
     "conversations.open",
@@ -1256,8 +1257,8 @@ const KNOWN_ANYWHERE: &[(&str, usize, &str)] = &[
     ),
     (
         "crm/email/gmail.rs",
-        2,
-        "Gmail を送る部品。CRM からは routes.rs、もう 1 つは顧客画面の確認コード (取引は通らない)",
+        3,
+        "Gmail を送る部品。CRM からは routes.rs、練習の枠からは out.rs、もう 1 つは顧客画面の確認コード (取引は通らない)",
     ),
     (
         "crm/email/mod.rs",
