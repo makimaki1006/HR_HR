@@ -2764,12 +2764,11 @@ pub async fn process_op(
     }
     // 栓: 受付のあとで書き込みを閉じたら、積んである操作も送らない (管理者の再試行も同じ。開け直してから再試行する)
     let applicant = row.payload.steps.iter().any(|s| s.object == "0-421");
-    // 練習の取引・応募になったものも、積んであった操作を HubSpot へ送らない。一覧を読めない間は送らずに待つ
+    // 練習の取引・応募になったものも、積んであった操作を HubSpot へ送らない。
+    // 一覧・応募の結び付きを読めない間は送らず、一時的な失敗と同じ間隔 (1 分・5 分・30 分…) で待つ
     let env = &write.practice;
-    let practice = match practice::crm::listed(env, audit, client, &row.deal_id, applicant).await {
-        Ok(v) => v.is_some(),
-        Err(_) => return false,
-    };
+    let listed = practice::crm::listed(env, audit, client, &row.deal_id, applicant).await;
+    let practice = matches!(listed, Ok(Some(_)));
     if practice || (applicant && !write.enabled) || (!applicant && !write.allows(&row.deal_id)) {
         let body = json!({"error": "writes_disabled"}).to_string();
         let (a, op, pl) = (audit.clone(), row.operation_id.clone(), row.payload.clone());
@@ -2848,8 +2847,14 @@ pub async fn process_op(
     let mut payload = row.payload.clone();
     let mut run = Run::default();
     let attempts = row.attempts.max(1) + i64::from(row.status == "pending");
-    let mut result: Result<(), Stop> = Ok(());
+    let mut result: Result<(), Stop> = listed.map(|_| ()).map_err(|_| {
+        let why = "practice_unreadable".to_string();
+        Stop::Transient(HubSpotError::Transport(why))
+    });
     for i in 0..payload.steps.len() {
+        if result.is_err() {
+            break;
+        }
         if payload.steps[i].done {
             continue;
         }

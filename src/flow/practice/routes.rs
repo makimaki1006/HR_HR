@@ -3,13 +3,16 @@
 //! - `GET /api/flow/practice`: 今の状態・練習の取引・実行の記録
 //! - `POST /api/flow/practice/deals`・`POST /api/flow/practice/deals/remove`: 練習の取引を足す・外す
 //! - `PUT /api/flow/practice/stop`: 止める・再開する
+//! - `GET /api/flow/practice/tasks?fresh=1`: 練習の取引だけの「やること」([`super::cycle`])
+//! - `POST /api/flow/practice/tasks/done`: その行を「済み」にする・戻す (HR_HR の印だけ。HubSpot には書かない)
+//! - `PUT /api/flow/practice/clock`: 練習の日付を進める・実際の日付に戻す
 //! - `POST /api/flow/practice/settle`: 「分からない」の結果を、相手の画面で確かめて入れる
 //!
-//! どの口も、変えた後の全体を返す。
+//! 書く口は、変えた後の全体 (「やること」の口は一覧) を返す。
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{routing, Extension, Json, Router};
@@ -20,6 +23,7 @@ use tower_sessions::Session;
 use ts_rs::TS;
 
 use super::config::PracticeEnv;
+use super::cycle::{FlowPracticeStep, PracticeFlow};
 use super::gate::{action_id, Act, Gate};
 use super::store;
 use super::MARK;
@@ -28,6 +32,8 @@ use crate::crm::rbac::{self, CrmAccess};
 use crate::flow::actions::{self, FlowActionState};
 use crate::flow::records::Who;
 use crate::flow::roles::csrf_ok;
+use crate::flow::worker::{save_mark_at, undo_mark, Undo};
+use crate::flow::{FlowTask, FlowTasksResponse};
 use crate::AppState;
 
 type EnvOf = fn() -> PracticeEnv;
@@ -35,20 +41,28 @@ type EnvOf = fn() -> PracticeEnv;
 struct Ctx {
     access: CrmAccess,
     env: EnvOf,
+    tasks: Arc<PracticeFlow>,
 }
 
 pub fn router(access: CrmAccess) -> Router<Arc<AppState>> {
-    router_with(access, PracticeEnv::from_env)
+    router_with(access, PracticeEnv::from_env, PracticeFlow::global())
 }
 
-pub(crate) fn router_with(access: CrmAccess, env: EnvOf) -> Router<Arc<AppState>> {
+pub(crate) fn router_with(
+    access: CrmAccess,
+    env: EnvOf,
+    tasks: Arc<PracticeFlow>,
+) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/flow/practice", routing::get(get))
         .route("/api/flow/practice/deals", routing::post(add))
         .route("/api/flow/practice/deals/remove", routing::post(remove))
         .route("/api/flow/practice/stop", routing::put(stop))
         .route("/api/flow/practice/settle", routing::post(settle))
-        .layer(Extension(Arc::new(Ctx { access, env })))
+        .route("/api/flow/practice/clock", routing::put(put_clock))
+        .route("/api/flow/practice/tasks", routing::get(get_tasks))
+        .route("/api/flow/practice/tasks/done", routing::post(mark_task))
+        .layer(Extension(Arc::new(Ctx { access, env, tasks })))
 }
 
 /// 練習の画面の全部
@@ -104,8 +118,23 @@ pub struct FlowPracticeLog {
     pub can_settle: bool,
 }
 
+/// 練習の取引だけの「やること」
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct FlowPracticeTasks {
+    pub list: FlowTasksResponse,
+    /// 「済み」にした行 (戻せる)
+    pub done: Vec<FlowTask>,
+    /// 練習の日付 (YYYY-MM-DD)。実際の日付のままなら空
+    pub clock: String,
+    /// 実際の今日 (YYYY-MM-DD)
+    pub today: String,
+    /// 「次へ進める」の行き先 (近い順)
+    pub next: Vec<FlowPracticeStep>,
+}
+
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     FlowPractice::export_all(cfg).expect("FlowPractice");
+    FlowPracticeTasks::export_all(cfg).expect("FlowPracticeTasks");
 }
 
 fn err(status: StatusCode, code: &str, message: &str) -> Response {
@@ -397,4 +426,168 @@ async fn settle(
             "結果を残せませんでした。開き直して確かめてください",
         ),
     }
+}
+
+/// 今の枠に合わせた一覧
+async fn task_list(
+    state: &Arc<AppState>,
+    ctx: &Ctx,
+    audit: &AuditDb,
+    force: bool,
+) -> Result<FlowPracticeTasks, Response> {
+    if !(ctx.env)().on {
+        return Ok(FlowPracticeTasks::default());
+    }
+    let client = (state.crm_hubspot()).ok_or_else(|| {
+        err(
+            UNAVAILABLE,
+            "hubspot_unavailable",
+            "いまは HubSpot を読めません",
+        )
+    })?;
+    let s = store::load(audit).await.map_err(|_| {
+        err(
+            UNAVAILABLE,
+            "practice_unreadable",
+            "練習の一覧を読めないため、やることを作れません",
+        )
+    })?;
+    let domains = &state.config.allowed_domains;
+    (ctx.tasks.refresh(&client, audit, &s, domains, force)).await;
+    let flow = ctx.tasks.flow();
+    let mut list = flow.response(store::now_at(s.clock), |_| true);
+    let next = (ctx.tasks.steps(&client, audit, &s).await).unwrap_or_else(|why| {
+        list.problems.push(why);
+        Vec::new()
+    });
+    Ok(FlowPracticeTasks {
+        clock: s.clock.map(|d| d.to_string()).unwrap_or_default(),
+        today: store::now_at(None).date_naive().to_string(),
+        next,
+        list,
+        done: (flow.snapshot().tasks.into_iter())
+            .filter(|t| flow.is_hidden(t))
+            .collect(),
+    })
+}
+
+fn tasks_reply(r: Result<FlowPracticeTasks, Response>) -> Response {
+    match r {
+        Ok(v) => ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response(),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct TasksQuery {
+    #[serde(default)]
+    fresh: String,
+}
+
+async fn get_tasks(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Query(q): Query<TasksQuery>,
+) -> Response {
+    match boss(&session, &state, &ctx).await {
+        Ok((_, audit)) => tasks_reply(task_list(&state, &ctx, &audit, q.fresh == "1").await),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct MarkBody {
+    key: String,
+    done: bool,
+}
+
+async fn mark_task(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    request: axum::extract::Request,
+) -> Response {
+    let (email, audit, b) = match write::<MarkBody>(&session, &state, &ctx, request).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    // 練習の一覧に今ある行だけ (ほかの行の印を、この口から変えない)
+    let flow = ctx.tasks.flow().clone();
+    let snap = flow.snapshot();
+    let task = (snap.tasks.iter()).find(|t| t.key == b.key && flow.is_hidden(t) != b.done);
+    if !(ctx.env)().on || !task.is_some_and(|t| t.can_mark_done) {
+        return err(
+            StatusCode::CONFLICT,
+            "not_found",
+            "その行は今の一覧にありません。読み直してください。何も変わっていません",
+        );
+    }
+    // 出し直しの日数は練習の時計で数えるので、印も練習の時刻で付ける
+    let at = match store::load(&audit).await {
+        Ok(s) => store::now_at(s.clock),
+        Err(_) => {
+            return err(
+                UNAVAILABLE,
+                "practice_unreadable",
+                "練習の日付を読めないため、止めました。何も変わっていません",
+            )
+        }
+    };
+    let (db, key, done) = (audit.clone(), b.key.clone(), b.done);
+    let again = flow.is_done(&key);
+    let saved = tokio::task::spawn_blocking(move || {
+        if done {
+            save_mark_at(&db, &key, &email, again, at.with_timezone(&Utc)).is_ok()
+        } else {
+            matches!(undo_mark(&db, &key, &email, true), Ok(Undo::Undone))
+        }
+    })
+    .await;
+    if !matches!(saved, Ok(true)) {
+        return err(
+            UNAVAILABLE,
+            "save_failed",
+            "残せたか確かめられません。読み直して確かめてください",
+        );
+    }
+    if done {
+        flow.mark_done_at(&b.key, at);
+    } else {
+        flow.unmark_done_local(&b.key);
+    }
+    tasks_reply(task_list(&state, &ctx, &audit, true).await)
+}
+
+#[derive(Deserialize)]
+struct ClockBody {
+    /// YYYY-MM-DD。空なら実際の日付に戻す
+    date: String,
+}
+
+async fn put_clock(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    request: axum::extract::Request,
+) -> Response {
+    let (email, audit, b) = match write::<ClockBody>(&session, &state, &ctx, request).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let refuse = |m: &str| err(StatusCode::UNPROCESSABLE_ENTITY, "bad_date", m);
+    if !(ctx.env)().on {
+        return refuse("練習のスイッチが切れています。何も変わっていません");
+    }
+    let day = match b.date.trim() {
+        "" => None,
+        d => match d.parse() {
+            Ok(d) => Some(d),
+            Err(_) => return refuse("日付を読めません。何も変わっていません"),
+        },
+    };
+    if let Err(why) = store::set_clock(&audit, day, &email).await {
+        return refuse(why);
+    }
+    tasks_reply(task_list(&state, &ctx, &audit, true).await)
 }
