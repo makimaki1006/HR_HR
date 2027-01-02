@@ -653,7 +653,7 @@ impl Gate {
     }
 
     /// 作った HRハッカーの CSV を渡す前に、門をもう一度通す (スイッチ・止めるボタン・練習の一覧・取引名・
-    /// 求人の結び付き) うえで、CSV を読み直して 4 つを確かめる。1 つでも外れれば渡さない
+    /// 求人の結び付き) うえで、CSV を読み直して 4 つと、元の顧客の言葉が残っていないことを確かめる。1 つでも外れれば渡さない
     pub async fn hand_hrhacker_csv(
         &self,
         deal_id: &str,
@@ -670,7 +670,16 @@ impl Gate {
             .map_err(|_| Stopped::from("作った CSV を読めませんでした"))?
             .ok_or("この求人の CSV は、まだ作っていません")?;
         super::hrhacker::check(&csv, store, addresses).map_err(Stopped)?;
-        Ok(csv)
+        // 作った後に足した元の顧客の言葉も、渡す前に見る
+        let act = Act::HrhackerCsv {
+            listing_id: listing_id.into(),
+            csv,
+        };
+        recording::stop_if_borrowed(audit, deal_id, &act).await?;
+        match act {
+            Act::HrhackerCsv { csv, .. } => Ok(csv),
+            _ => Err("CSV を読めませんでした".into()),
+        }
     }
 
     /// 門が今この動作を通すか。記録は残さない

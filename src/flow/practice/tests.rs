@@ -1542,6 +1542,33 @@ async fn csv_は_4_つの確かめのどれが外れても門を通らない() {
     }
 }
 
+/// CSV を作った後に元の顧客の言葉を足したら、その CSV は渡さず、作り直しもしない
+#[tokio::test]
+async fn 作った後に足した元の顧客の言葉が入った_csv_は渡さない() {
+    use super::recording::{edit_words, save_borrow, Borrow};
+    let k = csv_kit().await;
+    let g = k.real_gate(csv_env());
+    let borrow = Borrow {
+        source_deal: "7999".into(),
+        company: "架空運輸".into(),
+        recs: BTreeMap::new(),
+        words: vec![],
+        short: vec![],
+        notes: vec![],
+    };
+    save_borrow(&k.audit, DEAL, borrow, BOSS).await.unwrap();
+    let r = g.run(DEAL, "t", csv_act(LISTING), BOSS).await.unwrap();
+    assert_eq!(r.action.state, FlowActionState::Done);
+    assert!(g.hand_hrhacker_csv(DEAL, LISTING).await.is_ok());
+    edit_words(&k.audit, DEAL, Some(("倉庫スタッフ", "")), None, BOSS)
+        .await
+        .unwrap();
+    let why = g.hand_hrhacker_csv(DEAL, LISTING).await.unwrap_err().0;
+    assert!(why.contains("元の顧客の言葉"), "{why}");
+    let again = g.run(DEAL, "t2", csv_act(LISTING), BOSS).await;
+    assert!(again.unwrap_err().0.contains("元の顧客の言葉"));
+}
+
 #[tokio::test]
 async fn 作った_csv_は_渡す前にも門と_4_つの確かめを通す() {
     let k = csv_kit().await;
