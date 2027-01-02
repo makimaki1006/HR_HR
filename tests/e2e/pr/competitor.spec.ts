@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 
 test('ナビの競合調査は新画面 /app/competitor を開く', async ({ page }) => {
   await login(page);
+  await page.locator('.sm-nav [data-group-id="explore"] summary').click();
   await page.getByRole('link', { name: '競合調査', exact: true }).click();
   await expect(page).toHaveURL(/\/app\/competitor$/);
 });

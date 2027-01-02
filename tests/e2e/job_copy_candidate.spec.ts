@@ -144,7 +144,7 @@ test('mobile shared shell stays within the viewport and printed reports hide nav
   await page.setViewportSize({ width: 794, height: 1123 });
   await page.emulateMedia({ media: 'print' });
   await expect(page.locator('.hr-header')).toBeHidden();
-  await expect(page.locator('.hr-nav')).toBeHidden();
+  await expect(page.locator('.sm-nav')).toBeHidden();
   await expect(page.locator('.jc-page-heading')).toBeHidden();
   await expect(page.locator('.jc-snapshot-summary')).toBeHidden();
   await expect(page.locator('.jc-live-panel')).toBeHidden();

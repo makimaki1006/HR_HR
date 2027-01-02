@@ -40,6 +40,23 @@ test.describe('AppShell', () => {
     await expect(page.locator('.sm-nav [aria-current=page] .sm-label')).toHaveText('コンサルKPI（前の画面）');
   });
 
+  test('CRM ではふだん隠れ、画面の高さを変えずに、最上端とキーボードで降りてくる', async ({ page }) => {
+    await login(page);
+    await page.goto('/app/crm?mode=fixture');
+    const nav = page.locator('#site-menu-slot .sm-nav');
+    await nav.waitFor({ state: 'attached' });
+    await page.mouse.move(600, 400);
+    await expect(nav).not.toBeInViewport();
+    expect(await page.locator('#app-root').evaluate((e) => e.getBoundingClientRect().top)).toBe(0);
+    await page.mouse.move(600, 2);
+    await expect(nav).toBeInViewport();
+    await nav.locator('[data-group-id="numbers"] summary').click();
+    await page.mouse.move(600, 600);
+    await expect(nav.getByRole('link', { name: '営業KPI' })).toBeInViewport(); // 開いている間は隠れない
+    await page.keyboard.press('Escape');
+    await expect(nav.locator('[data-group-id="numbers"]')).not.toHaveAttribute('open');
+  });
+
   test('キーボードで開いて選べ、Esc と外のクリックで閉じ、狭い画面でもはみ出さない', async ({ page }) => {
     await login(page);
     await page.goto('/app/dummy');

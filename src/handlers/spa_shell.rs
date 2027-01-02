@@ -229,6 +229,8 @@ pub fn entry_page(manifest: Option<&AppManifest>, entry: &str) -> Response {
 
 /// 上のメニューを自分で描く画面 (`AppShell` を使う画面)。ほかの画面には差し込み口を置く。
 const OWN_MENU: &[&str] = &["dummy", "flow", "job-copy", "recruitment-diag"];
+/// ふだんはメニューを隠しておく画面 (縦いっぱいに使うので、高さを変えない)。
+const AUTOHIDE_MENU: &[&str] = &["crm"];
 /// 社内のメニューを出さない画面 (顧客の画面と、顧客の見え方を試す画面)。
 const NO_MENU: &[&str] = &["portal", "portal-test"];
 
@@ -248,6 +250,10 @@ fn shell_html(screen: &str, entry: &ManifestEntry, css: &[String]) -> String {
     let (menu, slot) = match screen {
         s if NO_MENU.contains(&s) => (String::new(), ""),
         s if OWN_MENU.contains(&s) => (menu_assets(), ""),
+        s if AUTOHIDE_MENU.contains(&s) => (
+            menu_assets(),
+            "<div id=\"site-menu-slot\" class=\"sm-autohide\"></div>\n",
+        ),
         _ => (menu_assets(), MENU_SLOT),
     };
     let css_links: String = css
@@ -520,6 +526,7 @@ mod tests {
             let customer = screen == "portal" || screen == "portal-test";
             let own = ["dummy", "flow", "job-copy", "recruitment-diag"].contains(&screen);
             assert_eq!(html.contains("site_menu.css"), !customer, "{screen}");
+            assert_eq!(html.contains("sm-autohide"), screen == "crm", "{screen}");
             assert_eq!(
                 html.contains("site-menu-slot"),
                 !customer && !own,

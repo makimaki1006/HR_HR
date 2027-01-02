@@ -14,7 +14,7 @@
 .cq-or-label { font-size:12px; font-weight:600; margin:0 0 4px; color:#53657a; }
 
 /* 編集欄は右に重ね、条件バーや一覧の開始位置は動かさない。 */
-.cq-app .cq-filter-drawer { position:fixed; z-index:60; top:calc(130px + var(--site-menu-h, 0px)); bottom:16px; right:16px; width:min(420px, calc(100vw - 500px)); display:block; overflow-y:auto; padding:16px; background:var(--cq-surface, white); border:1px solid var(--cq-line, #cbd5e1); border-radius:12px; box-shadow:0 8px 32px #172a4633; }
+.cq-app .cq-filter-drawer { position:fixed; z-index:60; top:130px; bottom:16px; right:16px; width:min(420px, calc(100vw - 500px)); display:block; overflow-y:auto; padding:16px; background:var(--cq-surface, white); border:1px solid var(--cq-line, #cbd5e1); border-radius:12px; box-shadow:0 8px 32px #172a4633; }
 .cq-app .cq-filter-drawer[hidden] { display:none; }
 .cq-drawer-heading, .cq-group-heading, .cq-group-actions { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .cq-drawer-heading { margin-bottom:16px; }

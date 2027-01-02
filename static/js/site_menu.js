@@ -54,12 +54,6 @@
     slot.remove();
     return;
   }
-  function measure() {
-    // 画面いっぱいの高さで組む画面 (CRM など) が、メニューの分を引くために使う
-    document.documentElement.style.setProperty('--site-menu-h', slot.offsetHeight + 'px');
-  }
-  measure();
-  if (window.ResizeObserver) new ResizeObserver(measure).observe(slot);
   fetch('/api/nav/menu?path=' + encodeURIComponent(location.pathname), { credentials: 'same-origin' })
     .then(function (r) {
       return r.ok && !r.redirected ? r.text() : '';

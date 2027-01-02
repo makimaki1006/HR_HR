@@ -99,6 +99,36 @@
 #site-menu-slot { min-height: 44px; background: #0f172a; }
 body:has(> #site-menu-slot) { margin: 0; }
 
+/* 縦いっぱいに使う画面 (CRM): 案件管理と同じく、ふだんは隠し、画面の最上端に寄せるか
+   キーボードで入ると降りてくる。画面の高さは変えない */
+#site-menu-slot.sm-autohide {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 1200;
+    height: 6px;
+    min-height: 0;
+    background: transparent;
+}
+.sm-autohide .sm-nav {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    transform: translateY(-100%);
+    transition: transform 0.15s ease;
+}
+.sm-autohide:hover .sm-nav,
+.sm-autohide:has(:focus-visible) .sm-nav,
+.sm-autohide:has(.sm-group[open]) .sm-nav {
+    transform: none;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+@media (prefers-reduced-motion: reduce) {
+    .sm-autohide .sm-nav { transition: none; }
+}
+
 /* 狭い画面: 上の段は折り返し、開いた中身は画面の幅いっぱいに出す */
 @media (max-width: 900px) {
     .sm-nav { padding: 0 8px; }

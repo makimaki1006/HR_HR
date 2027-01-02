@@ -23,7 +23,7 @@ async function audit(page: Page, label: string) {
   await page.waitForTimeout(250); // サイドバーの開閉と画面遷移のアニメーションが終わってから測る。
   const root = await page.locator('dialog[open]').count() ? 'dialog[open]' : await page.locator('.mo-drawer').count() ? '.mo-drawer' : '.jc-shell';
   // details は実際の操作で開く。横スクロール枠は左右端も検査する。
-  const summaries = page.locator(root).locator('details:visible:not(.jc-infotip):not([open]) > summary');
+  const summaries = page.locator(root).locator('details:visible:not(.jc-infotip):not(.sm-group):not([open]) > summary');
   while (await summaries.count()) await summaries.first().click({ timeout: 5000 });
   await page.evaluate(() => document.fonts.ready);
   for (const position of [0, 0.5, 1]) {
