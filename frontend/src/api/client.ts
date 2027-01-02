@@ -433,12 +433,12 @@ export async function apiPostForm<T>(
 }
 
 /**
- * POST multipart/form-data with upload progress. XMLHttpRequest is used because
+ * POST multipart/form-data (or one file as the raw body) with upload progress. XMLHttpRequest is used because
  * fetch has no upload progress. The Content-Type (with boundary) is set by the browser.
  */
 export function apiUpload<T>(
   path: string,
-  form: FormData,
+  form: FormData | Blob,
   options: ApiUploadOptions = {},
 ): Promise<ApiResult<T>> {
   if (!isSameOriginPath(path)) {

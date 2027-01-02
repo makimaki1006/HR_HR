@@ -240,3 +240,104 @@ fn 申込書を読めないときは取引の値と理由だけを出す() {
     assert_eq!(d.warnings, ["理由"]);
     assert!(d.would_write.is_empty());
 }
+
+#[test]
+fn 商談の取引で入れた申込書の値は_同じ会社の1件だけのときに使う() {
+    use crate::flow::order::form_record::FlowOrderFormRead;
+    let row = |deal: &str, text: &str, at: &str| FlowRecordValue {
+        deal_id: deal.into(),
+        kind: records::ORDER_FORM.into(),
+        sub_id: String::new(),
+        value: serde_json::to_string(
+            &FlowOrderFormRead::of(read_form_text(text, &FormLabels::default())).values,
+        )
+        .unwrap(),
+        by: "a@example.com".into(),
+        at: at.into(),
+    };
+    let entered = "2026-12-20T09:00:00+09:00";
+    let ours = row("1", FORM, "2026-12-15T01:00:00Z");
+    let other = row(
+        "2",
+        &FORM.replace("架空御中", "別の会社御中"),
+        "2026-12-15T01:00:00Z",
+    );
+    let find = |v: &[FlowRecordValue], c: &str| {
+        matches!(picked_by_company(v, c, entered, "理由"), Found::Form { .. })
+    };
+    let list = [ours.clone(), other];
+    assert!(find(&list, "(株)架空"));
+    assert!(!find(&list, "株式会社どこにも無い"));
+    // 同じ会社が 2 件ならどちらか決めない。古い契約のものは使わない
+    assert!(!find(
+        &[ours.clone(), row("3", FORM, "2026-12-16T01:00:00Z")],
+        "株式会社架空"
+    ));
+    assert!(!find(
+        &[row("1", FORM, "2026-01-15T01:00:00Z")],
+        "株式会社架空"
+    ));
+}
+
+#[test]
+fn 人が入れた値で照らしたときは_pdfで合ったと出さず_cloudsignの理由も残す() {
+    use crate::flow::order::form_record::FlowOrderFormRead;
+    let form = read_form_text(FORM, &FormLabels::default());
+    let mut v = FlowOrderFormRead::of(form.clone()).values;
+    v.others_checked = true;
+    let of = |v: &FlowOrderFormValues| {
+        let row = FlowRecordValue {
+            deal_id: "1".into(),
+            kind: records::ORDER_FORM.into(),
+            sub_id: String::new(),
+            value: serde_json::to_string(v).unwrap(),
+            by: "a@example.com".into(),
+            at: "2026-12-15T01:00:00Z".into(),
+        };
+        match picked(&row, "まだ締結されていません") {
+            Some(Found::Form {
+                title,
+                hand: Some(h),
+                ..
+            }) => (title, h),
+            other => panic!("{other:?}"),
+        }
+    };
+    let check = |h: &Hand| {
+        let mut r = first_check(&form, &deal(1_476_000), &FirstCheckConfig::default());
+        apply_hand(&mut r, h);
+        r
+    };
+    let marked = |r: &FirstCheckResult| -> Vec<&str> {
+        (r.rows.iter())
+            .filter(|x| x.note.as_ref().is_some_and(|n| n.contains("人が")))
+            .map(|x| x.field.label())
+            .collect()
+    };
+    // PDF から読んだまま: 一致のまま。鍵が無いことは添える
+    let (title, h) = of(&v);
+    assert!(title.contains("申込書の PDF"), "{title}");
+    let r = check(&h);
+    assert_eq!(r.verdict, Verdict::AllMatch);
+    assert!(r.problems[0].contains("締結済みかどうかは確かめていません"));
+    // 直した欄だけに印が付く
+    v.edited = vec!["明細1 開始日".into(), "小計（税別）".into()];
+    let (_, h) = of(&v);
+    let r = check(&h);
+    assert_eq!(
+        (r.verdict, marked(&r)),
+        (Verdict::AllMatch, vec!["金額", "開始日"])
+    );
+    assert!(hand_title("t", Some(&h)).contains("人が直した欄"));
+    // CloudSign を見たうえで決められなかったなら、理由を残して一致にしない
+    let r = check(&Hand { looked: true, ..h });
+    assert_eq!(r.verdict, Verdict::NeedsReview);
+    assert!(r.problems[0].contains("まだ締結されていません"));
+    // PDF を読んでいなければ、全部の項目に印を付けて一致にしない
+    v.from_pdf = false;
+    let (title, h) = of(&v);
+    assert!(title.contains("人が手で入れた値"), "{title}");
+    let r = check(&h);
+    assert_eq!((r.verdict, marked(&r).len()), (Verdict::NeedsReview, 5));
+    assert!(hand_title("t", Some(&h)).contains("人が入れた値で照らしました"));
+}

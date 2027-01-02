@@ -2,9 +2,10 @@
 // 下書きは共通の見せ方で出し、その下に「申込書を送った日」「申込書が返った日」を入れる欄を置く。
 // どちらも HR_HR 側の記録に入れる（HubSpot には書かない）。送って 2 営業日返事が無ければ J10c、
 // 返った日を入れれば J13 が出る。
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { formatDateTimeJst } from "../../job-copy/format";
 import { DraftCard, OWNER_ONLY, type DraftViewProps } from "../draftParts";
+import { OrderPdfPanel } from "./OrderPdf";
 
 interface Field {
   /** Rust の `records` の種類名（取引に 1 つなので sub_id は空）。 */
@@ -101,7 +102,7 @@ function DayRecord({
   );
 }
 
-function OrderDays({ fields, ...props }: DraftViewProps & { fields: Field[] }) {
+function OrderDays({ fields, children, ...props }: DraftViewProps & { fields: Field[]; children?: ReactNode }) {
   return (
     <>
       {props.group.drafts.map((draft) => (
@@ -109,6 +110,7 @@ function OrderDays({ fields, ...props }: DraftViewProps & { fields: Field[] }) {
       ))}
       {props.group.hidden_drafts > 0 && <p className="flow-off">{OWNER_ONLY}</p>}
       {/* 記録を入れられるのは担当と管理者だけ（共通の口が断る）。ほかの人には欄を出さない */}
+      {props.response.viewer_is_owner && children}
       {props.response.viewer_is_owner &&
         fields.map((field) => <DayRecord key={field.kind} field={field} {...props} />)}
     </>
@@ -120,7 +122,11 @@ export default function OrderSent(props: DraftViewProps) {
   return <OrderDays fields={[SENT, RETURNED]} {...props} />;
 }
 
-/** 申込書が返ってきた: 返った日だけ（直す・取り消す）。 */
+/** 申込書が返ってきた: PDF を選んで照らす欄と、返った日（直す・取り消す）。 */
 export function OrderReturned(props: DraftViewProps) {
-  return <OrderDays fields={[RETURNED]} {...props} />;
+  return (
+    <OrderDays fields={[RETURNED]} {...props}>
+      <OrderPdfPanel {...props} />
+    </OrderDays>
+  );
 }
