@@ -1092,6 +1092,54 @@ impl HubSpotClient {
             .ok_or(HubSpotError::Decode("missing email id".into()))
     }
 
+    /// 取引を 1 件、会社・担当者・ほかの取引と結び付けて新しく作る。**1 回だけ送り、retry しない**。
+    /// 呼ぶのは練習の枠 (`flow::practice::out`) だけ。関連の番号は HubSpot の既定
+    /// (取引 → 主の会社 5・会社 341・担当者 3・取引 451)
+    pub(crate) async fn create_deal(
+        &self,
+        properties: &BTreeMap<String, String>,
+        companies: &[String],
+        contacts: &[String],
+        deals: &[String],
+    ) -> Result<String, HubSpotError> {
+        let mut links = Vec::new();
+        let mut link = |id: &str, types: &[u16]| -> Result<(), HubSpotError> {
+            check_id(id)?;
+            let types: Vec<Value> = (types.iter())
+                .map(|t| json!({"associationCategory": "HUBSPOT_DEFINED", "associationTypeId": t}))
+                .collect();
+            links.push(json!({"to": {"id": id}, "types": types}));
+            Ok(())
+        };
+        for (i, id) in companies.iter().enumerate() {
+            link(id, if i == 0 { &[5, 341] } else { &[341] })?;
+        }
+        for id in contacts {
+            link(id, &[3])?;
+        }
+        for id in deals {
+            link(id, &[451])?;
+        }
+        let reply = self
+            .raw_once_with(
+                self.priority,
+                &Method::POST,
+                "/crm/v3/objects/deals",
+                &[],
+                Some(&json!({"properties": properties, "associations": links})),
+            )
+            .await;
+        // 結果が分からないときも、できている可能性がある。案件管理などの古い読み取りを残さない
+        self.inner
+            .deal_write_revision
+            .fetch_add(1, Ordering::AcqRel);
+        email_reply(reply?)?["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or(HubSpotError::Decode("missing deal id".into()))
+    }
+
     /// 商談後メモの Note を取引と関連付けて作る。**1 回だけ送る**。
     pub async fn create_note(
         &self,
