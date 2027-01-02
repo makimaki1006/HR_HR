@@ -4241,8 +4241,8 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
                     "流れの見張り役: 下書きを先に作りました"
                 );
             }
-            // 商談の下調べの AI の答えを、人が開く前に作っておく (裏で走らせ、周回は待たない)
-            super::drafts::meeting_prep::prewarm::kick(&state, &flow);
+            // アポが取れた商談の下調べを、人が開く前に作っておく (裏で走らせ、周回は待たない)
+            super::drafts::meeting_prep::prewarm::kick(&state);
             // 練習の取引の、途中の引き渡しを続ける (練習のスイッチが切なら何も読まない)
             super::practice::handover::kick(&state);
             let wait = Duration::from_secs(snap.cadence_minutes.max(5) as u64 * 60);

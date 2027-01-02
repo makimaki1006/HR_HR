@@ -60,7 +60,7 @@ export function PracticeHandover({ dealId, dealName, refreshKey, fixture, onDone
         <>
           {data.steps.length > 0 && (
             <p style={{ margin: '0 0 8px' }}>
-              商談: <strong>{data.when === '' ? '日時がありません' : data.when}</strong>　担当: <strong>{data.fs === '' ? 'なし' : data.fs}</strong>
+              商談: <strong>{data.when === '' ? '日時がありません' : data.when}</strong>{' / '}担当: <strong>{data.fs === '' ? 'なし' : data.fs}</strong>
             </p>
           )}
           {data.candidates.length > 0 && (
