@@ -16,7 +16,7 @@ use super::settings::SettingSpec;
 use super::*;
 use crate::flow::order::cloudsign::{link_keys, CloudSignClient, Document, ListQuery};
 use crate::flow::order::first_check::{
-    first_check, split_company, DealValues, FirstCheckResult, Verdict,
+    first_check, split_company, CheckField, DealValues, FirstCheckResult, Verdict,
 };
 use crate::flow::order::form_record::FlowOrderFormValues;
 use crate::flow::order::read_form::{read_form_pdf, FormLabels, OrderForm};
@@ -41,9 +41,24 @@ pub(super) enum Found {
         form: Box<OrderForm>,
         /// 会社名が同じで、読んでいない締結済みの書類の題名 (探せなかったときは理由)
         other: Result<Vec<String>, String>,
+        /// 人が画面で入れた値で照らすとき。CloudSign で読んだなら None
+        hand: Option<Hand>,
     },
     /// 読めなかった・1 つに決まらなかった理由
     None(String),
+}
+
+/// 人が画面で入れた値の出どころ
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Hand {
+    /// PDF から読んだ値が元か (false なら全部を手で入れた)
+    from_pdf: bool,
+    /// 人が直した欄の名前
+    edited: Vec<String>,
+    /// CloudSign の書類で照らせなかった理由
+    why: String,
+    /// CloudSign を見たうえで決められなかったか (鍵が無いだけなら false)
+    looked: bool,
 }
 
 pub(crate) fn cloudsign() -> Option<&'static CloudSignClient> {
@@ -230,23 +245,32 @@ pub(super) async fn read_document(
         title: format!("CloudSign の書類「{}」", doc.title.trim()),
         form: Box::new(form),
         other,
+        hand: None,
     }
 }
 
-/// 人が画面で選んだ申込書の値 (CloudSign で読めないとき)
-pub(super) fn picked(r: &FlowRecordValue) -> Option<Found> {
+/// 人が画面で入れた申込書の値 (CloudSign で読めないとき)。`why` は CloudSign で照らせなかった理由
+pub(super) fn picked(r: &FlowRecordValue, why: &str) -> Option<Found> {
     let v = FlowOrderFormValues::parse(&r.value)?;
     let day = crate::flow::detect::parse_hubspot_time(&r.at)
         .map_or(String::new(), |t| t.format("%Y-%m-%d").to_string());
-    let edited = match v.edited.len() {
-        0 => String::new(),
-        _ => format!("。人が直した欄: {}", v.edited.join("・")),
-    };
-    Some(Found::Form {
-        title: format!(
+    let title = if v.from_pdf {
+        let edited = match v.edited.len() {
+            0 => String::new(),
+            _ => format!("。人が直した欄: {}", v.edited.join("・")),
+        };
+        format!(
             "画面で選んだ申込書の PDF（{} が {day} に値を確かめた{edited}）",
             r.by
-        ),
+        )
+    } else {
+        format!(
+            "人が手で入れた値（{} が {day} に入れた。PDF は読んでいません）",
+            r.by
+        )
+    };
+    Some(Found::Form {
+        title,
         form: Box::new(v.to_form()),
         other: if v.others_checked {
             Ok(vec![])
@@ -256,21 +280,94 @@ pub(super) fn picked(r: &FlowRecordValue) -> Option<Found> {
                     .into(),
             )
         },
+        hand: Some(Hand {
+            from_pdf: v.from_pdf,
+            edited: v.edited,
+            why: why.into(),
+            looked: cloudsign().is_some(),
+        }),
     })
 }
 
+/// 画面の欄の名前 (「明細2 開始日」など) が、照合のどの項目に当たるか
+fn field_of(label: &str) -> Option<CheckField> {
+    Some(match label.rsplit(' ').next()? {
+        "宛名" | "法人名" => CheckField::Company,
+        "プラン" => CheckField::Plan,
+        "単価（税別）" | "小計（税別）" | "税額" | "総計（税込）" => {
+            CheckField::Amount
+        }
+        "開始日" => CheckField::StartDate,
+        "月数" | "終了日" => CheckField::Period,
+        _ => return None,
+    })
+}
+
+/// 人が入れた値だと分かる印を項目に付け、言い切れないときは「人が確かめる」に下げる
+pub(super) fn apply_hand(r: &mut FirstCheckResult, hand: &Hand) {
+    let edited: Vec<CheckField> = hand.edited.iter().filter_map(|l| field_of(l)).collect();
+    for row in &mut r.rows {
+        let mark = if !hand.from_pdf {
+            "申込書の側は、人が手で入れた値です"
+        } else if edited.contains(&row.field) {
+            "申込書の側は、人が直した値です"
+        } else {
+            continue;
+        };
+        if row.document.is_some() {
+            row.note = Some(match row.note.take() {
+                Some(n) => format!("{n}。{mark}"),
+                None => mark.into(),
+            });
+        }
+    }
+    if !hand.from_pdf {
+        downgrade(
+            r,
+            "PDF を読まずに、人が入れた値で照らしました。締結した申込書を開いて、値を見比べてください"
+                .into(),
+        );
+    }
+    if hand.looked {
+        downgrade(
+            r,
+            format!(
+                "CloudSign の書類では照らせませんでした（{}）。代わりに、人が画面で入れた値で照らしています",
+                hand.why
+            ),
+        );
+    } else {
+        r.problems
+            .push("CloudSign を読む鍵が無いので、締結済みかどうかは確かめていません".into());
+    }
+}
+
+/// 照合の題に、人の値で照らしたことを出す
+pub(super) fn hand_title(title: &str, hand: Option<&Hand>) -> String {
+    match hand {
+        Some(h) if !h.from_pdf => format!("{title}（人が入れた値で照らしました）"),
+        Some(h) if !h.edited.is_empty() => format!("{title}（人が直した欄があります）"),
+        _ => title.into(),
+    }
+}
+
 /// 取引に付いた申込書の値
-pub(super) fn picked_of(own: &[FlowRecordValue]) -> Option<Found> {
+pub(super) fn picked_of(own: &[FlowRecordValue], why: &str) -> Option<Found> {
     own.iter()
         .find(|r| r.kind == records::ORDER_FORM)
-        .and_then(picked)
+        .and_then(|r| picked(r, why))
 }
 
 /// 商談の取引で入れた申込書の値のうち、この計上の取引と同じ会社のもの。
-/// `entered` の [`LOOK_BACK_DAYS`] 日前から後に入れた 1 件だけのときに使う (2 件以上ならどれか決めない)
-fn picked_by_company(all: &[FlowRecordValue], company: &str, entered: &str) -> Option<Found> {
+/// `entered` の [`LOOK_BACK_DAYS`] 日前から後に入れた 1 件だけのときに使う。使えなければ [`Found::None`]
+/// (2 件以上あれば、どれか決めずに件数を足す)
+fn picked_by_company(all: &[FlowRecordValue], company: &str, entered: &str, why: &str) -> Found {
     let time = crate::flow::detect::parse_hubspot_time;
-    let from = time(entered)? - chrono::Duration::days(LOOK_BACK_DAYS);
+    let none = || Found::None(why.into());
+    let Some(entered) = time(entered) else {
+        return none();
+    };
+    let from = entered - chrono::Duration::days(LOOK_BACK_DAYS);
     let want = split_company(company).core;
     let hit: Vec<&FlowRecordValue> = (all.iter())
         .filter(|r| time(&r.at).is_some_and(|t| t >= from))
@@ -280,8 +377,13 @@ fn picked_by_company(all: &[FlowRecordValue], company: &str, entered: &str) -> O
         })
         .collect();
     match hit.as_slice() {
-        [one] if !want.is_empty() => picked(one),
-        _ => None,
+        _ if want.is_empty() => none(),
+        [one] => picked(one, why).unwrap_or_else(none),
+        [] => none(),
+        many => Found::None(format!(
+            "{why}。商談の取引で入れた同じ会社の申込書の値が {} 件あり、どれか決められません。この取引の分を下の欄で入れてください",
+            many.len()
+        )),
     }
 }
 
@@ -621,24 +723,34 @@ impl Drafter for FirstCheck {
             };
             let found = match (found, &ctx.audit, deal.company.as_deref()) {
                 (Found::None(why), Some(audit), company) => {
-                    let own = picked_of(&ctx.records);
-                    let same = match company {
-                        Some(c) if own.is_none() => {
-                            let all = records::of_kind(audit, records::ORDER_FORM).await;
-                            picked_by_company(&all.unwrap_or_default(), c, &task.started_at)
-                        }
-                        _ => None,
-                    };
-                    own.or(same).unwrap_or(Found::None(why))
+                    match (picked_of(&ctx.records, &why), company) {
+                        (Some(own), _) => own,
+                        (None, None) => Found::None(why),
+                        (None, Some(c)) => match records::of_kind(audit, records::ORDER_FORM).await
+                        {
+                            Ok(all) => picked_by_company(&all, c, &task.started_at, &why),
+                            Err(_) => Found::None(format!(
+                                "{why}。商談の取引で入れた申込書の値は、いま読めませんでした"
+                            )),
+                        },
+                    }
                 }
                 (found, _, _) => found,
             };
-            let (title, form, other) = match found {
-                Found::Form { title, form, other } => (title, form, other),
+            let (title, form, other, hand) = match found {
+                Found::Form {
+                    title,
+                    form,
+                    other,
+                    hand,
+                } => (title, form, other, hand),
                 Found::None(why) => return Ok(vec![deal_only(&deal, why)]),
             };
             let mut r = first_check(&form, &deal, &order_settings::first_check(ctx));
             apply_others(&mut r, &other);
+            if let Some(h) = &hand {
+                apply_hand(&mut r, h);
+            }
             apply_twins(
                 hs,
                 &task.object_id,
@@ -648,7 +760,9 @@ impl Drafter for FirstCheck {
                 &mut r,
             )
             .await;
-            Ok(drafts(&task.hubspot_url, &deal, &title, &form, &r))
+            let mut out = drafts(&task.hubspot_url, &deal, &title, &form, &r);
+            out[0].title = hand_title(&out[0].title, hand.as_ref());
+            Ok(out)
         })
     }
 }

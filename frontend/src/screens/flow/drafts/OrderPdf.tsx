@@ -18,7 +18,7 @@ const MAX_BYTES = 10 * 1024 * 1024;
 const EMPTY_LINE: FlowOrderFormLine = { plan: null, unit_price: null, months: null, start: null, end: null };
 const EMPTY: FlowOrderFormValues = {
   company: null, corporate_name: null, lines: [EMPTY_LINE], subtotal: null, tax: null, total: null,
-  left: 0, left_checked: false, others_checked: false, edited: [],
+  from_pdf: false, left: 0, left_checked: false, others_checked: false, edited: [],
 };
 
 type Cells = Record<string, string>;
@@ -71,7 +71,7 @@ function toCells(v: FlowOrderFormValues): Cells {
 }
 
 /** 欄の文字を値に戻す。数の欄に数でないものがあれば null。 */
-function toValues(cells: Cells, lines: number, base: Pick<FlowOrderFormValues, "left" | "left_checked" | "others_checked" | "edited">): FlowOrderFormValues | null {
+function toValues(cells: Cells, lines: number, base: Pick<FlowOrderFormValues, "from_pdf" | "left" | "left_checked" | "others_checked" | "edited">): FlowOrderFormValues | null {
   const bad: string[] = [];
   const text = (key: string): string | null => {
     const t = (cells[key] ?? "").trim();
@@ -166,9 +166,9 @@ export function OrderPdfPanel({ task, response, busy, saveRecord }: Pick<DraftVi
     const edited = fieldsOf(e.lines)
       .filter((f) => (e.cells[f.key] ?? "") !== (e.read[f.key] ?? ""))
       .map((f) => f.label);
-    const { left, left_checked, others_checked } = e.values;
+    const { from_pdf, left, left_checked, others_checked } = e.values;
     const all = [...new Set([...e.values.edited, ...edited])];
-    const values = toValues(e.cells, e.lines, { left, left_checked, others_checked, edited: all });
+    const values = toValues(e.cells, e.lines, { from_pdf, left, left_checked, others_checked, edited: all });
     if (values === null) {
       setMessage("金額と月数は、数字で入れてください。");
       return;
@@ -195,7 +195,7 @@ export function OrderPdfPanel({ task, response, busy, saveRecord }: Pick<DraftVi
       </p>
       {saved !== undefined && (
         <p>
-          いまの値: {orderFormText(saved.value)}（{saved.by}・{formatDateTimeJst(saved.at)}）
+          いまの値{parseSaved(saved.value)?.from_pdf === false && "（人が手で入れた値）"}: {orderFormText(saved.value)}（{saved.by}・{formatDateTimeJst(saved.at)}）
         </p>
       )}
       <p className="flow-pdf-actions">
@@ -250,7 +250,12 @@ export function OrderPdfPanel({ task, response, busy, saveRecord }: Pick<DraftVi
             void save(edit);
           }}
         >
-          <p>PDF と見比べて、違う欄と空の欄を直してください。分からない欄は空のままにします。</p>
+          <p>
+            {edit.values.from_pdf
+              ? "PDF と見比べて、違う欄と空の欄を直してください。"
+              : "PDF を読まずに手で入れます。全部の項目が合っても「人が確かめる」と出ます。"}
+            分からない欄は空のままにします。
+          </p>
           <div className="flow-pdf-grid">
             {fieldsOf(edit.lines).map((f) => {
               const value = edit.cells[f.key] ?? "";
@@ -259,6 +264,9 @@ export function OrderPdfPanel({ task, response, busy, saveRecord }: Pick<DraftVi
                   <span>
                     {f.label}
                     {value === "" && " ▲ 空"}
+                    {edit.values.from_pdf &&
+                      (value !== (edit.read[f.key] ?? "") || edit.values.edited.includes(f.label)) &&
+                      " ● 人が直した"}
                   </span>
                   <input
                     type={f.type === "date" ? "date" : "text"}

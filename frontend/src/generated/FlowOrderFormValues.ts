@@ -18,6 +18,10 @@ corporate_name: string | null, lines: Array<FlowOrderFormLine>,
  */
 subtotal: number | null, tax: number | null, total: number | null, 
 /**
+ * PDF から読んだ値が元か。false なら、人が PDF を読ませずに手で入れた
+ */
+from_pdf: boolean, 
+/**
  * 読めていない所の数 (読んだときの行と欄)
  */
 left: number, 

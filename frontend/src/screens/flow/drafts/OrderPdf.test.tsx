@@ -10,7 +10,7 @@ const read: FlowOrderFormRead = {
   values: {
     company: '株式会社架空', corporate_name: null, subtotal: 450000, tax: 45000, total: 495000,
     lines: [{ plan: '架空プラン', unit_price: 150000, months: 3, start: null, end: '2027-04-30' }],
-    left: 1, left_checked: false, others_checked: false, edited: [],
+    from_pdf: true, left: 1, left_checked: false, others_checked: false, edited: [],
   },
   problems: ['開始日を読めません'],
   unread: ['備考: 架空の一文'],
@@ -60,6 +60,7 @@ it('PDF を選ぶと読んだ値が欄に入り、読めない欄は空のまま
   expect(screen.getByLabelText<HTMLInputElement>('小計（税別）').value).toBe('450000');
   expect(save).not.toHaveBeenCalled();
   fireEvent.change(start, { target: { value: '2027-02-01' } });
+  expect(screen.getByLabelText('開始日 ● 人が直した')).toBe(start);
   fireEvent.click(screen.getByRole('checkbox', { name: /読んでいない 1 か所/ }));
   fireEvent.click(screen.getByRole('button', { name: 'この値で照らす' }));
   await screen.findByText(/この値で照らしました/);
@@ -67,5 +68,5 @@ it('PDF を選ぶと読んだ値が欄に入り、読めない欄は空のまま
   const sent = JSON.parse(value) as FlowOrderFormValues;
   expect(kind).toBe('order_form');
   expect(sent.lines[0]?.start).toBe('2027-02-01');
-  expect([sent.edited, sent.left_checked, sent.others_checked]).toEqual([['開始日'], true, false]);
+  expect([sent.edited, sent.from_pdf, sent.left_checked, sent.others_checked]).toEqual([['開始日'], true, true, false]);
 });

@@ -221,6 +221,9 @@ async fn 鍵が無くても人が選んだpdfの値で照らす() {
     v.edited = vec!["小計（税別）".into()];
     ctx.records = vec![record(&v)];
     let d = DRAFTER.build(&task, &ctx).await.unwrap();
-    assert_eq!(d[0].title, "申込書と取引に、違う所があります");
+    assert_eq!(
+        d[0].title,
+        "申込書と取引に、違う所があります（人が直した欄があります）"
+    );
     assert!(d[0].sources[0].label.contains("人が直した欄: 小計（税別）"));
 }

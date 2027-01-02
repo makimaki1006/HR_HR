@@ -18,8 +18,9 @@
 //! CloudSign・HubSpot に書かない。ステージを移さない (人が HubSpot でする)。AI を呼ばない。
 
 use super::first_check::{
-    apply_others, apply_twins, check_draft, cloudsign, deal_only, find_by_id, find_form,
-    notice_text, picked_of, read_document, whole_yen, Found, ORDER_PIPELINES,
+    apply_hand, apply_others, apply_twins, check_draft, cloudsign, deal_only, find_by_id,
+    find_form, hand_title, notice_text, picked_of, read_document, whole_yen, Found,
+    ORDER_PIPELINES,
 };
 use super::settings::SettingSpec;
 use super::*;
@@ -192,11 +193,16 @@ impl Drafter for OrderReturned {
                 }
             };
             let found = match found {
-                Found::None(why) => picked_of(&ctx.records).unwrap_or(Found::None(why)),
+                Found::None(why) => picked_of(&ctx.records, &why).unwrap_or(Found::None(why)),
                 found => found,
             };
-            let (title, form, other) = match found {
-                Found::Form { title, form, other } => (title, form, other),
+            let (title, form, other, hand) = match found {
+                Found::Form {
+                    title,
+                    form,
+                    other,
+                    hand,
+                } => (title, form, other, hand),
                 Found::None(why) => {
                     let mut d = deal_only(&deal, format!("申込書を読めません。{why}"));
                     d.warnings.extend(notes);
@@ -205,6 +211,9 @@ impl Drafter for OrderReturned {
             };
             let mut r = first_check(&form, &deal, &order_settings::first_check(ctx));
             apply_others(&mut r, &other);
+            if let Some(h) = &hand {
+                apply_hand(&mut r, h);
+            }
             apply_twins(hs, &task.object_id, &deal, &ORDER_PIPELINES, true, &mut r).await;
             let won = rec
                 .properties
@@ -214,6 +223,7 @@ impl Drafter for OrderReturned {
                 .is_some_and(|p| p.trim() != DEAL_PIPELINE);
             let company = deal.company.as_deref().unwrap_or("（会社名が空の取引）");
             let mut out = drafts(company, &title, &form, &r, won);
+            out[0].title = hand_title(&out[0].title, hand.as_ref());
             out[0].warnings.extend(notes);
             Ok(out)
         })

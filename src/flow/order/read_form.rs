@@ -1769,13 +1769,27 @@ fn is_empty_row(line: &str) -> bool {
     ["0", "¥0", "0円"].contains(&compact(line).as_str())
 }
 
-/// 決まった文の中にある行か。長い文は PDF で折り返されるので、その一部の行も決まった文とみなす
-fn is_known_line(line: &str, known: &[String]) -> bool {
-    const LONG: usize = 30;
-    let c = compact(line);
-    known
-        .iter()
-        .any(|k| *k == c || (k.chars().count() >= LONG && c.chars().count() >= 4 && k.contains(&c)))
+/// 決まった文の行。文は PDF で折り返されるので、続く行をつないで文の全体と同じになるときだけ、その行の全部に印を付ける
+/// (文の一部だけを別の所に書き足した行は、読み残しとして出す)
+fn known_lines(lines: &[String], known: &[String]) -> Vec<bool> {
+    let text: Vec<String> = lines.iter().map(|l| compact(l)).collect();
+    let mut out = vec![false; lines.len()];
+    for k in known.iter().filter(|k| !k.is_empty()) {
+        for from in 0..text.len() {
+            let mut rest = k.as_str();
+            for (to, t) in text.iter().enumerate().skip(from) {
+                match rest.strip_prefix(t.as_str()) {
+                    Some(r) if !(to == from && t.is_empty()) => rest = r,
+                    _ => break,
+                }
+                if rest.is_empty() {
+                    out[from..=to].fill(true);
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 読むのに使った文字の場所 (行の番号, 始まり, 終わり。バイト)。
@@ -1841,8 +1855,9 @@ fn decor_spans(line: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
 
 /// 読むのに使っていない文字がある行を、そのままの文字で残す
 fn note_unread(lines: &[String], cfg: &Labels, used: &Used, form: &mut OrderForm) {
+    let whole = known_lines(lines, &cfg.known_lines);
     for (no, line) in lines.iter().enumerate() {
-        let known = is_known_line(line, &cfg.known_lines)
+        let known = whole[no]
             || (!cfg.ignored_labels.is_empty()
                 && find_label_at_start(line, &cfg.ignored_labels).is_some());
         if !known && used.has_left(no, line) && !form.unread.contains(line) {

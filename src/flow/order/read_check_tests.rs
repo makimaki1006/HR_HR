@@ -1698,6 +1698,17 @@ fn reads_the_layout_of_the_real_form() {
         f.unread
     );
     assert!(left("初月無料"), "{:?}", f.unread);
+    // 決まった文の一部だけを、別の所に書き足した行は残す
+    let text = text.replace(
+        "初月無料とします。\n",
+        "初月無料とします。\n各役務は、甲の要望\n",
+    );
+    let f = read_form_text(&text, &l);
+    assert!(
+        f.unread.iter().any(|u| u == "各役務は、甲の要望"),
+        "{:?}",
+        f.unread
+    );
     // 御中の後ろに発行日でない文字があれば、宛名と決めない
     let f = read_form_text("株式会社架空御中 の件\n", &l);
     assert_eq!(f.addressee, None);

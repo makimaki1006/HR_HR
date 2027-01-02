@@ -44,6 +44,9 @@ pub struct FlowOrderFormValues {
     pub tax: Option<i64>,
     #[ts(type = "number | null")]
     pub total: Option<i64>,
+    /// PDF から読んだ値が元か。false なら、人が PDF を読ませずに手で入れた
+    #[serde(default)]
+    pub from_pdf: bool,
     /// 読めていない所の数 (読んだときの行と欄)
     pub left: u32,
     /// 人が PDF を見て、読めていない所に金額・期間・プランを変える文が無いと確かめた
@@ -89,6 +92,7 @@ impl FlowOrderFormRead {
                 subtotal: form.subtotal,
                 tax: form.tax,
                 total: form.total,
+                from_pdf: true,
                 left: u32::try_from(left).unwrap_or(u32::MAX),
                 ..Default::default()
             },
