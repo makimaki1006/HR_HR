@@ -1003,6 +1003,7 @@ fn 応答の形はserdeとtsの型で同じ名前になる() {
             "rows",
             "plan",
             "csv",
+            "import_count",
             "no_phone_csv",
             "review_csv",
             "problems"
