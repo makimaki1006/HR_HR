@@ -102,6 +102,9 @@ export function PracticeTasks({ fixture }: { fixture: boolean }) {
       <p className="w8-subtle">枠の中のステージと値で作った、練習の取引だけの行です。見えるのはこの画面だけで、担当の人の一覧には出ません。</p>
       {data !== null && <Clock data={data} busy={busy} go={(date) => { run(() => apiPut<FlowPracticeTasks>(CLOCK_PATH, { date }, WAIT)); }} />}
       {error !== '' && <p className="w8-alert w8-alert-red" role="alert">{error}</p>}
+      {data !== null && (data.list.stale || data.list.unread_rules > 0) && (
+        <p className="w8-alert" role="status">読めなかった決まりがあります。出ていない行があるかもしれません。「読み直す」を押してください（理由は下の「作るときの注意」）。</p>
+      )}
       {data !== null && (tasks.length === 0
         ? <p className="w8-empty">{data.list.as_of === '' ? 'まだ作れていません。' : '今のステージで出る行はありません。'}</p>
         : <Rows tasks={tasks} done={false} busy={busy} mark={mark(true)} />)}

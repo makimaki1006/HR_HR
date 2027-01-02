@@ -99,6 +99,10 @@ describe('練習の「やること」', () => {
     cleanup();
     await open({ ...TASKS_FIXTURE, list: { ...TASKS_FIXTURE.list, tasks: [] } });
     expect(document.body.textContent).toContain('今のステージで出る行はありません');
+    expect(document.body.textContent).not.toContain('読めなかった決まりがあります');
+    cleanup();
+    await open({ ...TASKS_FIXTURE, list: { ...TASKS_FIXTURE.list, tasks: [], unread_rules: 1 } });
+    expect(document.body.textContent).toContain('読めなかった決まりがあります');
   });
 
   it('練習の日付と実際の日付を並べ、押した行き先へ進める・戻す', async () => {
