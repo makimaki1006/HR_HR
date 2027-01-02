@@ -564,7 +564,12 @@ impl HubSpotClient {
 
     /// この取引を見てよいか (見え方を付けていなければ、いつも `true`)
     pub(crate) fn sees_deal(&self, id: &str) -> bool {
-        self.lens.as_ref().is_none_or(|l| l.has(id))
+        self.lens.as_ref().is_none_or(|l| l.sees(id))
+    }
+
+    /// 無いものとして扱う取引か (見え方を付けていなければ、いつも `false`)
+    pub(crate) fn hides_deal(&self, id: &str) -> bool {
+        self.lens.as_ref().is_some_and(|l| l.hides(id))
     }
 
     /// 読んだ応答に、見え方の値を重ねる

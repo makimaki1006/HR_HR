@@ -3,7 +3,8 @@
 //! - HubSpot は、練習の取引だけを、枠の中の値 (ステージ・入った時刻・変えた項目) を重ねて見せる
 //!   ([`crate::hubspot::lens::DealLens`])。取引の検索は HubSpot に送らず、番号で読んだ値に条件を当てる
 //! - 周回の時計では回さない。オーナーが画面を開いたときに、枠が変わったか、前から [`KEEP`] を過ぎていれば回す
-//! - 本物の一覧・件数・朝の知らせには入らない。結果を見せるのはオーナーの画面だけ
+//! - 結果を見せるのはオーナーの画面だけ
+//! - 本物の見張り役には、練習の取引を無いものとして見せる ([`real_only`])。一覧・件数・朝の知らせに入らない
 //! - 何も送らず、HubSpot にも書かない (見え方を付けた複製は書き込みを断る)
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
 
-use super::store::PracticeDeal;
+use super::config::PracticeEnv;
+use super::store::{self, PracticeDeal};
 use super::MARK;
 use crate::audit::AuditDb;
 use crate::flow::detect::jst;
@@ -104,5 +106,49 @@ impl PracticeFlow {
             at: Instant::now(),
             used: lens.used().await,
         });
+    }
+}
+
+/// 本物の見張り役に見せるクライアント。練習の一覧の取引を、無いものとして扱う。
+/// スイッチが切か、一覧が空なら、何も変えずに返す。一覧を読めなければ、前に読めた一覧を使う
+pub(crate) async fn real_only(client: &HubSpotClient, audit: Option<&AuditDb>) -> HubSpotClient {
+    static LAST: OnceLock<Held> = OnceLock::new();
+    real_only_with(
+        &PracticeEnv::from_env(),
+        client,
+        audit,
+        LAST.get_or_init(Mutex::default),
+    )
+    .await
+}
+
+/// 前に使った見え方 (一覧を読めないときに使い、次に読む項目もここから決める)
+type Held = Mutex<Option<Arc<DealLens>>>;
+
+pub(crate) async fn real_only_with(
+    env: &PracticeEnv,
+    client: &HubSpotClient,
+    audit: Option<&AuditDb>,
+    held: &Held,
+) -> HubSpotClient {
+    if !env.on {
+        return client.clone();
+    }
+    let mut last = held.lock().await;
+    let now = match audit {
+        Some(a) => store::load(a).await.ok(),
+        None => None,
+    };
+    if let Some(s) = now {
+        let ids: Vec<String> = s.deals.into_iter().map(|d| d.id).collect();
+        let used = match last.take() {
+            Some(l) => l.used().await,
+            None => BTreeSet::new(),
+        };
+        *last = (!ids.is_empty()).then(|| Arc::new(DealLens::hiding(&ids, used)));
+    }
+    match last.as_ref() {
+        Some(lens) => client.with_lens(lens.clone()),
+        None => client.clone(),
     }
 }

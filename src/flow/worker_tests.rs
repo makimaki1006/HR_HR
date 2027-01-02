@@ -4777,3 +4777,81 @@ async fn 見え方を付けた複製は書き込みを断る() {
     assert!(st.lock().unwrap().requests.is_empty());
     assert!(client.sees_deal("7001") && !seen.sees_deal("7001"));
 }
+
+/// 練習の一覧の取引は、本物の一覧にも件数にも入らない。スイッチが切・一覧が空なら、今までと同じ読み方
+#[tokio::test(flavor = "multi_thread")]
+async fn 練習の取引は本物の一覧と件数から外れる() {
+    use super::practice::config::PracticeEnv;
+    use super::practice::{cycle::real_only_with, store};
+    use crate::hubspot::lens::DealLens;
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let found = |id: &str| ("1095457875".to_string(), bpo_apo(id));
+    let (client, st) = start_fake(Fake {
+        results: vec![found("7001"), found("9001")],
+        totals: vec![("担当".into(), 40)],
+        objects: vec![(
+            ("deals".into(), "7001".into()),
+            bpo_apo("7001")["properties"].clone(),
+        )],
+        ..Default::default()
+    })
+    .await;
+    let (on, off) = (
+        PracticeEnv {
+            on: true,
+            ..Default::default()
+        },
+        PracticeEnv::default(),
+    );
+    let held = Default::default();
+    let j06 = |flow: &FlowState| -> Vec<String> {
+        (flow.snapshot().tasks.iter())
+            .filter(|t| t.junction == "J06")
+            .map(|t| t.object_id.clone())
+            .collect()
+    };
+
+    // 一覧が空なら、読む回数も結果も変わらない
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, Some(&audit), at(NOW), "1").await;
+    let plain = st.lock().unwrap().requests.len();
+    let seen = real_only_with(&on, &client, Some(&audit), &held).await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&seen, Some(&audit), at(NOW), "1").await;
+    assert_eq!(st.lock().unwrap().requests.len(), plain * 2);
+    assert_eq!(j06(&flow).len(), 2);
+
+    assert!(store::add(&audit, "7001", "boss@example.com")
+        .await
+        .unwrap());
+    // スイッチが切なら、一覧に入っていても今までどおり
+    let seen = real_only_with(&off, &client, Some(&audit), &held).await;
+    assert!(!seen.hides_deal("7001"));
+    // 前に読んだ記録に残っていても、次の周回で消える
+    let seen = real_only_with(&on, &client, Some(&audit), &held).await;
+    let later = at(NOW) + chrono::Duration::minutes(1);
+    flow.run_cycle(&seen, Some(&audit), later, "1").await;
+    assert_eq!(j06(&flow), ["9001"]);
+    // 読み直しても入らない
+    let flow = flow_with_config().await;
+    flow.run_cycle(&seen, Some(&audit), at(NOW), "1").await;
+    assert_eq!(j06(&flow), ["9001"]);
+    // 一覧を読めなければ、前に読めた一覧で外す
+    let seen = real_only_with(&on, &client, None, &held).await;
+    assert!(seen.hides_deal("7001") && !seen.hides_deal("9001"));
+
+    // 件数は、条件に合う練習の取引の分だけ引く。1 件だけ読む検索でも、残りの 1 件が返る
+    let lens = DealLens::hiding(&["7001".into()], Default::default());
+    let seen = client.with_lens(Arc::new(lens));
+    let body = |stage: &str, name: &str| {
+        json!({ "filterGroups": [{ "filters": [
+            { "propertyName": "dealstage", "operator": "EQ", "value": stage }] }],
+            "properties": [name], "limit": 1 })
+    };
+    let v = (seen.search("deals", body("1095457875", "担当")).await).unwrap();
+    assert_eq!(v["total"], 39);
+    assert_eq!(v["results"].as_array().unwrap().len(), 1);
+    assert_eq!(v["results"][0]["id"], "9001");
+    let v = (seen.search("deals", body("10", "担当")).await).unwrap();
+    assert_eq!(v["total"], 40, "条件に合わない練習の取引は引かない");
+}
