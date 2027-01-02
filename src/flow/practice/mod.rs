@@ -16,6 +16,7 @@
 //! - [`exclude`]: 練習の取引を、アポ数・成績・KPI・朝の知らせの数から外す
 //! - [`crm`]: CRM の画面・下書きの書き込みを、HubSpot へ送らず枠の記録に回す所
 //! - [`out`]: 外へ出す所。`Pass` が無いと呼べない。**外へ出す処理はこのファイルにだけ足す** (試験で見張る)
+//! - [`mail`]: 決まった文をメールで 1 通だけ送る口 (用件ごとに 1 通)
 //! - [`routes`]: オーナーだけの画面の API
 //!
 //! HubSpot のワークフローは動かさない。知らせの出るステージへは HubSpot では移さず、枠の中だけで「移した」とみなす。
@@ -26,6 +27,7 @@ pub mod config;
 pub mod crm;
 pub mod exclude;
 pub mod gate;
+pub mod mail;
 mod out;
 pub mod routes;
 pub mod store;
