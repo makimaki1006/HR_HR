@@ -33,6 +33,8 @@ pub const API_BASE: &str = "https://api.zoom.us/v2";
 const PAGE_SIZE: u32 = 100;
 /// 予定を読むページ数の上限。これでも続きがあれば、同じ会議が無いと言い切れないので作らない
 const MAX_PAGES: usize = 10;
+/// 見張りの表で、権限の返事を待つ上限 (画面は 15 秒で切り上げて表を全部消すので、それより十分短くする)
+const SCOPE_WAIT: Duration = Duration::from_secs(5);
 /// 通信を待つ上限
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -285,6 +287,15 @@ impl ZoomMeetings {
             .ok_or_else(|| "Zoom の応答に権限の一覧がありませんでした".into())
     }
 
+    /// 見張りの表のほかの行を待たせないよう、`wait` で切り上げる (切れたら「見られなかった」)
+    async fn missing_within(&self, wait: Duration) -> Result<Vec<String>, String> {
+        tokio::time::timeout(wait, self.missing())
+            .await
+            .unwrap_or_else(|_| {
+                Err("Zoom の返事が遅いので、権限を見られませんでした（10 分後に見直します）".into())
+            })
+    }
+
     /// 鍵を取りに行く (応答には鍵の値が入るので、ログにも画面にも出さない)
     async fn fetch_token(&self) -> Result<Value, MeetingError> {
         let r = self
@@ -414,7 +425,7 @@ pub fn from_env() -> Option<Arc<dyn MeetingCreator>> {
 }
 
 /// 見張りの表に出す 1 行 (管理者だけ)。本番の鍵で会議を作れるかを、**権限の名前だけ**で見る。
-/// 朝の知らせには入れない (会議の作成はまだ始めていないため)。10 分覚える
+/// 朝の知らせには入れない (会議の作成はまだ始めていないため)。読めなかったときも含めて 10 分覚える
 pub async fn scope_row() -> WatchRow {
     static LAST: tokio::sync::Mutex<Option<(Instant, WatchRow)>> =
         tokio::sync::Mutex::const_new(None);
@@ -425,7 +436,7 @@ pub async fn scope_row() -> WatchRow {
         }
     }
     let row = row_of(match ZoomMeetings::from_env() {
-        Some(z) => Some(z.missing().await),
+        Some(z) => Some(z.missing_within(SCOPE_WAIT).await),
         None => None,
     });
     *last = Some((Instant::now(), row.clone()));
@@ -581,6 +592,23 @@ mod tests {
         assert_eq!(row.state, WatchState::Stopped);
         assert!(row.note.contains("meeting:read:list_meetings:admin"));
         assert_eq!(row_of(None).state, WatchState::NotConfigured);
+    }
+
+    /// Zoom が返事をしなくても、見張りの表を待たせない
+    #[tokio::test]
+    async fn 返事が遅ければ切り上げて見られなかったにする() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let zoom = ZoomMeetings::for_test(&format!("http://{}", listener.local_addr().unwrap()));
+        // つながるが、応答を返さない
+        tokio::spawn(async move {
+            let _held = listener.accept().await;
+            std::future::pending::<()>().await;
+        });
+        let at = Instant::now();
+        let row = row_of(Some(zoom.missing_within(Duration::from_millis(100)).await));
+        assert!(at.elapsed() < Duration::from_secs(3));
+        assert_eq!(row.state, WatchState::Unseen);
+        assert!(row.note.contains("返事が遅い"), "{}", row.note);
     }
 
     /// **本物の Zoom に会議を 1 件作って消す**。人が決めて動かすときだけ (ふだんの試験では動かない)。
