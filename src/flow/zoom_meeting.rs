@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, FixedOffset};
 use serde_json::{json, Value};
 
+use super::watch::{WatchRow, WatchState};
+
 /// トークンを取りに行く所
 pub const TOKEN_URL: &str = "https://zoom.us/oauth/token";
 /// API の土台
@@ -31,8 +33,32 @@ pub const API_BASE: &str = "https://api.zoom.us/v2";
 const PAGE_SIZE: u32 = 100;
 /// 予定を読むページ数の上限。これでも続きがあれば、同じ会議が無いと言い切れないので作らない
 const MAX_PAGES: usize = 10;
+/// 見張りの表で、権限の返事を待つ上限 (画面は 15 秒で切り上げて表を全部消すので、それより十分短くする)
+const SCOPE_WAIT: Duration = Duration::from_secs(5);
 /// 通信を待つ上限
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 会議を作る口が使う権限 (何に使うか, 足りる権限の名前。左が新しいアプリの名前、右が古いアプリの名前)
+const NEEDED: [(&str, [&str; 2]); 2] = [
+    (
+        "会議を作る",
+        ["meeting:write:meeting:admin", "meeting:write:admin"],
+    ),
+    (
+        "これからの会議を読む",
+        ["meeting:read:list_meetings:admin", "meeting:read:admin"],
+    ),
+];
+
+/// 権限の一覧 (空白区切り) に足りないもの。足す名前は新しいアプリの方で書く
+pub fn missing_scopes(scope: &str) -> Vec<String> {
+    let have: std::collections::HashSet<&str> = scope.split_whitespace().collect();
+    NEEDED
+        .iter()
+        .filter(|(_, names)| !names.iter().any(|n| have.contains(n)))
+        .map(|(what, names)| format!("{what}（{}）", names[0]))
+        .collect()
+}
 
 /// 作りたい会議。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,6 +261,43 @@ impl ZoomMeetings {
                 return Ok(t.clone());
             }
         }
+        let v = self.fetch_token().await?;
+        let value = v
+            .get("access_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| before_create("Zoom の鍵の応答が読めませんでした"))?
+            .to_string();
+        let ttl = v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
+        *g = Some((
+            value.clone(),
+            Instant::now() + Duration::from_secs(ttl.saturating_sub(60)),
+        ));
+        Ok(value)
+    }
+
+    /// この鍵に足りない権限 (何に使うかと名前だけ)。会議は作らない・読まない
+    pub async fn missing(&self) -> Result<Vec<String>, String> {
+        let v = match self.fetch_token().await {
+            Ok(v) => v,
+            Err(_) => return Err("Zoom の鍵を取れなかったので、権限を見られませんでした".into()),
+        };
+        v.get("scope")
+            .and_then(Value::as_str)
+            .map(missing_scopes)
+            .ok_or_else(|| "Zoom の応答に権限の一覧がありませんでした".into())
+    }
+
+    /// 見張りの表のほかの行を待たせないよう、`wait` で切り上げる (切れたら「見られなかった」)
+    async fn missing_within(&self, wait: Duration) -> Result<Vec<String>, String> {
+        tokio::time::timeout(wait, self.missing())
+            .await
+            .unwrap_or_else(|_| {
+                Err("Zoom の返事が遅いので、権限を見られませんでした（10 分後に見直します）".into())
+            })
+    }
+
+    /// 鍵を取りに行く (応答には鍵の値が入るので、ログにも画面にも出さない)
+    async fn fetch_token(&self) -> Result<Value, MeetingError> {
         let r = self
             .http
             .post(&self.token_url)
@@ -249,21 +312,9 @@ impl ZoomMeetings {
         if !r.status().is_success() {
             return Err(before_create("Zoom の鍵を取れませんでした"));
         }
-        let v: Value = r
-            .json()
+        r.json()
             .await
-            .map_err(|_| before_create("Zoom の鍵の応答が読めませんでした"))?;
-        let value = v
-            .get("access_token")
-            .and_then(Value::as_str)
-            .ok_or_else(|| before_create("Zoom の鍵の応答が読めませんでした"))?
-            .to_string();
-        let ttl = v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
-        *g = Some((
-            value.clone(),
-            Instant::now() + Duration::from_secs(ttl.saturating_sub(60)),
-        ));
-        Ok(value)
+            .map_err(|_| before_create("Zoom の鍵の応答が読めませんでした"))
     }
 
     /// ホストの「これからの会議」から、同じアポの会議を探す (続きのページも読む)
@@ -373,6 +424,52 @@ pub fn from_env() -> Option<Arc<dyn MeetingCreator>> {
     ZoomMeetings::from_env().map(|c| Arc::new(c) as Arc<dyn MeetingCreator>)
 }
 
+/// 見張りの表に出す 1 行 (管理者だけ)。本番の鍵で会議を作れるかを、**権限の名前だけ**で見る。
+/// 朝の知らせには入れない (会議の作成はまだ始めていないため)。読めなかったときも含めて 10 分覚える
+pub async fn scope_row() -> WatchRow {
+    static LAST: tokio::sync::Mutex<Option<(Instant, WatchRow)>> =
+        tokio::sync::Mutex::const_new(None);
+    let mut last = LAST.lock().await;
+    if let Some((at, row)) = last.as_ref() {
+        if at.elapsed() < Duration::from_secs(600) {
+            return row.clone();
+        }
+    }
+    let row = row_of(match ZoomMeetings::from_env() {
+        Some(z) => Some(z.missing_within(SCOPE_WAIT).await),
+        None => None,
+    });
+    *last = Some((Instant::now(), row.clone()));
+    row
+}
+
+fn row_of(read: Option<Result<Vec<String>, String>>) -> WatchRow {
+    let (state, note) = match read {
+        None => (
+            WatchState::NotConfigured,
+            "Zoom の鍵がありません".to_string(),
+        ),
+        Some(Err(why)) => (WatchState::Unseen, why),
+        Some(Ok(m)) if m.is_empty() => (
+            WatchState::Ok,
+            "会議を作るのに要る権限はそろっています（名前だけを見ました。会議は作っていません）"
+                .to_string(),
+        ),
+        Some(Ok(m)) => (
+            WatchState::Stopped,
+            format!("Zoom のアプリに足りない権限: {}", m.join("・")),
+        ),
+    };
+    WatchRow {
+        source: "Zoom".into(),
+        name: "会議を作る権限".into(),
+        state,
+        last_at: None,
+        stopped_days: None,
+        note,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,6 +575,75 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         (ZoomMeetings::for_test(&format!("http://{addr}")), st)
+    }
+
+    #[test]
+    fn 足りない権限を名前で出す() {
+        let all = "phone:read:admin meeting:write:meeting:admin meeting:read:list_meetings:admin";
+        assert!(missing_scopes(all).is_empty());
+        assert!(missing_scopes("meeting:write:admin meeting:read:admin").is_empty());
+        // 似た名前 (1 件を読む権限) では足りない
+        let m = missing_scopes("meeting:write:meeting:admin meeting:read:meeting:admin");
+        assert_eq!(
+            m,
+            ["これからの会議を読む（meeting:read:list_meetings:admin）"]
+        );
+        let row = row_of(Some(Ok(m)));
+        assert_eq!(row.state, WatchState::Stopped);
+        assert!(row.note.contains("meeting:read:list_meetings:admin"));
+        assert_eq!(row_of(None).state, WatchState::NotConfigured);
+    }
+
+    /// Zoom が返事をしなくても、見張りの表を待たせない
+    #[tokio::test]
+    async fn 返事が遅ければ切り上げて見られなかったにする() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let zoom = ZoomMeetings::for_test(&format!("http://{}", listener.local_addr().unwrap()));
+        // つながるが、応答を返さない
+        tokio::spawn(async move {
+            let _held = listener.accept().await;
+            std::future::pending::<()>().await;
+        });
+        let at = Instant::now();
+        let row = row_of(Some(zoom.missing_within(Duration::from_millis(100)).await));
+        assert!(at.elapsed() < Duration::from_secs(3));
+        assert_eq!(row.state, WatchState::Unseen);
+        assert!(row.note.contains("返事が遅い"), "{}", row.note);
+    }
+
+    /// **本物の Zoom に会議を 1 件作って消す**。人が決めて動かすときだけ (ふだんの試験では動かない)。
+    /// `ZOOM_TRIAL_HOST` にホストのメールと、`ZOOM_*` の鍵を入れて `--ignored` で動かす。
+    /// 招待は送らない。30 日後の朝 7 時に作り、二重にならないことを見て消す
+    #[tokio::test]
+    #[ignore = "本物の Zoom に会議を作る"]
+    async fn 本物で1件作り二重にならず消せる() {
+        let host = std::env::var("ZOOM_TRIAL_HOST").expect("ZOOM_TRIAL_HOST");
+        let zoom = ZoomMeetings::from_env().expect("ZOOM_* の鍵");
+        let day = (chrono::Utc::now() + chrono::Duration::days(30)).format("%Y-%m-%d");
+        let req = MeetingRequest {
+            host_email: host,
+            topic: "HR_HR の試し（すぐ消します）".into(),
+            start: DateTime::parse_from_rfc3339(&format!("{day}T07:00:00+09:00")).unwrap(),
+            minutes: 15,
+        };
+        let first = zoom.create_or_find(&req).await.expect("1 回目");
+        // Zoom の一覧に出るまで少し待つ
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let second = zoom.create_or_find(&req).await;
+        let tok = zoom.bearer().await.expect("鍵");
+        let mut ids = vec![first.id.clone()];
+        ids.extend(second.iter().map(|m| m.id.clone()));
+        ids.dedup();
+        for id in &ids {
+            let r = (zoom.http.delete(format!("{API_BASE}/meetings/{id}")))
+                .bearer_auth(&tok)
+                .send()
+                .await
+                .expect("消す");
+            assert!(r.status().is_success(), "消せない: {}", r.status());
+        }
+        assert_eq!(ids.len(), 1, "2 回目も同じ会議");
+        assert!(zoom.find(&req).await.expect("一覧").is_none(), "消えている");
     }
 
     #[test]
