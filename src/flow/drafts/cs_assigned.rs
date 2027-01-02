@@ -423,7 +423,7 @@ fn zoom_status(status: u16) -> Result<(), ZoomState> {
 }
 
 /// 担当 1 人の Zoom の「これからの会議」（`GET /users/{メール}/meetings?type=upcoming`）。
-pub(super) async fn read_zoom(email: &str, now: DateTime<FixedOffset>) -> ZoomState {
+pub(crate) async fn read_zoom(email: &str, now: DateTime<FixedOffset>) -> ZoomState {
     let Some(zoom) = ZoomClient::from_env() else {
         return ZoomState::NotConfigured;
     };
@@ -852,7 +852,7 @@ pub(super) fn main_company(refs: &[AssociationRef]) -> Option<&AssociationRef> {
 }
 
 /// 取引の主の会社の名前。
-pub(super) async fn first_company(
+pub(crate) async fn first_company(
     hubspot: &HubSpotClient,
     assoc: &BTreeMap<String, (Vec<AssociationRef>, bool)>,
 ) -> Result<Option<String>, DraftError> {
@@ -900,7 +900,7 @@ pub(super) async fn contact_emails(
 
 /// HubSpot の担当者の JSON から氏名（姓 + 名。求人・アポへ写す担当名と同じ
 /// `consultant_webhook::owner_display_name` の形）。
-pub(super) fn owner_name_of(v: &Value) -> Option<String> {
+pub(crate) fn owner_name_of(v: &Value) -> Option<String> {
     let name = crate::hubspot::consultant_webhook::owner_display_name(
         v["lastName"].as_str().unwrap_or(""),
         v["firstName"].as_str().unwrap_or(""),

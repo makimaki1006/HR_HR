@@ -13,4 +13,8 @@ made: string,
 /**
  * 結果を入れるときに送り返す 2 つ
  */
-drafter: string, draft_id: string, can_settle: boolean, };
+drafter: string, draft_id: string, can_settle: boolean, 
+/**
+ * 「もう一度送る」を押せる
+ */
+can_resend: boolean, };
