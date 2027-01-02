@@ -32,7 +32,7 @@ use crate::crm::rbac::{self, CrmAccess};
 use crate::flow::actions::{self, FlowActionState};
 use crate::flow::records::Who;
 use crate::flow::roles::csrf_ok;
-use crate::flow::worker::{save_mark_at, undo_mark, Undo};
+use crate::flow::worker::Undo;
 use crate::flow::{FlowTask, FlowTasksResponse};
 use crate::AppState;
 
@@ -536,11 +536,12 @@ async fn mark_task(
     };
     let (db, key, done) = (audit.clone(), b.key.clone(), b.done);
     let again = flow.is_done(&key);
+    let marks = flow.clone();
     let saved = tokio::task::spawn_blocking(move || {
         if done {
-            save_mark_at(&db, &key, &email, again, at.with_timezone(&Utc)).is_ok()
+            (marks.save_mark(&db, &key, &email, again, at.with_timezone(&Utc))).is_ok()
         } else {
-            matches!(undo_mark(&db, &key, &email, true), Ok(Undo::Undone))
+            matches!(marks.undo_mark(&db, &key, &email, true), Ok(Undo::Undone))
         }
     })
     .await;
