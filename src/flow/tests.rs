@@ -2525,6 +2525,43 @@ fn j20は公開中の求人があれば出さず_j20bは残りがあるときだ
     run.one("J20b", &[deal(None, None)]);
 }
 
+/// D318: 確かめる求人が無ければ理由を書き、「直しが要る」なら直す行に変え、公開中の求人の確認がそろえば続きの行を出す
+#[test]
+fn 掲載前の確認は_理由と直しと_ほかの媒体に載せる続きを出す() {
+    use super::detect::{FIX_LISTINGS, LIVE_LISTING, NO_CHECK_LISTING, PENDING_LISTING};
+    let run = Run::new();
+    let deal = |live: &str, pending: &str, ok: &str, fix: Option<&str>| {
+        let mut r = staged(
+            "92",
+            NOU,
+            "52016154",
+            "2026-12-01T01:00:00Z",
+            &[("consultant", "201"), ("record:prepublish_ok", ok)],
+        );
+        r.props.insert(LIVE_LISTING.into(), live.into());
+        r.props.insert(PENDING_LISTING.into(), pending.into());
+        r.props
+            .extend(fix.map(|n| (FIX_LISTINGS.to_string(), n.to_string())));
+        r
+    };
+    let action = |d| run.one("J20b", &[d]).action;
+    assert!(action(deal("no", "no", "", None)).contains(NO_CHECK_LISTING));
+    assert!(!action(deal("yes", "yes", "", None)).contains(NO_CHECK_LISTING));
+    let fix = action(deal("yes", "yes", "", Some("2")));
+    assert!(
+        fix.starts_with("今の求人を直して") && fix.contains("2 件"),
+        "{fix}"
+    );
+    // 確認がそろう前は、公開中の求人がある取引に J20 を出さない (D241)
+    run.none("J20", &[deal("yes", "yes", "", None)]);
+    let next = run.one("J20", &[deal("yes", "yes", "2026-12-14", None)]);
+    assert!(next.action.contains("ほかの媒体"), "{}", next.action);
+    assert_eq!(next.due_on, "2026-12-21", "確認した日の 5 営業日後");
+    // 公開中の求人が無ければ、今までの行のまま
+    let plain = run.one("J20", &[deal("no", "yes", "2026-12-14", None)]);
+    assert!(!plain.action.contains("ほかの媒体"), "{}", plain.action);
+}
+
 /// D133: 保存した決まりの表に新しい欄 (live_listing) が無ければ、今までの形で出し、画面に知らせる
 #[test]
 fn 保存した表にlive_listingが無ければ今の形で出して知らせる() {

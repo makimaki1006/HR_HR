@@ -375,13 +375,15 @@ fn in_scope(rule: &ResolvedRule, r: &FlowRecord, owners: &HashMap<String, OwnerI
     }) {
         return false;
     }
-    // 公開中の求人がある取引には出さない (D241。読めなければ印が無いので出る)
+    // 公開中の求人がある取引には出さない (D241。読めなければ印が無いので出る)。
+    // 掲載前の確認がそろった取引だけは、ほかの媒体に載せる続きとして出す (D318)
     if (rule.rule.live_listing.as_ref()).is_some_and(|l| l.hide)
         && r.prop(LIVE_LISTING) == Some("yes")
+        && after_check(rule, r).is_none()
     {
         return false;
     }
-    // 公開中の求人があり、これから公開する求人が残っていない取引には出さない (D133。読めなければ印が無いので出る)
+    // 公開中の求人があり、確かめる求人が無い取引には出さない (D133。読めなければ印が無いので出る)
     if rule
         .rule
         .live_listing
@@ -922,8 +924,31 @@ pub const MANY_COMPANY_DEALS_NOTE: &str =
 /// 決まりだけ読み取り側が入れる。求人を読めなければ入れない (今の形のまま出す。D133)
 pub const LIVE_LISTING: &str = "flow_live_listing";
 
-/// 取引に、これから公開する求人 (公開中でも公開終了でもない求人) が残っているか (`"yes"` / `"no"`)。入れ方は [`LIVE_LISTING`] と同じ
+/// 取引に、掲載前に確かめる求人 ([`is_target`](super::drafts::prepublish::is_target)) があるか (`"yes"` / `"no"`)。
+/// 入れ方は [`LIVE_LISTING`] と同じ
 pub const PENDING_LISTING: &str = "flow_pending_listing";
+
+/// 掲載前に確かめる求人の番号 (`,` でつなぐ)。入れ方は [`LIVE_LISTING`] と同じ
+pub const CHECK_LISTINGS: &str = "flow_check_listings";
+
+/// そのうち「直しが要る」と入れて、まだ確認が済んでいない件数 (無ければ入れない)
+pub const FIX_LISTINGS: &str = "flow_fix_listings";
+
+/// 確かめる求人が 1 件も無い行に添える理由 (D318)
+pub const NO_CHECK_LISTING: &str = "確かめる求人がまだ登録されていません";
+
+/// 公開中の求人があり、掲載前の確認がそろった取引での行の形と、確認した日 (D318)
+fn after_check<'a>(
+    rule: &'a ResolvedRule,
+    r: &FlowRecord,
+) -> Option<(&'a super::rules::AfterCheckSpec, NaiveDate)> {
+    let spec = rule.rule.live_listing.as_ref()?.after_check.as_ref()?;
+    (r.prop(LIVE_LISTING) == Some("yes")).then_some(())?;
+    Some((spec, day_of(r, CHECKED_ON)?))
+}
+
+/// 掲載前の確認がそろった日 ([`super::records::attach`] が付ける)
+const CHECKED_ON: &str = "record:prepublish_ok";
 
 /// 同じ会社の取引 (`r.company_deals`) だけで、次の契約を見る条件が「出さない」に決まるか。
 /// 一部の取引が返らなかった回に、返った取引だけで答えが決まるかを見る。
@@ -1475,6 +1500,11 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
     // 集計の行は代表の記録の項目で期限を決めない
     let one = r.filter(|_| b.count.is_none());
     let due = due_of(rule, one, b.visible, ctx);
+    // 確認した日から数える (公開中の求人は、元の期限を過ぎてから確かめることが多い)
+    let due = match one.and_then(|r| after_check(rule, r)) {
+        Some((s, day)) => due.max(ctx.cal.add(day, s.business_days)),
+        None => due,
+    };
     let on_day = (rule.rule.on_day.as_ref())
         .filter(|d| one.and_then(|r| day_of(r, &d.property)) == Some(ctx.today()));
     let due = if on_day.is_some() { ctx.today() } else { due };
@@ -1579,8 +1609,21 @@ fn row_action(rule: &ResolvedRule, r: Option<&FlowRecord>) -> String {
     let held = (rule.rule.mtg_held.as_ref())
         .zip(r.and_then(|r| r.prop(MTG_HELD)))
         .map(|(m, day)| format!("{}（{day} の MTG の記録があります）", m.action));
+    let checks = (rule.rule.live_listing.as_ref()).is_some_and(|l| l.only_pending);
+    let fixes = r.filter(|_| checks).and_then(|r| r.prop(FIX_LISTINGS));
+    let none = checks
+        && r.is_some_and(|r| {
+            r.prop(LIVE_LISTING) == Some("no") && r.prop(PENDING_LISTING) == Some("no")
+        });
+    let after = r.and_then(|r| after_check(rule, r)).map(|(s, _)| s);
     let mut base = match held {
         Some(h) => h,
+        None if fixes.is_some() => format!(
+            "今の求人を直してから、確認の記録を入れる（直しが要る求人が {} 件）",
+            fixes.unwrap_or_default()
+        ),
+        None if none => format!("{}（{NO_CHECK_LISTING}）", rule.rule.action),
+        None if after.is_some() => after.map(|s| s.action.clone()).unwrap_or_default(),
         None => live.or(short).unwrap_or(&rule.rule.action).to_string(),
     };
     // 「再契約の先」の一覧と同じ、かける前に確かめること (D150)

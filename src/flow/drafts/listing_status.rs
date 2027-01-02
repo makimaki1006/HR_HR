@@ -26,6 +26,7 @@ use super::switch::{FlowSwitchMode, Switch};
 use super::*;
 use crate::crm::pending;
 use crate::db::turso_http::ToSqlTurso;
+use crate::handlers::job_copy_live::transfer::live::{self, TransferLive};
 use crate::hubspot::deep_link;
 use crate::hubspot::RecordType;
 
@@ -39,6 +40,10 @@ pub struct ListingRow {
     pub status: String,
     /// その状態に入った時刻（HubSpot の値のまま）
     pub entered_at: String,
+    /// 公開の開始日。空なら HubSpot に登録された日（日本時間。[`listed_on`]）
+    pub listed_on: Option<chrono::NaiveDate>,
+    /// HRハッカーの求人票か（転載案はこの求人票からだけ作れる）
+    pub hrh: bool,
     /// 保存してある求人の案（掲載前の確認が見る原稿）が、まだ HubSpot の本文に入っていない
     pub draft_not_in_body: bool,
     /// 保存してある求人の案の画像が、本文の画像と違う (画像は比べていないと知らせる)
@@ -103,18 +108,35 @@ pub struct Inputs {
     pub listings_truncated: bool,
     pub runs: Option<Vec<AutoRun>>,
     pub transfer: Option<TransferRows>,
+    /// 元の求人ごとの、転載先の媒体で公開中の求人（D321）。読めなかったとき None
+    pub live: Option<HashMap<String, Vec<TransferLive>>>,
     pub now: DateTime<FixedOffset>,
 }
 
 /// 求人の HubSpot オブジェクト。
 const LISTING: &str = "0-420";
-const LISTING_PROPERTIES: [&str; 5] = [
+const LISTING_PROPERTIES: [&str; 8] = [
+    LISTING_CREATED,
+    LISTING_OPENED,
+    "id_hrhakkaa",
     "hs_name",
     "kyuujin_status",
     "hs_v2_date_entered_current_stage",
     HRH_BODY,
     crate::job_gen::drafts::FACTS,
 ];
+/// 求人票が HubSpot に登録された日時
+pub(crate) const LISTING_CREATED: &str = "hs_createdate";
+/// 媒体で公開を始めた日時 (AirWork の求人票では空のことが多い)
+pub(crate) const LISTING_OPENED: &str = "koukai_kaishi_nichiji";
+
+/// いつからの求人か: 公開の開始日、空なら HubSpot に登録された日。
+/// 前から出ていた求人が後から登録されることがあるので、公開の開始日を先に見る（D321）
+pub(crate) fn listed_on(opened: &str, created: &str) -> Option<chrono::NaiveDate> {
+    use super::super::detect::{jst, parse_hubspot_time};
+    (parse_hubspot_time(opened).or_else(|| parse_hubspot_time(created)))
+        .map(|t| t.with_timezone(&jst()).date_naive())
+}
 /// HRハッカーの本文 (確認した原稿が入っているかを見る)
 const HRH_BODY: &str = "hrh_kyuujinhyou_honbun";
 /// 1 案件で読む求人の上限。超えた分は読まず、warnings に書く（黙って切らない）。
@@ -122,7 +144,7 @@ pub(crate) const MAX_LISTINGS: usize = 50;
 /// 求人ごとの状態を sources に出す上限。
 const MAX_LISTING_SOURCES: usize = 10;
 /// 掲載中の求人の状態の値（HubSpot の `kyuujin_status`）。
-const LIVE: &str = "公開中";
+pub(crate) const LIVE: &str = "公開中";
 
 /// 掲載前の確認が OK になった求人の転載案を、自動で用意するか (A30。既定 off。`auto` で動く)。
 /// 用意するのは案まで (確認・媒体に入れる・公開は人)。HubSpot にも媒体にも書かない
@@ -167,7 +189,7 @@ impl Drafter for ListingStatus {
         "初稿・転載案・掲載の動き"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        &["J20"]
+        &["J20", "J20b"]
     }
     fn build<'a>(
         &'a self,
@@ -189,9 +211,15 @@ impl Drafter for ListingStatus {
                 ),
                 None => (None, None),
             };
+            let sources: Vec<String> = (listings.iter())
+                .filter(|l| l.hrh && l.status != super::prepublish::NOT_TARGET_STATUS)
+                .map(|l| l.id.clone())
+                .collect();
+            let live = live::of(ctx.hubspot()?, &sources).await.ok();
             Ok(assemble(
                 task,
                 &Inputs {
+                    live,
                     listings,
                     listings_truncated,
                     runs,
@@ -250,6 +278,8 @@ pub(crate) async fn read_listings_counted(
             title: prop(&r, "hs_name"),
             status: prop(&r, "kyuujin_status"),
             entered_at: prop(&r, "hs_v2_date_entered_current_stage"),
+            listed_on: listed_on(&prop(&r, LISTING_OPENED), &prop(&r, LISTING_CREATED)),
+            hrh: !prop(&r, "id_hrhakkaa").is_empty(),
             draft_not_in_body: super::prepublish_check::saved_draft_not_in_body(
                 &prop(&r, crate::job_gen::drafts::FACTS),
                 &prop(&r, HRH_BODY),
@@ -457,6 +487,15 @@ fn first_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
             source: SOURCE,
             done: false,
         }
+    } else if input.listings.iter().any(|l| l.status == LIVE) {
+        // 自動作成を使わずに登録した求人がもう公開中なら、初稿から作り直すことはない
+        Step {
+            label: "初稿",
+            state: "公開中の求人があります（自動作成の記録はありません）".into(),
+            next: None,
+            source: SOURCE,
+            done: true,
+        }
     } else {
         Step {
             label: "初稿",
@@ -577,6 +616,16 @@ fn second_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
                 next: Some("直した案を HubSpot の求人票の本文に入れてから、掲載前の確認をし直します。入るまで、転載案は作りません（古い本文から作らないため）".into()),
                 source: SOURCE,
                 done: false,
+            };
+        }
+        if input.listings.iter().any(|l| l.status == LIVE) && !input.listings.iter().any(|l| l.hrh)
+        {
+            return Step {
+                label: "転載案",
+                state: "作れません（HRハッカーの求人票がありません）".into(),
+                next: Some("転載案は HRハッカーの求人票からだけ作れます。ほかの媒体に載せるなら、媒体の画面で作ります".into()),
+                source: SOURCE,
+                done: true,
             };
         }
         return Step {
@@ -756,7 +805,11 @@ fn fourth_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
         Step {
             label: "媒体に入れる",
             state: "記録がありません".into(),
-            next: Some("CS が媒体に入れます（公開は人が押します）".into()),
+            next: Some(if input.listings.iter().any(|l| l.status == LIVE) {
+                "CS が媒体に入れます（公開は人が押します）。ほかの媒体に載せないなら、取引のステージを「求人出稿完了」に移します".into()
+            } else {
+                "CS が媒体に入れます（公開は人が押します）".into()
+            }),
             source: SOURCE,
             done: false,
         }
@@ -838,6 +891,54 @@ fn fifth_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
     }
 }
 
+/// 転載先の媒体でもう公開中の求人を見る（D321）。
+/// - 同じ求人がある媒体: 「もう公開中です」の欄を返し、その媒体の案を数えから外す（載せるよう促さない）
+/// - 決めきれない・読めなかった: 先頭の注意に書く
+///
+/// HR_HR から入れた記録のある媒体は、公開中なのが当たり前なので、そのまま数える
+fn already_live(input: &Inputs, warnings: &mut Vec<String>) -> (Vec<FlowDraftField>, Inputs) {
+    let mut kept = input.clone();
+    let Some(live) = &input.live else {
+        warnings.push("AirWork・リクロジで公開中の求人を読めませんでした。二重に載せないよう、この 2 つの媒体の転載案は作りません。少し待ってから作り直してください".into());
+        return (vec![], kept);
+    };
+    let media: HashMap<_, _> = crate::job_gen::transfer::media().into_iter().collect();
+    let posted = |listing: &str, medium: &str| {
+        (input.transfer.iter().flat_map(live_posts))
+            .any(|p| p.listing_id == listing && p.medium == medium)
+    };
+    let mut fields = Vec::new();
+    for l in &input.listings {
+        for m in live.get(&l.id).into_iter().flatten() {
+            if posted(&l.id, &m.medium) {
+                continue;
+            }
+            let name = media.get(m.medium.as_str()).copied().unwrap_or(&m.medium);
+            let jobs: Vec<String> = (m.jobs.iter())
+                .map(|j| format!("{}（{}・求人 {}）", j.title, j.place, j.listing_id))
+                .collect();
+            let jobs = jobs.join("、");
+            if !m.same {
+                warnings.push(format!(
+                    "{name}に公開中の求人があります。「{}」と同じ求人でないか確かめてください: {jobs}",
+                    listing_label(l)
+                ));
+                continue;
+            }
+            fields.push(FlowDraftField {
+                label: format!("{name}（{}）", listing_label(l)),
+                current: Some(format!("もう公開中です: {jobs}")),
+                proposed: Some("この媒体の転載案は作りません（載せなくてよい）".into()),
+                source: "HubSpot の求人票の kyuujin_status".into(),
+            });
+            if let Some(t) = &mut kept.transfer {
+                (t.drafts).retain(|d| d.listing_id != l.id || d.medium != m.medium);
+            }
+        }
+    }
+    (fields, kept)
+}
+
 fn listing_url(portal: &str, id: &str) -> String {
     format!("https://app.hubspot.com/contacts/{portal}/record/{LISTING}/{id}/")
 }
@@ -846,6 +947,8 @@ fn listing_url(portal: &str, id: &str) -> String {
 pub fn assemble(task: &FlowTask, input: &Inputs) -> Vec<FlowDraft> {
     let portal = deep_link::hubspot_portal_id();
     let mut warnings: Vec<String> = Vec::new();
+    let (already, kept) = already_live(input, &mut warnings);
+    let input = &kept;
     if input.listings_truncated {
         warnings.push(format!(
             "求人が {MAX_LISTINGS} 件を超えています。最初の {MAX_LISTINGS} 件だけ見ています"
@@ -858,14 +961,14 @@ pub fn assemble(task: &FlowTask, input: &Inputs) -> Vec<FlowDraft> {
         fourth_step(input, &mut warnings),
         fifth_step(input, &mut warnings),
     ];
-    let fields: Vec<FlowDraftField> = steps
-        .iter()
+    let fields: Vec<FlowDraftField> = (steps.iter())
         .map(|s| FlowDraftField {
             label: s.label.to_string(),
             current: Some(s.state.clone()),
             proposed: s.next.clone(),
             source: s.source.to_string(),
         })
+        .chain(already)
         .collect();
     // 止まっている所 = 終わっていない一番前の工程
     let stopped = steps.iter().find(|s| !s.done).map(|s| s.label);

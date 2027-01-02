@@ -44,14 +44,20 @@ fn 記録の状態ごとに次にやることを出す() {
     let rows = vec![
         Row {
             listing: listing("1001"),
+            target: true,
+            fix: None,
             record: Some(record("1001", "2026-12-20")),
         },
         Row {
             listing: listing("1002"),
+            target: true,
+            fix: None,
             record: None,
         },
         Row {
             listing: listing("1004"),
+            target: true,
+            fix: None,
             record: Some(record("1004", "{壊れた値")),
         },
     ];
@@ -103,6 +109,8 @@ fn 記録の状態ごとに次にやることを出す() {
 fn 記録を読めなかったときは記録なしと言わない() {
     let rows = vec![Row {
         listing: listing("1001"),
+        target: true,
+        fix: None,
         record: None,
     }];
     let d = &assemble(&task(), &rows, false, true)[0];
@@ -122,6 +130,8 @@ fn 対象の求人が全部公開終了なら対象が無いと書く() {
     ended.status = "公開終了".into();
     let rows = vec![Row {
         listing: ended,
+        target: false,
+        fix: None,
         record: None,
     }];
     let d = &assemble(&task(), &rows, false, false)[0];
@@ -138,10 +148,14 @@ fn 公開終了の求人は確認の対象に数えない() {
     let rows = vec![
         Row {
             listing: listing("1001"),
+            target: true,
+            fix: None,
             record: Some(record("1001", "2026-12-20")),
         },
         Row {
             listing: ended,
+            target: false,
+            fix: None,
             record: None,
         },
     ];
@@ -166,7 +180,7 @@ fn 求人が無ければwarningsに出す() {
     );
     assert_eq!(
         out[0].warnings,
-        vec!["この案件に求人がありません。".to_string()]
+        vec!["確かめる求人がまだ登録されていません。".to_string()]
     );
 }
 
@@ -175,6 +189,8 @@ fn 求人が多いときは切ったことをwarningsに出す() {
     let rows: Vec<Row> = (0..(MAX_LISTINGS + 5))
         .map(|i| Row {
             listing: listing(&format!("10{i:02}")),
+            target: true,
+            fix: None,
             record: None,
         })
         .collect();
@@ -200,10 +216,14 @@ fn 同じ求人名でも欄の名前を区別する() {
     let rows = vec![
         Row {
             listing: a,
+            target: true,
+            fix: None,
             record: None,
         },
         Row {
             listing: b,
+            target: true,
+            fix: None,
             record: None,
         },
     ];
@@ -293,4 +313,67 @@ async fn 取引以外には出さない() {
         .await
         .expect_err("取引以外は断る");
     assert_eq!(err.0, "この下書きは取引の「やること」にだけ出せます");
+}
+
+fn day(s: &str) -> NaiveDate {
+    s.parse().unwrap()
+}
+
+/// D318: 公開中の求人は、契約の始まりから後 (分からなければ直近 30 日) に登録されたものだけを確かめる
+#[test]
+fn 確かめる求人の決まり() {
+    let today = day("2026-12-31");
+    let from = check_from(Some(day("2026-12-10")), today);
+    assert!(is_target("公開中", Some(day("2026-12-10")), from));
+    assert!(!is_target("公開中", Some(day("2026-12-09")), from));
+    assert!(!is_target("公開中", None, from));
+    // これから公開する求人は、登録の日によらない。終わった求人は入れない
+    assert!(is_target("公開前", Some(day("2026-01-01")), from) && is_target("", None, from));
+    assert!(!is_target("公開終了", Some(today), from));
+    // 分からない・まだ始まっていない契約は、直近 30 日
+    for start in [None, Some(day("2027-01-10"))] {
+        assert_eq!(check_from(start, today), day("2026-12-01"));
+    }
+}
+
+/// D321: 前から公開されていた求人が後から登録されても、公開の開始日で外す。空なら登録日で見る
+#[test]
+fn 公開の開始日を登録日より先に見る() {
+    use super::super::listing_status::listed_on;
+    let created = "2026-12-23T01:00:00Z";
+    let opened = listed_on("2026-12-15T00:00:00Z", created);
+    assert_eq!(opened, Some(day("2026-12-15")));
+    assert!(!is_target("公開中", opened, day("2026-12-18")));
+    assert_eq!(listed_on("", created), Some(day("2026-12-23")));
+}
+
+#[test]
+fn 前から公開中の求人は数えず_直しが要る求人はそう出す() {
+    let mut old = listing("1002");
+    old.status = "公開中".into();
+    let mut fixing = listing("1001");
+    fixing.status = "公開中".into();
+    let rows = [
+        Row {
+            listing: fixing,
+            target: true,
+            fix: Some(record("1001", "2026-12-20")),
+            ..Default::default()
+        },
+        Row {
+            listing: old,
+            ..Default::default()
+        },
+    ];
+    let d = &assemble(&task(), &rows, false, false)[0];
+    assert_eq!(
+        field(d, "確認済みの求人").current.as_deref(),
+        Some("0 / 1 件（前から公開中の 1 件は数えない）")
+    );
+    let current = |label: &str| field(d, label).current.as_deref();
+    assert_eq!(current("合成求人1001（求人 1001）"), Some("直しが要る"));
+    assert_eq!(
+        current("合成求人1002（求人 1002）"),
+        Some("対象外（この契約の前から公開中）")
+    );
 }

@@ -92,6 +92,7 @@ fn inputs(
         listings_truncated: false,
         runs,
         transfer,
+        live: Some(HashMap::new()),
         now: now(),
     }
 }
@@ -214,6 +215,74 @@ fn 全部進んでいれば止まっている所は無い() {
         d.sources[2].url.as_deref(),
         Some("/app/job-copy?deal=9001&listing=1001")
     );
+}
+
+/// D318: 自動作成を使わずに登録された公開中の求人では、初稿で止まっていると言わない
+#[test]
+fn 公開中の求人は初稿で止めず_転載案を作れない求人票ならそう書く() {
+    for (hrh, want) in [(true, "まだありません"), (false, "作れません")] {
+        let mut l = listing("1001", "公開中");
+        l.hrh = hrh;
+        let rows = inputs(vec![l], Some(vec![]), Some(TransferRows::default()));
+        let d = &assemble(&task(), &rows)[0];
+        let current = |label: &str| field(d, label).current.clone().unwrap();
+        assert!(current("初稿").contains("公開中の求人があります"));
+        assert!(current("転載案").starts_with(want), "{}", current("転載案"));
+        let post = field(d, "媒体に入れる").proposed.as_deref().unwrap();
+        assert!(post.contains("載せないなら"), "{post}");
+    }
+}
+
+/// D321: 同じ求人がもう公開中の媒体は「もう公開中です」と出して案を数えず、決めきれない・読めないときは先頭に書く
+#[test]
+fn もう公開中の媒体は載せるよう促さない() {
+    use crate::handlers::job_copy_live::transfer::live::TransferLiveJob;
+    let live = |same| {
+        let job = TransferLiveJob {
+            listing_id: "2001".into(),
+            title: "架空の求人".into(),
+            place: "見本市".into(),
+        };
+        let medium = TransferLive {
+            medium: "airwork".into(),
+            same,
+            jobs: vec![job],
+        };
+        Some(HashMap::from([("1001".to_string(), vec![medium])]))
+    };
+    let made = |live, posts| {
+        let mut i = inputs(
+            vec![listing("1001", "公開中")],
+            Some(vec![run("done")]),
+            Some(TransferRows {
+                drafts: vec![draft_row(CONFIRMED)],
+                posts,
+            }),
+        );
+        i.live = live;
+        assemble(&task(), &i).remove(0)
+    };
+    let current = |d: &FlowDraft, l: &str| field(d, l).current.clone().unwrap();
+    let d = made(live(true), vec![]);
+    let note = current(&d, "AirWork（合成求人1001）");
+    assert!(note.starts_with("もう公開中です: 架空の求人"), "{note}");
+    assert_eq!(current(&d, "確認"), "確認する案がありません");
+    let d = made(live(false), vec![]);
+    assert!(
+        d.warnings[0].contains("同じ求人でないか確かめてください"),
+        "{:?}",
+        d.warnings
+    );
+    assert_eq!(current(&d, "確認"), "確認済み（2026-12-14）");
+    let d = made(None, vec![]);
+    assert!(
+        d.warnings[0].contains("読めませんでした"),
+        "{:?}",
+        d.warnings
+    );
+    // HR_HR から入れて公開された求人なら、済んだ工程として数える
+    let d = made(live(true), vec![post_row("p1", "posted", "public", "")]);
+    assert!(d.title.contains("すべて進んでいます"), "{}", d.title);
 }
 
 #[test]

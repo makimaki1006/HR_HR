@@ -181,6 +181,67 @@ async fn 公開終了の求人は検査しない() {
     assert_eq!(field(&out[0], "転載案"), "読めませんでした");
 }
 
+/// D318: 契約の始まりから後に登録された公開中の求人も検査し、もう公開中だと書く
+#[tokio::test]
+async fn 契約の後に登録された公開中の求人も検査する() {
+    let listing = |created: &str| {
+        json!({"kyuujin_status": "公開中", "hs_createdate": created, "id_hrhakkaa": "1",
+               HRH_BODY: "案件名：架空"})
+    };
+    for (start, want) in [
+        (Some("2026-12-01"), vec!["listing-11"]),
+        (Some("2026-08-01"), vec!["listing-11", "listing-12"]),
+        // 始まりが分からなければ、直近 30 日 (今日は 12/15)
+        (None, vec!["listing-11"]),
+        (Some("2026-12-14"), vec!["none"]),
+    ] {
+        let mut f = fake::FakeHubSpot::default();
+        f.link("deals", LISTING, "9001", &["11", "12"]);
+        f.object("deals", "9001", json!({"contract_start_date": start}));
+        f.object(LISTING, "11", listing("2026-12-10T01:00:00Z"));
+        f.object(LISTING, "12", listing("2026-10-10T01:00:00Z"));
+        let (_, client) = fake::start(f).await;
+        let mut ctx = DraftCtx::for_test(Some(Arc::new(client)), None);
+        ctx.records = vec![FlowRecordValue {
+            deal_id: "9001".into(),
+            kind: PREPUBLISH_FIX.into(),
+            sub_id: "11".into(),
+            value: "2026-12-14".into(),
+            by: "cs@example.test".into(),
+            at: String::new(),
+        }];
+        let out = DRAFTER.build(&task(), &ctx).await.unwrap();
+        let ids: Vec<&str> = out.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, want, "{start:?}");
+        let warnings = out[0].warnings.join(" ");
+        assert_eq!(
+            warnings.contains("直近 30 日"),
+            start.is_none(),
+            "{warnings}"
+        );
+        if want == ["none"] {
+            assert!(warnings.contains("確かめる求人がまだ登録されていません"));
+            continue;
+        }
+        assert_eq!(field(&out[0], "公開の状態"), "もう公開中です");
+        assert!(out[0].title.ends_with("公開中）"), "{}", out[0].title);
+        assert!(warnings.contains("直しが要る求人です"), "{warnings}");
+        let fix = out[0].sources.last().unwrap().url.as_deref();
+        assert_eq!(fix, Some("/app/job-copy?deal=9001&listing=11"));
+    }
+}
+
+#[test]
+fn 公開中の求人には次に起きることを書き分ける() {
+    let next = |hrh, mode| {
+        let l = ListingRow { hrh, ..listing() };
+        live_field(&l, mode).proposed.unwrap()
+    };
+    assert!(next(true, FlowSwitchMode::Auto).contains("載せる案を作ります"));
+    assert!(next(true, FlowSwitchMode::Off).contains("案件管理で作ります"));
+    assert!(next(false, FlowSwitchMode::Auto).contains("HRハッカーの求人票からだけ"));
+}
+
 #[tokio::test]
 async fn 返らなかった求人を黙って消さない() {
     for back in [1, 0] {

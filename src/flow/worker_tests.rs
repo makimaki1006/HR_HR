@@ -3533,8 +3533,15 @@ async fn 全部の決まりを動かしても_起動した直後の1周の検索
 /// 求人の結び付きと状態だけを返す偽の HubSpot
 async fn listings_fake(req: Request<Body>) -> Json<Value> {
     let link = |from: &str, to: &[&str]| json!({"from": {"id": from}, "to": to.iter().map(|l| json!({"toObjectId": l.parse::<i64>().unwrap()})).collect::<Vec<_>>()});
-    let listing =
-        |id: &str, status: &str| json!({"id": id, "properties": {"kyuujin_status": status}});
+    // 求人の番号の終わりが 2 の公開中の求人は前からのもの、3 は契約の後に登録されたもの
+    let listing = |id: &str, status: &str| {
+        let created = if id.ends_with('3') {
+            "2026-12-10T01:00:00Z"
+        } else {
+            "2026-10-01T01:00:00Z"
+        };
+        json!({"id": id, "properties": {"kyuujin_status": status, "hs_createdate": created}})
+    };
     Json(match req.uri().path() {
         "/crm/v4/associations/deals/0-420/batch/read" => json!({"results": [
             link("1", &["11", "12"]),
@@ -3542,18 +3549,20 @@ async fn listings_fake(req: Request<Body>) -> Json<Value> {
             link("3", &["31", "32"]),
             link("4", &[]),
             link("5", &["51", "52"]),
+            link("6", &["61", "63"]),
         ]}),
         "/crm/v3/objects/0-420/batch/read" => json!({"results": [
             listing("22", "公開中"),
             listing("32", "公開終了"),
             listing("52", "公開前"),
+            listing("63", "公開中"),
         ]}),
         p => panic!("想定外: {p}"),
     })
 }
 
 #[tokio::test]
-async fn 求人ごとの記録は_これから公開する求人の全部にあるときだけそろう() {
+async fn 求人ごとの記録は_確かめる求人の全部にあるときだけそろう() {
     let base = spawn(Router::new().fallback(listings_fake)).await;
     let client = HubSpotClient::new("fake-key".into(), &base, ClientOptions::default()).unwrap();
     let has = |ids: &[&'static str]| {
@@ -3561,7 +3570,8 @@ async fn 求人ごとの記録は_これから公開する求人の全部にあ�
             .copied()
             .collect::<std::collections::HashSet<_>>()
     };
-    // 1 = 全部にある / 2 = 無いのは公開中の求人だけ (D148。公開中の求人には求めない) / 3 = 無いのは終わった求人だけ /
+    // 6 = 契約の後に登録された公開中の求人に無い (D318)
+    // 1 = 全部にある / 2 = 無いのは前から公開中の求人だけ (D148) / 3 = 無いのは終わった求人だけ /
     // 4 = 求人が結び付いていない / 5 = これから公開する求人 (公開前) に無い
     let recorded = std::collections::HashMap::from([
         ("1", has(&["11", "12"])),
@@ -3569,11 +3579,21 @@ async fn 求人ごとの記録は_これから公開する求人の全部にあ�
         ("3", has(&["31"])),
         ("4", has(&["41"])),
         ("5", has(&["51"])),
+        ("6", has(&["61"])),
     ]);
+    let day = |s: &str| s.parse::<chrono::NaiveDate>().unwrap();
+    let starts = ["2", "6"].map(|d| (d.to_string(), day("2026-12-01")));
+    let starts = std::collections::HashMap::from(starts);
     let mut stats = Default::default();
-    let done = super::read::complete_listing_records(&client, &recorded, &mut stats)
-        .await
-        .unwrap();
+    let done = super::read::complete_listing_records(
+        &client,
+        &recorded,
+        &starts,
+        day("2026-12-31"),
+        &mut stats,
+    )
+    .await
+    .unwrap();
     let mut done: Vec<_> = done.into_iter().collect();
     done.sort();
     assert_eq!(done, ["1", "2", "3"]);

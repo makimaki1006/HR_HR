@@ -170,7 +170,8 @@ const PROPERTIES: &[(&str, &str)] = &[
         "hs_object_id hs_name kyuujin_status hs_v2_date_entered_current_stage saishuu_csv_kenshutsu_bi url_hrhakkaa \
          url_airwork id_hrhakkaa id_airwork id_reclogi reclogi_moto_hr_kyuujin_id indeed_weekly_perf \
          airwork_weekly_perf koukai_kaishi_nichiji koukai_shuuryou_nichiji hrh_kyuujinhyou_honbun \
-         aw_kyuujinhyou_honbun todoufuken jobgen_draft_facts tantou_consultant",
+         aw_kyuujinhyou_honbun todoufuken jobgen_draft_facts tantou_consultant hs_createdate id_shop_hrhakkaa \
+         hrh_kyuujinhyou_gazou shikuchouson kinmuchi_juusho qinwude airwork_account_login_id",
     ),
     ("companies", "hs_object_id name domain website"),
     ("contacts", "hs_object_id email firstname lastname"),
@@ -738,6 +739,7 @@ type Want<'a> = (&'a str, &'a str, &'a str);
 struct Chain {
     name: &'static str,
     client: Arc<HubSpotClient>,
+    base: String,
     world: Shared,
     flow: FlowState,
     audit: AuditDb,
@@ -781,6 +783,7 @@ impl Chain {
         Self {
             name,
             client: Arc::new(client),
+            base,
             world,
             flow: FlowState::new(true),
             audit: start_sqlite_audit().await.0,
@@ -3378,6 +3381,127 @@ async fn order_followup(c: &mut Chain) {
     // J14b は、この話で計上の取引を作っていないため
     let want = [("J10", "ops", "2027-07-05"), ("J14b", "ops", "2027-06-02")];
     c.step("2 回目の契約", t, &want).await;
+}
+
+/// 初めから公開中で登録された求人: 確かめる → 直す → OK → 転載案 → 入稿 → 公開の記録 → ステージを移す (D318)
+#[tokio::test]
+async fn 公開中で登録された求人も_確認から公開の記録まで次のやることに出る() {
+    use crate::handlers::job_copy_live::{transfer, JobReadService};
+    let mut c = Chain::new("公開中の求人の掲載前の確認").await;
+    let t = "2027-05-21T15:00";
+    let props = [
+        ("consultant", "201"),
+        ("hubspot_owner_id", "101"),
+        ("contract_start_date", "2027-05-17"),
+    ];
+    c.deal(NOU_DEAL, t, NOU, "52016154", &props);
+    let action = |c: &Chain, junction: &str| {
+        let tasks = c.flow.snapshot().tasks;
+        let t = tasks.into_iter().find(|t| t.junction == junction);
+        t.map(|t| (t.action.clone(), t)).unwrap()
+    };
+    // 求人が無い: 行は消えず、理由が出る
+    let check = ("J20b", "cs1", "2027-05-28");
+    let rows = [("J20", "cs1", "2027-06-04"), check];
+    c.step("初回 MTG をした。求人はまだ無い", t, &rows).await;
+    assert!(action(&c, "J20b")
+        .0
+        .contains("確かめる求人がまだ登録されていません"));
+    // 前の契約からの求人と、この契約で登録した求人 (初めから公開中)
+    let t = "2027-05-24T10:00";
+    c.with(|w| {
+        for (id, created) in [(LISTING, t), ("8800002", "2026-10-01T10:00")] {
+            w.set(
+                "0-420",
+                id,
+                &utc(t),
+                &[
+                    ("kyuujin_status", "公開中"),
+                    ("hs_name", "架空の求人"),
+                    ("hs_createdate", &utc(created)),
+                    ("id_hrhakkaa", "2002"),
+                    ("hrh_kyuujinhyou_honbun", "案件名：仕分けスタッフ\n仕事内容：荷物を仕分けます\n雇用形態：正社員\n給与形態：月給\n基本給与 最小：250000"),
+                ],
+            );
+            w.link(("deals", NOU_DEAL), ("0-420", id));
+        }
+        let old = ("hs_createdate", utc("2026-10-01T10:00"));
+        w.set(
+            "0-420",
+            "8800003",
+            &utc(t),
+            &[
+                ("kyuujin_status", "公開中"),
+                ("hs_name", "別の名前の求人"),
+                ("id_reclogi", "1"),
+                ("reclogi_moto_hr_kyuujin_id", "2002"),
+                (old.0, &old.1),
+            ],
+        );
+        w.link(("deals", NOU_DEAL), ("0-420", "8800003"));
+    });
+    c.step("公開中の求人が登録された", t, &[check]).await;
+    assert!(!action(&c, "J20b").0.contains("まだ登録されていません"));
+    let t = "2027-05-25T10:00";
+    c.record(NOU_DEAL, "prepublish_fix", LISTING, "2027-05-25")
+        .await;
+    c.step("直しが要ると入れた", t, &[check]).await;
+    assert!(action(&c, "J20b").0.starts_with("今の求人を直して"));
+    c.record(NOU_DEAL, "prepublish_ok", LISTING, "2027-05-26")
+        .await;
+    let next = ("J20", "cs1", "2027-06-04");
+    c.step("直して OK にした", "2027-05-26T10:00", &[next])
+        .await;
+    let (text, row) = action(&c, "J20");
+    assert!(text.contains("ほかの媒体に載せる"), "{text}");
+
+    // OK の口が裏で呼ぶのと同じ処理で、4 媒体の転載案ができる
+    let state = crate::handlers::admin::contract_tests::test_state(Some(c.audit.clone()));
+    let service = JobReadService::for_test(c.base.clone());
+    let made = transfer::prepare_all(&state, &service, LISTING, "cs1@example.com").await;
+    assert_eq!(made.len(), 4);
+    // リクロジにはもう同じ求人が公開中なので、案を作らない (D321)
+    for (medium, r) in &made {
+        let want = match *medium {
+            "rikurozi" => Err("transfer_already_live"),
+            _ => Ok(true),
+        };
+        assert_eq!(*r, want, "{medium}");
+    }
+    let status = |now: &'static str| draft(&c, &row, now);
+    let title = |list: Vec<FlowDraft>| {
+        let d = list.into_iter().find(|d| d.id == "status").unwrap();
+        d.title
+    };
+    let t = "2027-05-26T11:00";
+    let fields = status(t).await.into_iter().flat_map(|d| d.fields);
+    let shown: Vec<String> = fields.filter_map(|f| f.current).collect();
+    assert!(
+        shown.iter().any(|x| x.starts_with("もう公開中です: ")),
+        "{shown:?}"
+    );
+    assert!(title(status(t).await).contains("止まっている所: 確認"));
+    let run = |sql: &'static str| {
+        crate::crm::talk_review::store::blocking(&c.audit, move |db| db.execute(sql, &[]))
+    };
+    run("UPDATE job_copy_transfer_drafts SET updated_by='cs1@example.com', \
+         confirmation='{\"by\":\"cs1@example.com\",\"at\":\"2027-05-26T02:00:00Z\",\"content_hash\":\"h\"}' \
+         WHERE medium='airwork'")
+        .await
+        .unwrap();
+    assert!(title(status(t).await).contains("止まっている所: 媒体に入れる"));
+    run("INSERT INTO job_copy_transfer_posts VALUES ('p1',(SELECT source_listing_id FROM \
+         job_copy_transfer_drafts LIMIT 1),'airwork','posted','public','','','cs1@example.com','2027-05-27T01:00:00Z')")
+        .await
+        .unwrap();
+    let done = title(status("2027-05-27T11:00").await);
+    assert!(done.contains("すべて進んでいます"), "{done}");
+    let t = "2027-05-28T10:00";
+    c.stage(NOU_DEAL, t, NOU, "52016155");
+    c.step("求人出稿完了に移した", t, &[]).await;
+    let (mut seen, mut made, mut errors) = Default::default();
+    c.end(&mut seen, &mut made, &mut errors);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
 /// A ヨミの取引で締結された申込書の記録

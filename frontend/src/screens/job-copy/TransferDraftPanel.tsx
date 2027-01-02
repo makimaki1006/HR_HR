@@ -11,6 +11,7 @@ import type { TransferList } from '../../generated/TransferList';
 import { HUBSPOT_BUSY_MESSAGE, isHubSpotBusy } from './SnapshotErrorNotice';
 import { PostedWarning, TransferPosts, isConcern, postsOf } from './TransferPosts';
 import { TransferEntries } from './TransferEntries';
+import { LiveNotice } from './TransferLiveNotice';
 import './transfer-draft.css';
 
 const MESSAGES: Record<string, string> = {
@@ -30,6 +31,8 @@ const MESSAGES: Record<string, string> = {
   transfer_unseen: 'まだ見ていない要確認があります。まとめて確かめる候補と、1件ずつの「見ました」に印を付けてから、もう一度押してください。',
   transfer_source_changed: '案を作ったあとに、元の求人が変わっています。下の違いを見て、「元の求人から作り直す」を押してください。',
   transfer_not_confirmed: 'いまの内容はまだ確認されていません。確認してから、もう一度押してください。',
+  transfer_already_live: '同じ求人が、この媒体でもう公開中です。案は作っていません。画面を開き直すと、その求人を見られます。',
+  transfer_live_unread: 'この媒体で公開中の求人を読めませんでした。二重に載せないよう、案は作っていません。少し待ってからもう一度押してください。',
   transfer_already_posted: 'この求人は、もう入れた（または、ほかの人が入れ始めた）記録があります。上の記録を見て確かめ、印を付けてから、もう一度押してください。',
   transfer_post_invalid: '記録できませんでした。番号は半角の英数字（数字を含む）か、https:// で始まるURLで入れてください。電話番号やメールアドレスに見えるものは記録できません。',
   transfer_post_missing: '取り消す記録が見つかりません。画面を開き直して、いまの記録を確かめてください。',
@@ -182,6 +185,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
 
   const draft = list.drafts.find(item => item.medium === selected) ?? null;
   const mediumName = list.media.find(([id]) => id === selected)?.[1] ?? '';
+  const live = list.live.find(item => item.medium === selected) ?? null;
   const path = `${base}/${encodeURIComponent(selected)}`;
   const edited = edits[selected] ?? {};
   const changed = draft ? draft.fields.filter(field => edited[field.key] !== undefined && edited[field.key] !== field.value) : [];
@@ -271,8 +275,9 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
       </button>)}
     </div>
     {selected === 'airwork' && <p className="td-posting"><strong>お客様の直接の募集として載せます。</strong>元の求人が職業紹介でも、職業紹介の印・紹介会社の名前・許可番号は入れません。</p>}
+    <LiveNotice medium={selected} mediumName={mediumName} live={live} unread={list.live_unread} />
     <PostedWarning posts={concerns} mediumName={mediumName} acked={!blocked} onAck={on => { setAckedPosts(on ? concernIds : ''); }} />
-    {!draft && <div>
+    {!draft && live?.same !== true && <div>
       <p>この求人の内容を、{mediumName}の入力項目に写した案を作ります。媒体への登録と公開は行いません。</p>
       <button type="button" className="jc-button jc-primary" disabled={busy !== ''} onClick={() => { void create(); }}>{busy === 'create' ? '作っています' : `${mediumName}向けの案を作る`}</button>
     </div>}
@@ -324,7 +329,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
         <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || confirmed || draft.account_checks.length > 0 || mustFix.length > 0 || unseen > 0} onClick={confirm}>{busy === 'confirm' ? '記録しています' : 'この内容で確認した'}</button>
         {account && <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || !confirmed || blocked} onClick={() => { void download('handoff'); }}>転載作業へ渡すファイルを出す</button>}
         {!confirmed && <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0} onClick={() => { void download('preview'); }}>途中の案を見る表を出す（未確認）</button>}
-        <button type="button" className="jc-button" disabled={busy !== ''} onClick={() => { setRemaking(true); }}>元の求人から作り直す</button>
+        <button type="button" className="jc-button" disabled={busy !== '' || live?.same === true} onClick={() => { setRemaking(true); }}>元の求人から作り直す</button>
         <span>{unsaved > 0 ? `保存していない変更が${String(unsaved)}件あります。ファイルは保存してから出せます。` : ''}
           {draft.confirmation && draft.confirmation_expired ? ` ${time(draft.confirmation.at)}の確認から7日を過ぎました。元の求人を見て、もう一度確認してください。` : draft.confirmation ? ` 確認済み：${draft.confirmation.by}、${time(draft.confirmation.at)}（7日間有効。直して保存すると、確認は取り消されます）` : ' まだ確認されていません。項目を直し、候補をまとめて確かめ、残りの要確認を1件ずつ見てから確認してください。媒体に入れるファイルとコピーは、確認のあとに使えます。'}{confirmed && blocked ? ' 入れた記録があります。上の記録を確かめて印を付けると、ファイルとコピーを使えます。' : ''}</span>
         {remaking && <div role="alertdialog" aria-label="作り直す前の確認">

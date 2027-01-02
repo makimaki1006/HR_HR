@@ -132,6 +132,7 @@ fn view_of(k: &records::RecordKind) -> FlowRecordKind {
         records::ORDER_FORM => ("返ってきた申込書の値", FlowRecordInput::OrderForm),
         records::PAYMENT_CHECK => ("入金の印", FlowRecordInput::Payment),
         records::PREPUBLISH_OK => ("掲載前の確認をした日", FlowRecordInput::Date),
+        records::PREPUBLISH_FIX => ("求人の直しが要ると入れた日", FlowRecordInput::Date),
         CANCEL_APPROVAL => ("キャンセルの承認", FlowRecordInput::Approval),
         records::CANCEL_REQUEST => ("キャンセルの相談", FlowRecordInput::CancelRequest),
         records::CANCEL_OK_MANAGER => (

@@ -14,8 +14,8 @@
 
 use chrono::NaiveDate;
 
-use super::super::records::PREPUBLISH_OK;
-use super::listing_status::{read_listings_counted, ListingRow, MAX_LISTINGS};
+use super::super::records::{PREPUBLISH_FIX, PREPUBLISH_OK};
+use super::listing_status::{read_listings_counted, ListingRow, LIVE, MAX_LISTINGS};
 use super::*;
 use crate::hubspot::deep_link;
 use crate::hubspot::RecordType;
@@ -26,9 +26,72 @@ const MAX_LISTING_SOURCES: usize = 10;
 /// （D64。2-0 の周回の `complete_listing_records` と同じ）。
 pub const NOT_TARGET_STATUS: &str = "公開終了";
 
-/// 掲載前の確認の対象か（公開終了でない求人）。
-pub fn is_target(listing: &ListingRow) -> bool {
-    listing.status != NOT_TARGET_STATUS
+/// 契約の始まりが分からないとき、もう公開中の求人は、この日数の間に始まった分だけを対象にする（仮。D318）
+const DAYS_WITHOUT_START: i64 = 30;
+
+/// もう公開中の求人を対象にする、始まりの日（公開の開始日。空なら登録日）の下限: 契約の始まり。分からない・まだ始まっていなければ直近 30 日（D318）。
+pub fn check_from(contract_start: Option<NaiveDate>, today: NaiveDate) -> NaiveDate {
+    contract_start
+        .filter(|d| *d <= today)
+        .unwrap_or(today - chrono::Duration::days(DAYS_WITHOUT_START))
+}
+
+/// 掲載前の確認の対象か。周回（行を出すか・そろったか）と下書きが、この 1 つの決まりを使う。
+/// - 公開終了でも公開中でもない求人（これから公開する）
+/// - 公開中の求人のうち、`from`（[`check_from`]）以後に始まったもの。
+///   HubSpot には初めから公開中で入る求人が多く、公開前だけを見ると確かめる求人が無いため（D318）
+pub fn is_target(status: &str, listed_on: Option<NaiveDate>, from: NaiveDate) -> bool {
+    match status {
+        NOT_TARGET_STATUS => false,
+        LIVE => listed_on.is_some_and(|d| d >= from),
+        _ => true,
+    }
+}
+
+/// 対象の決まりを当てた、取引の求人。
+pub(super) struct Checked {
+    pub listings: Vec<(ListingRow, bool)>,
+    pub truncated: bool,
+    pub missing: usize,
+    /// 公開中の求人があるのに、契約の始まりが分からないときの注意
+    pub note: Option<String>,
+}
+
+/// 取引の求人を読み、1 件ずつ掲載前の確認の対象かを付ける（下書き 2 つで使う）。
+pub(super) async fn read_checked(ctx: &DraftCtx, deal_id: &str) -> Result<Checked, DraftError> {
+    let (rows, truncated, missing) = read_listings_counted(ctx, deal_id).await?;
+    let live = rows.iter().any(|l| l.status == LIVE);
+    let mut note = None;
+    let mut start = None;
+    if live {
+        const START: &str = crate::flow::rules::CONTRACT_START;
+        let deal = ctx.hubspot()?.get_object("deals", deal_id, &[START]).await;
+        let deal = deal.map(|d| d.properties.get(START).cloned().flatten());
+        start = (deal.as_ref().ok())
+            .and_then(|v| crate::flow::detect::parse_hubspot_time(v.as_deref()?))
+            .map(|t| t.with_timezone(&crate::flow::detect::jst()).date_naive());
+        let why = match (&deal, start) {
+            (Err(_), _) => Some("契約の始まりを読めなかった"),
+            (_, None) => Some("契約の始まりが入っていない"),
+            _ => None,
+        };
+        note = why.map(|w| {
+            format!("{w}ので、公開中の求人は直近 {DAYS_WITHOUT_START} 日に始まった分だけを見ています（仮の決め）。")
+        });
+    }
+    let from = check_from(start, ctx.now.date_naive());
+    Ok(Checked {
+        listings: rows
+            .into_iter()
+            .map(|l| {
+                let target = is_target(&l.status, l.listed_on, from);
+                (l, target)
+            })
+            .collect(),
+        truncated,
+        missing,
+        note,
+    })
 }
 
 /// 記録の値（確認した日）。`YYYY-MM-DD` でなければ None。
@@ -64,20 +127,23 @@ impl Drafter for Prepublish {
                     "この下書きは取引の「やること」にだけ出せます".into(),
                 ));
             }
-            let (listings, truncated, missing) =
-                read_listings_counted(ctx, &task.object_id).await?;
-            let rows: Vec<Row> = listings
-                .into_iter()
-                .map(|listing| Row {
-                    record: ctx
-                        .records
-                        .iter()
-                        .find(|r| r.kind == PREPUBLISH_OK && r.sub_id == listing.id)
-                        .cloned(),
-                    listing,
+            let read = read_checked(ctx, &task.object_id).await?;
+            let missing = read.missing;
+            let rows: Vec<Row> = (read.listings.into_iter())
+                .map(|(listing, target)| {
+                    let of = |kind: &str| {
+                        (ctx.records.iter()).find(|r| r.kind == kind && r.sub_id == listing.id)
+                    };
+                    Row {
+                        record: of(PREPUBLISH_OK).cloned(),
+                        fix: of(PREPUBLISH_FIX).cloned(),
+                        target,
+                        listing,
+                    }
                 })
                 .collect();
-            let mut out = assemble(task, &rows, truncated, ctx.unread);
+            let mut out = assemble(task, &rows, read.truncated, ctx.unread);
+            out[0].warnings.extend(read.note);
             if missing > 0 {
                 out[0].warnings.insert(
                     0,
@@ -94,10 +160,14 @@ impl Drafter for Prepublish {
 // ---------------------------------------------------------------------------
 
 /// 求人 1 件と、その求人に対する掲載前の確認の記録（保存された値）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Row {
     pub listing: ListingRow,
+    /// 掲載前の確認の対象か（[`is_target`]）
+    pub target: bool,
     pub record: Option<FlowRecordValue>,
+    /// 「直しが要る」の記録（確認の記録があれば見ない）
+    pub fix: Option<FlowRecordValue>,
 }
 
 /// 同じ求人名が 2 つあることもあるので、欄の名前に求人の番号を添える。
@@ -120,17 +190,37 @@ pub fn assemble(task: &FlowTask, rows: &[Row], truncated: bool, unread: bool) ->
         ));
     }
     if rows.is_empty() {
-        warnings.push("この案件に求人がありません。".into());
+        warnings.push(format!("{}。", super::super::detect::NO_CHECK_LISTING));
     }
     let mut unreadable = 0;
     let mut confirmed = 0;
-    let targets = rows.iter().filter(|r| is_target(&r.listing)).count();
+    let targets = rows.iter().filter(|r| r.target).count();
+    let old_live = (rows.iter())
+        .filter(|r| !r.target && r.listing.status == LIVE)
+        .count();
+    // 数えなかった求人の内訳（無ければ空）
+    let left_out = {
+        let ended = rows.len() - targets - old_live;
+        let mut parts = Vec::new();
+        if ended > 0 {
+            parts.push(format!("{NOT_TARGET_STATUS}の {ended} 件"));
+        }
+        if old_live > 0 {
+            parts.push(format!("前から公開中の {old_live} 件"));
+        }
+        parts.join("・")
+    };
     let mut fields = Vec::with_capacity(rows.len() + 1);
     for row in rows {
-        if !is_target(&row.listing) {
+        if !row.target {
+            let why = if row.listing.status == LIVE {
+                "この契約の前から公開中"
+            } else {
+                NOT_TARGET_STATUS
+            };
             fields.push(FlowDraftField {
                 label: row_label(&row.listing),
-                current: Some(format!("対象外（{NOT_TARGET_STATUS}）")),
+                current: Some(format!("対象外（{why}）")),
                 proposed: None,
                 source: "HubSpot の求人票の kyuujin_status".into(),
             });
@@ -140,6 +230,11 @@ pub fn assemble(task: &FlowTask, rows: &[Row], truncated: bool, unread: bool) ->
             None if unread => (
                 "読めませんでした".to_string(),
                 "少し待ってから作り直してください".to_string(),
+            ),
+            None if row.fix.is_some() => (
+                "直しが要る".to_string(),
+                "今の求人を直してから、「掲載前の検査」の欄で「掲載前の確認をした」を押します"
+                    .to_string(),
             ),
             None => (
                 "記録なし".to_string(),
@@ -193,17 +288,11 @@ pub fn assemble(task: &FlowTask, rows: &[Row], truncated: bool, unread: bool) ->
     let mut all = vec![FlowDraftField {
         label: "確認済みの求人".into(),
         current: Some(if targets == 0 && !rows.is_empty() {
-            format!(
-                "対象の求人がありません（{NOT_TARGET_STATUS}の {} 件は数えない）",
-                rows.len()
-            )
+            format!("対象の求人がありません（{left_out}は数えない）")
         } else if targets == rows.len() {
             format!("{confirmed} / {targets} 件")
         } else {
-            format!(
-                "{confirmed} / {targets} 件（{NOT_TARGET_STATUS}の {} 件は数えない）",
-                rows.len() - targets
-            )
+            format!("{confirmed} / {targets} 件（{left_out}は数えない）")
         }),
         proposed: None,
         source: "HR_HR の記録（flow_records の prepublish_ok）".into(),

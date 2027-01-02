@@ -23,6 +23,8 @@ pub const PREFIX: &str = "record:";
 pub const FIRST_MTG_DATE: &str = "first_mtg_date";
 /// 掲載前の確認をした日 (取引 + 求人ごと、`YYYY-MM-DD`)
 pub const PREPUBLISH_OK: &str = "prepublish_ok";
+/// 掲載前の確認で「直しが要る」と入れた日 (取引 + 求人ごと、`YYYY-MM-DD`)。[`PREPUBLISH_OK`] が入るまで効く (D318、仮)
+pub const PREPUBLISH_FIX: &str = "prepublish_fix";
 /// 申込書を送った日 (取引に 1 つ、`YYYY-MM-DD`)。送り直したら上書きする。J10c (返事の確かめ) の日の元
 pub const ORDER_SENT: &str = "order_sent";
 
@@ -126,6 +128,13 @@ const KINDS: &[RecordKind] = &[
     },
     RecordKind {
         kind: PREPUBLISH_OK,
+        per_listing: true,
+        renews: None,
+        check: is_date,
+        message: DATE_MESSAGE,
+    },
+    RecordKind {
+        kind: PREPUBLISH_FIX,
         per_listing: true,
         renews: None,
         check: is_date,
@@ -808,7 +817,7 @@ pub enum SaveError {
     Unavailable(String),
 }
 
-/// 求人ごとの記録がある取引と、記録のある求人 (取引 → 求人)。
+/// 掲載前の確認の記録 ([`PREPUBLISH_OK`]) がある取引と、記録のある求人 (取引 → 求人)。
 /// `deals` (使う決まりで今読んだ取引) だけ。記録は消さないので、絞らないと終わった契約の求人まで毎周読む
 pub fn listings_with_records<'a>(
     values: &'a [FlowRecordValue],
@@ -816,7 +825,7 @@ pub fn listings_with_records<'a>(
 ) -> HashMap<&'a str, HashSet<&'a str>> {
     let mut out: HashMap<&str, HashSet<&str>> = HashMap::new();
     for v in values {
-        if deals.contains(v.deal_id.as_str()) && kind(&v.kind).is_some_and(|k| k.per_listing) {
+        if deals.contains(v.deal_id.as_str()) && v.kind == PREPUBLISH_OK {
             out.entry(v.deal_id.as_str())
                 .or_default()
                 .insert(v.sub_id.as_str());
@@ -837,6 +846,7 @@ pub fn attach(records: &mut [FlowRecord], values: &[FlowRecordValue], complete: 
     }
     for r in records {
         r.props.retain(|k, _| !is_record_property(k));
+        mark_fixes(r, by_deal.get(r.id.as_str()).map_or(&[], Vec::as_slice));
         let from = ContractFrom::of(r);
         for v in by_deal.get(r.id.as_str()).into_iter().flatten() {
             if kind(&v.kind).is_some_and(|k| k.per_listing) && !complete.contains(&r.id) {
@@ -850,6 +860,19 @@ pub fn attach(records: &mut [FlowRecord], values: &[FlowRecordValue], complete: 
                 *slot = v.value.clone();
             }
         }
+    }
+}
+
+/// 確かめる求人のうち、「直しが要る」と入れてまだ確認が済んでいない件数を、取引に付ける (D318)
+fn mark_fixes(r: &mut FlowRecord, own: &[&FlowRecordValue]) {
+    use super::detect::{CHECK_LISTINGS, FIX_LISTINGS};
+    r.props.remove(FIX_LISTINGS);
+    let has = |kind: &str, id: &str| own.iter().any(|v| v.kind == kind && v.sub_id == id);
+    let n = (r.prop(CHECK_LISTINGS).unwrap_or("").split(','))
+        .filter(|id| !id.is_empty() && has(PREPUBLISH_FIX, id) && !has(PREPUBLISH_OK, id))
+        .count();
+    if n > 0 {
+        r.props.insert(FIX_LISTINGS.into(), n.to_string());
     }
 }
 

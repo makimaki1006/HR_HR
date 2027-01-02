@@ -1157,12 +1157,24 @@ pub struct LiveListingSpec {
     /// 公開中の求人があれば、やることをこの文にする
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
-    /// 公開中の求人があれば、これから公開する求人 (公開中でも公開終了でもない求人) が残っている取引だけ出す
+    /// 公開中の求人があれば、掲載前に確かめる求人 ([`super::drafts::prepublish::is_target`]) がある取引だけ出す
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub only_pending: bool,
     /// 公開中の求人があれば出さない (D241)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hide: bool,
+    /// `hide` の例外: 掲載前の確認がそろった取引には、この形で出す (ほかの媒体に載せる続きの仕事。D318)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_check: Option<AfterCheckSpec>,
+}
+
+/// 掲載前の確認の後の行の形 ([`LiveListingSpec::after_check`])
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AfterCheckSpec {
+    pub action: String,
+    /// 期限は、確認した日の n 営業日後 (元の期限の方が遅ければ、そのまま)
+    pub business_days: u32,
 }
 
 /// 決まったステージを通らずに、先のステージへ直に置かれた契約の見方 ([`Rule::skipped`]。D239)
@@ -1909,13 +1921,14 @@ impl Rule {
             }
         }
         if let Some(l) = &self.live_listing {
-            let empty_action = l.action.as_ref().is_some_and(|a| a.trim().is_empty());
+            let empty_action = l.action.as_ref().is_some_and(|a| a.trim().is_empty())
+                || (l.after_check.as_ref()).is_some_and(|a| !l.hide || a.action.trim().is_empty());
             if self.object != ObjectKind::Deal
                 || empty_action
                 || (l.action.is_none() && !l.only_pending && !l.hide)
             {
                 e.push(p(
-                    "live_listing は取引の決まりに、action (空でない文)・only_pending・hide のどれかを書いてください"
+                    "live_listing は取引の決まりに、action (空でない文)・only_pending・hide のどれかを書いてください (after_check は hide と一緒に)"
                         .into(),
                 ));
             }
@@ -2437,6 +2450,10 @@ impl ResolvedRule {
             out.insert(sc.property.clone());
             out.insert(sc.other.clone());
         }
+        if self.rule.live_listing.is_some() {
+            // 契約の始まりから後に登録された求人だけを確かめるため (D318)
+            out.insert(CONTRACT_START.into());
+        }
         out.extend(self.rule.skipped.iter().flat_map(|s| s.passed.clone()));
         match self.rule.mtg_held.as_ref().and_then(|m| m.since.as_ref()) {
             Some(DateSource::Property { property }) => {
@@ -2546,6 +2563,11 @@ impl ResolvedRule {
             .flatten()
             .map(String::as_str)
             .collect()
+    }
+
+    /// 掲載前の確認がそろったかで行の形を変えるか (記録を読めなければ、付けずに今の形のまま出す)
+    pub fn shows_after_check(&self) -> bool {
+        (self.rule.live_listing.as_ref()).is_some_and(|l| l.after_check.is_some())
     }
 
     /// 求人ごとの記録 (`record:prepublish_ok` など) を使うか
