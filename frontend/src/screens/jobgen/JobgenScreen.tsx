@@ -442,7 +442,7 @@ export function JobgenView({
   const [query] = useState(() => readDraftQuery(typeof window === 'undefined' ? '' : window.location.search));
   // テスターでない人には、案件つきの URL でも案件なしの画面と同じものを見せる (サーバーでも断る)。
   const tester = useConsultingTester();
-  const draft = query.dealId && !tester ? { dealId: '', runId: '' } : query;
+  const draft = query.dealId && !tester ? { dealId: '', runId: '', fromTask: '' } : query;
   const [elapsed, setElapsed] = useState(0);
   const busy = s.running || s.normalizing;
   useEffect(() => {
@@ -498,7 +498,7 @@ export function JobgenView({
           </div>
         </header>
 
-        {onOpenAuto ? <AutoDraftPanel key={draft.dealId} onOpen={onOpenAuto} dealId={draft.dealId} runId={draft.runId} /> : null}
+        {onOpenAuto ? <AutoDraftPanel key={draft.dealId} onOpen={onOpenAuto} dealId={draft.dealId} runId={draft.runId} fromTask={draft.fromTask} /> : null}
         {draft.dealId ? (
           <details className="jg-manual">
             <summary>この画面で工程を進めて作る（作ったものは案件に残りません）</summary>

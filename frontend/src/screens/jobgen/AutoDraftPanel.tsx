@@ -4,6 +4,7 @@
 // 「開く」と結果をこの画面の84列の表示・案の保存・CSVに読み込む。
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { NormalizedJob } from "../../generated/NormalizedJob";
+import type { FlowDraftResponse } from "../../generated/FlowDraftResponse";
 import { ApiHttpError, apiGet } from "../../api/client";
 import type { WorkspaceResponse } from "../../generated/WorkspaceResponse";
 import {
@@ -95,12 +96,15 @@ export function AutoDraftPanel({
   onOpen,
   dealId = "",
   runId = "",
+  fromTask = "",
 }: {
   onOpen: (run: AutoRun, result: AutoResult) => void;
   /** 案件管理の案件 (HubSpot の取引 ID)。空なら案件なし。 */
   dealId?: string;
   /** 開いたときに読み込む実行。 */
   runId?: string;
+  /** 開いた「やること」の番号 (流れの見張り役の行から来たとき)。引き継ぎの文を材料に入れられる */
+  fromTask?: string;
 }) {
   const deal = useDeal(dealId);
   const dealStops = deal.check === "loading" || deal.check === "blocked";
@@ -163,6 +167,39 @@ export function AutoDraftPanel({
   const clearSource = () => {
     setJobs([]);
     setPick(0);
+  };
+  /** 「やること」の行の引き継ぎの 4 行 (商談メモから作った文) を、求人票の欄に足す。 */
+  /** 引き継ぎの文の頭に付ける断り。社内の事情が求人の文に入らないように（A24、仮の決め） */
+  const HANDOVER_NOTE =
+    "【社内の引き継ぎメモ。顧客の求人票ではありません。採用の背景・社内の事情・媒体の使い方・営業の約束は、求人の文（キャッチコピー・仕事内容・メリット）に書かず、仕事・条件・応募資格の材料にだけ使ってください】";
+
+  const addHandover = async () => {
+    setMessage("");
+    try {
+      const r = await apiGet<FlowDraftResponse>(
+        `/api/flow/tasks/${encodeURIComponent(fromTask)}/draft`,
+        { timeoutMs: 60_000 },
+      );
+      if (!r.ok) throw r.error;
+      const text = r.data.groups
+        .find((g) => g.drafter === "handover")
+        ?.drafts.find((d) => d.id === "handover")?.body_text;
+      if (!text?.trim()) {
+        setMessage(
+          "この行には引き継ぎの文がありません（担当と管理者だけが見られます）。求人票を貼り付けてください。",
+        );
+        return;
+      }
+      setSource("paste");
+      clearSource();
+      const block = `${HANDOVER_NOTE}\n${text}`;
+      setPosting((cur) => (cur.trim() ? `${cur.trim()}\n\n${block}` : block));
+      setMessage(
+        "引き継ぎの文を入れました。引き継ぎは求人票ではないので、初稿は空欄が多くなります。顧客の今の求人票があれば足してください（仮の決め）。",
+      );
+    } catch {
+      setMessage("引き継ぎの文を読めませんでした。");
+    }
   };
 
   const load = useCallback(
@@ -310,6 +347,24 @@ export function AutoDraftPanel({
         disabled={busy}
       />
       <label>顧客の求人票</label>
+      {fromTask ? (
+        <p>
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            onClick={() => {
+              void addHandover();
+            }}
+          >
+            引き継ぎを材料に入れる
+          </button>{" "}
+          <span className="note">
+            「やること」の行の引き継ぎ（商談メモから作った 4
+            行）を、下の欄に足します。
+          </span>
+        </p>
+      ) : null}
       <div className="tabs" role="tablist" aria-label="求人票の入れ方">
         {(
           [

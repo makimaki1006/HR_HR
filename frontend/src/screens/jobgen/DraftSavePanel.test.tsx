@@ -196,3 +196,39 @@ describe('案件つきの URL: テスターか確かめてから始めさせる'
     await waitFor(() => { expect(urls()).toEqual(['/api/jobgen/auto/runs']); });
   });
 });
+
+describe('「やること」の行から開いたとき (?from=): 引き継ぎの文を材料に入れる', () => {
+  afterEach(() => { window.history.replaceState(null, '', '/'); });
+  const handover = '【引き継ぎ】合成の取引\n1. 求人の中身：合成の職種';
+  function open(search: string, draft: () => Promise<Response>) {
+    const fetchMock = vi.fn((url: string) => {
+      if (url.includes('/api/nav')) return Promise.resolve(json({ consulting_tester: true }));
+      if (url.includes('/api/flow/tasks/')) return draft();
+      return Promise.resolve(json({ status: 'ok', runs: [], deal: { name: '合成の案件' } }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    window.history.replaceState(null, '', `/app/jobgen${search}`);
+    render(<JobgenScreen />);
+    return () => fetchMock.mock.calls.map(([url]) => url);
+  }
+  it('押すと、その行の引き継ぎの文を求人票の欄に足す', async () => {
+    const urls = open('?deal=901&from=J19d%3A901%3A1700000000', () => Promise.resolve(json({ key: 'J19d:901:1700000000', built_at: '', groups: [{ drafter: 'handover', label: '引き継ぎ', error: null, drafts: [{ id: 'handover', body_text: handover }], hidden_drafts: 0, actions: [] }] })));
+    fireEvent.click(await screen.findByRole('button', { name: '引き継ぎを材料に入れる' }));
+    // 頭に「社内の引き継ぎで求人票ではない」断りを付けて足す (社内の事情を求人の文に書かせない)
+    await waitFor(() => { expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: '顧客の求人票' }).value).toMatch(/^【社内の引き継ぎメモ。顧客の求人票ではありません。[^\n]*】\n/); });
+    expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: '顧客の求人票' }).value.endsWith(`\n${handover}`)).toBe(true);
+    expect(urls()).toContain('/api/flow/tasks/J19d%3A901%3A1700000000/draft');
+    expect(screen.getByText(/引き継ぎの文を入れました/)).toBeTruthy();
+  });
+  it('引き継ぎが見られないとき (担当でない) は、欄を変えずにそう出す', async () => {
+    open('?deal=901&from=J19d%3A901%3A1700000000', () => Promise.resolve(json({ key: 'J19d:901:1700000000', built_at: '', groups: [{ drafter: 'handover', label: '引き継ぎ', error: null, drafts: [], hidden_drafts: 1, actions: [] }] })));
+    fireEvent.click(await screen.findByRole('button', { name: '引き継ぎを材料に入れる' }));
+    expect(await screen.findByText(/この行には引き継ぎの文がありません/)).toBeTruthy();
+    expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: '顧客の求人票' }).value).toBe('');
+  });
+  it('別の案件の行の番号は受けず、ボタンを出さない', async () => {
+    open('?deal=901&from=J19d%3A902%3A1700000000', () => Promise.reject(new Error('呼ばない')));
+    await screen.findByText('案件：合成の案件');
+    expect(screen.queryByRole('button', { name: '引き継ぎを材料に入れる' })).toBeNull();
+  });
+});
