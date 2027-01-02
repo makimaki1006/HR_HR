@@ -153,9 +153,11 @@ async fn plan(
         let rest = r.draft_id.trim_start_matches("fs-");
         rest.split('#').next().unwrap_or("").to_string()
     };
-    // このアポに入った後に選んだ分だけ (前のアポで選んだ人を引き継がない)
+    // このアポで選んだ分だけ (前のアポで選んだ人を引き継がない)。選んだ記録の名前に、そのとき入っていたアポの
+    // 入った時刻 (練習の時計) を残し、今の時刻と同じかで見る。実行の記録の時刻は実際の時計なので比べない
+    let apo = entered.map_or(0, |t| t.timestamp());
     let chosen = (picks.iter())
-        .filter(|r| r.state == FlowActionState::Done && (entered.is_none() || at(r) >= entered))
+        .filter(|r| r.state == FlowActionState::Done && r.draft_id.ends_with(&format!("@{apo}")))
         .map(|r| id_in(r))
         .next();
     let owner = owner_now.as_deref().map(str::trim).unwrap_or("");
@@ -234,7 +236,7 @@ async fn plan(
             return Err("選んだ担当が、HubSpot の有効な担当者に見つかりません".into());
         };
         let n = picks.iter().filter(|r| r.state == FlowActionState::Done);
-        let name = format!("fs-{to}#{}", n.count());
+        let name = format!("fs-{to}#{}@{apo}", n.count());
         // 日時が決まっていなければ、担当だけ替えて止まることが無いように、選ぶ前に直してもらう
         if p.message.is_empty() {
             p.next = Some(Next {
