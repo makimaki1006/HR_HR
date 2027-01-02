@@ -1,0 +1,112 @@
+<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>応募者管理シートの読み出し状況</title><style>
+:root{--ink:#222;--mut:#6b6b6b;--line:#d8d3ca;--acc:#3b5b7a;--red:#9c3b2e;--bg:#fbfaf7}
+body{margin:0;background:#ece9e3;color:var(--ink);font-family:"Hiragino Mincho ProN","Yu Mincho",serif;line-height:1.8}
+.page{max-width:860px;margin:24px auto;background:var(--bg);padding:48px 56px;box-shadow:0 1px 3px rgba(0,0,0,.12)}
+h1{font-size:24px;margin:0 0 4px;letter-spacing:.02em} .sub{color:var(--mut);font-size:13px;margin-bottom:28px;border-bottom:2px solid var(--ink);padding-bottom:10px}
+h2{font-size:17px;margin:36px 0 10px;border-bottom:1px solid var(--line);padding-bottom:4px} h3{font-size:14.5px;margin:22px 0 6px}
+p,li{font-size:14px} .fig{margin:14px 0 4px} .cap{font-size:12px;color:var(--mut);margin:2px 0 18px}
+svg{width:100%;height:auto;font-family:"Hiragino Sans","Yu Gothic",sans-serif}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:8px 0 6px;font-family:"Hiragino Sans","Yu Gothic",sans-serif}
+th,td{border-bottom:1px solid var(--line);padding:5px 8px;text-align:left;vertical-align:top} th{border-bottom:1.5px solid var(--ink);font-weight:600} td.n,th.n{white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
+.kpi{display:grid;grid-template-columns:repeat(4,1fr);border-top:1.5px solid var(--ink);border-bottom:1.5px solid var(--ink);margin:10px 0 8px;font-family:"Hiragino Sans",sans-serif}
+.kpi div{padding:10px 12px;border-right:1px solid var(--line)} .kpi div:last-child{border-right:0} .kpi b{display:block;font-size:22px} .kpi span{font-size:11.5px;color:var(--mut)}
+blockquote{margin:8px 0;padding:6px 14px;border-left:3px solid var(--acc);background:#f2efe9;font-size:14px}
+.note{font-size:12px;color:var(--mut)}
+@media (max-width:640px){.page{padding:24px 16px;margin:0} .kpi{grid-template-columns:repeat(2,1fr)}}
+@media print{body{background:#fff} .page{box-shadow:none;margin:0;max-width:none}}
+</style></head><body><div class="page">
+<h1>応募者管理シートの読み出し状況</h1>
+<div class="sub">取引の「応募者管理シートURL」から採用管理表を読めるか（2026-12-07 時点、全取引）</div>
+
+<h2>結論</h2>
+<blockquote>取引の URL から採用管理表を読み出す仕組みはできた。いま中身まで読めるのは、契約中の取引 561 件のうち 181 件（32%）。読めない取引の大半（契約中 347 件）は、シートの共有が足りないことが原因。本番で使うには、同期用のサービスアカウントに各シートを共有する作業が最も大きい。</blockquote>
+<div class="kpi">
+<div><b>1,209</b><span>シート URL が入った取引</span></div>
+<div><b>783</b><span>URL が指すスプレッドシート</span></div>
+<div><b>334</b><span>中身まで読めて数えられた取引</span></div>
+<div><b>42</b><span>4 つの数が HubSpot と全部同じ取引</span></div>
+</div>
+
+<h2>取引ごとの止まる段階</h2>
+<div class="fig"><svg viewBox="0 0 760 150" role="img" aria-label="契約中と満了の取引の止まる段階">
+<text x="0" y="38" font-size="13">契約中</text><text x="0" y="56" font-size="11" fill="#6b6b6b">561 件</text>
+<rect x="100" y="24" width="206.5" height="30" fill="#3b5b7a"/><rect x="306.5" y="24" width="5.7" height="30" fill="#8fa6bb"/><rect x="312.2" y="24" width="8" height="30" fill="#c9a24a"/><rect x="320.2" y="24" width="395.8" height="30" fill="#9c3b2e"/><rect x="716" y="24" width="24" height="30" fill="#9a958c"/>
+<text x="106" y="44" font-size="12" fill="#fff">読めて数えられる 181</text><text x="326" y="44" font-size="12" fill="#fff">共有が無く読めない 347</text>
+<text x="0" y="98" font-size="13">満了</text><text x="0" y="116" font-size="11" fill="#6b6b6b">648 件</text>
+<rect x="100" y="84" width="151.3" height="30" fill="#3b5b7a"/><rect x="251.3" y="84" width="1" height="30" fill="#8fa6bb"/><rect x="252.3" y="84" width="8.9" height="30" fill="#c9a24a"/><rect x="261.2" y="84" width="470.9" height="30" fill="#9c3b2e"/><rect x="732.1" y="84" width="7.9" height="30" fill="#9a958c"/>
+<text x="106" y="104" font-size="12" fill="#fff">153</text><text x="268" y="104" font-size="12" fill="#fff">476</text>
+<rect x="100" y="132" width="10" height="10" fill="#3b5b7a"/><text x="114" y="141" font-size="11">読めて数えられる</text>
+<rect x="216" y="132" width="10" height="10" fill="#8fa6bb"/><text x="230" y="141" font-size="11">行が 0</text>
+<rect x="282" y="132" width="10" height="10" fill="#c9a24a"/><text x="296" y="141" font-size="11">タブ・見出しが合わない</text>
+<rect x="430" y="132" width="10" height="10" fill="#9c3b2e"/><text x="444" y="141" font-size="11">シートを読めない</text>
+<rect x="556" y="132" width="10" height="10" fill="#9a958c"/><text x="570" y="141" font-size="11">URL がスプレッドシートでない</text>
+</svg></div>
+<p class="cap">契約中の取引で読めないものは 6 割。満了の取引も同じ傾向で、古い取引だけの問題ではない。</p>
+
+<table>
+<tr><th>止まる段階</th><th class="n">契約中</th><th class="n">満了</th><th>中身</th></tr>
+<tr><td>1. URL がスプレッドシートでない</td><td class="n">21</td><td class="n">8</td><td>SharePoint の Excel が 25 件、「作成前」などの文字やメールアドレスが 3 件、URL の形を読み落としたもの 1 件（直した）</td></tr>
+<tr><td>2. シートを読めない（権限）</td><td class="n">346</td><td class="n">476</td><td>調べたアカウントにシートが共有されていない（下の「確かめ方」）</td></tr>
+<tr><td>2. シートを読めない（無い）</td><td class="n">1</td><td class="n">1</td><td>シートが消えている</td></tr>
+<tr><td>3. URL にタブの指定が無く、採用管理表のタブが 2 つ以上</td><td class="n">2</td><td class="n">3</td><td>どのタブを数えるか決められない</td></tr>
+<tr><td>3. URL のタブがシートに無い</td><td class="n">1</td><td class="n">0</td><td>タブが消されている</td></tr>
+<tr><td>4. 見出しの行が見つからない</td><td class="n">4</td><td class="n">6</td><td>10 件とも URL のタブが採用管理表ではなく、媒体のアカウント情報などのタブを指している</td></tr>
+<tr><td>5. 読めたが応募者の行が 0</td><td class="n">5</td><td class="n">1</td><td>ひな形のまま</td></tr>
+<tr><td>6. 読めて数えられる</td><td class="n">181</td><td class="n">153</td><td></td></tr>
+</table>
+<p class="note">満了 648 件には満了日の無い 1 件を含む。</p>
+
+<h2>使えるようになるまでのハードル</h2>
+
+<h3>1. シートの共有（最も大きい）</h3>
+<ul>
+<li>本番の同期は、同期用のサービスアカウントでシートを読む。サービスアカウントに共有したシートしか読めない。</li>
+<li>対象のシートは 783 枚。今回調べた社員のアカウントでも、567 枚は権限が無く読めなかった。これらはシートの持ち主か、編集できる人が共有する必要がある。</li>
+<li>持ち主が社内か顧客かは、読めないシートでは分からない。</li>
+<li>顧客向け応募者画面の計画では、共有は社内の人が行い、編集者として共有する決まり。同期と集計だけなら閲覧者で足りる。</li>
+</ul>
+
+<h3>2. 取引の URL の入れ方</h3>
+<ul>
+<li>SharePoint（Excel）の URL が 25 件。Google のシートではないので、この仕組みでは読めない。</li>
+<li>URL のタブが採用管理表ではないものが 10 件。媒体のアカウント情報のタブを指しているものもある。</li>
+<li>タブの指定が無く、採用管理表が 2 つあるシートが 5 件。URL にタブ（gid）を入れれば数えられる。</li>
+<li>1 枚のシートを複数の取引が使っている（取引 1,209 件に対してシート 783 枚）。数える期間は取引の契約期間で分ける。</li>
+</ul>
+
+<h3>3. シートの書き方</h3>
+<p>読めた 334 件の取引の行 19,644 行のうち、ステータスを読めない行が 1,082 行（5.5%）、応募受付日を読めない行が 1,339 行（6.8%）。ステータスを読めない行の多くは空欄。言い換えの表に無い書き方は次のとおり。</p>
+<table>
+<tr><th>ステータスの書き方</th><th class="n">行</th></tr>
+<tr><td>応募管理シート記載済み</td><td class="n">54</td></tr>
+<tr><td>退職</td><td class="n">16</td></tr>
+<tr><td>採用後辞職</td><td class="n">15</td></tr>
+<tr><td>確認中</td><td class="n">6</td></tr>
+<tr><td>内定取り消し</td><td class="n">3</td></tr>
+<tr><td>保留中・一旦選考停止・重複応募 など</td><td class="n">15</td></tr>
+</table>
+<p>ステータスの列が無い取引が 4 件、応募受付日の列が無い取引が 5 件。</p>
+
+<h3>4. 数え方と HubSpot の値</h3>
+<ul>
+<li>読めた取引のうち、契約期間の応募数・面接数・内定数・採用数の 4 つが HubSpot の今の値と全部同じだったのは 42 件。</li>
+<li>シートには選んだ応募者しか載らないので、応募数は HubSpot の手入力より少なく出る（2026-12-07 決定: シートの行数で数える）。</li>
+<li>面接数の決め方は暫定（あとで要件定義）。同じ人が 2 つのタブにいるときの扱いも未定。</li>
+</ul>
+
+<h3>5. 本番で動かす準備</h3>
+<ul>
+<li>コード（PR #525）は未マージ。Render に <code>SHEET_SYNC_ENABLED</code>・<code>SHEET_SYNC_SPREADSHEETS</code> を設定する。</li>
+<li>Google の読み取りの上限のため、同期は 1 分に 15 枚まで読む。783 枚を一巡するのに約 52 分かかる。</li>
+<li>HubSpot への書き込みは試運転のあいだは行わない（集計は試算だけ）。</li>
+</ul>
+
+<h2>確かめ方</h2>
+<ul>
+<li>取引: HubSpot の取引のうち「応募者管理シートURL」（<code>customer_sheet_url</code>）が入っているもの全件を読んだ（読むだけ）。</li>
+<li>シート: URL のスプレッドシートを社員 1 人の Google アカウントで読んだ。タブの一覧と、採用管理表のタブ・URL が指すタブの A1:BZ1200。サービスアカウントでは読んでいない。</li>
+<li>判定: <code>cargo run --bin sheet_sync_survey -- &lt;dir&gt;</code>。同期と同じ見出しの読み方・ステータスの言い換え・数え方（<code>src/sheet_sync/</code>）を使う。取引ごとに、最初に止まる段階を 1 つ数えた。</li>
+<li>読み出したシートの中身は手元に一時的に置き、集計後に消した。この資料には会社名・応募者の値を載せていない。</li>
+</ul>
+</div></body></html>
