@@ -309,6 +309,7 @@ impl Gate {
 
     pub(super) fn hubspot(&self) -> Result<&HubSpotClient, Stopped> {
         (self.hubspot.as_deref()).ok_or_else(|| "HubSpot の鍵がありません".into())
+    }
 
     /// 通してよいかを見るだけの門 (外へ出す所を持たない)
     pub(super) fn reader(env: PracticeEnv, audit: &AuditDb, hubspot: &HubSpotClient) -> Self {
