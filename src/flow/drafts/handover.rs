@@ -235,7 +235,6 @@ impl Drafter for Handover {
             let job_fields = ["J19d", "J19e"].contains(&task.junction.as_str()).then(|| {
                 job_fields_draft(
                     note.map(|n| (n.text("shokushu"), n.text("ninzuu"), n.text("itsumade"))),
-                    read_on,
                 )
             });
 
@@ -277,7 +276,7 @@ impl Drafter for Handover {
 /// 契約の金額・プラン・予算・他社・困りごと・約束・担当の評価・社内の都合は、項目ごと渡さない。
 /// メモの言い回しはそのまま渡さない: 職種は名前だけ、人数は数だけ、時期は年月だけを取り出し、
 /// 取り出せなければ空にする。元の言い回しは根拠 (`source`) にだけ出す
-fn job_fields_draft(note: Option<(&str, &str, &str)>, today: chrono::NaiveDate) -> FlowDraft {
+fn job_fields_draft(note: Option<(&str, &str, &str)>) -> FlowDraft {
     use crate::job_gen::auto::HANDOVER_FIELDS;
     let (shokushu, ninzuu, itsumade) = note.unwrap_or(("", "", ""));
     let clean = |v: &str| {
@@ -290,7 +289,7 @@ fn job_fields_draft(note: Option<(&str, &str, &str)>, today: chrono::NaiveDate) 
             "職種" => Some((job.clone(), "商談メモの「職種」", clean(shokushu))),
             "募集の人数" => Some((headcount(ninzuu), "商談メモの「人数」", clean(ninzuu))),
             "入社の希望の時期" => Some((
-                hire_month(itsumade, today),
+                hire_month(itsumade),
                 "商談メモの「いつまでに採用したいか」",
                 clean(itsumade),
             )),
@@ -328,7 +327,10 @@ fn job_fields_draft(note: Option<(&str, &str, &str)>, today: chrono::NaiveDate) 
             .to_string(),
     ];
     if sensitive {
-        warnings.push("商談メモの職種の欄に、性別・年齢や募集の背景が書かれていました。職種名だけを渡します。性別や年齢は求人に書けません。".into());
+        warnings.push("商談メモの職種の欄に、性別・年齢や募集の背景が書かれていました。性別や年齢は求人に書けません。".into());
+    }
+    if job.is_none() && clean(shokushu).is_some() {
+        warnings.push("商談メモの職種の欄から、職種名だけを取り出せませんでした。根拠を見て、職種名を入れてください。".into());
     }
     if body.is_empty() {
         warnings.push("商談メモに、求人に使う欄の記載がありません。".into());
@@ -345,9 +347,9 @@ fn job_fields_draft(note: Option<(&str, &str, &str)>, today: chrono::NaiveDate) 
 }
 
 /// 職種の欄から職種名だけを取り出す。(職種名, 性別・年齢・背景が混ざっていたか)
+/// 当てにいかず、確かなものだけを残す: かっこの中と、読点・空白の後ろは渡さない。
+/// 職種名だけが残らなければ空にして、人に入れてもらう (元の言い回しは根拠に出る)
 fn job_name(raw: &str) -> (Option<String>, bool) {
-    static PAREN: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"[（(][^（）()]*[）)]").expect("regex"));
     const BACKGROUND: [&str; 8] = [
         "募集背景",
         "欠員",
@@ -372,25 +374,28 @@ fn job_name(raw: &str) -> (Option<String>, bool) {
         }
         let structural = seg.contains(['：', ':', '。', '「', '」', '@', '＠', '※'])
             || seg.starts_with(|c: char| {
-                c.is_ascii_digit() || "０１２３４５６７８９①②③④⑤⑥⑦⑧⑨＜<・".contains(c)
+                c.is_ascii_digit() || "０１２３４５６７８９①②③④⑤⑥⑦⑧⑨＜<・（(".contains(c)
             });
         if structural || kept.len() >= 4 {
             break;
         }
-        // かっこの中に性別・年齢・背景・人数があれば、かっこごと外す
-        let seg = PAREN.replace_all(seg, |c: &regex::Captures| {
-            let inner = &c[0];
-            if mixed(inner) || inner.contains('名') || inner.contains('人') {
-                String::new()
-            } else {
-                inner.to_string()
-            }
-        });
-        let seg = seg.trim();
-        if seg.is_empty() || mixed(seg) || seg.chars().count() > 60 {
-            continue;
+        // かっこ・読点・空白から後ろは渡さない (「倉庫作業（Indeed で応募なし）」「現場監督、人手不足で急ぎ」)
+        let name = seg
+            .split(['（', '(', '、', '，', ',', ' ', '　'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let plain = !name.is_empty()
+            && name.chars().count() <= 30
+            && !mixed(name)
+            && !name.chars().any(|c| {
+                c.is_ascii_digit() || ('０'..='９').contains(&c) || "!?！？。「」）)".contains(c)
+            });
+        if !plain {
+            // 職種名として読めない部分が混ざった欄は、全部を空にする
+            return (None, sensitive);
         }
-        kept.push(seg.to_string());
+        kept.push(name.to_string());
     }
     ((!kept.is_empty()).then(|| kept.join("／")), sensitive)
 }
@@ -424,7 +429,16 @@ fn number(t: &str) -> Option<u32> {
     }
 }
 
-/// 人数の欄から数だけを取り出す (「1〜2名」「5名」)。「各」「ずつ」のように全体の数が決まらない書き方は空
+/// 数の書き方 (数字・漢数字) を全部拾う
+fn numbers_in(raw: &str) -> usize {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[0-9０-９]+|[一二三四五六七八九十]+").expect("regex")
+    });
+    RE.find_iter(raw).count()
+}
+
+/// 人数の欄から数だけを取り出す (「1〜2名」「5名」)。確かなものだけを埋める:
+/// 数が 2 つ以上ある (「東京2名、大阪3名」「現在10名、あと2名」「2、3名」) ・「各」「ずつ」は空
 fn headcount(raw: &str) -> Option<String> {
     static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -435,28 +449,45 @@ fn headcount(raw: &str) -> Option<String> {
     if raw.contains("ずつ") || raw.contains('各') {
         return None;
     }
-    let c = RE.captures(raw)?;
+    let mut found = RE.captures_iter(raw);
+    let c = found.next()?;
+    let used = if c.get(2).is_some() { 2 } else { 1 };
+    if found.next().is_some() || numbers_in(raw) != used {
+        return None;
+    }
     let a = number(&c[1])?;
     match c.get(2).and_then(|m| number(m.as_str())) {
         Some(b) if b > a => Some(format!("{a}〜{b}名")),
-        _ => Some(format!("{a}名")),
+        Some(_) => None,
+        None => Some(format!("{a}名")),
     }
 }
 
-/// 時期の欄から年月だけを取り出す (「2027年4月入社」)。年が無ければ、今日から次に来るその月
-fn hire_month(raw: &str, today: chrono::NaiveDate) -> Option<String> {
-    use chrono::Datelike;
+/// 時期の欄から年月だけを取り出す (「2027年4月入社」)。年 (4 桁) と月の両方が書いてあるときだけ埋める。
+/// 「来年4月」「4月」「28年4月」「令和9年4月」、月が 2 つ以上ある書き方は空にする
+fn hire_month(raw: &str) -> Option<String> {
     static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?:([0-9]{4})\s*年\s*)?([0-9０-９]{1,2})\s*月").expect("regex")
+        regex::Regex::new(r"(^|[^0-9])([0-9]{4})\s*年\s*([0-9]{1,2})\s*月").expect("regex")
     });
-    let c = RE.captures(raw)?;
-    let month = number(&c[2]).filter(|m| (1..=12).contains(m))?;
-    let year = match c.get(1).and_then(|y| y.as_str().parse::<i32>().ok()) {
-        Some(y) => y,
-        None if month >= today.month() => today.year(),
-        None => today.year() + 1,
-    };
-    let joined = raw.contains("入社");
+    static MONTH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"([0-9]+|[一二三四五六七八九十]+)\s*(?:ヶ|か|カ|ケ)?\s*月")
+            .expect("regex")
+    });
+    // 全角の数字は半角にして読む
+    let t: String = raw
+        .chars()
+        .map(|c| match c {
+            '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap_or(c),
+            _ => c,
+        })
+        .collect();
+    if MONTH.find_iter(&t).count() != 1 {
+        return None;
+    }
+    let c = RE.captures(&t)?;
+    let year: i32 = c[2].parse().ok().filter(|y| (2000..=2100).contains(y))?;
+    let month: u32 = c[3].parse().ok().filter(|m| (1..=12).contains(m))?;
+    let joined = t.contains("入社");
     Some(format!(
         "{year}年{month}月{}",
         if joined { "入社" } else { "" }
@@ -678,30 +709,54 @@ mod tests {
             job_name("倉庫作業員／フォークリフト作業スタッフ"),
             (Some("倉庫作業員／フォークリフト作業スタッフ".into()), false)
         );
+        // かっこの中と、読点・空白の後ろは渡さない
+        for (raw, want) in [
+            ("倉庫作業（Indeed で応募なし）", "倉庫作業"),
+            ("施工管理(他社で決まらず)", "施工管理"),
+            ("現場監督、人手不足で急ぎ", "現場監督"),
+            ("施工管理 他社で決まらず", "施工管理"),
+        ] {
+            assert_eq!(job_name(raw).0.as_deref(), Some(want), "{raw}");
+        }
+        // 職種名だけが残らなければ空
+        assert_eq!(job_name("（未定）").0, None);
+        assert_eq!(job_name("2名くらいの現場の人").0, None);
+        assert_eq!(job_name("とにかく人が足りないので誰でも！").0, None);
         assert_eq!(headcount("1〜2名").as_deref(), Some("1〜2名"));
         assert_eq!(headcount("五名ほど").as_deref(), Some("5名"));
-        // 全体の数が決まらない書き方は空
-        assert_eq!(headcount("各四部署に五名ずつ入れたい"), None);
-        assert_eq!(headcount("明確な基準はない"), None);
-        let today = chrono::NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        // 数が 2 つ以上ある・全体の数が決まらない書き方は空
+        for raw in [
+            "東京2名、大阪3名",
+            "現在10名、あと2名",
+            "1名から2名",
+            "2、3名",
+            "各四部署に五名ずつ入れたい",
+            "明確な基準はない",
+        ] {
+            assert_eq!(headcount(raw), None, "{raw}");
+        }
+        // 年 (4 桁) と月の両方があるときだけ埋める
         assert_eq!(
-            hire_month("4月入社までに応募を集めたい（次年度初めまで）", today).as_deref(),
+            hire_month("2027年4月入社までに応募を集めたい").as_deref(),
             Some("2027年4月入社")
         );
-        assert_eq!(hire_month("12月まで", today).as_deref(), Some("2027年12月"));
-        assert_eq!(
-            hire_month("2028年3月頃", today).as_deref(),
-            Some("2028年3月")
-        );
-        assert_eq!(hire_month("気長に早め早めで", today), None);
-        let draft = job_fields_draft(
-            Some((
-                "組み立て（男性希望）／検査スタッフ",
-                "各部署に五名ずつ",
-                "4月入社まで",
-            )),
-            today,
-        );
+        assert_eq!(hire_month("２０２８年３月頃").as_deref(), Some("2028年3月"));
+        for raw in [
+            "4月入社までに応募を集めたい",
+            "来年4月",
+            "28年4月",
+            "令和9年4月",
+            "3月末で退職、4月入社",
+            "2027年3月末で退職、2027年4月入社",
+            "気長に早め早めで",
+        ] {
+            assert_eq!(hire_month(raw), None, "{raw}");
+        }
+        let draft = job_fields_draft(Some((
+            "組み立て（男性希望）／検査スタッフ",
+            "各部署に五名ずつ",
+            "4月入社まで",
+        )));
         let get = |l: &str| draft.fields.iter().find(|f| f.label == l).unwrap();
         assert_eq!(
             get("職種").current.as_deref(),
@@ -711,10 +766,11 @@ mod tests {
         assert!(get("募集の人数")
             .source
             .contains("「各部署に五名ずつ」から取り出せませんでした"));
-        assert_eq!(
-            get("入社の希望の時期").current.as_deref(),
-            Some("2027年4月入社")
-        );
+        // 年の無い時期は空にし、元の言い回しを根拠に出す
+        assert_eq!(get("入社の希望の時期").current, None);
+        assert!(get("入社の希望の時期")
+            .source
+            .contains("「4月入社まで」から取り出せませんでした"));
         assert!(draft
             .warnings
             .iter()

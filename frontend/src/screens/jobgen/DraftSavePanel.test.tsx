@@ -255,6 +255,20 @@ describe('「やること」の行から開いたとき (?from=): 引き継ぎ�
     expect(await screen.findByText(/初稿に渡せる引き継ぎの欄がありません/)).toBeTruthy();
     expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: '顧客の求人票' }).value).toBe('');
   });
+  it('引き継ぎから作った結果を開くと、検査の注意 (材料に無い言い切りなど) を画面に出す', async () => {
+    const id = '00000000-0000-4000-8000-000000000002';
+    const flagged = '「メリット」で「指定はありません」と言い切っていますが、材料に応募の条件がありません。確かめてください';
+    const run = { id, stage: 'first', title: '合成の職種', created_by: '', created_at: '', updated_at: '', status: 'done', base_run_id: 'handover', error: '', deal_id: '901',
+      result: { source_text: '職種：合成の職種', facts: fixtures.responses.extract.facts, facts_text: '', hrhacker: fixtures.responses.hrhacker, from_handover: true, handover_check: [flagged] } };
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      if (url.includes('/api/nav')) return Promise.resolve(json({ consulting_tester: true }));
+      if (url.includes(`/api/jobgen/auto/runs/${id}`)) return Promise.resolve(json({ status: 'ok', run }));
+      return Promise.resolve(json({ status: 'ok', runs: [], deal: { name: '合成の案件' } }));
+    }));
+    window.history.replaceState(null, '', `/app/jobgen?deal=901&run=${id}`);
+    render(<JobgenScreen />);
+    expect(await screen.findByText(new RegExp(`引き継ぎから作った初稿です。確かめてください：${flagged}`))).toBeTruthy();
+  });
   it('別の案件の行の番号は受けず、ボタンを出さない', async () => {
     open('?deal=901&from=J19d%3A902%3A1700000000', () => Promise.reject(new Error('呼ばない')));
     await screen.findByText('案件：合成の案件');

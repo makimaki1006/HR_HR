@@ -503,14 +503,35 @@ fn internal_words_in_the_made_text_are_flagged() {
         "{got:?}"
     );
     assert!(!got.iter().any(|w| w.contains("案件名")), "{got:?}");
-    // 応募の条件を渡していないときに足す言葉 (材料に無い言い切り)
+    // 応募の条件を渡さず、求人票も無い初稿だけ、材料に無い言い切りを注意に出す
+    let field = |label: &str, value: &str| HandoverField {
+        label: label.into(),
+        value: value.into(),
+    };
+    let job = [field("職種", "合成の職種")];
     let mut more = words.clone();
-    more.extend(["指定はありません", "不問"].map(String::from));
-    let hr = json!({"row": {"メリット": "・必須資格の指定はありません"}});
-    assert!(handover_check(&hr, &more)
-        .iter()
-        .any(|w| w.contains("「指定はありません」")));
+    more.extend(unstated_claim_words("first", &job, ""));
+    let hr = json!({"row": {"メリット": "・必須資格の指定はありません", "応募資格": "経験不問"}});
+    let got = handover_check(&hr, &more);
+    assert!(
+        got.iter().any(|w| w.contains(
+            "「メリット」で「指定はありません」と言い切っていますが、材料に応募の条件がありません"
+        )),
+        "{got:?}"
+    );
+    assert!(
+        got.iter().any(|w| w.contains("「応募資格」で「不問」")),
+        "{got:?}"
+    );
     assert!(handover_check(&hr, &words).is_empty());
+    // 応募の条件を渡した・求人票を貼った・完全体の段では足さない
+    let with_conditions = [
+        field("職種", "合成の職種"),
+        field("応募の条件", "合成の条件"),
+    ];
+    assert!(unstated_claim_words("first", &with_conditions, "").is_empty());
+    assert!(unstated_claim_words("first", &job, "合成の求人票").is_empty());
+    assert!(unstated_claim_words("full", &job, "").is_empty());
     // 性別・年齢を限る書き方。定年のような認められた書き方は除く
     let hr = json!({"row": {"応募資格": "男性のみ、30代まで", "メリット": "定年60歳"}});
     let got = handover_check(&hr, &[]);

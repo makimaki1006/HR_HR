@@ -1060,14 +1060,32 @@ fn handover_check(hr: &Value, words: &[String]) -> Vec<String> {
         }
         let flat = text.replace([',', '，'], "");
         for w in words {
-            if !w.is_empty() && (text.contains(w.as_str()) || flat.contains(w.as_str())) {
-                out.push(format!(
-                    "「{col}」に「{w}」が入っています。求人に載せてよいか確かめてください"
-                ));
+            if w.is_empty() || !(text.contains(w.as_str()) || flat.contains(w.as_str())) {
+                continue;
             }
+            out.push(if UNSTATED_CLAIMS.contains(&w.as_str()) {
+                format!("「{col}」で「{w}」と言い切っていますが、材料に応募の条件がありません。確かめてください")
+            } else {
+                format!("「{col}」に「{w}」が入っています。求人に載せてよいか確かめてください")
+            });
         }
     }
     out
+}
+
+/// 材料に無いのに言い切ったら注意を出す言葉 (応募の条件を渡さず、求人票も無い初稿だけ)
+const UNSTATED_CLAIMS: [&str; 2] = ["指定はありません", "不問"];
+
+/// 初稿で、応募の条件の欄も求人票も無いときだけ [`UNSTATED_CLAIMS`] を返す。
+/// 求人票を貼ったとき (不問と書かれていることがある) と、完全体の段 (MTG で不問と言うことがある) では足さない
+fn unstated_claim_words(stage: &str, fields: &[HandoverField], posting: &str) -> Vec<String> {
+    let conditions = fields
+        .iter()
+        .any(|f| f.label == "応募の条件" && !f.value.trim().is_empty());
+    if stage != "first" || conditions || !posting.trim().is_empty() {
+        return vec![];
+    }
+    UNSTATED_CLAIMS.map(String::from).to_vec()
 }
 
 /// 取引の値から、できた文に出たら注意を出す言葉を作る (金額の書き方の揺れ・プランの名前・自社の名前)
@@ -1657,6 +1675,30 @@ pub async fn api_start(
     .await
 }
 
+/// 取引を読んで、できた文に出たら注意を出す言葉を作る。読めなければ、確かめていないことを返す
+async fn handover_deny(deal_id: &str) -> (Vec<String>, Option<String>) {
+    let deal = match crate::handlers::job_copy_live::deal_access::registered() {
+        Some(service) if !deal_id.is_empty() => service
+            .hubspot()
+            .get_object("deals", deal_id, &["amount", "contract_plan"])
+            .await
+            .ok(),
+        _ => None,
+    };
+    let get = |k: &str| {
+        deal.as_ref()
+            .and_then(|d| d.properties.get(k).cloned().flatten())
+    };
+    let note = deal.is_none().then(|| {
+        "取引を読めなかったので、契約の金額とプランの名前が文に入っていないかは確かめていません"
+            .to_string()
+    });
+    (
+        deny_words_of(get("amount").as_deref(), get("contract_plan").as_deref()),
+        note,
+    )
+}
+
 async fn start_run(
     state: Arc<AppState>,
     session: Session,
@@ -1704,6 +1746,11 @@ async fn start_run(
     }
     let mut base = None;
     let from_handover = !body.handover_fields.is_empty();
+    let unstated = if from_handover {
+        unstated_claim_words(&body.stage, &body.handover_fields, &body.posting_text)
+    } else {
+        vec![]
+    };
     let mut posting_text = body.posting_text.clone();
     // 引き継ぎからの実行は、1 日の数えと書き込みを続けて行う (上限を超えないように)
     static HANDOVER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -1816,47 +1863,32 @@ async fn start_run(
         .unwrap()
         .insert(id.clone(), "順番待ち".into());
     drop(_handover_guard);
-    // 引き継ぎからの実行 (完全体の段で、土台が引き継ぎからのものも) は、できた文を取引の値で確かめる
+    // 引き継ぎからの実行 (完全体の段で、土台が引き継ぎからのものも) は、できた文を取引の値で確かめる。
+    // 取引は裏の処理の中で読む (記録を書いた後に画面を閉じても、作成中のまま残らないように)
     let base_handover = base
         .as_ref()
         .and_then(|b| b.get("from_handover"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let (deny_words, deny_note) = if from_handover || base_handover {
-        let deal = match crate::handlers::job_copy_live::deal_access::registered() {
-            Some(service) if !rdeal_for_check.is_empty() => service
-                .hubspot()
-                .get_object("deals", &rdeal_for_check, &["amount", "contract_plan"])
-                .await
-                .ok(),
-            _ => None,
-        };
-        let get = |k: &str| {
-            deal.as_ref()
-                .and_then(|d| d.properties.get(k).cloned().flatten())
-        };
-        let note = deal
-            .is_none()
-            .then(|| "取引を読めなかったので、契約の金額とプランの名前が文に入っていないかは確かめていません".to_string());
-        (
-            deny_words_of(get("amount").as_deref(), get("contract_plan").as_deref()),
-            note,
-        )
-    } else {
-        (vec![], None)
-    };
-    let input = RunInput {
+    let check_deal = from_handover || base_handover;
+    let mut input = RunInput {
         stage: body.stage,
         title,
         posting: posting_text,
         mtg: body.mtg_text,
         base,
         from_handover,
-        deny_words,
-        deny_note,
+        deny_words: vec![],
+        deny_note: None,
     };
     let rid = id.clone();
     tokio::spawn(async move {
+        if check_deal {
+            let (words, note) = handover_deny(&rdeal_for_check).await;
+            input.deny_words = words;
+            input.deny_words.extend(unstated);
+            input.deny_note = note;
+        }
         let _permit = slots().acquire().await;
         let pid = rid.clone();
         let progress = move |step: &str| {
