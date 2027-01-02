@@ -47,7 +47,7 @@ struct Hs {
     /// 求人票 (番号 → HRハッカーの本文)
     listings: HashMap<String, String>,
     /// 求人票 → 結び付いた取引
-    links: HashMap<String, String>,
+    links: HashMap<String, Vec<String>>,
     down: bool,
     /// GET のほかに届いたもの
     writes: usize,
@@ -66,10 +66,10 @@ async fn hs_any(State(hs): State<Shared<Hs>>, req: Request<Body>) -> Response {
         let results: Vec<Value> = (v["inputs"].as_array().unwrap().iter())
             .filter_map(|i| {
                 let id = i["id"].as_str()?;
-                let to = h.links.get(id)?;
-                Some(
-                    json!({"from": {"id": id}, "to": [{"toObjectId": to, "associationTypes": []}]}),
-                )
+                let to: Vec<Value> = (h.links.get(id)?.iter())
+                    .map(|d| json!({"toObjectId": d, "associationTypes": []}))
+                    .collect();
+                Some(json!({"from": {"id": id}, "to": to}))
             })
             .collect();
         return Json(json!({"status": "COMPLETE", "results": results})).into_response();
@@ -168,6 +168,11 @@ impl Kit {
                 })
             }),
         )
+    }
+
+    /// 本物の外へ出す所 (out.rs) を通る門
+    fn real_gate(&self, env: PracticeEnv) -> Gate {
+        Gate::for_test_real(env, Some(self.audit.clone()), Some(self.client.clone()))
     }
 
     fn gate(&self, env: PracticeEnv) -> Gate {
@@ -1192,14 +1197,28 @@ async fn csv_kit() -> Kit {
     let k = kit().await;
     {
         let mut h = k.hs.lock().unwrap();
-        h.links.insert(LISTING.into(), DEAL.into());
-        h.links.insert(OTHER_LISTING.into(), OTHER_DEAL.into());
+        h.links.insert(LISTING.into(), vec![DEAL.into()]);
+        h.links
+            .insert(OTHER_LISTING.into(), vec![OTHER_DEAL.into()]);
         h.listings.insert(
             LISTING.into(),
             crate::job_gen::drafts::compose_body(&manuscript()),
         );
     }
+    k.ok(LISTING);
     k
+}
+
+impl Kit {
+    /// 掲載前の確認で OK を入れた記録
+    fn ok(&self, listing: &str) {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO flow_records (deal_id, kind, sub_id, value, by_email, at) VALUES (?1, ?2, ?3, '2027-01-05', ?4, '2027-01-05T00:00:00Z')",
+            [DEAL, crate::flow::records::PREPUBLISH_OK, listing, BOSS],
+        )
+        .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1213,7 +1232,7 @@ async fn csv_は練習の取引に結び付いた求人だけ_門を通して作
         panic!("{did:?}")
     };
     assert_eq!(listing_id, LISTING);
-    assert!(super::hrhacker::check(csv, STORE).is_ok());
+    assert!(super::hrhacker::check(csv, STORE, &Default::default()).is_ok());
     // HubSpot へは 1 回も書かない
     assert_eq!(k.hs.lock().unwrap().writes, 0);
 }
@@ -1251,6 +1270,22 @@ async fn csv_は_結び付いていない求人_一覧に無い取引_店舗の�
     };
     k.stops(&k.gate(csv_env()), DEAL, other, "練習の店舗ではありません")
         .await;
+    // 本物の顧客の取引にも付いた求人は、その顧客の原稿なので通さない
+    k.hs.lock()
+        .unwrap()
+        .links
+        .insert(LISTING.into(), vec![DEAL.into(), "7999".into()]);
+    k.stops(
+        &k.gate(csv_env()),
+        DEAL,
+        csv_act(LISTING),
+        "練習でない取引にも",
+    )
+    .await;
+    k.hs.lock()
+        .unwrap()
+        .links
+        .insert(LISTING.into(), vec![DEAL.into()]);
     k.hs.lock().unwrap().down = true;
     k.stops(
         &k.gate(csv_env()),
@@ -1370,7 +1405,105 @@ async fn 原稿から作ると_求人id_店舗_公開は決めた値になり_�
         .unwrap();
     assert_eq!(k.did.lock().unwrap().len(), 1);
     // 原稿の無い求人は作らない
+    k.ok(OTHER_LISTING);
     let r = super::hrhacker::make(&g, DEAL, OTHER_LISTING, BOSS).await;
     assert!(r.is_err());
     assert_eq!(k.did.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn 掲載前の確認で_ok_になっていない求人は_作り直しでも作らず_理由を記録に残す() {
+    let k = csv_kit().await;
+    k.conn
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM flow_records", [])
+        .unwrap();
+    let g = k.gate(csv_env());
+    let e = super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+        .await
+        .unwrap_err();
+    assert!(e.0.contains("OK になっていません"), "{}", e.0);
+    assert!(k.did.lock().unwrap().is_empty());
+    // 場で OK を押しても何も起きないように見えないよう、理由を練習の画面の記録に残す
+    let log = k.log().await;
+    assert!(
+        log.iter().any(|r| r.result.contains("OK になっていません")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn 書けない字は_字と場所を記録に残し_波ダッシュは置き換えて作る() {
+    let k = csv_kit().await;
+    let mut m = manuscript();
+    m.insert("勤務時間".into(), "9時〜18時".into());
+    m.insert("キャッチコピー".into(), "架空の寿司🍣".into());
+    k.hs.lock()
+        .unwrap()
+        .listings
+        .insert(LISTING.into(), crate::job_gen::drafts::compose_body(&m));
+    let g = k.gate(csv_env());
+    let e = super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+        .await
+        .unwrap_err();
+    assert!(
+        e.0.contains("「キャッチコピー」の 6 文字目の「🍣」"),
+        "{}",
+        e.0
+    );
+    assert!(!e.0.contains("勤務時間"), "{}", e.0);
+    assert!(k.log().await.iter().any(|r| r.result.contains("🍣")));
+    m.remove("キャッチコピー");
+    k.hs.lock()
+        .unwrap()
+        .listings
+        .insert(LISTING.into(), crate::job_gen::drafts::compose_body(&m));
+    super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+        .await
+        .unwrap();
+    let did = k.did.lock().unwrap().clone();
+    let [Act::HrhackerCsv { csv, .. }] = did.as_slice() else {
+        panic!("{did:?}")
+    };
+    assert!(encoding_rs::SHIFT_JIS.decode(csv).0.contains("9時～18時"));
+}
+
+#[tokio::test]
+async fn 原稿を直して元に戻すと_戻した版の_csv_に入れ替わる() {
+    let k = csv_kit().await;
+    // 本物の out.rs (CSV を残す) を通す
+    let g = k.real_gate(csv_env());
+    let body = |title: &str| {
+        let mut m = manuscript();
+        m.insert("案件名".into(), title.into());
+        crate::job_gen::drafts::compose_body(&m)
+    };
+    let kept = || async {
+        let csv = store::hrhacker_csv(&k.audit, DEAL, LISTING)
+            .await
+            .unwrap()
+            .unwrap();
+        encoding_rs::SHIFT_JIS.decode(&csv).0.into_owned()
+    };
+    for title in ["架空の版A", "架空の版B", "架空の版A"] {
+        k.hs.lock()
+            .unwrap()
+            .listings
+            .insert(LISTING.into(), body(title));
+        super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+            .await
+            .unwrap();
+        assert!(kept().await.contains(title), "{title}");
+        // 残した時刻が変わるよう、秒をまたぐ
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
+    // 同じ中身で続けて押しても、残すのは多くて 1 回
+    let before = k.count("flow_actions");
+    for _ in 0..3 {
+        super::hrhacker::make(&g, DEAL, LISTING, BOSS)
+            .await
+            .unwrap();
+    }
+    assert!(k.count("flow_actions") <= before + 1);
 }

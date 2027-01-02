@@ -311,14 +311,28 @@ impl Gate {
     }
 
     pub fn with_env(state: &crate::AppState, env: PracticeEnv) -> Self {
-        let audit = state.audit.clone();
+        Self::real(env, state.audit.clone(), state.crm_hubspot())
+    }
+
+    /// 外へ出す所 ([`out`]) を持つ門
+    fn real(env: PracticeEnv, audit: Option<AuditDb>, hubspot: Option<Arc<HubSpotClient>>) -> Self {
         let a = audit.clone();
         Self {
             env,
-            hubspot: state.crm_hubspot(),
+            hubspot,
             audit,
             hands: Arc::new(move |pass| Box::pin(out::perform(pass, a.clone()))),
         }
+    }
+
+    /// 試験用: 本物の外へ出す所を持つ門 (偽の HubSpot と監査 DB につなぐ)
+    #[cfg(test)]
+    pub(super) fn for_test_real(
+        env: PracticeEnv,
+        audit: Option<AuditDb>,
+        hubspot: Option<Arc<HubSpotClient>>,
+    ) -> Self {
+        Self::real(env, audit, hubspot)
     }
 
     /// 通してよいかを見るだけの門 (外へ出す所を持たない)
@@ -423,27 +437,60 @@ impl Gate {
             let store = (self.env.hrhacker_store.as_deref()).ok_or(
                 "HRハッカーの練習の店舗（FLOW_PRACTICE_HRHACKER_STORE）が設定されていません",
             )?;
-            super::hrhacker::check(csv, store).map_err(Stopped)?;
+            super::hrhacker::check(csv, store, addresses).map_err(Stopped)?;
         }
         let audit = self.open_for(deal_id).await?;
         self.practice_deal(deal_id).await?;
         if let Act::HrhackerCsv { listing_id, .. } = act {
-            self.listing_of(deal_id, listing_id).await?;
+            self.listing_of(audit, deal_id, listing_id).await?;
         }
         Ok(audit)
     }
 
-    /// 求人が、この練習の取引に結び付いているか (今 HubSpot から読む)
-    async fn listing_of(&self, deal_id: &str, listing_id: &str) -> Result<(), Stopped> {
+    /// 求人が、この練習の取引に結び付いていて、結び付いた取引が**全部**練習の一覧にあるか (今 HubSpot から読む)。
+    /// 本物の顧客の取引にも付いた求人は、その顧客の原稿なので通さない
+    async fn listing_of(
+        &self,
+        audit: &AuditDb,
+        deal_id: &str,
+        listing_id: &str,
+    ) -> Result<(), Stopped> {
         let hs = self.hubspot.as_ref().ok_or("HubSpot の鍵がありません")?;
         let linked = hs
             .batch_association_ids_strict(LISTING, "deals", &[listing_id.to_string()])
             .await
             .map_err(|_| Stopped::from("求人と取引の結び付きを読めませんでした"))?;
-        if !(linked.get(listing_id)).is_some_and(|d| d.iter().any(|d| d == deal_id)) {
+        let deals = linked.get(listing_id).cloned().unwrap_or_default();
+        if !deals.iter().any(|d| d == deal_id) {
             return Err("この求人は、練習の取引に結び付いていません".into());
         }
+        let listed = (store::load(audit).await)
+            .map_err(|_| Stopped::from("練習の一覧を読めませんでした"))?;
+        if deals
+            .iter()
+            .any(|d| !listed.deals.iter().any(|p| &p.id == d))
+        {
+            return Err("この求人は、練習でない取引にも結び付いています".into());
+        }
         Ok(())
+    }
+
+    /// 門より前で止めた理由を、練習の画面の記録に残す (スイッチが切・監査 DB が無いときは残さない)
+    pub(super) async fn note_refused(
+        &self,
+        deal_id: &str,
+        name: &str,
+        act: &Act,
+        by: &str,
+        why: &str,
+    ) {
+        if let (Some(audit), true) = (&self.audit, self.env.on) {
+            store::log_only(audit, store::REFUSED, deal_id, name, act, by, why).await;
+        }
+    }
+
+    pub(super) fn audit(&self) -> Option<&AuditDb> {
+        self.audit.as_ref()
     }
 
     /// 作った HRハッカーの CSV を渡す前に、門をもう一度通す (スイッチ・止めるボタン・練習の一覧・取引名・
@@ -455,13 +502,15 @@ impl Gate {
     ) -> Result<Vec<u8>, Stopped> {
         let store = (self.env.hrhacker_store.as_deref())
             .ok_or("HRハッカーの練習の店舗（FLOW_PRACTICE_HRHACKER_STORE）が設定されていません")?;
+        let addresses = (self.env.addresses.as_ref())
+            .ok_or("送ってよいアドレス（FLOW_PRACTICE_ADDRESSES）の設定が足りません")?;
         let audit = self.open_for(deal_id).await?;
         self.practice_deal(deal_id).await?;
-        self.listing_of(deal_id, listing_id).await?;
+        self.listing_of(audit, deal_id, listing_id).await?;
         let csv = (store::hrhacker_csv(audit, deal_id, listing_id).await)
             .map_err(|_| Stopped::from("作った CSV を読めませんでした"))?
             .ok_or("この求人の CSV は、まだ作っていません")?;
-        super::hrhacker::check(&csv, store).map_err(Stopped)?;
+        super::hrhacker::check(&csv, store, addresses).map_err(Stopped)?;
         Ok(csv)
     }
 

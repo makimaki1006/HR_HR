@@ -448,7 +448,15 @@ async fn make_csv(
     };
     let gate = Gate::with_env(&state, (ctx.env)());
     match super::hrhacker::make(&gate, b.deal_id.trim(), b.listing_id.trim(), &email).await {
-        Ok(_) => view(&state, &ctx, &audit).await,
+        Ok(r) if r.action.state == crate::flow::actions::FlowActionState::Done => {
+            view(&state, &ctx, &audit).await
+        }
+        // 残せなかった・分からないときは、成功と同じ応答にしない
+        Ok(r) => err(
+            StatusCode::CONFLICT,
+            "not_made",
+            &format!("{}（記録の表で確かめてください）", r.action.result),
+        ),
         Err(e) => err(
             StatusCode::UNPROCESSABLE_ENTITY,
             "not_made",

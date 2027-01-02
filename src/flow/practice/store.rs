@@ -396,16 +396,31 @@ pub(super) async fn hrhacker_csv(
     deal_id: &str,
     listing_id: &str,
 ) -> Result<Option<Vec<u8>>, String> {
+    Ok(hrhacker_csv_at(audit, deal_id, listing_id)
+        .await?
+        .map(|(csv, _)| csv))
+}
+
+/// 作った CSV と、残した時刻 (無ければ None)
+pub(super) async fn hrhacker_csv_at(
+    audit: &AuditDb,
+    deal_id: &str,
+    listing_id: &str,
+) -> Result<Option<(Vec<u8>, String)>, String> {
     use base64::Engine as _;
     let key = csv_key(deal_id, listing_id);
     let rows = blocking(audit, move |t| {
-        t.query("SELECT value FROM flow_settings WHERE key = ?1", &[&key])
+        t.query(
+            "SELECT value, updated_at FROM flow_settings WHERE key = ?1",
+            &[&key],
+        )
     })
     .await?;
     rows.first()
         .map(|r| {
             base64::engine::general_purpose::STANDARD
                 .decode(text(r, "value"))
+                .map(|csv| (csv, text(r, "updated_at")))
                 .map_err(|_| "CSV の形が違います".to_string())
         })
         .transpose()

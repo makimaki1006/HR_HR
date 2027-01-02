@@ -7,12 +7,17 @@
 //! 3. 店舗id が練習の店舗 (`FLOW_PRACTICE_HRHACKER_STORE`) と 1 文字も違わない
 //! 4. 公開が「非公開」(公開開始日時も空)
 //!
+//! ほかに、原稿から持ち込まないもの: 職種id (元の店舗の職種を指す)・制作メモ・公開終了日時は空。
+//! 応募時の通知先は空か、送ってよい練習のアドレス (`FLOW_PRACTICE_ADDRESSES`) だけ。
+//!
 //! 作ったときと渡すときの両方で、CSV を読み直して確かめる ([`check`])。
 //! 列の並びの正本は [`HRHACKER_COLUMNS`]。文字は Shift_JIS (書けない文字があれば作らない)。
 //! HRハッカーに入れる操作は、ここには無い (人が先に 1 件試した後に作る)。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+use unicode_normalization::UnicodeNormalization;
 
 use super::config::PracticeEnv;
 use super::gate::{Act, Gate, Stopped};
@@ -27,6 +32,12 @@ pub const JOB_ID: &str = "求人id";
 pub const STORE_ID: &str = "店舗id";
 pub const PUBLIC: &str = "公開";
 pub const START: &str = "公開開始日時";
+pub const JOB_KIND: &str = "職種id";
+pub const MEMO: &str = "制作メモ";
+pub const END: &str = "公開終了日時";
+pub const NOTIFY: &str = "応募時通知先メールアドレス（カンマ区切りで複数指定可）";
+/// 原稿の値を使わず、空にする列
+const BLANK: [&str; 6] = [JOB_ID, START, JOB_KIND, MEMO, END, NOTIFY];
 /// 公開の列に入れる値
 pub const PRIVATE: &str = "非公開";
 
@@ -48,26 +59,39 @@ pub fn build(row: &BTreeMap<String, String>, store: &str) -> Result<Vec<u8>, Str
     let values: Vec<String> = HRHACKER_COLUMNS
         .iter()
         .map(|c| match *c {
-            JOB_ID | START => String::new(),
+            c if BLANK.contains(&c) => String::new(),
             STORE_ID => store.to_string(),
             PUBLIC => PRIVATE.to_string(),
-            _ => row
-                .get(*c)
-                .map(|v| v.replace("\r\n", "\n"))
-                .unwrap_or_default(),
+            _ => for_shift_jis(
+                &row.get(*c)
+                    .map(|v| v.replace("\r\n", "\n"))
+                    .unwrap_or_default(),
+            ),
         })
         .collect();
-    // Shift_JIS で書けない文字のある列 (文字参照に置き換えて入れない)
-    let bad: Vec<&str> = HRHACKER_COLUMNS
+    // 置き換えても Shift_JIS で書けない文字 (文字参照に置き換えて入れない)。字と場所を出す
+    let bad: Vec<String> = HRHACKER_COLUMNS
         .iter()
         .zip(&values)
-        .filter(|(_, v)| encoding_rs::SHIFT_JIS.encode(v).2)
-        .map(|(c, _)| *c)
+        .flat_map(|(c, v)| {
+            v.chars().enumerate().filter_map(move |(i, ch)| {
+                let mut buf = [0u8; 4];
+                encoding_rs::SHIFT_JIS
+                    .encode(ch.encode_utf8(&mut buf))
+                    .2
+                    .then(|| format!("「{c}」の {} 文字目の「{ch}」", i + 1))
+            })
+        })
         .collect();
     if !bad.is_empty() {
+        let more = if bad.len() > 10 {
+            format!(" ほか {} か所", bad.len() - 10)
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "「{}」に、HRハッカーの CSV (Shift_JIS) で書けない文字があります。原稿を直してから作り直してください",
-            bad.join("」「")
+            "HRハッカーの CSV（Shift_JIS）で書けない字があります: {}{more}。原稿を直してから作り直してください",
+            bad.iter().take(10).cloned().collect::<Vec<_>>().join("、")
         ));
     }
     let mut w = csv::WriterBuilder::new()
@@ -85,12 +109,30 @@ pub fn build(row: &BTreeMap<String, String>, store: &str) -> Result<Vec<u8>, Str
         .and_then(|b| String::from_utf8(b).ok())
         .ok_or("CSV を作れませんでした")?;
     let bytes = encoding_rs::SHIFT_JIS.encode(&text).0.into_owned();
-    check(&bytes, store)?;
+    check(&bytes, store, &BTreeSet::new())?;
     Ok(bytes)
 }
 
-/// CSV を読み直し、4 つがそろっているかを確かめる。1 つでも外れれば理由を返す
-pub fn check(bytes: &[u8], store: &str) -> Result<(), String> {
+/// Shift_JIS (HRハッカーの CSV の文字コード) に無い字を、見た目の同じ有る字にする。
+/// 波ダッシュ「〜」は「～」、マイナス「−」は「－」など (会計ソフトのファイルと同じ直し方)
+fn for_shift_jis(s: &str) -> String {
+    s.nfc()
+        .map(|c| match c {
+            '\u{301C}' => '\u{FF5E}',
+            '\u{2212}' => '\u{FF0D}',
+            '\u{2016}' => '\u{2225}',
+            '\u{2014}' => '\u{2015}',
+            '\u{00A2}' => '\u{FFE0}',
+            '\u{00A3}' => '\u{FFE1}',
+            '\u{00AC}' => '\u{FFE2}',
+            _ => c,
+        })
+        .collect()
+}
+
+/// CSV を読み直し、4 つがそろっているかを確かめる。1 つでも外れれば理由を返す。
+/// あわせて、職種id・制作メモ・公開終了日時が空で、応募時の通知先が空か `addresses` のアドレスだけかを見る
+pub fn check(bytes: &[u8], store: &str, addresses: &BTreeSet<String>) -> Result<(), String> {
     if !valid_store(store) {
         return Err("練習の店舗の番号が設定されていないか、形が違います".into());
     }
@@ -137,6 +179,25 @@ pub fn check(bytes: &[u8], store: &str) -> Result<(), String> {
     if col(START) != Some("") {
         return Err("公開開始日時が入っています".into());
     }
+    for (c, why) in [
+        (
+            JOB_KIND,
+            "職種id が入っています（元の店舗の職種を指すおそれがあります）",
+        ),
+        (MEMO, "制作メモが入っています"),
+        (END, "公開終了日時が入っています"),
+    ] {
+        if col(c) != Some("") {
+            return Err(why.into());
+        }
+    }
+    let notify = col(NOTIFY).unwrap_or("x");
+    if (notify.split(',').map(str::trim))
+        .filter(|a| !a.is_empty())
+        .any(|a| !addresses.contains(a))
+    {
+        return Err("応募時の通知先に、練習で許したアドレスのほかが入っています".into());
+    }
     Ok(())
 }
 
@@ -169,13 +230,31 @@ pub fn prepare_on_ok(state: &Arc<AppState>, deal_id: &str, listing_id: &str, by:
     });
 }
 
-/// 求人の原稿 (掲載前の確認が見たもの) から CSV を作り、門を通して残す。同じ中身なら前の結果を返す
+/// 求人の原稿 (掲載前の確認が見たもの) から CSV を作り、門を通して残す。
+/// 掲載前の確認の OK の記録が無い求人は作らない。同じ原稿を続けて作っても 1 回だけ残す。
+/// 作れなかった理由は、練習の画面の記録にも残す (門で断った分は門が残す)
 pub async fn make(
     gate: &Gate,
     deal_id: &str,
     listing_id: &str,
     by: &str,
 ) -> Result<FlowActResponse, Stopped> {
+    let placeholder = || Act::HrhackerCsv {
+        listing_id: listing_id.to_string(),
+        csv: Vec::new(),
+    };
+    match prepare(gate, deal_id, listing_id).await {
+        Ok((name, act)) => gate.run(deal_id, &name, act, by).await,
+        Err(Stopped(why)) => {
+            gate.note_refused(deal_id, "作る前", &placeholder(), by, &why)
+                .await;
+            Err(Stopped(why))
+        }
+    }
+}
+
+/// 門に渡す動作と名前を作る
+async fn prepare(gate: &Gate, deal_id: &str, listing_id: &str) -> Result<(String, Act), Stopped> {
     if listing_id.is_empty() || !listing_id.bytes().all(|b| b.is_ascii_digit()) {
         return Err("求人の番号が数字ではありません".into());
     }
@@ -183,6 +262,18 @@ pub async fn make(
         .hrhacker_store()
         .ok_or("HRハッカーの練習の店舗（FLOW_PRACTICE_HRHACKER_STORE）が設定されていません")?
         .to_string();
+    let audit = gate.audit().ok_or("記録を読めないため、作れません")?;
+    let ok = (crate::flow::records::of_deal(audit, deal_id).await)
+        .map_err(|_| Stopped::from("掲載前の確認の記録を読めませんでした"))?
+        .into_iter()
+        .any(|r| {
+            r.kind == crate::flow::records::PREPUBLISH_OK
+                && r.sub_id == listing_id
+                && !r.value.trim().is_empty()
+        });
+    if !ok {
+        return Err("この求人は、掲載前の確認で OK になっていません".into());
+    }
     let hs = gate.hubspot().ok_or("HubSpot の鍵がありません")?;
     let record = hs
         .get_object_fresh(LISTING, listing_id, &MANUSCRIPT_PROPERTIES)
@@ -190,12 +281,22 @@ pub async fn make(
         .map_err(|_| Stopped::from("求人票を読めませんでした"))?;
     let row = hrh_manuscript(Some(&record)).map_err(Stopped)?;
     let csv = build(&row, &store).map_err(Stopped)?;
-    let name = format!("{listing_id}@{}", fingerprint(&csv));
+    // 名前に、今残っている CSV の時刻を入れる。原稿を戻して前と同じ中身になっても、残っている別の版と入れ替える
+    let kept = (super::store::hrhacker_csv_at(audit, deal_id, listing_id).await)
+        .map_err(|_| Stopped::from("作った CSV を読めませんでした"))?;
+    // 残っている中身と同じなら、時刻によらず同じ名前にする (続けて押しても 1 回だけ)
+    let fp = fingerprint(&csv);
+    let after = match kept {
+        None => "none".to_string(),
+        Some((old, _)) if fingerprint(&old) == fp => "same".to_string(),
+        Some((_, at)) => at,
+    };
+    let name = format!("{listing_id}@{fp}@{after}");
     let act = Act::HrhackerCsv {
         listing_id: listing_id.to_string(),
         csv,
     };
-    gate.run(deal_id, &name, act, by).await
+    Ok((name, act))
 }
 
 #[cfg(test)]
@@ -240,7 +341,7 @@ mod tests {
         assert_eq!(get("案件名"), "架空の倉庫スタッフ");
         // 改行・引用符・カンマも 1 つの欄のまま
         assert_eq!(get("仕事内容"), "架空の仕事\n\"引用\", 2 行目");
-        assert!(check(&bytes, "store-practice").is_ok());
+        assert!(check(&bytes, "store-practice", &BTreeSet::new()).is_ok());
     }
 
     #[test]
@@ -265,13 +366,13 @@ mod tests {
             ),
             (text.replacen("求人id", "求人ID", 1), "列が"),
         ] {
-            let got = check(&sjis(&csv), "store-practice").unwrap_err();
+            let got = check(&sjis(&csv), "store-practice", &BTreeSet::new()).unwrap_err();
             assert!(got.contains(why), "{got} に {why} が無い");
         }
-        assert!(check(&bytes, "store-other")
+        assert!(check(&bytes, "store-other", &BTreeSet::new())
             .unwrap_err()
             .contains("練習の店舗"));
-        assert!(check(&bytes, "").is_err());
+        assert!(check(&bytes, "", &BTreeSet::new()).is_err());
         // 公開開始日時 (83 列目) に値を入れたもの
         let mut cols = read(&bytes)[1].clone();
         cols[HRHACKER_COLUMNS.iter().position(|c| *c == START).unwrap()] = "2027-01-05".into();
@@ -279,21 +380,79 @@ mod tests {
         w.write_record(HRHACKER_COLUMNS).unwrap();
         w.write_record(&cols).unwrap();
         let t = String::from_utf8(w.into_inner().unwrap()).unwrap();
-        assert!(check(&sjis(&t), "store-practice")
+        assert!(check(&sjis(&t), "store-practice", &BTreeSet::new())
             .unwrap_err()
             .contains("公開開始日時"));
         // Shift_JIS として読めない
-        assert!(check(&[0x82, 0xff, 0xff], "store-practice")
-            .unwrap_err()
-            .contains("Shift_JIS"));
+        assert!(
+            check(&[0x82, 0xff, 0xff], "store-practice", &BTreeSet::new())
+                .unwrap_err()
+                .contains("Shift_JIS")
+        );
     }
 
     #[test]
-    fn shift_jis_で書けない文字があれば作らない() {
+    fn 職種id_制作メモ_公開終了日時_通知先は原稿のまま入れない() {
+        let mut r = row();
+        r.insert(JOB_KIND.into(), "999".into());
+        r.insert(MEMO.into(), "架空の社内メモ".into());
+        r.insert(END.into(), "2027-03-31".into());
+        r.insert(NOTIFY.into(), "customer@example.test".into());
+        let bytes = build(&r, "store-practice").unwrap();
+        let rows = read(&bytes);
+        for c in [JOB_KIND, MEMO, END, NOTIFY] {
+            let i = HRHACKER_COLUMNS.iter().position(|x| *x == c).unwrap();
+            assert_eq!(rows[1][i], "", "{c}");
+        }
+        // 読み直しでも、入っていれば止める。通知先は許した練習のアドレスだけ通す
+        let mut cols = rows[1].clone();
+        let write = |cols: &[String]| {
+            let mut w = csv::WriterBuilder::new().from_writer(Vec::new());
+            w.write_record(HRHACKER_COLUMNS).unwrap();
+            w.write_record(cols).unwrap();
+            let t = String::from_utf8(w.into_inner().unwrap()).unwrap();
+            encoding_rs::SHIFT_JIS.encode(&t).0.into_owned()
+        };
+        let at = |c: &str| HRHACKER_COLUMNS.iter().position(|x| *x == c).unwrap();
+        let allowed = BTreeSet::from(["boss+oubo@example.test".to_string()]);
+        cols[at(NOTIFY)] = "boss+oubo@example.test".into();
+        assert!(check(&write(&cols), "store-practice", &allowed).is_ok());
+        cols[at(NOTIFY)] = "boss+oubo@example.test, customer@example.test".into();
+        assert!(check(&write(&cols), "store-practice", &allowed)
+            .unwrap_err()
+            .contains("通知先"));
+        cols[at(NOTIFY)] = String::new();
+        for (c, why) in [
+            (JOB_KIND, "職種id"),
+            (MEMO, "制作メモ"),
+            (END, "公開終了日時"),
+        ] {
+            let mut bad = cols.clone();
+            bad[at(c)] = "x".into();
+            assert!(check(&write(&bad), "store-practice", &allowed)
+                .unwrap_err()
+                .contains(why));
+        }
+    }
+
+    #[test]
+    fn 波ダッシュとマイナスは_shift_jis_の字に置き換える() {
+        let mut r = row();
+        r.insert("勤務時間".into(), "9時〜18時（−）".into());
+        let bytes = build(&r, "store-practice").unwrap();
+        let text = encoding_rs::SHIFT_JIS.decode(&bytes).0.into_owned();
+        assert!(text.contains("9時～18時（－）"), "{text}");
+    }
+
+    #[test]
+    fn shift_jis_で書けない文字があれば_字と場所を出して作らない() {
         let mut r = row();
         r.insert("キャッチコピー".into(), "架空の寿司🍣".into());
         let got = build(&r, "store-practice").unwrap_err();
-        assert!(got.contains("「キャッチコピー」"), "{got}");
+        assert!(
+            got.contains("「キャッチコピー」の 6 文字目の「🍣」"),
+            "{got}"
+        );
         assert!(build(&row(), "store practice").is_err());
         assert!(!valid_store("") && !valid_store("a/b") && valid_store("store-1_a"));
     }
