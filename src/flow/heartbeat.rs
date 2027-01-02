@@ -158,7 +158,7 @@ pub async fn latest(audit: Option<&AuditDb>) -> (Vec<Beat>, bool) {
 }
 
 /// 鍵が合うか。`expected` が空なら、鍵が無いので開かない。
-fn key_matches(expected: &str, headers: &HeaderMap) -> bool {
+pub(super) fn key_matches(expected: &str, headers: &HeaderMap) -> bool {
     if expected.is_empty() {
         return false;
     }

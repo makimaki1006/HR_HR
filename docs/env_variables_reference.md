@@ -700,7 +700,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 
 ### リクロジの毎朝の数を夜の機械で動かす設定 (2026-12-30)
 
-`RIKUROZI_OPS_DB_PATH`・`RIKUROZI_OPS_SHEET_COPY`・`RIKUROZI_OPS_SHEET_REAL`・`RIKUROZI_OPS_SHEET_ID_MIN_LEN`・`RIKUROZI_OPS_ALLOW_REAL_SHEET` の 5 つ。道具 (`src/bin/rikurozi_ops.rs`) が読む。`RIKUROZI_OPS_DB_PATH` だけは、アプリの目標の案と 1on1 の材料も読む (読むだけ。無ければ「材料が無い」と出し、数を推測しない)。意味と手順は [`rikurozi_ops/night-machine.md`](rikurozi_ops/night-machine.md) 2 章。
+`RIKUROZI_OPS_DB_PATH`・`RIKUROZI_OPS_SHEET_COPY`・`RIKUROZI_OPS_SHEET_REAL`・`RIKUROZI_OPS_SHEET_ID_MIN_LEN`・`RIKUROZI_OPS_ALLOW_REAL_SHEET` の 5 つ。道具 (`src/bin/rikurozi_ops.rs`) が読む。`RIKUROZI_OPS_DB_PATH` だけは、アプリの目標の案と 1on1 の材料も読む (読むだけ。本番では入れず、`FLOW_NUMBERS_TOKEN` の口で受け取った集計を使う。どちらも無ければ「材料が無い」と出し、数を推測しない)。意味と手順は [`rikurozi_ops/night-machine.md`](rikurozi_ops/night-machine.md) 2 章。
 
 `RIKUROZI_NIGHT_*` は、毎朝の数を動かす Render の cron (アプリとは別のサービス) だけが読む。一覧は [`rikurozi_ops/night-cron.md`](rikurozi_ops/night-cron.md) 2 章。
 
@@ -773,6 +773,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `FLOW_WATCH_GITHUB_API` | GitHub の公開の API | 接続先。試験の差し替え用で、本番では入れない | 既定 |
 | `FLOW_WATCH_MAC_SHEET_ID`・`FLOW_WATCH_MAC_RANGE` | - | 毎朝の回の貼り付け先のシートと、最後に貼った時刻のセル (`タブ名!B1`)。結果はオーナーにだけ出す | 毎朝の回は見張らない |
 | `FLOW_WATCH_MAC_MAX_HOURS` | `26` | 最後に貼った時刻がこれ (時間) より古ければ止まっている | 既定 |
+| `FLOW_NUMBERS_TOKEN` | - | 毎朝の数の集計を受け取る口 `POST /api/flow/numbers` の鍵。送る側 (Mac の `send_numbers.py`) の `FLOW_NUMBERS_TOKEN` と同じ値。保存は監査 DB の 1 行 (約 0.2MB、毎朝 1 回) | 口は 404。目標の案は「材料が無い」、1on1 は数の変化だけ出ない |
 | `FLOW_HEARTBEAT_TOKEN` | - | 心拍の口 `POST /api/flow/heartbeat` の鍵 | 口は 404 |
 | `FLOW_WATCH_HEARTBEAT_NAMES` | - | 受け付ける心拍の名前 (カンマ区切り)。`名前:時間` か `名前:時間:平日` でその時間を超えたら止まっている (既定 26 時間、1〜744) | 心拍を全部断る |
 
