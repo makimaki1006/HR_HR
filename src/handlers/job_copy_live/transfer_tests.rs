@@ -251,6 +251,9 @@ async fn airwork_setup_with(
             "/crm/v4/associations/deals/companies/batch/read" => {
                 json!({"results": [{"from": {"id": "70"}, "to": [{"toObjectId": "50"}]}]})
             }
+            "/crm/v4/associations/0-420/deals/batch/read" => {
+                json!({"results": [{"from": {"id": "1001"}, "to": [{"toObjectId": "70"}]}]})
+            }
             "/crm/v4/associations/deals/0-420/batch/read" => {
                 let mut to = vec![json!({"toObjectId": "1001"})];
                 to.extend((0..logins.len()).map(|n| json!({"toObjectId": (2001 + n).to_string()})));
@@ -1317,6 +1320,24 @@ async fn after_the_prepublish_check_every_medium_gets_a_draft_and_a_persons_draf
     // HRハッカーの求人でなければ作らない (理由を返す)
     let bad = prepare_all(&state, &service, "x1", "checker@example.test").await;
     assert!(bad.is_empty());
+}
+
+/// D321: 同じ求人がもう公開中・読めなかった媒体は作らない。見られない媒体 (アイデム・ジモティー) は止めない
+#[test]
+fn a_medium_with_the_same_live_job_gets_no_draft() {
+    let on = |same| {
+        Ok(vec![live::TransferLive {
+            medium: "airwork".into(),
+            same,
+            jobs: vec![],
+        }])
+    };
+    let code = |medium: &str, live: &Live| stop_if_live(medium, live).err().map(|e| e.1);
+    assert_eq!(code("airwork", &on(true)), Some("transfer_already_live"));
+    assert_eq!(code("rikurozi", &on(true)), None);
+    assert_eq!(code("airwork", &on(false)), None);
+    assert_eq!(code("rikurozi", &Err(())), Some("transfer_live_unread"));
+    assert_eq!(code("aidem", &Err(())), None);
 }
 
 #[tokio::test]
