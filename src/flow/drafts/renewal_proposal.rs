@@ -18,6 +18,8 @@ use super::settings::{check_text, fill, SettingSpec};
 use super::*;
 
 const QUOTE_CHARS: usize = 120;
+/// 満了日を過ぎた契約の下書きの先頭に添える。J24b は満了の前から出るので、行でなく満了日で決める。
+const EXPIRED_NOTE: &str = "満了日を過ぎています。次の契約があるかを先に確かめてください";
 
 pub static DRAFTER: RenewalProposal = RenewalProposal;
 static PLAN_LINES: SettingSpec = SettingSpec {
@@ -390,6 +392,9 @@ fn body_text(
     today: NaiveDate,
 ) -> String {
     let mut out = String::new();
+    if facts.contract_end.is_some_and(|end| end < today) {
+        out.push_str(&format!("{EXPIRED_NOTE}\n\n"));
+    }
     out.push_str("継続の提案の材料（1 枚）\n\n");
     out.push_str(&format!("■ 契約期間\n{}\n\n", period_text(facts)));
     out.push_str("■ 契約期間の費用と成果\n");
@@ -584,6 +589,25 @@ mod tests {
             d = d + chrono::Days::new(7);
         }
         out
+    }
+
+    #[test]
+    fn 満了日を過ぎた契約だけ先頭に次の契約を確かめる文を添える() {
+        let text = |end: Option<NaiveDate>| {
+            let mut facts = deal_with_cost_weeks(&[]);
+            facts.contract_end = end;
+            let none = Count::unread("理由");
+            let cost = cost(vec![], None);
+            let per = per_application(&cost, &none);
+            body_text(&facts, &none, &cost, &per, "", &[], day("2026-09-28"))
+        };
+        assert!(text(Some(day("2026-09-27"))).starts_with(
+            "満了日を過ぎています。次の契約があるかを先に確かめてください\n\n継続の提案の材料"
+        ));
+        // 満了日の当日・満了の前・満了日が分からないときは、過ぎたと書かない
+        for end in [Some(day("2026-09-28")), Some(day("2026-10-09")), None] {
+            assert!(text(end).starts_with("継続の提案の材料"), "{end:?}");
+        }
     }
 
     #[test]
