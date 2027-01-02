@@ -5,12 +5,12 @@
 //! | 文 | いつ | だれから |
 //! |---|---|---|
 //! | 前日の知らせ | 商談の前の営業日の 9 時 | 取引の担当 |
-//! | 担当決定の知らせ | 「運用MTG実施前」に入った翌営業日の 9 時。契約開始日が先ならその日 (仮) | コンサル担当 |
-//! | 初回 MTG の案内 | 日時の記録と、その日時の Zoom の会議がそろったらすぐ | コンサル担当 |
+//! | 担当の挨拶と初回 MTG の案内 (1 通) | 担当・日時の記録・その日時の Zoom の会議がそろったらすぐ。続きの契約には送らない | コンサル担当 |
 //! | 応募の受付 | 取引の求人に応募が入ったらすぐ。夜も休みも (仮) | コンサル担当 (仮) |
 //!
 //! - 商談の案内は、ここでは送らない (アポの引き渡しが、会議を作った後に [`mail::send`] を呼ぶ)
-//! - 前日の知らせは、案内を送った商談だけ。案内を前の営業日より後に送っていれば、案内が兼ねるので送らない
+//! - 前日の知らせは、案内を送った商談だけ。案内が日時の確認を兼ねていれば送らない
+//! - 送る時は練習の日付で見る ([`store::now_at`])。記録の時刻と、やり直しの間は実際の時計
 //! - 材料が 1 つでも欠ける・読めないときは送らない。推測で埋めない
 //! - 「できなかった」(確かに送っていない) は、10 分あけて 3 回まで。「分からない」は送り直さない
 
@@ -18,40 +18,44 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{DateTime, FixedOffset, NaiveDateTime, NaiveTime, Timelike};
 use serde_json::Value;
 
 use super::config::PracticeEnv;
 use super::gate::{Gate, Stopped};
 use super::letters::{self, Customer, Me, Slot, Us};
-use super::mail::{self, Errand, Letter};
+use super::mail::{self, Errand, Letter, FIRST_MTG};
 use super::store::{self, LogRow, PracticeDeal};
 use crate::flow::actions::{FlowActionState, BY_AUTO};
 use crate::flow::detect::{jst, parse_hubspot_time, BusinessCalendar};
 use crate::flow::drafts::{cs_assigned, split_meeting_id};
 use crate::flow::records::{self, FIRST_MTG_AT};
+use crate::flow::rules::CONTRACT_TYPE;
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
 pub const SWITCH: &str = "FLOW_PRACTICE_MAIL";
 const TICK: Duration = Duration::from_secs(120);
-/// 運用MTG実施前
-const BEFORE_MTG: &str = "52016153";
-const BEFORE_MTG_AT: &str = "hs_v2_date_entered_52016153";
+/// 新しい契約の種別。空も新しい契約とみなす。ほか (継続契約・再契約・知らない値) には初回 MTG の案内を送らない
+const NEW_CONTRACT: [&str; 3] = ["新規契約", "CS - 新規契約深耕", "CS - 新規契約紹介"];
 /// 朝の文を送る時間 (9 時から 19 時まで。前の営業日に送れなかった分も、この時間だけ)
 const HOURS: std::ops::Range<u32> = 9..19;
 const MINUTES: u32 = 60;
+const FIRST_MINUTES: u32 = 90;
 const MAX_TRIES: usize = 3;
 const RETRY_MINUTES: i64 = 10;
 const PROPERTIES: &[&str] = &[
-    "dealstage",
-    BEFORE_MTG_AT,
     "hubspot_owner_id",
     "consultant",
-    "contract_start_date",
+    CONTRACT_TYPE,
     "scheduled_business_meeting_date",
     "bpo_23",
     "jikan",
 ];
+
+/// 新しい契約か。契約種別の欄だけで見る
+pub(super) fn is_new(contract_type: Option<&str>) -> bool {
+    contract_type.is_none_or(|t| NEW_CONTRACT.contains(&t))
+}
 
 /// 応募 1 件 (練習で許したアドレスのものだけ)
 #[derive(Debug, Clone, Default)]
@@ -71,9 +75,8 @@ pub(super) struct Facts {
     /// コンサル担当
     pub cs: Option<Me>,
     pub meeting_at: Option<NaiveDateTime>,
-    /// 「運用MTG実施前」に今いるときの、入った時刻
-    pub handed_at: Option<DateTime<FixedOffset>>,
-    pub contract_start: Option<NaiveDate>,
+    /// 続きの契約でない
+    pub new_contract: bool,
     pub first_at: Option<NaiveDateTime>,
     pub applicants: Vec<Applicant>,
     /// この取引の実行の記録 (新しい順)
@@ -89,8 +92,8 @@ impl Facts {
         self.log.iter().filter(move |r| r.drafter == kind)
     }
 
-    /// まだ送っていない (「できなかった」は間をあけて 3 回まで)
-    fn open(&self, errand: &Errand, now: DateTime<FixedOffset>) -> bool {
+    /// まだ送っていない (「できなかった」は間をあけて 3 回まで)。`real` は実際の今
+    fn open(&self, errand: &Errand, real: DateTime<FixedOffset>) -> bool {
         let name = errand.name();
         let past: Vec<_> = (self.rows("practice_mail"))
             .filter(|r| r.draft_id == name)
@@ -98,16 +101,18 @@ impl Facts {
         past.len() < MAX_TRIES
             && past.iter().all(|r| {
                 r.state == FlowActionState::Failed
-                    && started(r).is_some_and(|t| (now - t).num_minutes() >= RETRY_MINUTES)
+                    && started(r).is_some_and(|t| (real - t).num_minutes() >= RETRY_MINUTES)
             })
     }
 
-    /// 送る時が来ている文
+    /// 送る時が来ている文。`now` は練習の時計、`real` は実際の時計
     pub fn due(
         &self,
         us: &Us,
+        survey: Option<&str>,
         cal: &BusinessCalendar,
         now: DateTime<FixedOffset>,
+        real: DateTime<FixedOffset>,
     ) -> Vec<(Errand, Letter)> {
         let mut out = Vec::new();
         let naive = now.naive_local();
@@ -121,9 +126,7 @@ impl Facts {
             let invited = (self.rows("practice_mail"))
                 .filter(done)
                 .find(|r| r.draft_id == Errand::Invite(at).name());
-            let early = invited
-                .and_then(started)
-                .is_some_and(|t| t.date_naive() < day);
+            let early = invited.is_some_and(|r| !r.summary.contains(letters::CHANGE));
             let url = invited.and_then(|r| {
                 let line = r.summary.lines().find_map(|l| l.strip_prefix("URL："))?;
                 line.starts_with("https://").then(|| line.to_string())
@@ -143,19 +146,8 @@ impl Facts {
         }
 
         if let (Some(me), Some(to)) = (&self.cs, &self.customer) {
-            let first_sent = (self.rows("practice_mail"))
-                .any(|r| r.state != FlowActionState::Failed && r.draft_id.starts_with("初回MTG"));
-            if let Some(entered) = self.handed_at {
-                let next = cal.add(entered.date_naive(), 1);
-                let day = self.contract_start.map_or(next, |s| next.min(s));
-                if office && today >= day && !first_sent {
-                    out.push((
-                        Errand::Assigned,
-                        letters::assigned(us, me, to, self.contract_start),
-                    ));
-                }
-            }
-            if let Some(at) = self.first_at.filter(|t| *t > naive) {
+            let at = self.first_at.filter(|t| *t > naive && self.new_contract);
+            if let Some(at) = at {
                 let url = (self.rows("practice_meeting").filter(done))
                     .find(|r| split_meeting_id(&r.draft_id).is_some_and(|(_, t)| t == at))
                     .map(|r| r.made.clone())
@@ -163,10 +155,17 @@ impl Facts {
                 if let Some(url) = url {
                     let slot = Slot {
                         at,
-                        minutes: MINUTES,
+                        minutes: FIRST_MINUTES,
                         url,
                     };
-                    out.push((Errand::FirstMtg(at), letters::first_mtg(us, me, to, &slot)));
+                    let errand = Errand::FirstMtg(at);
+                    // 前に別の日時で届いた (かもしれない) なら、日時変更の文にする
+                    let again = (self.rows("practice_mail")).any(|r| {
+                        r.state != FlowActionState::Failed
+                            && r.draft_id.starts_with(FIRST_MTG)
+                            && r.draft_id != errand.name()
+                    });
+                    out.push((errand, letters::first_mtg(us, me, to, &slot, again, survey)));
                 }
             }
             for a in &self.applicants {
@@ -176,7 +175,7 @@ impl Facts {
                 ));
             }
         }
-        out.retain(|(e, _)| self.open(e, now));
+        out.retain(|(e, _)| self.open(e, real));
         out
     }
 }
@@ -258,13 +257,7 @@ async fn read(
         sales: person(hs, get("hubspot_owner_id")).await.map_err(e)?,
         cs: person(hs, get("consultant")).await.map_err(e)?,
         meeting_at,
-        handed_at: (get("dealstage").as_deref() == Some(BEFORE_MTG))
-            .then(|| get(BEFORE_MTG_AT).and_then(|s| parse_hubspot_time(&s)))
-            .flatten()
-            .map(|t| t.with_timezone(&jst())),
-        contract_start: get("contract_start_date")
-            .and_then(|s| parse_hubspot_time(&s))
-            .map(|t| t.date_naive()),
+        new_contract: is_new(get(CONTRACT_TYPE).as_deref()),
         first_at,
         applicants: applicants(hs, deal, allowed).await.map_err(e)?,
         log,
@@ -325,8 +318,8 @@ async fn applicants(
 pub(super) async fn tick(
     gate: &Gate,
     us: &Us,
+    survey: Option<&str>,
     cal: &BusinessCalendar,
-    now: DateTime<FixedOffset>,
 ) -> Result<(), String> {
     let audit = gate.audit().map_err(|e| e.0)?;
     let hs = gate.hubspot().map_err(|e| e.0)?.background();
@@ -334,7 +327,8 @@ pub(super) async fn tick(
     if s.stopped || s.deals.is_empty() {
         return Ok(());
     }
-    let log = store::log(audit, now.to_utc()).await?;
+    let (now, real) = (store::now_at(s.clock), store::now_at(None));
+    let log = store::log(audit, real.to_utc()).await?;
     for deal in &s.deals {
         let mine = log.iter().filter(|r| r.deal_id == deal.id).cloned();
         let facts = match read(gate, &hs, deal, mine.collect()).await {
@@ -344,7 +338,7 @@ pub(super) async fn tick(
                 continue;
             }
         };
-        for (errand, letter) in facts.due(us, cal, now) {
+        for (errand, letter) in facts.due(us, survey, cal, now, real) {
             if let Err(Stopped(why)) = mail::send(gate, &deal.id, &errand, letter, BY_AUTO).await {
                 tracing::info!(why, "flow: 練習の文を送りませんでした");
             }
@@ -373,8 +367,8 @@ pub fn spawn(state: Arc<crate::AppState>) {
             tokio::time::sleep(TICK).await;
             let (gate, us) = (gate.clone(), us.clone());
             let run = tokio::spawn(async move {
-                let now = chrono::Utc::now().with_timezone(&jst());
-                tick(&gate, &us, &cs_assigned::calendar(&[]), now).await
+                let survey = letters::survey_from_env();
+                tick(&gate, &us, survey.as_deref(), &cs_assigned::calendar(&[])).await
             });
             match run.await {
                 Ok(Ok(())) => {}
