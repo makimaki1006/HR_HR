@@ -473,6 +473,9 @@ fn the_handover_block_keeps_only_the_allowed_fields() {
     );
     assert!(handover_block(&[f("給与", "")], "J19d:901:1", "901").is_err());
     assert!(handover_block(&[f("職種", "a")], "J19d:901:1", "").is_err());
+    // 性別・年齢の入った欄は断る
+    assert!(handover_block(&[f("職種", "組み立て（男性希望）")], "J19d:901:1", "901").is_err());
+    assert!(handover_block(&[f("応募の条件", "20〜35歳")], "J19d:901:1", "901").is_err());
 }
 
 #[test]
@@ -500,4 +503,21 @@ fn internal_words_in_the_made_text_are_flagged() {
         "{got:?}"
     );
     assert!(!got.iter().any(|w| w.contains("案件名")), "{got:?}");
+    // 応募の条件を渡していないときに足す言葉 (材料に無い言い切り)
+    let mut more = words.clone();
+    more.extend(["指定はありません", "不問"].map(String::from));
+    let hr = json!({"row": {"メリット": "・必須資格の指定はありません"}});
+    assert!(handover_check(&hr, &more)
+        .iter()
+        .any(|w| w.contains("「指定はありません」")));
+    assert!(handover_check(&hr, &words).is_empty());
+    // 性別・年齢を限る書き方。定年のような認められた書き方は除く
+    let hr = json!({"row": {"応募資格": "男性のみ、30代まで", "メリット": "定年60歳"}});
+    let got = handover_check(&hr, &[]);
+    assert!(
+        got.iter()
+            .any(|w| w.contains("「応募資格」に性別・年齢を限る書き方")),
+        "{got:?}"
+    );
+    assert!(!got.iter().any(|w| w.contains("メリット")), "{got:?}");
 }

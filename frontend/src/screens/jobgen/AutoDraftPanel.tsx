@@ -127,7 +127,9 @@ export function AutoDraftPanel({
   const [jobs, setJobs] = useState<NormalizedJob[]>([]);
   const [pick, setPick] = useState(0);
   /** 引き継ぎから初稿に渡す欄 (人が消す・直す)。null なら使わない */
-  const [handover, setHandover] = useState<{ label: string; value: string }[] | null>(null);
+  const [handover, setHandover] = useState<{ label: string; value: string; source: string }[] | null>(null);
+  /** 引き継ぎの欄の注意 (性別・年齢を外したなど) */
+  const [handoverNotes, setHandoverNotes] = useState<string[]>([]);
 
   /** 求人票の本文を用意する。複数の求人が入ったファイルは、選んでもらってから使う (null を返す)。 */
   const resolvePosting = async (): Promise<string | null> => {
@@ -191,7 +193,8 @@ export function AutoDraftPanel({
         ?.drafts.find((d) => d.id === "job_fields");
       const fields = (draft?.fields ?? [])
         .filter((f) => f.current?.trim())
-        .map((f) => ({ label: f.label, value: f.current ?? "" }));
+        .map((f) => ({ label: f.label, value: f.current ?? "", source: f.source }));
+      setHandoverNotes(draft?.warnings ?? []);
       if (!fields.length) {
         setHandover(null);
         setMessage(
@@ -369,6 +372,11 @@ export function AutoDraftPanel({
           </p>
           {handover ? (
             <>
+              {handoverNotes.map((n) => (
+                <p key={n} className="note">
+                  {n}
+                </p>
+              ))}
               <p className="note">
                 初稿に渡すのは下の欄だけです。求人に載せない内容は消すか直してから、「この欄で初稿を作る」を押してください（仮の決め）。
               </p>
@@ -388,6 +396,7 @@ export function AutoDraftPanel({
                       );
                     }}
                   />
+                  {f.source ? <span className="note">根拠：{f.source}</span> : null}
                   <button
                     type="button"
                     className="btn"
@@ -412,7 +421,9 @@ export function AutoDraftPanel({
                         title,
                         posting_text: source === "paste" ? posting : "",
                         mtg_text: "",
-                        handover_fields: handover.filter((f) => f.value.trim()),
+                        handover_fields: handover
+                          .filter((f) => f.value.trim())
+                          .map((f) => ({ label: f.label, value: f.value })),
                         from_task: fromTask,
                       });
                       if (ok) setHandover(null);

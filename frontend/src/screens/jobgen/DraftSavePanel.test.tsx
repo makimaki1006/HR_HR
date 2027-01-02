@@ -204,7 +204,7 @@ describe('「やること」の行から開いたとき (?from=): 引き継ぎ�
   const groups = (jobFields: boolean) => [{ drafter: 'handover', label: '引き継ぎ', error: null, drafts: [
     { id: 'handover', body_text: full, fields: [] },
     ...(jobFields ? [{ id: 'job_fields', body_text: '職種：合成の職種\n募集の人数：2名', fields: [
-      { label: '職種', current: '合成の職種', proposed: null, source: '' },
+      { label: '職種', current: '合成の職種', proposed: null, source: '商談メモの「職種」「合成の職種（合成の背景）」から取り出しました' },
       { label: '勤務地', current: null, proposed: null, source: '' },
       { label: '募集の人数', current: '2名', proposed: null, source: '' },
     ] }] : []),
@@ -227,6 +227,8 @@ describe('「やること」の行から開いたとき (?from=): 引き継ぎ�
     fireEvent.click(await screen.findByRole('button', READ));
     expect((await screen.findByRole<HTMLTextAreaElement>('textbox', { name: '職種' })).value).toBe('合成の職種');
     expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: '募集の人数' }).value).toBe('2名');
+    // 元の言い回しは根拠として見せるだけ
+    expect(screen.getByText(/根拠：商談メモの「職種」「合成の職種（合成の背景）」/)).toBeTruthy();
     // 空の欄は並べない。全文 (金額・困りごと) はどこにも出さず、求人票の欄も変えない
     expect(screen.queryByRole('textbox', { name: '勤務地' })).toBeNull();
     expect(screen.queryByText(/900,000|合成の困りごと/)).toBeNull();

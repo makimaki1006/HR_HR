@@ -597,7 +597,7 @@ fn repeated(text: &str) -> Option<String> {
 
 /// 年齢・性別の条件 (既存の NGワードの規則は「〇歳まで」などの形しか見ないため、自動作成では広く止める)。
 /// 「年齢、経験により変動」のような給与の決め方は止めない。
-fn age_or_gender(text: &str) -> Option<String> {
+pub(crate) fn age_or_gender(text: &str) -> Option<String> {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         regex::Regex::new(r"[0-9０-９一二三四五六七八九十]+\s*(歳|才|代)|若い方|若手限定|年齢(上限|制限|不問ではない)|男性|女性")
@@ -1052,6 +1052,12 @@ fn handover_check(hr: &Value, words: &[String]) -> Vec<String> {
     };
     for (col, v) in row {
         let Some(text) = v.as_str() else { continue };
+        // 性別・年齢を限る書き方 (定年など法律で認められた書き方は除く)
+        if let Some(w) = age_or_gender(&super::transfer::without_allowed(text)) {
+            out.push(format!(
+                "「{col}」に性別・年齢を限る書き方「{w}」があります。性別や年齢は求人に書けません"
+            ));
+        }
         let flat = text.replace([',', '，'], "");
         for w in words {
             if !w.is_empty() && (text.contains(w.as_str()) || flat.contains(w.as_str())) {
@@ -1595,6 +1601,9 @@ fn handover_block(
         if value.chars().count() > HANDOVER_FIELD_LIMIT {
             return Err("引き継ぎの欄が長すぎます");
         }
+        if age_or_gender(&super::transfer::without_allowed(&value)).is_some() {
+            return Err("性別や年齢は求人に書けません。引き継ぎの欄から消してください");
+        }
         if !value.is_empty() {
             lines.push(format!("{label}：{value}"));
         }
@@ -2052,3 +2061,4 @@ pub fn spawn_recover(state: Arc<AppState>) {
 #[cfg(test)]
 #[path = "auto_tests.rs"]
 mod tests;
+
