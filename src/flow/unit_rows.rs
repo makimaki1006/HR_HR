@@ -1,6 +1,6 @@
 //! ユニット長に出す行と、ほかの担当の行に添える件数 (D222〜D224)。純粋関数 (HubSpot も時計も読まない)。
 //!
-//! - [`attend_rows`]: 「同席するか決める」。アポの取引を、担当のユニットのユニット長ごとに 1 行にまとめる (D223)
+//! - [`attend_rows`]: 「同席するか決める」。ランク S・A のアポだけを、担当のユニットのユニット長ごとに 1 行にまとめる (D223)
 //! - [`fill_people`]: 「今日声をかける人」。できている「やること」の期限切れを、ユニットの人ごとに数える (D224)
 //! - [`mention`]: 別の担当に出した行を、取引の担当の行に件数で添える (D222)
 //!
@@ -33,7 +33,7 @@ pub(crate) struct AttendRows {
     pub tasks: Vec<FlowTask>,
     /// 行の key → 並べる商談
     pub lists: HashMap<String, Vec<FlowMember>>,
-    /// 担当のユニットか、ユニット長が決まっていない商談の件数
+    /// 担当のユニットか、ユニット長が決まっていない商談の件数 (ランク S・A の分だけ)
     pub no_lead: u32,
 }
 
@@ -99,6 +99,8 @@ fn mark_of(t: &FlowTask) -> String {
 ///
 /// 「済み」は、その時に並んでいた商談の分だけに効く: key に並べた商談の番号と日付を入れ、次からはそこに無い商談
 /// (後から入ったアポ・担当が移ってきたアポ・日を決め直した商談・出す日が来た商談) だけを並べる。
+/// 並べるのは、今のアポのランクが S か A の商談だけ (オーナー決定 2027-01-02)。ランクの無い商談・B・C・
+/// 前のアポのランクが残っているだけの商談は出さず、件数にも数えない。ランクが決まった次の周回から出る。
 /// ユニット長が自分で担当する商談は並べない
 pub(crate) fn attend_rows(
     rule: &ResolvedRule,
@@ -133,6 +135,9 @@ pub(crate) fn attend_rows(
         let Some(record) = by_id.get(task.object_id.as_str()).copied() else {
             continue;
         };
+        if !matches!(rank_of(record), Some("S" | "A")) {
+            continue;
+        }
         let owner = (record.prop("hubspot_owner_id")).and_then(|id| ctx.owners.get(id));
         let unit = owner.and_then(|o| units.unit_of(&o.email));
         let Some((unit, lead)) = unit.and_then(|u| Some((u, units.lead(u)?))) else {

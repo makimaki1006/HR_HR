@@ -94,6 +94,8 @@ pub struct ApoJudgement {
     pub conditions: Vec<ConditionResult>,
     /// 該当したアポ化しない層のキー (`LAYERS` の順)
     pub excluded_keys: Vec<&'static str>,
+    /// 上の層の根拠にした先方の発言 (`excluded_keys` と同じ並び)
+    pub excluded_quotes: Vec<String>,
     pub score: u32,
     pub grade: Grade,
     pub reason: String,
@@ -240,6 +242,7 @@ pub struct Vote {
     pub present: [bool; 5],
     pub quotes: [Option<String>; 5],
     pub layers: [bool; 5],
+    pub layer_quotes: [Option<String>; 5],
     pub reason: String,
     /// 根拠の番号が合わず「ない」とした数
     pub dropped: u32,
@@ -267,6 +270,7 @@ pub fn parse_vote(v: &Value, turns: &[TalkTurn]) -> Option<Vote> {
         present: [false; 5],
         quotes: Default::default(),
         layers: [false; 5],
+        layer_quotes: Default::default(),
         reason: clip(
             v.get("reason").and_then(Value::as_str).unwrap_or(""),
             MAX_REASON_CHARS,
@@ -301,8 +305,10 @@ pub fn parse_vote(v: &Value, turns: &[TalkTurn]) -> Option<Vote> {
         let Some(i) = LAYERS.iter().position(|(k, _)| *k == name) else {
             continue;
         };
-        if customer_turn(turns, turn_no(l.get("turn"))).is_some() {
+        if let Some(t) = customer_turn(turns, turn_no(l.get("turn"))) {
             vote.layers[i] = true;
+            // 層は引用を答えさせていないので、その番号の発言そのものを残す
+            vote.layer_quotes[i].get_or_insert_with(|| clip(&t.text, MAX_QUOTE_CHARS));
         } else {
             vote.dropped += 1;
         }
@@ -345,6 +351,10 @@ pub fn decide(votes: &[Vote], source: &str, calls: u8, failures: Vec<FailKind>) 
         .filter(|(_, on)| **on)
         .map(|((k, _), _)| *k)
         .collect();
+    let excluded_quotes = (0..LAYERS.len())
+        .filter(|&i| layers[i])
+        .map(|i| (votes.iter().find_map(|v| v.layer_quotes[i].clone())).unwrap_or_default())
+        .collect();
     // 理由の文は、結果と食い違いの少ない回で、日本語だけのもの
     let distance = |v: &Vote| {
         (0..5)
@@ -362,6 +372,7 @@ pub fn decide(votes: &[Vote], source: &str, calls: u8, failures: Vec<FailKind>) 
         grade: grade_of(score, &excluded_keys),
         conditions,
         excluded_keys,
+        excluded_quotes,
         score,
         reason,
         tally,

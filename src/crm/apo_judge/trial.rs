@@ -2,8 +2,9 @@
 //!
 //! - 判定の中身・HubSpot への書き込みには関わらない。判定が終わった後の結果を写すだけ
 //! - 監査 Turso の `apo_judge_trials` に取引 1 件 1 行で残す (再起動しても消えないように)。読むのは起動の後の 1 回
-//! - **先方の発言の引用と AI の理由の文は持たない** (この型に入れない)。残すのは、取引の番号・アポに入った時刻・区分・
-//!   当たった条件の名前・電話の日時だけ。元の会話は、取引の通話を開いて見る
+//! - 根拠にした先方の発言 (1 つ 80 字まで) も、別の表 `apo_judge_quotes` に残す (オーナー決定 2027-01-02。どちらの表も 1 年で消す)。
+//!   **見せるのは、その取引の担当と管理者だけ**。一覧・行の文・ログには入れない ([`ApoTrial::short`]・[`ApoTrial::basis`] には出ない)。
+//!   AI の理由の文は残さない
 //! - 再起動の後は同じアポがもう一度判定され、答えが揺れることがある。**最初に出た点数を残す**
 //!   (文字起こしなし・判定失敗だったものだけ、後から出た点数に置き換える)
 //! - どのアポの判定かは、アポ日確定に入った時刻で見分ける。入り直したら前の分は使わない
@@ -23,7 +24,7 @@ use crate::crm::talk_review::store::blocking;
 const LOAD_DAYS: i64 = 90;
 
 /// 取引 1 件の試しの判定。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ApoTrial {
     pub deal_id: String,
     /// アポ日確定に入った時刻 (ミリ秒)
@@ -32,9 +33,26 @@ pub struct ApoTrial {
     pub grade: String,
     /// 当たった条件とアポ化しない層のキー ([`CONDITIONS`]・[`LAYERS`])
     pub met: Vec<String>,
+    /// 根拠にした先方の発言 (`met` のキー, 発言)。発言を残す前の控えでは空
+    pub quotes: Vec<(String, String)>,
     /// 判定に使った電話の時刻 (ミリ秒)
     pub call_ms: Option<i64>,
     pub judged_at: String,
+}
+
+/// 発言はログに出さない
+impl std::fmt::Debug for ApoTrial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApoTrial")
+            .field("deal_id", &self.deal_id)
+            .field("entered_ms", &self.entered_ms)
+            .field("grade", &self.grade)
+            .field("met", &self.met)
+            .field("quotes", &self.quotes.len())
+            .field("call_ms", &self.call_ms)
+            .field("judged_at", &self.judged_at)
+            .finish()
+    }
 }
 
 fn labels(list: &[(&str, &str)], keep: impl Fn(&str) -> bool) -> String {
@@ -51,22 +69,32 @@ fn labels(list: &[(&str, &str)], keep: impl Fn(&str) -> bool) -> String {
 
 impl ApoTrial {
     pub(super) fn new(deal_id: &str, entered_ms: i64, v: &Verdict, now: DateTime<Utc>) -> Self {
-        let (grade, met, call_ms) = match v {
+        let (grade, met, quotes, call_ms) = match v {
             Verdict::Scored { j, call_ms, .. } => {
+                let quotes = (j.conditions.iter().filter(|c| c.present))
+                    .filter_map(|c| Some((c.key, c.quote.as_deref()?)))
+                    .chain(
+                        (j.excluded_keys.iter().copied())
+                            .zip(j.excluded_quotes.iter().map(String::as_str)),
+                    )
+                    .filter(|(_, q)| !q.trim().is_empty())
+                    .map(|(k, q)| (k.to_string(), q.to_string()))
+                    .collect();
                 let met = (j.conditions.iter().filter(|c| c.present).map(|c| c.key))
                     .chain(j.excluded_keys.iter().copied())
                     .map(str::to_string)
                     .collect();
-                (j.grade.value(), met, Some(*call_ms))
+                (j.grade.value(), met, quotes, Some(*call_ms))
             }
-            Verdict::NoTranscript(_) => (GRADE_NO_TRANSCRIPT, vec![], None),
-            Verdict::JudgeFailed => (GRADE_JUDGE_FAILED, vec![], None),
+            Verdict::NoTranscript(_) => (GRADE_NO_TRANSCRIPT, vec![], vec![], None),
+            Verdict::JudgeFailed => (GRADE_JUDGE_FAILED, vec![], vec![], None),
         };
         Self {
             deal_id: deal_id.to_string(),
             entered_ms,
             grade: grade.to_string(),
             met,
+            quotes,
             call_ms,
             judged_at: now.to_rfc3339(),
         }
@@ -85,6 +113,23 @@ impl ApoTrial {
 
     fn has(&self, key: &str) -> bool {
         self.met.iter().any(|m| m == key)
+    }
+
+    /// 根拠にした先方の発言。(条件・層の名前, 発言)。**取引の担当と管理者だけに見せる**
+    pub fn said(&self) -> Vec<(&'static str, &str)> {
+        (CONDITIONS.iter().chain(LAYERS.iter()))
+            .filter_map(|(k, label)| {
+                let (_, q) = self.quotes.iter().find(|(key, _)| key == k)?;
+                Some((*label, q.as_str()))
+            })
+            .collect()
+    }
+
+    /// 同じアポ・同じ電話・同じ結果の判定か (発言だけを足してよいか)
+    fn same_result(&self, o: &ApoTrial) -> bool {
+        (self.entered_ms - o.entered_ms).abs() <= 1000
+            && self.call_ms == o.call_ms
+            && self.met == o.met
     }
 
     /// 根拠の文: 条件の名前と、どの電話か (引用は出さない)。点数が無ければ None
@@ -147,6 +192,16 @@ pub struct Trials {
 
 impl Trials {
     fn add(&mut self, t: ApoTrial, save: bool) {
+        // 発言を残す前の控え: もう一度判定して同じ結果だったときだけ、点数はそのままで発言を足す
+        if let Some(old) = self.by_deal.get_mut(&t.deal_id) {
+            if old.quotes.is_empty() && !t.quotes.is_empty() && old.same_result(&t) {
+                old.quotes = t.quotes;
+                if save {
+                    self.unsaved.insert(t.deal_id);
+                }
+                return;
+            }
+        }
         if self.by_deal.get(&t.deal_id).is_some_and(|o| !t.replaces(o)) {
             return;
         }
@@ -212,7 +267,9 @@ async fn read(audit: &AuditDb) -> Result<Vec<ApoTrial>, String> {
     let since = (Utc::now() - Duration::days(LOAD_DAYS)).to_rfc3339();
     let rows = blocking(audit, move |t| {
         t.query(
-            "SELECT deal_id, entered_ms, grade, met, call_ms, judged_at FROM apo_judge_trials WHERE judged_at >= ?1",
+            "SELECT t.deal_id, t.entered_ms, t.grade, t.met, t.call_ms, t.judged_at, q.quotes \
+             FROM apo_judge_trials t LEFT JOIN apo_judge_quotes q \
+             ON q.deal_id = t.deal_id AND q.entered_ms = t.entered_ms WHERE t.judged_at >= ?1",
             &[&since],
         )
     })
@@ -229,6 +286,7 @@ async fn read(audit: &AuditDb) -> Result<Vec<ApoTrial>, String> {
                 met: (s("met").split(',').filter(|m| !m.is_empty()))
                     .map(str::to_string)
                     .collect(),
+                quotes: serde_json::from_str(&s("quotes")).unwrap_or_default(),
                 call_ms: s("call_ms").parse().ok(),
                 judged_at: s("judged_at"),
             })
@@ -266,6 +324,16 @@ async fn save(audit: &AuditDb, t: ApoTrial) -> Result<(), String> {
         let entered = t.entered_ms.to_string();
         let met = t.met.join(",");
         let call = t.call_ms.map(|s| s.to_string()).unwrap_or_default();
+        // 発言を先に書く (途中で失敗したら、次に両方をもう一度書く)
+        if !t.quotes.is_empty() {
+            let quotes = serde_json::to_string(&t.quotes).map_err(|e| e.to_string())?;
+            db.execute(
+                "INSERT INTO apo_judge_quotes (deal_id, entered_ms, quotes, judged_at) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (deal_id) DO UPDATE SET entered_ms = excluded.entered_ms, \
+                 quotes = excluded.quotes, judged_at = excluded.judged_at",
+                &[&t.deal_id, &entered, &quotes, &t.judged_at],
+            )?;
+        }
         db.execute(
             "INSERT INTO apo_judge_trials (deal_id, entered_ms, grade, met, call_ms, judged_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
@@ -287,6 +355,7 @@ mod tests {
             entered_ms,
             grade: grade.into(),
             met: met.iter().map(|m| m.to_string()).collect(),
+            quotes: vec![],
             call_ms: Some(1_767_243_600_000),
             judged_at: Utc::now().to_rfc3339(),
         }
@@ -315,13 +384,48 @@ mod tests {
         assert_eq!(t.of("1", at(9_000_000)).unwrap().short(), None);
     }
 
+    #[test]
+    fn 発言の無い控えには_同じ結果が出たときだけ発言を足す() {
+        let with_quote = |met: &[&str]| ApoTrial {
+            quotes: vec![("budget".into(), "架空の発言".into())],
+            ..trial(1_000_000, "normal", met)
+        };
+        let mut t = Trials::default();
+        t.add(trial(1_000_000, "normal", &["budget"]), false);
+        t.add(with_quote(&["budget", "timing"]), true);
+        assert!(t.by_deal["1"].quotes.is_empty() && t.unsaved.is_empty());
+        t.add(with_quote(&["budget"]), true);
+        assert_eq!(t.by_deal["1"].quotes.len(), 1);
+        assert!(t.unsaved.contains("1"));
+    }
+
     #[tokio::test]
     async fn 書いた控えをそのまま読み戻す() {
         let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
-        let want = trial(1_767_000_000_123, "warning", &["budget", "no_issue"]);
+        let old = trial(1_767_000_000_123, "warning", &["budget", "no_issue"]);
+        // 発言を残す前の控えも読める
+        save(&audit, old.clone()).await.unwrap();
+        assert_eq!(read(&audit).await.unwrap(), vec![old.clone()]);
+        let mut want = old;
+        want.quotes = [
+            ("budget", "架空の月30万円まで"),
+            ("no_issue", "架空の困っていない"),
+        ]
+        .map(|(k, q)| (k.to_string(), q.to_string()))
+        .to_vec();
         save(&audit, want.clone()).await.unwrap();
         save(&audit, want.clone()).await.unwrap();
         assert_eq!(read(&audit).await.unwrap(), vec![want.clone()]);
+        assert_eq!(
+            want.said(),
+            [
+                ("予算の金額の目安", "架空の月30万円まで"),
+                ("課題なし", "架空の困っていない")
+            ]
+        );
+        // 行の文・根拠の文・ログの形には、発言が出ない
+        let shown = format!("{want:?}{}{}", want.short().unwrap(), want.basis().unwrap());
+        assert!(!shown.contains("架空の"), "{shown}");
         assert_eq!(
             want.basis().unwrap(),
             "当たった条件: 予算の金額の目安\n当たらなかった条件: 入社時期が3か月以内・経営層・部長所長級・募集背景が欠員・検討中の他サービスあり\nアポにしない方がよい理由: 課題なし\n読んだ電話: 1月1日 14時の電話"

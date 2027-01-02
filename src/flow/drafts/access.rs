@@ -7,6 +7,8 @@
 //!   取引の HubSpot の担当 (`hubspot_owner_id`)
 //! - ユニットごとの行 (J05b): **今の**そのユニットのユニット長だけ。一覧や覚えている下書きが前の人のままでも、
 //!   見せる直前に保存された役割を読んで確かめる
+//! - 取引の担当だけの根拠 (`FlowDraftSource::deal_owner_only`。アポの判定に使ったお客様の発言): 取引の HubSpot の担当と
+//!   管理者だけ。「やること」の担当でも、取引の担当でなければ見せない ([`is_deal_owner`])
 //! - 決まらない・読めないときは見せない側に倒す
 //!
 //! HubSpot への書き込みと Zoom の会議のボタンは、上に加えて、押せる人の一覧
@@ -119,9 +121,19 @@ pub(super) async fn is_owner(
     assignee_is(task, &v.email) || same(flow.deal_owner_email(&task.key).as_deref(), &v.email)
 }
 
+/// 取引の HubSpot の担当か管理者か。担当を読めない・古いときは false (見せない側)
+pub(super) fn is_deal_owner(flow: &FlowState, task: &FlowTask, v: &Viewer) -> bool {
+    v.admin || same(flow.deal_owner_email(&task.key).as_deref(), &v.email)
+}
+
 /// 見ている人に合わせた応答。担当でなければ、担当だけの下書き・根拠・その結果を外す。
 /// 押せる人の一覧に無ければ、スイッチを切として返す (下書きの中身は変えない)
-pub(super) fn view(mut body: FlowDraftResponse, owner: bool, v: &Viewer) -> FlowDraftResponse {
+pub(super) fn view(
+    mut body: FlowDraftResponse,
+    owner: bool,
+    deal_owner: bool,
+    v: &Viewer,
+) -> FlowDraftResponse {
     body.viewer_is_owner = owner;
     body.viewer_can_settle = v.admin;
     if !v.writer {
@@ -131,6 +143,13 @@ pub(super) fn view(mut body: FlowDraftResponse, owner: bool, v: &Viewer) -> Flow
                     s.mode = switch::FlowSwitchMode::Off;
                 }
             }
+        }
+    }
+    if !deal_owner {
+        for d in body.groups.iter_mut().flat_map(|g| &mut g.drafts) {
+            let before = d.sources.len();
+            d.sources.retain(|s| !s.deal_owner_only);
+            d.hidden_sources = (before - d.sources.len()) as u32;
         }
     }
     if owner {
@@ -145,7 +164,7 @@ pub(super) fn view(mut body: FlowDraftResponse, owner: bool, v: &Viewer) -> Flow
         for d in &mut g.drafts {
             let before = d.sources.len();
             d.sources.retain(|s| s.audience == FlowAudience::All);
-            d.hidden_sources = (before - d.sources.len()) as u32;
+            d.hidden_sources += (before - d.sources.len()) as u32;
         }
         // 結果の文 (会議の URL など) も、見せている下書きの分だけ
         g.actions
