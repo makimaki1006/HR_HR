@@ -123,6 +123,7 @@ impl Act {
             "practice_event" => "カレンダーに招待する",
             "practice_mail" => "メールを送る",
             store::WAIT => "メールを送れずに待っている",
+            store::NOTE => "メールを送るときの注意",
             _ => "不明",
         }
     }

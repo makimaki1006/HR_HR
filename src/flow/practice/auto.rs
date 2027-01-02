@@ -5,7 +5,7 @@
 //! | 文 | いつ | だれから |
 //! |---|---|---|
 //! | 前日の知らせ | 商談の前の営業日の 9 時 | 取引の担当 |
-//! | 担当の挨拶と初回 MTG の案内 (1 通) | 担当・日時の記録・その日時の Zoom の会議がそろったらすぐ。続きの契約には送らない | コンサル担当 |
+//! | 担当の挨拶と初回 MTG の案内 (1 通) | 担当・日時の記録・その日時の Zoom の会議がそろったらすぐ。契約種別が「継続契約」と知らない値なら送らない | コンサル担当 |
 //! | 応募の受付 | 取引の求人に応募が入ったらすぐ。夜も休みも (仮) | コンサル担当 (仮) |
 //!
 //! - 商談の案内は、ここでは送らない (アポの引き渡しが、会議を作った後に [`mail::send`] を呼ぶ)
@@ -38,8 +38,16 @@ use crate::hubspot::{HubSpotClient, HubSpotError};
 pub const SWITCH: &str = "FLOW_PRACTICE_MAIL";
 const MAIL: &str = "practice_mail";
 const TICK: Duration = Duration::from_secs(120);
-/// 新しい契約の種別。空も新しい契約とみなす。ほか (継続契約・再契約・知らない値) には初回 MTG の案内を送らない
-const NEW_CONTRACT: [&str; 3] = ["新規契約", "CS - 新規契約深耕", "CS - 新規契約紹介"];
+/// 初回 MTG の案内を送る契約種別。空も新しい契約とみなして送り、そうみなしたことを記録に出す。
+/// ほか (継続契約・知らない値) には送らず、理由を記録に出す
+const NEW_CONTRACT: [&str; 4] = [
+    "新規契約",
+    "CS - 新規契約深耕",
+    "CS - 新規契約紹介",
+    "再契約",
+];
+const RENEWAL: &str = "継続契約";
+const ASSUMED: &str = "契約種別が空なので、新しい契約とみなして送ります";
 /// 朝の文を送る時間 (9 時から 19 時まで。前の営業日に送れなかった分も、この時間だけ)
 const HOURS: std::ops::Range<u32> = 9..19;
 const MINUTES: u32 = 60;
@@ -55,9 +63,19 @@ const PROPERTIES: &[&str] = &[
     "jikan",
 ];
 
-/// 新しい契約か。契約種別の欄だけで見る
-pub(super) fn is_new(contract_type: Option<&str>) -> bool {
-    contract_type.is_none_or(|t| NEW_CONTRACT.contains(&t))
+/// 契約種別の欄だけで見て、初回 MTG の案内を送らない理由 (送るなら None)
+pub(super) fn not_new(contract_type: &str) -> Option<String> {
+    if contract_type.is_empty() || NEW_CONTRACT.contains(&contract_type) {
+        None
+    } else if contract_type == RENEWAL {
+        Some(format!(
+            "契約種別が「{RENEWAL}」なので、初回 MTG の案内は送りません"
+        ))
+    } else {
+        Some(format!(
+            "契約種別「{contract_type}」が新しい契約か分からないので、初回 MTG の案内を止めています。HubSpot の契約種別を確かめてください"
+        ))
+    }
 }
 
 /// 応募 1 件 (練習で許したアドレスのものだけ)
@@ -82,8 +100,8 @@ pub(super) struct Facts {
     /// 商談の日 (時刻が読めないときも入る)
     pub meeting_day: Option<NaiveDate>,
     pub meeting_at: Option<NaiveDateTime>,
-    /// 新しい契約でないときの契約種別 (新しい契約なら空)
-    pub renewal: String,
+    /// 契約種別 (空のこともある)
+    pub contract_type: String,
     pub first_at: Option<NaiveDateTime>,
     /// 初回 MTG の日時を入れた時刻
     pub first_saved: Option<DateTime<FixedOffset>>,
@@ -181,11 +199,8 @@ impl Facts {
         at: NaiveDateTime,
         real: DateTime<FixedOffset>,
     ) -> Result<Option<(Errand, Letter)>, String> {
-        if !self.renewal.is_empty() {
-            return Err(format!(
-                "契約種別が「{}」なので、初回 MTG の案内は送りません",
-                self.renewal
-            ));
+        if let Some(why) = not_new(&self.contract_type) {
+            return Err(why);
         }
         let made: Vec<_> = (self.rows("practice_meeting"))
             .filter(|r| split_meeting_id(&r.draft_id).is_some_and(|(_, t)| t == at))
@@ -225,6 +240,13 @@ impl Facts {
         });
         let l = letters::first_mtg(us, me, to, &slot, again, survey);
         Ok(Some((errand, l)))
+    }
+
+    /// 契約種別が空なのに送るところで、そのことをまだ記録に出していない
+    fn assumes_new(&self, errand: &Errand) -> bool {
+        matches!(errand, Errand::FirstMtg(_))
+            && self.contract_type.is_empty()
+            && !(self.rows(store::NOTE)).any(|r| r.draft_id == errand.name())
     }
 
     /// 送る時が来ている文と、材料が足りず送れない文 (送ったかどうかは見ない)。
@@ -424,7 +446,7 @@ async fn read(
         cs: person(hs, get("consultant")).await.map_err(e)?,
         meeting_day: day,
         meeting_at,
-        renewal: (get(CONTRACT_TYPE).filter(|t| !is_new(Some(t)))).unwrap_or_default(),
+        contract_type: get(CONTRACT_TYPE).unwrap_or_default(),
         first_at: first.as_ref().and_then(|v| records::date_time(&v.value)),
         first_saved: (first.as_ref())
             .and_then(|v| parse_hubspot_time(&v.at))
@@ -516,15 +538,18 @@ pub(super) async fn tick(
                 let why = "HubSpot か記録を読めず、送る文があるかを確かめられませんでした。次の回でまた読みます";
                 // 読めないのは一時的なことが多いので、1 日 1 回まで
                 if !noted(&log, UNREAD, why, Some(real.date_naive())) {
-                    store::log_wait(audit, &deal.id, UNREAD, why).await;
+                    store::log_note(audit, &deal.id, store::WAIT, UNREAD, why).await;
                 }
                 continue;
             }
         };
         for (name, why) in facts.waits(us, survey, cal, now, real) {
-            store::log_wait(audit, &deal.id, &name, &why).await;
+            store::log_note(audit, &deal.id, store::WAIT, &name, &why).await;
         }
         for (errand, letter) in facts.due(us, survey, cal, now, real) {
+            if facts.assumes_new(&errand) {
+                store::log_note(audit, &deal.id, store::NOTE, &errand.name(), ASSUMED).await;
+            }
             if let Err(Stopped(why)) = mail::send(gate, &deal.id, &errand, letter, BY_AUTO).await {
                 tracing::info!(why, "flow: 練習の文を送りませんでした");
             }

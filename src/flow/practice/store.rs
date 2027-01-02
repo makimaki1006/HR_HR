@@ -272,6 +272,8 @@ pub const REFUSED: &str = "";
 pub const SENT: &str = "sent";
 /// 送る時が来ているのに材料が足りず、送れなかった行の動作の名前
 pub const WAIT: &str = "practice_mail_wait";
+/// 送った文に添える、確かめてほしいこと
+pub const NOTE: &str = "practice_mail_note";
 
 /// 動かさなかった・門のほかの道で動いた分を、結果まで入れて 1 行残す
 pub(super) async fn log_only(
@@ -304,20 +306,27 @@ pub(super) async fn log_only(
     }
 }
 
-/// 送る時が来ている文を送れない理由を 1 行残す
-pub(super) async fn log_wait(audit: &AuditDb, deal_id: &str, name: &str, why: &str) {
+/// 文を送れない理由 ([`WAIT`]) か、送るときの注意 ([`NOTE`]) を 1 行残す
+pub(super) async fn log_note(
+    audit: &AuditDb,
+    deal_id: &str,
+    kind: &'static str,
+    name: &str,
+    why: &str,
+) {
+    let mark = if kind == WAIT { REFUSED } else { SENT };
     let op = uuid::Uuid::new_v4().to_string();
     let (deal, name, why) = (deal_id.to_string(), name.to_string(), why.to_string());
     let saved = blocking(audit, move |t| {
         t.execute(
             "INSERT INTO flow_practice_log (op_id, deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made) \
              VALUES (?1, ?2, ?3, ?4, ?5, '', ?5, ?6, ?7, ?8, '')",
-            &[&op, &deal, &REFUSED, &WAIT, &name, &actions::BY_AUTO, &now_iso8601(), &why],
+            &[&op, &deal, &mark, &kind, &name, &actions::BY_AUTO, &now_iso8601(), &why],
         )
     })
     .await;
     if saved.is_err() {
-        tracing::warn!("flow: 練習の文を送れない理由を残せませんでした");
+        tracing::warn!("flow: 練習の文を送れない理由か注意を残せませんでした");
     }
 }
 
@@ -394,9 +403,9 @@ pub(super) async fn mail_log(
     let rows = blocking(audit, move |t| {
         t.query(
             "SELECT deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made \
-             FROM flow_practice_log WHERE drafter IN ('practice_mail', 'practice_meeting', ?2) \
+             FROM flow_practice_log WHERE drafter IN ('practice_mail', 'practice_meeting', ?2, ?3) \
              AND (deal_id = ?1 OR draft_id LIKE '応募の受付 %') ORDER BY started_at DESC, rowid DESC",
-            &[&deal, &WAIT],
+            &[&deal, &WAIT, &NOTE],
         )
     })
     .await?;

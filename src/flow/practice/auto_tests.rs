@@ -9,7 +9,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone};
 use serde_json::json;
 
-use super::auto::{can_resend, is_new, resend, tick, Applicant, Facts};
+use super::auto::{can_resend, not_new, resend, tick, Applicant, Facts};
 use super::config::PracticeEnv;
 use super::gate::{Act, Gate, Out, Pass};
 use super::letters::{self, Customer, Me, Slot, Us};
@@ -79,13 +79,12 @@ fn row(
     }
 }
 #[test]
-fn 続きの契約は契約種別だけで見分ける() {
-    for v in [None, Some("新規契約"), Some("CS - 新規契約紹介")] {
-        assert!(is_new(v), "{v:?}");
+fn 案内を送るかは契約種別だけで見分ける() {
+    for v in ["", "新規契約", "CS - 新規契約紹介", "再契約"] {
+        assert_eq!(not_new(v), None, "{v}");
     }
-    for v in ["継続契約", "再契約", "知らない種別"] {
-        assert!(!is_new(Some(v)), "{v}");
-    }
+    assert!(not_new("継続契約").unwrap().contains("送りません"));
+    assert!(not_new("知らない種別").unwrap().contains("止めています"));
 }
 
 fn names(f: &Facts, now: DateTime<FixedOffset>) -> Vec<String> {
@@ -288,7 +287,7 @@ fn 初回mtgの案内_応募の受付() {
     // 続きの契約・担当が決まっていない
     for g in [
         Facts {
-            renewal: "継続契約".into(),
+            contract_type: "継続契約".into(),
             ..f.clone()
         },
         Facts {
@@ -339,7 +338,7 @@ async fn fake_hubspot() -> Arc<HubSpotClient> {
         Json(match path.as_str() {
             "/crm/v3/objects/deals/7001" | "/crm/v3/objects/deals/7003" => json!({"id": path.rsplit('/').next(), "properties": {
                 "dealname": "【練習】架空", "consultant": "501",
-                "hubspot_owner_id": null, "contract_type": "新規契約", "scheduled_business_meeting_date": null, "bpo_23": null, "jikan": null},
+                "hubspot_owner_id": null, "contract_type": null, "scheduled_business_meeting_date": null, "bpo_23": null, "jikan": null},
                 "associations": {"contacts": {"results": [{"id": "31", "type": "deal_to_contact"}, {"id": "32", "type": "deal_to_contact"}]},
                                  "companies": {"results": [{"id": "41", "type": "deal_to_company"}]}}}),
             "/crm/v3/objects/companies/batch/read" => json!({"results": [{"id": "41", "properties": {"name": "株式会社みほん食品"}}]}),
@@ -567,7 +566,14 @@ async fn 二つの取引に付いた応募は1通_できなかった文は押し
     assert!(can_resend(&first));
     again("7001", first.clone()).await.unwrap();
     assert_eq!(count(), 6);
-    assert!(again("7001", first).await.is_err());
+    assert!(again("7001", first.clone()).await.is_err());
+    // 契約種別が空なので、新しい契約とみなしたことを 1 回だけ画面の記録に出す
+    let log = store::mail_log(&audit, "7001", chrono::Utc::now())
+        .await
+        .unwrap();
+    let notes: Vec<_> = log.iter().filter(|r| r.drafter == store::NOTE).collect();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].draft_id == first && notes[0].result.contains("新しい契約とみなして"));
 }
 
 #[test]
@@ -637,7 +643,7 @@ fn 材料が足りなければ_理由を1回だけ残す() {
     assert!(why(&f, now(1, 18, 10))[0].contains("会議が、まだありません"));
     // 続きの契約なら、送らない理由が見える
     let g = Facts {
-        renewal: "継続契約".into(),
+        contract_type: "継続契約".into(),
         ..f.clone()
     };
     assert!(why(&g, now(1, 18, 10))[0].contains("契約種別が「継続契約」"));
