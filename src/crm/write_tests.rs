@@ -3340,3 +3340,126 @@ async fn 流れの下書きが再送待ちになったら分からないとし_�
     assert_eq!(v["action"]["state"], "done", "{v}");
     assert_eq!(hs.lock().unwrap().patches().len(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// 練習の枠 (ADR-051): 練習の取引は HubSpot へ送らず、枠の記録に回す
+// ---------------------------------------------------------------------------
+
+fn practice_cfg(boss: &str) -> WriteConfig {
+    WriteConfig {
+        practice: crate::flow::practice::config::PracticeEnv::from_values(
+            Some("1"),
+            Some("boss@example.com"),
+            Some("501"),
+            Some(boss),
+        ),
+        ..open()
+    }
+}
+
+async fn practice_env(boss: &str) -> Env {
+    let mut f = base_fake();
+    let deal = f.objects.get_mut(&("deals".into(), DEAL.into())).unwrap();
+    deal.insert("dealname".into(), "【練習】架空案件".into());
+    let e = env_with(f, practice_cfg(boss), true).await;
+    assert!(crate::flow::practice::store::add(&e.audit, DEAL, boss)
+        .await
+        .unwrap());
+    e
+}
+
+/// アポ日確定へ移し、項目も 1 つ変える
+fn practice_move(op: &str) -> Value {
+    json!({"operation_id": op, "base": {"bpo_50": "旧メモ"}, "set": {"bpo_50": "新"},
+        "stage": {"pipeline_id": PIPELINE, "stage_id": "1095457875"}})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 練習の取引を移しても_hubspot_には書かず_画面には移した後が出る() {
+    let e = practice_env(OPERATOR).await;
+    let (s, v) = e.patch(practice_move("op-practice-0001")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["status"], &v["values"]["dealstage"]),
+        (&json!("saved"), &json!("1095457875"))
+    );
+    // 同じ操作の再送も、もう一度は進めず同じ答え
+    let (s, _) = e.patch(practice_move("op-practice-0001")).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = e
+        .patch(json!({"operation_id": "op-practice-0002", "base": {"bpo_50": "新"}, "set": {"bpo_50": "次"}}))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(e.calls("PATCH"), 0);
+    assert_eq!(e.ledger_count(), 0, "再送の台帳にも積まない");
+    let log = crate::flow::practice::store::log(&e.audit, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(log.len(), 2);
+    let uri = format!("/api/crm/workspace/deals/{DEAL}?deal_props=bpo_50");
+    let (s, v) = call(&e.app, Method::GET, &uri, Some(&e.op), None, false).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["deal"]["stage_id"], "1095457875");
+    assert_eq!(v["selected"]["deal"]["bpo_50"], "次");
+    // 止めるボタンの後は進まない
+    (crate::flow::practice::store::set_stopped(&e.audit, true, OPERATOR))
+        .await
+        .unwrap();
+    let (s, v) = e.patch(practice_move("op-practice-0003")).await;
+    assert_eq!(
+        (s, &v["error_kind"]),
+        (StatusCode::FORBIDDEN, &json!("practice_refused"))
+    );
+    assert_eq!(e.calls("PATCH"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 練習の取引は_オーナーでない人_担当者の項目_読めない一覧のとき_何も変えない() {
+    let e = practice_env(ADMIN).await;
+    let (s, v) = e.patch(practice_move("op-practice-0011")).await;
+    assert_eq!(
+        (s, &v["error_kind"]),
+        (StatusCode::FORBIDDEN, &json!("practice_refused"))
+    );
+    let e = practice_env(OPERATOR).await;
+    let (s, _) = e
+        .patch(json!({"operation_id": "op-practice-0012", "base": {}, "set": {},
+            "objects": {"contact": {"id": CONTACT, "base": {"jobtitle": "旧役職"}, "set": {"jobtitle": "新役職"}}}}))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    e.conn
+        .lock()
+        .unwrap()
+        .execute("UPDATE flow_settings SET value = 'こわれた値'", [])
+        .unwrap();
+    let (s, _) = e.patch(practice_move("op-practice-0013")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!((e.calls("PATCH"), e.ledger_count()), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 練習の枠が入っていても_一覧に無い取引は今までどおり保存する() {
+    let e = env_with(base_fake(), practice_cfg(ADMIN), true).await;
+    let (s, _) = e
+        .patch(memo_patch("op-practice-0021", "旧メモ", "新"))
+        .await;
+    assert_eq!((s, e.calls("PATCH")), (StatusCode::OK, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 積んであった操作も_練習の取引になったら_hubspot_へ送らない() {
+    let mut f = base_fake();
+    f.patch_fail = vec![503];
+    let e = env_with(f, practice_cfg(OPERATOR), true).await;
+    let (s, _) = e
+        .patch(memo_patch("op-practice-0031", "旧メモ", "新"))
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    crate::flow::practice::store::add(&e.audit, DEAL, OPERATOR)
+        .await
+        .unwrap();
+    e.make_due("op-practice-0031");
+    write::run_due(&e.audit, &e.client, &e.write).await;
+    assert_eq!(e.calls("PATCH"), 1, "最初の 1 回だけ");
+    assert_eq!(e.ledger("op-practice-0031").0, "failed");
+}

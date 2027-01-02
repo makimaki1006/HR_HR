@@ -203,6 +203,12 @@ const TABLE_DDL: &[&str] = &[
         kind TEXT NOT NULL, choice TEXT NOT NULL, choice_label TEXT NOT NULL,
         settled_by TEXT NOT NULL, settled_at TEXT NOT NULL
     )"#,
+    // 練習の枠の実行の記録。1 回の実行に 1 行 (1 年で消す)。今の結果は flow_actions が正
+    r#"CREATE TABLE IF NOT EXISTS flow_practice_log (
+        op_id TEXT PRIMARY KEY, deal_id TEXT NOT NULL, task_key TEXT NOT NULL, drafter TEXT NOT NULL, draft_id TEXT NOT NULL,
+        to_text TEXT NOT NULL, summary TEXT NOT NULL, by_email TEXT NOT NULL, started_at TEXT NOT NULL,
+        result TEXT NOT NULL, made TEXT NOT NULL
+    )"#,
     r#"CREATE TABLE IF NOT EXISTS flow_records (
         deal_id TEXT NOT NULL, kind TEXT NOT NULL, sub_id TEXT NOT NULL, value TEXT NOT NULL,
         by_email TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (deal_id, kind, sub_id)

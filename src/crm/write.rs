@@ -51,6 +51,7 @@ use super::routes::{
 };
 use super::stage_rules;
 use crate::audit::AuditDb;
+use crate::flow::practice::{self, config::PracticeEnv};
 use crate::handlers::crm_metadata::CrmPropertyOption;
 use crate::hubspot::gateway::{cache_hit, cache_miss, Lane};
 use crate::hubspot::{HubSpotClient, HubSpotError, RecordType};
@@ -91,6 +92,8 @@ pub struct WriteConfig {
     /// コンサル担当が本人の取引に書いてよいもの (D274・D282)。既定はどちらも閉じていて、
     /// `enabled`・`allowlist` が何であっても、コンサル担当は書けない。
     pub consultant: ConsultantWrites,
+    /// 練習の枠 (ADR-051)。既定は切。入っている間、練習の取引は HubSpot へ送らず枠の記録に回す
+    pub practice: PracticeEnv,
 }
 
 /// コンサル担当 (`consultant`) の書き込みのスイッチ (D282)。報告書の下書きと週 1 の見直しを別々に開ける。
@@ -154,6 +157,7 @@ impl WriteConfig {
             notices: super::call_queue::NoticeCache::shared(),
             deadline: CRM_REQUEST_DEADLINE,
             consultant: ConsultantWrites::from_env(),
+            practice: PracticeEnv::from_env(),
         }
     }
 
@@ -177,6 +181,7 @@ impl Default for WriteConfig {
             notices: Arc::default(),
             deadline: CRM_REQUEST_DEADLINE,
             consultant: ConsultantWrites::default(),
+            practice: PracticeEnv::default(),
         }
     }
 }
@@ -1630,7 +1635,7 @@ async fn patch_record(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_patch(
-    _state: &Arc<AppState>,
+    state: &Arc<AppState>,
     ctx: &Arc<CrmCtx>,
     client: &HubSpotClient,
     audit: &AuditDb,
@@ -1698,6 +1703,28 @@ async fn run_patch(
         };
         steps
     };
+    // 練習の取引は HubSpot へ送らず、練習の枠の記録に回す (スイッチが切なら何も読まない)
+    if !applicant {
+        let (env, op) = (&ctx.write.practice, &req.operation_id);
+        match practice::crm::divert(state, env, audit, deal_id, op, &steps, operator).await {
+            None => {}
+            Some(Ok(values)) => {
+                invalidate_caches(ctx, deal_id, applicant);
+                let body = CrmPatchSaved {
+                    status: "saved".into(),
+                    values,
+                    objects_values: BTreeMap::new(),
+                    fetched_at: now_rfc3339(),
+                };
+                return (StatusCode::OK, Json(body)).into_response();
+            }
+            Some(Err(stopped)) => {
+                count_rejection("practice_refused");
+                let body = json!({"error": "practice_refused", "error_kind": "practice_refused", "message": stopped.0});
+                return (StatusCode::FORBIDDEN, Json(body)).into_response();
+            }
+        }
+    }
     // HubSpot の呼び出し枠 (読み取り + PATCH をオブジェクトごとに) が今の混み具合で足りるか、読む前に確かめる。
     // 足りないのに読むと、読み取りだけ HubSpot に飛んで PATCH が断られる (負荷試験: PATCH 1 回に読み取り 4.6 回)
     if client
@@ -2700,7 +2727,12 @@ pub async fn process_op(
     }
     // 栓: 受付のあとで書き込みを閉じたら、積んである操作も送らない (管理者の再試行も同じ。開け直してから再試行する)
     let applicant = row.payload.steps.iter().any(|s| s.object == "0-421");
-    if (applicant && !write.enabled) || (!applicant && !write.allows(&row.deal_id)) {
+    // 練習の取引になったものも、積んであった操作を HubSpot へ送らない。一覧を読めない間は送らずに待つ
+    let practice = match practice::any_listed(&write.practice, audit, &[&row.deal_id]).await {
+        Ok(v) => v && !applicant,
+        Err(_) => return false,
+    };
+    if practice || (applicant && !write.enabled) || (!applicant && !write.allows(&row.deal_id)) {
         let body = json!({"error": "writes_disabled"}).to_string();
         let (a, op, pl) = (audit.clone(), row.operation_id.clone(), row.payload.clone());
         let r = pending::blocking(&a, move |t| {

@@ -43,6 +43,7 @@ const FORBIDDEN_MESSAGES: Partial<Record<string, string>> = {
   // 管理者以外は自分の担当の取引だけ保存できる (2026-11-16)
   not_owner: 'この取引はあなたの担当ではないため保存できません。何も保存されていません。',
   owner_not_found: 'あなたのアカウントが HubSpot の担当者と結び付いていないため保存できません。何も保存されていません。',
+  practice_refused: '練習の取引なので止めました。理由は練習の画面で確かめてください。何も保存されていません。',
 };
 
 /** HTTP の結果 → PatchOutcome (テストできるよう分けてある) */
