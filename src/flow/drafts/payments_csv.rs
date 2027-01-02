@@ -4,6 +4,7 @@
 //! 出すのは一覧だけで、催促の案は作らない (CSV は一部の期間だけのことがあり、入金が無いと言い切れないため)。
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use crate::flow::detect::BusinessCalendar;
 use crate::flow::hand::is_overdue;
 use crate::flow::order::billing::BillingSettings;
 use crate::flow::order::deposits_csv::Statement;
-use crate::flow::order::payments::{self, match_deposits, MatchSettings, Verdict};
+use crate::flow::order::payments::{self, match_deposits_until, MatchSettings, Verdict};
 use crate::flow::receivables::{self, By, Kind, Receivable, Stages};
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
@@ -108,7 +109,8 @@ pub(crate) async fn bills(
     Ok((all, a || b || c))
 }
 
-/// 明細と請求を照らす (純粋)
+/// 明細と請求を照らす (純粋)。`until` を過ぎたら計算をやめて None
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check(
     s: &Statement,
     bills: &[Receivable],
@@ -117,7 +119,8 @@ pub(crate) fn check(
     cal: &BusinessCalendar,
     settings: &BillingSettings,
     matching: &MatchSettings,
-) -> FlowDepositCheck {
+    until: Instant,
+) -> Option<FlowDepositCheck> {
     let by_id: HashMap<&str, &Receivable> = bills.iter().map(|r| (r.id.as_str(), r)).collect();
     let no_amount = bills.iter().filter(|r| r.amount.is_none()).count();
     let list: Vec<payments::Receivable> = (bills.iter())
@@ -134,7 +137,7 @@ pub(crate) fn check(
             })
         })
         .collect();
-    let rep = match_deposits(&s.deposits, &list, matching);
+    let rep = match_deposits_until(&s.deposits, &list, matching, until)?;
     let deposits: HashMap<&str, &payments::Deposit> =
         s.deposits.iter().map(|d| (d.id.as_str(), d)).collect();
     let mut rows: Vec<FlowDepositRow> = (rep.results.iter())
@@ -235,7 +238,7 @@ pub(crate) fn check(
             "請求金額を読めない請求が {no_amount} 件あり、照らしていません"
         ));
     }
-    FlowDepositCheck {
+    Some(FlowDepositCheck {
         from: s.range.map(|(a, _)| a.to_string()),
         until: s.range.map(|(_, b)| b.to_string()),
         columns: s.columns.clone(),
@@ -243,7 +246,7 @@ pub(crate) fn check(
         late: late.into_iter().map(|(r, n)| bill(r, n)).collect(),
         late_hidden,
         warnings,
-    }
+    })
 }
 
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
@@ -282,7 +285,9 @@ mod tests {
                 &BusinessCalendar::default(),
                 &BillingSettings::default(),
                 &MatchSettings::default(),
+                Instant::now() + std::time::Duration::from_secs(60),
             )
+            .unwrap()
         };
         let c = run(&s);
         let of = |line: &str| c.rows.iter().find(|r| r.line == line).unwrap();

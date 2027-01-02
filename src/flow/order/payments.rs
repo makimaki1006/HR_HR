@@ -38,7 +38,8 @@
 //! - GAS の「振込人名が請求書番号だけで、その番号が未登録なら不一致」は入れない（番号は一致の材料にだけ使う）。
 //! - 法人格だけ同じ社名は高得点にしない（共通の先頭文字による救済は入れない）。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Instant;
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -353,7 +354,8 @@ impl MatchReport {
 /// 照合に使う請求 1 件（未入金が残っているものだけ）
 struct Rec<'a> {
     src: &'a Receivable,
-    keys: Vec<String>,
+    /// 照合に使う名前の番号 (名前が同じ請求は同じ番号)
+    name: usize,
     /// 「合った」の根拠に使う形（法人格と拠点名だけ外した形。漢字・数字は残す）
     exact: BTreeSet<String>,
     inv: BTreeSet<String>,
@@ -364,7 +366,7 @@ struct Rec<'a> {
 /// 照合に使う入金 1 件
 struct Dep<'a> {
     src: &'a Deposit,
-    keys: Vec<String>,
+    keys: Vec<Key>,
     exact: BTreeSet<String>,
     inv: BTreeSet<String>,
     code: Option<String>,
@@ -394,12 +396,45 @@ impl Cand {
     }
 }
 
-/// 入金と請求を照らす。
+/// 計算をやめる時刻 (無ければ終わるまで続ける)
+#[derive(Clone, Copy)]
+struct Until(Option<Instant>);
+
+impl Until {
+    fn over(self) -> bool {
+        self.0.is_some_and(|t| Instant::now() >= t)
+    }
+    /// 探索の途中で、ときどきだけ時計を見る
+    fn over_at(self, budget: usize) -> bool {
+        budget.is_multiple_of(4096) && self.over()
+    }
+}
+
+/// 入金と請求を照らす (時間の上限なし)。
 pub fn match_deposits(
     deposits: &[Deposit],
     receivables: &[Receivable],
     settings: &MatchSettings,
 ) -> MatchReport {
+    match_until(deposits, receivables, settings, Until(None)).expect("上限が無いので必ず終わる")
+}
+
+/// 入金と請求を照らす。`until` を過ぎたら計算をやめて None (途中の結果は返さない)
+pub fn match_deposits_until(
+    deposits: &[Deposit],
+    receivables: &[Receivable],
+    settings: &MatchSettings,
+    until: Instant,
+) -> Option<MatchReport> {
+    match_until(deposits, receivables, settings, Until(Some(until)))
+}
+
+fn match_until(
+    deposits: &[Deposit],
+    receivables: &[Receivable],
+    settings: &MatchSettings,
+    until: Until,
+) -> Option<MatchReport> {
     let mut notes: Vec<String> = Vec::new();
     let th_match = settings.name_match_threshold.clamp(0.0, 1.0);
     let th_candidate = settings.name_candidate_threshold.clamp(0.0, 1.0);
@@ -413,19 +448,18 @@ pub fn match_deposits(
     let mut exhausted_any = false;
 
     // 請求の準備（未入金が残っているものだけ）
+    let mut names = Names::default();
     let mut recs: Vec<Rec> = receivables
         .iter()
         .filter(|r| r.amount - r.paid > 0)
         .map(|r| {
-            let mut keys = name_keys(&r.company);
             let mut exact = exact_keys(&r.company);
             if let Some(k) = &r.company_kana {
-                keys.extend(name_keys(k));
                 exact.extend(exact_keys(k));
             }
             Rec {
                 src: r,
-                keys: dedup(keys),
+                name: names.add(r),
                 exact,
                 inv: invoice_list(r.invoice_no.as_deref().unwrap_or("")),
                 code: clean_opt(r.billing_code.as_deref()),
@@ -458,7 +492,7 @@ pub fn match_deposits(
             }
             Dep {
                 src: d,
-                keys: dedup(keys),
+                keys: Key::list(&dedup(keys)),
                 exact,
                 inv,
                 code: clean_opt(d.billing_code.as_deref()),
@@ -468,9 +502,16 @@ pub fn match_deposits(
     let last_deposit_date = deps.iter().map(|d| d.src.date).max();
 
     let mut results: Vec<MatchResult> = Vec::with_capacity(deps.len());
+    // 入金ごとの、候補に挙げるほど似た名前か (請求の名前の番号で引く)。類似度そのものは大きいので残さない
+    let mut near: Vec<Vec<bool>> = Vec::with_capacity(deps.len());
 
     for dep in &deps {
-        let cands = cands_of(dep, &recs, th_candidate);
+        if until.over() {
+            return None;
+        }
+        let scores = names.similarity(&dep.keys);
+        let cands = cands_of(dep, &recs, &scores, th_candidate);
+        near.push(scores.iter().map(|s| *s >= th_candidate).collect());
         let mut result = MatchResult {
             deposit_id: dep.src.id.clone(),
             deposit_amount: dep.src.amount,
@@ -527,6 +568,7 @@ pub fn match_deposits(
                 &mut budget,
                 &mut combined_exhausted,
                 &mut solutions,
+                until,
             );
         }
         exhausted_any |= combined_exhausted;
@@ -702,6 +744,9 @@ pub fn match_deposits(
         if r.remaining <= 0 {
             continue;
         }
+        if until.over() {
+            return None;
+        }
         let mut pool: Vec<(usize, Yen)> = Vec::new();
         for (di, dep) in deps.iter().enumerate() {
             if results[di].verdict == Verdict::Matched
@@ -729,6 +774,7 @@ pub fn match_deposits(
             &mut budget,
             &mut exhausted,
             &mut solutions,
+            until,
         );
         exhausted_any |= exhausted;
         if exhausted {
@@ -765,7 +811,7 @@ pub fn match_deposits(
                     .iter()
                     .all(|di| claims.get(di).copied().unwrap_or(0) == 1)
                 // 組の入金が、ほかの請求の支払いとも読めるなら決めない
-                && !fits_elsewhere(&sols[0], *ri, &deps, &recs, max_combination, settings);
+                && !fits_elsewhere(&sols[0], *ri, &deps, &recs, max_combination, settings, until);
             if !unique {
                 for sol in sols {
                     for &di in sol {
@@ -833,35 +879,44 @@ pub fn match_deposits(
     }
 
     // まだ決まっていない入金 (要確認・合わない)
-    let floating: Vec<(usize, Yen)> = results
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.verdict != Verdict::Matched && r.deposit_amount > 0)
-        .map(|(i, r)| (i, r.deposit_amount))
+    let floating: Vec<bool> = (results.iter())
+        .map(|r| r.verdict != Verdict::Matched && r.deposit_amount > 0)
         .collect();
+    let floating_ids = || (0..floating.len()).filter(|&i| floating[i]);
+    let same = SameCompany::new(&recs);
+    // どの請求の会社の名義でもない入金
+    let stranger: Vec<bool> = (deps.iter())
+        .map(|d| same.of(&d.exact).is_empty())
+        .collect();
+    let mut groups = OtherCompanies::new(&floating, &results, &recs, &same, settings, until);
     // 催促してよいのは「どう割り当てても払われていない」と言える請求だけ。
     // ほかの請求に割り当てた分も含めて、この会社かもしれない入金を集め、足し合わせがこの請求の額になるか見る
     for (ri, r) in recs.iter().enumerate().filter(|(_, r)| r.remaining > 0) {
-        let floats = |i: &usize| floating.iter().any(|(f, _)| f == i);
+        if until.over() {
+            return None;
+        }
+        let readable = readable(r);
+        // ほかの会社の名義とはっきり同じ入金だけを外す (名義を照らせないときは外さない)
+        let may_be_from =
+            |i: usize, d: &Dep| !readable || stranger[i] || near[i][r.name] || linked(d, r);
         let pool: Vec<(usize, Yen)> = deps
             .iter()
             .enumerate()
             .filter(|(_, d)| d.src.amount > 0)
             .filter(|(_, d)| r.src.issued_on.is_none_or(|on| d.src.date >= on))
-            .filter(|(i, d)| floats(i) || may_be_from(d, ri, &recs, th_candidate))
+            .filter(|(i, d)| floating[*i] || may_be_from(*i, d))
             .map(|(i, d)| (i, d.src.amount))
             .collect();
         let mut ids: Vec<usize> = Vec::new();
-        if !readable(r) {
+        if !readable {
             // 振込の名義 (カナ) と照らせない会社は、決まっていない入金のどれもこの会社の支払いかもしれない
-            ids.extend(floating.iter().map(|(i, _)| *i));
+            ids.extend(floating_ids());
         }
-        // 同じ会社のほかの請求 (まとめて払ったかもしれない)
-        let others: Vec<Yen> = recs
-            .iter()
-            .enumerate()
-            .filter(|(i, o)| *i != ri && same_company(&o.exact, &r.exact))
-            .map(|(_, o)| o.src.amount - o.src.paid)
+        // 同じ会社の請求 (自分を含む)。ほかの請求とまとめて払ったかもしれない
+        let mine = same.of(&r.exact);
+        let others: Vec<Yen> = (mine.iter())
+            .filter(|i| **i != ri)
+            .map(|&i| recs[i].src.amount - recs[i].src.paid)
             .collect();
         match could_pay(
             r.src.amount - r.src.paid,
@@ -869,6 +924,7 @@ pub fn match_deposits(
             &others,
             settings.fee_tolerance,
             settings.search_budget,
+            until,
         ) {
             CouldPay::No => {}
             CouldPay::Yes(found) => ids.extend(found),
@@ -880,9 +936,7 @@ pub fn match_deposits(
                 ids.extend(pool.iter().take(5).map(|(i, _)| *i));
             }
         }
-        ids.extend(paid_with_other_company(
-            ri, &pool, &others, &floating, &results, &recs, settings,
-        ));
+        ids.extend(groups.paid_with(r.src.amount - r.src.paid, &pool, &others, &mine));
         ids.sort_unstable();
         ids.dedup();
         for i in ids {
@@ -911,12 +965,13 @@ pub fn match_deposits(
         .collect();
     unpaid.sort_by(|a, b| a.deal_id.cmp(&b.deal_id));
 
-    MatchReport {
+    // 探索が時間で止まっていたら、途中の答えを返さない
+    (!until.over()).then_some(MatchReport {
         results,
         unpaid,
         last_deposit_date,
         notes,
-    }
+    })
 }
 
 /// 振込の名義 (カナ) と照らせる名前か。漢字・ひらがな・英字だけの会社はカナが要る
@@ -926,89 +981,152 @@ fn readable(r: &Rec) -> bool {
         .any(|k| k.chars().all(|c| ('\u{30A1}'..='\u{30FC}').contains(&c)))
 }
 
-/// この入金が、請求 `ri` の会社の支払いかもしれないか。
-/// ほかの会社の名義とはっきり同じ入金だけを外す (名義を照らせないときは外さない)
-fn may_be_from(dep: &Dep, ri: usize, recs: &[Rec], th_candidate: f64) -> bool {
-    let r = &recs[ri];
-    !readable(r)
-        || linked(dep, r)
-        || best_similarity(&dep.keys, &r.keys) >= th_candidate
-        || !recs.iter().any(|o| same_company(&dep.exact, &o.exact))
+/// 「同じ会社」の請求を、全部を比べずに引く表
+struct SameCompany<'a>(HashMap<&'a str, Vec<usize>>);
+
+impl<'a> SameCompany<'a> {
+    fn new(recs: &'a [Rec]) -> Self {
+        let mut by_key: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, r) in recs.iter().enumerate() {
+            for k in &r.exact {
+                by_key.entry(k).or_default().push(i);
+            }
+        }
+        Self(by_key)
+    }
+    /// [`same_company`] が成り立つ請求 (番号の小さい順)
+    fn of(&self, exact: &BTreeSet<String>) -> Vec<usize> {
+        let hits = exact.iter().filter_map(|k| self.0.get(k.as_str()));
+        let mut out: Vec<usize> = hits.flatten().copied().collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
 }
 
 /// ほかの会社の名義で、その会社の請求とまとめて払われたかもしれない入金 (親会社・グループ会社の一括払い)。
 /// 名義の会社の候補がある、まだ決まっていない入金だけを見る
-fn paid_with_other_company(
-    ri: usize,
-    pool: &[(usize, Yen)],
-    others: &[Yen],
-    floating: &[(usize, Yen)],
-    results: &[MatchResult],
-    recs: &[Rec],
-    settings: &MatchSettings,
-) -> Vec<usize> {
-    let r = &recs[ri];
-    let target = r.src.amount - r.src.paid;
-    let fee = settings.fee_tolerance.max(0);
-    let floats: Vec<(usize, Yen)> = pool
-        .iter()
-        .copied()
-        .filter(|x| floating.contains(x))
-        .collect();
-    // 入金 `i` の候補の会社 (この請求の会社を除く) の請求
-    let theirs = |i: usize| -> BTreeSet<usize> {
-        (0..recs.len())
-            .filter(|&o| !same_company(&recs[o].exact, &r.exact))
-            .filter(|&o| {
-                results[i].candidates.iter().any(|c| {
-                    recs.iter().any(|k| {
-                        k.src.deal_id == c.deal_id && same_company(&k.exact, &recs[o].exact)
-                    })
-                })
+struct OtherCompanies<'a> {
+    /// 入金ごとの、候補の会社の請求 (番号の小さい順)。請求ごとに作り直すと件数の 3 乗の手間になるので、先に 1 回だけ作る
+    related: Vec<Vec<usize>>,
+    floating: &'a [bool],
+    /// 請求ごとの額
+    owed: Vec<Yen>,
+    /// (入金, 候補から外す請求) → 候補の会社の請求の一番小さい額と、それだけで入金を説明できるか (見ていなければ None)
+    seen: HashMap<(usize, Vec<usize>), (Option<Yen>, Option<bool>)>,
+    settings: &'a MatchSettings,
+    until: Until,
+}
+
+impl<'a> OtherCompanies<'a> {
+    fn new(
+        floating: &'a [bool],
+        results: &[MatchResult],
+        recs: &[Rec],
+        same: &SameCompany,
+        settings: &'a MatchSettings,
+        until: Until,
+    ) -> Self {
+        let mut by_deal: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, r) in recs.iter().enumerate() {
+            by_deal.entry(&r.src.deal_id).or_default().push(i);
+        }
+        let related = (results.iter().zip(floating))
+            .map(|(res, floating)| {
+                if !floating {
+                    return vec![];
+                }
+                let of = (res.candidates.iter())
+                    .filter_map(|c| by_deal.get(c.deal_id.as_str()))
+                    .flatten();
+                let mut out: Vec<usize> = of.flat_map(|&k| same.of(&recs[k].exact)).collect();
+                out.sort_unstable();
+                out.dedup();
+                out
             })
-            .collect()
-    };
-    let owed = |s: &BTreeSet<usize>| -> Vec<Yen> {
-        s.iter()
-            .map(|&o| recs[o].src.amount - recs[o].src.paid)
-            .collect()
-    };
-    let mut ids = Vec::new();
-    // 足し合わせると、この請求と候補の会社の請求の合計になる
-    let all: BTreeSet<usize> = floats.iter().flat_map(|(i, _)| theirs(*i)).collect();
-    if !all.is_empty() {
-        let room = floats.iter().map(|(_, a)| a).sum::<Yen>() + fee * floats.len() as Yen - target;
-        let mut with = others.to_vec();
-        with.extend(owed(&all));
-        // 足すだけで入金を超える請求は、一緒には払えない
-        with.retain(|o| *o <= room);
-        match could_pay(target, &floats, &with, fee, settings.search_budget) {
-            CouldPay::No => {}
-            CouldPay::Yes(found) => ids.extend(found),
-            CouldPay::TooMany => ids.extend(floats.iter().take(5).map(|(i, _)| *i)),
+            .collect();
+        Self {
+            related,
+            floating,
+            owed: (recs.iter().map(|r| r.src.amount - r.src.paid)).collect(),
+            seen: HashMap::new(),
+            settings,
+            until,
         }
     }
-    // 候補の会社の請求だけでは説明できない余りがあり、その中にこの請求が入る (3 社分をまとめたときなど)
-    for (i, amount) in &floats {
-        let owed = owed(&theirs(*i));
-        let Some(least) = owed.iter().min() else {
-            continue;
-        };
-        let explained = || {
-            (0..owed.len()).any(|k| {
-                let one = [(*i, *amount)];
-                let budget = settings.search_budget;
-                matches!(
-                    could_pay(owed[k], &one, &owed[k + 1..], fee, budget),
-                    CouldPay::Yes(_)
-                )
-            })
-        };
-        if target + least <= amount + fee && !explained() {
-            ids.push(*i);
+
+    /// `target` はこの請求の額、`mine` はこの請求と同じ会社の請求 (候補の会社から外す)
+    fn paid_with(
+        &mut self,
+        target: Yen,
+        pool: &[(usize, Yen)],
+        others: &[Yen],
+        mine: &[usize],
+    ) -> Vec<usize> {
+        let fee = self.settings.fee_tolerance.max(0);
+        let budget = self.settings.search_budget;
+        let floats: Vec<(usize, Yen)> = (pool.iter().copied())
+            .filter(|(i, _)| self.floating[*i])
+            .collect();
+        let mut ids = Vec::new();
+        // 足し合わせると、この請求と候補の会社の請求の合計になる
+        let mut theirs = vec![false; self.owed.len()];
+        for (i, _) in &floats {
+            for &o in &self.related[*i] {
+                theirs[o] = true;
+            }
         }
+        for &o in mine {
+            theirs[o] = false;
+        }
+        if theirs.contains(&true) {
+            let room =
+                floats.iter().map(|(_, a)| a).sum::<Yen>() + fee * floats.len() as Yen - target;
+            let mut with = others.to_vec();
+            with.extend((self.owed.iter().zip(&theirs)).filter_map(|(a, t)| t.then_some(*a)));
+            // 足すだけで入金を超える請求は、一緒には払えない
+            with.retain(|o| *o <= room);
+            match could_pay(target, &floats, &with, fee, budget, self.until) {
+                CouldPay::No => {}
+                CouldPay::Yes(found) => ids.extend(found),
+                CouldPay::TooMany => ids.extend(floats.iter().take(5).map(|(i, _)| *i)),
+            }
+        }
+        // 候補の会社の請求だけでは説明できない余りがあり、その中にこの請求が入る (3 社分をまとめたときなど)
+        for &(i, amount) in &floats {
+            let related = &self.related[i];
+            let out: Vec<usize> = (mine.iter().copied())
+                .filter(|o| related.binary_search(o).is_ok())
+                .collect();
+            let owed = |out: &[usize]| -> Vec<Yen> {
+                let left = related.iter().filter(|o| !out.contains(o));
+                left.map(|&o| self.owed[o]).collect()
+            };
+            let (least, explained) = (self.seen.entry((i, out.clone())))
+                .or_insert_with(|| (owed(&out).into_iter().min(), None));
+            if least.is_none_or(|least| target + least > amount + fee) {
+                continue;
+            }
+            let until = self.until;
+            if !*explained.get_or_insert_with(|| explains(amount, &owed(&out), fee, budget, until))
+            {
+                ids.push(i);
+            }
+        }
+        ids
     }
-    ids
+}
+
+/// 請求のどれか、または足し合わせが、入金 1 件の額になるか (探索の上限までで見つからなければ「ならない」)
+fn explains(amount: Yen, owed: &[Yen], fee: Yen, budget: usize, until: Until) -> bool {
+    (0..owed.len()).any(|k| {
+        let one = [(0, amount)];
+        !until.over()
+            && matches!(
+                could_pay(owed[k], &one, &owed[k + 1..], fee, budget, until),
+                CouldPay::Yes(_)
+            )
+    })
 }
 
 /// 入金の足し合わせが請求の額になるか
@@ -1028,6 +1146,7 @@ fn could_pay(
     others: &[Yen],
     fee: Yen,
     budget: usize,
+    until: Until,
 ) -> CouldPay {
     struct Search<'a> {
         items: &'a [(usize, Yen)],
@@ -1036,11 +1155,15 @@ fn could_pay(
         fee: Yen,
         budget: usize,
         picked: Vec<usize>,
+        until: Until,
     }
     impl Search<'_> {
         /// `items[i..]` から選んで、残り `left` を 0 (手数料の差を含む) にできるか。数えきれなければ Err
         fn deposits(&mut self, i: usize, left: Yen) -> Result<bool, ()> {
             self.budget = self.budget.checked_sub(1).ok_or(())?;
+            if self.until.over_at(self.budget) {
+                return Err(());
+            }
             let n = self.picked.len() as Yen;
             if n > 0 && left.abs() <= self.fee * n {
                 return Ok(true);
@@ -1061,6 +1184,13 @@ fn could_pay(
         }
         /// ほかの請求をどれだけ一緒に払ったかを全部試す
         fn invoices(&mut self, others: &[Yen], target: Yen) -> Result<bool, ()> {
+            if target > self.rest[0] + self.fee * self.items.len() as Yen {
+                // 入金の全部でも届かない。請求を足しても増えるだけなので、残りの 2^n 通りは
+                // 試さず、試したときと同じ回数だけ引く (上限に達するかどうかも変えない)
+                let all = 1usize.checked_shl(others.len() as u32).ok_or(())?;
+                self.budget = self.budget.checked_sub(all).ok_or(())?;
+                return Ok(false);
+            }
             if self.deposits(0, target)? {
                 return Ok(true);
             }
@@ -1084,6 +1214,7 @@ fn could_pay(
         fee: fee.max(0),
         budget,
         picked: Vec::new(),
+        until,
     };
     match s.invoices(others, target) {
         Ok(true) => CouldPay::Yes(s.picked),
@@ -1105,6 +1236,7 @@ fn subsets(
     target: Yen,
     max_len: usize,
     settings: &MatchSettings,
+    until: Until,
 ) -> (Vec<Vec<usize>>, bool) {
     let (mut out, mut exhausted) = (Vec::new(), false);
     if items.len() >= 2 {
@@ -1117,6 +1249,7 @@ fn subsets(
             &mut budget,
             &mut exhausted,
             &mut out,
+            until,
         );
     }
     (out, exhausted)
@@ -1131,6 +1264,7 @@ fn fits_elsewhere(
     recs: &[Rec],
     max_len: usize,
     settings: &MatchSettings,
+    until: Until,
 ) -> bool {
     let fits = |ids: &[usize]| {
         let total: Yen = ids.iter().map(|&d| deps[d].src.amount).sum();
@@ -1145,20 +1279,21 @@ fn fits_elsewhere(
         if others.iter().any(|(_, a)| *a == total) {
             return true;
         }
-        let (sols, exhausted) = subsets(&others, total, max_len, settings);
+        let (sols, exhausted) = subsets(&others, total, max_len, settings, until);
         exhausted || !sols.is_empty()
     };
     sol.iter().any(|d| fits(std::slice::from_ref(d))) || fits(sol)
 }
 
 /// 入金 1 件に対する候補（強い順）
-fn cands_of(dep: &Dep, recs: &[Rec], th_candidate: f64) -> Vec<Cand> {
+/// `scores` は請求の名前の番号 → 名称の類似度
+fn cands_of(dep: &Dep, recs: &[Rec], scores: &[f64], th_candidate: f64) -> Vec<Cand> {
     let mut out = Vec::new();
     for (i, r) in recs.iter().enumerate() {
         if r.remaining <= 0 {
             continue;
         }
-        let name = best_similarity(&dep.keys, &r.keys);
+        let name = scores[r.name];
         let exact = same_company(&dep.exact, &r.exact);
         let amount_ok = dep.src.amount == r.remaining;
         let code_ok = match (&dep.code, &r.code) {
@@ -1251,6 +1386,7 @@ fn find_subsets(
     budget: &mut usize,
     exhausted: &mut bool,
     out: &mut Vec<Vec<usize>>,
+    until: Until,
 ) {
     #[allow(clippy::too_many_arguments)]
     fn dfs(
@@ -1263,8 +1399,9 @@ fn find_subsets(
         budget: &mut usize,
         exhausted: &mut bool,
         out: &mut Vec<Vec<usize>>,
+        until: Until,
     ) {
-        if *budget == 0 {
+        if *budget == 0 || until.over_at(*budget) {
             *exhausted = true;
             return;
         }
@@ -1297,6 +1434,7 @@ fn find_subsets(
                 budget,
                 exhausted,
                 out,
+                until,
             );
             picked.pop();
             if *exhausted {
@@ -1315,6 +1453,7 @@ fn find_subsets(
         budget,
         exhausted,
         out,
+        until,
     );
 }
 
@@ -1783,11 +1922,62 @@ fn strip_branch(s: &str) -> String {
 
 /// 2 つの名称の類似度（0〜1）
 pub fn name_similarity(a: &str, b: &str) -> f64 {
-    best_similarity(&name_keys(a), &name_keys(b))
+    best_similarity(&Key::list(&name_keys(a)), &Key::list(&name_keys(b)))
+}
+
+/// 請求の名前の一覧。同じ名前は 1 つにまとめ、類似度を名前ごとに 1 回だけ計算する
+#[derive(Default)]
+struct Names<'a> {
+    of: HashMap<(&'a str, Option<&'a str>), usize>,
+    keys: Vec<Vec<Key>>,
+}
+
+impl<'a> Names<'a> {
+    fn add(&mut self, r: &'a Receivable) -> usize {
+        let kana = r.company_kana.as_deref();
+        *self.of.entry((&r.company, kana)).or_insert_with(|| {
+            let mut keys = name_keys(&r.company);
+            keys.extend(kana.map(name_keys).unwrap_or_default());
+            self.keys.push(Key::list(&dedup(keys)));
+            self.keys.len() - 1
+        })
+    }
+    fn similarity(&self, keys: &[Key]) -> Vec<f64> {
+        (self.keys.iter())
+            .map(|k| best_similarity(keys, k))
+            .collect()
+    }
+}
+
+/// 類似度の計算に何度も使う形にした名称
+struct Key {
+    text: String,
+    chars: Vec<char>,
+    /// 2 文字組 (並べ替え済み)
+    pairs: Vec<(char, char)>,
+    /// 含まれる文字の印。重ならなければ、同じ文字が 1 つも無い
+    mask: u128,
+}
+
+impl Key {
+    fn list(keys: &[String]) -> Vec<Key> {
+        keys.iter().map(|k| Key::new(k)).collect()
+    }
+    fn new(text: &str) -> Key {
+        let chars: Vec<char> = text.chars().collect();
+        let mut pairs: Vec<(char, char)> = chars.windows(2).map(|w| (w[0], w[1])).collect();
+        pairs.sort_unstable();
+        Key {
+            text: text.to_string(),
+            mask: chars.iter().fold(0, |m, c| m | 1 << (*c as u32 % 128)),
+            chars,
+            pairs,
+        }
+    }
 }
 
 /// 正規化した一覧どうしの類似度（一番高い組）
-fn best_similarity(a: &[String], b: &[String]) -> f64 {
+fn best_similarity(a: &[Key], b: &[Key]) -> f64 {
     let mut best = 0.0f64;
     for x in a {
         for y in b {
@@ -1808,45 +1998,43 @@ fn best_similarity(a: &[String], b: &[String]) -> f64 {
 /// - 2 文字組の一致率と、最長共通部分列の割合のうち高い方
 ///
 /// 法人格だけ一致する社名は高得点にしない（共通の先頭文字による救済は入れない）。
-fn similarity(a: &str, b: &str) -> f64 {
-    if a.is_empty() || b.is_empty() {
+fn similarity(a: &Key, b: &Key) -> f64 {
+    if a.mask & b.mask == 0 {
         return 0.0;
     }
-    if a == b {
+    if a.text == b.text {
         return 1.0;
     }
-    let (short, long) = if a.chars().count() <= b.chars().count() {
+    let (short, long) = if a.chars.len() <= b.chars.len() {
         (a, b)
     } else {
         (b, a)
     };
-    let n = short.chars().count() as f64;
-    let m = long.chars().count() as f64;
+    let n = short.chars.len() as f64;
+    let m = long.chars.len() as f64;
     let mut score = 0.0f64;
-    if n >= 3.0 && long.contains(short) {
+    if n >= 3.0 && long.text.contains(&short.text) {
         score = if n >= 4.0 && n / m >= 0.6 {
             0.6 + 0.4 * (n / m)
         } else {
             0.55
         };
-    }
-    if n >= 3.0 && long.starts_with(short) {
-        let rest = &long[short.len()..];
-        let branch = BRANCH_KANJI
-            .iter()
-            .chain(BRANCH_KANA.iter())
-            .any(|s| rest.ends_with(s));
-        let s = if branch { 0.92 } else { 0.55 + 0.25 * (n / m) };
-        if s > score {
-            score = s;
+        if let Some(rest) = long.text.strip_prefix(short.text.as_str()) {
+            let branch = BRANCH_KANJI
+                .iter()
+                .chain(BRANCH_KANA.iter())
+                .any(|s| rest.ends_with(s));
+            let s = if branch { 0.92 } else { 0.55 + 0.25 * (n / m) };
+            if s > score {
+                score = s;
+            }
         }
     }
     let d = dice(a, b);
     if d > score {
         score = d;
     }
-    let total = (a.chars().count() + b.chars().count()) as f64;
-    let l = 2.0 * lcs(a, b) as f64 / total;
+    let l = 2.0 * lcs(&a.chars, &b.chars) as f64 / (n + m);
     if l > score {
         score = l;
     }
@@ -1854,42 +2042,30 @@ fn similarity(a: &str, b: &str) -> f64 {
 }
 
 /// 2 文字組の一致率（Sørensen–Dice）
-fn dice(a: &str, b: &str) -> f64 {
-    let x: Vec<char> = a.chars().collect();
-    let y: Vec<char> = b.chars().collect();
-    if x.len() < 2 || y.len() < 2 {
-        return if a == b { 1.0 } else { 0.0 };
+fn dice(a: &Key, b: &Key) -> f64 {
+    let (x, y) = (&a.pairs, &b.pairs);
+    if x.is_empty() || y.is_empty() {
+        return if a.text == b.text { 1.0 } else { 0.0 };
     }
-    let mut grams: BTreeMap<(char, char), i32> = BTreeMap::new();
-    for w in x.windows(2) {
-        *grams.entry((w[0], w[1])).or_insert(0) += 1;
-    }
-    let mut common = 0i32;
-    for w in y.windows(2) {
-        if let Some(c) = grams.get_mut(&(w[0], w[1])) {
-            if *c > 0 {
-                *c -= 1;
-                common += 1;
-            }
+    let (mut i, mut j, mut common) = (0, 0, 0);
+    while i < x.len() && j < y.len() {
+        match x[i].cmp(&y[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => (i, j, common) = (i + 1, j + 1, common + 1),
         }
     }
-    2.0 * common as f64 / ((x.len() - 1 + y.len() - 1) as f64)
+    2.0 * common as f64 / ((x.len() + y.len()) as f64)
 }
 
 /// 最長共通部分列の長さ
-fn lcs(a: &str, b: &str) -> usize {
-    let x: Vec<char> = a.chars().collect();
-    let y: Vec<char> = b.chars().collect();
+fn lcs(x: &[char], y: &[char]) -> usize {
     let mut dp = vec![0usize; y.len() + 1];
-    for i in 1..=x.len() {
+    for a in x {
         let mut prev = 0usize;
-        for j in 1..=y.len() {
-            let tmp = dp[j];
-            dp[j] = if x[i - 1] == y[j - 1] {
-                prev + 1
-            } else {
-                dp[j].max(dp[j - 1])
-            };
+        for (j, b) in y.iter().enumerate() {
+            let tmp = dp[j + 1];
+            dp[j + 1] = if a == b { prev + 1 } else { tmp.max(dp[j]) };
             prev = tmp;
         }
     }
@@ -1977,6 +2153,10 @@ fn dedup(v: Vec<String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
     v.into_iter().filter(|x| seen.insert(x.clone())).collect()
 }
+
+#[cfg(test)]
+#[path = "payments_speed_tests.rs"]
+mod speed_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2809,7 +2989,7 @@ mod tests {
             .collect();
         let pool: Vec<(usize, Yen)> = deps.iter().map(|d| d.amount).enumerate().collect();
         assert!(matches!(
-            could_pay(999_999_999, &pool, &[], 0, 1_000),
+            could_pay(999_999_999, &pool, &[], 0, 1_000, Until(None)),
             CouldPay::TooMany
         ));
         assert!(reminded(&deps, &recs).is_empty());
