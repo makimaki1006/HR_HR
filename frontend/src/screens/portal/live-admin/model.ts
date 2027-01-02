@@ -10,6 +10,7 @@ export type Route =
   | { view: 'sheet'; id: string }
   | { view: 'accounts' }
   | { view: 'activity' }
+  | { view: 'health' }
   | { view: 'mail' };
 
 export function parseRoute(search: string): Route {
@@ -28,6 +29,8 @@ export function parseRoute(search: string): Route {
       return { view: 'accounts' };
     case 'activity':
       return { view: 'activity' };
+    case 'health':
+      return { view: 'health' };
     case 'mail':
       return { view: 'mail' };
     default:

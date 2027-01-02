@@ -12,6 +12,7 @@ pub mod admin;
 pub mod auth;
 #[cfg(debug_assertions)]
 mod dev_sheet;
+pub mod health;
 pub mod live;
 pub mod mail;
 pub mod mail_grant;

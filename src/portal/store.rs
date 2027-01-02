@@ -108,6 +108,22 @@ pub struct Session {
     pub ended_at: Option<DateTime<Utc>>,
 }
 
+/// アカウントの 1 日の利用 (日本時間の日付)。ヘルススコアで数える。再起動しても残るよう社内用シートに置く
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageDay {
+    pub account_id: String,
+    /// `YYYY-MM-DD` (日本時間)
+    pub day: String,
+    pub customer_id: String,
+    /// 応募者の一覧を開いた回数 (同じ人・同じシートは 30 分に 1 回まで数える)
+    pub views: u32,
+    pub last_at: DateTime<Utc>,
+}
+
+pub fn usage_key(account_id: &str, day: &str) -> String {
+    format!("{account_id}\u{1f}{day}")
+}
+
 /// 顧客ごとの移行の段階 (計画 6 章)。「シートだけ」の顧客は画面にログインできない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomerStage {
@@ -370,6 +386,16 @@ pub trait PortalStore: Send + Sync {
     fn session(&self, token_hash: &str) -> Option<Session>;
     fn end_session(&self, token_hash: &str, now: DateTime<Utc>);
     fn end_sessions(&self, account_id: &str, now: DateTime<Utc>);
+    /// ログインの記録 (ヘルススコアで数える)。並びは決めない
+    fn sessions(&self) -> Vec<Session> {
+        Vec::new()
+    }
+    /// 応募者の一覧を開いたことを、その日の利用に足す (再起動しても残る)
+    fn record_view(&self, _account_id: &str, _customer_id: &str, _now: DateTime<Utc>) {}
+    /// 利用の記録 (日ごと)。並びは決めない
+    fn usage(&self) -> Vec<UsageDay> {
+        Vec::new()
+    }
 
     fn customers(&self) -> Vec<Customer>;
     fn customer(&self, id: &str) -> Option<Customer>;
@@ -413,6 +439,7 @@ pub enum Table {
     Invites,
     Devices,
     Sessions,
+    Usage,
 }
 
 /// 変わった行 (表と鍵)。社内用シートへ書き戻す対象
@@ -437,6 +464,8 @@ pub struct Tables {
     pub sheets: HashMap<String, SheetReg>,
     /// 鍵は [`column_key`]
     pub columns: HashMap<String, ColumnSetting>,
+    /// 鍵は [`usage_key`]
+    pub usage: HashMap<String, UsageDay>,
     pub logs: VecDeque<LogEntry>,
     /// 社内用シートで読めなかったマスの元の文字 (表・鍵・列)。書き戻すときはこの文字のまま書く
     pub unreadable: HashMap<(Table, String, usize), String>,
@@ -533,6 +562,29 @@ impl Tables {
             }
         }
         out
+    }
+
+    /// 応募者の一覧を開いたことを、その日の利用に足す
+    pub fn record_view(
+        &mut self,
+        account_id: &str,
+        customer_id: &str,
+        now: DateTime<Utc>,
+    ) -> Changed {
+        let jst = chrono::FixedOffset::east_opt(9 * 3600).expect("JST");
+        let day = now.with_timezone(&jst).format("%Y-%m-%d").to_string();
+        let key = usage_key(account_id, &day);
+        let u = self.usage.entry(key.clone()).or_insert_with(|| UsageDay {
+            account_id: account_id.to_string(),
+            day,
+            customer_id: customer_id.to_string(),
+            views: 0,
+            last_at: now,
+        });
+        u.views += 1;
+        u.last_at = now;
+        u.customer_id = customer_id.to_string();
+        vec![(Table::Usage, key)]
     }
 
     pub fn insert_session(&mut self, session: Session) -> Changed {
@@ -775,6 +827,15 @@ impl PortalStore for MemoryStore {
 
     fn append_log(&self, entry: LogEntry) {
         self.lock().push_log(entry);
+    }
+    fn sessions(&self) -> Vec<Session> {
+        self.lock().sessions.values().cloned().collect()
+    }
+    fn record_view(&self, account_id: &str, customer_id: &str, now: DateTime<Utc>) {
+        self.lock().record_view(account_id, customer_id, now);
+    }
+    fn usage(&self) -> Vec<UsageDay> {
+        self.lock().usage.values().cloned().collect()
     }
     fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {
         self.lock().recent_logs(limit)
