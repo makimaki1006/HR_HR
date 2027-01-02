@@ -573,6 +573,10 @@ pub struct FlowDraftSource {
     pub at: Option<String>,
     /// だれに見せるか。書かなければ担当と管理者だけ
     pub audience: FlowAudience,
+    /// **取引の担当と管理者だけ**に見せる (お客様の発言など)。「やること」の担当 (SV・ユニット長など) でも、
+    /// 取引の担当でなければ外す。サーバの中だけの印で、応答には出さない
+    #[serde(skip)]
+    pub deal_owner_only: bool,
 }
 
 /// ファイルの種類 (ダウンロードの Content-Type を決める)

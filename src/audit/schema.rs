@@ -217,10 +217,20 @@ const TABLE_DDL: &[&str] = &[
         ours_sec INTEGER NOT NULL, theirs_sec INTEGER NOT NULL, unknown_sec INTEGER NOT NULL, saved_at TEXT NOT NULL
     )"#,
     // A10: アポの自動判定の結果を、HubSpot に書く前に「やること」で見るための控え。取引 1 件に 1 行 (1 年で消す)。
-    // 持つのは区分・当たった条件の名前・電話の日時だけ。発言の引用と理由の文は持たない
+    // 持つのは区分・当たった条件の名前・電話の日時だけ。発言は下の表に分ける。理由の文は持たない
     r#"CREATE TABLE IF NOT EXISTS apo_judge_trials (
         deal_id TEXT PRIMARY KEY, entered_ms TEXT NOT NULL, grade TEXT NOT NULL, met TEXT NOT NULL,
         call_ms TEXT NOT NULL, judged_at TEXT NOT NULL
+    )"#,
+    // D305 (2027-01-02 オーナー決定): 上の判定の根拠にした先方の発言。取引 1 件に 1 行 (1 年で消す)。見せるのは取引の担当と管理者だけ
+    r#"CREATE TABLE IF NOT EXISTS apo_judge_quotes (
+        deal_id TEXT PRIMARY KEY, entered_ms TEXT NOT NULL, quotes TEXT NOT NULL, judged_at TEXT NOT NULL
+    )"#,
+    // 商談の下調べ。アポを取った後に作ったものを、商談まで残す。取引 1 件に 1 行 (90 日で消す)。
+    // 持つのは確かめを通った文と引用だけで、文字起こしの全文は持たない
+    r#"CREATE TABLE IF NOT EXISTS flow_meeting_preps (
+        deal_id TEXT PRIMARY KEY, meeting_on TEXT NOT NULL, company_id TEXT NOT NULL, body TEXT NOT NULL,
+        made_at TEXT NOT NULL
     )"#,
     // D151: 人が集めた Indeed の求人の一覧。調べもの 1 つに 1 行。求人は名前・勤務地・給与・URL だけを持つ (1 年で消す)
     r#"CREATE TABLE IF NOT EXISTS flow_indeed_sets (
