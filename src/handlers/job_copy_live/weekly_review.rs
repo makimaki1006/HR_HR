@@ -851,6 +851,7 @@ pub(super) async fn flagged(service: &JobReadService) -> Result<Flagged, ReadErr
             .groups
             .into_iter()
             .flat_map(|g| g.rows)
+            .filter(|r| !crate::flow::practice::exclude::is_out(&r.deal_id))
             .map(|r| (r.deal_id, r.reasons.iter().map(topic_of).collect()))
             .collect(),
         missing,
