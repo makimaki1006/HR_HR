@@ -441,7 +441,7 @@ async fn 自分で取ったアポと_担当がもうfsのアポは_選ばず会�
     let k = kit("601").await;
     k.apo(BPO).await;
     let r = advance(&k.gate, DEAL, None, BOSS).await;
-    assert!(matches!(r, Err(Stopped(m)) if m.contains("許していない送り先")));
+    assert!(matches!(r, Err(Stopped(m)) if m.contains("許していない持ち主")));
     assert!(!view(&k.gate, DEAL).await.unwrap().needs_pick);
     assert_eq!(k.did(), (0, 0));
 }
