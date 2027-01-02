@@ -445,6 +445,27 @@ async fn 練習の日付が先でも_選ぶと続く() {
     assert_eq!(states(&p), [Some(S::Done), Some(S::Done)]);
 }
 
+/// 練習の日付を進めてからアポに入っても、選んだ FS で会議まで進む。日付を戻しても選び直しにならず、
+/// 次のアポには引き継がない
+#[tokio::test(flavor = "multi_thread")]
+async fn 日付を10日進めてからアポに入っても_fsを選ぶと会議まで進む() {
+    let k = kit("602").await;
+    let today = store::now_at(None).date_naive();
+    let clock = |n| Some(today + chrono::Duration::days(n));
+    store::set_clock(&k.audit, clock(10), BOSS).await.unwrap();
+    k.apo(BPO).await;
+    assert!(k.go(None).await.needs_pick);
+    let p = k.go(Some("501")).await;
+    assert_eq!(states(&p), [Some(S::Done), Some(S::Done)], "{p:?}");
+    assert_eq!(k.did(), (1, 1));
+    store::set_clock(&k.audit, None, BOSS).await.unwrap();
+    assert!(!k.go(None).await.needs_pick);
+    assert_eq!(k.did(), (1, 1));
+    store::set_clock(&k.audit, clock(20), BOSS).await.unwrap();
+    k.frame("op-2", Some(BPO), &[]).await;
+    assert!(view(&k.gate, DEAL).await.unwrap().needs_pick);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn 同時に押しても1回ずつ() {
     let k = kit("602").await;

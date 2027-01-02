@@ -108,11 +108,7 @@ async fn plan(
     let rows = (store::log_of(audit, deal_id, now).await)
         .map_err(|_| Stopped::from("実行の記録を読めませんでした"))?;
     let at = |r: &LogRow| parse_hubspot_time(&r.started_at);
-    // 枠の中で移したときは、動かした時刻で見る (ステージに入った時刻は練習の日付なので、記録の時刻と比べられない)
-    let moved = (rows.iter())
-        .find(|r| r.drafter == FRAME && is_done(r) && r.summary.contains("ステージ: "))
-        .and_then(at);
-    let entered = moved.or_else(|| prop(&entered_key(&stage)).and_then(|s| parse_hubspot_time(&s)));
+    let entered = prop(&entered_key(&stage)).and_then(|s| parse_hubspot_time(&s));
     let (owners, _) = (read_owners(hs).await).map_err(|e| Stopped(e.0))?;
     let setting = setting_of(audit, &FS_TEAM).await;
     let team = setting.as_str().unwrap_or("新規営業").trim().to_string();
@@ -127,9 +123,11 @@ async fn plan(
         let rest = r.draft_id.trim_start_matches("fs-");
         rest.split('#').next().unwrap_or("").to_string()
     };
-    // このアポに入った後に選んだ分だけ (前のアポで選んだ人を引き継がない)
+    // このアポで選んだ分だけ (前のアポで選んだ人を引き継がない)。選んだ記録の名前に、そのとき入っていたアポの
+    // 入った時刻 (練習の時計) を残し、今の時刻と同じかで見る。実行の記録の時刻は実際の時計なので比べない
+    let apo = entered.map_or(0, |t| t.timestamp());
     let chosen = (picks.iter())
-        .filter(|r| is_done(r) && (entered.is_none() || at(r) >= entered))
+        .filter(|r| is_done(r) && r.draft_id.ends_with(&format!("@{apo}")))
         .map(|r| id_in(r))
         .next();
     let owner = owner_now.as_deref().map(str::trim).unwrap_or("");
@@ -203,7 +201,7 @@ async fn plan(
             return Err("選んだ担当が、HubSpot の有効な担当者に見つかりません".into());
         };
         let n = picks.iter().filter(|r| is_done(r));
-        let name = format!("fs-{to}#{}", n.count());
+        let name = format!("fs-{to}#{}@{apo}", n.count());
         // 日時が決まっていなければ、担当だけ替えて止まることが無いように、選ぶ前に直してもらう
         if p.message.is_empty() {
             p.next = Some(Next {
