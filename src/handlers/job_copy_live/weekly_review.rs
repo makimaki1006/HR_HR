@@ -206,6 +206,12 @@ pub(super) fn writes_enabled() -> bool {
     writes_enabled_from(std::env::var(WRITES_ENV).ok().as_deref())
 }
 
+/// この人が次の手を保存できるか。栓が開いていて、押せる人の一覧 (`FLOW_WRITE_ALLOWED_EMAILS`) にいるとき。
+/// 管理者も一覧に無ければ false で、栓が閉じているときと同じに見せる。
+fn may_save(state: &AppState, email: &str) -> bool {
+    writes_enabled() && state.config.flow_writers.contains(email)
+}
+
 /// 環境変数の値から保存の栓を決める（テストで環境変数を触らずに確かめるため分けてある）。
 pub(super) fn writes_enabled_from(raw: Option<&str>) -> bool {
     raw.map(str::trim)
@@ -859,6 +865,7 @@ async fn read(
 ) -> Result<impl IntoResponse, ReadError> {
     let email = authorized_user(&state, &access, &session).await?;
     require_tester_or_admin(&state, &session).await?;
+    let may_save = may_save(&state, &email);
     query.validate()?;
     let service = listings::service(&access)?;
     let (settings, settings_problems) = settings();
@@ -868,7 +875,7 @@ async fn read(
             [(header::CACHE_CONTROL, "private, no-store")],
             Json(json!({
                 "status": if view.failed { "failed" } else { "preparing" },
-                "writes_enabled": writes_enabled(),
+                "writes_enabled": may_save,
             })),
         ));
     };
@@ -903,7 +910,7 @@ async fn read(
         Json(json!({
             "status": "ready",
             "as_of": day.map(|d| d.to_string()),
-            "writes_enabled": writes_enabled(),
+            "writes_enabled": may_save,
             "applications_status": applications_status(&drops),
             "applications_period": drops.recent,
             "zoom_status": zoom_status,
@@ -944,7 +951,7 @@ fn valid_operation_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// 次の手を保存する。`WEEKLY_REVIEW_WRITES_ENABLED` が無いときは、HubSpot にも台帳にも触らずに断る。
+/// 次の手を保存する。`WEEKLY_REVIEW_WRITES_ENABLED` が無い・押せる人の一覧に無いときは、HubSpot にも台帳にも触らずに断る。
 /// 開いているときは、案件管理の既存の書き込みの経路（`PATCH /api/crm/deals/{id}`）をそのまま呼ぶ。
 async fn save(
     State(state): State<Arc<AppState>>,
@@ -953,17 +960,18 @@ async fn save(
     Path(deal_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    if let Err(denied) = authorized_user(&state, &access, &session).await {
-        return denied.into_response();
-    }
+    let email = match authorized_user(&state, &access, &session).await {
+        Ok(email) => email,
+        Err(denied) => return denied.into_response(),
+    };
     if let Err(denied) = require_tester_or_admin(&state, &session).await {
         return denied.into_response();
     }
     if let Err(denied) = valid_id(&deal_id) {
         return denied.into_response();
     }
-    // 栓: 閉じていれば HubSpot も台帳も触らない。
-    if !writes_enabled() {
+    // 栓: 閉じている・押せる人の一覧に無いときは、HubSpot も台帳も触らない。
+    if !may_save(&state, &email) {
         return save_error(StatusCode::FORBIDDEN, "weekly_review_writes_disabled");
     }
     let request: SaveRequest = match serde_json::from_slice(&body) {
@@ -1659,6 +1667,8 @@ mod tests {
         inner.crm_hubspot = Some(Arc::new(client));
         inner.config.consulting_testers =
             crate::auth::consulting_testers::ConsultingTesters::from_list("tester@example.test");
+        inner.config.flow_writers =
+            crate::auth::flow_writers::FlowWriters::from_list("tester@example.test");
         (state, fake)
     }
 
@@ -1684,6 +1694,40 @@ mod tests {
             "HubSpot に何も送っていない: {:?}",
             fake.paths()
         );
+    }
+
+    /// 栓が開いていても、押せる人の一覧に無ければ (管理者でも)、HubSpot に 1 回も飛ばずに断る。
+    #[tokio::test]
+    async fn saving_is_refused_for_people_not_on_the_list() {
+        let _guard = env_lock().await;
+        std::env::set_var(WRITES_ENV, "1");
+        for list in ["", "other@example.test", "tester@example.test,oops"] {
+            for admin in [false, true] {
+                let (mut state, fake) = state_with_fake_hubspot().await;
+                let inner = Arc::get_mut(&mut state).unwrap();
+                inner.config.flow_writers = crate::auth::flow_writers::FlowWriters::from_list(list);
+                if admin {
+                    inner.config.consulting_testers = Default::default();
+                    inner.config.admin_emails = vec!["tester@example.test".into()];
+                }
+                assert!(!may_save(&state, "tester@example.test"), "{list:?}");
+                let (status, body) = save_request(state, body()).await;
+                assert_eq!(
+                    (status, &body["code"]),
+                    (
+                        StatusCode::FORBIDDEN,
+                        &json!("weekly_review_writes_disabled")
+                    ),
+                    "{list:?} {admin}"
+                );
+                assert!(fake.paths().is_empty(), "{list:?} {admin}");
+            }
+        }
+        // 一覧にいても、栓が閉じていれば保存できない
+        let (state, _) = state_with_fake_hubspot().await;
+        assert!(may_save(&state, "tester@example.test"));
+        std::env::remove_var(WRITES_ENV);
+        assert!(!may_save(&state, "tester@example.test"));
     }
 
     /// 栓が開いていても、CRM の既存の栓が閉じていれば保存は起きない（既存の経路をそのまま通す）。
