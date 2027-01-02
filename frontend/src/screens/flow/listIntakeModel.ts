@@ -62,7 +62,7 @@ export function visibleRows(
 
 /** 取り込み用の CSV があるか（本物の HubSpot と照らし終わるまで、サーバは空を返す）。 */
 export function hasImportRows(response: ListIntakeResponse): boolean {
-  return response.csv !== "" && response.counts.new > 0;
+  return response.csv !== "" && response.import_count > 0;
 }
 
 /** 保存する CSV のファイル名（時刻つき。中の値は入れない）。 */
