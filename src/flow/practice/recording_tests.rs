@@ -12,6 +12,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 
 use super::config::PracticeEnv;
+use super::create::{NewDeal, NewKind};
 use super::gate::{Act, Gate};
 use super::recording::{self, MakeState, Part, Rec};
 use super::tests::*;
@@ -508,12 +509,26 @@ async fn 元の言葉の入った動作は_どの欄でも止まり_記録にも
         v[0].to_text = "月岡 進".into();
     }
     acts.push(c);
+    // 取引を作る動作は、名前と値の両方を見る
+    for (name, plan) in [(bad, "架空プラン"), ("", bad)] {
+        acts.push(Act::NewDeal(NewDeal {
+            kind: NewKind::Delivery,
+            name: format!("【練習】納品_架空運輸{name}"),
+            values: BTreeMap::from([
+                ("company_name".into(), "【練習】架空運輸".into()),
+                ("contract_plan".into(), plan.into()),
+            ]),
+            companies: vec!["9101".into()],
+            contacts: vec!["9201".into()],
+            deals: vec![DEAL.into()],
+        }));
+    }
     for a in acts {
         b.k.stops(&g, DEAL, a, "元の顧客の言葉が残っています").await;
     }
     // 断った記録は残るが、元の言葉は入らない
     let log = b.k.log().await;
-    assert_eq!(log.len(), 8);
+    assert_eq!(log.len(), 10);
     for l in &log {
         clean(&format!("{}{}{}", l.to, l.summary, l.result));
         assert!(!l.summary.contains("090 1234"), "{}", l.summary);
