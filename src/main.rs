@@ -289,6 +289,9 @@ async fn main() {
     let (turso_db, salesnow_db, scout_db, audit) =
         tokio::join!(turso_db_fut, salesnow_db_fut, scout_db_fut, audit_fut);
 
+    // 練習の取引を数から外す一覧。数える処理より先に読む (FLOW_PRACTICE が無ければ何もしない)
+    rust_dashboard::flow::practice::exclude::start(audit.clone()).await;
+
     let cache = AppCache::new(config.cache_ttl_secs, config.cache_max_entries);
     let rate_limiter = RateLimiter::new(
         config.rate_limit_max_attempts,

@@ -45,7 +45,7 @@ use crate::crm::talk_review::{
     slack::app_url_from,
     slack_bot::{self, SheetSource},
 };
-use crate::flow::{detect::BusinessCalendar, worker::FlowState};
+use crate::flow::{detect::BusinessCalendar, practice::exclude, worker::FlowState};
 use chrono::{DateTime, Duration as Span, NaiveDate, NaiveTime, Utc};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -521,6 +521,32 @@ pub(super) fn drops_for(
             .collect(),
         ..r.clone()
     }
+}
+
+/// 練習の取引を、知らせの数と行から外す
+fn without_practice_drops(r: &proactive::ProactiveResponse) -> proactive::ProactiveResponse {
+    let practice = exclude::ids();
+    if practice.is_empty() {
+        return r.clone();
+    }
+    let items = (r.open.iter().flat_map(|o| &o.items))
+        .chain(&r.acted)
+        .chain(&r.expiring)
+        .chain(&r.long)
+        .map(|i| &i.deal_id);
+    let keep = (items.chain(r.expired.iter().map(|e| &e.deal_id)))
+        .chain(r.few.iter().map(|f| &f.deal_id))
+        .filter(|id| !practice.contains(*id))
+        .cloned()
+        .collect();
+    drops_for(r, Some(&keep))
+}
+
+fn without_practice_mtg(mut a: mtg_reminder::ReminderAnswer) -> mtg_reminder::ReminderAnswer {
+    a.cards.retain(|c| !exclude::is_out(&c.deal_id));
+    a.unknown_deals.retain(|d| !exclude::is_out(&d.deal_id));
+    a.later_deals.retain(|d| !exclude::is_out(&d.deal_id));
+    a
 }
 
 /// MTG の画面の結果から、担当分の案件だけを抜き出す (`only` が None なら全部 = 宛先が無ければ今と同じ)。
@@ -1855,14 +1881,14 @@ async fn collect(
             HashSet::new()
         }
     };
-    let raw_drops = drops.ok();
+    let raw_drops = drops.ok().map(|r| without_practice_drops(&r));
     let drops = raw_drops
         .as_ref()
         .map_or(Read::Wait, |r| read_drops(r, day, now, &shared));
     let drops = settle(drops, Kind::Drops, message::COUNTING, last_call)?;
     // 読めたときだけ、宛先ごとに抜き直すための元を持つ。
     let drops = match (&raw_drops, &drops) {
-        (Some(r), Read::Listed { .. }) => Ok((**r).clone()),
+        (Some(r), Read::Listed { .. }) => Ok(r.clone()),
         _ => Err(drops),
     };
     let query = ReminderQuery {
@@ -1877,7 +1903,7 @@ async fn collect(
         return None;
     }
     let (raw_mtg, why) = match mtg {
-        Ok(Ok(answer)) => (Some(answer), ""),
+        Ok(Ok(answer)) => (Some(without_practice_mtg(answer)), ""),
         Err(_) => (None, message::COUNTING),
         Ok(Err(e)) => {
             tracing::warn!(error = ?e, "知らせの DM: MTG の記録を読めませんでした");

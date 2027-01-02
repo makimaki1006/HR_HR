@@ -205,8 +205,10 @@ if not state('deals_done'):
     while st['i'] < len(deal_ids):
         chunk = deal_ids[st['i']:st['i'] + 50]
         v = hs.req('POST', '/crm/v3/objects/deals/batch/read',
-                   {'inputs': [{'id': i} for i in chunk], 'properties': DP, 'propertiesWithHistory': DH})
-        for r in v.get('results', []):
+                   {'inputs': [{'id': i} for i in chunk], 'properties': DP + ['dealname'], 'propertiesWithHistory': DH})
+        # 練習の取引 (HR_HR の練習の枠。名前に【練習】が入る) は数えない
+        v['results'] = [r for r in v.get('results', []) if '【練習】' not in (r['properties'].get('dealname') or '')]
+        for r in v['results']:
             r['properties'].pop('dealname', None)
             for p, hist in (r.get('propertiesWithHistory') or {}).items():
                 for h in hist:

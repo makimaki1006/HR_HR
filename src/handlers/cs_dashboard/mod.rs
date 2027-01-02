@@ -537,6 +537,8 @@ pub fn deals_all_of(sheet: &SheetData) -> Vec<Deal> {
         .rows
         .iter()
         .map(|r| Deal::from_row(&cols, r))
+        // 練習の取引は数えない (シートを作る側が外していない夜の分も、ここで外す)
+        .filter(|d| !crate::flow::practice::exclude::is_out(&d.id))
         .collect()
 }
 

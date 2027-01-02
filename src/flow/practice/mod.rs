@@ -13,6 +13,7 @@
 //! - [`config`]: 環境変数。既定は全部切
 //! - [`store`]: 練習の一覧・止めるボタン・実行の記録 (監査 Turso)
 //! - [`gate`]: 門と、通った印 [`gate::Pass`] (門だけが作れる)
+//! - [`exclude`]: 練習の取引を、アポ数・成績・KPI・朝の知らせの数から外す
 //! - [`crm`]: CRM の画面・下書きの書き込みを、HubSpot へ送らず枠の記録に回す所
 //! - [`handover`]: アポの引き渡し (担当替え → Zoom の会議) を続けて動かす所
 //! - [`cycle`]: 枠の中のステージと値から作る、練習の取引だけの「やること」(読むだけ)
@@ -26,6 +27,7 @@
 pub mod config;
 pub mod crm;
 pub mod cycle;
+pub mod exclude;
 pub mod gate;
 pub mod handover;
 mod out;
