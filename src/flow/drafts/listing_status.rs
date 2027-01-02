@@ -22,6 +22,7 @@ use std::collections::{BTreeSet, HashMap};
 use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
 
+use super::switch::{FlowSwitchMode, Switch};
 use super::*;
 use crate::crm::pending;
 use crate::db::turso_http::ToSqlTurso;
@@ -112,6 +113,37 @@ pub(crate) const MAX_LISTINGS: usize = 50;
 const MAX_LISTING_SOURCES: usize = 10;
 /// 掲載中の求人の状態の値（HubSpot の `kyuujin_status`）。
 const LIVE: &str = "公開中";
+
+/// 掲載前の確認が OK になった求人の転載案を、自動で用意するか (A30。既定 off。`auto` で動く)。
+/// 用意するのは案まで (確認・媒体に入れる・公開は人)。HubSpot にも媒体にも書かない
+pub static TRANSFER_PREPARE: Switch = Switch::up_to_auto("FLOW_TRANSFER_PREPARE");
+
+/// HubSpot に求人票が載らない媒体 (掲載中かは、ここでは見られない)
+const OFF_HUBSPOT_MEDIA: &[&str] = &["aidem", "jmty"];
+
+/// 掲載前の確認が OK になったとき (記録を入れた口から呼ぶ)、その求人の転載案を裏で用意する。すぐ返る
+pub(crate) fn prepare_transfer(state: &Arc<AppState>, listing_id: &str, actor: &str) {
+    if TRANSFER_PREPARE.mode() != FlowSwitchMode::Auto {
+        return;
+    }
+    let Some(service) = crate::handlers::job_copy_live::deal_access::registered() else {
+        tracing::info!("転載案の用意: 案件管理の読み取りがまだ無いので見送りました");
+        return;
+    };
+    let (state, id, actor) = (state.clone(), listing_id.to_string(), actor.to_string());
+    tokio::spawn(async move {
+        let got =
+            crate::handlers::job_copy_live::transfer::prepare_all(&state, &service, &id, &actor)
+                .await;
+        let made = got.iter().filter(|(_, r)| matches!(r, Ok(true))).count();
+        let kept = got.iter().filter(|(_, r)| matches!(r, Ok(false))).count();
+        let failed: Vec<String> = got
+            .iter()
+            .filter_map(|(m, r)| r.err().map(|c| format!("{m}:{c}")))
+            .collect();
+        tracing::info!(made, kept, failed = %failed.join(","), "転載案の用意: 掲載前の確認の後に作りました");
+    });
+}
 
 pub static DRAFTER: ListingStatus = ListingStatus;
 
@@ -456,7 +488,11 @@ fn second_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
         return Step {
             label: "転載案",
             state: "まだありません".into(),
-            next: Some("CS が案件管理で転載案を作ります".into()),
+            next: Some(if TRANSFER_PREPARE.mode() == FlowSwitchMode::Auto {
+                "掲載前の確認で「確認をした日」を入れると、転載案を自動で用意します（仮の決め）。用意されなければ、CS が案件管理で作ります".into()
+            } else {
+                "CS が案件管理で転載案を作ります".into()
+            }),
             source: SOURCE,
             done: false,
         };
@@ -609,6 +645,24 @@ fn fourth_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
     }
 }
 
+/// HubSpot に載らない媒体 (アイデム・ジモティー) に「入れた」記録 (取り消していないもの) の数
+fn off_hubspot_posted(input: &Inputs) -> usize {
+    let Some(t) = input.transfer.as_ref() else {
+        return 0;
+    };
+    let voided: BTreeSet<&str> = (t.posts.iter())
+        .filter(|p| p.kind == "voided")
+        .map(|p| p.voids.as_str())
+        .collect();
+    (t.posts.iter())
+        .filter(|p| p.kind == "posted" && !voided.contains(p.id.as_str()))
+        .filter(|p| OFF_HUBSPOT_MEDIA.contains(&p.medium.as_str()))
+        .count()
+}
+
+/// 掲載まで済んだ後にすること (取引のステージは人が HubSpot で移す)
+const AFTER_LIVE: &str = "取引のステージを「求人出稿完了」に移します（人が HubSpot で）。この後は、掲載中になった知らせ・掲載 0 件・7 日応募なしの見張りが続きます";
+
 fn fifth_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
     const SOURCE: &str = "HubSpot の求人票の kyuujin_status";
     if input.listings.is_empty() {
@@ -629,6 +683,20 @@ fn fifth_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
         warnings.push(format!("状態が読めない求人が {unknown} 件あります"));
     }
     let live = input.listings.iter().filter(|l| l.status == LIVE).count();
+    let off = off_hubspot_posted(input);
+    if live == 0 && off > 0 {
+        // アイデム・ジモティーは HubSpot に求人票が載らない。入れた記録 (掲載日と URL) で次へ進める
+        warnings.push(format!(
+            "HubSpot の求人票で掲載中は 0 件です。アイデム・ジモティーに入れた記録が {off} 件あり、この媒体の掲載中かはここでは見られません（仮の決め: 入れた記録で次へ進めます）"
+        ));
+        return Step {
+            label: "掲載中の求人",
+            state: format!("HubSpot では 0 件・アイデム／ジモティーに入れた記録 {off} 件"),
+            next: Some(AFTER_LIVE.into()),
+            source: SOURCE,
+            done: true,
+        };
+    }
     if live == 0 {
         warnings.push("掲載中の求人が 0 件です（掲載が 0 件）".into());
         Step {
@@ -642,7 +710,7 @@ fn fifth_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
         Step {
             label: "掲載中の求人",
             state: format!("{live} 件（求人 {} 件）", input.listings.len()),
-            next: None,
+            next: Some(AFTER_LIVE.into()),
             source: SOURCE,
             done: true,
         }

@@ -1249,3 +1249,58 @@ fn media_references_refuse_common_phone_shapes() {
         assert!(posts::valid_ref(good), "{good}");
     }
 }
+
+#[tokio::test]
+async fn after_the_prepublish_check_every_medium_gets_a_draft_and_a_persons_draft_is_kept() {
+    let (state, access, _) = setup(json!({
+        "hs_name": "見本の求人", "id_hrhakkaa": "2002",
+        "hrh_kyuujinhyou_honbun": "案件名：仕分けスタッフ\n仕事内容：荷物を仕分けます\n雇用形態：正社員\n給与形態：月給\n基本給与 最小：250000",
+        "todoufuken": "千葉県", "shikuchouson": "見本市", "qinwude": "千葉県見本市",
+    }))
+    .await;
+    let service = access.service.clone().unwrap();
+    // 人が先にアイデムの案を作っていた
+    let mine = body(
+        create(
+            State(state.clone()),
+            Extension(access.clone()),
+            member(USER).await,
+            Path(("1001".into(), "aidem".into())),
+            fetch(),
+            Json(CreateBody { replaces: None }),
+        )
+        .await,
+    )
+    .await
+    .unwrap();
+    let got = prepare_all(&state, &service, "1001", "Checker@Example.test").await;
+    let made: Vec<&str> = got.iter().filter(|(_, r)| *r == Ok(true)).map(|(m, _)| *m).collect();
+    let kept: Vec<&str> = got.iter().filter(|(_, r)| *r == Ok(false)).map(|(m, _)| *m).collect();
+    // 人が作った案は消さず、残りの媒体の案を用意する (確認はまだ)
+    assert_eq!(kept, ["aidem"]);
+    assert_eq!(made.len(), core::media().len() - 1, "{got:?}");
+    let list = run(
+        &state,
+        format!("SELECT {COLUMNS} FROM job_copy_transfer_drafts WHERE source_listing_id=?1"),
+        vec!["1001".into()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(list.len(), core::media().len());
+    for s in &list {
+        let d = draft(s.clone()).unwrap();
+        let v = serde_json::to_value(&d).unwrap();
+        assert!(v["confirmation"].is_null(), "{v}");
+        if s.medium == "aidem" {
+            assert_eq!(v["updated_at"], mine["updated_at"]);
+        } else {
+            assert_eq!(v["created_by"], "checker@example.test");
+        }
+    }
+    // もう一度呼んでも作り直さない
+    let again = prepare_all(&state, &service, "1001", "checker@example.test").await;
+    assert!(again.iter().all(|(_, r)| *r == Ok(false)), "{again:?}");
+    // HRハッカーの求人でなければ作らない (理由を返す)
+    let bad = prepare_all(&state, &service, "x1", "checker@example.test").await;
+    assert!(bad.is_empty());
+}

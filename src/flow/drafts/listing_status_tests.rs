@@ -200,6 +200,11 @@ fn 全部進んでいれば止まっている所は無い() {
         field(d, "掲載中の求人").current.as_deref(),
         Some("1 件（求人 1 件）")
     );
+    // 掲載まで済んだら、取引のステージを移すこと (人が HubSpot で) と、その後の見張りを出す
+    assert!(field(d, "掲載中の求人")
+        .proposed
+        .as_deref()
+        .is_some_and(|p| p.contains("求人出稿完了") && p.contains("見張り")));
     assert!(d.warnings.is_empty(), "{:?}", d.warnings);
     // 転載案の画面は、案のある求人を示す
     assert_eq!(d.sources[2].label, "転載案の画面（合成求人1001）");
@@ -773,4 +778,72 @@ pub(crate) mod fake {
         let client = HubSpotClient::new("tok".into(), &format!("http://{addr}"), opts).unwrap();
         (fake, client)
     }
+}
+
+#[test]
+fn hubspotに載らない媒体に入れた記録があれば掲載0件で止めずに次へ進める() {
+    let mut aidem = post_row("p1", "posted", "public", "");
+    aidem.medium = "aidem".into();
+    aidem.media_ref = "https://example.com/job/1".into();
+    let mut voided = post_row("p2", "posted", "public", "");
+    voided.medium = "jmty".into();
+    let undo = post_row("p3", "voided", "", "p2");
+    let out = assemble(
+        &task(),
+        &inputs(
+            vec![listing("1001", "公開終了")],
+            Some(vec![run("done")]),
+            Some(TransferRows {
+                drafts: vec![draft_row(CONFIRMED)],
+                posts: vec![aidem, voided, undo],
+            }),
+        ),
+    );
+    let d = &out[0];
+    let f = field(d, "掲載中の求人");
+    // 取り消した記録は数えない
+    assert_eq!(
+        f.current.as_deref(),
+        Some("HubSpot では 0 件・アイデム／ジモティーに入れた記録 1 件")
+    );
+    assert!(f
+        .proposed
+        .as_deref()
+        .is_some_and(|p| p.contains("求人出稿完了")));
+    assert_eq!(d.title, "初稿・転載案・掲載の動き（すべて進んでいます）");
+    assert!(
+        d.warnings.iter().any(|w| w.contains("仮の決め")),
+        "{:?}",
+        d.warnings
+    );
+    assert!(
+        !d.warnings.iter().any(|w| w.contains("掲載が 0 件")),
+        "{:?}",
+        d.warnings
+    );
+}
+
+#[test]
+fn hubspotに載る媒体だけに入れたなら今までどおり掲載0件の印を出す() {
+    let out = assemble(
+        &task(),
+        &inputs(
+            vec![listing("1001", "公開終了")],
+            Some(vec![run("done")]),
+            Some(TransferRows {
+                drafts: vec![draft_row(CONFIRMED)],
+                posts: vec![post_row("p1", "posted", "public", "")],
+            }),
+        ),
+    );
+    let d = &out[0];
+    assert_eq!(
+        field(d, "掲載中の求人").current.as_deref(),
+        Some("0 件（求人 1 件）")
+    );
+    assert!(
+        d.warnings.iter().any(|w| w.contains("掲載が 0 件")),
+        "{:?}",
+        d.warnings
+    );
 }

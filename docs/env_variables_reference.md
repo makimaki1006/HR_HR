@@ -730,6 +730,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `FLOW_MAEKAKU_AI` | `auto` (`button` では呼ばない) | 前日確認の判定に MiniMax を使う。通話の文字起こしが HubSpot に残っていなければ Zoom から取る (HubSpot には書かない)。呼ぶのは、人が下書きを開いたときと、`FLOW_MAEKAKU_SLACK=auto` のまとめを作るとき。1 通話につき 1〜2 回 | `MINIMAX_API_KEY`・`ZOOM_ACCOUNT_ID`・`ZOOM_CLIENT_ID`・`ZOOM_CLIENT_SECRET` (Zoom が無いと、多くの取引が「要確認」になる) | `src/flow/drafts/premeeting.rs` |
 | `FLOW_MEETING_PREP_AI` | `button`・`auto` | 商談の下調べの 1 枚に MiniMax を使い、会社のサイトも読む | `MINIMAX_API_KEY` | `src/flow/drafts/meeting_prep.rs` |
 | `FLOW_ONE_ON_ONE_AI` | `auto` (`button` では呼ばない) | 1on1 の材料に MiniMax のまとめを足す | `MINIMAX_API_KEY` | `src/flow/drafts/one_on_one.rs` |
+| `FLOW_TRANSFER_PREPARE` | `auto` (`button` では動かない) | 掲載前の確認を OK にした (記録を入れた) 求人について、4 媒体 (アイデム・AirWork・ジモティー・リクロジ) の転載案をその場で作り置く。すでに案がある媒体は作り直さない (人の直しを消さない)。作るのは案だけで、確認・媒体への入力・公開は人。HubSpot は読むだけ (求人 1 件につき媒体ごとに 1〜6 回) | 監査 DB・転載案の画面を使える設定 (テスター) | `src/flow/drafts/listing_status.rs` |
 | `FLOW_WRITE_OWNER` | なし (何を書いても `off`) | 取引の担当は書かない。案を見せるだけで、人が HubSpot で直す | - | `src/flow/drafts/apo_handover.rs` |
 | `FLOW_WRITE_TARGETS` | なし (何を書いても `off`) | 目標の表には書かない。案をファイルで渡すだけ | - | `src/flow/drafts/targets.rs` |
 
