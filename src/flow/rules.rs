@@ -55,6 +55,8 @@ fn can_receive(role: &str) -> bool {
 /// ユニットごとに 1 人の役割。役割 → メールの表では「ユニット長:ユニットの名前」を鍵にする ([`role_key`])。
 /// ほかの役割は役割ごとに 1 人
 pub const UNIT_LEAD: &str = "ユニット長";
+/// ユニット長が確かまるまでの、仮のユニットの名前 ([`Rule::one_team_until_leads`])
+pub const PROVISIONAL_UNIT: &str = "仮の1チーム";
 
 /// 役割 → メールの表の鍵 (ユニット長はユニットの名前、何人でも選べる役割はその人のメールを `unit` に入れる)
 pub fn role_key(role: &str, unit: &str) -> String {
@@ -927,6 +929,10 @@ pub struct Rule {
     /// ユニットの人の期限切れの件数を、行に書く (暦のユニット長の決まりだけ。期限切れの人がいなければ出さない。D224)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overdue_people: bool,
+    /// ユニット長が 1 人も確かまっていない間は、全員を 1 つの仮のチーム ([`PROVISIONAL_UNIT`]) として 1 行だけ出す
+    /// (暦のユニット長の決まりだけ。見られるのは管理者だけ。仮の決め)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_team_until_leads: bool,
     /// 見る範囲 (`lookback_days`・`rows_since`) より前の分を、同じ担当に「前から残っている分」の 1 行で出す (D236)。
     /// 担当の項目がある決まりは担当ごと、役割だけの決まりは全部で 1 行。[`ResolvedRule::old_part`] が決まりを作る
     /// 「済み」でしか消えない、HR_HR の中の計算から作る行 (J20d〜J20f) は、数えずに 1 件ずつのまま、
@@ -2015,6 +2021,13 @@ impl Rule {
             e.push(p(
                 "month_from_day は、全部で 1 行 (count_total か、期限が月末 (due.month_end) の total) の決まりに、1〜28 の日で書いてください"
                     .into(),
+            ));
+        }
+        if self.one_team_until_leads
+            && (self.kind != RuleKind::Calendar || !self.for_unit_leads())
+        {
+            e.push(p(
+                "one_team_until_leads は、担当がユニット長の calendar の決まりにだけ書けます".into(),
             ));
         }
         if self.overdue_people && (self.kind != RuleKind::Calendar || !self.for_unit_leads()) {

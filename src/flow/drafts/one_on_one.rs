@@ -14,6 +14,10 @@
 //! 確かめ直しが要る人 (チームが変わったなど) は、直すまで 1 枚も作らず、人数だけを出す (D106)。
 //! 見せる直前に、今の役割でそのユニットのユニット長かを確かめる (`access`)。
 //!
+//! ユニット長が 1 人も確かまっていない間は、全員を仮の 1 チーム ([`PROVISIONAL_UNIT`]) として出す (仮の決め)。
+//! そのユニットのユニット長はいないので、見られるのは管理者だけ。入れるのは、2 週の間に数か判定した電話のある、
+//! HubSpot で有効な担当者。
+//!
 //! ## AI のまとめ (`FLOW_ONE_ON_ONE_AI`。既定は off)
 //! `auto` のときだけ、1 人 1 回 MiniMax に「話すとよいこと」を 3 つまで書かせる。名前・電話などは伏せて渡す。
 //! off の間は 1 回も呼ばない。
@@ -30,11 +34,12 @@ use super::*;
 use crate::crm::talk_review::checks;
 use crate::crm::talk_review::judge::MiniMaxJudge;
 use crate::crm::talk_review::lang::find_foreign;
-use crate::crm::talk_review::routes::judged_calls_of;
+use crate::crm::talk_review::routes::{judged_calls_by_owner, judged_calls_of};
 use crate::crm::talk_review::store::{blocking, ReviewRow};
 use crate::deal_note::talk_share::{self, TalkSeconds};
 use crate::flow::detect::{jst, parse_hubspot_time, unit_of_key};
 use crate::flow::read::{read_owners, ReadStats};
+use crate::flow::rules::PROVISIONAL_UNIT;
 use crate::flow::{numbers as daily, units, AssigneeSource};
 use crate::handlers::job_copy_live::applicant_reasons::mask_personal_details;
 use crate::hubspot::deep_link::{hubspot_portal_id, record_url};
@@ -55,8 +60,10 @@ const MAX_WON: usize = 100;
 const FEW_WON: usize = 10;
 /// 成約のステージ (リクロジ受注管理_商談)
 const WON_STAGE: &str = "52017683";
-/// 1 週に読む商談の上限
-const MAX_MEETINGS: usize = 100;
+/// 1 週に読む商談の上限 (全員を 1 つのチームとして出す間は、1 週に 100 件を超える)
+const MAX_MEETINGS: usize = 500;
+/// 検索の 1 回で渡す担当者の数と、読む件数
+const SEARCH_PAGE: usize = 100;
 /// 話し手の分からない分がこの割合 (%) を超える商談は、話す割合に入れない (仮)
 const UNCLEAR_PERCENT: i64 = 30;
 
@@ -113,6 +120,8 @@ struct Won {
 struct Material {
     owner_id: String,
     name: String,
+    /// HubSpot のチーム (仮の 1 チームで出すときだけ)
+    team: String,
     numbers: Option<([u64; 5], [u64; 5])>,
     calls: Option<Vec<ReviewRow>>,
     meetings: Option<Vec<Meeting>>,
@@ -419,25 +428,35 @@ async fn read_meetings(
 ) -> Result<HashMap<String, Vec<Meeting>>, DraftError> {
     let mut out: HashMap<String, Vec<Meeting>> =
         owners.iter().map(|o| (o.clone(), vec![])).collect();
-    let v = hs
-        .search(
-            "deals",
-            json!({
+    let mut results: Vec<Value> = Vec::new();
+    for chunk in owners.chunks(SEARCH_PAGE) {
+        let mut after: Option<Value> = None;
+        loop {
+            let mut body = json!({
                 "filterGroups": [{"filters": [
-                    {"propertyName": "hubspot_owner_id", "operator": "IN", "values": owners},
+                    {"propertyName": "hubspot_owner_id", "operator": "IN", "values": chunk},
                     {"propertyName": "scheduled_business_meeting_date", "operator": "GTE", "value": day_ms(from)},
                     {"propertyName": "scheduled_business_meeting_date", "operator": "LT", "value": day_ms(to)}
                 ]}],
                 "properties": ["dealname", "hubspot_owner_id", "scheduled_business_meeting_date"],
                 "sorts": [{"propertyName": "scheduled_business_meeting_date", "direction": "ASCENDING"}],
-                "limit": MAX_MEETINGS
-            }),
-        )
-        .await?;
-    if v["total"].as_u64().unwrap_or(0) > MAX_MEETINGS as u64 {
-        return Err(DraftError("商談が多すぎて、全部は読めません".into()));
+                "limit": SEARCH_PAGE
+            });
+            if let Some(x) = after.take() {
+                body["after"] = x;
+            }
+            let v = hs.search("deals", body).await?;
+            results.extend(results_of(&v)?.iter().cloned());
+            if results.len() > MAX_MEETINGS {
+                return Err(DraftError("商談が多すぎて、全部は読めません".into()));
+            }
+            match &v["paging"]["next"]["after"] {
+                Value::Null => break,
+                x => after = Some(x.clone()),
+            }
+        }
     }
-    let results = results_of(&v)?;
+    let results = &results;
     let id_of = |r: &Value| r["id"].as_str().unwrap_or("").to_string();
     let ids: Vec<String> = results
         .iter()
@@ -625,7 +644,11 @@ fn sheet(
     b.push_str(&talk_text(m.meetings.as_deref(), m.talk_read));
     FlowDraft {
         id: format!("person_{}", m.owner_id),
-        title: format!("{}さん（{period}）", m.name),
+        title: if m.team.is_empty() {
+            format!("{}さん（{period}）", m.name)
+        } else {
+            format!("{}さん（{}・{period}）", m.name, m.team)
+        },
         body_text: Some(b),
         sources,
         ..Default::default()
@@ -771,11 +794,14 @@ fn nothing(why: &str) -> Vec<FlowDraft> {
     }]
 }
 
+/// (前の週の初日, 見る週の初日, 回の日)
+type Week = (NaiveDate, NaiveDate, NaiveDate);
+/// 担当者の番号 → 5 つの数
+type ByOwner = HashMap<String, [u64; 5]>;
+type WeekNumbers = Result<(ByOwner, ByOwner), &'static str>;
+
 /// 毎朝の数 (前の週, この週)。読めなければ理由
-async fn numbers(
-    audit: Option<&AuditDb>,
-    (before, from, to): (NaiveDate, NaiveDate, NaiveDate),
-) -> Result<(HashMap<String, [u64; 5]>, HashMap<String, [u64; 5]>), &'static str> {
+async fn numbers(audit: Option<&AuditDb>, (before, from, to): Week) -> WeekNumbers {
     const UNREAD: &str = "数の変化は出していません。毎朝の数を読めませんでした";
     if audit.is_none() && std::env::var_os("RIKUROZI_OPS_DB_PATH").is_none() {
         return Err(
@@ -815,6 +841,7 @@ impl Drafter for OneOnOne {
             // 確かめたユニット長の分だけ (候補・fallback に回った分では作らない)
             let unit = match unit_of_key(&task.junction, &task.key) {
                 Some(u) if task.assignee_source == AssigneeSource::Confirmed => u,
+                Some(PROVISIONAL_UNIT) => return one_team(task, ctx, w).await,
                 _ => {
                     return Ok(nothing(
                         "ユニット長がまだ確かめられていないため、作っていません。管理画面の担当の対応表で確かめてください",
@@ -862,13 +889,11 @@ impl Drafter for OneOnOne {
             if rechecks > 0 {
                 warnings.push(again);
             }
-            let mut people: Vec<Material> = people.into_values().collect();
+            let people: Vec<Material> = people.into_values().collect();
             let ids: Vec<String> = people.iter().map(|m| m.owner_id.clone()).collect();
-
             let (_, from, to) = w;
             let talk = async {
                 let audit = ctx.audit.as_ref()?;
-                let ids = ids.clone();
                 blocking(audit, move |t| {
                     ids.into_iter()
                         .map(|id| {
@@ -880,116 +905,190 @@ impl Drafter for OneOnOne {
                 .await
                 .ok()
             };
-            let meetings = async {
-                if ids.is_empty() {
-                    return Ok(HashMap::new());
-                }
-                read_meetings(hs, &ids, from, to).await
-            };
-            let won = async {
-                if ids.is_empty() {
-                    return Ok(Won::default());
-                }
-                read_won(hs, to).await
-            };
-            let talk_rows = async {
-                let audit = ctx.audit.as_ref()?;
-                talk_share::between(audit, &from.to_string(), &to.to_string())
-                    .await
-                    .ok()
-            };
-            let (nums, mut talk, meetings, won, talk_rows) = futures::join!(
-                numbers(ctx.audit.as_ref(), w),
-                talk,
-                meetings,
-                won,
-                talk_rows
-            );
-            if talk_rows.is_none() {
-                warnings.push("商談で話した長さの記録を読めませんでした".into());
-            }
-            let mut by_deal: HashMap<String, TalkSeconds> = HashMap::new();
-            for r in talk_rows.iter().flatten() {
-                if r.seconds.total() > 0 {
-                    by_deal
-                        .entry(r.deal_id.clone())
-                        .or_default()
-                        .add(&r.seconds);
-                }
-            }
-            let won = match won {
-                Ok(w) => Some(w),
-                Err(e) => {
-                    warnings.push(format!("決まった商談と比べていません。{}", e.0));
-                    None
-                }
-            };
-            if talk.is_none() {
-                warnings.push("トークの振り返りの判定を読めませんでした".into());
-            }
-            let mut meetings = match meetings {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    warnings.push(format!("商談を出していません。{}", e.0));
-                    None
-                }
-            };
-            match nums {
-                Ok((a, b)) => {
-                    for m in &mut people {
-                        m.numbers = a
-                            .get(&m.owner_id)
-                            .zip(b.get(&m.owner_id))
-                            .map(|(x, y)| (*x, *y));
-                    }
-                }
-                Err(why) => warnings.push(why.into()),
-            }
-            for m in &mut people {
-                m.calls = talk.as_mut().and_then(|t| t.remove(&m.owner_id));
-                m.meetings = meetings.as_mut().and_then(|t| t.remove(&m.owner_id));
-                m.talk_read = talk_rows.is_some();
-                for x in m.meetings.iter_mut().flatten() {
-                    x.talk = by_deal.get(&x.deal_id).copied();
-                }
-            }
-
-            let mode = AI.mode();
-            let ai =
-                futures::future::join_all(people.iter().map(|m| ai_text(&task.key, m, mode))).await;
-            let mut out = vec![FlowDraft {
-                id: "unit".into(),
+            let (nums, talk) = futures::join!(numbers(ctx.audit.as_ref(), w), talk);
+            let head = Head {
                 title: format!("1on1 の材料（{unit}）"),
-                body_text: Some(format!(
-                    "{}〜{} の 1 週。1 人 1 枚、名前の順です。\n本人のユニット長と管理者だけが見られます。",
-                    from.format("%Y/%m/%d"),
-                    (to - Duration::days(1)).format("%m/%d")
-                )),
+                text: "1 人 1 枚、名前の順です。\n本人のユニット長と管理者だけが見られます。",
                 warnings,
-                ..Default::default()
-            }];
-            for (m, note) in people.iter().zip(ai) {
-                let mut d = sheet(m, won.as_ref(), w);
-                d.pending = note == AI_MAKING;
-                let body = d.body_text.get_or_insert_with(String::new);
-                body.push_str("\n話すとよいこと（AI）\n");
-                if note.is_empty() {
-                    for t in slot_of(&task.key, &m.owner_id)
-                        .get()
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                    {
-                        body.push_str(&format!("・{t}\n"));
-                    }
-                } else {
-                    body.push_str(&format!("・{note}\n"));
-                }
-                out.push(d);
-            }
-            Ok(out)
+            };
+            assemble(task, ctx, w, head, people, nums, talk).await
         })
     }
+}
+
+/// 先頭の 1 枚 (説明と注意)
+struct Head {
+    title: String,
+    text: &'static str,
+    warnings: Vec<String>,
+}
+
+/// ユニット長が確かまるまでの、仮の 1 チームの分 (仮の決め)
+async fn one_team(task: &FlowTask, ctx: &DraftCtx, w: Week) -> Result<Vec<FlowDraft>, DraftError> {
+    let hs = ctx.hubspot()?;
+    let (_, from, to) = w;
+    let talk = async {
+        blocking(ctx.audit.as_ref()?, move |t| {
+            judged_calls_by_owner(t, from, to - Duration::days(1))
+        })
+        .await
+        .ok()
+    };
+    let (owners, nums, talk) = futures::join!(
+        async { read_owners(hs, &mut ReadStats::default()).await },
+        numbers(ctx.audit.as_ref(), w),
+        talk
+    );
+    let owners = owners?;
+    let moved = |id: &String| {
+        let n = |m: &HashMap<String, [u64; 5]>| m.get(id).is_some_and(|n| n.iter().any(|x| *x > 0));
+        nums.as_ref().is_ok_and(|(a, b)| n(a) || n(b))
+            || talk.as_ref().is_some_and(|t| t.contains_key(id))
+    };
+    let mut people: Vec<Material> = (owners.iter())
+        .filter(|(id, o)| o.active && moved(id))
+        .map(|(id, o)| Material {
+            owner_id: id.clone(),
+            name: o.name.clone(),
+            team: if o.teams.is_empty() {
+                "チームなし".into()
+            } else {
+                o.teams.join("・")
+            },
+            ..Default::default()
+        })
+        .collect();
+    people.sort_by(|a, b| (&a.team, &a.name, &a.owner_id).cmp(&(&b.team, &b.name, &b.owner_id)));
+    let mut warnings = vec![
+        "仮の表示です。ユニット長と所属がまだ決まっていないため、全員を 1 つのチームとして並べています。管理画面の担当の対応表で確かめると、ユニットごとに分かれます".to_string(),
+    ];
+    if people.is_empty() {
+        warnings.push("この 2 週に、数か判定した電話のある人が見つかりません".into());
+    }
+    let head = Head {
+        title: "1on1 の材料（仮の 1 チーム）".into(),
+        text: "1 人 1 枚、チームと名前の順です。\n見られるのは管理者だけです。",
+        warnings,
+    };
+    assemble(task, ctx, w, head, people, nums, talk).await
+}
+
+/// 人の並びから、商談・比べ・AI を足して 1 人 1 枚にする
+async fn assemble(
+    task: &FlowTask,
+    ctx: &DraftCtx,
+    w: Week,
+    head: Head,
+    mut people: Vec<Material>,
+    nums: WeekNumbers,
+    mut talk: Option<HashMap<String, Vec<ReviewRow>>>,
+) -> Result<Vec<FlowDraft>, DraftError> {
+    let hs = ctx.hubspot()?;
+    let (_, from, to) = w;
+    let mut warnings = head.warnings;
+    let ids: Vec<String> = people.iter().map(|m| m.owner_id.clone()).collect();
+    let meetings = async {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        read_meetings(hs, &ids, from, to).await
+    };
+    let won = async {
+        if ids.is_empty() {
+            return Ok(Won::default());
+        }
+        read_won(hs, to).await
+    };
+    let talk_rows = async {
+        let audit = ctx.audit.as_ref()?;
+        talk_share::between(audit, &from.to_string(), &to.to_string())
+            .await
+            .ok()
+    };
+    let (meetings, won, talk_rows) = futures::join!(meetings, won, talk_rows);
+    if talk_rows.is_none() {
+        warnings.push("商談で話した長さの記録を読めませんでした".into());
+    }
+    let mut by_deal: HashMap<String, TalkSeconds> = HashMap::new();
+    for r in talk_rows.iter().flatten() {
+        if r.seconds.total() > 0 {
+            by_deal
+                .entry(r.deal_id.clone())
+                .or_default()
+                .add(&r.seconds);
+        }
+    }
+    let won = match won {
+        Ok(w) => Some(w),
+        Err(e) => {
+            warnings.push(format!("決まった商談と比べていません。{}", e.0));
+            None
+        }
+    };
+    if talk.is_none() {
+        warnings.push("トークの振り返りの判定を読めませんでした".into());
+    }
+    let mut meetings = match meetings {
+        Ok(m) => Some(m),
+        Err(e) => {
+            warnings.push(format!("商談を出していません。{}", e.0));
+            None
+        }
+    };
+    match nums {
+        Ok((a, b)) => {
+            for m in &mut people {
+                m.numbers = a
+                    .get(&m.owner_id)
+                    .zip(b.get(&m.owner_id))
+                    .map(|(x, y)| (*x, *y));
+            }
+        }
+        Err(why) => warnings.push(why.into()),
+    }
+    for m in &mut people {
+        m.calls = talk.as_mut().and_then(|t| t.remove(&m.owner_id));
+        m.meetings = meetings.as_mut().and_then(|t| t.remove(&m.owner_id));
+        m.talk_read = talk_rows.is_some();
+        for x in m.meetings.iter_mut().flatten() {
+            x.talk = by_deal.get(&x.deal_id).copied();
+        }
+    }
+
+    let mode = AI.mode();
+    let ai = futures::future::join_all(people.iter().map(|m| ai_text(&task.key, m, mode))).await;
+    let mut out = vec![FlowDraft {
+        id: "unit".into(),
+        title: head.title,
+        body_text: Some(format!(
+            "{}〜{} の 1 週。{}",
+            from.format("%Y/%m/%d"),
+            (to - Duration::days(1)).format("%m/%d"),
+            head.text
+        )),
+        warnings,
+        ..Default::default()
+    }];
+    for (m, note) in people.iter().zip(ai) {
+        let mut d = sheet(m, won.as_ref(), w);
+        d.pending = note == AI_MAKING;
+        let body = d.body_text.get_or_insert_with(String::new);
+        body.push_str("\n話すとよいこと（AI）\n");
+        if note.is_empty() {
+            for t in slot_of(&task.key, &m.owner_id)
+                .get()
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                body.push_str(&format!("・{t}\n"));
+            }
+        } else {
+            body.push_str(&format!("・{note}\n"));
+        }
+        out.push(d);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1295,6 +1394,47 @@ mod tests {
         assert!(!format!("{d:?}").contains("別班") && !format!("{d:?}").contains("異動"));
     }
 
+    #[tokio::test]
+    async fn ユニット長が確かまるまでは_数のある人の全員を仮の1チームで出す() {
+        let (hs, _) = hubspot().await;
+        let (ctx, conn) = ctx_conn(hs).await;
+        let person = |owner: &str, n: u32| {
+            json!({"id": owner, "name": "見本", "department": "fs", "unit_id": "u",
+            "unit": "仮", "left_on": "", "owners": [owner], "days": [[92, n, 0, 0, 0, 0], [99, n * 2, 0, 0, 0, 0]]})
+        };
+        conn.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO flow_settings (key, value, updated_by, updated_at) VALUES (?1, ?2, 'x', 't')",
+                [
+                    daily::KEY,
+                    // 9/3 から 92 日目が 12/4 (前の週)、99 日目が 12/11 (この週)
+                    &json!({"version": 1, "from": "2026-09-03", "until": "2026-12-17",
+                        "imports": [["hubspot", "2026-09-01", "2026-12-17"], ["zoom_phone", "2026-09-01", "2026-12-17"]],
+                        "people": [person("14", 5), person("11", 7), person("12", 0)]})
+                    .to_string(),
+                ],
+            )
+            .unwrap();
+        let t = FlowTask {
+            key: format!("J05b:cal:{PROVISIONAL_UNIT}:2026-12-18"),
+            ..task(AssigneeSource::Fallback)
+        };
+        let d = DRAFTER.build(&t, &ctx).await.unwrap();
+        // 数の無い人は出さない。チーム、名前の順
+        let ids: Vec<&str> = d.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["unit", "person_11", "person_14"]);
+        assert!(d[0].title.contains("仮の 1 チーム"));
+        assert!(d[0].warnings[0].starts_with("仮の表示です"));
+        assert!(d[0].body_text.as_deref().unwrap().contains("管理者だけ"));
+        assert!(d[1].title.contains("チームなし"), "{}", d[1].title);
+        assert!(d[2].title.contains("今のチーム"), "{}", d[2].title);
+        assert!(d.iter().all(|d| d.audience == FlowAudience::Owner));
+        let one = d[1].body_text.as_deref().unwrap();
+        assert!(one.contains("・架電：7 → 14"), "{one}");
+        assert!(one.contains("12/16 架空商事"), "{one}");
+    }
+
     #[test]
     fn 比べられないときは_理由を分けて出す() {
         let m = |marks: &[(&str, bool)]| Meeting {
@@ -1388,5 +1528,154 @@ mod tests {
             "架電: 前の週 100、この週 120",
         );
         assert_eq!(got, ["架電が 120 件に増えた理由を聞く"]);
+    }
+
+    /// 本物の数・商談メモ・電話の文字起こしで、3 人分の AI のまとめと、仮の 1 チームの全員分 (AI なし) を作る。
+    /// 読むだけで、判定 (MiniMax) は 1 人 2 本。結果は `ONE_ON_ONE_OUT` のファイルに書く (名前が入るのでリポジトリの外へ)。
+    /// `NUMBERS_JSON=... ONE_ON_ONE_OUT=... cargo test --lib 本物の材料で -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "HubSpot と MiniMax の鍵が要る"]
+    async fn 本物の材料で_ai_のまとめと仮の1チームを作る() {
+        use crate::crm::talk_review::hs_store::{from_text, TRANSCRIPT_PROP};
+        use crate::crm::talk_review::judge::Judge;
+        let env = |k: &str| std::env::var(k).unwrap();
+        let hs = Arc::new(
+            HubSpotClient::for_production(env("HUBSPOT_ACCESS_TOKEN"), Default::default()).unwrap(),
+        );
+        let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+        conn.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO flow_settings (key, value, updated_by, updated_at) VALUES (?1, ?2, 'x', 't')",
+                [daily::KEY, &std::fs::read_to_string(env("NUMBERS_JSON")).unwrap()],
+            )
+            .unwrap();
+        let ctx = DraftCtx::for_test(Some(hs.clone()), Some(audit));
+        let t = FlowTask {
+            key: format!("J05b:cal:{PROVISIONAL_UNIT}:2026-12-25"),
+            ..task(AssigneeSource::Fallback)
+        };
+        let w = window(&t.key).unwrap();
+        let mut out = String::new();
+
+        let started = std::time::Instant::now();
+        let all = one_team(&t, &ctx, w).await.unwrap();
+        println!(
+            "全員分: {} 枚・{:.1} 秒",
+            all.len() - 1,
+            started.elapsed().as_secs_f32()
+        );
+        for d in &all {
+            out.push_str(&format!(
+                "## {}\n{}\n{}\n\n",
+                d.title,
+                d.warnings.join("\n"),
+                d.body_text.as_deref().unwrap_or("")
+            ));
+        }
+
+        std::env::set_var("FLOW_ONE_ON_ONE_AI", "auto");
+        // アポのある人から、チームの違う 3 人
+        let owners = read_owners(&hs, &mut ReadStats::default()).await.unwrap();
+        let nums = numbers(ctx.audit.as_ref(), w).await;
+        let week = &nums.as_ref().unwrap().1;
+        let mut ids: Vec<&String> = week
+            .keys()
+            .filter(|i| owners.get(*i).is_some_and(|o| o.active))
+            .collect();
+        ids.sort_by_key(|i| (std::cmp::Reverse(week[*i][2] + week[*i][3]), (*i).clone()));
+        let mut people: Vec<Material> = Vec::new();
+        for id in ids {
+            let o = &owners[id];
+            let team = o.teams.join("・");
+            if people.len() < 3 && people.iter().filter(|p| p.team == team).count() < 2 {
+                people.push(Material {
+                    owner_id: id.clone(),
+                    name: o.name.clone(),
+                    team,
+                    ..Default::default()
+                });
+            }
+        }
+        let c = &checks::loaded().checks;
+        let judge = MiniMaxJudge::new(
+            crate::crm::talk_review::config::DEFAULT_BASE_URL,
+            crate::crm::talk_review::config::DEFAULT_MODEL,
+        )
+        .unwrap();
+        let mut talk: HashMap<String, Vec<ReviewRow>> = HashMap::new();
+        for p in &people {
+            let v = hs
+                .search("calls", json!({
+                    "filterGroups": [{"filters": [
+                        {"propertyName": "hubspot_owner_id", "operator": "EQ", "value": p.owner_id},
+                        {"propertyName": TRANSCRIPT_PROP, "operator": "HAS_PROPERTY"},
+                        {"propertyName": "hs_call_duration", "operator": "GTE", "value": "90000"},
+                        {"propertyName": "hs_timestamp", "operator": "GTE", "value": day_ms(w.1)},
+                        {"propertyName": "hs_timestamp", "operator": "LT", "value": day_ms(w.2)}
+                    ]}],
+                    "properties": [TRANSCRIPT_PROP, "hs_timestamp"], "limit": 2
+                }))
+                .await
+                .unwrap();
+            let rows = futures::future::join_all(results_of(&v).unwrap().iter().map(|r| {
+                let judge = &judge;
+                async move {
+                    let at = parse_hubspot_time(r["properties"]["hs_timestamp"].as_str()?)?;
+                    let turns = from_text(r["properties"][TRANSCRIPT_PROP].as_str()?);
+                    let j = judge.judge(c, &turns, at.timestamp_millis()).await.ok()?;
+                    let mut row = crate::crm::talk_review::store::row_from(&HashMap::new());
+                    row.hubspot_call_id = r["id"].as_str()?.to_string();
+                    row.call_at = at.to_rfc3339();
+                    row.items = j.items;
+                    Some(row)
+                }
+            }))
+            .await;
+            talk.insert(p.owner_id.clone(), rows.into_iter().flatten().collect());
+        }
+        println!(
+            "判定した電話: {:?}",
+            people
+                .iter()
+                .map(|p| talk[&p.owner_id].len())
+                .collect::<Vec<_>>()
+        );
+        // 1 回目は 15 秒で待つのをやめるので、答えが出てからもう一度作る
+        let started = std::time::Instant::now();
+        loop {
+            let head = Head {
+                title: "試し".into(),
+                text: "",
+                warnings: vec![],
+            };
+            let people: Vec<Material> = people
+                .iter()
+                .map(|p| Material {
+                    owner_id: p.owner_id.clone(),
+                    name: p.name.clone(),
+                    team: p.team.clone(),
+                    ..Default::default()
+                })
+                .collect();
+            let d = assemble(&t, &ctx, w, head, people, nums.clone(), Some(talk.clone()))
+                .await
+                .unwrap();
+            if d.iter().any(|d| d.pending) && started.elapsed().as_secs() < 900 {
+                tokio::time::sleep(StdDuration::from_secs(10)).await;
+                continue;
+            }
+            println!("AI: {:.0} 秒", started.elapsed().as_secs_f32());
+            out.push_str("\n# AI のまとめつき\n\n");
+            for d in &d[1..] {
+                out.push_str(&format!(
+                    "## {}\n{}\n\n",
+                    d.title,
+                    d.body_text.as_deref().unwrap_or("")
+                ));
+            }
+            break;
+        }
+        std::fs::write(env("ONE_ON_ONE_OUT"), out).unwrap();
     }
 }
