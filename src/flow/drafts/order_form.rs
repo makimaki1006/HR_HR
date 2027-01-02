@@ -6,7 +6,8 @@
 //! - 契約満了日 = 契約開始日から契約期間だけ後の前日。見積有効期限 = クラウドサイン回収日 (契約開始日まで)
 //! - 支払回数は、一括なら 1 回、分割なら契約期間と同じ回数
 //! - 請負の品目だけは、単価に売上額をそのまま入れ、数量を 1 にする。どのプランが請負かはシートの側の
-//!   設定にあるので、ここでは決めない
+//!   設定にあって取引からは決められないので、単価と数量は空にして、月額と請負の 2 通りを理由に並べる
+//! - 契約満了日は HubSpot の値をそのまま使う。今の契約の満了日に合わせた取引では、計算と違うのが正しい
 
 use chrono::{Datelike, Days, Months, NaiveDate};
 
@@ -16,7 +17,7 @@ use crate::flow::detect::parse_hubspot_time;
 use crate::hubspot::HubSpotRecord;
 
 /// 取引から読む項目 (申込書の準備の表で読むものに足す分)
-pub(super) const PROPS: [&str; 15] = [
+pub(super) const PROPS: [&str; 16] = [
     "contract_type",
     "sales_amount",
     "discount_amount",
@@ -28,6 +29,7 @@ pub(super) const PROPS: [&str; 15] = [
     "head_office_address",
     "position_of_representative",
     "representative_name",
+    "daihyou",
     "name_of_person_in_charge",
     "sending_address_of_cloud_sign",
     "deadline_of_cloud_sign",
@@ -36,7 +38,7 @@ pub(super) const PROPS: [&str; 15] = [
 
 /// 申込書を作って送るまでの手順
 const STEPS: &str = "作り方\n\
-1. 下の「確かめること」があれば、HubSpot の取引を直す\n\
+1. 下の「確かめること」を見て、誤りがあれば HubSpot の取引を直す\n\
 2. 申込書のシートのメニュー「申込書ツール」→「①HubSpotから転記」で、この取引を選ぶ\n\
 3. 転記された値をこの表と見比べ、「②セルフチェックして依頼を送る」\n\
 4. クラウドサインの下書きを確かめて送る\n\
@@ -108,26 +110,45 @@ pub(super) fn draft(deal: &HubSpotRecord, tax_rate: f64) -> FlowDraft {
     s.show("契約種別", text("contract_type"), "取引の「契約種別」");
 
     let sales = whole(prop(deal, "sales_amount"));
-    let discount = whole(prop(deal, "discount_amount")).unwrap_or(0);
+    let discount = match prop(deal, "discount_amount") {
+        None => Some(0),
+        Some(v) => {
+            let n = whole(Some(v));
+            if n.is_none() {
+                s.warnings
+                    .push("商品値引額が整数で読めません。値引と合計は出していません".into());
+            }
+            n
+        }
+    };
     let months = whole(prop(deal, "contract_period")).filter(|m| (1..=120).contains(m));
     let per_month = |total: i64| months.filter(|m| total % m == 0).map(|m| total / m);
-    let unit = sales.and_then(per_month);
-    if let (Some(total), Some(m), None) = (sales, months, unit) {
-        s.warnings.push(format!(
-            "売上額 {} が契約期間 {m} か月で割り切れません。シートには単価が入らないので、手で入れます",
-            money(total)
-        ));
+    // 月額か請負かは取引から決められない。どちらの値も「決まった値」に見えるようには出さない
+    match (sales, months) {
+        (Some(total), Some(m)) => {
+            let monthly = match per_month(total) {
+                Some(unit) => format!("月額の品目なら {} × {m}", money(unit)),
+                None => format!(
+                    "月額の品目なら {} が {m} か月で割り切れないので、単価は手で入れる",
+                    money(total)
+                ),
+            };
+            let both = format!("{monthly}。請負の品目なら {} × 1", money(total));
+            let why = "品目が月額か請負かは取引から決められないため、空にしています";
+            s.show("単価（税別）", None, why);
+            s.show("数量", None, why);
+            s.warnings
+                .push(format!("単価と数量は品目で決まります。{both}"));
+        }
+        _ => {
+            s.must("売上額", sales.map(money), "取引の「売上額」");
+            s.must(
+                "契約期間",
+                months.map(|m| format!("{m} か月")),
+                "取引の「契約期間」",
+            );
+        }
     }
-    s.must(
-        "単価（税別）",
-        unit.map(money),
-        "取引の「売上額」÷「契約期間」。請負の品目は売上額のまま",
-    );
-    s.must(
-        "数量",
-        months.map(|m| m.to_string()),
-        "取引の「契約期間」。請負の品目は 1",
-    );
     let start = day("contract_start_date");
     s.must(
         "契約開始日",
@@ -143,26 +164,26 @@ pub(super) fn draft(deal: &HubSpotRecord, tax_rate: f64) -> FlowDraft {
     if let (Some(start), Some(end), Some(m)) = (start, end, months) {
         if let Some(want) = expiry(start, m as u32).filter(|w| *w != end) {
             s.warnings.push(format!(
-                "契約満了日 {end} が、契約開始日から {m} か月の {want} と違います"
+                "契約満了日 {end} は、契約開始日から {m} か月の {want} と違います。今の契約の満了日に合わせたものなら、このままで正しいです。そうでなければ確かめてください"
             ));
         }
     }
-    if discount > 0 {
+    if let Some(discount) = discount.filter(|d| *d > 0) {
         let each = per_month(discount);
         s.show(
-            "割引の行（1 か月あたり）",
+            "割引の行（月額の品目なら 1 か月あたり）",
             each.map(|d| money(-d)),
-            "取引の「商品値引額」÷「契約期間」",
+            "取引の「商品値引額」÷「契約期間」。請負の品目なら値引額のまま",
         );
         if each.is_none() && months.is_some() {
             s.warnings.push(format!(
-                "値引額 {} が契約期間で割り切れません。割引の行は手で入れます",
+                "値引額 {} が契約期間で割り切れません。月額の品目なら、割引の行は手で入れます（請負ならこのままでよい）",
                 money(discount)
             ));
         }
     }
-    // 売上額が無いのに 0 円の合計を出さない
-    let subtotal = sales.map(|v| v - discount);
+    // 売上額が無い・値引額が読めないときに、違う合計を出さない
+    let subtotal = sales.zip(discount).map(|(v, d)| v - d);
     // 小数のまま掛けると 1 円ずれることがあるので、万分率の整数で掛ける
     let bp = (tax_rate * 10_000.0).round() as i64;
     let tax = subtotal.map(|v| v * bp / 10_000);
@@ -227,11 +248,13 @@ pub(super) fn draft(deal: &HubSpotRecord, tax_rate: f64) -> FlowDraft {
     );
     s.must(
         "代表者",
-        text("representative_name").map(|n| match prop(deal, "position_of_representative") {
-            Some(p) => format!("{p}　{n}"),
-            None => n,
-        }),
-        "取引の「代表者役職」「代表者氏名」",
+        text("representative_name")
+            .or_else(|| text("daihyou"))
+            .map(|n| match prop(deal, "position_of_representative") {
+                Some(p) => format!("{p}　{n}"),
+                None => n,
+            }),
+        "取引の「代表者役職」「代表者氏名」（空なら「代表者名」）",
     );
     s.must(
         "担当者",
@@ -250,7 +273,7 @@ pub(super) fn draft(deal: &HubSpotRecord, tax_rate: f64) -> FlowDraft {
     );
 
     let head = match s.warnings.len() {
-        0 => "申込書に要る値はそろっています。".to_string(),
+        0 => "この表の値はそろっています。".to_string(),
         n => format!("確かめることが {n} 件あります。"),
     };
     FlowDraft {
@@ -311,12 +334,16 @@ mod tests {
     #[test]
     fn シートの転記と同じ値を組み立てる() {
         let d = draft(&deal(&[]), 0.1);
-        assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+        // 月額か請負かは決められないので、単価と数量は空にして 2 通りを並べる
+        assert_eq!(
+            d.warnings,
+            ["単価と数量は品目で決まります。月額の品目なら ¥60,000 × 6。請負の品目なら ¥360,000 × 1"]
+        );
         for (label, want) in [
             ("宛名", "株式会社架空御中"),
-            ("単価（税別）", "¥60,000"),
-            ("数量", "6"),
-            ("割引の行（1 か月あたり）", "-¥10,000"),
+            ("単価（税別）", "（空）"),
+            ("数量", "（空）"),
+            ("割引の行（月額の品目なら 1 か月あたり）", "-¥10,000"),
             ("小計（税別）", "¥300,000"),
             ("消費税", "¥30,000"),
             ("総計（税込）", "¥330,000"),
@@ -344,14 +371,27 @@ mod tests {
         );
         let w = d.warnings.join("／");
         for part in [
-            "割り切れません",
-            "2027-07-31 と違います",
+            "割り切れないので、単価は手で入れる",
+            "2027-07-31 と違います。今の契約の満了日に合わせたものなら、このままで正しいです",
+            "請負の品目なら ¥100,000 × 1",
             "「分割」なら 6 回",
             "契約開始日 2027-02-01 より後",
             "担当者が空です",
         ] {
             assert!(w.contains(part), "{part}: {w}");
         }
+        // 満了日が違うだけで「直す」とは言わない
+        assert!(!w.contains("直"), "{w}");
+        // 「代表者名」にだけ入っている代表者
+        let d = draft(
+            &deal(&[("representative_name", ""), ("daihyou", "架空次郎")]),
+            0.1,
+        );
+        assert_eq!(value(&d, "代表者"), "代表取締役　架空次郎");
+        // 読めない値引を「値引なし」にしない
+        let d = draft(&deal(&[("discount_amount", "1万")]), 0.1);
+        assert_eq!(value(&d, "総計（税込）"), "（空）");
+        assert!(d.warnings.iter().any(|w| w.contains("商品値引額")));
         // 売上額が無いときに 0 円の合計を出さない
         assert_eq!(
             value(&draft(&deal(&[("sales_amount", "")]), 0.1), "総計（税込）"),
