@@ -254,6 +254,8 @@ pub struct ContactScore {
     pub prior_contacts: u32,
     /// 寄せた先の枠 (`slot` / `industry` / `overall`)。枠をそのまま使ったときは空
     pub prior_basis: String,
+    /// 点の表を作った日 (JST。YYYY-MM-DD)
+    pub built_on: String,
 }
 
 /// 枠ごとの接触率の表
@@ -329,6 +331,7 @@ impl Table {
                 prior_dials: 0,
                 prior_contacts: 0,
                 prior_basis: String::new(),
+                built_on: String::new(),
             });
         }
         let by_slot = self
@@ -359,6 +362,7 @@ impl Table {
                 prior_dials: prior.dials,
                 prior_contacts: prior.contacts,
                 prior_basis: prior_basis.to_string(),
+                built_on: String::new(),
             });
         }
         let rate = (f64::from(cell.contacts) + w * prior.rate()) / (f64::from(cell.dials) + w);
@@ -370,6 +374,7 @@ impl Table {
             prior_dials: prior.dials,
             prior_contacts: prior.contacts,
             prior_basis: prior_basis.to_string(),
+            built_on: String::new(),
         })
     }
 }
@@ -1637,6 +1642,23 @@ pub fn until_off_hours(now: DateTime<Utc>) -> Duration {
     (target - now).to_std().unwrap_or(Duration::ZERO)
 }
 
+/// 前の起動の表を戻せたとき: 夜の空いた時間 (1:30〜6:00 JST) まで待つ。その間なら 0。
+/// 0:10〜1:30 と 7:00〜9:30 は、ほかの読み取りと重なるので使わない
+fn until_night(now: DateTime<Utc>) -> Duration {
+    let jst = (now + ChronoDuration::hours(9)).naive_utc();
+    let at = |h, m| chrono::NaiveTime::from_hms_opt(h, m, 0).expect("time");
+    let start = jst.date().and_time(at(1, 30));
+    if jst >= start && jst.time() < at(6, 0) {
+        return Duration::ZERO;
+    }
+    let next = if jst < start {
+        start
+    } else {
+        start + ChronoDuration::days(1)
+    };
+    (next - jst).to_std().unwrap_or(Duration::ZERO)
+}
+
 /// 次の作り直しの時刻 (JST の `hour` 時) までの時間
 pub fn until_next_rebuild(now: DateTime<Utc>, hour: u32) -> Duration {
     let jst = now + ChronoDuration::hours(9);
@@ -1676,16 +1698,23 @@ pub fn spawn_worker(state: Arc<AppState>) {
     );
     tokio::spawn(async move {
         // 前の起動で残した表があれば、読み直しを待たずに使う
-        if let Some(b) = load_table(&audit, &cfg, Utc::now()).await {
+        let saved = load_table(&audit, &cfg, Utc::now()).await;
+        let restored = saved.is_some();
+        if let Some(b) = saved {
             tracing::info!(built_at = %b.built_at, dials = b.kept.dials, "[call rank] 残した表を戻した");
             *store().built.lock().expect("call rank built") = Some(Arc::new(b));
         }
-        // 初回の 90 日分は、朝の業務時間 (8〜19 時 JST) には始めない
-        let wait = until_off_hours(Utc::now());
+        // 初回の 90 日分は、表を戻せていれば夜の空いた時間まで、無ければ業務時間 (8〜19 時 JST) の後まで待つ
+        let wait = if restored {
+            until_night(Utc::now())
+        } else {
+            until_off_hours(Utc::now())
+        };
         if !wait.is_zero() {
             tracing::info!(
                 secs = wait.as_secs(),
-                "[call rank] 初回の読み込みは 19 時を過ぎてから始める"
+                restored,
+                "[call rank] 初回の読み込みは空いた時間まで待つ"
             );
             tokio::time::sleep(wait).await;
         }
@@ -1765,6 +1794,7 @@ pub async fn rank_items(
     }
     let deals = store().deals.lock().expect("call rank deals");
     let slot = Slot::of(now.timestamp_millis(), cfg.slot_hours);
+    let built_on = jst_date(built.built_at).to_string();
     let mut keyed: Vec<(Option<ContactScore>, usize, CallQueueItem)> = items
         .drain(..)
         .enumerate()
@@ -1775,7 +1805,13 @@ pub async fn rank_items(
                 .ok()
                 .and_then(|d| deals.get(&d))
                 .and_then(|info| info.industry.clone());
-            let score = built.table.score(industry.as_deref(), slot, cfg);
+            let score = built
+                .table
+                .score(industry.as_deref(), slot, cfg)
+                .map(|s| ContactScore {
+                    built_on: built_on.clone(),
+                    ..s
+                });
             item.contact_score = score.clone();
             (score, i, item)
         })
@@ -2326,6 +2362,17 @@ mod tests {
             .unwrap()
             .and_utc();
         assert_eq!(until_off_hours(jst7), Duration::ZERO, "7 時");
+    }
+
+    #[test]
+    fn 表を戻せたときの読み直しは_夜の空いた時間まで待つ() {
+        let wait = |h, m| until_night(DateTime::from_timestamp_millis(jst(5, h, m)).unwrap());
+        let mins = |m: u64| Duration::from_secs(m * 60);
+        assert_eq!(wait(0, 10), mins(80));
+        assert_eq!(wait(1, 30), Duration::ZERO);
+        assert_eq!(wait(5, 59), Duration::ZERO);
+        assert_eq!(wait(7, 0), mins(18 * 60 + 30));
+        assert_eq!(wait(19, 5), mins(6 * 60 + 25));
     }
 
     #[test]
