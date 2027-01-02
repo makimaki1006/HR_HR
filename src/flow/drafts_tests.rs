@@ -1376,6 +1376,12 @@ async fn 担当でない人には担当だけの下書きと根拠を外し_押�
         assert_eq!(d["viewer_can_settle"], who == ADMIN);
         assert_eq!(d["groups"][0]["drafts"].as_array().unwrap().len(), 3);
         assert_eq!(d["groups"][0]["hidden_drafts"], 0);
+        // お客様の発言は、取引の担当 (TESTER2) と管理者だけ。「やること」の担当でも、取引の担当でなければ出ない
+        let sees = who != TESTER;
+        let memo = &d["groups"][0]["drafts"][0];
+        assert_eq!(memo["sources"].as_array().unwrap().len(), 2 + sees as usize);
+        assert_eq!(memo["hidden_sources"], !sees as u32);
+        assert_eq!(d.to_string().contains("架空の発言"), sees, "{who}");
     }
     let b = e.login(BYSTANDER).await;
     let d = e.draft(&b, false).await;
@@ -1387,8 +1393,17 @@ async fn 担当でない人には担当だけの下書きと根拠を外し_押�
         (&g["drafts"][0]["id"], &g["hidden_drafts"]),
         (&json!("memo"), &json!(2))
     );
-    assert_eq!(g["drafts"][0]["hidden_sources"], 1);
+    assert_eq!(g["drafts"][0]["hidden_sources"], 2);
     assert_eq!(g["drafts"][0]["sources"].as_array().unwrap().len(), 1);
+    assert!(!d.to_string().contains("架空の発言") && !d.to_string().contains("deal_owner_only"));
+    // 取引の担当が替わったら、前の担当にはすぐ出さない (覚えている下書きのままでも)
+    e.flow.set_deal_owner_for_test(KEY, OTHER);
+    for who in [TESTER, TESTER2, ADMIN] {
+        let c = e.login(who).await;
+        let v = e.draft(&c, false).await;
+        assert_eq!(v.to_string().contains("架空の発言"), who == ADMIN, "{who}");
+    }
+    e.flow.set_deal_owner_for_test(KEY, TESTER2);
     assert!(!d.to_string().contains("customer@example.com"), "{d}");
     // 見えている下書きも押せず、ファイルも担当だけ
     let (s, r) = e.act(&b, "memo", &d["built_at"]).await;

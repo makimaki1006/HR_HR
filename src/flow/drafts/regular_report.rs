@@ -136,6 +136,7 @@ impl Drafter for RegularReport {
                     at: None,
                     // 議事・取引名を含むので、担当と管理者だけ
                     audience: FlowAudience::Owner,
+                    deal_owner_only: false,
                 },
                 FlowDraftSource {
                     label: "案件（HubSpot の取引）".into(),
@@ -144,6 +145,7 @@ impl Drafter for RegularReport {
                     at: None,
                     // 議事・取引名を含むので、担当と管理者だけ
                     audience: FlowAudience::Owner,
+                    deal_owner_only: false,
                 },
             ];
             if let Some(minutes) = &minutes {
@@ -154,6 +156,7 @@ impl Drafter for RegularReport {
                     at: Some(minutes.date.to_string()),
                     // 議事・取引名を含むので、担当と管理者だけ
                     audience: FlowAudience::Owner,
+                    deal_owner_only: false,
                 });
             }
 

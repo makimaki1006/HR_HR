@@ -239,7 +239,8 @@ async fn get_draft(
         .drafts
         .get(&state, &task, q.fresh.as_deref() == Some("1"))
         .await;
-    ok(access::view(body, owner, &v))
+    let deal_owner = access::is_deal_owner(&ctx.flow, &task, &v);
+    ok(access::view(body, owner, deal_owner, &v))
 }
 
 fn draft_changed() -> Response {

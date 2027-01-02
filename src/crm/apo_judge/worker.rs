@@ -1372,13 +1372,15 @@ mod tests {
         let s = run(&hs, &FakeZoom::ok(), vec![Ok(good_json())], &c, &mut cycle).await;
         assert_eq!(s.written, 1);
         assert!(hs.written.lock().unwrap().is_empty());
-        // 控えには、発言の引用と AI の理由の文を入れない (条件の名前と電話の日時だけ)
+        // 控えには、根拠の発言を別に持つ。根拠の文とログの形には発言を出さず、AI の理由の文は持たない
         let t = &cycle.trials[0];
         assert_eq!(
             t.met,
             ["budget", "timing", "decision_maker", "vacancy_reason"]
         );
         assert!(t.call_ms.is_some());
+        let said: Vec<&str> = t.said().into_iter().map(|(_, q)| q).collect();
+        assert_eq!(said, ["月30万円", "来月から", "社長です", "退職"]);
         let all = format!("{t:?}{}", t.basis().unwrap());
         for words in ["月30万円", "来月から", "社長です", "退職", "具体的"] {
             assert!(!all.contains(words), "{words}: {all}");
