@@ -321,12 +321,15 @@ async fn 断られたサイトと間隔の長いサイトは読み進めない()
 // HubSpot の中の番号と、対象の会社
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 struct Hs {
     deals: Vec<Value>,
     companies: Vec<Value>,
     contacts: Vec<Value>,
     /// (元の種類, 先の種類, 元の ID, 先の ID)
     links: Vec<(&'static str, &'static str, &'static str, &'static str)>,
+    /// 関連を返さない取引 (読めなかった)
+    broken: Vec<&'static str>,
     searches: Mutex<Vec<Value>>,
 }
 
@@ -376,7 +379,8 @@ async fn client(hs: Arc<Hs>) -> HubSpotClient {
             json!({ "from": { "id": id }, "to": to })
         };
         let ids = b["inputs"].as_array().unwrap();
-        Json(json!({ "results": ids.iter().map(|i| of(&i["id"])).collect::<Vec<_>>() }))
+        let ok = |i: &&Value| to != "contacts" || !s.broken.iter().any(|b| i["id"] == *b);
+        Json(json!({ "results": ids.iter().filter(ok).map(|i| of(&i["id"])).collect::<Vec<_>>() }))
     };
     let read = move |Path(object): Path<String>, Json(b): Json<Value>| async move {
         let all = match object.as_str() {
@@ -490,16 +494,20 @@ async fn hubspotの中の番号を先に出し_無い会社だけサイトを待
             ("companies", "contacts", "13", "31"),
             ("companies", "contacts", "13", "32"),
         ],
-        searches: Mutex::default(),
+        ..Default::default()
     });
     let c = client(hs.clone()).await;
     let mut deals = deals_without_phone(&c, 0).await.unwrap();
     assert_eq!(deals[0].id, "92", "新しい順");
     deals.retain(|d| d.id.len() == 1);
-    let (list, stopped) = targets(&c, &deals, &["jobs.example.com".into()])
+    let Targets {
+        list,
+        stopped,
+        unchecked,
+    } = targets(&c, &deals, &["jobs.example.com".into()])
         .await
         .unwrap();
-    assert_eq!(stopped, 1);
+    assert_eq!((stopped, unchecked), (1, 0));
     // 番号のある会社 (戊) と、架電禁止の取引だけの会社 (己) は入らない
     let ids: Vec<&str> = list.iter().map(|t| t.company_id.as_str()).collect();
     assert_eq!(ids, ["14", "13", "12", "11"]);
@@ -649,6 +657,54 @@ async fn サイトは1社ずつ読み_読めない所は見つからないにす
 }
 
 /// 同じ番号の取引が多すぎるときは、その番号だけを外し、ほかの番号は今までどおり確かめる
+/// 担当者は架電一覧と同じ見方。読み切れなかった会社は対象に残さず、数にする
+#[tokio::test]
+async fn 担当者に番号がある取引は対象から外し_読めなければ数だけ出す() {
+    let deal = |id: &str| rec(id, json!({ "dealname": format!("取引{id}") }));
+    let company = |id: &str| rec(id, json!({ "name": format!("架空{id}") }));
+    let hs = Arc::new(Hs {
+        deals: (1..=9).map(|i| deal(&i.to_string())).collect(),
+        companies: (11..=18).map(|i| company(&i.to_string())).collect(),
+        contacts: vec![
+            rec("31", json!({ "phone": "03-0000-0001" })),
+            rec(
+                "32",
+                json!({ "phone": " ", "mobilephone": "090-0000-0001" }),
+            ),
+            rec("33", json!({ "lastname": "架空" })),
+        ],
+        links: vec![
+            ("deals", "companies", "1", "11"),
+            ("deals", "companies", "2", "12"),
+            ("deals", "companies", "3", "13"),
+            ("deals", "companies", "4", "14"),
+            ("deals", "companies", "5", "15"),
+            ("deals", "companies", "6", "16"),
+            // 同じ会社に、読めない取引と、番号が無いと分かった取引がある
+            ("deals", "companies", "7", "17"),
+            ("deals", "companies", "8", "17"),
+            // 同じ会社の片方の取引にだけ、番号のある担当者が付いている
+            ("deals", "companies", "9", "13"),
+            ("deals", "contacts", "1", "31"),
+            ("deals", "contacts", "2", "32"),
+            // 架電一覧が使うのは最初の人だけ
+            ("deals", "contacts", "3", "33"),
+            ("deals", "contacts", "3", "31"),
+            ("deals", "contacts", "9", "31"),
+            // 担当者の記録が返らない
+            ("deals", "contacts", "5", "99"),
+        ],
+        broken: vec!["6", "7"],
+        ..Default::default()
+    });
+    let c = client(hs).await;
+    let deals = deals_without_phone(&c, 0).await.unwrap();
+    let got = targets(&c, &deals, &[]).await.unwrap();
+    let ids: Vec<&str> = got.list.iter().map(|t| t.deal_id.as_str()).collect();
+    assert_eq!(ids, ["8", "4", "3"]);
+    assert_eq!(got.unchecked, 2, "会社 15 と 16");
+}
+
 #[tokio::test]
 async fn 取引が多すぎる番号だけを確かめきれないとして外す() {
     let mut deals = vec![rec(
@@ -661,7 +717,7 @@ async fn 取引が多すぎる番号だけを確かめきれないとして外�
         companies: vec![],
         contacts: vec![],
         links: vec![],
-        searches: Mutex::default(),
+        ..Default::default()
     });
     let c = client(hs.clone()).await;
     let list: Vec<PhoneCandidate> = (1..4)

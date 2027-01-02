@@ -1767,6 +1767,78 @@ async fn load_related(
     }
 }
 
+/// 担当者の番号 (電話 → 携帯) と、その出どころ
+fn contact_phone(c: &HubSpotRecord) -> Option<(&'static str, String)> {
+    (nz(c, "phone").map(|v| ("contact", v))).or_else(|| nz(c, "mobilephone").map(|v| ("mobile", v)))
+}
+
+/// 取引ごとに、架電一覧が使う担当者 (主 → なければ最初) に番号があるか。
+/// 読み切れなかった取引は入れない (「番号が無い」と取り違えないため)。100 件ずつまとめて読む
+pub(crate) async fn deals_with_contact_phone(
+    client: &HubSpotClient,
+    deal_ids: &[String],
+) -> HashMap<String, bool> {
+    let mut out = HashMap::new();
+    for ids in deal_ids.chunks(100) {
+        match contact_phone_of(client, ids).await {
+            Ok(m) => out.extend(m),
+            Err(e) => tracing::warn!(
+                error_kind = e.error_kind(),
+                deals = ids.len(),
+                "contact phones: unread"
+            ),
+        }
+    }
+    out
+}
+
+async fn contact_phone_of(
+    client: &HubSpotClient,
+    deal_ids: &[String],
+) -> Result<HashMap<String, bool>, HubSpotError> {
+    let refs = client
+        .batch_associations("deals", "contacts", deal_ids)
+        .await?;
+    let main = |id: &String| refs.get(id).and_then(|r| pick(r, &["主"]));
+    // 担当者が返らなかった取引は、付いていないのか読めなかったのかを確かめる
+    let rest: Vec<String> = (deal_ids.iter())
+        .filter(|id| main(id).is_none())
+        .cloned()
+        .collect();
+    let none = if rest.is_empty() {
+        HashMap::new()
+    } else {
+        client
+            .batch_association_id_pages("deals", "contacts", &rest)
+            .await?
+    };
+    let mut ids: Vec<String> = (deal_ids.iter())
+        .filter_map(main)
+        .map(|r| r.id.clone())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    let contacts: HashMap<String, bool> = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        (client.batch_read("contacts", &ids, CONTACT_PROPS).await?)
+            .into_iter()
+            .map(|c| (c.id.clone(), contact_phone(&c).is_some()))
+            .collect()
+    };
+    Ok(deal_ids
+        .iter()
+        .filter_map(|id| {
+            let has = match main(id) {
+                Some(r) => *contacts.get(&r.id)?,
+                None if none.get(id)?.ids.is_empty() => false,
+                None => return None,
+            };
+            Some((id.clone(), has))
+        })
+        .collect())
+}
+
 /// 1 Deal 分の行を作る。電話番号がどこにも無く、かつ関連を読めていたなら `None` (外す)。
 fn build_item_for_scope(
     deal: &HubSpotRecord,
@@ -1790,15 +1862,13 @@ fn build_item_for_scope(
         .unwrap_or(&[]);
     let company_rec = pick(company_refs, &["主", "Primary"]).and_then(|r| rel.companies.get(&r.id));
 
-    let candidates = [
-        ("deal", nz(deal, "bpo_29")),
-        ("contact", contact_rec.and_then(|c| nz(c, "phone"))),
-        ("mobile", contact_rec.and_then(|c| nz(c, "mobilephone"))),
-        ("company", company_rec.and_then(|c| nz(c, "phone"))),
-    ];
-    let found = candidates
-        .into_iter()
-        .find_map(|(src, v)| v.map(|v| (src, v)));
+    let found = (nz(deal, "bpo_29").map(|v| ("deal", v)))
+        .or_else(|| contact_rec.and_then(contact_phone))
+        .or_else(|| {
+            company_rec
+                .and_then(|c| nz(c, "phone"))
+                .map(|v| ("company", v))
+        });
     if !keep_no_phone && found.is_none() && rel.contacts_known && rel.companies_known {
         *no_phone += 1;
         return None;
