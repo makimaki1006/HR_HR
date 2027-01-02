@@ -55,6 +55,7 @@ pub mod sample;
 
 // 2-2 BPO のアポを FS に渡す
 pub mod apo_handover;
+pub mod apo_quality;
 
 // 2-3 前日の確認
 mod invite_mail;
@@ -67,6 +68,7 @@ pub mod bpo_outcome;
 pub mod meeting_followup;
 
 // 2-6 申込書の準備
+mod order_form;
 pub mod order_prep;
 
 // 2-7 引き継ぎ
@@ -123,6 +125,7 @@ pub mod accounting_file;
 // 4-4 請求書・入金・未入金
 pub mod billing;
 pub mod payments;
+pub mod payments_csv;
 
 // 5-2 架電の順
 
@@ -163,6 +166,7 @@ static ALL: &[&dyn Drafter] = &[
     &sample::DRAFTER,
     // 2-2 BPO のアポを FS に渡す
     &apo_handover::DRAFTER,
+    &apo_quality::DRAFTER,
     // 2-3 前日の確認
     &premeeting::DRAFTER,
     // 2-4 BPO の取引の実施・未実施
@@ -763,9 +767,38 @@ pub struct FlowSettleRequest {
     pub result: String,
 }
 
+/// `POST /api/flow/tasks/{key}/draft/ai` の中身。開いた 1 人分の AI のまとめを頼む
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct FlowAiRequest {
+    pub draft_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowAiState {
+    /// 止めている・鍵や材料が無い
+    Off,
+    /// 作っている (少し待って聞き直す)
+    Making,
+    Ready,
+    Failed,
+}
+
+/// 1 人分の AI のまとめ
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FlowAiNote {
+    pub state: FlowAiState,
+    /// 添える文 (読み違いの断り・出せない理由)
+    pub text: String,
+    pub lines: Vec<String>,
+}
+
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     FlowDraftResponse::export_all(cfg).expect("FlowDraftResponse");
     FlowActRequest::export_all(cfg).expect("FlowActRequest");
     FlowSettleRequest::export_all(cfg).expect("FlowSettleRequest");
+    FlowAiRequest::export_all(cfg).expect("FlowAiRequest");
+    FlowAiNote::export_all(cfg).expect("FlowAiNote");
     super::actions::FlowActResponse::export_all(cfg).expect("FlowActResponse");
 }

@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use ts_rs::TS;
 
 use super::detect::FlowRecord;
+use super::order::form_record::FlowOrderFormValues;
 use crate::audit::AuditDb;
 use crate::crm::talk_review::store::blocking;
 use crate::db::turso_http::{ToSqlTurso, TursoDb};
@@ -27,6 +28,8 @@ pub const ORDER_SENT: &str = "order_sent";
 
 /// 申込書が返った日 (取引に 1 つ、`YYYY-MM-DD`、今日まで)。CloudSign を読めなくても J13 を出す日の元 (D184、[`super::hand`])
 pub const ORDER_RETURNED: &str = "order_returned";
+/// 人が画面で選んだ申込書の PDF から読み、確かめた値 (取引に 1 つ、[`FlowOrderFormValues`] の JSON)。PDF は残さない
+pub const ORDER_FORM: &str = "order_form";
 /// 入金の印 (計上の取引に 1 つ、[`PAID`] か [`NOT_PAID`]。D185)。入れるのは経理 (J16d の担当) と管理者
 pub const PAYMENT_CHECK: &str = "payment_check";
 /// 入金を確かめた
@@ -164,6 +167,13 @@ const KINDS: &[RecordKind] = &[
         renews: Some(Renews::AtClose),
         check: |s| is_date(s) && s <= today().as_str(),
         message: "返った日は今日までの日付（YYYY-MM-DD）で入れてください",
+    },
+    RecordKind {
+        kind: ORDER_FORM,
+        per_listing: false,
+        renews: Some(Renews::AtClose),
+        check: |s| FlowOrderFormValues::parse(s).is_some(),
+        message: "申込書の値の形が正しくありません（文字は 100 字まで、月数は 120 まで、明細は 5 行まで、終了日は開始日以降）",
     },
     RecordKind {
         kind: PAYMENT_CHECK,

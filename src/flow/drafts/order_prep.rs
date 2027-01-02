@@ -3,8 +3,8 @@
 //! A ヨミに入った取引 (J10) で、業務管理部が申込書を作る前に、取引の値の抜け・形の誤りを先に出す。
 //! 金額・契約開始日・契約期間は **取引の値** を使う。商談メモの「提案内容」に違う数字・日付が
 //! 書かれていれば両方を warnings に並べる (どちらが正しいかは決めない)。
-//! 申込書そのものは作らない・送らない (GAS と人のまま)。ここに出すのはチェックリストと、
-//! 申込書セルフチェックの画面への入口 (URL は設定)、申込書に添えて送る文 (表示とコピーだけ) だけ。
+//! 申込書そのものは作らない・送らない (GAS と人のまま)。ここに出すのはチェックリストと、申込書に入る値の案
+//! (`order_form.rs`)、申込書セルフチェックの画面への入口 (URL は設定)、申込書に添えて送る文 (表示とコピーだけ) だけ。
 //!
 //! **AI は呼ばない**。メモの中の文は材料として読むだけ。
 
@@ -158,7 +158,8 @@ impl Drafter for OrderPrep {
             }
             let read_on = ctx.now.date_naive();
             let hs = ctx.hubspot()?;
-            let deal = hs.get_object("deals", &task.object_id, &DEAL_PROPS).await?;
+            let props = [&DEAL_PROPS[..], &super::order_form::PROPS[..]].concat();
+            let deal = hs.get_object("deals", &task.object_id, &props).await?;
             let url = safe_url(&task.hubspot_url);
 
             let mut warnings = Vec::new();
@@ -512,6 +513,10 @@ impl Drafter for OrderPrep {
                 &text(&MAIL_SUBJECT),
                 &text(&MAIL_BODY),
             );
+            let form = super::order_form::draft(
+                &deal,
+                crate::flow::order::settings::first_check(ctx).tax_rate,
+            );
             Ok(vec![
                 FlowDraft {
                     id: "checklist".into(),
@@ -523,6 +528,7 @@ impl Drafter for OrderPrep {
                     warnings,
                     ..Default::default()
                 },
+                form,
                 mail,
             ])
         })
@@ -855,9 +861,10 @@ mod tests {
             )),
         ))
         .await;
-        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts.len(), 3);
+        assert_eq!(drafts[1].id, "form");
         // 申込書を送る文 (D226)。書き込みも送信も無い
-        let m = &drafts[1];
+        let m = &drafts[2];
         assert_eq!(m.kind, FlowDraftKind::Mail);
         assert!(m.switch.is_none() && m.would_write.is_empty() && m.would_send.is_empty());
         let body = m.body_text.as_deref().unwrap();

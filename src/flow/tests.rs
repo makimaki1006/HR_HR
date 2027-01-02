@@ -13,6 +13,7 @@ use super::rules::{
     DEFAULT_RULES_JSON, HOLDER,
 };
 use super::{AssigneeSource, FlowObjectType, FlowTask};
+use crate::crm::apo_judge::trial::{ApoTrial, Trials};
 
 const NOU: &str = "21596025";
 const BPO: &str = "753186575";
@@ -2031,8 +2032,15 @@ fn any_ofとowner_in_teamの形の検査() {
 #[test]
 fn ユニット長の決まりは確かめたユニットごとに1つ出る() {
     let mut run = Run::new();
-    // だれも確かめていなければ出さない
-    assert!(run.run("J05b", &[]).tasks.is_empty());
+    // だれも確かめていなければ、仮の 1 チームの 1 行だけ (ほかのユニット長の決まりは出さない)
+    let tasks = run.run("J05b", &[]).tasks;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        super::detect::unit_of_key("J05b", &tasks[0].key),
+        Some(super::rules::PROVISIONAL_UNIT)
+    );
+    assert_ne!(tasks[0].assignee_source, super::AssigneeSource::Confirmed);
+    assert!(run.run("J01c", &[]).tasks.is_empty());
     for (k, v) in [
         ("ユニット長:第1", "lead1@example.com"),
         ("ユニット長:第2", "lead2@example.com"),
@@ -4492,12 +4500,23 @@ fn j07d_同席の判断はユニット長ごとに1行で_後から入ったア�
         }
         r
     };
+    let took = "2026-12-10T01:00:00Z";
+    // 1 件目だけ、試しの判定が同席推奨
+    let trials = Trials::for_test(vec![ApoTrial {
+        deal_id: "1".into(),
+        entered_ms: parse_hubspot_time(took).unwrap().timestamp_millis(),
+        grade: "attend".into(),
+        met: ["budget", "timing", "decision_maker", "competing"]
+            .map(String::from)
+            .to_vec(),
+        call_ms: None,
+        judged_at: String::new(),
+    }]);
     let rows = |run: &Run, now: &str, recs: &[FlowRecord]| {
         run.with_ctx(now, |ctx| {
-            super::unit_rows::attend_rows(run.rule("J07d"), recs, ctx, &units)
+            super::unit_rows::attend_rows(run.rule("J07d"), recs, ctx, &units, &trials)
         })
     };
-    let took = "2026-12-10T01:00:00Z";
     let ranked = [
         ("jikan", "14:00"),
         ("talk_apo_rank", "A"),
@@ -4528,7 +4547,13 @@ fn j07d_同席の判断はユニット長ごとに1行で_後から入ったア�
     let list: Vec<&str> = out.lists[&t.key].iter().map(|m| m.title.as_str()).collect();
     assert!(list
         .iter()
-        .any(|x| x.contains("12/21 14:00・担当 担当fs1・ランク A")));
+        .any(|x| x.contains("12/21 14:00・担当 担当fs1・ランク A・試しの判定 同席推奨 4/5 点")));
+    assert!(
+        t.action
+            .ends_with("（試しの判定で同席推奨: 1 件・判定なし: 1 件）"),
+        "{}",
+        t.action
+    );
     assert!(list
         .iter()
         .any(|x| x.contains("時刻なし") && !x.contains("ランク")));

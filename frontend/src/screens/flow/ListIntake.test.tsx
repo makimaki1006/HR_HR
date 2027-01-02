@@ -283,6 +283,7 @@ describe("リストの受け取りと配る案の画面", () => {
       hubspot_source: "hubspot" as const,
       existing_count: 300000,
       csv: "会社名\nサンプル測量\n",
+      import_count: 1,
     };
     installCheck([
       NO_CHECK,

@@ -153,7 +153,7 @@ const PROPERTIES: &[(&str, &str)] = &[
          contract_expiration_date contract_type company_name contract_plan amount sales_amount contract_period \
          invoice_sending_method invoice_mail_address_1 postcode_invoice mailing_address kaiyaku bpo_3 bpo_4 bpo_23 \
          forbidden_destination_of_call mensetu syoudaku teian customer_sheet_url teiki_mtg_houkoku_data \
-         date_of_next_action name_of_person_in_charge website_url oubo \
+         date_of_next_action name_of_person_in_charge daihyou website_url oubo \
          billing_amount seikyuushobangou planned_deposit_date \
          nyuukin_1 nyuukin_2 nyuukin_3 nyuukin_4 nyuukin_5 nyuukin_6 \
          nyuukin_7 nyuukin_8 nyuukin_9 nyuukin_10 nyuukin_11 nyuukin_12 \
@@ -194,7 +194,10 @@ const REQUIRED_STAGES: &[&str] = &[
 
 /// 話の中で一度も中身のある下書きにならない部品 (「作っていません」の理由だけ) と、その訳。
 /// 中身が出るようになったら、ここから消さないと落ちる
-const REASON_ONLY: &[(&str, &str)] = &[];
+const REASON_ONLY: &[(&str, &str)] = &[(
+    "apo_quality",
+    "試しの判定は環境変数が入っているときだけ出す。中身は部品の試験で見る",
+)];
 
 /// その種類に、その項目があるか
 fn exists(kind: &str, name: &str) -> bool {

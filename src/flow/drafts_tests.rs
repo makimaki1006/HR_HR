@@ -213,14 +213,26 @@ async fn env() -> Env {
     env_on(audit, conn, Arc::default(), true).await
 }
 
-/// 同じ監査 DB・同じ HubSpot で作れば「再起動の後」になる
+/// 同じ監査 DB・同じ HubSpot で作れば「再起動の後」になる。押せる人の一覧には全員を入れておく
 async fn env_on(audit: AuditDb, conn: SharedConn, hs: Arc<Mutex<Hs>>, with_audit: bool) -> Env {
+    let all = format!("{TESTER},{TESTER2},{BYSTANDER},{ADMIN},{OTHER}");
+    env_for(audit, conn, hs, with_audit, &all).await
+}
+
+async fn env_for(
+    audit: AuditDb,
+    conn: SharedConn,
+    hs: Arc<Mutex<Hs>>,
+    with_audit: bool,
+    writers: &str,
+) -> Env {
     let mut state =
         crate::handlers::admin::contract_tests::test_state(with_audit.then(|| audit.clone()));
     let st = Arc::get_mut(&mut state).unwrap();
     st.config.consulting_testers = crate::auth::consulting_testers::ConsultingTesters::from_list(
         &format!("{TESTER},{TESTER2},{BYSTANDER}"),
     );
+    st.config.flow_writers = crate::auth::flow_writers::FlowWriters::from_list(writers);
     st.hubspot = Some(hubspot(hs.clone()).await);
     let access = CrmAccess::from_list("")
         .with_test_role(ADMIN, CrmRole::Admin)
@@ -439,6 +451,123 @@ async fn offと未知の値では書くはずのものだけ見せて何も書�
 // ---------------------------------------------------------------------------
 // 押す
 // ---------------------------------------------------------------------------
+
+/// 押せる人の一覧 (`FLOW_WRITE_ALLOWED_EMAILS`)。担当・管理者に加えて絞る
+#[tokio::test(flavor = "multi_thread")]
+async fn 一覧に無い人は管理者でもボタンが切に見え_直接呼んでも書かない() {
+    let _sw = Switches::set(Some("button")).await;
+    let env_with = |list: String| async move {
+        let (audit, conn) = start_sqlite_audit().await;
+        env_for(audit, conn, Arc::default(), true, &list).await
+    };
+    let modes = |d: &Value| -> Vec<Value> {
+        let drafts = d["groups"][0]["drafts"].as_array().unwrap();
+        (drafts.iter().filter(|x| !x["switch"].is_null()))
+            .map(|x| x["switch"]["mode"].clone())
+            .collect()
+    };
+
+    // 空・誤り・別の人だけの一覧では、担当も管理者も押せない
+    for list in [
+        String::new(),
+        format!("{TESTER},{ADMIN},oops"),
+        "someone@example.com".to_string(),
+    ] {
+        let e = env_with(list.clone()).await;
+        for who in [TESTER, TESTER2, ADMIN] {
+            let c = e.login(who).await;
+            let d = e.draft(&c, false).await;
+            assert_eq!(d["viewer_is_owner"], true);
+            assert_eq!(modes(&d), [json!("off"), json!("off")], "{list:?} {who}");
+            assert_eq!(
+                d["groups"][0]["drafts"][0]["would_write"][0]["to"], "新しいメモ",
+                "中身は今までどおり見せる"
+            );
+            let reads = e.hs.lock().unwrap().reads;
+            for id in ["memo", ZOOM] {
+                let (s, r) = e.act(&c, id, &d["built_at"]).await;
+                assert_eq!(
+                    (s, &r["code"]),
+                    (StatusCode::FORBIDDEN, &json!("switch_off")),
+                    "{list:?} {who} {id}"
+                );
+            }
+            assert_eq!(e.hs.lock().unwrap().reads, reads, "HubSpot も触らない");
+        }
+        assert_eq!(e.write_count(), 0);
+        assert!(actions::load(&e.audit, KEY, chrono::Utc::now())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    // 一覧にいるのは管理者だけ。下書きは人をまたいで覚えるので、どの順に開いても混ざらない
+    let e = env_with(ADMIN.to_uppercase()).await;
+    let (admin, tester) = (e.login(ADMIN).await, e.login(TESTER).await);
+    let first = e.draft(&tester, false).await;
+    let second = e.draft(&admin, false).await;
+    let third = e.draft(&tester, false).await;
+    assert_eq!(
+        first["built_at"], second["built_at"],
+        "同じ下書きを共有する"
+    );
+    assert_eq!(third["built_at"], second["built_at"]);
+    assert_eq!(modes(&first), [json!("off"), json!("off")]);
+    assert_eq!(modes(&second), [json!("button"), json!("button")]);
+    assert_eq!(modes(&third), [json!("off"), json!("off")]);
+    let (s, _) = e.act(&tester, "memo", &third["built_at"]).await;
+    assert_eq!((s, e.write_count()), (StatusCode::FORBIDDEN, 0));
+    let (s, r) = e.act(&admin, "memo", &third["built_at"]).await;
+    assert_eq!((s, e.write_count()), (StatusCode::OK, 1), "{r}");
+
+    // 一覧にいても、担当でない人・テスターでない人は今までどおり押せない
+    let e = env_with(format!("{BYSTANDER},{OTHER}")).await;
+    let bystander = e.login(BYSTANDER).await;
+    let d = e.draft(&bystander, false).await;
+    let (s, r) = e.act(&bystander, "memo", &d["built_at"]).await;
+    assert_eq!(
+        (s, &r["code"]),
+        (StatusCode::FORBIDDEN, &json!("owner_only"))
+    );
+    let other = e.login(OTHER).await;
+    let (s, _) = e.act(&other, "memo", &d["built_at"]).await;
+    assert_eq!((s, e.write_count()), (StatusCode::FORBIDDEN, 0));
+}
+
+/// 絞るのは HubSpot への書き込みと会議だけ。社内の Slack への投稿は今までどおり
+#[test]
+fn 一覧で絞るボタンは決まったものだけ() {
+    use super::drafts::access::writers_only;
+    use super::drafts::switch::FlowSwitch;
+    use super::drafts::{FlowChannel, FlowDraft, WouldSend};
+    let d = |name: &str, channel: Option<FlowChannel>| FlowDraft {
+        switch: Some(FlowSwitch {
+            name: name.into(),
+            mode: FlowSwitchMode::Button,
+        }),
+        would_send: (channel.into_iter())
+            .map(|channel| WouldSend {
+                channel,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    for name in [
+        "FLOW_WRITE_REPORT_DRAFT",
+        "FLOW_WRITE_YOMI",
+        "FLOW_WRITE_STAGES",
+        "FLOW_ZOOM_CREATE",
+        "FLOW_ZOOM_CREATE_FIRST_MTG",
+    ] {
+        assert!(writers_only(&d(name, None)), "{name}");
+    }
+    assert!(writers_only(&d("NEW", Some(FlowChannel::Zoom))));
+    assert!(!writers_only(&d(
+        "FLOW_MAEKAKU_SLACK",
+        Some(FlowChannel::Slack)
+    )));
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn 押した人の名前で1回だけ書き_2回目は前の結果を返す() {
@@ -1400,6 +1529,27 @@ async fn ユニットごとの下書きは今のユニット長だけが見ら�
     assert_eq!(d["viewer_is_owner"], true, "{d}");
     // 一覧の担当でも、今の対応で確かめていないユニットは見られない
     assert_eq!(open(two.clone(), "第2").await["viewer_is_owner"], false);
+    // AI のまとめの口も同じ範囲
+    let ai = |who: String| {
+        let uri = format!(
+            "/api/flow/tasks/{}/draft/ai",
+            urlencoding::encode("J05b:cal:第1:2026-12-18")
+        );
+        let e = &e;
+        async move {
+            e.send(
+                "POST",
+                &uri,
+                Some(&who),
+                true,
+                json!({"draft_id": "person_1"}),
+            )
+            .await
+            .0
+        }
+    };
+    assert_eq!(ai(one.clone()).await, StatusCode::OK);
+    assert_eq!(ai(two.clone()).await, StatusCode::FORBIDDEN);
     // 第1 のユニット長を替えた (一覧はまだ前の人のまま)
     lead("第1", TESTER2);
     let d = open(one.clone(), "第1").await;
@@ -2268,4 +2418,64 @@ async fn 閉じないは入れた本人が取り消せ_番号の入れ間違い�
     assert_eq!(s, StatusCode::FORBIDDEN);
     let (s, r) = put(boss, "cancel_kept", String::new(), "契約し直した").await;
     assert_eq!(s, StatusCode::OK, "{r}");
+}
+
+/// 申込書の PDF と口座の CSV を読む口。担当と管理者だけが使え、形の違うものは断り、どこにも残さない
+#[tokio::test(flavor = "multi_thread")]
+async fn 選んだファイルを読む口は担当だけが使え_形の違うものは断る() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    let mut j13 = task(DEAL);
+    j13.junction = "J13".into();
+    let mut acct = task("");
+    acct.junction = "J16d".into();
+    acct.key = "J16d:cal:2026-12-14".into();
+    acct.assignee_email = Some(TESTER2.into());
+    e.flow.set_tasks_for_test(vec![j13, acct]);
+    let (me, acct) = (e.login(TESTER).await, e.login(TESTER2).await);
+    let pdf = format!("/api/flow/order-form/{DEAL}/read");
+    let csv = "/api/flow/payments/check";
+    let body = || json!("not a pdf");
+    let (s, v) = e.send("POST", &pdf, Some(&me), true, body()).await;
+    assert_eq!(
+        (s, &v["message"]),
+        (
+            StatusCode::BAD_REQUEST,
+            &json!("PDF のファイルを選んでください")
+        )
+    );
+    let (s, _) = e.send("POST", &pdf, Some(&me), false, body()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, v) = e.send("POST", csv, Some(&me), true, body()).await;
+    assert_eq!(
+        (s, &v["code"]),
+        (StatusCode::FORBIDDEN, &json!("owner_only"))
+    );
+    let (s, v) = e.send("POST", csv, Some(&acct), true, body()).await;
+    assert_eq!(
+        (s, &v["code"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid"))
+    );
+    // 確かめた値だけを記録に残す。形の違う値は残さない
+    let uri = format!("/api/flow/records/{DEAL}/order_form");
+    let values = crate::flow::order::form_record::FlowOrderFormValues {
+        company: Some("株式会社架空".into()),
+        subtotal: Some(450_000),
+        ..Default::default()
+    };
+    let put = |v: String| {
+        let (e, uri, me) = (&e, &uri, me.clone());
+        async move {
+            let b = json!({"value": v, "base": ""});
+            e.send("PUT", uri, Some(&me), true, b).await.0
+        }
+    };
+    assert_eq!(put("{}".into()).await, StatusCode::BAD_REQUEST);
+    let empty =
+        serde_json::to_string(&crate::flow::order::form_record::FlowOrderFormValues::default());
+    assert_eq!(put(empty.unwrap()).await, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        put(serde_json::to_string(&values).unwrap()).await,
+        StatusCode::OK
+    );
 }

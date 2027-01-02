@@ -42,9 +42,9 @@ const DEADLINE: Duration = Duration::from_secs(60 * 60);
 /// 結果を持つ時間
 const KEEP: Duration = Duration::from_secs(2 * 60 * 60);
 
-const COMPANY_PROPS: &[&str] = &["name", "phone"];
-/// 取引の電話番号は「担当者接続電話番号」。代表番号は会社の側にある
-const DEAL_PROPS: &[&str] = &["dealname", "company_name", "bpo_29", "houjin"];
+const COMPANY_PROPS: &[&str] = &["name", "phone", "houjinnbanngou"];
+/// 取引の電話番号は「電話」(リストの取り込みで入る番号) と「担当者接続電話番号」の 2 つ
+const DEAL_PROPS: &[&str] = &["dealname", "company_name", "dennwa", "bpo_29", "houjin"];
 
 // ---------------------------------------------------------------------------
 // 当たりうる記録だけを残す
@@ -130,7 +130,7 @@ impl ReadError {
     }
 }
 
-/// 1 件の記録を、比べる形にする。取引は、取引名と「会社名」の項目が違えば 2 つにする
+/// 1 件の記録を、比べる形にする。取引は、取引名と「会社名」の項目、2 つの電話番号が違えば、その組だけ作る
 fn entries_of(kind: ExistingKind, record: &Value) -> Vec<ExistingEntry> {
     let prop = |k: &str| {
         record
@@ -142,27 +142,43 @@ fn entries_of(kind: ExistingKind, record: &Value) -> Vec<ExistingEntry> {
     let Some(id) = record.get("id").and_then(Value::as_str) else {
         return Vec::new();
     };
-    let (names, phone, houjin) = match kind {
-        ExistingKind::Company => (vec![prop("name")], prop("phone"), ""),
+    let (names, phones, houjin) = match kind {
+        ExistingKind::Company => (
+            vec![prop("name")],
+            vec![prop("phone")],
+            prop("houjinnbanngou"),
+        ),
         ExistingKind::Deal => (
             vec![prop("dealname"), prop("company_name")],
-            prop("bpo_29"),
+            vec![prop("dennwa"), prop("bpo_29")],
             prop("houjin"),
         ),
     };
-    let mut out: Vec<ExistingEntry> = Vec::new();
-    for (i, name) in names.into_iter().enumerate() {
-        // 名前が空でも、番号だけは比べられるように 1 つ目は残す
-        if i > 0 && (name.is_empty() || out.iter().any(|e| e.name == name)) {
-            continue;
+    // 名前・番号が空でも、もう片方だけで比べられるように 1 つは残す
+    let distinct = |all: Vec<&str>| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for x in all {
+            if !x.is_empty() && !out.iter().any(|o| o == x) {
+                out.push(x.to_string());
+            }
         }
-        out.push(ExistingEntry {
-            kind,
-            id: id.to_string(),
-            name: name.to_string(),
-            phone: phone.to_string(),
-            houjin: houjin.to_string(),
-        });
+        if out.is_empty() {
+            out.push(String::new());
+        }
+        out
+    };
+    let phones = distinct(phones);
+    let mut out: Vec<ExistingEntry> = Vec::new();
+    for name in distinct(names) {
+        for phone in &phones {
+            out.push(ExistingEntry {
+                kind,
+                id: id.to_string(),
+                name: name.clone(),
+                phone: phone.clone(),
+                houjin: houjin.to_string(),
+            });
+        }
     }
     out
 }
@@ -517,6 +533,7 @@ mod tests {
                 has_job: None,
                 industry: String::new(),
                 employees: None,
+                decided_new: false,
             })
             .collect()
     }
@@ -700,11 +717,17 @@ mod tests {
             ("見本運輸", "03-0000-0004"),
             ("今の名前の会社", "03-0000-0005"),
             ("無い会社", "03-0000-0006"),
+            ("会社の側にだけ法人番号", "03-0000-0007"),
         ]);
+        rows[6].houjin = "9876543210987".into();
         rows[4].houjin = "1234567890123".into();
         let deal = |id: &str, name: &str, phone: &str, houjin: &str| json!({ "id": id, "properties": { "dealname": name, "bpo_29": phone, "houjin": houjin } });
         let fake = Fake {
-            companies: vec![company(1, "架空工業株式会社 大阪営業所", "06-0000-0009")],
+            companies: vec![
+                company(1, "架空工業株式会社 大阪営業所", "06-0000-0009"),
+                // 取引に法人番号が無くても、会社の法人番号で当たる
+                json!({ "id": "6", "properties": { "name": "前の名前", "houjinnbanngou": "9876543210987" } }),
+            ],
             deals: vec![
                 deal("2", "テスト商事株式会社＿本社", "", ""),
                 deal("3", "別の名前", "+810300000003", ""),
@@ -716,7 +739,7 @@ mod tests {
             ..Default::default()
         };
         let (kept, read) = check(fake, &rows).await.unwrap();
-        assert_eq!(read, 5);
+        assert_eq!(read, 6);
         let out = classify(&rows, Some(&kept), "1");
         let buckets: Vec<_> = out.iter().map(|r| r.bucket).collect();
         use OverlapBucket::{Existing, NeedsReview, New};
@@ -728,7 +751,8 @@ mod tests {
                 NeedsReview,
                 NeedsReview,
                 Existing,
-                New
+                New,
+                Existing
             ]
         );
     }

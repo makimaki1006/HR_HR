@@ -395,18 +395,36 @@ pub fn accounting_entries(deals: &[Booked]) -> (Vec<AccountingEntry>, Vec<String
     (entries, skipped)
 }
 
-/// 請求書の下書きの材料
-pub fn invoice_sources(deals: &[Booked]) -> (Vec<billing::InvoiceSource>, Vec<String>) {
-    let (entries, skipped) = accounting_entries(deals);
-    let sources = entries
-        .into_iter()
-        .map(|e| billing::InvoiceSource {
-            deal_id: e.deal_id,
-            company: e.company,
-            amount: e.amount,
-            billing_month: e.accounting_month,
-            item: Some(e.item).filter(|i| !i.is_empty()),
-            ..Default::default()
+/// 請求書の下書きの材料 (債権管理の 1 件 = 支払い 1 回分)。請求金額が読めないものは理由を返す
+pub(crate) fn invoice_sources(
+    list: &[crate::flow::receivables::Receivable],
+) -> (Vec<billing::InvoiceSource>, Vec<String>) {
+    let mut skipped = Vec::new();
+    let sources = (list.iter())
+        .filter_map(|r| {
+            let (Some(amount), Some(billed)) = (r.amount, r.billed_on) else {
+                skipped.push(format!(
+                    "{}: 請求金額を読めません。出しませんでした",
+                    r.company
+                ));
+                return None;
+            };
+            let times = match r.nth {
+                Some(n) if n > 1 => format!("（{n} 回目）"),
+                _ => String::new(),
+            };
+            Some(billing::InvoiceSource {
+                deal_id: r.id.clone(),
+                company: r.company.clone(),
+                amount,
+                tax_included: true,
+                billing_month: billed.format("%Y-%m").to_string(),
+                issue_on: Some(billed),
+                due_on: r.due_on,
+                invoice_no: r.invoice_no.clone(),
+                item: (!r.plan.is_empty()).then(|| format!("{}{times}", r.plan)),
+                ..Default::default()
+            })
         })
         .collect();
     (sources, skipped)

@@ -674,6 +674,8 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   const ownerChoices = useMemo<OwnerChoices>(() => ({ state: owners.state, meId: meOwnerId, reload: owners.reload }), [owners.state, owners.reload, meOwnerId]);
   const needsOwnerPick = state.phase === 'error' && state.errorKind === 'owner_not_resolved';
   const recallSummary = recallSummaryOf(state.partial);
+  /** つながりやすさの点を作った日 (点順で並べたときだけ) */
+  const scoredOn = state.items.find(i => i.contact_score)?.contact_score?.built_on ?? null;
   const notes = [...partialNotes(state.partial), ...winbackExcludedNotes(state.partial), ...recallNotes(recallSummary)];
   const total = state.total;
   // 一覧を下端近くまでスクロールしたら続きを自動で読む (読み込み中・失敗中・続きなしは読まない)
@@ -967,6 +969,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
                     <button type="button" onClick={clearAll}>条件をクリア</button></>
                     : (state.partial?.winback?.unread ?? 0) > 0 ? <><strong>{WINBACK_UNREAD_EMPTY}</strong> <button type="button" className="cq-btn" onClick={reload}>読み直す</button></>
                     : <><strong>{winback ? '再契約の先はありません' : recall ? RECALL_EMPTY : 'いま架電キューに出ている架電先はありません'}</strong></>}</div>}
+              {scoredOn && <p className="crm-muted" data-testid="queue-score-built">つながりやすさの点は {md(scoredOn)} に作ったものです</p>}
               {state.items.length > 0 && <ul className="cq-list" aria-label="架電キュー" ref={listRef} onKeyDown={onListKey}>
                 {state.items.map((item, i) => { const head = recall ? recallHeadAt(state.items, i, recallSummary?.daily_limit ?? null) : null; return <Fragment key={item.deal_id}>{head !== null
                   && <li className="cq-section-head" data-testid="recall-section">{RECALL_SECTION_LABELS[head]}</li>}<QueueRow item={item}

@@ -16,7 +16,10 @@ use super::rules::{ResolvedRule, CURRENT_STAGE_ENTERED, UNIT_LEAD};
 use super::units::Units;
 use super::worker::is_carried;
 use super::{AssigneeSource, FlowTask};
+use crate::crm::apo_judge::trial::{ApoTrial, Trials};
 
+/// アポ 1 件ずつの行。アポの質の試しの判定を添える
+pub(crate) const APO_ROWS: [&str; 4] = ["J06", "J06b", "J06c", "J07"];
 /// 名前を並べる数 (残りは人数か件数で書く)
 const NAMES: usize = 5;
 /// 商談の時刻 (`11:00` などの文字)・アポのランクと、ランクを決めたアポの時刻
@@ -53,6 +56,29 @@ fn rank_of(r: &FlowRecord) -> Option<&str> {
     (gap.num_seconds().abs() <= 1).then_some(rank)
 }
 
+/// 今のアポの試しの判定 (アポの質。HubSpot には書いていない)
+fn trial_of<'a>(r: &FlowRecord, trials: &'a Trials) -> Option<&'a ApoTrial> {
+    trials.of(
+        &r.id,
+        r.prop(CURRENT_STAGE_ENTERED).and_then(parse_hubspot_time)?,
+    )
+}
+
+/// アポの行に、試しの判定が同席推奨・警告だったことを添える (通常と、判定の無いものには何も書かない)
+pub(crate) fn note_trials(records: &[FlowRecord], trials: &Trials, tasks: &mut [FlowTask]) {
+    if trials.is_empty() {
+        return;
+    }
+    let by_id: HashMap<&str, &FlowRecord> = records.iter().map(|r| (r.id.as_str(), r)).collect();
+    for t in tasks.iter_mut() {
+        let trial = (by_id.get(t.object_id.as_str())).and_then(|r| trial_of(r, trials));
+        let Some(text) = trial.filter(|x| !x.normal()).and_then(ApoTrial::short) else {
+            continue;
+        };
+        t.action = format!("{}（{text}）", t.action);
+    }
+}
+
 /// 済みを覚えるための、商談 1 件の印 (番号と商談の月日。短くするため番号は 36 進)
 fn mark_of(t: &FlowTask) -> String {
     let mut n: u64 = t.object_id.parse().unwrap_or(0);
@@ -79,6 +105,7 @@ pub(crate) fn attend_rows(
     records: &[FlowRecord],
     ctx: &DetectCtx,
     units: &Units,
+    trials: &Trials,
 ) -> AttendRows {
     let mut out = AttendRows::default();
     let mut one = rule.clone();
@@ -162,6 +189,7 @@ pub(crate) fn attend_rows(
                         about.push(format!("担当 {}", r.owner.trim()));
                     }
                     about.extend(rank_of(r.record).map(|x| format!("ランク {x}")));
+                    about.extend(trial_of(r.record, trials).and_then(ApoTrial::short));
                     FlowMember {
                         id: r.task.object_id.clone(),
                         title: format!("{}（{}）", r.task.title, about.join("・")),
@@ -174,7 +202,19 @@ pub(crate) fn attend_rows(
         );
         let started = rows.iter().map(|r| r.task.started_at.clone()).min();
         let n = rows.len();
-        let first = rows.swap_remove(0).task;
+        let scored: Vec<&ApoTrial> = (rows.iter())
+            .filter_map(|r| trial_of(r.record, trials).filter(|t| t.scored()))
+            .collect();
+        let attend = scored.iter().filter(|t| t.attend()).count();
+        let unjudged = n - scored.len();
+        let mut first = rows.swap_remove(0).task;
+        // 判定が無い商談を「勧めない」と読ませないよう、件数を分けて書く
+        if !trials.is_empty() {
+            first.action = format!(
+                "{}（試しの判定で同席推奨: {attend} 件・判定なし: {unjudged} 件）",
+                first.action
+            );
+        }
         out.tasks.push(FlowTask {
             app_url: Some(super::links::row_url(&key)),
             key,

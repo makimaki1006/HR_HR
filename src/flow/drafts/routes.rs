@@ -7,6 +7,8 @@
 //! - `PUT /api/flow/records/{deal_id}/{kind}`: HR_HR 側の記録
 //! - `GET /api/flow/records/{deal_id}`: 案件の記録の全部と、直した跡・作った会議 (担当と管理者だけ。行が消えた後でも開ける)
 //! - `GET /api/flow/draft-settings`・`PUT /api/flow/draft-settings/{key}`: 部品の設定
+//! - `POST /api/flow/order-form/{deal_id}/read`: 人が選んだ申込書の PDF を読む ([`order_form_routes`])
+//! - `POST /api/flow/payments/check`: 人が選んだ口座の明細の CSV を照らす ([`payments_csv_routes`])
 //! - `/api/flow/indeed/{deal_id}`: 人が集めた Indeed の一覧を入れる・付ける ([`indeed_routes`])
 //!
 //! ## 押したときの順番
@@ -50,6 +52,10 @@ pub(crate) type DealWriter = Arc<
 
 #[path = "routes_indeed.rs"]
 mod indeed_routes;
+#[path = "routes_order_form.rs"]
+mod order_form_routes;
+#[path = "routes_payments_csv.rs"]
+mod payments_csv_routes;
 
 struct Ctx {
     access: CrmAccess,
@@ -78,6 +84,7 @@ pub(crate) fn router_with(
         .route("/api/flow/tasks/{key}/draft/act", routing::post(act))
         .route("/api/flow/tasks/{key}/draft/settle", routing::post(settle))
         .route("/api/flow/tasks/{key}/draft/file", routing::get(file))
+        .route("/api/flow/tasks/{key}/draft/ai", routing::post(ai_note))
         .route("/api/flow/records/{deal_id}", routing::get(get_records))
         .route(
             "/api/flow/records/{deal_id}/{kind}",
@@ -87,6 +94,8 @@ pub(crate) fn router_with(
         .route("/api/flow/draft-settings", routing::get(get_settings))
         .route("/api/flow/draft-settings/{key}", routing::put(put_setting))
         .merge(indeed_routes::router())
+        .merge(order_form_routes::router())
+        .merge(payments_csv_routes::router())
         .layer(Extension(Arc::new(Ctx {
             access,
             flow,
@@ -122,7 +131,12 @@ async fn who(
     let email = p.email.clone().unwrap_or_default();
     let admin = p.role.is_some_and(|r| r.is_admin());
     if admin || (!admin_only && state.config.consulting_testers.contains(&email)) {
-        return Ok(Viewer { email, admin });
+        let writer = state.config.flow_writers.contains(&email);
+        return Ok(Viewer {
+            email,
+            admin,
+            writer,
+        });
     }
     Err(if admin_only {
         err(StatusCode::FORBIDDEN, "forbidden", "管理者だけが使えます")
@@ -225,7 +239,7 @@ async fn get_draft(
         .drafts
         .get(&state, &task, q.fresh.as_deref() == Some("1"))
         .await;
-    ok(access::view(body, owner, v.admin))
+    ok(access::view(body, owner, &v))
 }
 
 fn draft_changed() -> Response {
@@ -296,6 +310,38 @@ async fn file(
         ),
     ];
     (headers, f.content().to_vec()).into_response()
+}
+
+/// 1on1 の材料で開いた 1 人分の AI のまとめ。見られるのは、その下書きの担当 (ユニット長) と管理者だけ
+async fn ai_note(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Path(key): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Err(r) = csrf(&request) {
+        return r;
+    }
+    let v = match who(&session, &state, &ctx, false).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let task = match task_of(&ctx, &key) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if !access::is_owner(&state, &ctx.flow, &task, &v).await {
+        return owner_only();
+    }
+    let req: FlowAiRequest = match read_json(request).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    match one_on_one::ai_for(&key, &req.draft_id).await {
+        Some(note) => ok(note),
+        None => draft_changed(),
+    }
 }
 
 fn owner_only() -> Response {
@@ -372,6 +418,7 @@ async fn act(
     if !access::is_owner(&state, &ctx.flow, &task, &v).await {
         return owner_only();
     }
+    let v_writer = v.writer;
     let by = v.email;
     let Some(draft) = shown(&ctx, &key, &req.drafter, &req.draft_id, &req.built_at).await else {
         // 先に押した人がいて作り直された場合は、その結果を返す
@@ -394,11 +441,12 @@ async fn act(
             ),
         };
     };
-    // 下書きの中の値と環境変数の両方が、いま「人が押す」になっているときだけ
+    // 下書きの中の値と環境変数の両方が、いま「人が押す」になっているときだけ。
+    // HubSpot への書き込みと会議は、押せる人の一覧 (`FLOW_WRITE_ALLOWED_EMAILS`) にいることも要る (管理者も)
     let open = draft.switch.as_ref().is_some_and(|s| {
         s.mode == FlowSwitchMode::Button
             && std::env::var(&s.name).is_ok_and(|v| v.trim() == "button")
-    });
+    }) && (v_writer || !access::writers_only(&draft));
     if !open {
         return err(
             StatusCode::FORBIDDEN,
@@ -855,6 +903,19 @@ fn deal_unreadable(e: &HubSpotError) -> Response {
     )
 }
 
+/// 入金の確かめの行 ([`PAYMENT_ROW`]) の担当か管理者か
+async fn sees_payments(state: &Arc<AppState>, ctx: &Ctx, v: &Viewer) -> bool {
+    if v.admin {
+        return true;
+    }
+    for t in &ctx.flow.snapshot().tasks {
+        if t.junction == PAYMENT_ROW && access::is_owner(state, &ctx.flow, t, v).await {
+            return true;
+        }
+    }
+    false
+}
+
 /// 入金の印を入れてよいか。行は取引に付かないので、入金の確かめの行 ([`PAYMENT_ROW`]) の担当と管理者だけ
 /// (取引の担当 (営業) は入れられない。D179・D185)。取引は計上のパイプラインのものだけ
 #[allow(clippy::result_large_err)]
@@ -864,13 +925,7 @@ async fn may_mark_payment(
     v: &Viewer,
     deal_ids: &[String],
 ) -> Result<(), Response> {
-    let mut allowed = v.admin;
-    for t in &ctx.flow.snapshot().tasks {
-        if !allowed && t.junction == PAYMENT_ROW {
-            allowed = access::is_owner(state, &ctx.flow, t, v).await;
-        }
-    }
-    if !allowed {
+    if !sees_payments(state, ctx, v).await {
         return Err(owner_only());
     }
     let Some(client) = state.crm_hubspot() else {

@@ -176,6 +176,8 @@ pub struct AppConfig {
     pub admin_emails: Vec<String>,
     /// コンサル側の自動化を見せるテスター。環境変数: CONSULTING_TESTER_EMAILS（未設定・空なら誰にも見せない）
     pub consulting_testers: crate::auth::consulting_testers::ConsultingTesters,
+    /// 「やること」のボタンと週 1 の見直しの保存を押せる人。環境変数: FLOW_WRITE_ALLOWED_EMAILS（未設定・空・誤りなら誰も押せない）
+    pub flow_writers: crate::auth::flow_writers::FlowWriters,
     /// 外部統計 Turso DB URL (空なら未設定扱い、監査と同パターン)
     pub turso_external_url: String,
     /// 外部統計 Turso DB 認証トークン
@@ -255,6 +257,7 @@ impl AppConfig {
                 .filter(|s| !s.is_empty())
                 .collect(),
             consulting_testers: crate::auth::consulting_testers::ConsultingTesters::from_env(),
+            flow_writers: crate::auth::flow_writers::FlowWriters::from_env(),
             turso_external_url: env::var("TURSO_EXTERNAL_URL").unwrap_or_default(),
             turso_external_token: env::var("TURSO_EXTERNAL_TOKEN").unwrap_or_default(),
             salesnow_turso_url: env::var("SALESNOW_TURSO_URL").unwrap_or_default(),

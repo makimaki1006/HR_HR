@@ -5,7 +5,7 @@
 //!
 //! ## 仮で決めた所（設定で変えられる）
 //!
-//! - 取引の金額は税込（`money.amount_basis`）。請求書と会計ファイルで同じ設定を使う
+//! - 取引の金額は税抜（`money.amount_basis`）。債権管理の請求金額は税込（`tax_included`）
 //! - 期日 = 請求月の翌月末（`due_rule`）。取引に期日があればそれを使う
 //! - 発行日 = 請求月の末日（取引に発行日があればそれ）
 //! - 請求書番号は**渡されたものだけを使う**（こちらでは振らない。番号は会計ソフトか経理が決める）
@@ -81,6 +81,8 @@ pub struct BillingSettings {
     pub money: MoneySettings,
     /// 発行元（請求書の宛先欄と文面）。空なら下書きに「未設定」と出す
     pub issuer: String,
+    /// 発行元の登録番号（T と 13 桁）。空なら下書きに「未記入」と出す
+    pub registration_no: String,
     /// 期日の決まり（仮: 翌月末）
     pub due_rule: DueRule,
     /// 期日が休みの日の扱い（仮: 次の営業日）
@@ -101,6 +103,7 @@ impl Default for BillingSettings {
         Self {
             money: MoneySettings::default(),
             issuer: String::new(),
+            registration_no: String::new(),
             due_rule: DueRule::default(),
             due_on_holiday: DueOnHoliday::default(),
             default_item: "求人掲載料".to_string(),
@@ -122,6 +125,8 @@ pub struct InvoiceSource {
     pub contact_name: Option<String>,
     /// 金額（円）。税込か税抜かは `amount_basis`
     pub amount: Yen,
+    /// 金額が税込と分かっているか（債権管理の請求金額）。false なら `amount_basis` に従う
+    pub tax_included: bool,
     /// 税区分（`MoneySettings::tax_classes` のキー。空なら既定）
     pub tax_class: String,
     /// 請求月（`YYYY-MM`）
@@ -255,9 +260,15 @@ pub fn draft_invoices(sources: &[InvoiceSource], settings: &BillingSettings) -> 
             ));
             continue;
         };
-        let mut warnings = vec![settings.money.amount_basis_note()];
+        let mut warnings = Vec::new();
+        if !s.tax_included {
+            warnings.push(settings.money.amount_basis_note());
+        }
         if settings.issuer.trim().is_empty() {
             warnings.push("発行元が未設定です（設定の issuer）".to_string());
+        }
+        if settings.registration_no.trim().is_empty() {
+            warnings.push("発行元の登録番号が未記入です（設定の registration_no）。無いと適格請求書になりません".to_string());
         }
         if s.company.trim().is_empty() {
             warnings.push("会社名が空です。宛先を確かめてください".to_string());
@@ -277,7 +288,12 @@ pub fn draft_invoices(sources: &[InvoiceSource], settings: &BillingSettings) -> 
         if due_on < issue_on {
             warnings.push("期日が発行日より前です".to_string());
         }
-        let (subtotal, tax, total) = settings.money.split_amount(s.amount, class.rate_bp);
+        let (subtotal, tax, total) = if s.tax_included {
+            let tax = settings.money.tax_in_inclusive(s.amount, class.rate_bp);
+            (s.amount - tax, tax, s.amount)
+        } else {
+            settings.money.split_amount(s.amount, class.rate_bp)
+        };
         let item = s
             .item
             .as_deref()
@@ -545,11 +561,20 @@ fn draft_text(
             issuer
         }
     ));
+    let registration = settings.registration_no.trim();
+    t.push_str(&format!(
+        "登録番号: {}\n",
+        if registration.is_empty() {
+            "（未記入）"
+        } else {
+            registration
+        }
+    ));
     t.push_str(&format!("発行日: {}\n", issue_on.format("%Y-%m-%d")));
     t.push_str(&format!("期日: {}\n", due_on.format("%Y-%m-%d")));
     t.push_str(&format!(
         "請求書番号: {}\n",
-        invoice_no.unwrap_or("（なし）")
+        invoice_no.unwrap_or("（未記入）")
     ));
     t.push_str("---\n");
     t.push_str(&format!("品目: {item}\n"));
@@ -725,6 +750,7 @@ mod tests {
             deal_id: id.to_string(),
             company: company.to_string(),
             amount,
+            tax_included: true,
             billing_month: month.to_string(),
             ..InvoiceSource::default()
         }
@@ -783,8 +809,8 @@ mod tests {
         assert!(d.text.contains("期日: 2026-12-31"));
         // 期日は設定で計算したので、確かめてもらう
         assert!(d.warnings.iter().any(|w| w.contains("期日は設定")));
-        // 税込か税抜かは決まるまで注意を出す
-        assert!(d.warnings.iter().any(|w| w.contains("税込か税抜か")));
+        // 請求金額（税込）をそのまま使うので、税込か税抜かの注意は出さない
+        assert!(!d.warnings.iter().any(|w| w.contains("みなす")));
     }
 
     #[test]
@@ -853,6 +879,7 @@ mod tests {
         };
         let s = InvoiceSource {
             invoice_no: Some("T-90001".to_string()),
+            tax_included: false,
             ..src("1001", MIDORI, 100_000, "2026-11")
         };
         let d = &draft_invoices(&[s], &settings).drafts[0];
