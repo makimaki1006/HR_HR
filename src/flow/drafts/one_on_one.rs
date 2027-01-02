@@ -35,11 +35,11 @@ use crate::crm::talk_review::store::{blocking, ReviewRow};
 use crate::deal_note::talk_share::{self, TalkSeconds};
 use crate::flow::detect::{jst, parse_hubspot_time, unit_of_key};
 use crate::flow::read::{read_owners, ReadStats};
-use crate::flow::{units, AssigneeSource};
+use crate::flow::{numbers as daily, units, AssigneeSource};
 use crate::handlers::job_copy_live::applicant_reasons::mask_personal_details;
 use crate::hubspot::deep_link::{hubspot_portal_id, record_url};
 use crate::hubspot::RecordType;
-use crate::rikurozi_ops::targets::{db_path_from_env, read_by_owner, METRICS};
+use crate::rikurozi_ops::targets::METRICS;
 
 pub static DRAFTER: OneOnOne = OneOnOne;
 /// AI のまとめ。`auto` のときだけ呼ぶ
@@ -773,23 +773,24 @@ fn nothing(why: &str) -> Vec<FlowDraft> {
 
 /// 毎朝の数 (前の週, この週)。読めなければ理由
 async fn numbers(
+    audit: Option<&AuditDb>,
     (before, from, to): (NaiveDate, NaiveDate, NaiveDate),
 ) -> Result<(HashMap<String, [u64; 5]>, HashMap<String, [u64; 5]>), &'static str> {
-    let Some(path) = db_path_from_env() else {
-        return Err("数の変化は出していません。毎朝の数は、まだこのアプリから読めません");
+    const UNREAD: &str = "数の変化は出していません。毎朝の数を読めませんでした";
+    if audit.is_none() && std::env::var_os("RIKUROZI_OPS_DB_PATH").is_none() {
+        return Err(
+            "数の変化は出していません。監査 DB につながっていないため、毎朝の数を読めませんでした",
+        );
+    }
+    let Some(source) = daily::source(audit).await.map_err(|_| UNREAD)? else {
+        return Err("数の変化は出していません。毎朝の数が、まだこのアプリに届いていません");
     };
-    let read = tokio::task::spawn_blocking(move || {
-        let week =
-            |a: NaiveDate, b: NaiveDate| read_by_owner(&path, &a.to_string(), &b.to_string());
-        Ok::<_, anyhow::Error>((week(before, from)?, week(from, to)?))
-    })
-    .await;
-    match read {
-        Ok(Ok((Some(a), Some(b)))) => Ok((a, b)),
-        Ok(Ok(_)) => Err(
+    match futures::join!(source.by_owner(before, from), source.by_owner(from, to)) {
+        (Ok(Some(a)), Ok(Some(b))) => Ok((a, b)),
+        (Ok(_), Ok(_)) => Err(
             "数の変化は出していません。毎朝の数の取り込みが、2 週間の全部の日には済んでいません",
         ),
-        _ => Err("数の変化は出していません。毎朝の数を読めませんでした"),
+        _ => Err(UNREAD),
     }
 }
 
@@ -897,8 +898,13 @@ impl Drafter for OneOnOne {
                     .await
                     .ok()
             };
-            let (nums, mut talk, meetings, won, talk_rows) =
-                futures::join!(numbers(w), talk, meetings, won, talk_rows);
+            let (nums, mut talk, meetings, won, talk_rows) = futures::join!(
+                numbers(ctx.audit.as_ref(), w),
+                talk,
+                meetings,
+                won,
+                talk_rows
+            );
             if talk_rows.is_none() {
                 warnings.push("商談で話した長さの記録を読めませんでした".into());
             }
@@ -1257,7 +1263,7 @@ mod tests {
         assert!(d.iter().all(|d| d.audience == FlowAudience::Owner));
         let all = d[0].warnings.join("\n");
         assert!(all.contains("確かめ直しが 2 人"), "{all}");
-        assert!(all.contains("まだこのアプリから読めません"), "{all}");
+        assert!(all.contains("まだこのアプリに届いていません"), "{all}");
         let one = d[1].body_text.as_deref().unwrap();
         assert!(one.contains("この週に判定した電話がありません"), "{one}");
         // 数は推測しない。商談メモは見る週のものだけ
