@@ -203,7 +203,7 @@ fn 前日の知らせは_前の営業日の9時から() {
 fn 一度送った文は送らず_できなかった文だけ3回まで() {
     let mut f = invited(now(1, 13, 10), Done);
     let name = Errand::DayBefore(t(1, 18, 14)).name();
-    let mut add = |f: &mut Facts, h, s| {
+    let add = |f: &mut Facts, h, s| {
         f.log.insert(
             0,
             row("practice_mail", name.clone(), "", "", now(1, 15, h), s),

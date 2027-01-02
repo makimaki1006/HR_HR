@@ -54,15 +54,20 @@ pub struct Letter {
 }
 
 impl Letter {
-    pub fn act(self) -> Act {
-        Act::Mail {
+    /// 門に渡す形にする。件名か本文が空、件名に改行があれば断る
+    pub fn act(self) -> Result<Act, Stopped> {
+        let empty = self.subject.trim().is_empty() || self.body.trim().is_empty();
+        if empty || self.subject.contains(['\r', '\n']) {
+            return Err("件名か本文が空か、件名に改行が入っています".into());
+        }
+        Ok(Act::Mail {
             from: self.from,
             to: vec![self.to],
             cc: vec![],
             bcc: vec![],
             subject: self.subject,
             body: self.body,
-        }
+        })
     }
 }
 
@@ -74,5 +79,5 @@ pub async fn send(
     letter: Letter,
     by: &str,
 ) -> Result<FlowActResponse, Stopped> {
-    gate.run(deal_id, &errand.name(), letter.act(), by).await
+    gate.run(deal_id, &errand.name(), letter.act()?, by).await
 }

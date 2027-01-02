@@ -371,7 +371,7 @@ async fn plan(
                     Some(Next {
                         name: Errand::Invite(at).name(),
                         failed: failed(invite),
-                        act: l.act(),
+                        act: l.act()?,
                     })
                 }
                 (None, _) => {
