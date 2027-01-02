@@ -1642,12 +1642,12 @@ pub fn until_off_hours(now: DateTime<Utc>) -> Duration {
     (target - now).to_std().unwrap_or(Duration::ZERO)
 }
 
-/// 前の起動の表を戻せたとき: 夜の空いた時間 (1:30〜6:00 JST) まで待つ。その間なら 0。
-/// 0:10〜1:30 と 7:00〜9:30 は、ほかの読み取りと重なるので使わない
+/// 前の起動の表を戻せたとき: 夜の空いた時間 (3:20〜6:00 JST) まで待つ。その間なら 0。
+/// 0:10〜3:15 (コンサルKPI の夜の更新など) と 7:00〜9:30 は、ほかの読み取りと重なるので使わない
 fn until_night(now: DateTime<Utc>) -> Duration {
     let jst = (now + ChronoDuration::hours(9)).naive_utc();
     let at = |h, m| chrono::NaiveTime::from_hms_opt(h, m, 0).expect("time");
-    let start = jst.date().and_time(at(1, 30));
+    let start = jst.date().and_time(at(3, 20));
     if jst >= start && jst.time() < at(6, 0) {
         return Duration::ZERO;
     }
@@ -2368,11 +2368,11 @@ mod tests {
     fn 表を戻せたときの読み直しは_夜の空いた時間まで待つ() {
         let wait = |h, m| until_night(DateTime::from_timestamp_millis(jst(5, h, m)).unwrap());
         let mins = |m: u64| Duration::from_secs(m * 60);
-        assert_eq!(wait(0, 10), mins(80));
-        assert_eq!(wait(1, 30), Duration::ZERO);
+        assert_eq!(wait(1, 30), mins(110));
+        assert_eq!(wait(3, 20), Duration::ZERO);
         assert_eq!(wait(5, 59), Duration::ZERO);
-        assert_eq!(wait(7, 0), mins(18 * 60 + 30));
-        assert_eq!(wait(19, 5), mins(6 * 60 + 25));
+        assert_eq!(wait(7, 0), mins(20 * 60 + 20));
+        assert_eq!(wait(19, 5), mins(8 * 60 + 15));
     }
 
     #[test]
