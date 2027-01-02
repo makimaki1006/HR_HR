@@ -87,6 +87,12 @@ impl Drafter for Sample {
                             quote: Some("架空の本文".into()),
                             ..Default::default()
                         },
+                        FlowDraftSource {
+                            label: "お客様の発言".into(),
+                            quote: Some("架空の発言".into()),
+                            deal_owner_only: true,
+                            ..Default::default()
+                        },
                     ],
                     would_write: vec![WouldWrite {
                         label: "タスクメモ".into(),

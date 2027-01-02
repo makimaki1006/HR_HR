@@ -113,7 +113,7 @@ async fn enter(k: &Kit, id: &str, pipeline: &str, stage: &str) {
         label: "枠の中".into(),
     };
     let none = BTreeMap::new();
-    assert!(store::advance(&k.audit, id, Some(&to), &none)
+    assert!(store::advance(&k.audit, id, None, Some(&to), &none)
         .await
         .unwrap());
 }
@@ -283,7 +283,7 @@ async fn スイッチ_止めるボタン_ステージ_一覧で止まる() {
     let (k, b) = setup().await;
     let on = app(&k, penv);
     let off = app(&k, || {
-        PracticeEnv::from_values(None, Some(CUSTOMER), Some("501"), Some(BOSS))
+        PracticeEnv::from_values(None, Some(CUSTOMER), Some(BOSS), Some("501"), Some(BOSS))
     });
     for who in [ADMIN, STRANGER] {
         let c = login(&on, who).await;

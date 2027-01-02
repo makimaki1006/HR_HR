@@ -524,6 +524,13 @@ impl HubSpotClient {
         self.inner.applicant_write_revision.load(Ordering::Acquire)
     }
 
+    /// 応募の値が変わった (HubSpot に書かない練習の保存でも、前に読んだ内容を捨てるため)
+    pub(crate) fn applicant_changed(&self) {
+        self.inner
+            .applicant_write_revision
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(crate) fn deal_write_revision(&self) -> u64 {
         self.inner.deal_write_revision.load(Ordering::Acquire)
     }

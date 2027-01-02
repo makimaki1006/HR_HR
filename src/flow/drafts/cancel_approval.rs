@@ -139,13 +139,13 @@ mod tests {
             writer: false,
         };
         assert_eq!(
-            super::super::access::view(body.clone(), true, &viewer)
+            super::super::access::view(body.clone(), true, true, &viewer)
                 .records
                 .len(),
             2
         );
         // ほかの記録も、値と入れた人のメールが入るので返さない
-        assert!(super::super::access::view(body, false, &viewer)
+        assert!(super::super::access::view(body, false, false, &viewer)
             .records
             .is_empty());
     }

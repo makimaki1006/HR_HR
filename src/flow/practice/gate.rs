@@ -36,6 +36,8 @@ pub struct StageTo {
 pub enum Act {
     /// 枠の中だけで、ステージを進め、項目の値を変えたとみなす。HubSpot には書かない
     Frame {
+        /// 練習の取引に結び付いた応募 (0-421) の番号。取引そのものなら None
+        applicant: Option<String>,
         stage: Option<StageTo>,
         values: BTreeMap<String, Option<String>>,
     },
@@ -132,13 +134,13 @@ impl Act {
         }
     }
 
-    /// この動作で届く・使うアドレスの全部 (CC・BCC・ゲスト・持ち主・送り主も)
-    fn addresses(&self) -> Vec<&str> {
-        let (one, many): (&str, Vec<&Vec<String>>) = match self {
+    /// この動作の持ち主・送り主と、届くアドレスの全部 (CC・BCC・ゲストも)
+    fn addresses(&self) -> Option<(&str, Vec<&str>)> {
+        let (host, to): (&str, Vec<&Vec<String>>) = match self {
             Self::Frame { .. }
             | Self::HubSpotStage(_)
             | Self::HubSpotWrite(_)
-            | Self::NewDeal(_) => return vec![],
+            | Self::NewDeal(_) => return None,
             Self::Meeting { host, guests, .. } | Self::Event { host, guests, .. } => {
                 (host, vec![guests])
             }
@@ -146,14 +148,17 @@ impl Act {
                 from, to, cc, bcc, ..
             } => (from, vec![to, cc, bcc]),
         };
-        let rest = many.into_iter().flatten().map(String::as_str);
-        std::iter::once(one).chain(rest).collect()
+        Some((host, to.into_iter().flatten().map(String::as_str).collect()))
     }
 
     /// 記録の「相手」
     pub(super) fn to_text(&self) -> String {
         let list = |v: &[String]| v.join("、");
         match self {
+            Self::Frame {
+                applicant: Some(id),
+                ..
+            } => format!("練習の枠（応募 {id}）"),
             Self::Frame { .. } => "練習の枠".into(),
             Self::HubSpotStage(_) | Self::HubSpotWrite(_) => "HubSpot の取引".into(),
             Self::NewDeal(d) => format!("HubSpot の新しい取引（{}）", d.kind.label()),
@@ -180,7 +185,7 @@ impl Act {
     pub(super) fn summary(&self) -> String {
         match self {
             Self::HubSpotStage(s) => s.label.clone(),
-            Self::Frame { stage, values } => {
+            Self::Frame { stage, values, .. } => {
                 let stage = stage.iter().map(|s| format!("ステージ: {}", s.label));
                 let each = values
                     .iter()
@@ -214,6 +219,7 @@ impl Act {
             Self::Frame {
                 stage: None,
                 values,
+                ..
             } if values.is_empty() => Err("変えるものがありません"),
             Self::HubSpotStage(s)
                 if stage_route(&s.pipeline_id, &s.stage_id) != StageRoute::HubSpot =>
@@ -303,6 +309,18 @@ impl Gate {
         }
     }
 
+    /// 通してよいかを見るだけの門 (外へ出す所を持たない)
+    pub(super) fn reader(env: PracticeEnv, audit: &AuditDb, hubspot: &HubSpotClient) -> Self {
+        Self {
+            env,
+            audit: Some(audit.clone()),
+            hubspot: Some(Arc::new(hubspot.clone())),
+            hands: Arc::new(|_| {
+                Box::pin(async { Out::Failed("ここからは動かせません".into()) })
+            }),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn for_test(
         env: PracticeEnv,
@@ -386,11 +404,20 @@ impl Gate {
     /// 5 つの確かめ。1 つでも外れれば理由を返す
     async fn check(&self, deal_id: &str, act: &Act) -> Result<&AuditDb, Stopped> {
         act.check()?;
-        let (Some(addresses), Some(owners)) = (&self.env.addresses, &self.env.owners) else {
-            return Err("送ってよいアドレスか、替えてよい担当の設定が足りません".into());
+        let (Some(addresses), Some(hosts), Some(owners)) =
+            (&self.env.addresses, &self.env.hosts, &self.env.owners)
+        else {
+            return Err(
+                "送ってよいアドレスか、持ち主・送り主か、替えてよい担当の設定が足りません".into(),
+            );
         };
-        if act.addresses().iter().any(|a| !addresses.contains(*a)) {
-            return Err("許していない送り先が入っています".into());
+        if let Some((host, to)) = act.addresses() {
+            if !hosts.contains(host) {
+                return Err("許していない持ち主・送り主です".into());
+            }
+            if to.iter().any(|a| !addresses.contains(*a)) {
+                return Err("許していない送り先が入っています".into());
+            }
         }
         if let Act::HubSpotWrite(v) = act {
             if v.iter().any(|c| !owners.contains(&c.to)) {
@@ -426,8 +453,29 @@ impl Gate {
         Ok(audit)
     }
 
+    /// 門が今この動作を通すか。記録は残さない
+    pub async fn permits(&self, deal_id: &str, act: &Act) -> Result<(), Stopped> {
+        self.check(deal_id, act).await.map(|_| ())
+    }
+
+    /// [`Self::permits`] と同じ。断ったときは、理由つきで記録に残す
+    /// (スイッチが切のときは残さない。監査 DB が無い・書けないときは残せない)
+    pub async fn admit(
+        &self,
+        deal_id: &str,
+        name: &str,
+        act: &Act,
+        by: &str,
+    ) -> Result<(), Stopped> {
+        let r = self.permits(deal_id, act).await;
+        if let (Err(Stopped(why)), Some(audit), true) = (&r, &self.audit, self.env.on) {
+            store::log_only(audit, store::REFUSED, deal_id, name, act, by, why).await;
+        }
+        r
+    }
+
     /// 門を通し、一度だけ動かす。`name` は同じ取引・同じ動作の中での名前 (会議なら `名前@日時`)。
-    /// 前に動かしていれば、その結果を返す。`Err` は何もしていないとき
+    /// 前に動かしていれば、その結果を返す。`Err` は何もしていないとき (断った理由は記録に残す)
     pub async fn run(
         &self,
         deal_id: &str,
@@ -435,7 +483,8 @@ impl Gate {
         act: Act,
         by: &str,
     ) -> Result<FlowActResponse, Stopped> {
-        let audit = self.check(deal_id, &act).await?.clone();
+        self.admit(deal_id, name, &act, by).await?;
+        let audit = (self.audit.clone()).ok_or("記録を残せないため、動かせません")?;
         let id = action_id(deal_id, act.kind(), name);
         let what = What {
             kind: match act {

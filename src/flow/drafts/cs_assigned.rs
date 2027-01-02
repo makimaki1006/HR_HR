@@ -780,6 +780,7 @@ pub fn assemble(task: &FlowTask, input: &Inputs, settings: &Resolved) -> Vec<Flo
                 quote: None,
                 at: None,
                 audience: FlowAudience::Owner,
+                deal_owner_only: false,
             },
             FlowDraftSource {
                 label: "担当の Zoom の「これからの会議」".into(),
@@ -791,6 +792,7 @@ pub fn assemble(task: &FlowTask, input: &Inputs, settings: &Resolved) -> Vec<Flo
                         .to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
                 ),
                 audience: FlowAudience::Owner,
+                deal_owner_only: false,
             },
         ],
         warnings,

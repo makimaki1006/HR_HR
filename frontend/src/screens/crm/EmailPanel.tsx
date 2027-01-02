@@ -114,8 +114,9 @@ export function EmailPanel({ data, sample = false, api: suppliedApi, onSaved, co
       return;
     }
     if (!res.ok && res.error instanceof ApiHttpError && res.error.status === 403) {
-      const kind = (res.error.body as { error_kind?: string } | undefined)?.error_kind;
+      const { error_kind: kind, message } = (res.error.body ?? {}) as { error_kind?: string; message?: string };
       if (kind === 'gmail_grant_required') { setGrant({ enabled: true, granted: false }); setAttempted(null); setMessage('Gmail での送信を許可してください'); }
+      else if (kind?.startsWith('practice_') && message) { setAttempted(null); setMessage(`送信していません。${message}`); }
       else { setAttempted(null); setMessage('選んだ案件の担当者にだけ送信できます。最新の情報を確認してください。'); }
     } else if (!res.ok && res.error instanceof ApiHttpError && (res.error.status === 422 || res.error.status === 429)) {
       setAttempted(null); setMessage('送信できませんでした。入力内容を確認し、時間をおいてお試しください。');

@@ -33,6 +33,9 @@ pub struct PracticeDeal {
     /// 枠の中だけで変えた値 (ステージ・ステージに入った時刻も)。HubSpot から読んだ値の上に重ねる
     #[serde(default)]
     pub values: BTreeMap<String, Option<String>>,
+    /// この取引に結び付いた応募 (0-421) の、枠の中だけで変えた値
+    #[serde(default)]
+    pub applicants: BTreeMap<String, BTreeMap<String, Option<String>>>,
     /// HR_HR が作った取引なら、元の取引の番号と種類 ([`NewKind::id`])。人が足したものは空
     #[serde(default)]
     pub made_from: String,
@@ -40,25 +43,42 @@ pub struct PracticeDeal {
     pub made_kind: String,
 }
 
-impl PracticeDeal {
-    fn enter(&mut self, to: &StageTo) {
-        self.stage_label = to.label.clone();
-        // HubSpot で移したときに付く 3 つと同じ形にする
-        for (k, v) in [
-            ("pipeline".to_string(), to.pipeline_id.clone()),
-            ("dealstage".to_string(), to.stage_id.clone()),
-            (format!("hs_v2_date_entered_{}", to.stage_id), now_iso8601()),
-        ] {
-            self.values.insert(k, Some(v));
+/// HubSpot から読んだ項目に、枠の中の値を重ねる (読んでいない項目は足さない)
+fn lay(over: &BTreeMap<String, Option<String>>, properties: &mut BTreeMap<String, Option<String>>) {
+    for (k, v) in over {
+        if let Some(p) = properties.get_mut(k) {
+            *p = v.clone();
         }
     }
+}
 
-    /// HubSpot から読んだ項目に重ねる (読んでいない項目は足さない)
+/// HubSpot で移したときに付く値と同じ形にする
+fn enter(
+    into: &mut BTreeMap<String, Option<String>>,
+    (pipeline, stage): (&str, &str),
+    to: &StageTo,
+) {
+    let at = now_iso8601();
+    for (k, v) in [
+        (pipeline.to_string(), to.pipeline_id.clone()),
+        (stage.to_string(), to.stage_id.clone()),
+        (format!("hs_v2_date_entered_{}", to.stage_id), at.clone()),
+        ("hs_v2_date_entered_current_stage".to_string(), at),
+    ] {
+        into.insert(k, Some(v));
+    }
+}
+
+const DEAL_STAGE: (&str, &str) = ("pipeline", "dealstage");
+
+impl PracticeDeal {
     pub fn overlay(&self, properties: &mut BTreeMap<String, Option<String>>) {
-        for (k, v) in &self.values {
-            if let Some(p) = properties.get_mut(k) {
-                *p = v.clone();
-            }
+        lay(&self.values, properties);
+    }
+
+    pub fn overlay_applicant(&self, id: &str, properties: &mut BTreeMap<String, Option<String>>) {
+        if let Some(over) = self.applicants.get(id) {
+            lay(over, properties);
         }
     }
 }
@@ -143,6 +163,7 @@ pub async fn add(audit: &AuditDb, deal_id: &str, by: &str) -> Result<bool, Strin
         added_at: now_iso8601(),
         stage_label: String::new(),
         values: BTreeMap::new(),
+        applicants: BTreeMap::new(),
         made_from: String::new(),
         made_kind: String::new(),
     });
@@ -168,12 +189,14 @@ pub(super) async fn add_made(
             added_at: now_iso8601(),
             stage_label: String::new(),
             values: BTreeMap::new(),
+            applicants: BTreeMap::new(),
             made_from: String::new(),
             made_kind: String::new(),
         });
         (d.made_from, d.made_kind) = (from.into(), kind.id().into());
         if let Some(to) = kind.frame_stage().filter(|_| d.stage_label.is_empty()) {
-            d.enter(&to);
+            d.stage_label = to.label.clone();
+            enter(&mut d.values, DEAL_STAGE, &to);
         }
         s.deals.push(d);
         if save(audit, &s, by).await? {
@@ -189,10 +212,11 @@ pub async fn remove(audit: &AuditDb, deal_id: &str, by: &str) -> Result<bool, St
     save(audit, &s, by).await
 }
 
-/// 枠の中だけで、ステージと値を進める
+/// 枠の中だけで、取引か、取引に結び付いた応募のステージと値を進める
 pub(super) async fn advance(
     audit: &AuditDb,
     deal_id: &str,
+    applicant: Option<&str>,
     stage: Option<&StageTo>,
     values: &BTreeMap<String, Option<String>>,
 ) -> Result<bool, String> {
@@ -200,9 +224,19 @@ pub(super) async fn advance(
     let d = (s.deals.iter_mut())
         .find(|d| d.id == deal_id)
         .ok_or("練習の一覧にありません")?;
-    d.values.extend(values.clone());
+    if let (None, Some(to)) = (applicant, stage) {
+        d.stage_label = to.label.clone();
+    }
+    let (into, names) = match applicant {
+        Some(id) => (
+            d.applicants.entry(id.to_string()).or_default(),
+            ("hs_pipeline", "hs_pipeline_stage"),
+        ),
+        None => (&mut d.values, DEAL_STAGE),
+    };
+    into.extend(values.clone());
     if let Some(to) = stage {
-        d.enter(to);
+        enter(into, names, to);
     }
     save(audit, &s, actions::BY_AUTO).await
 }
@@ -235,6 +269,41 @@ pub(super) async fn log_start(
         )
     })
     .await
+}
+
+/// [`log_only`] の行の印 (`task_key` の所に入れる。`flow_actions` に対になる行は無い)
+pub const REFUSED: &str = "";
+pub const SENT: &str = "sent";
+
+/// 動かさなかった・門のほかの道で動いた分を、結果まで入れて 1 行残す
+pub(super) async fn log_only(
+    audit: &AuditDb,
+    mark: &'static str,
+    deal_id: &str,
+    name: &str,
+    act: &Act,
+    by: &str,
+    result: &str,
+) {
+    let op = uuid::Uuid::new_v4().to_string();
+    let (deal, name, by, result) = (
+        deal_id.to_string(),
+        name.to_string(),
+        by.to_string(),
+        result.to_string(),
+    );
+    let (kind, to, summary) = (act.kind(), act.to_text(), act.summary());
+    let saved = blocking(audit, move |t| {
+        t.execute(
+            "INSERT INTO flow_practice_log (op_id, deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '')",
+            &[&op, &deal, &mark, &kind, &name, &to, &summary, &by, &now_iso8601(), &result],
+        )
+    })
+    .await;
+    if saved.is_err() {
+        tracing::warn!("flow: 練習の記録を残せませんでした");
+    }
 }
 
 /// 結果と、できた物の番号を残す。残せなくても、結果の文は `flow_actions` にある
@@ -301,6 +370,7 @@ pub async fn log(audit: &AuditDb, now: DateTime<Utc>) -> Result<Vec<LogRow>, Str
     for key in rows
         .iter()
         .map(|r| text(r, "task_key"))
+        .filter(|k| k != REFUSED && k != SENT)
         .collect::<BTreeSet<_>>()
     {
         for a in actions::load(audit, &key, now).await? {
@@ -314,6 +384,12 @@ pub async fn log(audit: &AuditDb, now: DateTime<Utc>) -> Result<Vec<LogRow>, Str
             let key = (text(r, "task_key"), text(r, "drafter"), text(r, "draft_id"));
             let (state, result, can_settle) = match now_of.remove(&key) {
                 Some(a) => (a.state, a.result, a.can_settle),
+                None if key.0 == REFUSED => (
+                    FlowActionState::Failed,
+                    format!("動かしていません: {}", text(r, "result")),
+                    false,
+                ),
+                None if key.0 == SENT => (FlowActionState::Done, text(r, "result"), false),
                 None => (FlowActionState::Failed, text(r, "result"), false),
             };
             LogRow {
