@@ -1,4 +1,4 @@
-// アポの引き渡し: FS を選ぶと、担当替え → Zoom の会議 が続けて動く。【練習】の取引だけ、オーナーだけ。
+// アポの引き渡し: FS を選ぶと、担当替え → Zoom の会議 → 自分のカレンダー → 案内のメール が続けて動く。【練習】の取引だけ、オーナーだけ。
 import { useEffect, useState } from 'react';
 import { ApiHttpError, apiGet, apiPost, type ApiResult } from '../../api/client';
 import type { FlowActionState } from '../../generated/FlowActionState';
@@ -74,7 +74,7 @@ export function PracticeHandover({ dealId, dealName, refreshKey, fixture, onDone
                 ))}
               </select></label>
               <button type="button" className="w8-button" disabled={busy || fs === ''} onClick={() => { run({ deal_id: dealId, owner_id: fs }); }}>この FS に渡す</button>
-              <span className="w8-subtle">押すと、担当替えと会議の作成が続けて動きます。</span>
+              <span className="w8-subtle">押すと、担当替え・会議・FS のカレンダー・顧客への案内のメールが続けて動きます。</span>
             </p>
           )}
           <ol style={{ margin: '8px 0', paddingLeft: 24 }}>
@@ -104,6 +104,8 @@ export const HANDOVER_FIXTURE: FlowPracticeHandover = {
   steps: [
     { label: '取引の担当を FS に替える', state: 'done', text: 'HubSpot の担当を替えました', url: '' },
     { label: 'FS の Zoom で会議を作る', state: 'failed', text: 'Zoom の鍵に会議を作る権限がありません', url: '' },
+    { label: 'FS のカレンダーに予定を入れる', state: null, text: '', url: '' },
+    { label: '顧客に案内のメールを 1 通送る', state: null, text: '', url: '' },
   ],
   notes: ['前の会議が残っています（2027/01/05 14:00 https://zoom.example/j/1）。要らなければ Zoom の画面で消してください'],
   message: '', can_run: true,

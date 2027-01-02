@@ -4,6 +4,7 @@
 //! - `POST /api/flow/practice/deals`・`POST /api/flow/practice/deals/remove`: 練習の取引を足す・外す
 //! - `PUT /api/flow/practice/stop`: 止める・再開する
 //! - `POST /api/flow/practice/settle`: 「分からない」の結果を、相手の画面で確かめて入れる
+//! - `GET /api/flow/practice/calendar/authorize`: オーナー本人のカレンダーの許可を取りに Google へ移る
 //! - `GET`・`POST /api/flow/practice/handover`: アポの引き渡しの今と、FS を選ぶ・続きを動かす
 //!
 //! 引き渡しのほかは、変えた後の全体を返す。
@@ -22,8 +23,10 @@ use ts_rs::TS;
 
 use super::config::PracticeEnv;
 use super::gate::{action_id, Act, Gate, Stopped};
-use super::{handover, store, MARK};
+use super::{calendar, handover, store, MARK};
 use crate::audit::AuditDb;
+use crate::crm::applicant_calendar::google::SCOPE;
+use crate::crm::applicant_calendar::routes::tx_cookie;
 use crate::crm::rbac::{self, CrmAccess};
 use crate::flow::actions::{self, FlowActionState};
 use crate::flow::records::Who;
@@ -49,9 +52,11 @@ pub(crate) fn router_with(access: CrmAccess, env: EnvOf) -> Router<Arc<AppState>
         .route("/api/flow/practice/stop", routing::put(stop))
         .route("/api/flow/practice/settle", routing::post(settle))
         .route(
-            "/api/flow/practice/handover",
-            routing::get(handover_get).post(handover_run),
+            "/api/flow/practice/calendar/authorize",
+            routing::get(calendar_authorize),
         )
+        .route("/api/flow/practice/handover", routing::get(handover_get))
+        .route("/api/flow/practice/handover", routing::post(handover_run))
         .layer(Extension(Arc::new(Ctx { access, env })))
 }
 
@@ -68,6 +73,8 @@ pub struct FlowPractice {
     pub stop_at: String,
     /// 足りない設定・読めなかったもの
     pub problems: Vec<String>,
+    /// オーナー本人のカレンダーの許可。`granted` / `none` / `expired` / `unknown` (読めない) / `unset` (設定が無い)
+    pub calendar: String,
     pub deals: Vec<FlowPracticeDeal>,
     /// 新しい順
     pub log: Vec<FlowPracticeLog>,
@@ -108,7 +115,7 @@ pub struct FlowPracticeLog {
     pub can_settle: bool,
 }
 
-/// アポの引き渡し (担当替え → Zoom の会議) の今
+/// アポの引き渡し (担当替え → Zoom の会議 → カレンダー → 案内のメール) の今
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 pub struct FlowPracticeHandover {
     pub deal_id: String,
@@ -216,11 +223,60 @@ async fn write<T: serde::de::DeserializeOwned>(
     Ok((email, audit, v))
 }
 
+async fn calendar_state(env: &PracticeEnv, audit: &AuditDb) -> &'static str {
+    let Some(svc) = calendar::service(env, Some(audit.clone())) else {
+        return "unset";
+    };
+    match svc.grant_row().await {
+        Ok(Some(_)) if svc.expired() => "expired",
+        Ok(Some(_)) => "granted",
+        Ok(None) => "none",
+        Err(_) => "unknown",
+    }
+}
+
+/// オーナー本人のカレンダーに予定を書く許可を取りに、Google へ移る。戻り先は応募のカレンダーと同じ
+async fn calendar_authorize(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+) -> Response {
+    let (_, audit) = match boss(&session, &state, &ctx).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let svc = calendar::service(&(ctx.env)(), Some(audit)).filter(|_| state.google_oidc.is_some());
+    let go = svc.and_then(|s| {
+        (s.service())
+            .authorization_for(s.account().to_string(), &[SCOPE])
+            .ok()
+    });
+    match go {
+        Some((url, tx)) => (
+            StatusCode::SEE_OTHER,
+            [
+                (header::LOCATION, url),
+                (
+                    header::SET_COOKIE,
+                    tx_cookie(&tx, 300).to_str().unwrap_or_default().into(),
+                ),
+            ],
+        )
+            .into_response(),
+        None => err(
+            UNAVAILABLE,
+            "calendar_not_configured",
+            "カレンダーの許可の設定がそろっていません",
+        ),
+    }
+}
+
 async fn view(state: &Arc<AppState>, ctx: &Ctx, audit: &AuditDb) -> Response {
     let env = (ctx.env)();
     let mut v = FlowPractice {
         on: env.on,
         problems: env.problems(),
+        calendar: calendar_state(&env, audit).await.into(),
         ..Default::default()
     };
     match store::load(audit).await {

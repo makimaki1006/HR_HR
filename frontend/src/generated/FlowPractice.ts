@@ -21,7 +21,11 @@ stop_by: string, stop_at: string,
 /**
  * 足りない設定・読めなかったもの
  */
-problems: Array<string>, deals: Array<FlowPracticeDeal>, 
+problems: Array<string>, 
+/**
+ * オーナー本人のカレンダーの許可。`granted` / `none` / `expired` / `unknown` (読めない) / `unset` (設定が無い)
+ */
+calendar: string, deals: Array<FlowPracticeDeal>, 
 /**
  * 新しい順
  */

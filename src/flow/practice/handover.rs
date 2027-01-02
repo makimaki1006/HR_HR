@@ -1,9 +1,11 @@
-//! アポの引き渡し (A08)。SV が FS を選ぶと、担当替え → Zoom の会議、が続けて動く。
+//! アポの引き渡し (A08)。SV が FS を選ぶと、担当替え → Zoom の会議 → FS 本人のカレンダー → 顧客への案内のメール 1 通、
+//! が続けて動く。顧客のカレンダーには招待しない。
 //!
 //! - 1 段ごとに、枠の値・HubSpot の今の担当・実行の記録を読み直して「次の段」を決め、門を通して 1 つだけ動かす。
 //!   「できた」でなければそこで止まる。次に呼ばれたときは、止まった段から続く (進み具合の表は持たない)
 //! - FS を選ぶのは BPO のアポだけ。担当がもう FS のチームの人なら選ばない。自分で取ったアポは会議から始まる
-//! - 会議の名前には FS と商談の日時を入れる。どちらかが変われば新しい会議を作り、前の会議は残して知らせる
+//! - 会議の名前には FS と商談の日時を入れる。どちらかが変われば新しい会議と予定を作り、前の分は残して知らせる
+//! - 案内は商談の日時ごとに 1 通。商談の前の営業日より後に送るときは、日時の確認を兼ねる文にする
 //! - 「分からない」が 1 つでもあれば進まない。オーナーが相手の画面で確かめて結果を入れる
 //! - 自動で続けるのは、枠の値が変わった後と見張り役の周回の後。**「できなかった」は自動でやり直さない**
 
@@ -13,15 +15,20 @@ use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 
+use super::auto::customer;
 use super::config::PracticeEnv;
 use super::gate::{Act, Change, Gate, Stopped};
+use super::letters::{self, Me, Slot};
+use super::mail::{Errand, INVITE};
 use super::store::{self, LogRow};
 use crate::flow::actions::{FlowActionState, BY_AUTO};
 use crate::flow::detect::{jst, parse_hubspot_time};
 use crate::flow::drafts::apo_handover::{
     fs_excluded, meeting_time, meetings_on, read_owners, OwnerRow, FS_TEAM, ZOOM_MINUTES,
 };
-use crate::flow::drafts::{meeting_id, setting_of, split_meeting_id};
+use crate::flow::drafts::{cs_assigned, meeting_id, setting_of, split_meeting_id};
+use crate::hubspot::deep_link::{hubspot_portal_id, record_url};
+use crate::hubspot::types::RecordType;
 
 /// BPO のアポ日確定
 const BPO_APO: &str = "1095457875";
@@ -30,10 +37,12 @@ const APO_STAGES: [&str; 3] = [BPO_APO, "52035886", "4766327533"];
 /// 枠の値が変わってから、自動で続けるまで待つ秒数 (仮)。日と時刻を別々に直したときに、途中の値で会議を作らない
 const SETTLE_SECS: i64 = 60;
 /// 1 回に動かす段の上限 (取り違えで回り続けないための止め)
-const MAX_STEPS: usize = 4;
+const MAX_STEPS: usize = 6;
 
 const WRITE: &str = "practice_hubspot_write";
 const MEETING: &str = "practice_meeting";
+const EVENT: &str = "practice_event";
+const MAIL: &str = "practice_mail";
 const FRAME: &str = "practice_frame";
 
 /// 段 1 つの今
@@ -192,11 +201,20 @@ async fn plan(
     }
 
     // ── Zoom の会議 ──
+    let done = |r: &LogRow| r.state == FlowActionState::Done;
+    let of =
+        |kind: &str, name: &str| (rows.iter()).find(|r| r.drafter == kind && r.draft_id == name);
+    let step = |label: &'static str, r: Option<&LogRow>| Step {
+        label,
+        state: r.map(|r| r.state),
+        text: r.map(|r| r.result.clone()).unwrap_or_default(),
+        url: String::new(),
+    };
     let meetings: Vec<&LogRow> = rows.iter().filter(|r| r.drafter == MEETING).collect();
     let name = start
         .filter(|_| !needs_pick)
         .map(|t| meeting_id(&format!("fs{owner}"), t));
-    let this = (name.as_deref()).and_then(|n| meetings.iter().find(|r| r.draft_id == n));
+    let this = name.as_deref().and_then(|n| of(MEETING, n));
     p.steps.push(Step {
         label: "FS の Zoom で会議を作る",
         state: this.map(|r| r.state),
@@ -213,14 +231,39 @@ async fn plan(
         let when = split_meeting_id(&r.draft_id).map_or_else(String::new, |(_, t)| {
             t.format("%Y/%m/%d %H:%M ").to_string()
         });
+        let event = of(EVENT, &r.draft_id).is_some_and(done);
         p.notes.push(format!(
-            "前の会議が残っています（{when}{}）。要らなければ Zoom の画面で消してください",
+            "前の会議{}が残っています（{when}{}）。要らなければ、人が消してください",
+            if event {
+                "と、カレンダーの予定"
+            } else {
+                ""
+            },
             url_of(r)
         ));
     }
 
+    // ── FS のカレンダーと、案内のメール ──
+    let event = name.as_deref().and_then(|n| of(EVENT, n));
+    p.steps.push(step("FS のカレンダーに予定を入れる", event));
+    let errand = start.map(|t| Errand::Invite(t.with_timezone(&jst()).naive_local()));
+    let invite = errand.as_ref().and_then(|e| of(MAIL, &e.name()));
+    p.steps.push(step("顧客に案内のメールを 1 通送る", invite));
+    let url = this
+        .filter(|r| done(r))
+        .map(|r| url_of(r))
+        .unwrap_or_default();
+    if invite.is_some_and(|r| done(r) && !url.is_empty() && !r.summary.contains(&url)) {
+        p.notes.push(
+            "送った案内の URL は、前の会議のものです。同じ日時の案内は 2 通送らないので、新しい URL は人が知らせてください"
+                .into(),
+        );
+    }
+
     // ── 次の段 ──
-    let unsure = (picks.iter().chain(meetings.iter())).find(|r| open(r.state));
+    let unsure = (rows.iter())
+        .filter(|r| r.drafter != FRAME && (r.drafter != MAIL || r.draft_id.starts_with(INVITE)))
+        .find(|r| open(r.state));
     if let Some(r) = unsure {
         p.message = match r.state {
             FlowActionState::Reserved => "いま動いています。少し待って開き直してください".into(),
@@ -252,39 +295,100 @@ async fn plan(
         if p.message.is_empty() {
             p.message = "商談に出る FS を選んでください".into();
         }
-    } else if this.is_some_and(|r| r.state == FlowActionState::Done) {
-        p.message = "会議までできています".into();
+    } else if [this, event, invite].iter().all(|r| r.is_some_and(done)) {
+        p.message = "案内まで送りました".into();
     } else if p.message.is_empty() {
-        match (person(owner), start, name) {
-            (Some(o), Some(t), Some(name)) => match &o.email {
-                Some(host) => {
-                    let minutes = (setting_of(audit, &ZOOM_MINUTES).await.as_u64())
-                        .filter(|m| (1..=24 * 60).contains(m))
-                        .unwrap_or(60) as u32;
-                    // 件名は顧客にも見えるので、社内の取引名は使わない
-                    let company = prop("company_name");
-                    p.next = Some(Next {
-                        name,
-                        failed: this.is_some_and(|r| r.state == FlowActionState::Failed),
-                        act: Act::Meeting {
-                            host: host.clone(),
-                            guests: vec![],
-                            topic: company.map_or_else(
-                                || "お打ち合わせ".into(),
-                                |c| format!("お打ち合わせ（{c} 様）"),
-                            ),
-                            starts_at: (t.with_timezone(&jst()).format("%Y-%m-%dT%H:%M"))
-                                .to_string(),
-                            minutes,
-                        },
-                    });
+        let (Some(o), Some(at), Some(name)) = (person(owner), start, name) else {
+            p.message = "取引の担当が空か、いまの担当者に見つかりません".into();
+            (p.owners, p.team) = (owners, team);
+            return Ok(p);
+        };
+        let Some(host) = &o.email else {
+            p.message = "担当のメールが HubSpot に無いため、会議を作れません".into();
+            (p.owners, p.team) = (owners, team);
+            return Ok(p);
+        };
+        let failed = |r: Option<&LogRow>| r.is_some_and(|r| r.state == FlowActionState::Failed);
+        let at = at.with_timezone(&jst()).naive_local();
+        let starts_at = at.format("%Y-%m-%dT%H:%M").to_string();
+        let minutes = (setting_of(audit, &ZOOM_MINUTES).await.as_u64())
+            .filter(|m| (1..=24 * 60).contains(m))
+            .unwrap_or(60) as u32;
+        // 件名は顧客にも見えるので、社内の取引名は使わない
+        let topic = prop("company_name").map_or_else(
+            || "お打ち合わせ".to_string(),
+            |c| format!("お打ち合わせ（{c} 様）"),
+        );
+        p.next = if !this.is_some_and(done) {
+            Some(Next {
+                name,
+                failed: failed(this),
+                act: Act::Meeting {
+                    host: host.clone(),
+                    guests: vec![],
+                    topic,
+                    starts_at,
+                    minutes,
+                },
+            })
+        } else if !event.is_some_and(done) {
+            let record = record_url(&hubspot_portal_id(), RecordType::Deal, deal_id);
+            Some(Next {
+                name,
+                failed: failed(event),
+                act: Act::Event {
+                    host: host.clone(),
+                    guests: vec![],
+                    title: topic,
+                    starts_at,
+                    minutes,
+                    body: format!("Zoom: {url}\n取引: {record}"),
+                },
+            })
+        } else {
+            // 案内。材料が 1 つでも欠ければ送らない
+            let (_, assoc) = hs
+                .get_object_with_associations(
+                    "deals",
+                    deal_id,
+                    &["dealname"],
+                    &["contacts", "companies"],
+                )
+                .await
+                .map_err(|_| Stopped::from("HubSpot から取引の担当者を読めませんでした"))?;
+            let to = (customer(gate, hs, &assoc).await).map_err(Stopped)?;
+            match (gate.us(), to) {
+                (Some(us), Some(to)) => {
+                    let me = Me {
+                        name: o.name.clone(),
+                        email: host.clone(),
+                    };
+                    let slot = Slot { at, minutes, url };
+                    let today = now.with_timezone(&jst()).date_naive();
+                    let called_today = entered.is_some_and(|t| t.date_naive() == today);
+                    let confirm = today >= cs_assigned::calendar(&[]).sub(at.date(), 1);
+                    let l = letters::invite(&us, &me, &to, &slot, called_today, confirm, None);
+                    Some(Next {
+                        name: Errand::Invite(at).name(),
+                        failed: failed(invite),
+                        act: l.act(),
+                    })
                 }
-                None => {
-                    p.message = "担当のメールが HubSpot に無いため、会議を作れません".into();
+                (None, _) => {
+                    p.message = format!(
+                        "当社の名前と事業部の設定（{}・{}）が無いため、案内を送れません",
+                        letters::COMPANY,
+                        letters::DIVISION
+                    );
+                    None
                 }
-            },
-            _ => p.message = "取引の担当が空か、いまの担当者に見つかりません".into(),
-        }
+                _ => {
+                    p.message = "会社か、送ってよいアドレスの担当者（コンタクト）が 1 人に決まらないため、案内を送れません"
+                        .into();
+                    None
+                }
+            }
+        };
     }
     (p.owners, p.team) = (owners, team);
     Ok(p)

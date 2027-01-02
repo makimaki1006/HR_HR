@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use super::config::PracticeEnv;
+use super::letters::Us;
 use super::{out, store, MARK};
 use crate::audit::AuditDb;
 use crate::flow::actions::{self, ActionId, ActionKind, FlowActResponse, What};
@@ -51,12 +52,13 @@ pub enum Act {
         starts_at: String,
         minutes: u32,
     },
-    /// カレンダーの予定を作り、ゲストを招待する
+    /// 持ち主のカレンダーに予定を入れる (顧客は招待しない。案内はメールの 1 通だけ)
     Event {
         host: String,
         guests: Vec<String>,
         title: String,
         starts_at: String,
+        minutes: u32,
         body: String,
     },
     Mail {
@@ -120,7 +122,7 @@ impl Act {
             "practice_hubspot_stage" => "HubSpot のステージを動かす",
             "practice_hubspot_write" => "HubSpot の取引を書き換える",
             "practice_meeting" => "Zoom の会議を作る",
-            "practice_event" => "カレンダーに招待する",
+            "practice_event" => "カレンダーに予定を入れる",
             "practice_mail" => "メールを送る",
             _ => "不明",
         }
@@ -216,9 +218,15 @@ impl Act {
             {
                 Err("練習で書いてよい項目ではありません")
             }
-            Self::Meeting { minutes: 0, .. } => Err("会議の長さがありません"),
-            Self::Event { guests, .. } if guests.is_empty() => Err("招待する相手が空です"),
+            Self::Meeting { minutes: 0, .. } | Self::Event { minutes: 0, .. } => {
+                Err("会議の長さがありません")
+            }
             Self::Mail { to, .. } if to.is_empty() => Err("宛先が空です"),
+            Self::Mail { subject, body, .. }
+                if empty(&[subject, body]) || subject.contains(['\r', '\n']) =>
+            {
+                Err("件名か本文が空か、件名に改行が入っています")
+            }
             _ => Ok(()),
         }
     }
@@ -273,6 +281,8 @@ pub struct Gate {
     audit: Option<AuditDb>,
     hubspot: Option<Arc<HubSpotClient>>,
     hands: Hands,
+    /// 文の名乗り (試験で固定する)。無ければ環境変数から読む
+    us: Option<Us>,
 }
 
 impl Gate {
@@ -295,6 +305,7 @@ impl Gate {
             audit: audit.clone(),
             hubspot: hubspot.clone(),
             zoom,
+            calendar: super::calendar::service(&env, audit.clone()),
         });
         Self {
             env,
@@ -304,6 +315,19 @@ impl Gate {
                 let tools = tools.clone();
                 Box::pin(async move { out::perform(pass, &tools).await })
             }),
+            us: None,
+        }
+    }
+
+    pub(super) fn us(&self) -> Option<Us> {
+        self.us.clone().or_else(Us::from_env)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_us(self, us: Us) -> Self {
+        Self {
+            us: Some(us),
+            ..self
         }
     }
 
@@ -331,6 +355,7 @@ impl Gate {
             audit,
             hubspot,
             hands,
+            us: None,
         }
     }
 

@@ -3,7 +3,7 @@ import type { FlowPracticeFs } from "./FlowPracticeFs";
 import type { FlowPracticeStep } from "./FlowPracticeStep";
 
 /**
- * アポの引き渡し (担当替え → Zoom の会議) の今
+ * アポの引き渡し (担当替え → Zoom の会議 → カレンダー → 案内のメール) の今
  */
 export type FlowPracticeHandover = { deal_id: string, 
 /**

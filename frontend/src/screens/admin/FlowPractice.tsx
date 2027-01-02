@@ -171,6 +171,7 @@ function View({ initial, fixture }: { initial: FlowPractice; fixture: boolean })
       {error !== '' && <p className="w8-alert w8-alert-red" role="alert">{error}</p>}
       <StopCard data={data} busy={busy} send={send} />
       <Deals data={data} busy={busy} send={send} />
+      <CalendarCard state={data.calendar} fixture={fixture} />
       {data.deals.filter((d) => d.blocked === '' && d.frame_stage !== '').map((d) => (
         <PracticeHandover
           key={d.id}
@@ -186,8 +187,25 @@ function View({ initial, fixture }: { initial: FlowPractice; fixture: boolean })
   );
 }
 
+const CALENDAR: Record<string, string> = {
+  granted: '✓ 許可済み', none: '× まだ許可していません', expired: '× 許可が切れています', unset: '× 許可の設定がそろっていません', unknown: '？ 読めませんでした',
+};
+
+/** アポの引き渡しで、自分のカレンダーに予定を入れるための許可 */
+function CalendarCard({ state, fixture }: { state: string; fixture: boolean }) {
+  return (
+    <div className="w8-card" style={{ marginBottom: 16 }}>
+      <p style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', margin: 0 }}>
+        <span>自分のカレンダーに予定を入れる許可: <strong>{CALENDAR[state] ?? state}</strong></span>
+        {(state === 'none' || state === 'expired') && !fixture && <a className="w8-button" href={`${PATH}/calendar/authorize`}>許可する</a>}
+        <span className="w8-subtle">顧客は予定に招待しません。取り消すときは、Google アカウントの画面で行います。</span>
+      </p>
+    </div>
+  );
+}
+
 export const PRACTICE_FIXTURE: FlowPractice = {
-  ready: true, on: true, stopped: false, stop_by: '', stop_at: '', problems: [],
+  ready: true, on: true, stopped: false, stop_by: '', stop_at: '', problems: [], calendar: 'none',
   deals: [
     { id: '7001', name: '【練習】架空運輸', blocked: '', frame_stage: 'アポ日確定', hubspot_stage: '未済', added_by: 'owner@example.com', added_at: '2027-01-05T01:00:00Z', hubspot_url: 'https://app.hubspot.com/' },
     { id: '7002', name: '', blocked: '取引名に【練習】が入っていません', frame_stage: '', hubspot_stage: '', added_by: 'owner@example.com', added_at: '2027-01-05T01:05:00Z', hubspot_url: 'https://app.hubspot.com/' },

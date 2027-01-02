@@ -12,11 +12,14 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 
 use super::config::PracticeEnv;
-use super::gate::{Act, Gate, StageTo, Stopped};
+use super::gate::{Act, Gate, Out, Pass, StageTo, Stopped};
 use super::handover::{advance, candidates, resume_all, view, Plan};
+use super::letters::Us;
+use super::out::{perform, put_event, Tools};
 use super::store;
 use crate::audit::fake_turso::{start_sqlite_audit, SharedConn};
 use crate::audit::AuditDb;
+use crate::crm::applicant_calendar::google::{CalError, CalendarApi, Inserted};
 use crate::flow::actions::{self, FlowActionState as S, BY_AUTO};
 use crate::flow::records::Who;
 use crate::flow::zoom_meeting::{
@@ -26,6 +29,7 @@ use crate::hubspot::{ClientOptions, HubSpotClient};
 
 const DEAL: &str = "7001";
 const BOSS: &str = "boss@f-a-c.co.jp";
+const CUSTOMER: &str = "boss+kokyaku@f-a-c.co.jp";
 const BPO: &str = "1095457875";
 const OWN: &str = "52035886";
 
@@ -37,6 +41,7 @@ struct Fake {
     /// 書き込みの返事 (空なら 200)。`lost` は、書けたのに 502 を返す
     patch: &'static str,
     patches: Vec<Value>,
+    customer: &'static str,
     reads: usize,
 }
 
@@ -68,7 +73,19 @@ async fn hs(State(f): State<Shared<Fake>>, req: Request) -> Response {
             return StatusCode::BAD_GATEWAY.into_response();
         }
     }
-    Json(json!({"id": DEAL, "properties": {
+    if path.ends_with("/companies/batch/read") || path.contains("/companies/") {
+        let c = json!({"id": "801", "properties": {"name": "株式会社架空運輸"}});
+        let batch = path.ends_with("read");
+        return Json(if batch { json!({"results": [c]}) } else { c }).into_response();
+    }
+    if path.ends_with("/contacts/batch/read") {
+        let p = json!({"lastname": "見本", "firstname": "一郎", "email": f.customer});
+        return Json(json!({"results": [{"id": "901", "properties": p}]})).into_response();
+    }
+    Json(json!({"id": DEAL, "associations": {
+        "contacts": {"results": [{"id": "901", "type": "deal_to_contact"}]},
+        "companies": {"results": [{"id": "801", "type": "deal_to_company"}]},
+    }, "properties": {
         "dealname": "【練習】架空運輸", "dealstage": "1095387442", "company_name": "架空運輸",
         "hubspot_owner_id": f.owner, "scheduled_business_meeting_date": null, "bpo_23": null,
         "jikan": null, "hs_v2_date_entered_1095457875": null, "hs_v2_date_entered_52035886": null,
@@ -108,16 +125,25 @@ struct Kit {
     conn: SharedConn,
     hs: Shared<Fake>,
     zoom: Arc<Zoom>,
+    /// 届いた予定とメール
+    sent: Shared<Vec<Act>>,
+    answer: Shared<Option<Out>>,
 }
 
 fn env(on: &str) -> PracticeEnv {
-    PracticeEnv::from_values(Some(on), Some(BOSS), Some("501"), Some(BOSS))
+    PracticeEnv::from_values(
+        Some(on),
+        Some(&format!("{BOSS},{CUSTOMER}")),
+        Some("501"),
+        Some(BOSS),
+    )
 }
 
 async fn kit_with(env: PracticeEnv, owner: &str) -> Kit {
     let (audit, conn) = start_sqlite_audit().await;
     let fake: Shared<Fake> = Arc::default();
     fake.lock().unwrap().owner = owner.into();
+    fake.lock().unwrap().customer = CUSTOMER;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new().fallback(hs).with_state(fake.clone());
@@ -131,12 +157,42 @@ async fn kit_with(env: PracticeEnv, owner: &str) -> Kit {
         rate_limited_min_wait: ms,
     };
     let client = HubSpotClient::new("fake-key".into(), &base, options).unwrap();
-    let mut state = crate::handlers::admin::contract_tests::test_state(Some(audit.clone()));
-    Arc::get_mut(&mut state).unwrap().hubspot = Some(Arc::new(client));
+    let client = Arc::new(client);
     let zoom: Arc<Zoom> = Arc::default();
     assert!(store::add(&audit, DEAL, BOSS).await.unwrap());
+    let tools = Arc::new(Tools {
+        audit: Some(audit.clone()),
+        hubspot: Some(client.clone()),
+        zoom: Some(zoom.clone()),
+        calendar: None,
+    });
+    // 予定とメールだけは、本物の口の代わりに、届いた中身を残す
+    let sent: Shared<Vec<Act>> = Arc::default();
+    let answer: Shared<Option<Out>> = Arc::default();
+    let (to, a) = (sent.clone(), answer.clone());
+    let hands = Arc::new(
+        move |p: Pass| -> std::pin::Pin<Box<dyn std::future::Future<Output = Out> + Send>> {
+            let (tools, to, a) = (tools.clone(), to.clone(), a.clone());
+            Box::pin(async move {
+                if !matches!(p.act(), Act::Event { .. } | Act::Mail { .. }) {
+                    return perform(p, &tools).await;
+                }
+                to.lock().unwrap().push(p.act().clone());
+                a.lock().unwrap().clone().unwrap_or(Out::Done {
+                    text: "できました".into(),
+                    made: "x-1".into(),
+                })
+            })
+        },
+    );
+    let us = Us {
+        company: "架空社".into(),
+        division: "架空部".into(),
+    };
     Kit {
-        gate: Gate::with_zoom(&state, env, Some(zoom.clone())),
+        gate: Gate::for_test(env, Some(audit.clone()), Some(client), hands).with_us(us),
+        sent,
+        answer,
         audit,
         conn,
         hs: fake,
@@ -182,14 +238,33 @@ impl Kit {
         self.conn.lock().unwrap().execute(sql, []).unwrap();
     }
 
+    /// 届いた (予定, メール) の数
+    fn sent(&self) -> (usize, usize) {
+        let s = self.sent.lock().unwrap();
+        let events = s.iter().filter(|a| matches!(a, Act::Event { .. })).count();
+        (events, s.len() - events)
+    }
+
     fn did(&self) -> (usize, usize) {
         let patches = self.hs.lock().unwrap().patches.len();
         (patches, self.zoom.asked.lock().unwrap().len())
     }
 }
 
+/// 担当替えと会議の段 (後ろの予定と案内を除く)
 fn states(p: &Plan) -> Vec<Option<S>> {
-    p.steps.iter().map(|s| s.state).collect()
+    p.steps[..p.steps.len() - 2]
+        .iter()
+        .map(|s| s.state)
+        .collect()
+}
+
+/// 予定と案内の段
+fn rest(p: &Plan) -> Vec<Option<S>> {
+    p.steps[p.steps.len() - 2..]
+        .iter()
+        .map(|s| s.state)
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -220,11 +295,123 @@ async fn fsを選ぶと_担当替えと会議が続けて1回ずつ動く() {
         (BOSS, "お打ち合わせ（架空運輸 様）")
     );
     assert_eq!(asked.start.to_rfc3339(), "2099-01-06T14:00:00+09:00");
+    // FS のカレンダーの予定と、顧客への案内が 1 つずつ。顧客は予定に招かない
+    assert_eq!(rest(&p), [Some(S::Done), Some(S::Done)]);
+    assert_eq!(p.message, "案内まで送りました");
+    {
+        let sent = k.sent.lock().unwrap();
+        let Act::Event {
+            host, guests, body, ..
+        } = &sent[0]
+        else {
+            panic!("{sent:?}")
+        };
+        assert!(host == BOSS && guests.is_empty() && body.contains("https://zoom.example/j/1"));
+        let Act::Mail {
+            from,
+            to,
+            cc,
+            bcc,
+            body,
+            ..
+        } = &sent[1]
+        else {
+            panic!("{sent:?}")
+        };
+        assert_eq!(
+            (from.as_str(), to.as_slice()),
+            (BOSS, &[CUSTOMER.to_string()][..])
+        );
+        assert!(cc.is_empty() && bcc.is_empty());
+        for w in [
+            "株式会社架空運輸",
+            "見本 一郎様",
+            "架空 太郎",
+            "14:00〜15:00",
+            "URL：https://zoom.example/j/1",
+        ] {
+            assert!(body.contains(w), "{w} が無い: {body}");
+        }
+        assert!(!body.contains("【練習】"));
+    }
     // もう一度押しても、自動で回っても、増えない
     k.go(Some("501")).await;
     k.go(None).await;
     resume_all(&k.gate).await;
-    assert_eq!(k.did(), (1, 1));
+    assert_eq!((k.did(), k.sent()), ((1, 1), (1, 1)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 予定や案内で止まっても_前の段はやり直さない() {
+    let k = kit("501").await;
+    k.apo(OWN).await;
+    *k.answer.lock().unwrap() = Some(Out::Failed("許可がありません".into()));
+    let p = k.go(None).await;
+    assert_eq!(rest(&p), [Some(S::Failed), None]);
+    *k.answer.lock().unwrap() = None;
+    // 送ってよいアドレスの担当者が決まらなければ、案内は送らない
+    k.hs.lock().unwrap().customer = "stranger@example.com";
+    let p = k.go(None).await;
+    assert_eq!(rest(&p), [Some(S::Done), None]);
+    assert!(!p.can_run() && p.message.contains("1 人に決まらない"));
+    k.hs.lock().unwrap().customer = CUSTOMER;
+    *k.answer.lock().unwrap() = Some(Out::Unknown("返事なし".into()));
+    let p = k.go(None).await;
+    assert_eq!(rest(&p), [Some(S::Done), Some(S::Unknown)]);
+    // 分からないものは、送り直さない
+    *k.answer.lock().unwrap() = None;
+    k.go(None).await;
+    resume_all(&k.gate).await;
+    assert_eq!((k.did(), k.sent()), ((0, 1), (2, 1)));
+}
+
+/// 偽のカレンダー。入れた番号と、入れ直しを数える
+#[derive(Default)]
+struct Cal {
+    ids: Mutex<Vec<String>>,
+    patched: Mutex<usize>,
+    lost: bool,
+}
+
+impl CalendarApi for Cal {
+    async fn list_ours(&self, _: chrono::DateTime<chrono::Utc>) -> Result<Vec<Value>, CalError> {
+        unreachable!()
+    }
+    async fn get(&self, _: &str) -> Result<Option<Value>, CalError> {
+        unreachable!()
+    }
+    async fn insert(&self, body: &Value) -> Result<Inserted, CalError> {
+        let id = body["id"].as_str().unwrap().to_string();
+        let mut ids = self.ids.lock().unwrap();
+        if ids.contains(&id) {
+            return Ok(Inserted::Exists);
+        }
+        ids.push(id);
+        if self.lost {
+            return Err(CalError::Network);
+        }
+        Ok(Inserted::Created)
+    }
+    async fn patch(&self, _: &str, _: &Value) -> Result<(), CalError> {
+        *self.patched.lock().unwrap() += 1;
+        Ok(())
+    }
+    async fn delete(&self, _: &str) -> Result<(), CalError> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn 予定は_返事が無くても_入れ直して2つにならない() {
+    let body = json!({"id": "hrhr1"});
+    let cal = Cal {
+        lost: true,
+        ..Default::default()
+    };
+    assert!(matches!(put_event(&cal, &body).await, Out::Failed(_)));
+    assert!(matches!(put_event(&cal, &body).await, Out::Done { .. }));
+    assert_eq!(cal.ids.lock().unwrap().len(), 1);
+    assert_eq!(*cal.patched.lock().unwrap(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -311,8 +498,14 @@ async fn 日時が変わると新しい会議を作り_前の会議は残して�
     assert_eq!(k.did(), (0, 2));
     let p = view(&k.gate, DEAL).await.unwrap();
     assert_eq!(p.steps[0].url, "https://zoom.example/j/2");
+    // 新しい日時の予定と案内も出る
+    assert_eq!(k.sent(), (2, 2));
     assert_eq!(p.notes.len(), 1);
-    assert!(p.notes[0].contains("14:00") && p.notes[0].contains("https://zoom.example/j/1"));
+    assert!(
+        p.notes[0].contains("カレンダーの予定")
+            && p.notes[0].contains("14:00")
+            && p.notes[0].contains("https://zoom.example/j/1")
+    );
     let log = store::log(&k.audit, chrono::Utc::now()).await.unwrap();
     assert_eq!(log[0].by, BY_AUTO);
 }
