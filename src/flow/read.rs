@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use super::detect::{
     jst, parse_hubspot_time, BusinessCalendar, CompanyDeal, FlowRecord, OwnerInfo,
 };
-use super::drafts::listing_status::LISTING_CREATED;
+use super::drafts::listing_status::{listed_on, LISTING_CREATED, LISTING_OPENED};
 use super::drafts::prepublish::{check_from, is_target};
 use super::rules::{
     Aggregate, Condition, DateSource, ObjectKind, ObjectProperties, PipelineDef, Pipelines,
@@ -1744,7 +1744,7 @@ async fn mark_listing_states(
     Ok(())
 }
 
-/// 求人の公開の状態と、HubSpot に登録された日 (日本時間)
+/// 求人の公開の状態と、いつからの求人か ([`listed_on`])
 async fn listing_states(
     client: &HubSpotClient,
     ids: &[String],
@@ -1754,13 +1754,13 @@ async fn listing_states(
         return Ok(HashMap::new());
     }
     stats.other_calls += ids.len().div_ceil(100) as u32;
-    let rows = client.batch_read("0-420", ids, &["kyuujin_status", LISTING_CREATED]);
+    let rows = client.batch_read("0-420", ids, &["kyuujin_status", LISTING_CREATED, LISTING_OPENED]);
     Ok((rows.await?.into_iter())
         .map(|r| {
             let get = |k: &str| r.properties.get(k).cloned().flatten().unwrap_or_default();
             let v = (
                 get("kyuujin_status").trim().to_string(),
-                jst_day(&get(LISTING_CREATED)),
+                listed_on(&get(LISTING_OPENED), &get(LISTING_CREATED)),
             );
             (r.id, v)
         })

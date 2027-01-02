@@ -9,7 +9,15 @@ async fn setup(properties: Value) -> (Arc<AppState>, Access, Arc<std::sync::Mute
         seen.lock().unwrap().push(uri.path().to_owned());
         let id = body["inputs"][0]["id"].clone();
         let properties = properties.clone();
-        async move { Json(json!({"results":[{"id":id,"properties":properties}]})) }
+        // 求人に付いた取引は無い
+        let none = uri.path() == "/crm/v4/associations/0-420/deals/batch/read";
+        async move {
+            Json(if none {
+                json!({"results": [{"from": {"id": id}, "to": []}]})
+            } else {
+                json!({"results":[{"id":id,"properties":properties}]})
+            })
+        }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

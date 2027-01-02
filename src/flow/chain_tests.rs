@@ -3383,7 +3383,6 @@ async fn order_followup(c: &mut Chain) {
     c.step("2 回目の契約", t, &want).await;
 }
 
-/// A ヨミの取引で締結された申込書の記録
 /// 初めから公開中で登録された求人: 確かめる → 直す → OK → 転載案 → 入稿 → 公開の記録 → ステージを移す (D318)
 #[tokio::test]
 async fn 公開中で登録された求人も_確認から公開の記録まで次のやることに出る() {
@@ -3426,6 +3425,20 @@ async fn 公開中で登録された求人も_確認から公開の記録まで�
             );
             w.link(("deals", NOU_DEAL), ("0-420", id));
         }
+        let old = ("hs_createdate", utc("2026-10-01T10:00"));
+        w.set(
+            "0-420",
+            "8800003",
+            &utc(t),
+            &[
+                ("kyuujin_status", "公開中"),
+                ("hs_name", "別の名前の求人"),
+                ("id_reclogi", "1"),
+                ("reclogi_moto_hr_kyuujin_id", "2002"),
+                (old.0, &old.1),
+            ],
+        );
+        w.link(("deals", NOU_DEAL), ("0-420", "8800003"));
     });
     c.step("公開中の求人が登録された", t, &[check]).await;
     assert!(!action(&c, "J20b").0.contains("まだ登録されていません"));
@@ -3447,13 +3460,23 @@ async fn 公開中で登録された求人も_確認から公開の記録まで�
     let service = JobReadService::for_test(c.base.clone());
     let made = transfer::prepare_all(&state, &service, LISTING, "cs1@example.com").await;
     assert_eq!(made.len(), 4);
-    assert!(made.iter().all(|(_, r)| *r == Ok(true)), "{made:?}");
+    // リクロジにはもう同じ求人が公開中なので、案を作らない (D321)
+    for (medium, r) in &made {
+        let want = match *medium {
+            "rikurozi" => Err("transfer_already_live"),
+            _ => Ok(true),
+        };
+        assert_eq!(*r, want, "{medium}");
+    }
     let status = |now: &'static str| draft(&c, &row, now);
     let title = |list: Vec<FlowDraft>| {
         let d = list.into_iter().find(|d| d.id == "status").unwrap();
         d.title
     };
     let t = "2027-05-26T11:00";
+    let fields = status(t).await.into_iter().flat_map(|d| d.fields);
+    let shown: Vec<String> = fields.filter_map(|f| f.current).collect();
+    assert!(shown.iter().any(|x| x.starts_with("もう公開中です: ")), "{shown:?}");
     assert!(title(status(t).await).contains("止まっている所: 確認"));
     let run = |sql: &'static str| {
         crate::crm::talk_review::store::blocking(&c.audit, move |db| db.execute(sql, &[]))
@@ -3478,6 +3501,7 @@ async fn 公開中で登録された求人も_確認から公開の記録まで�
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
+/// A ヨミの取引で締結された申込書の記録
 fn signed_order(doc: Option<&str>) -> FlowRecord {
     let unsure = (crate::flow::detect::UNSURE.to_string(), "yes".to_string());
     FlowRecord {

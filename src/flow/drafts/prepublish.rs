@@ -26,10 +26,10 @@ const MAX_LISTING_SOURCES: usize = 10;
 /// （D64。2-0 の周回の `complete_listing_records` と同じ）。
 pub const NOT_TARGET_STATUS: &str = "公開終了";
 
-/// 契約の始まりが分からないとき、もう公開中の求人は、この日数の間に登録された分だけを対象にする（仮。D318）
+/// 契約の始まりが分からないとき、もう公開中の求人は、この日数の間に始まった分だけを対象にする（仮。D318）
 const DAYS_WITHOUT_START: i64 = 30;
 
-/// もう公開中の求人を対象にする、登録の日の下限: 契約の始まり。分からない・まだ始まっていなければ直近 30 日（D318）。
+/// もう公開中の求人を対象にする、始まりの日（公開の開始日。空なら登録日）の下限: 契約の始まり。分からない・まだ始まっていなければ直近 30 日（D318）。
 pub fn check_from(contract_start: Option<NaiveDate>, today: NaiveDate) -> NaiveDate {
     contract_start
         .filter(|d| *d <= today)
@@ -38,12 +38,12 @@ pub fn check_from(contract_start: Option<NaiveDate>, today: NaiveDate) -> NaiveD
 
 /// 掲載前の確認の対象か。周回（行を出すか・そろったか）と下書きが、この 1 つの決まりを使う。
 /// - 公開終了でも公開中でもない求人（これから公開する）
-/// - 公開中の求人のうち、`from`（[`check_from`]）以後に HubSpot に登録されたもの。
+/// - 公開中の求人のうち、`from`（[`check_from`]）以後に始まったもの。
 ///   HubSpot には初めから公開中で入る求人が多く、公開前だけを見ると確かめる求人が無いため（D318）
-pub fn is_target(status: &str, created_on: Option<NaiveDate>, from: NaiveDate) -> bool {
+pub fn is_target(status: &str, listed_on: Option<NaiveDate>, from: NaiveDate) -> bool {
     match status {
         NOT_TARGET_STATUS => false,
-        LIVE => created_on.is_some_and(|d| d >= from),
+        LIVE => listed_on.is_some_and(|d| d >= from),
         _ => true,
     }
 }
@@ -76,7 +76,7 @@ pub(super) async fn read_checked(ctx: &DraftCtx, deal_id: &str) -> Result<Checke
             _ => None,
         };
         note = why.map(|w| {
-            format!("{w}ので、公開中の求人は直近 {DAYS_WITHOUT_START} 日に登録された分だけを見ています（仮の決め）。")
+            format!("{w}ので、公開中の求人は直近 {DAYS_WITHOUT_START} 日に始まった分だけを見ています（仮の決め）。")
         });
     }
     let from = check_from(start, ctx.now.date_naive());
@@ -84,7 +84,7 @@ pub(super) async fn read_checked(ctx: &DraftCtx, deal_id: &str) -> Result<Checke
         listings: rows
             .into_iter()
             .map(|l| {
-                let target = is_target(&l.status, l.created_on, from);
+                let target = is_target(&l.status, l.listed_on, from);
                 (l, target)
             })
             .collect(),

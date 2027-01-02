@@ -2,6 +2,8 @@
 //! 案は既存の監査 Turso の `job_copy_transfer_drafts` に、元の求人 x 媒体で 1 行持つ。
 //! 書き込みは「作る」「保存」「確認した」「入れた記録」を押したときの 1 文だけ。AirWork の求人とは結び付けない（元の求人だけを持つ）。
 //! 確認のときに読む同じ会社の AirWork の求人番号は、宛先の顧客を取り違えないための根拠で、求人どうしの対応ではない。
+#[path = "transfer_live.rs"]
+pub(crate) mod live;
 #[path = "transfer_posts.rs"]
 mod posts;
 use super::{authorized_user, valid_id, Access, JobReadService, ReadError};
@@ -67,6 +69,10 @@ pub struct TransferList {
     pub posts: Vec<posts::TransferPost>,
     /// いま見ている人。自分の「入れ始め」を見分ける。
     pub me: String,
+    /// 転載先の媒体で、もう公開中の求人（AirWork とリクロジだけ。無い媒体は入らない）。
+    pub live: Vec<live::TransferLive>,
+    /// 公開中の求人を読めなかった。無いとは言えない。
+    pub live_unread: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -584,6 +590,7 @@ async fn list(
     let me = tester_user(&state, &access, &session).await?.to_lowercase();
     valid_id(&id)?;
     let posts = posts::load(&state, &id).await?;
+    let live = live_of(access.service.as_deref(), &id).await;
     let saved = run(
         &state,
         format!("SELECT {COLUMNS} FROM job_copy_transfer_drafts WHERE source_listing_id=?1"),
@@ -604,7 +611,31 @@ async fn list(
         drafts,
         posts,
         me,
+        live_unread: live.is_err(),
+        live: live.unwrap_or_default(),
     }))
+}
+
+type Live = Result<Vec<live::TransferLive>, ()>;
+/// 元の求人 1 件の、転載先の媒体で公開中の求人。
+async fn live_of(service: Option<&JobReadService>, id: &str) -> Live {
+    let service = service.ok_or(())?;
+    let mut found = live::of(&service.hs, &[id.to_owned()]).await?;
+    Ok(found.remove(id).unwrap_or_default())
+}
+/// もうその媒体に同じ求人が公開中なら、案を作らない (D321)。読めないときも作らない。
+/// アイデム・ジモティーは HubSpot では分からないので止めない（画面に書く）。
+fn stop_if_live(medium: &str, live: &Live) -> Result<(), ReadError> {
+    if !live::SEEN_MEDIA.contains(&medium) {
+        return Ok(());
+    }
+    match live {
+        Err(()) => Err(err(StatusCode::BAD_GATEWAY, "transfer_live_unread")),
+        Ok(list) if list.iter().any(|m| m.same && m.medium == medium) => {
+            Err(err(StatusCode::UNPROCESSABLE_ENTITY, "transfer_already_live"))
+        }
+        Ok(_) => Ok(()),
+    }
 }
 
 /// 元の求人を読んで案を作り、保存する (画面の「作る」と、掲載前の確認の後の用意で同じものを使う)。
@@ -712,6 +743,7 @@ pub(crate) const DRAFT_NOT_IN_BODY: &str = "draft_not_in_body";
 /// 掲載前の確認が OK になった求人の転載案を、まだ無い媒体の分だけ用意する (A30)。
 /// 作るのは画面の「作る」と同じ案 (確認はまだ)。すでにある媒体は触らない。媒体には入れない・公開しない。
 /// 確認した原稿 (保存してある求人の案) がまだ本文に入っていなければ、古い本文から作らないよう、どれも作らない。
+/// 同じ求人がもう公開中の媒体・公開中の求人を読めなかった媒体の分も作らない ([`stop_if_live`])。
 /// 返すのは (媒体, 作った・すでにあった・作れなかった)。
 pub(crate) async fn prepare_all(
     state: &AppState,
@@ -746,7 +778,12 @@ pub(crate) async fn prepare_all(
     if let Some(code) = stop {
         return core::media().iter().map(|(m, _)| (*m, Err(code))).collect();
     }
+    let live = live_of(Some(service), id).await;
     for (medium, _) in core::media() {
+        if let Err(ReadError(_, code)) = stop_if_live(medium, &live) {
+            out.push((medium, Err(code)));
+            continue;
+        }
         let got = make(
             state,
             service,
@@ -790,6 +827,9 @@ async fn create(
         StatusCode::SERVICE_UNAVAILABLE,
         "hubspot_not_configured",
     ))?;
+    if live::SEEN_MEDIA.contains(&medium.as_str()) {
+        stop_if_live(&medium, &live_of(Some(service), &id).await)?;
+    }
     let saved = make(&state, service, id, medium, actor, None, body.replaces).await?;
     Ok(json_no_store(draft(saved)?))
 }

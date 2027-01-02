@@ -336,6 +336,17 @@ fn 確かめる求人の決まり() {
     }
 }
 
+/// D321: 前から公開されていた求人が後から登録されても、公開の開始日で外す。空なら登録日で見る
+#[test]
+fn 公開の開始日を登録日より先に見る() {
+    use super::super::listing_status::listed_on;
+    let created = "2026-12-23T01:00:00Z";
+    let opened = listed_on("2026-12-15T00:00:00Z", created);
+    assert_eq!(opened, Some(day("2026-12-15")));
+    assert!(!is_target("公開中", opened, day("2026-12-18")));
+    assert_eq!(listed_on("", created), Some(day("2026-12-23")));
+}
+
 #[test]
 fn 前から公開中の求人は数えず_直しが要る求人はそう出す() {
     let mut old = listing("1002");
