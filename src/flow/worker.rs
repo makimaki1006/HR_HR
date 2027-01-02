@@ -614,9 +614,12 @@ impl FlowState {
         }
     }
 
-    /// 読んだ記録を捨て、次の周回で全部読み直す (パイプラインの定義・項目の名前・担当者は残す)
-    pub(crate) async fn start_over(&self) {
+    /// 読んだ記録を捨て、次の周回で全部読み直す。`keep_defs` なら、パイプラインの定義・項目の名前・担当者は残す
+    pub(crate) async fn start_over(&self, keep_defs: bool) {
         let mut inner = self.inner.lock().await;
+        if !keep_defs {
+            *inner = Inner::default();
+        }
         *inner = Inner {
             pipelines: inner.pipelines.take(),
             properties: inner.properties.take(),
@@ -4111,7 +4114,18 @@ pub fn save_settings(
 
 /// 「済み」の印を 1 行足す
 pub fn save_mark(audit: &AuditDb, key: &str, by: &str, again: bool) -> Result<(), String> {
-    let at = chrono::Utc::now().to_rfc3339();
+    save_mark_at(audit, key, by, again, chrono::Utc::now())
+}
+
+/// 時刻を指して「済み」の印を足す (練習の時計の分)
+pub(crate) fn save_mark_at(
+    audit: &AuditDb,
+    key: &str,
+    by: &str,
+    again: bool,
+    at: DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    let at = at.to_rfc3339();
     audit.turso().execute(
         "INSERT INTO flow_task_marks (key, marked_by, marked_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(key) DO UPDATE SET marked_by = excluded.marked_by, marked_at = excluded.marked_at

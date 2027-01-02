@@ -1,11 +1,14 @@
 // 練習の取引だけの「やること」。枠の中のステージと値から作る。オーナーの画面にだけ出し、ほかの人の一覧・件数・知らせには入らない。
 import { useEffect, useState } from 'react';
-import { ApiAbortedError, apiGet, apiPost, type ApiResult } from '../../api/client';
+import { ApiAbortedError, ApiHttpError, apiGet, apiPost, apiPut, type ApiResult } from '../../api/client';
 import type { FlowPracticeTasks } from '../../generated/FlowPracticeTasks';
 import type { FlowTask } from '../../generated/FlowTask';
 import { describeApiError } from './useApiGet';
 
 const PATH = '/api/flow/practice/tasks';
+const CLOCK_PATH = '/api/flow/practice/clock';
+/** 「次へ進める」に出す行き先の数。ほかは日付で選ぶ */
+const STEPS = 4;
 /** その場で HubSpot を読んで作るので、長く待つ */
 const WAIT = { timeoutMs: 90_000 };
 
@@ -26,6 +29,36 @@ function Row({ t, done, busy, mark }: { t: FlowTask; done: boolean; busy: boolea
   );
 }
 
+/** 練習の日付と、次に行が出る日へ進めるボタン */
+function Clock({ data, busy, go }: { data: FlowPracticeTasks; busy: boolean; go: (date: string) => void }) {
+  const [day, setDay] = useState('');
+  return (
+    <div style={{ margin: '12px 0', padding: '12px 16px', border: '1px solid currentColor', borderRadius: 6 }}>
+      <p style={{ margin: 0, display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' }}>
+        <strong style={{ fontSize: 20 }} data-testid="practice-clock">
+          {data.clock === '' ? `練習の日付: 今日（${data.today}）` : `練習の日付: ${data.clock}（実際は ${data.today}）`}
+        </strong>
+        {data.clock !== '' && <button type="button" className="w8-button" disabled={busy} onClick={() => { go(''); }}>実際の日付に戻す</button>}
+      </p>
+      <p style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', margin: '12px 0 0' }}>
+        <span>次へ進める:</span>
+        {data.next.slice(0, STEPS).map((s) => (
+          <button key={`${s.date}${s.label}${s.deal}`} type="button" className="w8-button" title={s.deal} disabled={busy} onClick={() => { go(s.date); }}>{s.label}（{s.date}）</button>
+        ))}
+        <label>日付で選ぶ <input type="date" value={day} min={data.today} onChange={(e) => { setDay(e.target.value); }} /></label>
+        <button type="button" className="w8-button" disabled={busy || day === ''} onClick={() => { go(day); }}>この日へ</button>
+      </p>
+      <p className="w8-subtle" style={{ marginBottom: 0 }}>変わるのは、この練習の取引を見る日付だけです。HubSpot の契約日は変えません。会議やメールの日時は、実際の日付のままです。</p>
+    </div>
+  );
+}
+
+function messageOf(e: ApiResult<FlowPracticeTasks>): string {
+  if (e.ok) return '';
+  const body = e.error instanceof ApiHttpError ? (e.error.body as { message?: unknown } | undefined) : undefined;
+  return typeof body?.message === 'string' && body.message !== '' ? body.message : describeApiError(e.error).title;
+}
+
 function Rows({ tasks, done, busy, mark }: { tasks: FlowTask[]; done: boolean; busy: boolean; mark: (t: FlowTask) => void }) {
   return (
     <div className="w8-table-wrap">
@@ -44,7 +77,7 @@ export function PracticeTasks({ fixture }: { fixture: boolean }) {
   const take = (r: ApiResult<FlowPracticeTasks>) => {
     if (!r.ok && r.error instanceof ApiAbortedError) return;
     setBusy(false);
-    if (r.ok) { setData(r.data); setError(''); } else { setError(describeApiError(r.error).title); }
+    if (r.ok) { setData(r.data); setError(''); } else { setError(messageOf(r)); }
   };
   useEffect(() => {
     if (fixture) return;
@@ -66,7 +99,8 @@ export function PracticeTasks({ fixture }: { fixture: boolean }) {
         <button type="button" className="w8-button" disabled={busy} onClick={() => { run(() => apiGet<FlowPracticeTasks>(`${PATH}?fresh=1`, WAIT)); }}>読み直す</button>
         {busy && <span className="w8-subtle">作っています…</span>}
       </p>
-      <p className="w8-note">枠の中のステージと値で作った、練習の取引だけの行です。見えるのはこの画面だけで、担当の人の一覧には出ません。</p>
+      <p className="w8-subtle">枠の中のステージと値で作った、練習の取引だけの行です。見えるのはこの画面だけで、担当の人の一覧には出ません。</p>
+      {data !== null && <Clock data={data} busy={busy} go={(date) => { run(() => apiPut<FlowPracticeTasks>(CLOCK_PATH, { date }, WAIT)); }} />}
       {error !== '' && <p className="w8-alert w8-alert-red" role="alert">{error}</p>}
       {data !== null && (tasks.length === 0
         ? <p className="w8-empty">{data.list.as_of === '' ? 'まだ作れていません。' : '今のステージで出る行はありません。'}</p>
@@ -106,4 +140,9 @@ export const TASKS_FIXTURE: FlowPracticeTasks = {
     ],
   },
   done: [],
+  clock: '2027-01-06', today: '2027-01-05',
+  next: [
+    { date: '2027-01-08', label: '商談の前営業日', deal: '【練習】架空運輸' },
+    { date: '2027-01-12', label: '商談の日', deal: '【練習】架空運輸' },
+  ],
 };

@@ -692,7 +692,8 @@ async fn login(app: &Router, email: &str) -> String {
     c.split(';').next().unwrap().to_string()
 }
 
-const WRITES: [(&str, &str); 5] = [
+const WRITES: [(&str, &str); 6] = [
+    ("PUT", "/clock"),
     ("POST", "/tasks/done"),
     ("POST", "/deals"),
     ("POST", "/deals/remove"),

@@ -4714,8 +4714,8 @@ async fn 練習の行は枠の中のステージから出て_hubspotの取引は
             .collect()
     };
 
-    let deals = store::load(&audit).await.unwrap().deals;
-    pf.refresh(&client, &audit, &deals, &[], false).await;
+    let s = store::load(&audit).await.unwrap();
+    pf.refresh(&client, &audit, &s, &[], false).await;
     let snap = pf.flow().snapshot();
     assert!(snap.as_of.is_some(), "{:?}", snap.problems);
     assert!(rows("J06").is_empty(), "HubSpot では未済のまま");
@@ -4731,8 +4731,8 @@ async fn 練習の行は枠の中のステージから出て_hubspotの取引は
         .await
         .unwrap());
     let before = st.lock().unwrap().requests.len();
-    let deals = store::load(&audit).await.unwrap().deals;
-    pf.refresh(&client, &audit, &deals, &[], false).await;
+    let s = store::load(&audit).await.unwrap();
+    pf.refresh(&client, &audit, &s, &[], false).await;
     let j06 = rows("J06");
     assert_eq!(j06.len(), 1, "{:?}", pf.flow().snapshot().problems);
     assert_eq!(j06[0].object_id, "7001");
@@ -4743,7 +4743,7 @@ async fn 練習の行は枠の中のステージから出て_hubspotの取引は
 
     // 枠が変わらなければ回さない
     let before = st.lock().unwrap().requests.len();
-    pf.refresh(&client, &audit, &deals, &[], false).await;
+    pf.refresh(&client, &audit, &s, &[], false).await;
     assert_eq!(st.lock().unwrap().requests.len(), before);
 
     let titles: Vec<String> = (pf.flow().snapshot().tasks.iter())
@@ -4854,4 +4854,87 @@ async fn 練習の取引は本物の一覧と件数から外れる() {
     assert_eq!(v["results"][0]["id"], "9001");
     let v = (seen.search("deals", body("10", "担当")).await).unwrap();
     assert_eq!(v["total"], 40, "条件に合わない練習の取引は引かない");
+}
+
+/// 契約日は変えず、練習の日付だけを満了の 60 日前へ進めると継続の行が出る。戻すと消える
+#[tokio::test(flavor = "multi_thread")]
+async fn 練習の日付を満了の60日前へ進めると継続の行が出る() {
+    use super::practice::cycle::PracticeFlow;
+    use super::practice::{gate::StageTo, store};
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let today = store::now_at(None).date_naive();
+    let end = today + chrono::Duration::days(180);
+    let props = json!({
+        "dealname": "【練習】架空運輸", "pipeline": "21596025", "dealstage": "52016155",
+        "consultant": "201", "hubspot_owner_id": "101",
+        "contract_start_date": today.to_string(), "contract_expiration_date": end.to_string(),
+        "hs_v2_date_entered_current_stage": chrono::Utc::now().to_rfc3339()
+    });
+    let (client, _st) = start_fake(Fake {
+        objects: vec![(("deals".into(), "7001".into()), props)],
+        ..Default::default()
+    })
+    .await;
+    assert!(store::add(&audit, "7001", "boss@example.com")
+        .await
+        .unwrap());
+    let pf = PracticeFlow::default();
+    let stored = StoredSettings {
+        config: Some(config()),
+        ..Default::default()
+    };
+    pf.flow().set_settings(stored).await;
+    let j24 = || {
+        let snap = pf.flow().snapshot();
+        assert!(snap.as_of.is_some(), "{:?}", snap.problems);
+        (snap.tasks.iter()).any(|t| t.junction == "J24" && t.object_id == "7001")
+    };
+
+    let s = store::load(&audit).await.unwrap();
+    pf.refresh(&client, &audit, &s, &[], false).await;
+    assert!(!j24());
+    let steps = pf.steps(&client, &audit, &s).await.unwrap();
+    assert!(steps.windows(2).all(|w| w[0].date <= w[1].date));
+    let to = (steps.iter().find(|x| x.label == "満了の 60 日前")).unwrap();
+    assert_eq!(to.date, (end - chrono::Duration::days(60)).to_string());
+
+    // 進める: 枠の中で入ったステージの時刻も、練習の日付になる
+    let day = to.date.parse().unwrap();
+    store::set_clock(&audit, Some(day), "boss@example.com")
+        .await
+        .unwrap();
+    let s = store::load(&audit).await.unwrap();
+    pf.refresh(&client, &audit, &s, &[], false).await;
+    assert!(j24(), "{:?}", pf.flow().snapshot().problems);
+    let steps = pf.steps(&client, &audit, &s).await.unwrap();
+    assert!(steps.iter().all(|x| x.date > to.date), "過ぎた日は出さない");
+    let stage = StageTo {
+        pipeline_id: "21596025".into(),
+        stage_id: "52016155".into(),
+        label: "架空".into(),
+    };
+    let none = Default::default();
+    assert!(store::advance(&audit, "7001", None, Some(&stage), &none)
+        .await
+        .unwrap());
+    let s = store::load(&audit).await.unwrap();
+    let at = s.deals[0].values["hs_v2_date_entered_current_stage"].clone();
+    let at = super::detect::parse_hubspot_time(&at.unwrap()).unwrap();
+    assert_eq!(
+        at.with_timezone(&super::detect::jst()).date_naive(),
+        s.clock.unwrap()
+    );
+
+    // 戻す
+    assert!(
+        store::set_clock(&audit, Some(today - chrono::Duration::days(1)), "b")
+            .await
+            .is_err()
+    );
+    store::set_clock(&audit, None, "boss@example.com")
+        .await
+        .unwrap();
+    let s = store::load(&audit).await.unwrap();
+    pf.refresh(&client, &audit, &s, &[], false).await;
+    assert!(!j24());
 }
