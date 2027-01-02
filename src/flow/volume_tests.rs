@@ -655,6 +655,7 @@ fn 前から残っている満了の材料集めは次のmtgの準備にまと�
     ready.key = "J22d:1:0".into();
     ready.junction = "J22d".into();
     tasks.push(ready);
+    let all = tasks.clone();
     let (waiting, done) = (
         ["1".to_string(), "2".into()].into(),
         ["3".to_string()].into(),
@@ -671,6 +672,25 @@ fn 前から残っている満了の材料集めは次のmtgの準備にまと�
     // 準備の行を開くと、継続の提案の下書きも並ぶ
     assert_eq!(folded.len(), 1);
     assert_eq!(folded["J22d:1:0"][0].rule, "J23");
+    // 継続 MTG・続け方を決める行が同じ人に出ていれば、提案はそちらだけに出す
+    for (junction, want) in [("J24", 0), ("J24b", 0), ("J20", 1)] {
+        let mut tasks = all.clone();
+        let mut other = tasks[0].clone();
+        other.key = format!("{junction}:1:0");
+        other.junction = junction.into();
+        tasks.push(other);
+        let mut folded = std::collections::HashMap::new();
+        volume::fold_carried(
+            run.rule("J23"),
+            &mut tasks,
+            run.go_live,
+            &waiting,
+            &done,
+            &mut folded,
+        );
+        assert_eq!(folded.len(), want, "{junction}");
+        assert!(tasks.iter().all(|t| !t.key.starts_with("J23:1:")));
+    }
     assert_eq!(hidden, 1, "準備の行が出るまで待つ分は、件数を知らせる");
     let mut left: Vec<(&str, bool)> = (tasks.iter())
         .map(|t| (t.key.as_str(), t.title.contains("継続の情報を聞く")))

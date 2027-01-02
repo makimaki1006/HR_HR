@@ -21,8 +21,10 @@ use crate::flow::{records, FlowObjectType};
 
 /// 部品 1 つが下書きを作るのを待つ最長 (仮)
 pub(super) const BUILD_LIMIT: Duration = Duration::from_secs(40);
-/// 作れなかった部品・読めなかった記録があるときに覚える時間 (仮)
+/// 読めなかった記録がある・裏で作っている途中のときに覚える時間 (仮)
 const ERROR_TTL: Duration = Duration::from_secs(60);
+/// 作れなかった・待ちきれなかった下書きを覚える時間 (仮)。次に開いたときは作り直し、続けて重なった要求だけをまとめる
+const RETRY_TTL: Duration = Duration::from_secs(5);
 /// 保存された設定を覚える時間
 const SETTINGS_TTL: Duration = Duration::from_secs(60);
 /// 覚える「やること」の数 (周回で作った分は数えない)
@@ -41,9 +43,12 @@ pub static PREBUILD_CALLS: SettingSpec = SettingSpec {
     },
 };
 
-/// 画面で開いたときに使い回す時間。作れなかった・読めなかった・裏で作っている途中なら短くする
-fn view_ttl(short: bool, normal: Duration) -> Duration {
-    if short {
+/// 画面で開いたときに使い回す時間。作れなかった・待ちきれなかった (`retry`) なら次に開いたときに作り直し、
+/// 読めなかった・裏で作っている途中 (`short`) なら短くする
+fn view_ttl(retry: bool, short: bool, normal: Duration) -> Duration {
+    if retry {
+        RETRY_TTL.min(normal)
+    } else if short {
         ERROR_TTL.min(normal)
     } else {
         normal
@@ -337,7 +342,7 @@ impl Drafts {
         limit_files(&mut groups);
         let normal =
             Duration::from_secs(60 * dc.setting(&DRAFT_CACHE_MINUTES).as_u64().unwrap_or(30));
-        let failed = groups.iter().any(|g| g.error.is_some());
+        let retry = (groups.iter()).any(|g| g.error.is_some() || g.drafts.iter().any(|d| d.retry));
         // 裏で AI の答えを待っている下書きは長く覚えない (答えが出た後も、前の「作っています」を出し続けないため)
         let pending = groups.iter().any(|g| g.drafts.iter().any(|d| d.pending));
         let problems = if dc.unread {
@@ -347,7 +352,7 @@ impl Drafts {
         };
         Entry {
             at: Instant::now(),
-            ttl: view_ttl(failed || pending || dc.unread, normal),
+            ttl: view_ttl(retry, pending || dc.unread, normal),
             act_ttl: if dc.unread {
                 ERROR_TTL.min(normal)
             } else {
@@ -525,10 +530,14 @@ mod tests {
     fn drafts_waiting_for_the_ai_are_kept_only_briefly() {
         // AI の答えを待っている下書きを 30 分覚えると、答えが出ても「間に合いませんでした」のまま
         let normal = Duration::from_secs(30 * 60);
-        assert_eq!(view_ttl(true, normal), ERROR_TTL);
-        assert_eq!(view_ttl(false, normal), normal);
+        assert_eq!(view_ttl(false, true, normal), ERROR_TTL);
+        assert_eq!(view_ttl(false, false, normal), normal);
+        // 作れなかった・待ちきれなかった下書きは、次に開いたときに作り直す
+        for short in [true, false] {
+            assert_eq!(view_ttl(true, short, normal), RETRY_TTL);
+        }
         assert_eq!(
-            view_ttl(true, Duration::from_secs(10)),
+            view_ttl(false, true, Duration::from_secs(10)),
             Duration::from_secs(10)
         );
     }
