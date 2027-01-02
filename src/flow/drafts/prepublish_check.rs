@@ -262,6 +262,20 @@ fn plain_text(v: &str) -> String {
         .collect()
 }
 
+/// 原稿を読むのに要る求人票の項目
+pub(crate) const MANUSCRIPT_PROPERTIES: [&str; 4] = [HRH_BODY, AIR_BODY, PREFECTURE, FACTS];
+
+/// 掲載前の確認が見たのと同じ原稿 (HRハッカーの 84 列)。HRハッカーの原稿が無ければ理由を返す
+pub(crate) fn hrh_manuscript(
+    record: Option<&HubSpotRecord>,
+) -> Result<BTreeMap<String, String>, String> {
+    match manuscript(record) {
+        Copy::Hrh { row, .. } => Ok(row),
+        Copy::Air { .. } => Err("AirWork の原稿なので、HRハッカーの CSV は作りません".into()),
+        Copy::None(why) => Err(why),
+    }
+}
+
 fn manuscript(record: Option<&HubSpotRecord>) -> Copy {
     let Some(r) = record else {
         return Copy::None("求人票を読めませんでした。検査していません。".into());

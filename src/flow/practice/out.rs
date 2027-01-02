@@ -20,6 +20,20 @@ pub(super) async fn perform(pass: Pass, audit: Option<AuditDb>) -> Out {
                 Err(_) => Out::Unknown("進めたかどうか確かめられません".into()),
             }
         }
+        // 作った CSV を残すだけ。HRハッカーに入れる操作は、人が先に 1 件試した後に作る
+        Act::HrhackerCsv { listing_id, csv } => {
+            let Some(audit) = audit else {
+                return Out::Failed("記録を残せません".into());
+            };
+            match store::save_hrhacker_csv(&audit, pass.deal_id(), listing_id, csv, pass.by()).await
+            {
+                Ok(()) => Out::Done {
+                    text: "HRハッカーに入れる CSV（練習の店舗・1 行・非公開）を作りました。HRハッカーにはまだ入れていません".into(),
+                    made: String::new(),
+                },
+                Err(_) => Out::Unknown("CSV を残せたかどうか確かめられません".into()),
+            }
+        }
         // 会議・招待・メール・HubSpot への書き込みは、この枠の上に順に作る
         _ => Out::Failed("この動作は、まだ作っていません".into()),
     }

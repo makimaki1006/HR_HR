@@ -7,6 +7,8 @@ use crate::auth::flow_writers::is_address;
 pub const ON: &str = "FLOW_PRACTICE";
 pub const ADDRESSES: &str = "FLOW_PRACTICE_ADDRESSES";
 pub const OWNERS: &str = "FLOW_PRACTICE_OWNERS";
+/// HRハッカーの練習の店舗の番号 (CSV の「店舗id」)。空なら CSV を作らない
+pub const HRHACKER_STORE: &str = "FLOW_PRACTICE_HRHACKER_STORE";
 /// 練習の画面を開ける人 (朝の知らせのオーナーと同じ)
 pub const BOSS: &str = "NOTICE_DM_OWNER_EMAIL";
 
@@ -19,6 +21,8 @@ pub struct PracticeEnv {
     /// 替えてよい担当 (HubSpot の担当者の番号)。空か、1 つでも数字でなければ None
     pub owners: Option<BTreeSet<String>>,
     pub boss: Option<String>,
+    /// HRハッカーの練習の店舗の番号。空か形が違えば None (CSV を作らない)
+    pub hrhacker_store: Option<String>,
 }
 
 /// アドレスを表示・ログに出さない
@@ -48,6 +52,16 @@ impl PracticeEnv {
             get(OWNERS).as_deref(),
             get(BOSS).as_deref(),
         )
+        .with_hrhacker_store(get(HRHACKER_STORE).as_deref())
+    }
+
+    /// HRハッカーの練習の店舗。空・形が違えば None
+    pub fn with_hrhacker_store(mut self, store: Option<&str>) -> Self {
+        self.hrhacker_store = store
+            .map(str::trim)
+            .filter(|s| super::hrhacker::valid_store(s))
+            .map(Into::into);
+        self
     }
 
     pub fn from_values(
@@ -64,6 +78,7 @@ impl PracticeEnv {
                 .map(str::trim)
                 .filter(|s| is_address(s))
                 .map(Into::into),
+            hrhacker_store: None,
         }
     }
 

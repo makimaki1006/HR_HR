@@ -60,6 +60,28 @@ describe('練習の枠', () => {
     expect(calls.at(-1)?.body).toEqual({ deal_id: '7001', drafter: 'practice_meeting', draft_id: '会議@2027-01-06T14:00', done: true, result: '', made: 'm-9' });
   });
 
+  it('HRハッカーの CSV を並べ、作り直すと取引と求人票の番号を送る', async () => {
+    await show({}, { status: 200, body: PRACTICE_FIXTURE });
+    expect(document.body.textContent).toContain('HRハッカーに入れる CSV');
+    expect(screen.getByRole('button', { name: 'CSV を受け取る' })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('作り直す取引'), { target: { value: ' 7001 ' } });
+    fireEvent.change(screen.getByLabelText('作り直す求人票'), { target: { value: '8001' } });
+    click('原稿から作り直す');
+    await vi.waitFor(() => { expect(calls.at(-1)?.url).toBe('/api/flow/practice/hrhacker'); });
+    expect(calls.at(-1)?.body).toEqual({ deal_id: '7001', listing_id: '8001' });
+  });
+
+  it('CSV を渡せなかった理由を出す', async () => {
+    window.history.replaceState(null, '', '/app/admin?view=flow-practice');
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      const body = url.includes('hrhacker-csv') ? { message: '求人id が入っています。CSV は渡していません' } : PRACTICE_FIXTURE;
+      return Promise.resolve(new Response(JSON.stringify(body), { status: url.includes('hrhacker-csv') ? 422 : 200, headers: { 'content-type': 'application/json' } }));
+    }));
+    render(<FlowPracticePanel />);
+    fireEvent.click(await screen.findByRole('button', { name: 'CSV を受け取る' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('CSV は渡していません');
+  });
+
   it('足りない設定を並べる', async () => {
     await show({ ready: false, on: false, problems: ['全体のスイッチが切れています'] });
     expect(screen.getByRole('alert').textContent).toContain('スイッチが切れています');
