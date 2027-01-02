@@ -904,7 +904,7 @@ fn 受け取った件数と配る案の合計が合う() {
     // 担当が空の行は CSV に入れない
     assert_eq!(to_csv(&response.rows, "試し").lines().count(), 1);
     // CSV には、担当の決まった新しい行だけ
-    let cfg = assign(r#"{"fs_assignees":["fs@example.com"]}"#);
+    let cfg = assign(r#"{"fs_assignees":["fs@example.com"],"bpo_assignees":["bpo@example.com"]}"#);
     let assigned = build_response(&data, Some(&hs), &cfg, &limits(), PORTAL).unwrap();
     let csv = to_csv(&assigned.rows, "試し");
     let body = &csv['\u{feff}'.len_utf8()..];
