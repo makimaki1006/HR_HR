@@ -179,7 +179,7 @@ def goto_survey_tab(page):
         t = b.text_content() or ""
         if "媒体" in t:
             try:
-                b.click()
+                b.evaluate("b => b.click()")  # 閉じたまとまりの中でも押せる形
             except Exception:
                 pass
             break

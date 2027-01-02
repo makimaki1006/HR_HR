@@ -112,7 +112,7 @@ def main():
             if "媒体" in (btn.text_content() or ""):
                 survey_btn = btn
                 break
-        survey_btn.click()
+        survey_btn.evaluate("b => b.click()")  # 閉じたまとまりの中でも押せる形
         time.sleep(2)
         for wait_sec in range(20):
             if page.evaluate("!!document.querySelector('input[type=\"file\"]')"):

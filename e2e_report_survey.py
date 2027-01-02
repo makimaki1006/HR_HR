@@ -138,7 +138,7 @@ def main():
             print("  [ERROR] 媒体分析タブボタンが見つからない")
             browser.close()
             return
-        survey_btn.click()
+        survey_btn.evaluate("b => b.click()")  # 閉じたまとまりの中でも押せる形
         clicked = "/tab/survey (real click)"
 
         # HTMXイベント終了を明示的に待機

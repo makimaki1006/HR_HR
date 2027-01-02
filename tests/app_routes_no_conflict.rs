@@ -197,19 +197,22 @@ async fn コンサルダッシュボードは認証の内側にある() {
 /// 存在しないのと同じだった。URL を直接叩けば出る、では使われない。
 ///
 /// 2026-09-30 から、ナビの項目はテンプレートに直書きせず `src/handlers/nav.rs` の
-/// `NAV_DEFS` から Rust が組み立てて `{{NAV_TOP_ITEMS}}` に差し込む (React の `/api/nav` と
-/// 同じ定義)。ここでは `AppState` 無しで組める `render_legacy_nav()` の出力を見る。
+/// `NAV_DEFS` から Rust が組み立てて `{{NAV_MENU}}` に差し込む (React の `/api/nav` と
+/// 同じ定義)。ここでは `AppState` 無しで組める `render_menu()` の出力を見る。
 /// 環境変数で出し分ける項目 (キーワード需要 / 求人票作成) は無い前提 (`NavFeatures::default()`)。
 /// **リンクが書かれているか**だけを見る。
 #[test]
 fn 既存の画面からコンサルへ行ける() {
-    use rust_dashboard::handlers::nav::{nav_items, render_legacy_nav, NavFeatures, NAV_DEFS};
+    use rust_dashboard::handlers::nav::{nav_items, render_menu, MenuHost, NavFeatures, NAV_DEFS};
     let tpl = include_str!("../templates/dashboard_inline.html");
     assert!(
-        tpl.contains("{{NAV_TOP_ITEMS}}"),
-        "templates/dashboard_inline.html にナビの差し込み口 {{{{NAV_TOP_ITEMS}}}} が無い"
+        tpl.contains("{{NAV_MENU}}"),
+        "templates/dashboard_inline.html にナビの差し込み口 {{{{NAV_MENU}}}} が無い"
     );
-    let nav = render_legacy_nav(&nav_items(NAV_DEFS, &NavFeatures::default())).top;
+    let nav = render_menu(
+        &nav_items(NAV_DEFS, &NavFeatures::default()),
+        MenuHost::Shell,
+    );
     assert!(
         nav.contains(r#"href="/consulting""#),
         "旧シェルのナビ (handlers::nav::NAV_DEFS) に /consulting へのリンクが無い。\
@@ -231,16 +234,17 @@ fn 既存の画面からコンサルへ行ける() {
         nav.contains("営業KPI"),
         "ナビから「営業KPI」のラベルが消えている"
     );
-    // 並びも固定する: 営業KPI のすぐ後ろにコンサルKPI
-    let sales = nav.find("営業KPI").unwrap();
-    let consulting = nav.find("コンサルKPI").unwrap();
-    assert!(
-        sales < consulting,
+    // 並びも固定する: 営業KPI のすぐ後ろにコンサルKPI、その次に前の画面
+    let hrefs: Vec<&str> = nav
+        .split(r#"href=""#)
+        .skip(1)
+        .filter_map(|s| s.split('"').next())
+        .collect();
+    let sales = hrefs.iter().position(|h| *h == "/sales-kpi").unwrap();
+    assert_eq!(
+        hrefs.get(sales + 1..sales + 3),
+        Some(["/app/consulting-v2", "/consulting"].as_slice()),
         "営業KPI の隣 (後ろ) にコンサルKPI が無い: {nav}"
-    );
-    assert!(
-        !nav[sales..consulting].contains("<button"),
-        "営業KPI とコンサルKPI の間に別のタブがある: {nav}"
     );
 }
 
