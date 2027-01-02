@@ -735,6 +735,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `FLOW_MEETING_PREP_AI` | `button`・`auto` | 商談の下調べの 1 枚に MiniMax を使い、会社のサイトも読む | `MINIMAX_API_KEY` | `src/flow/drafts/meeting_prep.rs` |
 | `FLOW_MEETING_PREP_AHEAD` | `auto` (`button` では動かない) | 商談の下調べの AI の答えを、営業日の朝 8 時を過ぎた最初の周回のあとに、その日「商談の前日の確認」(J07) の行が出ている商談の分だけ先に作り、その日の終わりまで覚える。1 件 1 日 1 回・同時 2 件・作り始めの間 90 秒・1 日 64 件まで。失敗が 3 回続いたらその日は止める。新しく作り始めるのは 11 時まで | `FLOW_ENABLED=1`・`FLOW_MEETING_PREP_AI` (止まっていれば動かない)・`MINIMAX_API_KEY` | `src/flow/drafts/meeting_prep/prewarm.rs` |
 | `FLOW_ONE_ON_ONE_AI` | `auto` (`button` では呼ばない) | 1on1 の材料に MiniMax のまとめを足す | `MINIMAX_API_KEY` | `src/flow/drafts/one_on_one.rs` |
+| `FLOW_ONE_ON_ONE_AI` | `auto` (`button` では呼ばない) | 1on1 の材料で、名前を開いた人の分だけ MiniMax のまとめを作る (同じ人は 1 日 1 回、同時に 2 人まで) | `MINIMAX_API_KEY` | `src/flow/drafts/one_on_one.rs` |
 | `FLOW_WRITE_OWNER` | なし (何を書いても `off`) | 取引の担当は書かない。案を見せるだけで、人が HubSpot で直す | - | `src/flow/drafts/apo_handover.rs` |
 | `FLOW_WRITE_TARGETS` | なし (何を書いても `off`) | 目標の表には書かない。案をファイルで渡すだけ | - | `src/flow/drafts/targets.rs` |
 

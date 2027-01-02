@@ -67,6 +67,7 @@ export const draftViews: Record<string, View> = {
   meeting_prep: view(() => import("./IndeedImport")),
 
   // 5-4 1on1 の材料
+  one_on_one: view(() => import("./OneOnOne")),
 
   // 5-5 応募数の見込み
 

@@ -2032,8 +2032,15 @@ fn any_ofとowner_in_teamの形の検査() {
 #[test]
 fn ユニット長の決まりは確かめたユニットごとに1つ出る() {
     let mut run = Run::new();
-    // だれも確かめていなければ出さない
-    assert!(run.run("J05b", &[]).tasks.is_empty());
+    // だれも確かめていなければ、仮の 1 チームの 1 行だけ (ほかのユニット長の決まりは出さない)
+    let tasks = run.run("J05b", &[]).tasks;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        super::detect::unit_of_key("J05b", &tasks[0].key),
+        Some(super::rules::PROVISIONAL_UNIT)
+    );
+    assert_ne!(tasks[0].assignee_source, super::AssigneeSource::Confirmed);
+    assert!(run.run("J01c", &[]).tasks.is_empty());
     for (k, v) in [
         ("ユニット長:第1", "lead1@example.com"),
         ("ユニット長:第2", "lead2@example.com"),

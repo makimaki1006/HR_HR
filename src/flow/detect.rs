@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use super::rules::{
     parse_weekday, unit_of_lead, Aggregate, Assignee, CalendarSpec, Condition, DateSource,
-    MonthWindow, ObjectKind, ResolvedRule, RuleKind, UNIT_LEAD,
+    MonthWindow, ObjectKind, ResolvedRule, RuleKind, PROVISIONAL_UNIT, UNIT_LEAD,
 };
 use super::{AssigneeSource, FlowObjectType, FlowTask};
 
@@ -2064,14 +2064,16 @@ fn calendar_tasks(rule: &ResolvedRule, ctx: &DetectCtx) -> Vec<FlowTask> {
     if !rule.rule.for_unit_leads() {
         return task("").into_iter().collect();
     }
-    ctx.roles
-        .iter()
-        .filter_map(|(key, email)| {
-            let unit = unit_of_lead(key)?;
-            let email = email.trim();
-            if email.is_empty() {
-                return None;
-            }
+    let leads: Vec<(&str, &str)> = (ctx.roles.iter())
+        .filter_map(|(key, email)| Some((unit_of_lead(key)?, email.trim())))
+        .filter(|(_, email)| !email.is_empty())
+        .collect();
+    if leads.is_empty() && rule.rule.one_team_until_leads {
+        return task(PROVISIONAL_UNIT).into_iter().collect();
+    }
+    leads
+        .into_iter()
+        .filter_map(|(unit, email)| {
             Some(FlowTask {
                 assignee_email: Some(email.to_string()),
                 assignee_name: Some(UNIT_LEAD.to_string()),
