@@ -1,6 +1,7 @@
 //! 4-4 (前半) 請求書の下書き (J16c、翌月の第 1 営業日)。
 //!
-//! 前の月に「計上済み」に入った取引から作る (今は「MF計上済み」に移っていてもよい)。請求書は送らない・番号は振らない。
+//! HubSpot の債権管理で、請求日が前の月の請求 (支払い 1 回分ごと) から作る。金額 (税込)・期日・番号は債権管理の値を使う。
+//! 請求書は送らない・番号は振らない。前の月に計上したのに債権が 1 件も無い取引は、名前を並べて知らせる。
 //! 分割払いの 2 回目からも漏れないよう、HubSpot の債権管理で、請求日が前の月までなのに「着金待ち」へ動いていない請求も並べる (D199)。
 
 use super::settings::SettingSpec;
@@ -15,16 +16,17 @@ const STAGES: [&str; 2] = ["計上済み", "MF計上済み"];
 pub struct Billing;
 
 fn draft(
-    list: &source::BookedList,
+    list: &[Receivable],
+    cut: bool,
     month: &str,
     settings: &BillingSettings,
 ) -> Result<FlowDraft, DraftError> {
-    let (sources, skipped) = source::invoice_sources(&list.deals);
+    let (sources, skipped) = source::invoice_sources(list);
     let made = billing::draft_invoices(&sources, settings);
     let total: i64 = made.drafts.iter().map(|d| d.total).sum();
     let mut warnings = Vec::new();
-    if list.truncated {
-        warnings.push("取引が多く、読み取りの上限までしか読めていません".to_string());
+    if cut {
+        warnings.push("請求が多く、読み取りの上限までしか読めていません".to_string());
     }
     warnings.extend(skipped);
     warnings.extend(made.skipped);
@@ -49,17 +51,18 @@ fn draft(
             text.into_bytes(),
         )?]
     };
-    let mut body = format!("{month} に計上した取引の請求書の下書きです。送るのは経理です。\n\n");
+    let mut body = format!("HubSpot の債権管理で、請求日が {month} の請求です。送るのは経理です（HR_HR からは送りません）。\n\n");
     for d in &made.drafts {
         body.push_str(&format!(
-            "・{}　{} 円（税込）　期日 {}\n",
+            "・{}　{} 円（税込）　期日 {}　番号 {}\n",
             if d.company.trim().is_empty() {
                 format!("取引 {}", d.deal_id)
             } else {
                 d.company.clone()
             },
             yen_text(d.total),
-            d.due_on.format("%Y-%m-%d")
+            d.due_on.format("%Y-%m-%d"),
+            d.invoice_no.as_deref().unwrap_or("未記入")
         ));
     }
     Ok(FlowDraft {
@@ -74,6 +77,23 @@ fn draft(
         files,
         warnings,
         ..Default::default()
+    })
+}
+
+/// 計上したのに、債権管理に請求が 1 件も無い取引の知らせ
+fn no_receivable(deals: &[source::Booked], has: impl Fn(&str) -> bool) -> Option<String> {
+    let names: Vec<&str> = (deals.iter())
+        .filter(|d| !has(&d.deal_id))
+        .map(|d| d.company.as_str())
+        .collect();
+    let more = names.len().saturating_sub(10);
+    (!names.is_empty()).then(|| {
+        format!(
+            "この月に計上したのに、債権管理に請求が 1 件も無い取引が {} 件あります（{}{}）。下書きに入っていません",
+            names.len(),
+            names[..names.len() - more].join("・"),
+            if more > 0 { format!("・ほか {more} 件") } else { String::new() }
+        )
     })
 }
 
@@ -152,23 +172,32 @@ impl Drafter for Billing {
             let (from, to) = source::month_range(super::accounting_file::task_month(task)?, 1);
             let hs = ctx.hubspot()?;
             let stages = super::accounting_file::stage_ids(hs, &STAGES).await?;
-            let list = source::booked_between(hs, &stages[0], &stages[1], (from, to)).await?;
-            let mut out = vec![draft(
+            let Some(rs) = receivables::stages(hs).await? else {
+                return Err(DraftError(
+                    "HubSpot の「債権管理」のステージが見つからないため、請求書の下書きを作れません"
+                        .into(),
+                ));
+            };
+            let (list, cut) = receivables::billed_between(hs, &rs, (from, to)).await?;
+            let mut first = draft(
                 &list,
+                cut,
                 &from.format("%Y-%m").to_string(),
                 &order_settings::billing(ctx),
-            )?];
-            let left = match receivables::stages(hs).await {
-                Ok(Some(s)) => (receivables::before_billing(hs, &s, By::Billed, to).await).ok(),
-                _ => None,
-            };
-            match left {
-                Some((list, cut)) => out.push(to_send(&list, cut, to)?),
-                None => out[0].warnings.push(
-                    "HubSpot の債権管理を読めなかったので、「着金待ち」へ動かす請求を並べられません".into(),
-                ),
+            )?;
+            // 計上したのに請求が作られていない取引 (HubSpot のワークフローが動いていないなど)
+            let booked = source::booked_between(hs, &stages[0], &stages[1], (from, to)).await?;
+            let ids: Vec<String> = booked.deals.iter().map(|d| d.deal_id.clone()).collect();
+            match receivables::with_any(hs, &rs, &ids).await {
+                Ok(there) => first
+                    .warnings
+                    .extend(no_receivable(&booked.deals, |id| there.contains(id))),
+                Err(_) => first
+                    .warnings
+                    .push("計上したのに請求が無い取引があるかは、確かめられませんでした".into()),
             }
-            Ok(out)
+            let (left, cut) = receivables::before_billing(hs, &rs, By::Billed, to).await?;
+            Ok(vec![first, to_send(&left, cut, to)?])
         })
     }
 }
@@ -179,24 +208,32 @@ mod tests {
 
     #[test]
     fn 前の月の分を_番号を振らずに下書きにする() {
-        let list = source::BookedList {
-            deals: vec![source::Booked {
-                deal_id: "1".into(),
-                company: "株式会社架空".into(),
-                plan: "架空プラン".into(),
-                amount: Some(110_000),
-                entered: "2026-12-03".parse().ok(),
-                stage: String::new(),
-            }],
-            truncated: false,
-        };
-        let d = draft(&list, "2026-12", &BillingSettings::default()).unwrap();
+        use crate::flow::receivables::tests::bill_of;
+        // 請求金額 (税込)・期日は債権管理の値
+        let list = [bill_of(
+            "1",
+            "株式会社架空",
+            110_000,
+            "52019780",
+            "2026-12-31",
+        )];
+        let d = draft(&list, false, "2026-11", &BillingSettings::default()).unwrap();
+        let text = String::from_utf8(d.files[0].content().to_vec()).unwrap();
+        for want in [
+            "小計（税抜）: 100,000 円",
+            "合計（税込）: 110,000 円",
+            "期日: 2026-12-31",
+            "登録番号: （未記入）",
+            "請求書番号: （未記入）",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
         assert!(
             d.title.contains("1 件") && d.title.contains("110,000"),
             "{}",
             d.title
         );
-        assert_eq!(d.files[0].name, "請求書の下書き_2026-12.txt");
+        assert_eq!(d.files[0].name, "請求書の下書き_2026-11.txt");
         assert!(d
             .warnings
             .iter()
@@ -206,6 +243,25 @@ mod tests {
         assert_eq!(
             (a.to_string(), b.to_string()),
             ("2026-12-01".into(), "2026-12-31".into())
+        );
+    }
+
+    #[test]
+    fn 計上したのに請求が無い取引だけを名前で知らせる() {
+        let deal = |id: &str| source::Booked {
+            deal_id: id.into(),
+            company: format!("架空{id}"),
+            plan: String::new(),
+            amount: Some(1),
+            entered: None,
+            stage: "a".into(),
+        };
+        let deals: Vec<_> = (0..12).map(|i| deal(&i.to_string())).collect();
+        assert_eq!(no_receivable(&deals, |_| true), None);
+        let t = no_receivable(&deals, |id| id == "0").unwrap();
+        assert!(
+            t.contains("11 件") && t.contains("架空1・") && t.contains("ほか 1 件"),
+            "{t}"
         );
     }
 }

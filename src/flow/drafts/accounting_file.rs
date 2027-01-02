@@ -5,8 +5,10 @@
 //! もう「MF計上済み」へ移った取引は、会計ソフトに入れ終えているので入れない (売上が二重に立つ)。件数だけを出す。
 //! 前の回より前から残っている取引・次の回に入る取引・「計上待ち」は、件数だけを出す。
 //! 会計ソフトには登録しない (経理が取り込む)。
+//!
+//! 売上額が税抜かは、作るたびに HubSpot の債権管理の請求金額 (税込) の合計と突き合わせ、合う割合と合わない取引を出す。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Duration, NaiveDate};
 
@@ -15,6 +17,8 @@ use super::*;
 use crate::flow::detect::BusinessCalendar;
 use crate::flow::order::accounting_file::{self, AccountingFile};
 use crate::flow::order::{billing::yen_text, settings as order_settings, source};
+use crate::flow::order::{AmountBasis, MoneySettings};
+use crate::flow::receivables::{self, Receivable};
 use crate::flow::rules::{CalendarSpec, FlowConfig};
 
 pub static DRAFTER: Accounting = Accounting;
@@ -130,10 +134,114 @@ fn notes(read: &Read, (from, to): (NaiveDate, NaiveDate)) -> Vec<String> {
     out
 }
 
+/// 売上額と、債権管理の請求金額 (税込) の突き合わせ
+#[derive(Debug, Default, PartialEq)]
+struct Cross {
+    /// 税抜とみなすと合う・税込とみなすと合う
+    exclusive: usize,
+    inclusive: usize,
+    /// 今の設定で合わない取引 (人に見せる文)
+    differ: Vec<String>,
+    /// 請求がまだ無い・請求金額が空
+    none: usize,
+}
+
+fn cross(
+    deals: &[source::Booked],
+    bills: &HashMap<String, Vec<Receivable>>,
+    money: &MoneySettings,
+) -> Cross {
+    let rate = money.class("").map_or(0, |c| c.rate_bp);
+    let as_basis = |amount_basis| MoneySettings {
+        amount_basis,
+        ..money.clone()
+    };
+    let (ex, inc) = (
+        as_basis(AmountBasis::Exclusive),
+        as_basis(AmountBasis::Inclusive),
+    );
+    let mut out = Cross::default();
+    for d in deals {
+        let Some(amount) = d.amount else {
+            continue;
+        };
+        let billed: Vec<i64> = (bills.get(&d.deal_id).into_iter().flatten())
+            .filter(|r| !r.stage.contains("キャンセル"))
+            .filter_map(|r| r.amount)
+            .collect();
+        if billed.is_empty() {
+            out.none += 1;
+            continue;
+        }
+        // 分割の 1 回ごとに 1 円までの端数を許す
+        let (sum, slack) = (billed.iter().sum::<i64>(), billed.len() as i64);
+        let fits = |m: &MoneySettings| (m.split_amount(amount, rate).2 - sum).abs() <= slack;
+        out.exclusive += usize::from(fits(&ex));
+        out.inclusive += usize::from(fits(&inc));
+        if !fits(money) {
+            out.differ.push(format!(
+                "{}: 売上額 {} 円（税込にすると {} 円）・請求金額の合計 {} 円（{} 回分）",
+                d.company,
+                yen_text(amount),
+                yen_text(money.split_amount(amount, rate).2),
+                yen_text(sum),
+                billed.len()
+            ));
+        }
+    }
+    out
+}
+
+/// 本文に足す、突き合わせの結果
+fn cross_text(c: &Cross, n: usize) -> String {
+    const SHOWN: usize = 20;
+    let seen = n - c.none;
+    let mut t = format!(
+        "\nHubSpot の債権管理の請求金額（税込）との突き合わせ:\n・売上額を税抜とみなすと合う: {seen} 件中 {} 件\n・税込とみなすと合う: {seen} 件中 {} 件\n",
+        c.exclusive, c.inclusive
+    );
+    if c.none > 0 {
+        t.push_str(&format!("・請求がまだ無い・金額が空: {} 件\n", c.none));
+    }
+    if !c.differ.is_empty() {
+        t.push_str(&format!("合わない取引 {} 件:\n", c.differ.len()));
+        for d in c.differ.iter().take(SHOWN) {
+            t.push_str(&format!("・{d}\n"));
+        }
+        if c.differ.len() > SHOWN {
+            t.push_str(&format!("（ほかに {} 件）\n", c.differ.len() - SHOWN));
+        }
+    }
+    t
+}
+
+/// 仮の値で入れている所 (経理が決めるまで)
+fn provisional(s: &accounting_file::AccountingSettings) -> String {
+    use accounting_file::{Bookkeeping, DatePolicy};
+    let day = match s.date_policy {
+        DatePolicy::MonthEnd => "計上月の末日",
+        DatePolicy::FirstDay => "計上月の初日",
+    };
+    let books = match s.bookkeeping {
+        Bookkeeping::TaxInclusive => "税込",
+        Bookkeeping::TaxExclusiveInner => "税抜（内税）",
+        Bookkeeping::TaxExclusiveSeparate => "税抜（別記）",
+    };
+    format!(
+        "\n仮の値で入れている所（経理が決めたら設定で直します）:\n・借方勘定科目: {}（税区分 {}）\n・貸方勘定科目: {}（税区分 {}）\n・取引日: {day}\n・経理方式: {books}\n・文字コード: {}\n",
+        s.debit_account,
+        s.debit_tax_class,
+        s.credit_account,
+        s.money.class("").map_or("未設定", |c| c.name.as_str()),
+        s.encoding.label(),
+    )
+}
+
 fn draft(
     read: &Read,
     range: (NaiveDate, NaiveDate),
     settings: &accounting_file::AccountingSettings,
+    bills: Option<&HashMap<String, Vec<Receivable>>>,
 ) -> Result<FlowDraft, DraftError> {
     let list = &read.list;
     let (entries, skipped) = source::accounting_entries(&list.deals);
@@ -146,7 +254,7 @@ fn draft(
         );
     }
     warnings.push(
-        "計上月の項目が HubSpot に無いので、「計上済み」に入った日の月で代わりにしています".into(),
+        "計上月は仮に、「計上済み」に入った日の月にしています（HubSpot に計上月の項目はありません。会計ソフトへ移すのも、ほぼその月のうちか翌月の初めです）".into(),
     );
     warnings.extend(notes(read, range));
     warnings.extend(skipped);
@@ -167,7 +275,26 @@ fn draft(
     for (m, n) in &months {
         body.push_str(&format!("・{m}: {n} 件\n"));
     }
-    body.push_str(&format!("\n列の形: {}\n", file.format_source));
+    match bills {
+        Some(b) => {
+            let c = cross(&list.deals, b, &settings.money);
+            if !c.differ.is_empty() {
+                warnings.push(format!(
+                    "売上額が、債権管理の請求金額と合わない取引が {} 件あります（本文に並べています）",
+                    c.differ.len()
+                ));
+            }
+            body.push_str(&cross_text(
+                &c,
+                list.deals.iter().filter(|d| d.amount.is_some()).count(),
+            ));
+        }
+        None => warnings.push(
+            "HubSpot の債権管理を読めなかったので、請求金額との突き合わせはしていません".into(),
+        ),
+    }
+    body.push_str(&provisional(settings));
+    body.push_str(&format!("\n列の形（仮）: {}\n", file.format_source));
     if !file.undecided.is_empty() {
         body.push_str("\n空のままの列:\n");
         for u in &file.undecided {
@@ -253,7 +380,15 @@ impl Drafter for Accounting {
             let list = source::entered_done_between(hs, &stages[0], &stages[1], range).await?;
             let now = source::booked_now(hs, &[stages[0].clone(), stages[2].clone()]).await?;
             let read = Read::new(list, now, stages);
-            Ok(vec![draft(&read, range, &order_settings::accounting(ctx))?])
+            let ids: Vec<String> = (read.list.deals.iter())
+                .map(|d| d.deal_id.clone())
+                .collect();
+            let bills = match receivables::stages(hs).await {
+                Ok(Some(s)) => receivables::bills_of(hs, &s, &ids).await.ok(),
+                _ => None,
+            };
+            let settings = order_settings::accounting(ctx);
+            Ok(vec![draft(&read, range, &settings, bills.as_ref())?])
         })
     }
 }
@@ -354,9 +489,9 @@ mod tests {
             vec!["done".into(), "mf".into(), "waiting".into()],
         );
         let range = (d("2026-11-25"), d("2026-12-22"));
-        let out = draft(&read, range, &Default::default()).unwrap();
+        let out = draft(&read, range, &Default::default(), None).unwrap();
         assert!(
-            out.title.contains("2 件") && out.title.contains("330,000"),
+            out.title.contains("2 件") && out.title.contains("363,000"),
             "{}",
             out.title
         );
@@ -391,9 +526,47 @@ mod tests {
         assert_eq!(out.audience, FlowAudience::Owner);
         // 読み切れていないファイルは渡さない
         read.list.truncated = true;
-        assert!(draft(&read, range, &Default::default())
+        assert!(draft(&read, range, &Default::default(), None)
             .unwrap()
             .files
             .is_empty());
+    }
+
+    #[test]
+    fn 売上額を税抜とみなすと請求金額の合計と合うかを数える() {
+        use crate::flow::receivables::tests::bill;
+        let deal = |id: &str, amount: i64| source::Booked {
+            company: format!("架空{id}"),
+            ..deal(id, Some(amount), "2026-12-01", "done")
+        };
+        // 1 = 3 回の分割で税抜と合う、2 = 税込と合う、3 = どちらでもない、4 = 請求がまだ無い
+        let deals = [
+            deal("1", 100_000),
+            deal("2", 110_000),
+            deal("3", 50_000),
+            deal("4", 1),
+        ];
+        let bills = HashMap::from([
+            (
+                "1".to_string(),
+                vec![bill(36_666), bill(36_666), bill(36_667)],
+            ),
+            ("2".to_string(), vec![bill(110_000)]),
+            ("3".to_string(), vec![bill(70_000)]),
+            ("4".to_string(), vec![]),
+        ]);
+        let c = cross(&deals, &bills, &MoneySettings::default());
+        assert_eq!(
+            (c.exclusive, c.inclusive, c.none, c.differ.len()),
+            (1, 1, 1, 2)
+        );
+        let t = cross_text(&c, deals.len());
+        assert!(t.contains("税抜とみなすと合う: 3 件中 1 件"), "{t}");
+        assert!(
+            t.contains(
+                "架空3: 売上額 50,000 円（税込にすると 55,000 円）・請求金額の合計 70,000 円"
+            ),
+            "{t}"
+        );
     }
 }
