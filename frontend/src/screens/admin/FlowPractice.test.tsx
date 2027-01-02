@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FlowPractice } from '../../generated/FlowPractice';
 import { FlowPracticePanel, PRACTICE_FIXTURE } from './FlowPractice';
+import { HANDOVER_FIXTURE } from './PracticeHandover';
 import { parseAdminRoute } from './route';
 
 const calls: { url: string; method: string; body: unknown }[] = [];
@@ -12,6 +13,7 @@ async function show(data: Partial<FlowPractice> = {}, write?: { status: number; 
   calls.length = 0;
   vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
+    if (url.includes('/handover')) return Promise.resolve(new Response(JSON.stringify(HANDOVER_FIXTURE), { status: 200, headers: { 'content-type': 'application/json' } }));
     calls.push({ url, method, body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
     const r = method === 'GET' || write === undefined ? { status: 200, body: { ...PRACTICE_FIXTURE, ...data } } : write;
     return Promise.resolve(new Response(JSON.stringify(r.body), { status: r.status, headers: { 'content-type': 'application/json' } }));

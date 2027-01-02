@@ -13,6 +13,7 @@
 //! - [`store`]: 練習の一覧・止めるボタン・実行の記録 (監査 Turso)
 //! - [`gate`]: 門と、通った印 [`gate::Pass`] (門だけが作れる)
 //! - [`crm`]: CRM の画面・下書きの書き込みを、HubSpot へ送らず枠の記録に回す所
+//! - [`handover`]: アポの引き渡し (担当替え → Zoom の会議) を続けて動かす所
 //! - [`out`]: 外へ出す所。`Pass` が無いと呼べない。**外へ出す処理はこのファイルにだけ足す** (試験で見張る)
 //! - [`routes`]: オーナーだけの画面の API
 //!
@@ -23,10 +24,13 @@
 pub mod config;
 pub mod crm;
 pub mod gate;
+pub mod handover;
 mod out;
 pub mod routes;
 pub mod store;
 
+#[cfg(test)]
+mod handover_tests;
 #[cfg(test)]
 mod tests;
 

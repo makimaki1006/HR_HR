@@ -66,7 +66,10 @@ async fn frame(
         .run(deal_id, operation_id, Act::Frame { stage, values }, by)
         .await?;
     match r.action.state {
-        FlowActionState::Done => Ok(out),
+        FlowActionState::Done => {
+            super::handover::after_frame(state, env, deal_id);
+            Ok(out)
+        }
         _ => Err(Stopped(r.action.result)),
     }
 }

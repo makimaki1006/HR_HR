@@ -742,8 +742,10 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | 変数 | デフォルト | 用途 | 未設定時影響 | 参照 |
 |------|----------|------|-------------|------|
 | `FLOW_PRACTICE` | - | `1` で練習の枠を使う (ほかの値は切)。入っている間、練習の一覧の取引への CRM の保存・下書きの書き込み・反映待ちの再送は、HubSpot へ送らず枠の記録に回る | 何も動かない。ほかの処理は一覧も読まない | `src/flow/practice/config.rs` |
-| `FLOW_PRACTICE_ADDRESSES` | - | 送ってよいアドレス (カンマ区切り、完全一致。大文字小文字も見る)。宛先・CC・BCC・カレンダーのゲスト・会議の持ち主・送り主の全部をこれで確かめる | 空か 1 つでも書き方が違えば、全部止まる | 同上 |
+| `FLOW_PRACTICE_ADDRESSES` | - | 送ってよいアドレス (カンマ区切り、完全一致。大文字小文字も見る)。宛先・CC・BCC・カレンダーのゲスト・会議の持ち主・送り主の全部をこれで確かめる。**会議は FS 本人の Zoom で作るので、FS 役の HubSpot の担当者のメールも入れる** | 空か 1 つでも書き方が違えば、全部止まる | 同上 |
 | `FLOW_PRACTICE_OWNERS` | - | 替えてよい担当 (HubSpot の担当者の番号、カンマ区切り) | 空か 1 つでも数字でなければ、全部止まる | 同上 |
+
+アポの引き渡しで会議を作るには、`ZOOM_ACCOUNT_ID` / `ZOOM_CLIENT_ID` / `ZOOM_CLIENT_SECRET` の鍵に `meeting:write:meeting:admin` と `meeting:read:list_meetings:admin` が要る (`FLOW_ZOOM_CREATE` は使わない)。
 
 画面を開ける・練習の取引を動かせるのは、管理者のうち `NOTICE_DM_OWNER_EMAIL` の人だけ。
 

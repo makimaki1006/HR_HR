@@ -669,6 +669,12 @@ pub fn meeting_id(base: &str, at: chrono::DateTime<chrono::FixedOffset>) -> Stri
     )
 }
 
+/// 管理者が保存した設定の今の値 (下書きの外から読むとき)
+pub(crate) async fn setting_of(audit: &AuditDb, spec: &SettingSpec) -> Value {
+    let stored = build::Drafts::global().stored(Some(audit)).await;
+    settings::effective(spec, stored.get(spec.key))
+}
+
 /// [`meeting_id`] で作った `id` を (名前, 日時) に分ける
 pub fn split_meeting_id(id: &str) -> Option<(&str, chrono::NaiveDateTime)> {
     let (base, at) = id.split_once('@')?;
