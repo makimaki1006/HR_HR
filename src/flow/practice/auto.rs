@@ -158,13 +158,12 @@ impl Facts {
     }
 
     /// 送る時が来ている文と、材料が足りず送れない文 (送ったかどうかは見ない)。
-    /// `now` は練習の時計、`real` は実際の時計。`any_hour` は、オーナーが押したとき (朝の文も、時間によらず出す)
+    /// `now` は練習の時計。`any_hour` は、オーナーが押したとき (朝の文も、時間によらず出す)
     pub fn plan(
         &self,
         us: &Us,
         cal: &BusinessCalendar,
         now: DateTime<FixedOffset>,
-        real: DateTime<FixedOffset>,
         any_hour: bool,
     ) -> Vec<Item> {
         let mut out = Vec::new();
@@ -214,7 +213,7 @@ impl Facts {
         now: DateTime<FixedOffset>,
         real: DateTime<FixedOffset>,
     ) -> Vec<(Errand, Letter)> {
-        (self.plan(us, cal, now, real, false).into_iter())
+        (self.plan(us, cal, now, false).into_iter())
             .filter_map(|i| match i {
                 Item::Ready(e, l) if self.open(&e, real) => Some((e, *l)),
                 _ => None,
@@ -228,9 +227,8 @@ impl Facts {
         us: &Us,
         cal: &BusinessCalendar,
         now: DateTime<FixedOffset>,
-        real: DateTime<FixedOffset>,
     ) -> Vec<(String, String)> {
-        (self.plan(us, cal, now, real, false).into_iter())
+        (self.plan(us, cal, now, false).into_iter())
             .filter_map(|i| match i {
                 Item::Wait(name, why) => Some((name, why)),
                 Item::Ready(..) => None,
@@ -448,7 +446,7 @@ pub(super) async fn tick(gate: &Gate, us: &Us, cal: &BusinessCalendar) -> Result
                 continue;
             }
         };
-        for (name, why) in facts.waits(us, cal, now, real) {
+        for (name, why) in facts.waits(us, cal, now) {
             store::log_wait(audit, &deal.id, &name, &why).await;
         }
         for (errand, letter) in facts.due(us, cal, now, real) {
@@ -494,7 +492,7 @@ pub(super) async fn resend(
     if last != Some(FlowActionState::Failed) {
         return Err("「できなかった」文ではありません".into());
     }
-    for item in facts.plan(us, cal, now, real, true) {
+    for item in facts.plan(us, cal, now, true) {
         match item {
             Item::Ready(e, l) if e.name() == name => {
                 // 門で断られた分も、記録の行になる

@@ -268,6 +268,60 @@ fn 応募の受付() {
     assert_eq!(names(&f, now(1, 17, 23)), ["応募の受付 9001"]);
 }
 
+async fn fake_hubspot() -> Arc<HubSpotClient> {
+    async fn hs(req: Request<Body>) -> Response {
+        let path = req.uri().path().to_string();
+        let assoc = |from: &str, to: &[&str]| {
+            let to: Vec<_> = to
+                .iter()
+                .map(|i| json!({"toObjectId": i.parse::<u64>().unwrap(), "associationTypes": []}))
+                .collect();
+            json!({"results": [{"from": {"id": from}, "to": to}]})
+        };
+        Json(match path.as_str() {
+            "/crm/v3/objects/deals/7001" | "/crm/v3/objects/deals/7003" => json!({"id": path.rsplit('/').next(), "properties": {
+                "dealname": "【練習】架空", "consultant": "501",
+                "hubspot_owner_id": null, "scheduled_business_meeting_date": null, "bpo_23": null, "jikan": null},
+                "associations": {"contacts": {"results": [{"id": "31", "type": "deal_to_contact"}, {"id": "32", "type": "deal_to_contact"}]},
+                                 "companies": {"results": [{"id": "41", "type": "deal_to_company"}]}}}),
+            "/crm/v3/objects/companies/batch/read" => json!({"results": [{"id": "41", "properties": {"name": "株式会社みほん食品"}}]}),
+            "/crm/v3/objects/contacts/batch/read" => json!({"results": [
+                {"id": "31", "properties": {"lastname": "見本", "firstname": "花子", "email": "boss+kokyaku@example.com"}},
+                {"id": "32", "properties": {"lastname": "別人", "firstname": null, "email": "real@example.jp"}}]}),
+            "/crm/v3/owners/501" => json!({"id": "501", "lastName": "練習", "firstName": "花子", "email": "boss@example.com"}),
+            p if p.ends_with("/0-420/batch/read") => json!({"results": [
+                assoc("7001", &["61"])["results"][0], assoc("7003", &["61"])["results"][0]]}),
+            p if p.ends_with("/0-421/batch/read") && p.contains("associations") => assoc("61", &["71", "72", "73"]),
+            "/crm/v3/objects/0-421/batch/read" => {
+                let a = |id: &str, mail: &str, at: &str| json!({"id": id, "properties": {"ouboshashimei": "練習 一郎",
+                    "meeruadoresu": mail, "oubosaki_kyuujin_title": "架空の求人", "hs_createdate": at}});
+                json!({"results": [a("71", "boss+oubo@example.com", "2099-01-01T00:00:00Z"),
+                    a("72", "real@example.jp", "2099-01-01T00:00:00Z"), a("73", "boss+oubo@example.com", "2020-01-01T00:00:00Z")]})
+            }
+            p => panic!("{p}"),
+        })
+        .into_response()
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, Router::new().fallback(hs))
+            .await
+            .unwrap()
+    });
+    Arc::new(
+        HubSpotClient::new(
+            "k".into(),
+            &base,
+            ClientOptions {
+                max_retries: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    )
+}
+
 /// 材料を読んで送る所まで。本物の顧客・応募者のアドレスが混ざっていても、許した 2 つにだけ送る
 #[tokio::test(flavor = "multi_thread")]
 async fn 読んで送るのは_許した相手にだけ() {
@@ -409,7 +463,7 @@ async fn 二つの取引に付いた応募は1通_できなかった文は押し
 fn 材料が足りなければ_理由を1回だけ残す() {
     let cal = calendar(&[]);
     let why = |f: &Facts, n| -> Vec<String> {
-        let w = f.waits(&us(), &cal, n, n);
+        let w = f.waits(&us(), &cal, n);
         w.into_iter().map(|(n, w)| format!("{n}: {w}")).collect()
     };
     let (fri, before) = (now(1, 15, 9), now(1, 14, 12));
