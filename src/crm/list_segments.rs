@@ -514,6 +514,12 @@ async fn read_pipeline(
             if let Some(id) = d.get("id").and_then(Value::as_str) {
                 last = Some(id.to_string());
             }
+            if last
+                .as_deref()
+                .is_some_and(crate::flow::practice::exclude::is_out)
+            {
+                continue;
+            }
             let p = |k: &str| {
                 d.pointer(&format!("/properties/{k}"))
                     .and_then(Value::as_str)

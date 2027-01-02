@@ -666,6 +666,37 @@ async fn 接触件数と日程設定件数は接触入力者ごとに今日更�
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn 練習の取引は_接触にもアポにも数えない() {
+    use crate::flow::practice::exclude::tests::{these, ONLY};
+    let t = day_start();
+    let fake = || {
+        let mut f = FakeHs::default();
+        f.flag_deals = vec![
+            flag("71", "7", Some("7"), true, 1, t + 10),
+            flag("72", "7", Some("7"), true, 1, t + 10),
+        ];
+        f.deals = vec![
+            ("71".into(), "7".into(), t + 10),
+            ("72".into(), "7".into(), t + 10),
+        ];
+        f
+    };
+    for (practice, n) in [(vec!["71"], 1), (vec![], 2)] {
+        let (client, _st) = start_hs(fake()).await;
+        let mut searches = 0;
+        let (day, end) = (t, t + 86_400_000);
+        let got = ONLY
+            .scope(
+                these(&practice),
+                fetch_appointments(&client, day, end, &mut searches),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got["7"], n, "{practice:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn 接触が200件を超えてもページを送って全部数える() {
     let t = day_start();
     let mut f = FakeHs::default();
