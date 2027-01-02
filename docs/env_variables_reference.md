@@ -724,7 +724,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `FLOW_WRITE_YOMI` | `button` | 商談メモから出した案 (ヨミのステージ・次回アクション日) を取引に書くボタン | `CRM_WRITES_ENABLED` | `src/flow/drafts/meeting_followup.rs` |
 | `FLOW_WRITE_STAGES` | `button` | 「商談実施処理」「商談未実施処理」へ移すボタンと、次回架電日を書くボタン。未実施は記録から決めず、人が分かったときだけ押す | `CRM_WRITES_ENABLED` | `src/flow/drafts/bpo_outcome.rs` |
 | `FLOW_WRITE_REPORT_DRAFT` | `button` | 定期 MTG の報告書の下書きを取引に保存するボタン | `CRM_WRITES_ENABLED` | `src/flow/drafts/regular_report.rs` |
-| `FLOW_ZOOM_CREATE` | `button` | アポの引き継ぎで Zoom の会議を作るボタン | `ZOOM_ACCOUNT_ID`・`ZOOM_CLIENT_ID`・`ZOOM_CLIENT_SECRET` と、Zoom のアプリに会議を作る・予定を読む権限 | `src/flow/drafts/apo_handover.rs` |
+| `FLOW_ZOOM_CREATE` | `button` | アポの引き継ぎで Zoom の会議を作るボタン | `ZOOM_ACCOUNT_ID`・`ZOOM_CLIENT_ID`・`ZOOM_CLIENT_SECRET` と、Zoom のアプリに会議を作る・予定を読む権限。足りているかは、管理者の「土台の止まりの見張り」の「Zoom 会議を作る権限」の行に出る (権限の名前だけを見る。会議は作らない) | `src/flow/drafts/apo_handover.rs` |
 | `FLOW_ZOOM_CREATE_FIRST_MTG` | `button` | 初回 MTG の Zoom の会議を作るボタン | `FLOW_ZOOM_CREATE` と同じ | `src/flow/drafts/first_meeting.rs` |
 | `FLOW_MAEKAKU_SLACK` | `button`・`auto` | 前日確認のまとめの投稿 | `FLOW_ENABLED=1`・監査 DB・Bot のトークン・投稿先のチャンネル (Bot を入れておく)。`auto` で、営業日の朝に今日と翌営業日の商談を、夕方に翌営業日の商談を 1 通ずつ送る (時刻は設定 `maekaku.slack_time` 既定 08:00 と `maekaku.evening_time` 既定 16:00。夕方は空にすると送らない)。「送れた」と言えない日 (出ていない・届いたか分からない・始められない) は、理由を付けて管理者の「土台の止まりの見張り」とオーナーの朝の知らせに出る | `src/flow/drafts/premeeting.rs` |
 | `FLOW_MAEKAKU_AI` | `auto` (`button` では呼ばない) | 前日確認の判定に MiniMax を使う。通話の文字起こしが HubSpot に残っていなければ Zoom から取る (HubSpot には書かない)。呼ぶのは、人が下書きを開いたときと、`FLOW_MAEKAKU_SLACK=auto` のまとめを作るとき。1 通話につき 1〜2 回 | `MINIMAX_API_KEY`・`ZOOM_ACCOUNT_ID`・`ZOOM_CLIENT_ID`・`ZOOM_CLIENT_SECRET` (Zoom が無いと、多くの取引が「要確認」になる) | `src/flow/drafts/premeeting.rs` |
