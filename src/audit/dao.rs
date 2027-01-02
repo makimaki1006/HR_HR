@@ -575,6 +575,15 @@ pub fn purge_old_activity(audit: &AuditDb) -> Result<(), String> {
         &[&cutoff],
     )?;
     audit.turso().execute(
+        "DELETE FROM apo_judge_quotes WHERE judged_at < ?1",
+        &[&cutoff],
+    )?;
+    let preps_cutoff = (chrono::Utc::now() - chrono::Duration::days(90)).to_rfc3339();
+    audit.turso().execute(
+        "DELETE FROM flow_meeting_preps WHERE made_at < ?1",
+        &[&preps_cutoff],
+    )?;
+    audit.turso().execute(
         "DELETE FROM flow_indeed_sets WHERE imported_at < ?1",
         &[&cutoff],
     )?;
