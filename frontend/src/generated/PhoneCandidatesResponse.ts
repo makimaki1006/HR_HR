@@ -28,6 +28,10 @@ stopped_deals: number,
  */
 blocked_phones: number, 
 /**
+ * 同じ番号の取引が多すぎて、架電禁止の印が無いかを確かめきれず、外した番号
+ */
+unsure_phones: number, 
+/**
  * この回にサイトを読み終えた会社 / 読む会社
  */
 sites_done: number, sites_total: number, message: string | null, rows: Array<PhoneRow>, };

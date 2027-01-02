@@ -186,6 +186,8 @@ pub struct PhoneCandidatesResponse {
     pub stopped_deals: u32,
     /// 架電禁止・ブロックの印がある取引に付いていて、外した番号
     pub blocked_phones: u32,
+    /// 同じ番号の取引が多すぎて、架電禁止の印が無いかを確かめきれず、外した番号
+    pub unsure_phones: u32,
     /// この回にサイトを読み終えた会社 / 読む会社
     pub sites_done: u32,
     pub sites_total: u32,
@@ -512,6 +514,8 @@ fn record_of(v: &Value) -> HubSpotRecord {
 #[derive(Default)]
 struct NumberMarks {
     blocked: HashSet<String>,
+    /// 付いている取引が多すぎて、印が無いと確かめきれない番号
+    unsure: HashSet<String>,
     notes: HashMap<String, Vec<String>>,
 }
 
@@ -538,16 +542,19 @@ impl NumberMarks {
         }
     }
 
-    /// 架電禁止の印がある番号を外し、残りに注意を添える。外した番号の数を返す
-    fn apply(&self, list: &mut Vec<PhoneCandidate>) -> u32 {
-        let mut out = HashSet::new();
+    /// 架電禁止の印がある番号と、確かめきれない番号を外し、残りに注意を添える。外した番号の数を返す
+    fn apply(&self, list: &mut Vec<PhoneCandidate>) -> Dropped {
+        let (mut blocked, mut unsure) = (HashSet::new(), HashSet::new());
         list.retain(|c| {
             let d = digits(&c.phone);
-            let keep = !self.blocked.contains(&d);
-            if !keep {
-                out.insert(d);
+            if self.blocked.contains(&d) {
+                blocked.insert(d);
+            } else if self.unsure.contains(&d) {
+                unsure.insert(d);
+            } else {
+                return true;
             }
-            keep
+            false
         });
         for c in list {
             for n in self.notes.get(&digits(&c.phone)).into_iter().flatten() {
@@ -556,17 +563,58 @@ impl NumberMarks {
                 }
             }
         }
-        out.len() as u32
+        Dropped {
+            blocked: blocked.len() as u32,
+            unsure: unsure.len() as u32,
+        }
     }
 }
 
+/// 候補から外した番号の数
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Dropped {
+    /// 架電禁止・ブロックの印がある取引に付いている
+    blocked: u32,
+    /// 付いている取引が多すぎて、確かめきれない
+    unsure: u32,
+}
+
+impl Dropped {
+    fn add(&mut self, other: Self) {
+        self.blocked += other.blocked;
+        self.unsure += other.unsure;
+    }
+
+    fn any(self) -> bool {
+        self.blocked + self.unsure > 0
+    }
+
+    /// 行の注意に足す。サイトを読んだ後も残り、同じ文は重ねない
+    fn note(self, notices: &mut Vec<String>) {
+        for (n, text) in [
+            (self.blocked, DROPPED_BLOCKED),
+            (self.unsure, DROPPED_UNSURE),
+        ] {
+            if n > 0 && !notices.iter().any(|x| x == text) {
+                notices.push(text.into());
+            }
+        }
+    }
+}
+
+const DROPPED_BLOCKED: &str =
+    "架電禁止の印がある取引の番号が見つかったため、外しました。同じ番号を入れないでください";
+const DROPPED_UNSURE: &str =
+    "同じ番号の取引が多く、架電禁止の印が無いかを確かめきれない番号を外しました";
+
 /// 1 回の検索に入れる番号の数 (検索の本文は 3,000 文字まで)
 const NUMBERS_AT_ONCE: usize = 10;
-/// 1 つの検索で読むページの上限 (200 件ずつ)
-const MARK_PAGES: usize = 25;
+/// 1 つの検索で読む取引の上限 (200 件ずつ)
+const MARK_DEALS: u64 = 5_000;
 
 /// 同じ番号が付いている取引を HubSpot 全体から探し、印を `marks` に足す。
-/// 番号は、数字だけ・区切り入り・`+81` の書き方で探す (ほかの書き方の取引は見つからない)
+/// 番号は、数字だけ・区切り入り・`+81` の書き方で探す (ほかの書き方の取引は見つからない)。
+/// 取引が多すぎるときは 1 つずつ読み直し、それでも多い番号だけを「確かめきれない」とする
 async fn read_number_marks(
     hs: &HubSpotClient,
     list: impl IntoIterator<Item = &PhoneCandidate>,
@@ -582,42 +630,63 @@ async fn read_number_marks(
     let mut props: Vec<&str> = MARK_PROPS.to_vec();
     props.extend(DEAL_PHONES.map(|(k, _)| k));
     for chunk in numbers.chunks(NUMBERS_AT_ONCE) {
-        let mut values: Vec<String> = chunk
-            .iter()
-            .flat_map(|(d, p)| [d.clone(), p.to_string(), format!("+81{}", &d[1..])])
-            .collect();
-        values.sort();
-        values.dedup();
-        let groups: Vec<Value> = DEAL_PHONES
-            .iter()
-            .map(|(k, _)| json!({ "filters": [{ "propertyName": k, "operator": "IN", "values": values }] }))
-            .collect();
-        let mut after: Option<String> = None;
-        for n in 0.. {
-            if n == MARK_PAGES {
-                return Err(HubSpotError::Decode("too many deals for a number".into()));
-            }
-            let mut body = json!({ "filterGroups": groups, "properties": props, "limit": 200 });
-            if let Some(a) = &after {
-                body["after"] = json!(a);
-            }
-            let page = hs.search("deals", body).await?;
-            let results = page["results"]
-                .as_array()
-                .ok_or_else(|| HubSpotError::Decode("search without results".into()))?;
-            for r in results {
-                marks.add(&record_of(r), no_call);
-            }
-            after = page
-                .pointer("/paging/next/after")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            if after.is_none() {
-                break;
+        if read_marks_of(hs, chunk, &props, no_call, marks).await? {
+            continue;
+        }
+        for one in chunk.chunks(1) {
+            if !(chunk.len() > 1 && read_marks_of(hs, one, &props, no_call, marks).await?) {
+                marks.unsure.insert(one[0].0.clone());
             }
         }
     }
     Ok(())
+}
+
+/// `numbers` が付いている取引を全部読み、印を足す。多すぎて読み切れなければ `false`
+async fn read_marks_of(
+    hs: &HubSpotClient,
+    numbers: &[(String, &str)],
+    props: &[&str],
+    no_call: &[NoCallStage],
+    marks: &mut NumberMarks,
+) -> Result<bool, HubSpotError> {
+    let mut values: Vec<String> = numbers
+        .iter()
+        .flat_map(|(d, p)| [d.clone(), p.to_string(), format!("+81{}", &d[1..])])
+        .collect();
+    values.sort();
+    values.dedup();
+    let groups: Vec<Value> = DEAL_PHONES
+            .iter()
+            .map(|(k, _)| json!({ "filters": [{ "propertyName": k, "operator": "IN", "values": values }] }))
+            .collect();
+    let mut after: Option<String> = None;
+    let mut read = 0;
+    loop {
+        let mut body = json!({ "filterGroups": groups, "properties": props, "limit": 200 });
+        if let Some(a) = &after {
+            body["after"] = json!(a);
+        }
+        let page = hs.search("deals", body).await?;
+        let results = page["results"]
+            .as_array()
+            .ok_or_else(|| HubSpotError::Decode("search without results".into()))?;
+        for r in results {
+            marks.add(&record_of(r), no_call);
+        }
+        read += results.len() as u64;
+        after = page
+            .pointer("/paging/next/after")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if after.is_none() {
+            return Ok(true);
+        }
+        // 件数は 1 ページ目で分かるので、読み切れないと分かったら続きを読まない
+        if page["total"].as_u64().unwrap_or(0).max(read + 1) > MARK_DEALS {
+            return Ok(false);
+        }
+    }
 }
 
 /// HubSpot の中で見つけた番号
@@ -625,10 +694,8 @@ async fn read_number_marks(
 struct Known {
     /// 会社の ID → 候補
     phones: HashMap<String, Vec<PhoneCandidate>>,
-    /// 架電禁止の印がある番号だけだった会社
-    only_blocked: HashSet<String>,
-    /// 外した番号の数
-    blocked: u32,
+    /// 番号を外した会社の ID → 外した数
+    dropped: HashMap<String, Dropped>,
 }
 
 /// HubSpot の中にある番号
@@ -790,10 +857,11 @@ async fn known_phones(
     )
     .await?;
     for (t, mut found) in all_found {
-        out.blocked += marks.apply(&mut found);
-        if found.is_empty() {
-            out.only_blocked.insert(t.company_id.clone());
-        } else {
+        let dropped = marks.apply(&mut found);
+        if dropped.any() {
+            out.dropped.insert(t.company_id.clone(), dropped);
+        }
+        if !found.is_empty() {
             out.phones.insert(t.company_id.clone(), arrange(found));
         }
     }
@@ -804,12 +872,10 @@ async fn known_phones(
 // 行にする
 // ---------------------------------------------------------------------------
 
-/// 見つかった番号が、架電禁止の番号だけだったときの文
-const ONLY_BLOCKED: &str =
-    "見つかった番号は、架電禁止の印がある取引の番号だったため外しました。同じ番号を入れないでください";
-
-fn row_of(t: &Target, known: Option<Vec<PhoneCandidate>>, only_blocked: bool) -> PhoneRow {
+fn row_of(t: &Target, known: Option<Vec<PhoneCandidate>>, dropped: Dropped) -> PhoneRow {
     let portal = hubspot_portal_id();
+    let mut notices = Vec::new();
+    dropped.note(&mut notices);
     let (state, note) = match (&known, t.urls.is_empty()) {
         (Some(_), _) => (PhoneRowState::Found, ""),
         (None, false) => (
@@ -829,15 +895,22 @@ fn row_of(t: &Target, known: Option<Vec<PhoneCandidate>>, only_blocked: bool) ->
         deal_name: t.deal_name.clone(),
         deal_url: record_url(&portal, RecordType::Deal, &t.deal_id),
         state,
-        note: if only_blocked {
+        note: if dropped.any() {
             // 番号はあったので「HubSpot の中には無く」とは書かない
-            let rest = note.split_once('、').map_or(note, |(_, r)| r);
-            format!("{ONLY_BLOCKED}。{rest}")
+            note.split_once('、').map_or(note, |(_, r)| r).into()
         } else {
             note.into()
         },
-        notices: Vec::new(),
+        notices,
         candidates: known.unwrap_or_default(),
+    }
+}
+
+impl PhoneRow {
+    /// サイトを読んだ結果に置き換える。外した番号の注意は残す
+    fn put_site(&mut self, (state, note, list): SiteResult, dropped: Dropped) {
+        (self.state, self.note, self.candidates) = (state, note, list);
+        dropped.note(&mut self.notices);
     }
 }
 
@@ -870,26 +943,29 @@ fn site_result(t: &Target, read: &Result<Vec<Page>, String>) -> SiteResult {
     }
 }
 
-/// 会社のサイトの番号から、架電禁止の番号を外す。外した数を返す
+/// 会社のサイトの番号から、架電禁止の番号と確かめきれない番号を外す。外した数を返す
 async fn drop_blocked(
     hs: &HubSpotClient,
     no_call: &[NoCallStage],
     (mut state, mut note, mut list): SiteResult,
-) -> Result<(SiteResult, u32), HubSpotError> {
+) -> Result<(SiteResult, Dropped), HubSpotError> {
     if list.is_empty() {
-        return Ok(((state, note, list), 0));
+        return Ok(((state, note, list), Dropped::default()));
     }
     let mut marks = NumberMarks::default();
     read_number_marks(hs, list.iter(), no_call, &mut marks).await?;
-    let n = marks.apply(&mut list);
+    let dropped = marks.apply(&mut list);
     if list.is_empty() {
-        (state, note) = (PhoneRowState::NotFound, ONLY_BLOCKED.into());
+        (state, note) = (
+            PhoneRowState::NotFound,
+            "会社のサイトに、ほかの番号は見つかりません".into(),
+        );
     }
-    Ok(((state, note, list), n))
+    Ok(((state, note, list), dropped))
 }
 
 /// 架電禁止の番号を外した結果と、外した数
-type Checked = futures::future::BoxFuture<'static, Result<(SiteResult, u32), HubSpotError>>;
+type Checked = futures::future::BoxFuture<'static, Result<(SiteResult, Dropped), HubSpotError>>;
 type SiteResult = (PhoneRowState, String, Vec<PhoneCandidate>);
 
 /// 1 社ずつサイトを読む。同じサイトの会社は、先に読んだページを使う
@@ -898,7 +974,7 @@ async fn read_sites(
     blocked: &[String],
     net: &dyn Fetcher,
     check: &(dyn Fn(SiteResult) -> Checked + Sync),
-    done: &(dyn Fn(&Target, SiteResult, u32) + Sync),
+    done: &(dyn Fn(&Target, SiteResult, Dropped) + Sync),
 ) -> Result<(), HubSpotError> {
     let mut pages: HashMap<String, Result<Vec<Page>, String>> = HashMap::new();
     for t in &list {
@@ -927,7 +1003,7 @@ struct Slot {
     finished: Option<Instant>,
     deals: u32,
     stopped_deals: u32,
-    blocked_phones: u32,
+    dropped: Dropped,
     sites_done: u32,
     sites_total: u32,
     message: Option<String>,
@@ -945,7 +1021,10 @@ impl Slot {
             finished: None,
             deals: 0,
             stopped_deals: 0,
-            blocked_phones: 0,
+            dropped: Dropped {
+                blocked: 0,
+                unsure: 0,
+            },
             sites_done: 0,
             sites_total: 0,
             message: None,
@@ -963,7 +1042,8 @@ impl Slot {
             days: DAYS as u32,
             deals: self.deals,
             stopped_deals: self.stopped_deals,
-            blocked_phones: self.blocked_phones,
+            blocked_phones: self.dropped.blocked,
+            unsure_phones: self.dropped.unsure,
             sites_done: self.sites_done,
             sites_total: self.sites_total,
             message: self.message.clone(),
@@ -1246,10 +1326,12 @@ async fn search_hubspot(
     let notices = notices_of_companies(hs, &items, no_call).await;
     let mut rows = Vec::new();
     let mut waiting = Vec::new();
+    let mut dropped = Dropped::default();
     for (t, n) in list.into_iter().zip(notices) {
-        let only_blocked = known.only_blocked.contains(&t.company_id);
-        let mut row = row_of(&t, known.phones.remove(&t.company_id), only_blocked);
-        row.notices = n.notices;
+        let out = (known.dropped.get(&t.company_id).copied()).unwrap_or_default();
+        dropped.add(out);
+        let mut row = row_of(&t, known.phones.remove(&t.company_id), out);
+        row.notices.extend(n.notices);
         if row.state == PhoneRowState::Waiting {
             waiting.push(t);
         }
@@ -1258,7 +1340,7 @@ async fn search_hubspot(
     with_slot(|s| {
         s.deals = deals.len() as u32;
         s.stopped_deals = stopped;
-        s.blocked_phones = known.blocked;
+        s.dropped = dropped;
         s.rows = rows;
         s.waiting = waiting;
     });
@@ -1279,10 +1361,10 @@ async fn read_waiting(
     read_sites(now, blocked, net, check, &|t, (state, note, list), out| {
         with_slot(|s| {
             s.sites_done += 1;
-            s.blocked_phones += out;
+            s.dropped.add(out);
             s.waiting.retain(|w| w.company_id != t.company_id);
             if let Some(row) = s.rows.iter_mut().find(|r| r.company_id == t.company_id) {
-                (row.state, row.note, row.candidates) = (state, note, list);
+                row.put_site((state, note, list), out);
             }
         });
     })

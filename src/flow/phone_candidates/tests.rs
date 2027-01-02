@@ -346,7 +346,14 @@ async fn client(hs: Arc<Hs>) -> HubSpotClient {
                     f["values"].as_array().unwrap().contains(v)
                 })
             };
-            s.deals.iter().filter(has).cloned().collect()
+            let hit: Vec<Value> = s.deals.iter().filter(has).cloned().collect();
+            let from: usize = b["after"].as_str().map_or(0, |a| a.parse().unwrap());
+            let page: Vec<&Value> = hit.iter().skip(from).take(200).collect();
+            let mut out = json!({ "total": hit.len(), "results": page });
+            if from + 200 < hit.len() {
+                out["paging"] = json!({ "next": { "after": (from + 200).to_string() } });
+            }
+            return Json(out);
         } else if object == "deals" {
             let after: u64 = f[4]["value"].as_str().unwrap().parse().unwrap();
             let id = |d: &&Value| d["id"].as_str().unwrap().parse::<u64>().unwrap() > after;
@@ -500,12 +507,17 @@ async fn hubspotの中の番号を先に出し_無い会社だけサイトを待
 
     let no_call = crate::flow::rules::FlowConfig::default_rules().no_call_stages;
     let known = known_phones(&c, &list, &no_call).await.unwrap();
-    assert_eq!(known.blocked, 1, "ブロックの印がある番号は外す");
+    let one = Dropped {
+        blocked: 1,
+        unsure: 0,
+    };
+    assert_eq!(known.dropped.len(), 1);
+    assert_eq!(known.dropped["13"], one, "ブロックの印がある番号は外す");
     let row = |i: usize| {
         row_of(
             &list[i],
             known.phones.get(&list[i].company_id).cloned(),
-            false,
+            (known.dropped.get(&list[i].company_id).copied()).unwrap_or_default(),
         )
     };
     // ほかの取引: 携帯は出さず、会社名と所在地が合う
@@ -528,11 +540,18 @@ async fn hubspotの中の番号を先に出し_無い会社だけサイトを待
     assert_eq!(row(2).candidates[0].source, PhoneSource::SameHoujin);
     assert_eq!(row(0).state, PhoneRowState::ByHand);
 
-    let only = row_of(&list[0], None, true).note;
-    assert!(
-        only.contains("外しました") && only.ends_with("。読める会社のサイトの登録もありません"),
-        "{only}"
-    );
+    // 外した番号の注意は、ほかの候補が残る会社にも付く
+    assert_eq!(b.notices, [DROPPED_BLOCKED]);
+    let mut only = row_of(&list[0], None, one);
+    assert_eq!(only.note, "読める会社のサイトの登録もありません");
+    assert_eq!(only.notices, [DROPPED_BLOCKED]);
+    // サイトを読んだ後も残り、重ならない
+    for out in [Dropped::default(), one] {
+        let read = site_result(&list[0], &Ok(vec![page("https://example.co.jp/", "")]));
+        only.put_site(read, out);
+        assert_eq!(only.state, PhoneRowState::NotFound);
+        assert_eq!(only.notices, [DROPPED_BLOCKED]);
+    }
     // 架電一覧の行と同じ文の注意
     let items = [("1".to_string(), vec!["11".to_string()])];
     let n = notices_of_companies(&c, &items, &no_call).await;
@@ -542,8 +561,8 @@ async fn hubspotの中の番号を先に出し_無い会社だけサイトを待
     let p = page("https://example.co.jp/", "<p>TEL 03-0000-0006</p>");
     let r = site_result(&list[0], &Ok(vec![p]));
     let ((state, note, left), out) = drop_blocked(&c, &no_call, r).await.unwrap();
-    assert_eq!((state, left.len(), out), (PhoneRowState::NotFound, 0, 1));
-    assert!(note.contains("架電禁止の印"));
+    assert_eq!((state, left.len(), out), (PhoneRowState::NotFound, 0, one));
+    assert!(note.contains("ほかの番号は見つかりません"));
 
     // CSV を作る直前: 番号が入った会社と、無くなった会社を外す
     let ids = ["11", "15", "99"].map(str::to_string);
@@ -600,7 +619,7 @@ async fn サイトは1社ずつ読み_読めない所は見つからないにす
         ],
         &[],
         &net,
-        &|r| Box::pin(async move { Ok((r, 0)) }),
+        &|r| Box::pin(async move { Ok((r, Dropped::default())) }),
         &|t, r, _| got.lock().unwrap().push((t.company_id.clone(), r)),
     )
     .await
@@ -627,6 +646,51 @@ async fn サイトは1社ずつ読み_読めない所は見つからないにす
         .filter(|u| u.ends_with("a.example.com/"))
         .count();
     assert_eq!(a, 1);
+}
+
+/// 同じ番号の取引が多すぎるときは、その番号だけを外し、ほかの番号は今までどおり確かめる
+#[tokio::test]
+async fn 取引が多すぎる番号だけを確かめきれないとして外す() {
+    let mut deals = vec![rec(
+        "1",
+        json!({ "dennwa": "03-0000-0002", "bpo_4": "決裁者ブロック" }),
+    )];
+    deals.extend((10..5_011).map(|i| rec(&i.to_string(), json!({ "dennwa": "03-0000-0001" }))));
+    let hs = Arc::new(Hs {
+        deals,
+        companies: vec![],
+        contacts: vec![],
+        links: vec![],
+        searches: Mutex::default(),
+    });
+    let c = client(hs.clone()).await;
+    let list: Vec<PhoneCandidate> = (1..4)
+        .flat_map(|i| {
+            let p = page(
+                "https://example.co.jp/",
+                &format!("<p>TEL 03-0000-000{i}</p>"),
+            );
+            site::candidates(&[p], "架空工業", None, "")
+        })
+        .collect();
+    assert_eq!(list.len(), 3);
+    let result = (PhoneRowState::Found, String::new(), list);
+    let ((state, _, left), out) = drop_blocked(&c, &[], result).await.unwrap();
+    assert_eq!(state, PhoneRowState::Found);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].phone, "03-0000-0003");
+    assert_eq!(
+        out,
+        Dropped {
+            blocked: 1,
+            unsure: 1
+        }
+    );
+    let mut notices = vec![];
+    out.note(&mut notices);
+    assert_eq!(notices, [DROPPED_BLOCKED, DROPPED_UNSURE]);
+    // まとめて 1 回 + 1 つずつ 3 回。多すぎる番号の続きのページは読まない
+    assert_eq!(hs.searches.lock().unwrap().len(), 4);
 }
 
 /// 1 日の数は監査 DB に残る (再起動しても 0 に戻らない)。日が変われば数え直す

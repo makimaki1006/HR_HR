@@ -43,6 +43,7 @@ function view(over: Partial<PhoneCandidatesResponse> = {}): PhoneCandidatesRespo
     deals: 3,
     stopped_deals: 4,
     blocked_phones: 5,
+    unsure_phones: 2,
     sites_done: 0,
     sites_total: 0,
     message: null,
@@ -97,6 +98,7 @@ describe("番号の候補", () => {
     expect(text).toContain("同じ会社に架電禁止の取引があります");
     expect(text).toContain("契約中の取引にある番号です");
     expect(text).toContain("架電禁止・ブロックの印がある取引 4 件と、その印がある取引に付いた番号 5 件は外しました");
+    expect(text).toContain("確かめきれない番号 2 件も外しました");
     // 1 社に 1 つだけ
     fireEvent.click(screen.getByLabelText("03-0000-0001"));
     fireEvent.click(screen.getByLabelText("03-0000-0002"));

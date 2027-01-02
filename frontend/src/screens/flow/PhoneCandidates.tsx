@@ -214,6 +214,8 @@ export function PhoneCandidates({ pollMs = 5000 }: { pollMs?: number }) {
           <p>
             架電禁止・ブロックの印がある取引 {formatCount(view.stopped_deals)} 件と、その印がある取引に付いた番号{" "}
             {formatCount(view.blocked_phones)} 件は外しました。
+            {view.unsure_phones > 0 &&
+              `同じ番号の取引が多すぎて、印が無いかを確かめきれない番号 ${formatCount(view.unsure_phones)} 件も外しました。`}
           </p>
           <p className="li-note">
             使う番号を、出どころを開いて確かめてから選びます。1 社に 1 つです。「別の拠点の番号」を入れると、会社の番号が違う拠点のものになります。結果は 2 時間で消えます。
