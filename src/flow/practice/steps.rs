@@ -170,11 +170,17 @@ impl<'a> Tail<'a> {
 
     /// 前の会議が残っている知らせ
     pub fn notes(&self) -> Vec<String> {
+        // 同じ人と日時の会議を作り直した分 (`人#回@日時`) は、前のものがもう無いので出さない
+        let same = |id: &str| {
+            split_meeting_id(id)
+                .map(|(base, at)| (base.split('#').next().unwrap_or("").to_string(), at))
+        };
+        let now = self.name.as_deref().and_then(same);
         let old = (self.rows.iter()).filter(|r| {
             r.drafter == MEETING
                 && is_done(r)
                 && r.draft_id.starts_with(self.base)
-                && Some(&r.draft_id) != self.name.as_ref()
+                && (now.is_none() || same(&r.draft_id) != now)
         });
         old.map(|r| {
             let when = split_meeting_id(&r.draft_id).map_or_else(String::new, |(_, t)| {

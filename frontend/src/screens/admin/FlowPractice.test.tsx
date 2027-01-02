@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FlowPractice } from '../../generated/FlowPractice';
 import { FlowPracticePanel, PRACTICE_FIXTURE } from './FlowPractice';
 import { HANDOVER_FIXTURE } from './PracticeHandover';
 import { PracticeTasks, TASKS_FIXTURE } from './FlowPracticeTasks';
+import { RECORDINGS_FIXTURE } from './PracticeRecordings';
 import { parseAdminRoute } from './route';
 
 const calls: { url: string; method: string; body: unknown }[] = [];
@@ -15,10 +16,10 @@ async function show(data: Partial<FlowPractice> = {}, write?: { status: number; 
   vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     if (url.includes('/handover') || url.includes('/first-mtg')) return Promise.resolve(new Response(JSON.stringify(HANDOVER_FIXTURE), { status: 200, headers: { 'content-type': 'application/json' } }));
-    calls.push({ url, method, body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
     if (url.startsWith('/api/flow/practice/tasks')) {
       return Promise.resolve(new Response(JSON.stringify(TASKS_FIXTURE), { status: 200, headers: { 'content-type': 'application/json' } }));
     }
+    calls.push({ url, method, body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
     const r = method === 'GET' || write === undefined ? { status: 200, body: { ...PRACTICE_FIXTURE, ...data } } : write;
     return Promise.resolve(new Response(JSON.stringify(r.body), { status: r.status, headers: { 'content-type': 'application/json' } }));
   }));
@@ -84,10 +85,78 @@ describe('練習の枠', () => {
     expect(posts).toEqual([{ url: '/api/flow/practice/make', method: 'POST', body: { deal_id: '7001', kind: 'delivery' } }]);
   });
 
+  it('HRハッカーの CSV を並べ、作り直すと取引と求人票の番号を送る', async () => {
+    await show({}, { status: 200, body: PRACTICE_FIXTURE });
+    expect(document.body.textContent).toContain('HRハッカーに入れる CSV');
+    expect(screen.getByRole('button', { name: 'CSV を受け取る' })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('作り直す取引'), { target: { value: ' 7001 ' } });
+    fireEvent.change(screen.getByLabelText('作り直す求人票'), { target: { value: '8001' } });
+    click('原稿から作り直す');
+    await vi.waitFor(() => { expect(calls.at(-1)?.url).toBe('/api/flow/practice/hrhacker'); });
+    expect(calls.at(-1)?.body).toEqual({ deal_id: '7001', listing_id: '8001' });
+  });
+
+  it('CSV を渡せなかった理由を出す', async () => {
+    window.history.replaceState(null, '', '/app/admin?view=flow-practice');
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      if (url.includes('/handover') || url.includes('/first-mtg')) return Promise.resolve(new Response(JSON.stringify(HANDOVER_FIXTURE), { status: 200, headers: { 'content-type': 'application/json' } }));
+      if (url.startsWith('/api/flow/practice/tasks')) return Promise.resolve(new Response(JSON.stringify(TASKS_FIXTURE), { status: 200, headers: { 'content-type': 'application/json' } }));
+      const body = url.includes('hrhacker-csv') ? { message: '求人id が入っています。CSV は渡していません' } : PRACTICE_FIXTURE;
+      return Promise.resolve(new Response(JSON.stringify(body), { status: url.includes('hrhacker-csv') ? 422 : 200, headers: { 'content-type': 'application/json' } }));
+    }));
+    render(<FlowPracticePanel />);
+    fireEvent.click(await screen.findByRole('button', { name: 'CSV を受け取る' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('CSV は渡していません');
+  });
+
   it('足りない設定を並べる', async () => {
     await show({ ready: false, on: false, problems: ['全体のスイッチが切れています'] });
     expect(screen.getByRole('alert').textContent).toContain('スイッチが切れています');
     expect(screen.getByTestId('practice-state').textContent).toContain('まだ動きません');
+  });
+
+  it('録画: 言葉の一覧は伏せて始まり、場の後に全部消せる', async () => {
+    await show();
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method ?? 'GET', body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
+      const body = url.includes('/handover') || url.includes('/first-mtg') ? HANDOVER_FIXTURE : url.startsWith('/api/flow/practice/tasks') ? TASKS_FIXTURE : url.endsWith('/forget') ? { deal_id: '7001' } : url.includes('/recordings') ? RECORDINGS_FIXTURE : { ...PRACTICE_FIXTURE, borrowed: [] };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }));
+    fireEvent.change(screen.getByLabelText('練習の取引'), { target: { value: '7001' } });
+    await screen.findByTestId('part-first');
+    expect(document.body.textContent).not.toContain('星野');
+    expect(document.body.textContent).not.toContain('森（');
+    expect(document.body.textContent).toContain('機械では探せない言葉が 1 個');
+    click('言葉の一覧を見る');
+    expect(document.body.textContent).toContain('星野');
+    click('全部消す（言葉の一覧も）');
+    await vi.waitFor(() => { expect(screen.queryByTestId('borrowed')).toBeNull(); });
+    expect(calls.find((c) => c.url.endsWith('/forget'))?.body).toEqual({ deal_id: '7001' });
+    expect(document.body.textContent).not.toContain('星野');
+  });
+
+  it('録画: 取引を選ぶと進みを並べ、最後まで読むまで OK は押せない', async () => {
+    await show();
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method ?? 'GET', body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
+      const body = url.includes('/handover') || url.includes('/first-mtg') ? HANDOVER_FIXTURE : url.startsWith('/api/flow/practice/tasks') ? TASKS_FIXTURE : url.includes('/text') ? { text: 'お客様A: 架空の発言', hash: 'h-1', hints: ['佐々さん（2 回）'] } : RECORDINGS_FIXTURE;
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }));
+    // jsdom は高さを持たないので、まだ下に続きがある形にする
+    const height = vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(1000);
+    fireEvent.change(screen.getByLabelText('練習の取引'), { target: { value: '7001' } });
+    const first = within(await screen.findByTestId('part-first'));
+    expect(first.queryByRole('button', { name: /作る/ })).toBeNull();
+    fireEvent.click(first.getByRole('button', { name: '読む' }));
+    const ok = await first.findByRole('button', { name: /残っていない。OK/ });
+    expect((ok as HTMLButtonElement).disabled).toBe(true);
+    expect(document.body.textContent).toContain('佐々さん（2 回）');
+    height.mockReturnValue(0);
+    fireEvent.scroll(first.getByRole('region'));
+    fireEvent.click(ok);
+    await vi.waitFor(() => { expect(calls.at(-1)?.url).toBe('/api/flow/practice/recordings/ok'); });
+    expect(calls.at(-1)?.body).toEqual({ deal_id: '7001', part: 'first', hash: 'h-1', ok: true });
+    height.mockRestore();
   });
 });
 

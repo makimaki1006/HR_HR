@@ -748,10 +748,13 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `FLOW_PRACTICE_MAIL` | - | `auto` で、練習の取引に決まった文 (前日の知らせ・応募の受付) を、練習の日付で自動で送る。上の 4 つと、下の 2 つも要る。変更後は再起動 | 自動では送らない (何も読まない) | `src/flow/practice/auto.rs` |
 | `FLOW_MAIL_COMPANY`・`FLOW_MAIL_DIVISION` | - | 文の名乗りに入れる当社の名前と事業部。値はリポジトリに書かない | どちらかが空なら送らない (起動時にログを出す) | `src/flow/practice/letters.rs` |
 | `FLOW_MAIL_FIRST_MTG_SURVEY_URL` | - | 初回 MTG の案内に書く事前アンケートの URL (`https://` で始まるもの)。変更後は再起動 | アンケートの行ごと書かない | 同上 |
+| `FLOW_PRACTICE_HRHACKER_STORE` | - | HRハッカーの練習の店舗の番号 (CSV の「店舗id」。英数字と `-` `_`、完全一致)。練習の取引の求人で掲載前の確認に OK を入れると、原稿から CSV を 1 行作る。行が 1 つ・求人id が空・店舗がこの番号・公開が「非公開」(公開開始日時も空) のどれかが外れれば、作らず渡さない。職種id・制作メモ・公開終了日時は空、応募時の通知先は空か `FLOW_PRACTICE_ADDRESSES` のアドレスだけ。練習でない取引にも付いた求人・OK の記録の無い求人は作らない。HRハッカーには入れない | CSV を作らない (OK を入れても何も読まない) | `src/flow/practice/hrhacker.rs` |
 
 メールを送る動作は、CRM のメールと同じ設定 (`CRM_EMAIL_ENABLED=1` ほか) を使う。送る人が CRM の画面で Gmail の許可を押し、Gmail に署名を作ってあること。どちらかが無ければ送らない。
 
 アポの引き渡しで会議を作るには、`ZOOM_ACCOUNT_ID` / `ZOOM_CLIENT_ID` / `ZOOM_CLIENT_SECRET` の鍵に `meeting:write:meeting:admin` と `meeting:read:list_meetings:admin` が要る (`FLOW_ZOOM_CREATE` は使わない)。 FS のカレンダーに予定を入れるには、応募のカレンダーと同じ許可の設定 (`CRM_EMAIL_TOKEN_KEY`・Google のクライアント・`APPLICANT_CALENDAR_REDIRECT_URL`) が要り、オーナーが練習の画面で「許可する」を 1 回押す (`APPLICANT_CALENDAR_ENABLED` は要らない)。案内のメールには、下のメールの設定と `FLOW_MAIL_COMPANY`・`FLOW_MAIL_DIVISION` が要る。
+
+過去の録画を借りる欄も同じ画面にある。新しい変数は無く、今ある `ZOOM_ACCOUNT_ID` / `ZOOM_CLIENT_ID` / `ZOOM_CLIENT_SECRET` (文字起こしを読む) と `MINIMAX_API_KEY` (商談メモと議事を作る) を使う。録画の番号と元の取引の番号は画面で入れ、リポジトリには書かない。
 
 画面を開ける・練習の取引を動かせるのは、管理者のうち `NOTICE_DM_OWNER_EMAIL` の人だけ。`FLOW_PRACTICE` が入っていれば、同じ画面に、枠の中のステージから作った練習の取引だけの「やること」も出る (ほかの人の一覧には出ない)。その間、練習の取引は本物の「やること」と件数から外れる。同じ画面で、練習の取引だけの日付を先へ進められる (HubSpot の契約日は変えない)。
 

@@ -34,7 +34,7 @@ const BASE: &str = "初回";
 const PICK: &str = "cs-";
 const NEW_CONTRACT: [&str; 3] = ["新規契約", "CS - 新規契約深耕", "CS - 新規契約紹介"];
 /// 定期 MTG だけを続ける契約の種別
-const RENEWAL: [&str; 2] = ["継続契約", "再契約"];
+const RENEWAL: [&str; 3] = ["継続契約", "再契約", "FS - 再契約"];
 const ASSUMED: &str = "契約種別が空なので、新しい契約とみなして進めます";
 const AGAIN: &str =
     "選んだ後に、担当か初回 MTG の日時が変わっています。担当の CS と日時を選び直してください";
@@ -79,6 +79,21 @@ fn is_pick(r: &LogRow) -> bool {
 
 fn is_first_mail(r: &LogRow) -> bool {
     r.drafter == MAIL && r.draft_id.starts_with(FIRST_MTG)
+}
+
+/// 会議と予定の名前。別の組を選んだ後で前の組に戻したときは、戻した回数を付けて別の名前にし、会議を作る所から通し直す
+/// (前の会議が Zoom にまだあればそれを使い、人が消していれば作り直される。消した会議の URL を案内しない)
+fn meeting_name(rows: &[LogRow], pick: &Pick) -> String {
+    let mut runs: Vec<Pick> = (rows.iter().rev())
+        .filter(|r| is_pick(r) && is_done(r))
+        .filter_map(Pick::of)
+        .collect();
+    runs.dedup();
+    let back = match runs.iter().filter(|p| *p == pick).count() {
+        0 | 1 => String::new(),
+        n => format!("#{}", n - 1),
+    };
+    format!("{BASE}{}{back}@{}", pick.cs, pick.at_text())
 }
 
 /// この流れの動作か (同じ取引の、ほかの文や会議を取り違えない)
@@ -204,7 +219,7 @@ async fn plan(gate: &Gate, deal_id: &str) -> Result<Plan, Stopped> {
     let fs =
         (deal.owners.iter().find(|o| o.id == pick.cs)).map_or_else(String::new, |o| o.name.clone());
     // 案内は、最後に届いたものが今の日時・担当・会議と違うときだけ、もう 1 通出す
-    let name = format!("{BASE}{}@{}", pick.cs, pick.at_text());
+    let name = meeting_name(&rows, &pick);
     let url = Tail::read(&rows, BASE, Some(name.clone()), None).url();
     let turn = match url.as_str() {
         "" => Turn::Unsure,

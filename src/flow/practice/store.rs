@@ -57,12 +57,12 @@ fn lay(over: &BTreeMap<String, Option<String>>, properties: &mut BTreeMap<String
     }
 }
 
-/// HubSpot で移したときに付く値と同じ形にする。`at` は練習の時計での今 ([`clock_text`])
+/// HubSpot で移したときに付く値と同じ形にする。`at` は練習の時計での今 ([`entered_at`])
 fn enter(
     into: &mut BTreeMap<String, Option<String>>,
     (pipeline, stage): (&str, &str),
     to: &StageTo,
-    at: &str,
+    at: String,
 ) {
     for (k, v) in [
         (pipeline.to_string(), to.pipeline_id.clone()),
@@ -80,11 +80,10 @@ fn enter(
     }
 }
 
-/// 翌営業日・90 日後などの行が出るよう、ステージに入った時刻は練習の時計で付ける
-fn clock_text(clock: Option<NaiveDate>) -> String {
-    now_at(clock)
-        .with_timezone(&Utc)
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+/// 枠の中でステージに入った時刻。翌営業日・90 日後などの行が出るよう、練習の時計で付ける。
+/// 実行の記録の時刻 ([`now_iso8601`]) と前後を比べるので、同じく秒までにする
+fn entered_at(clock: Option<NaiveDate>) -> String {
+    (now_at(clock).with_timezone(&Utc)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 const DEAL_STAGE: (&str, &str) = ("pipeline", "dealstage");
@@ -256,7 +255,7 @@ pub(super) async fn add_made(
         (d.made_from, d.made_kind) = (from.into(), kind.id().into());
         if let Some(to) = kind.frame_stage().filter(|_| d.stage_label.is_empty()) {
             d.stage_label = to.label.clone();
-            enter(&mut d.values, DEAL_STAGE, &to, &clock_text(s.clock));
+            enter(&mut d.values, DEAL_STAGE, &to, entered_at(s.clock));
         }
         s.deals.push(d);
         if save(audit, &s, by).await? {
@@ -281,7 +280,7 @@ pub(in crate::flow) async fn advance(
     values: &BTreeMap<String, Option<String>>,
 ) -> Result<bool, String> {
     let mut s = load(audit).await?;
-    let at = clock_text(s.clock);
+    let at = entered_at(s.clock);
     let d = (s.deals.iter_mut())
         .find(|d| d.id == deal_id)
         .ok_or("練習の一覧にありません")?;
@@ -297,7 +296,7 @@ pub(in crate::flow) async fn advance(
     };
     into.extend(values.clone());
     if let Some(to) = stage {
-        enter(into, names, to, &at);
+        enter(into, names, to, at);
     }
     save(audit, &s, actions::BY_AUTO).await
 }
@@ -355,7 +354,12 @@ pub(super) async fn log_only(
         by.to_string(),
         result.to_string(),
     );
-    let (kind, to, summary) = (act.kind(), act.to_text(), act.summary());
+    // 断った動作には、借りた録画の元の言葉が入っていることがある
+    let (kind, to) = (
+        act.kind(),
+        super::recording::safe_for_log(audit, &act.to_text()).await,
+    );
+    let summary = super::recording::safe_for_log(audit, &act.summary()).await;
     let saved = blocking(audit, move |t| {
         t.execute(
             "INSERT INTO flow_practice_log (op_id, deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made) \
@@ -450,7 +454,8 @@ pub async fn log_of(
         t.query(
             &format!(
                 "SELECT deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made \
-                 FROM flow_practice_log WHERE ?1 = '' OR deal_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT {MAX_LOG}"
+                 FROM flow_practice_log WHERE ?1 = '' OR deal_id = ?1 ORDER BY started_at DESC, rowid DESC \
+                 LIMIT CASE WHEN ?1 = '' THEN {MAX_LOG} ELSE -1 END"
             ),
             &[&deal],
         )
@@ -525,4 +530,108 @@ async fn with_results(
             }
         })
         .collect())
+}
+
+// ---------------------------------------------------------------------------
+// HRハッカーに入れる CSV (練習の店舗・1 行)
+// ---------------------------------------------------------------------------
+
+const KEY_CSV: &str = "practice_hrhacker_csv:";
+
+fn csv_key(deal_id: &str, listing_id: &str) -> String {
+    format!("{KEY_CSV}{deal_id}:{listing_id}")
+}
+
+/// 作った CSV を残す (同じ求人は入れ替える)。中身は Shift_JIS のまま base64 で持つ
+pub(super) async fn save_hrhacker_csv(
+    audit: &AuditDb,
+    deal_id: &str,
+    listing_id: &str,
+    csv: &[u8],
+    by: &str,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    let (key, value, by) = (
+        csv_key(deal_id, listing_id),
+        base64::engine::general_purpose::STANDARD.encode(csv),
+        by.to_string(),
+    );
+    blocking(audit, move |t| {
+        t.execute(
+            "INSERT INTO flow_settings (key, value, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            &[&key, &value, &by, &now_iso8601()],
+        )
+    })
+    .await
+}
+
+/// 作った CSV (無ければ None)
+pub(super) async fn hrhacker_csv(
+    audit: &AuditDb,
+    deal_id: &str,
+    listing_id: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    Ok(hrhacker_csv_at(audit, deal_id, listing_id)
+        .await?
+        .map(|(csv, _)| csv))
+}
+
+/// 作った CSV と、残した時刻 (無ければ None)
+pub(super) async fn hrhacker_csv_at(
+    audit: &AuditDb,
+    deal_id: &str,
+    listing_id: &str,
+) -> Result<Option<(Vec<u8>, String)>, String> {
+    use base64::Engine as _;
+    let key = csv_key(deal_id, listing_id);
+    let rows = blocking(audit, move |t| {
+        t.query(
+            "SELECT value, updated_at FROM flow_settings WHERE key = ?1",
+            &[&key],
+        )
+    })
+    .await?;
+    rows.first()
+        .map(|r| {
+            base64::engine::general_purpose::STANDARD
+                .decode(text(r, "value"))
+                .map(|csv| (csv, text(r, "updated_at")))
+                .map_err(|_| "CSV の形が違います".to_string())
+        })
+        .transpose()
+}
+
+/// 作った CSV の一覧 (取引, 求人, 作った人, 時刻)。新しい順
+pub async fn hrhacker_csvs(audit: &AuditDb) -> Result<Vec<CsvRow>, String> {
+    let rows = blocking(audit, |t| {
+        t.query(
+            "SELECT key, updated_by, updated_at FROM flow_settings WHERE key LIKE 'practice_hrhacker_csv:%' \
+             ORDER BY updated_at DESC LIMIT 50",
+            &[],
+        )
+    })
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| {
+            let key = text(r, "key");
+            let (deal, listing) = key.strip_prefix(KEY_CSV)?.split_once(':')?;
+            Some(CsvRow {
+                deal_id: deal.into(),
+                listing_id: listing.into(),
+                by: text(r, "updated_by"),
+                at: text(r, "updated_at"),
+            })
+        })
+        .collect())
+}
+
+/// 作った CSV 1 つ
+#[derive(Debug, Clone)]
+pub struct CsvRow {
+    pub deal_id: String,
+    pub listing_id: String,
+    pub by: String,
+    pub at: String,
 }

@@ -1254,6 +1254,13 @@ async fn put_record(
             // 掲載前の確認が OK になった求人の転載案を裏で用意する (A30。スイッチが auto のときだけ)
             if kind == records::PREPUBLISH_OK && !body.value.trim().is_empty() {
                 super::listing_status::prepare_transfer(&state, &body.sub_id, &v.email);
+                // 練習の取引なら、HRハッカーの練習の店舗に入れる CSV も作る (練習の枠の門を通る。既定は切)
+                crate::flow::practice::hrhacker::prepare_on_ok(
+                    &state,
+                    &deal_id,
+                    &body.sub_id,
+                    &v.email,
+                );
             }
             let synced = if kind == records::FIRST_MTG_AT {
                 sync_first_mtg_date(&audit, &deal_id, &body.value, &who, |r| {

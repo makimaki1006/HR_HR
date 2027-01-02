@@ -235,13 +235,16 @@ async fn 選び直すと新しい分を出し_前の会議は残して知らせ�
     assert_eq!((states(&p), p.fs.as_str()), (ALL.to_vec(), "架空 花子"));
     assert_eq!(k.zoom.asked.lock().unwrap()[2].host_email, CS2);
     assert_eq!((k.did(), k.sent()), ((0, 3), (3, 3)));
-    // 元の組に戻した: 前の会議を使い、案内だけがもう 1 通。同じ組を選び直しても増えない
+    // 元の組に戻した: 会議を作る所から通し直す (前の会議が消えていれば作り直される)。同じ組を選び直しても増えない
     for _ in 0..2 {
         let p = k.pick("501", AT).await.unwrap();
         assert_eq!(states(&p), ALL);
-        assert_eq!(p.steps[1].url, "https://zoom.example/j/1");
+        assert_eq!(p.steps[1].url, "https://zoom.example/j/4");
+        // 残っていると知らせるのは、ほかの組の会議だけ
+        let old = p.notes.iter().filter(|n| n.contains("残っています"));
+        assert_eq!(old.count(), 2, "{p:?}");
         k.push().await;
-        assert_eq!((k.did(), k.sent()), ((0, 3), (3, 4)));
+        assert_eq!((k.did(), k.sent()), ((0, 4), (4, 4)));
     }
     let sent = k.sent.lock().unwrap();
     let mails: Vec<_> = (sent.iter())
@@ -254,7 +257,7 @@ async fn 選び直すと新しい分を出し_前の会議は残して知らせ�
         ("担当のご挨拶", "j/1"),
         ("日時変更", "j/2"),
         ("担当変更", "j/3"),
-        ("担当変更", "j/1"),
+        ("担当変更", "j/4"),
     ]) {
         assert!(subject.contains(title) && body.contains(url), "{subject}");
     }
@@ -281,6 +284,12 @@ async fn 進めてはいけない組は_何も変えずに断る() {
             "「継続契約」",
         ),
         ("501", AT, vec![("contract_type", "再契約")], "「再契約」"),
+        (
+            "501",
+            AT,
+            vec![("contract_type", "FS - 再契約")],
+            "定期 MTG だけ",
+        ),
         ("501", AT, vec![("contract_type", "知らない")], "分からない"),
     ];
     // 練習の日付が、その日を過ぎている
