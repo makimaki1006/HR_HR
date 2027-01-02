@@ -5,7 +5,7 @@
 //! | 文 | いつ | だれから |
 //! |---|---|---|
 //! | 前日の知らせ | 商談の前の営業日の 9 時 | 取引の担当 |
-//! | 担当の挨拶と初回 MTG の案内 (1 通) | 担当・日時の記録・その日時の Zoom の会議がそろったらすぐ。契約種別が「継続契約」と知らない値なら送らない | コンサル担当 |
+//! | 担当の挨拶と初回 MTG の案内 (1 通) | 担当・日時の記録・その日時の Zoom の会議がそろったらすぐ。契約種別が「継続契約」「再契約」と知らない値なら送らない | コンサル担当 |
 //! | 応募の受付 | 取引の求人に応募が入ったらすぐ。夜も休みも (仮) | コンサル担当 (仮) |
 //!
 //! - 商談の案内は、ここでは送らない (アポの引き渡しが、会議を作った後に [`mail::send`] を呼ぶ)
@@ -26,7 +26,7 @@ use serde_json::Value;
 use super::config::PracticeEnv;
 use super::gate::{Gate, Stopped};
 use super::letters::{self, Customer, Me, Slot, Us};
-use super::mail::{self, Errand, Letter, FIRST_MTG};
+use super::mail::{self, first_mtg_turn, Errand, Letter, Turn, FIRST_MTG};
 use super::store::{self, LogRow, PracticeDeal};
 use crate::flow::actions::{FlowActionState, BY_AUTO};
 use crate::flow::detect::{jst, parse_hubspot_time, BusinessCalendar};
@@ -39,14 +39,10 @@ pub const SWITCH: &str = "FLOW_PRACTICE_MAIL";
 const MAIL: &str = "practice_mail";
 const TICK: Duration = Duration::from_secs(120);
 /// 初回 MTG の案内を送る契約種別。空も新しい契約とみなして送り、そうみなしたことを記録に出す。
-/// ほか (継続契約・知らない値) には送らず、理由を記録に出す
-const NEW_CONTRACT: [&str; 4] = [
-    "新規契約",
-    "CS - 新規契約深耕",
-    "CS - 新規契約紹介",
-    "再契約",
-];
-const RENEWAL: &str = "継続契約";
+/// ほか (続きの契約・知らない値) には送らず、理由を記録に出す
+const NEW_CONTRACT: [&str; 3] = ["新規契約", "CS - 新規契約深耕", "CS - 新規契約紹介"];
+/// 続きの契約の種別
+const RENEWAL: [&str; 2] = ["継続契約", "再契約"];
 const ASSUMED: &str = "契約種別が空なので、新しい契約とみなして送ります";
 /// 朝の文を送る時間 (9 時から 19 時まで。前の営業日に送れなかった分も、この時間だけ)
 const HOURS: std::ops::Range<u32> = 9..19;
@@ -67,9 +63,9 @@ const PROPERTIES: &[&str] = &[
 pub(super) fn not_new(contract_type: &str) -> Option<String> {
     if contract_type.is_empty() || NEW_CONTRACT.contains(&contract_type) {
         None
-    } else if contract_type == RENEWAL {
+    } else if RENEWAL.contains(&contract_type) {
         Some(format!(
-            "契約種別が「{RENEWAL}」なので、初回 MTG の案内は送りません"
+            "契約種別が「{contract_type}」なので、初回 MTG の案内は送りません"
         ))
     } else {
         Some(format!(
@@ -202,8 +198,11 @@ impl Facts {
         if let Some(why) = not_new(&self.contract_type) {
             return Err(why);
         }
+        let (me, to) = self.pair(&self.cs, "コンサル担当")?;
+        // 選び直す前の担当の会議は使わない (相手の欄は「持ち主 / ゲスト …」)
         let made: Vec<_> = (self.rows("practice_meeting"))
             .filter(|r| split_meeting_id(&r.draft_id).is_some_and(|(_, t)| t == at))
+            .filter(|r| r.to.split(" / ").next() == Some(me.email.as_str()))
             .collect();
         let url = (made.iter())
             .filter(|r| r.state == FlowActionState::Done)
@@ -222,31 +221,33 @@ impl Facts {
             return if just {
                 Ok(None)
             } else {
-                Err("この日時の Zoom の会議が、まだありません".into())
+                Err("いまの担当が持つ、この日時の Zoom の会議が、まだありません".into())
             };
         };
-        let (me, to) = self.pair(&self.cs, "コンサル担当")?;
         let slot = Slot {
             at,
             minutes: FIRST_MINUTES,
             url,
         };
-        let errand = Errand::FirstMtg(at);
-        // 前に別の日時で届いた (かもしれない) なら、日時変更の文にする
-        let again = (self.rows(MAIL)).any(|r| {
-            r.state != FlowActionState::Failed
-                && r.draft_id.starts_with(FIRST_MTG)
-                && r.draft_id != errand.name()
-        });
-        let l = letters::first_mtg(us, me, to, &slot, again, survey);
+        let (errand, change) = match first_mtg_turn(&self.log, at, &me.name, &slot.url) {
+            Turn::Send(e, c) => (e, c),
+            Turn::Same => return Ok(None),
+            Turn::Unsure => {
+                return Err(
+                    "前に出した案内が届いたか分からないままなので、選び直した分の案内を止めています。この画面で結果を入れてください"
+                        .into(),
+                )
+            }
+        };
+        let l = letters::first_mtg(us, me, to, &slot, change, survey);
         Ok(Some((errand, l)))
     }
 
     /// 契約種別が空なのに送るところで、そのことをまだ記録に出していない
     fn assumes_new(&self, errand: &Errand) -> bool {
-        matches!(errand, Errand::FirstMtg(_))
+        matches!(errand, Errand::FirstMtg(..))
             && self.contract_type.is_empty()
-            && !(self.rows(store::NOTE)).any(|r| r.draft_id == errand.name())
+            && self.rows(store::NOTE).next().is_none()
     }
 
     /// 送る時が来ている文と、材料が足りず送れない文 (送ったかどうかは見ない)。
@@ -280,8 +281,12 @@ impl Facts {
             }
         }
         if let Some(at) = self.first_at.filter(|t| *t > naive) {
+            // 前の案内の名前で記録すると、送った後の理由が出ない
+            let n = (self.rows(MAIL))
+                .filter(|r| r.draft_id.starts_with(FIRST_MTG) && r.state != FlowActionState::Failed)
+                .count();
             add(
-                Errand::FirstMtg(at).name(),
+                Errand::FirstMtg(at, n).name(),
                 self.first_mtg(us, survey, at, real),
             );
         }

@@ -1014,7 +1014,7 @@ async fn メールは署名つきで1通だけ送る() {
         (3, Errand::DayBefore(at(5))),
         (4, Errand::Applied("1".into())),
         (5, Errand::Applied("2".into())),
-        (6, Errand::FirstMtg(at(5))),
+        (6, Errand::FirstMtg(at(5), 0)),
     ] {
         send(&g, DEAL, &e, letter.clone(), BOSS).await.unwrap();
         assert_eq!(gm.lock().unwrap().sent.len(), n, "{e:?}");

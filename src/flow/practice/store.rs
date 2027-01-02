@@ -57,7 +57,7 @@ fn lay(over: &BTreeMap<String, Option<String>>, properties: &mut BTreeMap<String
     }
 }
 
-/// HubSpot で移したときに付く値と同じ形にする。`at` は練習の時計での今 ([`entered_at`])
+/// HubSpot で移したときに付く値と同じ形にする。`at` は練習の時計での今 ([`clock_text`])
 fn enter(
     into: &mut BTreeMap<String, Option<String>>,
     (pipeline, stage): (&str, &str),
@@ -81,7 +81,7 @@ fn enter(
 }
 
 /// 翌営業日・90 日後などの行が出るよう、ステージに入った時刻は練習の時計で付ける
-fn entered_at(clock: Option<NaiveDate>) -> String {
+fn clock_text(clock: Option<NaiveDate>) -> String {
     now_at(clock)
         .with_timezone(&Utc)
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -256,7 +256,7 @@ pub(super) async fn add_made(
         (d.made_from, d.made_kind) = (from.into(), kind.id().into());
         if let Some(to) = kind.frame_stage().filter(|_| d.stage_label.is_empty()) {
             d.stage_label = to.label.clone();
-            enter(&mut d.values, DEAL_STAGE, &to, &entered_at(s.clock));
+            enter(&mut d.values, DEAL_STAGE, &to, &clock_text(s.clock));
         }
         s.deals.push(d);
         if save(audit, &s, by).await? {
@@ -281,7 +281,7 @@ pub(in crate::flow) async fn advance(
     values: &BTreeMap<String, Option<String>>,
 ) -> Result<bool, String> {
     let mut s = load(audit).await?;
-    let at = entered_at(s.clock);
+    let at = clock_text(s.clock);
     let d = (s.deals.iter_mut())
         .find(|d| d.id == deal_id)
         .ok_or("練習の一覧にありません")?;

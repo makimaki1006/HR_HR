@@ -80,10 +80,12 @@ fn row(
 }
 #[test]
 fn 案内を送るかは契約種別だけで見分ける() {
-    for v in ["", "新規契約", "CS - 新規契約紹介", "再契約"] {
+    for v in ["", "新規契約", "CS - 新規契約紹介"] {
         assert_eq!(not_new(v), None, "{v}");
     }
-    assert!(not_new("継続契約").unwrap().contains("送りません"));
+    for v in ["継続契約", "再契約"] {
+        assert!(not_new(v).unwrap().contains("送りません"), "{v}");
+    }
     assert!(not_new("知らない種別").unwrap().contains("止めています"));
 }
 
@@ -133,7 +135,7 @@ fn 四本の文() {
         .contains("このメールへのご返信でご希望の日時をお知らせください"));
     let s = Slot { minutes: 90, ..s };
     let form = Some("https://example.com/enquete");
-    let l = letters::first_mtg(&u, &fs, &c, &s, false, form);
+    let l = letters::first_mtg(&u, &fs, &c, &s, None, form);
     assert_eq!(
         l.subject,
         "【担当のご挨拶と初回お打ち合わせのご案内】架空株式会社 見本 太郎"
@@ -147,7 +149,16 @@ fn 四本の文() {
          ご都合が合わなくなった場合は、このメールへのご返信でご希望の日時をお知らせください。\n\n\
          ご不明点やご相談等ございましたら、どうぞお気軽にご連絡くださいませ。\n見本 花子様とお話しできますことを心より楽しみにしております。\n何卒よろしくお願い申し上げます。"
     ), "{}", l.body);
-    let l = letters::first_mtg(&u, &fs, &c, &s, true, None);
+    let change = |time, person| Some(letters::Change { time, person });
+    for (c2, want) in [
+        (change(false, true), "担当変更と"),
+        (change(true, true), "担当変更と"),
+        (change(false, false), "URL変更の"),
+    ] {
+        let l = letters::first_mtg(&u, &fs, &c, &s, c2, None);
+        assert!(l.subject.contains(want), "{}", l.subject);
+    }
+    let l = letters::first_mtg(&u, &fs, &c, &s, change(true, false), None);
     assert!(l.subject.contains("日時変更") && l.body.contains("変更いたします"));
     assert!(!l.body.contains("アンケート") && !l.body.contains("このたび"));
     let l = letters::applied(
@@ -263,8 +274,9 @@ fn 初回mtgの案内_応募の受付() {
         ..base.clone()
     };
     assert!(names(&f, now(1, 18, 20)).is_empty());
-    let zoom = |s: &str, st| {
-        row(
+    let zoom = |s: &str, st| LogRow {
+        to: "boss@example.com".into(),
+        ..row(
             "practice_meeting",
             s.into(),
             "",
@@ -305,10 +317,16 @@ fn 初回mtgの案内_応募の受付() {
     };
     assert!(subject(&f).contains("担当のご挨拶"));
     for (state, want) in [(Done, "日時変更"), (Failed, "担当のご挨拶")] {
-        let old = Errand::FirstMtg(t(1, 25, 14)).name();
+        let old = Errand::FirstMtg(t(1, 25, 14), 0).name();
         let mut g = f.clone();
-        g.log
-            .push(row("practice_mail", old, "", "", now(1, 18, 19), state));
+        g.log.push(row(
+            "practice_mail",
+            old,
+            "架空事業部の練習 花子と申します。",
+            "",
+            now(1, 18, 19),
+            state,
+        ));
         assert!(subject(&g).contains(want));
     }
 
@@ -562,7 +580,7 @@ async fn 二つの取引に付いた応募は1通_できなかった文は押し
     tick(&gate, &u, None, &cal).await.unwrap();
     assert_eq!(count(), 5, "会議と、できなかった案内");
     ok.store(true, std::sync::atomic::Ordering::SeqCst);
-    let first = Errand::FirstMtg(day.and_hms_opt(14, 0, 0).unwrap()).name();
+    let first = Errand::FirstMtg(day.and_hms_opt(14, 0, 0).unwrap(), 0).name();
     assert!(can_resend(&first));
     again("7001", first.clone()).await.unwrap();
     assert_eq!(count(), 6);
@@ -635,6 +653,7 @@ fn 材料が足りなければ_理由を1回だけ残す() {
     // 初回 MTG: 日時を入れた直後は待ち、10 分たっても会議が無ければ理由を残す
     let f = Facts {
         customer: Some(customer()),
+        cs: Some(me("練習 花子", "boss@example.com")),
         first_at: Some(t(1, 27, 14)),
         first_saved: Some(now(1, 18, 9)),
         ..Default::default()
@@ -647,11 +666,80 @@ fn 材料が足りなければ_理由を1回だけ残す() {
         ..f.clone()
     };
     assert!(why(&g, now(1, 18, 10))[0].contains("契約種別が「継続契約」"));
-    // 送った後に担当が空になっても、理由は出さない
-    let sent = Errand::FirstMtg(t(1, 27, 14)).name();
+    // 送った後に担当だけを替え、その人の会議がまだ無いときも見える
+    let sent = Errand::FirstMtg(t(1, 27, 14), 0).name();
+    let old = LogRow {
+        to: "mae@example.com".into(),
+        ..row(
+            "practice_meeting",
+            "初回@2027-01-27T14:00".into(),
+            "",
+            "https://example.com/zoom/1",
+            now(1, 18, 8),
+            Done,
+        )
+    };
     let f = Facts {
-        log: vec![row("practice_mail", sent, "", "", now(1, 18, 9), Done)],
+        log: vec![row("practice_mail", sent, "", "", now(1, 18, 9), Done), old],
         ..f
     };
-    assert!(why(&f, now(1, 18, 10)).is_empty());
+    assert!(why(&f, now(1, 18, 10))[0].contains("いまの担当が持つ"));
+}
+
+/// PR #937 のレビューの 2 点。日時を戻す・担当だけを替えても、最後に届くのは今の案内
+#[test]
+fn 選び直すたびに_今の日時と担当の案内が最後に届く() {
+    let (a, b) = (t(1, 27, 14), t(1, 28, 14));
+    let hana = me("練習 花子", "hana@example.com");
+    let jiro = me("練習 次郎", "jiro@example.com");
+    let n = now(1, 18, 10);
+    let meeting = |who: &Me, at: NaiveDateTime| LogRow {
+        to: who.email.clone(),
+        ..row(
+            "practice_meeting",
+            format!("初回@{}", at.format("%Y-%m-%dT%H:%M")),
+            "",
+            &format!("https://example.com/{}/{}", who.email, at.format("%d")),
+            n,
+            Done,
+        )
+    };
+    let mut f = Facts {
+        customer: Some(customer()),
+        log: vec![meeting(&hana, b), meeting(&hana, a)],
+        ..Default::default()
+    };
+    let step = |f: &mut Facts, who: &Me, at, state| {
+        (f.cs, f.first_at) = (Some(who.clone()), Some(at));
+        let due = f.due(&us(), None, &calendar(&[]), n, n);
+        let Some((e, l)) = due.into_iter().next() else {
+            return String::new();
+        };
+        let url = format!("URL：https://example.com/{}/{}", who.email, at.format("%d"));
+        assert!(l.from == who.email && l.body.contains(&url), "{}", l.body);
+        let text = format!("{}\n{}", l.subject, l.body);
+        f.log
+            .insert(0, row("practice_mail", e.name(), &text, "g", n, state));
+        format!("{} {}", e.name(), l.subject)
+    };
+    for (at, want) in [
+        (a, ["@2027-01-27T14:00 ", "担当のご挨拶"]),
+        (b, ["@2027-01-28T14:00#1 ", "日時変更"]),
+        (a, ["@2027-01-27T14:00#2 ", "日時変更"]),
+    ] {
+        let got = step(&mut f, &hana, at, Done);
+        assert!(want.iter().all(|w| got.contains(w)), "{got}");
+        assert_eq!(step(&mut f, &hana, at, Done), "", "同じ中身は 1 通だけ");
+    }
+    // 担当だけを替えた。その人の会議ができるまで、前の担当の会議の URL は送らない
+    assert_eq!(step(&mut f, &jiro, a, Done), "");
+    f.log.insert(0, meeting(&jiro, a));
+    let got = step(&mut f, &jiro, a, Unknown);
+    assert!(got.contains("#3 ") && got.contains("担当変更"), "{got}");
+    // 届いたか分からない間は、選び直しても送らず、理由を出す
+    assert_eq!(step(&mut f, &hana, a, Done), "");
+    let why = f.waits(&us(), None, &calendar(&[]), n, n);
+    assert!(why[0].1.contains("届いたか分からない"), "{why:?}");
+    f.log[0].state = Done;
+    assert!(step(&mut f, &hana, a, Done).contains("#4 "));
 }

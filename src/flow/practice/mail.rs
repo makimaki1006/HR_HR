@@ -8,7 +8,9 @@
 use chrono::NaiveDateTime;
 
 use super::gate::{Act, Gate, Stopped};
-use crate::flow::actions::FlowActResponse;
+use super::letters::Change;
+use super::store::LogRow;
+use crate::flow::actions::{FlowActResponse, FlowActionState};
 
 /// 初回 MTG の案内の名前の頭
 pub(super) const FIRST_MTG: &str = "初回MTGの案内";
@@ -22,8 +24,8 @@ pub enum Errand {
     DayBefore(NaiveDateTime),
     /// 応募の受付 (応募の番号)
     Applied(String),
-    /// 担当の挨拶と初回 MTG の案内 (MTG の日時)
-    FirstMtg(NaiveDateTime),
+    /// 担当の挨拶と初回 MTG の案内 (MTG の日時, 前に出した案内の数)。数は [`first_mtg_turn`] が決める
+    FirstMtg(NaiveDateTime, usize),
 }
 
 impl Errand {
@@ -34,8 +36,46 @@ impl Errand {
             Self::Invite(t) => at("商談の案内", t),
             Self::DayBefore(t) => at("前日の知らせ", t),
             Self::Applied(id) => format!("応募の受付 {id}"),
-            Self::FirstMtg(t) => at(FIRST_MTG, t),
+            Self::FirstMtg(t, 0) => at(FIRST_MTG, t),
+            Self::FirstMtg(t, n) => format!("{}#{n}", at(FIRST_MTG, t)),
         }
+    }
+}
+
+/// 初回 MTG の案内を、いま出すか
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Turn {
+    /// 一番新しい案内が、今の日時・担当・会議のもの (送っている途中・分からないままも)
+    Same,
+    /// 中身の違う前の案内が、届いたか分からないまま (途中も)。結果が決まるまで次を出さない
+    Unsure,
+    /// 出す。前に別の中身で届いていれば、何が変わったか
+    Send(Errand, Option<Change>),
+}
+
+/// 一番新しく出した案内と、今の日時・担当・会議の URL を比べて決める (`log` は新しい順)。
+/// 日時だけで見ると、A → B → A と戻したときや、担当だけを替えたときに、古い案内が最後に届いたままになる
+pub(super) fn first_mtg_turn(log: &[LogRow], at: NaiveDateTime, from: &str, url: &str) -> Turn {
+    let sent: Vec<_> = (log.iter())
+        .filter(|r| r.drafter == "practice_mail" && r.draft_id.starts_with(FIRST_MTG))
+        .filter(|r| r.state != FlowActionState::Failed)
+        .collect();
+    let next = Errand::FirstMtg(at, sent.len());
+    let Some(last) = sent.first() else {
+        return Turn::Send(next, None);
+    };
+    let day = Errand::FirstMtg(at, 0).name();
+    let change = Change {
+        time: last.draft_id.split('#').next() != Some(day.as_str()),
+        person: !last.summary.contains(&format!("の{from}と申します。")),
+    };
+    let same_url = (last.summary.lines()).any(|l| l.strip_prefix("URL：") == Some(url));
+    if !change.time && !change.person && same_url {
+        Turn::Same
+    } else if last.state == FlowActionState::Done {
+        Turn::Send(next, Some(change))
+    } else {
+        Turn::Unsure
     }
 }
 
