@@ -1200,7 +1200,7 @@ pub(super) async fn detail(
         }
         let names: Vec<&str> = props.iter().map(String::as_str).collect();
         // 本体、求人票、メモは独立。関連 ID → batch read の依存だけを保つ。
-        let (rows, (jobs, deal_sheet, related_defs), notes) = tokio::try_join!(
+        let (mut rows, (jobs, deal_sheet, related_defs), notes) = tokio::try_join!(
             client.batch_read(OBJECT, std::slice::from_ref(&id), &names),
             async {
                 let ids = all_associations(&client, &id, "0-420").await?;
@@ -1230,8 +1230,13 @@ pub(super) async fn detail(
                     .await
             }
         )?;
-        let record = rows.first().ok_or(HubSpotError::NotFound)?;
-        let v = serde_json::to_value(record)
+        let record = rows.first_mut().ok_or(HubSpotError::NotFound)?;
+        // 練習の応募は、枠の中で進めた分を重ねて見せる (スイッチが切なら何もしない)
+        let (env, audit) = (&ctx.write.practice, state.audit.as_ref());
+        if (crate::flow::practice::crm::overlay_applicant(env, audit, record).await).is_err() {
+            tracing::warn!("crm: 練習の一覧を読めず、応募を HubSpot の値のまま出します");
+        }
+        let v = serde_json::to_value(&*record)
             .map_err(|_| HubSpotError::Decode("applicant record".into()))?;
         let p = &v["properties"];
         let sheet_url = deal_sheet.sheet.clone().or_else(|| sheet_url(p, &jobs));

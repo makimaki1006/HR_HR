@@ -247,23 +247,30 @@ async fn drop_texts(audit: &AuditDb, deal: &str) -> Result<(), String> {
 // 守り 3: 外へ出す直前の止め
 // ---------------------------------------------------------------------------
 
-/// 動作の文に元の言葉が残っているか、元の取引を触ろうとしていれば止める。**読めないときも止める**。
-/// 言葉は、どの練習の取引が借りたものでも全部見る
-pub async fn stop_if_borrowed(audit: &AuditDb, deal: &str, act: &Act) -> Result<(), Stopped> {
+/// どの練習の取引が借りたものでも、全部
+async fn all_borrows(audit: &AuditDb) -> Result<Vec<Borrow>, String> {
     let rows = blocking(audit, |t| {
         t.query(
             "SELECT value FROM flow_settings WHERE substr(key, 1, ?1) = ?2",
             &[&(WORDS.len() as i64), &WORDS],
         )
     })
-    .await
-    .map_err(|_| Stopped::from("元の顧客の言葉の一覧を読めないため、止めました"))?;
-    for r in &rows {
-        let b: Borrow = r
-            .get("value")
-            .and_then(Value::as_str)
-            .and_then(|v| serde_json::from_str(v).ok())
-            .ok_or("元の顧客の言葉の一覧を読めないため、止めました")?;
+    .await?;
+    rows.iter()
+        .map(|r| {
+            (r.get("value").and_then(Value::as_str))
+                .and_then(|v| serde_json::from_str(v).ok())
+                .ok_or_else(|| "元の顧客の言葉の一覧の形が違います".to_string())
+        })
+        .collect()
+}
+
+/// 動作の文に元の言葉が残っているか、元の取引を触ろうとしていれば止める。**読めないときも止める**。
+/// 言葉は、どの練習の取引が借りたものでも全部見る
+pub async fn stop_if_borrowed(audit: &AuditDb, deal: &str, act: &Act) -> Result<(), Stopped> {
+    let all = (all_borrows(audit).await)
+        .map_err(|_| Stopped::from("元の顧客の言葉の一覧を読めないため、止めました"))?;
+    for b in &all {
         if b.source_deal == deal {
             return Err("録画を借りた元の取引です。動かせません".into());
         }
@@ -272,6 +279,22 @@ pub async fn stop_if_borrowed(audit: &AuditDb, deal: &str, act: &Act) -> Result<
         }
     }
     Ok(())
+}
+
+/// 断った動作を記録に残すときの文。元の言葉は置き換える。確かめられなければ、中身を残さない
+pub async fn safe_for_log(audit: &AuditDb, text: &str) -> String {
+    const GONE: &str = "（元の顧客の言葉があるため、内容は残していません）";
+    let Ok(all) = all_borrows(audit).await else {
+        return GONE.into();
+    };
+    let mut out = text.to_string();
+    for b in &all {
+        out = words::replace(&out, &b.words);
+    }
+    if all.iter().any(|b| words::remains(&out, &b.words)) {
+        return GONE.into();
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

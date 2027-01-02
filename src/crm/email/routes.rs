@@ -5,6 +5,7 @@ use crate::crm::{
     pending, rbac, record_lock,
     routes::{error_json, hubspot_error_response, CrmCtx},
 };
+use crate::flow::practice::{crm as practice, gate::Act};
 use crate::{hubspot::RecordType, AppState};
 use axum::{
     extract::{Path, State},
@@ -55,6 +56,10 @@ fn error(e: EmailError) -> Response {
         StatusCode::from_u16(e.status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
         e.code(),
     )
+}
+/// 練習の取引なので断る
+fn refused(r: &practice::Refused) -> Response {
+    (StatusCode::FORBIDDEN, Json(r.body())).into_response()
 }
 fn result(row: &pending::OpRow) -> Response {
     let r = EmailResult::from_row(row);
@@ -149,6 +154,31 @@ pub(in crate::crm) async fn send_email(
         Ok(Ok(_)) => return error_json(StatusCode::SERVICE_UNAVAILABLE, "queue_full"),
         _ => return error(EmailError::Storage),
     }
+    // 練習の取引は門を通す (止めるボタン・許したアドレス)。通らなければ Gmail にも HubSpot にも触らない
+    let practice_env = &ctx.write.practice;
+    let practice_mail = Act::Mail {
+        from: operator.clone(),
+        to: vec![req.to.to_lowercase()],
+        cc: req.cc.iter().map(|a| a.to_lowercase()).collect(),
+        bcc: vec![],
+        subject: req.subject.clone(),
+        body: req.html.clone(),
+    };
+    let practice_check = || {
+        practice::mail(
+            practice_env,
+            &audit,
+            &client,
+            &req.hubspot_deal_id,
+            &req.operation_id,
+            &practice_mail,
+            &operator,
+        )
+    };
+    let in_practice = match practice_check().await {
+        Ok(v) => v,
+        Err(r) => return refused(&r),
+    };
     // Check consent before any HubSpot read, then resolve a usable access token before reserving a send.
     let refresh = match service.refresh_token(&audit, &operator).await {
         Ok(t) => t,
@@ -159,7 +189,12 @@ pub(in crate::crm) async fn send_email(
         Err(e) => return error(e),
     };
     let (deal, mut assoc) = match client
-        .get_object_with_associations("deals", &req.hubspot_deal_id, &[], &["contacts"])
+        .get_object_with_associations(
+            "deals",
+            &req.hubspot_deal_id,
+            practice::mark_properties("deals"),
+            &["contacts"],
+        )
         .await
     {
         Ok(d) => d,
@@ -167,6 +202,9 @@ pub(in crate::crm) async fn send_email(
     };
     if deal.archived {
         return error(EmailError::Recipient);
+    }
+    if !in_practice && practice::is_marked("deals", &deal.properties) {
+        return refused(&practice::Refused::unlisted());
     }
     let refs = assoc.remove("contacts").map(|(r, _)| r).unwrap_or_default();
     let ids: Vec<String> = refs.into_iter().map(|r| r.id).take(100).collect();
@@ -238,6 +276,12 @@ pub(in crate::crm) async fn send_email(
             }
         }
     };
+    // 読んでいる間に止められていないか、送る直前にもう一度見る
+    match practice_check().await {
+        Ok(v) if v == in_practice => {}
+        Ok(_) => return refused(&practice::Refused::unlisted()),
+        Err(r) => return refused(&r),
+    }
     let email = EmailOperation {
         reply: None,
         contact_id: req.contact_id.clone(),
@@ -299,10 +343,14 @@ pub(in crate::crm) async fn send_email(
     // Detached after reservation: a browser disconnect cannot cancel recording a successful send.
     let task = tokio::spawn(async move {
         let _held = guard;
-        match service
+        let sent = service
             .send_gmail(&access, &row.operator_email, &email)
-            .await
-        {
+            .await;
+        if in_practice {
+            let (deal, op, by) = (&row.deal_id, &row.operation_id, &row.operator_email);
+            practice::mail_sent(&audit, deal, op, &practice_mail, by, sent.is_ok()).await;
+        }
+        match sent {
             Ok(msg) => {
                 let e = row.payload.email.as_mut().unwrap();
                 e.gmail = Some(msg);

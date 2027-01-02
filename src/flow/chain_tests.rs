@@ -349,6 +349,11 @@ impl World {
                 ("hs_v2_date_entered_current_stage", now),
             ],
         );
+        // アポを取った電話のランクは、どれも A と決まったことにする (同席の行 J07d は S・A だけに出る)
+        if kind(k) == "deals" && ["52035886", "1095457875", "4766327533"].contains(&stage) {
+            let rank = [("talk_apo_rank", "A"), ("talk_apo_rank_entered_at", now)];
+            self.set(k, id, now, &rank);
+        }
     }
 
     fn link(&mut self, a: (&str, &str), b: (&str, &str)) {

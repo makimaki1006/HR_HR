@@ -383,6 +383,7 @@ async fn 元の言葉の入った動作は_どの欄でも止まり_記録にも
         at: "2027-01-06T05:00:00Z".into(),
     });
     acts.push(Act::Frame {
+        applicant: None,
         stage: None,
         values: BTreeMap::from([("bpo_16".into(), Some("携帯 090 1234 5678".into()))]),
     });
@@ -394,7 +395,13 @@ async fn 元の言葉の入った動作は_どの欄でも止まり_記録にも
     for a in acts {
         b.k.stops(&g, DEAL, a, "元の顧客の言葉が残っています").await;
     }
-    assert_eq!(b.k.count("flow_practice_log"), 0);
+    // 断った記録は残るが、元の言葉は入らない
+    let log = b.k.log().await;
+    assert_eq!(log.len(), 8);
+    for l in &log {
+        clean(&format!("{}{}{}", l.to, l.summary, l.result));
+        assert!(!l.summary.contains("090 1234"), "{}", l.summary);
+    }
     // 元の言葉が無ければ通る
     let r = g.run(DEAL, "ok", mail(&[CUSTOMER], &[], &[]), BOSS).await;
     assert_eq!(r.unwrap().action.state, FlowActionState::Done);
@@ -477,7 +484,7 @@ async fn 言葉を集め切れない_作った文に元の言葉があるとき�
 async fn スイッチが切なら_録画の口は何も読まない() {
     let b = borrowed().await;
     let app = app(&b.k, || {
-        PracticeEnv::from_values(None, None, None, Some(BOSS))
+        PracticeEnv::from_values(None, None, None, None, Some(BOSS))
     });
     let c = login(&app, BOSS).await;
     let body = json!({

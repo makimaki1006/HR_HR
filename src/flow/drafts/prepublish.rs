@@ -343,6 +343,7 @@ pub fn assemble(task: &FlowTask, rows: &[Row], truncated: bool, unread: bool) ->
             quote: None,
             at: None,
             audience: FlowAudience::Owner,
+            deal_owner_only: false,
         },
         FlowDraftSource {
             label: "取引（HubSpot）".into(),
@@ -354,6 +355,7 @@ pub fn assemble(task: &FlowTask, rows: &[Row], truncated: bool, unread: bool) ->
             quote: None,
             at: None,
             audience: FlowAudience::Owner,
+            deal_owner_only: false,
         },
     ];
     for row in rows.iter().take(MAX_LISTING_SOURCES) {
@@ -366,6 +368,7 @@ pub fn assemble(task: &FlowTask, rows: &[Row], truncated: bool, unread: bool) ->
             quote: None,
             at: None,
             audience: FlowAudience::Owner,
+            deal_owner_only: false,
         });
     }
     if rows.len() > MAX_LISTING_SOURCES {
