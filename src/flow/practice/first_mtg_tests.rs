@@ -330,7 +330,8 @@ async fn 担当か日時が別に変わったら_選び直してもらう() {
         if consultant {
             k.frame("op-1", None, &[("consultant", "601")]).await;
         } else {
-            let save = records::save(&k.audit, DEAL, FIRST_MTG_AT, "", LATER, None, &who());
+            let me = who();
+            let save = records::save(&k.audit, DEAL, FIRST_MTG_AT, "", LATER, None, &me);
             save.await.unwrap();
         }
         let p = k.push().await;
