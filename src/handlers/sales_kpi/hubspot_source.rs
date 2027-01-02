@@ -552,7 +552,7 @@ impl Ctx<'_> {
             if let Some(a) = &after {
                 body["after"] = json!(a);
             }
-            let j = self.search(body).await?;
+            let j = crate::flow::practice::exclude::rows(self.search(body).await?);
             let results = j
                 .get("results")
                 .and_then(Value::as_array)
@@ -580,9 +580,11 @@ impl Ctx<'_> {
     /// `limit=1` で `total` だけ読む (Python `count_deals` / `_count_one`)。
     async fn count(&mut self, filters: Value) -> Result<u64, FetchError> {
         let body = json!({ "filterGroups": [{ "filters": filters }], "limit": 1 });
+        let out = crate::flow::practice::exclude::in_total(self.client, &body).await;
         let j = self.search(body).await?;
         j.get("total")
             .and_then(Value::as_u64)
+            .map(|n| n.saturating_sub(out))
             .ok_or_else(|| decode("count without total"))
     }
 
