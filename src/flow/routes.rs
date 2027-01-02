@@ -642,13 +642,14 @@ async fn watch(
         .ok()
         .is_some_and(|o| !o.trim().is_empty() && o.trim().eq_ignore_ascii_case(&w.email));
     let now = chrono::Utc::now().with_timezone(&jst());
-    let body = super::watch::check(
+    let mut body = super::watch::check(
         state.audit.as_ref(),
         now,
         owner,
         super::watch::FRESH_FOR_SCREEN,
     )
     .await;
+    body.rows.push(super::zoom_meeting::scope_row().await);
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
