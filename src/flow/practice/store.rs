@@ -74,9 +74,10 @@ fn enter(
     }
 }
 
-/// 枠の中でステージに入った時刻。翌営業日・90 日後などの行が出るよう、練習の時計で付ける
+/// 枠の中でステージに入った時刻。翌営業日・90 日後などの行が出るよう、練習の時計で付ける。
+/// 実行の記録の時刻 ([`now_iso8601`]) と前後を比べるので、同じく秒までにする
 fn entered_at(clock: Option<NaiveDate>) -> String {
-    (now_at(clock).with_timezone(&Utc)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    (now_at(clock).with_timezone(&Utc)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 const DEAL_STAGE: (&str, &str) = ("pipeline", "dealstage");
