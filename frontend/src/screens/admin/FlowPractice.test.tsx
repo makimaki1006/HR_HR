@@ -66,6 +66,24 @@ describe('練習の枠', () => {
     expect(calls.at(-1)?.body).toEqual({ deal_id: '7001', drafter: 'practice_meeting', draft_id: '会議@2027-01-06T14:00', done: true, result: '', made: 'm-9' });
   });
 
+  it('「できなかった」文は、もう一度送れる', async () => {
+    await show();
+    click('もう一度送る');
+    await vi.waitFor(() => { expect(calls.at(-1)?.url).toBe('/api/flow/practice/resend'); });
+    expect(calls.at(-1)?.body).toEqual({ deal_id: '7001', draft_id: '初回MTGの案内@2027-01-13T14:00' });
+  });
+
+  it('作れる取引のボタンを出し、押すと 1 回だけ送る', async () => {
+    const deal = { ...PRACTICE_FIXTURE.deals[0], can_make: [{ kind: 'delivery', label: '納品管理の取引' }, { kind: 'billing', label: '計上の取引' }] } as FlowPractice['deals'][number];
+    const made = { ...deal, id: '7009', name: '【練習】納品_架空運輸', made: '納品管理の取引', can_make: [] };
+    await show({ deals: [deal] }, { status: 200, body: { ...PRACTICE_FIXTURE, deals: [deal, made] } });
+    click('納品管理の取引を作る');
+    click('納品管理の取引を作る');
+    expect(await screen.findByText('HR_HR が作った納品管理の取引')).toBeTruthy();
+    const posts = calls.filter((c) => c.method === 'POST');
+    expect(posts).toEqual([{ url: '/api/flow/practice/make', method: 'POST', body: { deal_id: '7001', kind: 'delivery' } }]);
+  });
+
   it('足りない設定を並べる', async () => {
     await show({ ready: false, on: false, problems: ['全体のスイッチが切れています'] });
     expect(screen.getByRole('alert').textContent).toContain('スイッチが切れています');

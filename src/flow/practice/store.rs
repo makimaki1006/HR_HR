@@ -6,6 +6,7 @@ use chrono::{DateTime, Days, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::create::NewKind;
 use super::gate::{Act, StageTo};
 use crate::audit::{now_iso8601, AuditDb};
 use crate::crm::talk_review::store::blocking;
@@ -40,6 +41,11 @@ pub struct PracticeDeal {
     /// この取引に結び付いた応募 (0-421) の、枠の中だけで変えた値
     #[serde(default)]
     pub applicants: BTreeMap<String, BTreeMap<String, Option<String>>>,
+    /// HR_HR が作った取引なら、元の取引の番号と種類 ([`NewKind::id`])。人が足したものは空
+    #[serde(default)]
+    pub made_from: String,
+    #[serde(default)]
+    pub made_kind: String,
 }
 
 /// HubSpot から読んだ項目に、枠の中の値を重ねる (読んでいない項目は足さない)
@@ -50,6 +56,38 @@ fn lay(over: &BTreeMap<String, Option<String>>, properties: &mut BTreeMap<String
         }
     }
 }
+
+/// HubSpot で移したときに付く値と同じ形にする。`at` は練習の時計での今 ([`clock_text`])
+fn enter(
+    into: &mut BTreeMap<String, Option<String>>,
+    (pipeline, stage): (&str, &str),
+    to: &StageTo,
+    at: &str,
+) {
+    for (k, v) in [
+        (pipeline.to_string(), to.pipeline_id.clone()),
+        (stage.to_string(), to.stage_id.clone()),
+        (
+            format!("hs_v2_date_entered_{}", to.stage_id),
+            at.to_string(),
+        ),
+        (
+            "hs_v2_date_entered_current_stage".to_string(),
+            at.to_string(),
+        ),
+    ] {
+        into.insert(k, Some(v));
+    }
+}
+
+/// 翌営業日・90 日後などの行が出るよう、ステージに入った時刻は練習の時計で付ける
+fn clock_text(clock: Option<NaiveDate>) -> String {
+    now_at(clock)
+        .with_timezone(&Utc)
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+const DEAL_STAGE: (&str, &str) = ("pipeline", "dealstage");
 
 impl PracticeDeal {
     pub fn overlay(&self, properties: &mut BTreeMap<String, Option<String>>) {
@@ -186,8 +224,46 @@ pub async fn add(audit: &AuditDb, deal_id: &str, by: &str) -> Result<bool, Strin
         stage_label: String::new(),
         values: BTreeMap::new(),
         applicants: BTreeMap::new(),
+        made_from: String::new(),
+        made_kind: String::new(),
     });
     save(audit, &s, by).await
+}
+
+/// HR_HR が作った取引を一覧に足す。ほかの保存と重なったら、読み直して足し直す
+pub(super) async fn add_made(
+    audit: &AuditDb,
+    deal_id: &str,
+    from: &str,
+    kind: NewKind,
+    by: &str,
+) -> Result<bool, String> {
+    for _ in 0..5 {
+        let mut s = load(audit).await?;
+        // 人が先に足していたら、枠の中で進めた分は残す
+        let had = s.deals.iter().position(|d| d.id == deal_id);
+        let old = had.map(|i| s.deals.remove(i));
+        let mut d = old.unwrap_or_else(|| PracticeDeal {
+            id: deal_id.into(),
+            added_by: by.into(),
+            added_at: now_iso8601(),
+            stage_label: String::new(),
+            values: BTreeMap::new(),
+            applicants: BTreeMap::new(),
+            made_from: String::new(),
+            made_kind: String::new(),
+        });
+        (d.made_from, d.made_kind) = (from.into(), kind.id().into());
+        if let Some(to) = kind.frame_stage().filter(|_| d.stage_label.is_empty()) {
+            d.stage_label = to.label.clone();
+            enter(&mut d.values, DEAL_STAGE, &to, &clock_text(s.clock));
+        }
+        s.deals.push(d);
+        if save(audit, &s, by).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub async fn remove(audit: &AuditDb, deal_id: &str, by: &str) -> Result<bool, String> {
@@ -205,34 +281,23 @@ pub(in crate::flow) async fn advance(
     values: &BTreeMap<String, Option<String>>,
 ) -> Result<bool, String> {
     let mut s = load(audit).await?;
-    // 翌営業日・90 日後などの行が出るよう、入った時刻は練習の時計で付ける
-    let at =
-        (now_at(s.clock).with_timezone(&Utc)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let at = clock_text(s.clock);
     let d = (s.deals.iter_mut())
         .find(|d| d.id == deal_id)
         .ok_or("練習の一覧にありません")?;
     if let (None, Some(to)) = (applicant, stage) {
         d.stage_label = to.label.clone();
     }
-    let (into, pipeline, now_in) = match applicant {
+    let (into, names) = match applicant {
         Some(id) => (
             d.applicants.entry(id.to_string()).or_default(),
-            "hs_pipeline",
-            "hs_pipeline_stage",
+            ("hs_pipeline", "hs_pipeline_stage"),
         ),
-        None => (&mut d.values, "pipeline", "dealstage"),
+        None => (&mut d.values, DEAL_STAGE),
     };
     into.extend(values.clone());
     if let Some(to) = stage {
-        // HubSpot で移したときに付く値と同じ形にする
-        for (k, v) in [
-            (pipeline.to_string(), to.pipeline_id.clone()),
-            (now_in.to_string(), to.stage_id.clone()),
-            (format!("hs_v2_date_entered_{}", to.stage_id), at.clone()),
-            ("hs_v2_date_entered_current_stage".to_string(), at),
-        ] {
-            into.insert(k, Some(v));
-        }
+        enter(into, names, to, &at);
     }
     save(audit, &s, actions::BY_AUTO).await
 }
@@ -270,6 +335,8 @@ pub(super) async fn log_start(
 /// [`log_only`] の行の印 (`task_key` の所に入れる。`flow_actions` に対になる行は無い)
 pub const REFUSED: &str = "";
 pub const SENT: &str = "sent";
+/// 送る時が来ているのに材料が足りず、送れなかった行の動作の名前
+pub const WAIT: &str = "practice_mail_wait";
 
 /// 動かさなかった・門のほかの道で動いた分を、結果まで入れて 1 行残す
 pub(super) async fn log_only(
@@ -299,6 +366,23 @@ pub(super) async fn log_only(
     .await;
     if saved.is_err() {
         tracing::warn!("flow: 練習の記録を残せませんでした");
+    }
+}
+
+/// 送る時が来ている文を送れない理由を 1 行残す
+pub(super) async fn log_wait(audit: &AuditDb, deal_id: &str, name: &str, why: &str) {
+    let op = uuid::Uuid::new_v4().to_string();
+    let (deal, name, why) = (deal_id.to_string(), name.to_string(), why.to_string());
+    let saved = blocking(audit, move |t| {
+        t.execute(
+            "INSERT INTO flow_practice_log (op_id, deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made) \
+             VALUES (?1, ?2, ?3, ?4, ?5, '', ?5, ?6, ?7, ?8, '')",
+            &[&op, &deal, &REFUSED, &WAIT, &name, &actions::BY_AUTO, &now_iso8601(), &why],
+        )
+    })
+    .await;
+    if saved.is_err() {
+        tracing::warn!("flow: 練習の文を送れない理由を残せませんでした");
     }
 }
 
@@ -372,6 +456,34 @@ pub async fn log_of(
         )
     })
     .await?;
+    with_results(audit, rows, now).await
+}
+
+/// 自動で送る文が見る記録: 取引 1 件のメールと会議の行の全部と、ほかの取引の応募の受付の行
+pub(super) async fn mail_log(
+    audit: &AuditDb,
+    deal_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<LogRow>, String> {
+    let deal = deal_id.to_string();
+    let rows = blocking(audit, move |t| {
+        t.query(
+            "SELECT deal_id, task_key, drafter, draft_id, to_text, summary, by_email, started_at, result, made \
+             FROM flow_practice_log WHERE drafter IN ('practice_mail', 'practice_meeting', ?2) \
+             AND (deal_id = ?1 OR draft_id LIKE '応募の受付 %') ORDER BY started_at DESC, rowid DESC",
+            &[&deal, &WAIT],
+        )
+    })
+    .await?;
+    with_results(audit, rows, now).await
+}
+
+/// 記録の行に、`flow_actions` の今の結果を付ける
+async fn with_results(
+    audit: &AuditDb,
+    rows: Vec<std::collections::HashMap<String, Value>>,
+    now: DateTime<Utc>,
+) -> Result<Vec<LogRow>, String> {
     let mut now_of: BTreeMap<(String, String, String), FlowActionStatus> = BTreeMap::new();
     for key in rows
         .iter()

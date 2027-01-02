@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use super::config::PracticeEnv;
+use super::create::NewDeal;
 use super::letters::Us;
 use super::{out, store, MARK};
 use crate::audit::AuditDb;
@@ -46,6 +47,8 @@ pub enum Act {
     HubSpotStage(StageTo),
     /// HubSpot の取引の項目を書く。[`OWNER_FIELDS`] だけ
     HubSpotWrite(Vec<Change>),
+    /// HubSpot に練習の取引を 1 件、新しく作る。ステージは種類で決まる ([`super::create::NewKind::stage`])
+    NewDeal(NewDeal),
     /// Zoom の会議を作る
     Meeting {
         host: String,
@@ -72,6 +75,9 @@ pub enum Act {
         body: String,
     },
 }
+
+/// 取引を作る動作の名前 (結果を入れるときに、できた取引を一覧に足す)
+pub(super) const KIND_NEW_DEAL: &str = "practice_new_deal";
 
 /// 取引の担当にあたる項目。替える先は `FLOW_PRACTICE_OWNERS` の人だけ
 const OWNER_FIELDS: &[&str] = &["hubspot_owner_id", "consultant"];
@@ -111,6 +117,7 @@ impl Act {
             Self::Frame { .. } => "practice_frame",
             Self::HubSpotStage(_) => "practice_hubspot_stage",
             Self::HubSpotWrite(_) => "practice_hubspot_write",
+            Self::NewDeal(_) => KIND_NEW_DEAL,
             Self::Meeting { .. } => "practice_meeting",
             Self::Event { .. } => "practice_event",
             Self::Mail { .. } => "practice_mail",
@@ -123,9 +130,11 @@ impl Act {
             "practice_frame" => "取引を進める（練習の枠の中だけ）",
             "practice_hubspot_stage" => "HubSpot のステージを動かす",
             "practice_hubspot_write" => "HubSpot の取引を書き換える",
+            KIND_NEW_DEAL => "HubSpot に取引を作る",
             "practice_meeting" => "Zoom の会議を作る",
             "practice_event" => "カレンダーに予定を入れる",
             "practice_mail" => "メールを送る",
+            store::WAIT => "メールを送れずに待っている",
             _ => "不明",
         }
     }
@@ -133,7 +142,10 @@ impl Act {
     /// この動作の持ち主・送り主と、届くアドレスの全部 (CC・BCC・ゲストも)
     fn addresses(&self) -> Option<(&str, Vec<&str>)> {
         let (host, to): (&str, Vec<&Vec<String>>) = match self {
-            Self::Frame { .. } | Self::HubSpotStage(_) | Self::HubSpotWrite(_) => return None,
+            Self::Frame { .. }
+            | Self::HubSpotStage(_)
+            | Self::HubSpotWrite(_)
+            | Self::NewDeal(_) => return None,
             Self::Meeting { host, guests, .. } | Self::Event { host, guests, .. } => {
                 (host, vec![guests])
             }
@@ -154,6 +166,7 @@ impl Act {
             } => format!("練習の枠（応募 {id}）"),
             Self::Frame { .. } => "練習の枠".into(),
             Self::HubSpotStage(_) | Self::HubSpotWrite(_) => "HubSpot の取引".into(),
+            Self::NewDeal(d) => format!("HubSpot の新しい取引（{}）", d.kind.label()),
             Self::Meeting { host, guests, .. } | Self::Event { host, guests, .. } => {
                 if guests.is_empty() {
                     host.clone()
@@ -184,6 +197,7 @@ impl Act {
                     .map(|(k, v)| format!("{k}: {}", v.as_deref().unwrap_or("（空）")));
                 stage.chain(each).collect::<Vec<_>>().join("、")
             }
+            Self::NewDeal(d) => d.summary(),
             Self::HubSpotWrite(v) => {
                 let each = v.iter().map(|c| format!("{}: {}", c.label, c.to_text));
                 each.collect::<Vec<_>>().join("、")
@@ -227,6 +241,7 @@ impl Act {
             Self::Meeting { minutes: 0, .. } | Self::Event { minutes: 0, .. } => {
                 Err("会議の長さがありません")
             }
+            Self::NewDeal(d) => d.check(),
             Self::Mail { to, .. } if to.is_empty() => Err("宛先が空です"),
             _ => Ok(()),
         }
@@ -373,7 +388,7 @@ impl Gate {
         }
     }
 
-    /// 取引を今読み、名前に【練習】が入っているかを確かめる。入っていれば (取引名, HubSpot のステージ) を返す
+    /// 取引を今読み、名前に【練習】が入っているかを確かめる。入っていれば (取引名, HubSpot のステージの番号) を返す
     pub async fn practice_deal(&self, deal_id: &str) -> Result<(String, String), Stopped> {
         if deal_id.is_empty() || !deal_id.bytes().all(|b| b.is_ascii_digit()) {
             return Err("取引の番号が数字ではありません".into());
@@ -392,7 +407,33 @@ impl Gate {
         if !name.contains(MARK) {
             return Err(Stopped(format!("取引名に{MARK}が入っていません")));
         }
-        Ok((name, stage_label(&get("dealstage"))))
+        Ok((name, get("dealstage")))
+    }
+
+    /// 新しい取引に結び付けるものが、全部練習のために作った物か (今 HubSpot から読んで確かめる)。
+    /// 本物の会社に結び付けると、HubSpot のワークフローがその会社の項目を書き換える
+    async fn links_are_practice(&self, d: &NewDeal) -> Result<(), Stopped> {
+        let hs = self.hubspot.as_ref().ok_or("HubSpot の鍵がありません")?;
+        for id in &d.companies {
+            let r = (hs.get_object_fresh("companies", id, &["name"]).await)
+                .map_err(|_| Stopped::from("会社を読めませんでした"))?;
+            let name = r.properties.get("name").cloned().flatten();
+            if r.id != *id || r.archived || !name.is_some_and(|n| n.contains(MARK)) {
+                return Err(Stopped(format!(
+                    "結び付いた会社の名前に{MARK}が入っていません"
+                )));
+            }
+        }
+        for id in &d.contacts {
+            let r = (hs.get_object_fresh("contacts", id, &["email"]).await)
+                .map_err(|_| Stopped::from("担当者を読めませんでした"))?;
+            let email = r.properties.get("email").cloned().flatten();
+            let ok = |e: String| (self.env.addresses.as_ref()).is_some_and(|a| a.contains(&e));
+            if r.id != *id || r.archived || !email.is_some_and(ok) {
+                return Err("結び付いた担当者のアドレスが、許した送り先ではありません".into());
+            }
+        }
+        Ok(())
     }
 
     /// スイッチ・止めるボタン・練習の一覧
@@ -435,8 +476,32 @@ impl Gate {
                 return Err("許していない担当に替えようとしています".into());
             }
         }
+        if let Act::NewDeal(d) = act {
+            if d.owners().any(|o| !owners.contains(o)) {
+                return Err("許していない担当が入っています".into());
+            }
+        }
         let audit = self.open_for(deal_id).await?;
         self.practice_deal(deal_id).await?;
+        if let Act::NewDeal(d) = act {
+            if !d.deals.iter().any(|id| id == deal_id) {
+                return Err("元の取引と結び付いていません".into());
+            }
+            for id in d.deals.iter().filter(|id| *id != deal_id) {
+                self.open_for(id).await?;
+                self.practice_deal(id).await?;
+            }
+            self.links_are_practice(d).await?;
+            // 作った後に一覧へ足せないと、枠の外の取引になる
+            let n = store::load(audit)
+                .await
+                .map_err(|_| "練習の一覧を読めませんでした")?;
+            if n.deals.len() >= store::MAX_DEALS {
+                return Err(
+                    "練習の取引がいっぱいです。使わない取引を一覧から外してください".into(),
+                );
+            }
+        }
         Ok(audit)
     }
 

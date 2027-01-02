@@ -45,7 +45,7 @@ const STEPS: &str = "作り方\n\
 5. 下の欄に「申込書を送った日」を入れる";
 
 /// 契約満了日 (開始日から契約期間だけ後の前日。月末で日が詰まるときはその日)
-fn expiry(start: NaiveDate, months: u32) -> Option<NaiveDate> {
+pub(crate) fn expiry(start: NaiveDate, months: u32) -> Option<NaiveDate> {
     let e = start.checked_add_months(Months::new(months))?;
     if e.day() == start.day() {
         e.checked_sub_days(Days::new(1))

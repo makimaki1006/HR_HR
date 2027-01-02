@@ -5,8 +5,9 @@
 //!   (`cs-人@日時#回`) に一緒に残し、そこから次の段を決める
 //! - 選んだ後に、枠の中の担当か記録の日時 (`first_mtg_at`) が別の値になっていれば進まず、選び直してもらう
 //!   (前の担当と新しい日時の組で、会議や案内を出さない)
-//! - 段の進め方・止まり方・「分からない」の扱いは [`super::steps`]。メールは日時ごとに 1 通
-//! - 契約種別が「継続契約」なら何も出さない。ほか (再契約・空も) は新しい契約と同じ (仮)。過ぎた日時かは練習の日付で見る
+//! - 段の進め方・止まり方・「分からない」の扱いは [`super::steps`]。案内は、最後に届いたものが今の日時・担当・会議と違うときだけ、もう 1 通出す ([`first_mtg_turn`])
+//! - 契約種別が「継続契約」「再契約」なら何も出さない。空は新しい契約とみなして画面にそう出し、知らない値は止めて理由を出す
+//! - 過ぎた日時かは練習の日付で見る
 
 use std::collections::BTreeMap;
 
@@ -15,7 +16,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use super::gate::{Act, Gate, Stopped};
 use super::handover::Plan;
 use super::letters::{self, survey_from_env, Customer, Me, Slot, Us};
-use super::mail::{Errand, FIRST_MTG};
+use super::mail::{first_mtg_turn, Errand, Turn, FIRST_MTG};
 use super::steps::{is_done, run_one, unsure, Step, Tail, Talk, FRAME, MAIL, MAX_STEPS};
 use super::store::{self, LogRow};
 use crate::flow::actions::{FlowActionState, BY_AUTO};
@@ -31,10 +32,27 @@ const MINUTES: u32 = 90;
 const BASE: &str = "初回";
 /// 選んだ記録の名前の頭
 const PICK: &str = "cs-";
-/// 続きの契約の種別。ほか (再契約・空も) は新しい契約と同じに扱う (仮)
-const RENEWAL: &str = "継続契約";
+const NEW_CONTRACT: [&str; 3] = ["新規契約", "CS - 新規契約深耕", "CS - 新規契約紹介"];
+/// 定期 MTG だけを続ける契約の種別
+const RENEWAL: [&str; 2] = ["継続契約", "再契約"];
+const ASSUMED: &str = "契約種別が空なので、新しい契約とみなして進めます";
 const AGAIN: &str =
     "選んだ後に、担当か初回 MTG の日時が変わっています。担当の CS と日時を選び直してください";
+
+/// 契約種別 (空でない) が新しい契約のものでなければ、初回 MTG を出さない理由
+pub(super) fn not_new(kind: &str) -> Option<String> {
+    if NEW_CONTRACT.contains(&kind) {
+        None
+    } else if RENEWAL.contains(&kind) {
+        Some(format!(
+            "契約種別が「{kind}」なので、担当の決定も、初回 MTG の会議と案内も出しません（定期 MTG だけを続けます）"
+        ))
+    } else {
+        Some(format!(
+            "契約種別「{kind}」が新しい契約か分からないので、止めています。HubSpot の契約種別を確かめてください"
+        ))
+    }
+}
 
 /// 責任者が選んだ 1 組
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +75,10 @@ impl Pick {
 
 fn is_pick(r: &LogRow) -> bool {
     r.drafter == FRAME && r.draft_id.starts_with(PICK)
+}
+
+fn is_first_mail(r: &LogRow) -> bool {
+    r.drafter == MAIL && r.draft_id.starts_with(FIRST_MTG)
 }
 
 /// この流れの動作か (同じ取引の、ほかの文や会議を取り違えない)
@@ -129,10 +151,8 @@ impl Deal {
 
     /// この人とこの日時で進めてよいか。よければ会議を持つ人
     fn host(&self, p: &Pick) -> Result<Me, String> {
-        if self.prop(CONTRACT_TYPE) == Some(RENEWAL) {
-            return Err(
-                "続きの契約（契約種別の欄）なので、初回 MTG の会議も案内も出しません".into(),
-            );
+        if let Some(why) = self.prop(CONTRACT_TYPE).and_then(not_new) {
+            return Err(why);
         }
         if p.at <= self.now {
             return Err(
@@ -181,14 +201,27 @@ async fn plan(gate: &Gate, deal_id: &str) -> Result<Plan, Stopped> {
     let hs = gate.hubspot()?;
     let deal = Deal::read(gate, deal_id).await?;
     let picked = rows.iter().find(|r| is_pick(r) && is_done(r));
-    let errand = Errand::FirstMtg(pick.at);
+    let fs =
+        (deal.owners.iter().find(|o| o.id == pick.cs)).map_or_else(String::new, |o| o.name.clone());
+    // 案内は、最後に届いたものが今の日時・担当・会議と違うときだけ、もう 1 通出す
     let name = format!("{BASE}{}@{}", pick.cs, pick.at_text());
-    let tail = Tail::read(&rows, BASE, Some(name), Some(&errand));
+    let url = Tail::read(&rows, BASE, Some(name.clone()), None).url();
+    let turn = match url.as_str() {
+        "" => Turn::Unsure,
+        url => first_mtg_turn(&rows, pick.at, &fs, url),
+    };
+    let mail = match &turn {
+        Turn::Send(e, _) => Some(e.name()),
+        Turn::Same => (rows.iter())
+            .find(|r| is_first_mail(r) && r.state != FlowActionState::Failed)
+            .map(|r| r.draft_id.clone()),
+        Turn::Unsure => None,
+    };
+    let tail = Tail::read(&rows, BASE, Some(name), mail.as_deref());
     let mut p = Plan {
         when: pick.at.format("%Y/%m/%d %H:%M").to_string(),
         day: Some(pick.at.date()),
-        fs: (deal.owners.iter().find(|o| o.id == pick.cs))
-            .map_or_else(String::new, |o| o.name.clone()),
+        fs,
         steps: vec![Step::of("担当の CS と日時を決める", picked)],
         notes: tail.notes(),
         changed_at: picked.and_then(|r| parse_hubspot_time(&r.started_at)),
@@ -199,13 +232,9 @@ async fn plan(gate: &Gate, deal_id: &str) -> Result<Plan, Stopped> {
         "CS のカレンダーに予定を入れる",
         "顧客に、担当の挨拶と初回 MTG の案内を 1 通送る",
     ]));
-    if tail.mail_is_old() {
-        p.notes.push(
-            "送った案内の担当と URL は、前に選んだときのものです。同じ日時の案内は 2 通送らないので、新しい担当と URL は人が知らせてください"
-                .into(),
-        );
+    if deal.prop(CONTRACT_TYPE).is_none() {
+        p.notes.push(ASSUMED.into());
     }
-    p.notes.extend(tail.behind(FIRST_MTG));
     if let Some(why) = unsure(&rows, is_mine) {
         p.message = why.into();
     } else if !deal.has(&pick) {
@@ -222,15 +251,13 @@ async fn plan(gate: &Gate, deal_id: &str) -> Result<Plan, Stopped> {
                     at: pick.at,
                     minutes: MINUTES,
                 };
-                // 前に別の日時で届いていれば、日時変更の文にする
-                let again = rows.iter().any(|r| {
-                    r.drafter == MAIL
-                        && is_done(r)
-                        && r.draft_id.starts_with(FIRST_MTG)
-                        && r.draft_id != errand.name()
-                });
+                let (errand, change) = match turn {
+                    Turn::Send(e, c) => (e, c),
+                    // 会議ができるまでは、案内の番が来ない (`next` が会議を返す)
+                    _ => (Errand::FirstMtg(pick.at, 0), None),
+                };
                 let letter = move |us: &Us, me: &Me, to: &Customer, slot: &Slot| {
-                    letters::first_mtg(us, me, to, slot, again, survey_from_env().as_deref())
+                    letters::first_mtg(us, me, to, slot, change, survey_from_env().as_deref())
                 };
                 match (tail.next(gate, hs, deal_id, &errand, talk, letter)).await? {
                     Ok(next) => p.next = Some(next),
