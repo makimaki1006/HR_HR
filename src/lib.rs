@@ -1881,6 +1881,7 @@ async fn dashboard_page(State(state): State<Arc<AppState>>, session: Session) ->
         .replace("{{ASSET_V}}", asset_version())
         .replace("{{NAV_TOP_ITEMS}}", &legacy_nav.top)
         .replace("{{NAV_EXPLORE_ITEMS}}", &legacy_nav.explore)
+        .replace("{{NAV_FLOW_SUBNAV}}", &legacy_nav.flow)
         .replace("{{ADMIN_LINK}}", &admin_link)
         .replace("{{PREF_OPTIONS}}", &pref_options)
         .replace("{{MUNI_OPTIONS}}", &muni_options)

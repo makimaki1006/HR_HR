@@ -198,7 +198,7 @@
             2 段を見分けられるようにしたいなら不透明度ではなく別の色か区切り線が要る。
             それは「実在しないクラスをなくす」という今回の趣旨とは別の話なので
             手を付けていない（2026-09-11 の判断）。 -->
-    <div id="explore-subnav" class="hidden bg-navy-800/80 border-b border-slate-700 px-6 flex gap-1 overflow-x-auto"
+    {{NAV_FLOW_SUBNAV}}<div id="explore-subnav" class="hidden bg-navy-800/80 border-b border-slate-700 px-6 flex gap-1 overflow-x-auto"
          role="tablist" aria-label="調べる（サブタブ）" style="-webkit-overflow-scrolling:touch;scrollbar-width:thin">
         <!-- 2026-09-30: 中身（地図 / 地域分析 / 企業検索 / 職種辞典 / 資格辞書 / 採用市場）は
              src/handlers/nav.rs の NAV_DEFS で group: "explore" の項目。上のナビと同じく Rust が差し込む。 -->

@@ -184,8 +184,12 @@ pub struct NavDef {
 /// 「調べる」グループ。旧シェルの `#explore-group-btn` / `#explore-subnav` と対応する。
 pub const EXPLORE_GROUP: &str = "explore";
 
+/// 「業務フロー」グループ。旧シェルの `#flow-group-btn` / `#flow-subnav` と対応する。
+/// 中の画面が 1 つも見えない人には何も出さず、1 つだけ見える人にはその画面を直接出す (`nav_items`)。
+pub const FLOW_GROUP: &str = "flow-group";
+
 /// サブナビのグループ一覧。
-pub const NAV_GROUPS: &[(&str, &str)] = &[(EXPLORE_GROUP, "調べる")];
+pub const NAV_GROUPS: &[(&str, &str)] = &[(EXPLORE_GROUP, "調べる"), (FLOW_GROUP, "業務フロー")];
 
 /// 旧シェルが最初に開くタブ (`dashboard_inline.html` の JS `DEFAULT_TAB` と同じ値)。
 /// 旧シェルの HTML ではこの項目に `active` / `aria-selected="true"` を付けて出す。
@@ -372,6 +376,7 @@ pub const NAV_DEFS: &[NavDef] = &[
         requires: None,
         hidden: None,
     },
+    // ---- 「業務フロー」(2027-01-02 にまとめた 6 つ。見える人は画面ごとに requires で決まる) ----
     // やること (React 画面 /app/flow)。テスターと管理者だけに出す (1-1 の `/api/flow/tasks` と同じ条件)。
     NavDef {
         id: "flow",
@@ -379,19 +384,19 @@ pub const NAV_DEFS: &[NavDef] = &[
         title: Some("工程の順・期限の順で、自分のやることを見る（テスターと管理者だけ）"),
         kind: NavKind::App,
         target: "/app/flow",
-        group: None,
+        group: Some(FLOW_GROUP),
         requires: Some(Feature::Flow),
         hidden: None,
     },
-    // 質問に答える (React 画面 /app/ask)。テスターだけに出す。データは /api/ask/* が同じ条件で返す。
+    // MTG の前に (React 画面 /app/mtg-reminder)。やることと同じく、テスターと管理者だけに出す (D161)。
     NavDef {
-        id: "ask",
-        label: "質問",
-        title: Some("応募が来ている求人・近い顧客の応募実績を、日本語で聞く"),
+        id: "mtg-reminder",
+        label: "MTG の前に",
+        title: Some("これからの MTG と、前回までに決まったこと"),
         kind: NavKind::App,
-        target: "/app/ask",
-        group: None,
-        requires: Some(Feature::Ask),
+        target: "/app/mtg-reminder",
+        group: Some(FLOW_GROUP),
+        requires: Some(Feature::Flow),
         hidden: None,
     },
     // 応募が急に減った案件 (React 画面 /app/proactive)。やることと同じく、テスターと管理者だけに出す (D161)。
@@ -401,7 +406,7 @@ pub const NAV_DEFS: &[NavDef] = &[
         title: Some("HubSpot の応募の記録が急に減った案件の知らせ（テスターと管理者だけ）"),
         kind: NavKind::App,
         target: "/app/proactive",
-        group: None,
+        group: Some(FLOW_GROUP),
         requires: Some(Feature::Flow),
         hidden: None,
     },
@@ -412,19 +417,31 @@ pub const NAV_DEFS: &[NavDef] = &[
         title: Some("MTG の文字起こしから、求人のどこをどう直すかを、発言の引用つきで出す"),
         kind: NavKind::App,
         target: "/app/fix-from-mtg",
-        group: None,
+        group: Some(FLOW_GROUP),
         requires: Some(Feature::Ask),
         hidden: None,
     },
-    // MTG の前に (React 画面 /app/mtg-reminder)。やることと同じく、テスターと管理者だけに出す (D161)。
+    // リストの受け取りと配る案 (React 画面 /app/list-intake、5-6)。管理者だけに出す
+    // (データは /api/admin/flow/list-intake が require_admin_mw の内側)。
     NavDef {
-        id: "mtg-reminder",
-        label: "MTG の前に",
-        title: Some("これからの MTG と、前回までに決まったこと"),
+        id: "list-intake",
+        label: "リストの受け取り",
+        title: Some("受け取ったリストの重なりを外して、配る案と取り込み用の CSV を作る（管理者だけ）"),
         kind: NavKind::App,
-        target: "/app/mtg-reminder",
-        group: None,
-        requires: Some(Feature::Flow),
+        target: "/app/list-intake",
+        group: Some(FLOW_GROUP),
+        requires: Some(Feature::ListIntake),
+        hidden: None,
+    },
+    // 質問に答える (React 画面 /app/ask)。テスターだけに出す。データは /api/ask/* が同じ条件で返す。
+    NavDef {
+        id: "ask",
+        label: "質問",
+        title: Some("応募が来ている求人・近い顧客の応募実績を、日本語で聞く"),
+        kind: NavKind::App,
+        target: "/app/ask",
+        group: Some(FLOW_GROUP),
+        requires: Some(Feature::Ask),
         hidden: None,
     },
     // 求人チェック (React 画面 /app/listing-check)。データ (`/api/listing-check/salary`) は案件管理と同じく
@@ -437,18 +454,6 @@ pub const NAV_DEFS: &[NavDef] = &[
         target: "/app/listing-check",
         group: None,
         requires: None,
-        hidden: None,
-    },
-    // リストの受け取りと配る案 (React 画面 /app/list-intake、5-6)。管理者だけに出す
-    // (データは /api/admin/flow/list-intake が require_admin_mw の内側)。
-    NavDef {
-        id: "list-intake",
-        label: "リストの受け取り",
-        title: Some("受け取ったリストの重なりを外して、配る案と取り込み用の CSV を作る（管理者だけ）"),
-        kind: NavKind::App,
-        target: "/app/list-intake",
-        group: None,
-        requires: Some(Feature::ListIntake),
         hidden: None,
     },
     // ---- 非表示 (削除しない。hidden を None にすれば旧新両方のナビに戻る) ----
@@ -658,10 +663,20 @@ fn def_to_item(d: &NavDef) -> NavItem {
 
 /// 定義 → `/api/nav` の `items`。`requires` を満たさない項目は除外する。hidden は残す。
 pub fn nav_items(defs: &[NavDef], features: &NavFeatures) -> Vec<NavItem> {
-    defs.iter()
+    let mut items: Vec<NavItem> = defs
+        .iter()
         .filter(|d| d.requires.is_none_or(|f| features.has(f)))
         .map(def_to_item)
-        .collect()
+        .collect();
+    // 「業務フロー」の中が 1 つだけなら、▾ にせず画面の名前を直接出す
+    let in_flow = |i: &NavItem| !i.hidden && i.group.as_deref() == Some(FLOW_GROUP);
+    if items.iter().filter(|i| in_flow(i)).count() == 1 {
+        items
+            .iter_mut()
+            .filter(|i| in_flow(i))
+            .for_each(|i| i.group = None);
+    }
+    items
 }
 
 /// `/api/nav` の `groups`。
@@ -744,13 +759,18 @@ pub fn build_nav_response(
         crm: crm_visible(features.crm),
         ..*features
     };
+    let items = nav_items(NAV_DEFS, features);
     NavResponse {
         user_email,
         is_admin,
         consulting_tester: false,
         header_links: header_links(is_admin),
-        items: nav_items(NAV_DEFS, features),
-        groups: nav_groups(),
+        // 中の画面が無いグループは名前も返さない
+        groups: nav_groups()
+            .into_iter()
+            .filter(|g| items.iter().any(|i| i.group.as_deref() == Some(&g.id)))
+            .collect(),
+        items,
     }
 }
 
@@ -761,6 +781,8 @@ pub struct LegacyNav {
     pub top: String,
     /// `#explore-subnav` の中身 (`{{NAV_EXPLORE_ITEMS}}`)。
     pub explore: String,
+    /// 「業務フロー」の 2 段目 (`{{NAV_FLOW_SUBNAV}}`)。枠ごと差し込み、見える画面が無い人には空。
+    pub flow: String,
 }
 
 fn title_attr(title: Option<&str>) -> String {
@@ -802,13 +824,15 @@ fn render_legacy_item(item: &NavItem, active: bool) -> String {
 /// - hidden の項目は出さない。
 /// - グループの項目は、最初の項目の位置にグループの開閉ボタンを 1 つ出し、中身は `explore` 側に出す。
 ///   旧シェルの JS (`toggleExploreGroup` / `syncExploreGroup`) は `#explore-group-btn` と
-///   `#explore-subnav` だけを見るので、対応しているグループは `EXPLORE_GROUP` の 1 つ。
+///   `#explore-subnav` だけを見る。「業務フロー」(`FLOW_GROUP`) の中は全部リンクなので、
+///   ボタンは 2 段目を開け閉めするだけで、旧シェルの JS は使わない。
 /// - 「調べる」グループ後の最初の `page` / `app` の前に区切りを出す。
 ///   グループ前の競合調査は媒体分析に隣接させる。
 /// - `DEFAULT_LEGACY_TAB` の項目に `active` を付ける (JS の `DEFAULT_TAB` と同じ画面)。
 pub fn render_legacy_nav(items: &[NavItem]) -> LegacyNav {
     let mut top = String::new();
     let mut explore = String::new();
+    let mut flow = String::new();
     let mut group_emitted = false;
     let mut sep_emitted = false;
     for item in items.iter().filter(|i| !i.hidden) {
@@ -816,17 +840,21 @@ pub fn render_legacy_nav(items: &[NavItem]) -> LegacyNav {
             Some(g) if g == EXPLORE_GROUP => {
                 if !group_emitted {
                     group_emitted = true;
-                    let label = NAV_GROUPS
-                        .iter()
-                        .find(|(id, _)| *id == EXPLORE_GROUP)
-                        .map(|(_, l)| *l)
-                        .unwrap_or(EXPLORE_GROUP);
                     top.push_str(&format!(
                         "        <button type=\"button\" id=\"explore-group-btn\" class=\"tab-btn-group\" aria-expanded=\"false\"\n            aria-controls=\"explore-subnav\" onclick=\"toggleExploreGroup()\">{} ▾</button>\n",
-                        escape_html(label)
+                        group_label(EXPLORE_GROUP)
                     ));
                 }
                 explore.push_str(&render_legacy_item(item, false));
+            }
+            Some(g) if g == FLOW_GROUP => {
+                if flow.is_empty() {
+                    top.push_str(&format!(
+                        "        <button type=\"button\" id=\"flow-group-btn\" class=\"tab-btn-group\" aria-expanded=\"false\"\n            aria-controls=\"flow-subnav\" onclick=\"this.setAttribute('aria-expanded', String(!document.getElementById('flow-subnav').classList.toggle('hidden')))\">{} ▾</button>\n",
+                        group_label(FLOW_GROUP)
+                    ));
+                }
+                flow.push_str(&render_legacy_item(item, false));
             }
             Some(other) => {
                 // 旧シェルが知らないグループ。項目を失わないようトップ行に出す
@@ -847,7 +875,22 @@ pub fn render_legacy_nav(items: &[NavItem]) -> LegacyNav {
             }
         }
     }
-    LegacyNav { top, explore }
+    if !flow.is_empty() {
+        flow = format!(
+            "<nav id=\"flow-subnav\" class=\"hidden bg-navy-800/80 border-b border-slate-700 px-6 flex gap-1 overflow-x-auto\" aria-label=\"{}\">\n{flow}    </nav>\n    ",
+            group_label(FLOW_GROUP)
+        );
+    }
+    LegacyNav { top, explore, flow }
+}
+
+fn group_label(id: &str) -> String {
+    escape_html(
+        NAV_GROUPS
+            .iter()
+            .find(|(g, _)| *g == id)
+            .map_or(id, |(_, l)| *l),
+    )
 }
 
 /// この利用者に見せるナビの機能フラグ。`/api/nav` と旧シェル (`dashboard_page`) が共用する
@@ -962,13 +1005,6 @@ mod tests {
         assert_eq!(
             consulting.title.as_deref(),
             Some("契約の継続と成果、いま手を打つべき顧客。コンサルが見る画面")
-        );
-        assert_eq!(
-            nav_groups(),
-            vec![NavGroup {
-                id: "explore".into(),
-                label: "調べる".into()
-            }]
         );
     }
 
@@ -1321,7 +1357,7 @@ mod tests {
                 assert_eq!(item.kind, NavKind::App);
                 assert_eq!(item.href, "/app/flow");
                 assert!(!item.hidden);
-                assert_eq!(item.group, None);
+                assert_eq!(item.group.as_deref(), Some(FLOW_GROUP));
             }
         }
         // 位置: 案件管理の直後
@@ -1334,6 +1370,112 @@ mod tests {
         );
         let pos = |items: &[NavItem], id: &str| items.iter().position(|i| i.id == id).unwrap();
         assert_eq!(pos(&with_flow, "flow"), pos(&with_flow, "job-copy") + 1);
+    }
+
+    /// 役割ごとに、上の段と「業務フロー」の中に出るもの。元々ある項目の並びは誰でも同じ
+    #[test]
+    fn 業務フローは後から足した6つだけをまとめる() {
+        let view = |tester: bool, admin: bool| {
+            let r = build_nav_response(
+                "a@example.test".into(),
+                admin,
+                &NavFeatures {
+                    crm: true,
+                    ask: tester,
+                    flow: flow_visible(tester, admin),
+                    list_intake: list_intake_visible(admin),
+                    ..features(true, true)
+                },
+            );
+            let legacy = render_legacy_nav(&r.items);
+            let inside: Vec<String> = r
+                .items
+                .iter()
+                .filter(|i| i.group.as_deref() == Some(FLOW_GROUP))
+                .map(|i| i.label.clone())
+                .collect();
+            let top: Vec<String> = elements(&legacy.top).into_iter().map(|e| e.2).collect();
+            let sub: Vec<String> = elements(&legacy.flow)
+                .into_iter()
+                .filter(|e| e.0 == "a")
+                .map(|e| e.2)
+                .collect();
+            assert_eq!(sub, inside, "旧シェルの 2 段目は /api/nav と同じ");
+            (r, legacy, top, inside)
+        };
+        const BEFORE: [&str; 12] = [
+            "媒体分析",
+            "競合調査",
+            "キーワード需要",
+            "求人票作成",
+            "調べる ▾",
+            "",
+            "営業KPI",
+            "コンサルKPI",
+            "コンサルKPI v2",
+            "CRM",
+            "トークの振り返り",
+            "案件管理",
+        ];
+        let with = |group: &[&'static str]| [&BEFORE, group, &["求人チェック"]].concat();
+
+        // 一般の社員: 業務フローは、項目・グループ名・2 段目のどれも出ない
+        let (r, legacy, top, inside) = view(false, false);
+        assert_eq!(top, with(&[]));
+        assert!(inside.is_empty() && legacy.flow.is_empty());
+        assert_eq!(r.groups.len(), 1);
+        assert_eq!(r.groups[0].label, "調べる");
+        assert!(!legacy.top.contains("flow-"));
+        // 見えない 6 つを定義から除いても、出るものは変わらない
+        let defs: Vec<NavDef> = NAV_DEFS
+            .iter()
+            .filter(|d| d.group != Some(FLOW_GROUP))
+            .copied()
+            .collect();
+        assert_eq!(defs.len() + 6, NAV_DEFS.len());
+        let plain = NavFeatures {
+            crm: true,
+            ..features(true, true)
+        };
+        assert_eq!(r.items, nav_items(&defs, &plain));
+
+        let all = [
+            "やること",
+            "MTG の前に",
+            "応募が急に減った案件",
+            "MTGから修正案",
+            "リストの受け取り",
+            "質問",
+        ];
+        for (tester, admin, want) in [
+            (true, true, all.to_vec()),
+            (true, false, [&all[..4], &all[5..]].concat()),
+            (false, true, [&all[..3], &all[4..5]].concat()),
+        ] {
+            let (_, _, top, inside) = view(tester, admin);
+            assert_eq!(
+                top,
+                with(&["業務フロー ▾"]),
+                "tester={tester} admin={admin}"
+            );
+            assert_eq!(inside, want, "tester={tester} admin={admin}");
+        }
+    }
+
+    #[test]
+    fn 業務フローの中が1つだけなら画面の名前を直接出す() {
+        let items = nav_items(
+            NAV_DEFS,
+            &NavFeatures {
+                list_intake: true,
+                ..features(false, false)
+            },
+        );
+        let item = items.iter().find(|i| i.id == "list-intake").unwrap();
+        assert_eq!(item.group, None);
+        let nav = render_legacy_nav(&items);
+        assert!(nav.top.contains(">リストの受け取り</a>"));
+        assert!(nav.flow.is_empty() && !nav.top.contains("業務フロー"));
     }
 
     #[test]
@@ -1367,19 +1509,6 @@ mod tests {
                 assert_eq!(item.group, None);
             }
         }
-        // 位置: 求人チェックの直後 (hidden 群の前)
-        let with_item = nav_items(
-            NAV_DEFS,
-            &NavFeatures {
-                list_intake: true,
-                ..features(false, false)
-            },
-        );
-        let pos = |items: &[NavItem], id: &str| items.iter().position(|i| i.id == id).unwrap();
-        assert_eq!(
-            pos(&with_item, "list-intake"),
-            pos(&with_item, "listing-check") + 1
-        );
         // 管理者でない人には出ない (旧シェルの HTML にも出ない)
         let denied = nav_items(NAV_DEFS, &features(false, false));
         assert!(!ids(&denied).contains(&"list-intake"));

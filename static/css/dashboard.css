@@ -83,8 +83,8 @@
 .tab-btn-group.active { color: #60a5fa; border-bottom-color: #3b82f6; font-weight: 600; }
 .tab-btn-group:focus-visible { outline: 2px solid #60a5fa; outline-offset: -2px; border-radius: 4px; }
 
-/* 「調べる」内のサブタブ列 */
-#explore-subnav .tab-btn { font-size: 0.8125rem; padding: 0.5rem 0.875rem; }
+/* 「調べる」「業務フロー」内のサブタブ列 */
+#explore-subnav .tab-btn, #flow-subnav .tab-btn { font-size: 0.8125rem; padding: 0.5rem 0.875rem; }
 
 /* 分析タブ内サブタブナビゲーション */
 /* グループナビ（詳細分析タブ: 構造分析/トレンド/総合診断） */
