@@ -110,7 +110,8 @@ impl PracticeFlow {
 }
 
 /// 本物の見張り役に見せるクライアント。練習の一覧の取引を、無いものとして扱う。
-/// スイッチが切か、一覧が空なら、何も変えずに返す。一覧を読めなければ、前に読めた一覧を使う
+/// 一覧を読めなければ、前に読めた一覧を使う。名前に【練習】のある取引は、一覧に足す前・外した後・
+/// 一覧をまだ読めていないとき・スイッチが切のときも除く (名前は今ある読み取りの答えで見るので、読む回数は増えない)
 pub(crate) async fn real_only(client: &HubSpotClient, audit: Option<&AuditDb>) -> HubSpotClient {
     static LAST: OnceLock<Held> = OnceLock::new();
     real_only_with(
@@ -131,8 +132,9 @@ pub(crate) async fn real_only_with(
     audit: Option<&AuditDb>,
     held: &Held,
 ) -> HubSpotClient {
+    let by_name = || Arc::new(DealLens::hiding(&[], MARK, BTreeSet::new()));
     if !env.on {
-        return client.clone();
+        return client.with_lens(by_name());
     }
     let mut last = held.lock().await;
     let now = match audit {
@@ -145,10 +147,7 @@ pub(crate) async fn real_only_with(
             Some(l) => l.used().await,
             None => BTreeSet::new(),
         };
-        *last = (!ids.is_empty()).then(|| Arc::new(DealLens::hiding(&ids, used)));
+        *last = (!ids.is_empty()).then(|| Arc::new(DealLens::hiding(&ids, MARK, used)));
     }
-    match last.as_ref() {
-        Some(lens) => client.with_lens(lens.clone()),
-        None => client.clone(),
-    }
+    client.with_lens(last.clone().unwrap_or_else(by_name))
 }

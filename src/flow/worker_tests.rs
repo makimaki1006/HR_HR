@@ -4826,7 +4826,9 @@ async fn 練習の取引は本物の一覧と件数から外れる() {
         .unwrap());
     // スイッチが切なら、一覧に入っていても今までどおり
     let seen = real_only_with(&off, &client, Some(&audit), &held).await;
-    assert!(!seen.hides_deal("7001"));
+    assert!(!seen.hides_deal("7001", "架空取引7001"));
+    // 名前に【練習】があれば、スイッチが切でも・一覧に無くても除く
+    assert!(seen.hides_deal("7009", "【練習】架空"));
     // 前に読んだ記録に残っていても、次の周回で消える
     let seen = real_only_with(&on, &client, Some(&audit), &held).await;
     let later = at(NOW) + chrono::Duration::minutes(1);
@@ -4838,10 +4840,10 @@ async fn 練習の取引は本物の一覧と件数から外れる() {
     assert_eq!(j06(&flow), ["9001"]);
     // 一覧を読めなければ、前に読めた一覧で外す
     let seen = real_only_with(&on, &client, None, &held).await;
-    assert!(seen.hides_deal("7001") && !seen.hides_deal("9001"));
+    assert!(seen.hides_deal("7001", "") && !seen.hides_deal("9001", ""));
 
     // 件数は、条件に合う練習の取引の分だけ引く。1 件だけ読む検索でも、残りの 1 件が返る
-    let lens = DealLens::hiding(&["7001".into()], Default::default());
+    let lens = DealLens::hiding(&["7001".into()], "【練習】", Default::default());
     let seen = client.with_lens(Arc::new(lens));
     let body = |stage: &str, name: &str| {
         json!({ "filterGroups": [{ "filters": [
@@ -4854,4 +4856,22 @@ async fn 練習の取引は本物の一覧と件数から外れる() {
     assert_eq!(v["results"][0]["id"], "9001");
     let v = (seen.search("deals", body("10", "担当")).await).unwrap();
     assert_eq!(v["total"], 40, "条件に合わない練習の取引は引かない");
+
+    // 一覧を一度も読めていなくても、名前に【練習】のある取引は出ず、件数を見る検索では次の 1 件が返る
+    let mut named = bpo_apo("7005");
+    named["properties"]["dealname"] = json!("【練習】架空運輸");
+    st.lock().unwrap().results = vec![("1095457875".into(), named), found("9001")];
+    for seen in [
+        real_only_with(&on, &client, None, &Default::default()).await,
+        real_only_with(&off, &client, Some(&audit), &held).await,
+    ] {
+        let flow = flow_with_config().await;
+        flow.run_cycle(&seen, Some(&audit), at(NOW), "1").await;
+        assert_eq!(j06(&flow), ["9001"]);
+        let v = (seen.search("deals", body("1095457875", "担当")).await).unwrap();
+        assert_eq!(
+            (&v["total"], &v["results"][0]["id"]),
+            (&json!(39), &json!("9001"))
+        );
+    }
 }
