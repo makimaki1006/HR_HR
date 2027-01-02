@@ -39,6 +39,10 @@ pub struct ListingRow {
     pub status: String,
     /// その状態に入った時刻（HubSpot の値のまま）
     pub entered_at: String,
+    /// HubSpot に登録された日（日本時間）
+    pub created_on: Option<chrono::NaiveDate>,
+    /// HRハッカーの求人票か（転載案はこの求人票からだけ作れる）
+    pub hrh: bool,
     /// 保存してある求人の案（掲載前の確認が見る原稿）が、まだ HubSpot の本文に入っていない
     pub draft_not_in_body: bool,
     /// 保存してある求人の案の画像が、本文の画像と違う (画像は比べていないと知らせる)
@@ -108,13 +112,17 @@ pub struct Inputs {
 
 /// 求人の HubSpot オブジェクト。
 const LISTING: &str = "0-420";
-const LISTING_PROPERTIES: [&str; 5] = [
+const LISTING_PROPERTIES: [&str; 7] = [
+    LISTING_CREATED,
+    "id_hrhakkaa",
     "hs_name",
     "kyuujin_status",
     "hs_v2_date_entered_current_stage",
     HRH_BODY,
     crate::job_gen::drafts::FACTS,
 ];
+/// 求人票が HubSpot に登録された日時
+pub(crate) const LISTING_CREATED: &str = "hs_createdate";
 /// HRハッカーの本文 (確認した原稿が入っているかを見る)
 const HRH_BODY: &str = "hrh_kyuujinhyou_honbun";
 /// 1 案件で読む求人の上限。超えた分は読まず、warnings に書く（黙って切らない）。
@@ -122,7 +130,7 @@ pub(crate) const MAX_LISTINGS: usize = 50;
 /// 求人ごとの状態を sources に出す上限。
 const MAX_LISTING_SOURCES: usize = 10;
 /// 掲載中の求人の状態の値（HubSpot の `kyuujin_status`）。
-const LIVE: &str = "公開中";
+pub(crate) const LIVE: &str = "公開中";
 
 /// 掲載前の確認が OK になった求人の転載案を、自動で用意するか (A30。既定 off。`auto` で動く)。
 /// 用意するのは案まで (確認・媒体に入れる・公開は人)。HubSpot にも媒体にも書かない
@@ -167,7 +175,7 @@ impl Drafter for ListingStatus {
         "初稿・転載案・掲載の動き"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        &["J20"]
+        &["J20", "J20b"]
     }
     fn build<'a>(
         &'a self,
@@ -250,6 +258,9 @@ pub(crate) async fn read_listings_counted(
             title: prop(&r, "hs_name"),
             status: prop(&r, "kyuujin_status"),
             entered_at: prop(&r, "hs_v2_date_entered_current_stage"),
+            created_on: super::super::detect::parse_hubspot_time(&prop(&r, LISTING_CREATED))
+                .map(|t| t.with_timezone(&super::super::detect::jst()).date_naive()),
+            hrh: !prop(&r, "id_hrhakkaa").is_empty(),
             draft_not_in_body: super::prepublish_check::saved_draft_not_in_body(
                 &prop(&r, crate::job_gen::drafts::FACTS),
                 &prop(&r, HRH_BODY),
@@ -457,6 +468,15 @@ fn first_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
             source: SOURCE,
             done: false,
         }
+    } else if input.listings.iter().any(|l| l.status == LIVE) {
+        // 自動作成を使わずに登録した求人がもう公開中なら、初稿から作り直すことはない
+        Step {
+            label: "初稿",
+            state: "公開中の求人があります（自動作成の記録はありません）".into(),
+            next: None,
+            source: SOURCE,
+            done: true,
+        }
     } else {
         Step {
             label: "初稿",
@@ -577,6 +597,16 @@ fn second_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
                 next: Some("直した案を HubSpot の求人票の本文に入れてから、掲載前の確認をし直します。入るまで、転載案は作りません（古い本文から作らないため）".into()),
                 source: SOURCE,
                 done: false,
+            };
+        }
+        if input.listings.iter().any(|l| l.status == LIVE) && !input.listings.iter().any(|l| l.hrh)
+        {
+            return Step {
+                label: "転載案",
+                state: "作れません（HRハッカーの求人票がありません）".into(),
+                next: Some("転載案は HRハッカーの求人票からだけ作れます。ほかの媒体に載せるなら、媒体の画面で作ります".into()),
+                source: SOURCE,
+                done: true,
             };
         }
         return Step {
@@ -756,7 +786,11 @@ fn fourth_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
         Step {
             label: "媒体に入れる",
             state: "記録がありません".into(),
-            next: Some("CS が媒体に入れます（公開は人が押します）".into()),
+            next: Some(if input.listings.iter().any(|l| l.status == LIVE) {
+                "CS が媒体に入れます（公開は人が押します）。ほかの媒体に載せないなら、取引のステージを「求人出稿完了」に移します".into()
+            } else {
+                "CS が媒体に入れます（公開は人が押します）".into()
+            }),
             source: SOURCE,
             done: false,
         }

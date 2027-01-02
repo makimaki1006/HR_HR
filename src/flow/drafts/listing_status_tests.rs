@@ -216,6 +216,22 @@ fn 全部進んでいれば止まっている所は無い() {
     );
 }
 
+/// D318: 自動作成を使わずに登録された公開中の求人では、初稿で止まっていると言わない
+#[test]
+fn 公開中の求人は初稿で止めず_転載案を作れない求人票ならそう書く() {
+    for (hrh, want) in [(true, "まだありません"), (false, "作れません")] {
+        let mut l = listing("1001", "公開中");
+        l.hrh = hrh;
+        let rows = inputs(vec![l], Some(vec![]), Some(TransferRows::default()));
+        let d = &assemble(&task(), &rows)[0];
+        let current = |label: &str| field(d, label).current.clone().unwrap();
+        assert!(current("初稿").contains("公開中の求人があります"));
+        assert!(current("転載案").starts_with(want), "{}", current("転載案"));
+        let post = field(d, "媒体に入れる").proposed.as_deref().unwrap();
+        assert!(post.contains("載せないなら"), "{post}");
+    }
+}
+
 #[test]
 fn 確認が7日を過ぎると確認し直しになりそこに止まる() {
     let old = r#"{"by":"cs@example.com","at":"2026-12-01T00:00:00Z","content_hash":"h1"}"#;

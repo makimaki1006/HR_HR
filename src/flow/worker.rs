@@ -1914,7 +1914,8 @@ impl FlowState {
         let use_cancel = rules.iter().any(cancel_rule);
         if need_records
             || use_cancel
-            || (rules.iter()).any(|r| r.rule.hide_when_recorded.is_some() || marks(r))
+            || (rules.iter())
+                .any(|r| r.rule.hide_when_recorded.is_some() || r.shows_after_check() || marks(r))
         {
             match audit {
                 Some(a) => match records::all(a).await {
@@ -1934,7 +1935,7 @@ impl FlowState {
                 let own = inner.own_records.clone().unwrap_or_default();
                 let now_in: Vec<Arc<Vec<_>>> = rules
                     .iter()
-                    .filter(|r| r.uses_listing_records())
+                    .filter(|r| r.uses_listing_records() || r.shows_after_check())
                     .filter_map(|r| inner.records.get(&r.rule.id))
                     .map(|r| r.records.clone())
                     .collect();
@@ -1942,10 +1943,16 @@ impl FlowState {
                     .iter()
                     .flat_map(|r| r.iter().map(|x| x.id.as_str()))
                     .collect();
+                let starts = (now_in.iter())
+                    .flat_map(|r| r.iter())
+                    .filter_map(|x| Some((x.id.clone(), read::contract_start(x)?)))
+                    .collect();
                 let mut s = ReadStats::default();
                 match read::complete_listing_records(
                     client,
                     &records::listings_with_records(&own, &deals),
+                    &starts,
+                    today,
                     &mut s,
                 )
                 .await
@@ -2615,7 +2622,10 @@ impl FlowState {
                 }
             }
             // 記録が入った取引には出さない決まり: 記録を読めたときだけ付け、判定が外す (読めなければ付かないので出す)
-            if rule.rule.hide_when_recorded.is_some() && !rule.uses_records() {
+            // 掲載前の確認がそろったかで形を変える決まりも同じ
+            if (rule.rule.hide_when_recorded.is_some() || rule.shows_after_check())
+                && !rule.uses_records()
+            {
                 if let Some(own) = &inner.own_records {
                     records::attach(
                         Arc::make_mut(&mut records).as_mut_slice(),
@@ -3672,7 +3682,7 @@ pub(crate) async fn apply_winback(
 
 /// 求人の公開の状態を読めなかった取引に、前に読めた状態を写す (D133。前も無ければ今の形のまま出す)
 pub(crate) fn carry_listing_states(records: &mut [FlowRecord], prev: Option<&[FlowRecord]>) {
-    use super::detect::{LIVE_LISTING, PENDING_LISTING};
+    use super::detect::{CHECK_LISTINGS, LIVE_LISTING, PENDING_LISTING};
     for r in records
         .iter_mut()
         .filter(|r| !r.props.contains_key(LIVE_LISTING))
@@ -3680,7 +3690,7 @@ pub(crate) fn carry_listing_states(records: &mut [FlowRecord], prev: Option<&[Fl
         let Some(p) = (prev.into_iter().flatten()).find(|p| p.id == r.id) else {
             continue;
         };
-        for k in [LIVE_LISTING, PENDING_LISTING] {
+        for k in [LIVE_LISTING, PENDING_LISTING, CHECK_LISTINGS] {
             if let Some(v) = p.props.get(k) {
                 r.props.insert(k.into(), v.clone());
             }

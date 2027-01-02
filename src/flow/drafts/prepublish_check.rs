@@ -10,9 +10,10 @@ use std::sync::LazyLock;
 
 use chrono::{DateTime, FixedOffset};
 
-use super::super::records::PREPUBLISH_OK;
-use super::listing_status::{listing_label, read_listings_counted, ListingRow, MAX_LISTINGS};
-use super::prepublish::{confirmed_day, is_target};
+use super::super::records::{PREPUBLISH_FIX, PREPUBLISH_OK};
+use super::listing_status::{listing_label, ListingRow, LIVE, MAX_LISTINGS, TRANSFER_PREPARE};
+use super::prepublish::{confirmed_day, read_checked};
+use super::switch::FlowSwitchMode;
 use super::*;
 use crate::handlers::job_copy_live::transfer::{stops_of, TransferStops};
 use crate::hubspot::deep_link::hubspot_portal_id;
@@ -63,9 +64,11 @@ impl Drafter for PrepublishCheck {
             let ng = NG.as_ref().ok_or_else(|| {
                 DraftError("使えない言葉の一覧を読めなかったため、検査していません".into())
             })?;
-            let (listings, truncated, missing) =
-                read_listings_counted(ctx, &task.object_id).await?;
-            let targets: Vec<ListingRow> = listings.into_iter().filter(is_target).collect();
+            let read = read_checked(ctx, &task.object_id).await?;
+            let (truncated, missing) = (read.truncated, read.missing);
+            let targets: Vec<ListingRow> = (read.listings.into_iter())
+                .filter_map(|(l, target)| target.then_some(l))
+                .collect();
             let ids: Vec<String> = targets.iter().map(|l| l.id.clone()).collect();
             let records: HashMap<String, HubSpotRecord> = if ids.is_empty() {
                 HashMap::new()
@@ -90,7 +93,27 @@ impl Drafter for PrepublishCheck {
                         .as_ref()
                         .map(|s| s.iter().filter(|s| s.listing_id == l.id).collect())
                         .map_err(|_| ());
-                    assemble(l, &copy, stops, record, ctx.unread, ng)
+                    let mut d = assemble(l, &copy, stops, record, ctx.unread, ng);
+                    if l.status == LIVE {
+                        d.fields.insert(0, live_field(l, TRANSFER_PREPARE.mode()));
+                    }
+                    let fix = (ctx.records.iter())
+                        .find(|r| r.kind == PREPUBLISH_FIX && r.sub_id == l.id);
+                    if let Some(f) = fix.filter(|_| record.is_none() && !ctx.unread) {
+                        d.warnings.insert(0, format!(
+                            "直しが要る求人です（{}・{}）。今の求人を直してから、確認の記録を入れてください。",
+                            f.value, f.by.trim()
+                        ));
+                    }
+                    d.sources.push(FlowDraftSource {
+                        label: "この求人を直す（案件管理）".into(),
+                        url: Some(format!(
+                            "/app/job-copy?deal={}&listing={}",
+                            task.object_id, l.id
+                        )),
+                        ..Default::default()
+                    });
+                    d
                 })
                 .collect();
             if out.is_empty() {
@@ -101,14 +124,15 @@ impl Drafter for PrepublishCheck {
                     warnings: if missing > 0 {
                         vec![]
                     } else {
-                        vec![
-                            "検査する求人がありません（求人票が無いか、全部が公開終了です）。"
-                                .into(),
-                        ]
+                        vec![format!(
+                            "{}（求人票が無いか、公開終了か、この契約の前から公開中の求人だけです）。",
+                            crate::flow::detect::NO_CHECK_LISTING
+                        )]
                     },
                     ..Default::default()
                 });
             }
+            out[0].warnings.extend(read.note);
             if missing > 0 {
                 out[0].warnings.insert(
                     0,
@@ -123,6 +147,23 @@ impl Drafter for PrepublishCheck {
             }
             Ok(out)
         })
+    }
+}
+
+/// もう公開中の求人に添える欄（D318）。案を自動で作るかと、作れる求人票かで、次に起きることを書き分ける
+fn live_field(l: &ListingRow, prepare: FlowSwitchMode) -> FlowDraftField {
+    let next = if !l.hrh {
+        "内容を確かめて OK にします（ほかの媒体に載せる案は、HRハッカーの求人票からだけ作れます）"
+    } else if prepare == FlowSwitchMode::Auto {
+        "内容を確かめて OK にすると、ほかの媒体に載せる案を作ります"
+    } else {
+        "内容を確かめて OK にします。ほかの媒体に載せる案は、案件管理で作ります"
+    };
+    FlowDraftField {
+        label: "公開の状態".into(),
+        current: Some("もう公開中です".into()),
+        proposed: Some(next.into()),
+        source: "HubSpot の求人票の kyuujin_status".into(),
     }
 }
 
@@ -523,7 +564,11 @@ fn assemble(
     FlowDraft {
         id: format!("listing-{}", l.id),
         kind: FlowDraftKind::Checklist,
-        title: format!("{}（求人 {}）", listing_label(l), l.id),
+        title: if l.status == LIVE {
+            format!("{}（求人 {}・公開中）", listing_label(l), l.id)
+        } else {
+            format!("{}（求人 {}）", listing_label(l), l.id)
+        },
         body_text: Some(body_text),
         fields: vec![
             row("見た原稿", from, "HubSpot の求人票"),

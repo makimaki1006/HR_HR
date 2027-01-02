@@ -14,6 +14,8 @@ use serde_json::{json, Value};
 use super::detect::{
     jst, parse_hubspot_time, BusinessCalendar, CompanyDeal, FlowRecord, OwnerInfo,
 };
+use super::drafts::listing_status::LISTING_CREATED;
+use super::drafts::prepublish::{check_from, is_target};
 use super::rules::{
     Aggregate, Condition, DateSource, ObjectKind, ObjectProperties, PipelineDef, Pipelines,
     ResolvedRule, RuleKind, CONTRACT_END, CONTRACT_START, CURRENT_STAGE_ENTERED,
@@ -1170,7 +1172,7 @@ pub async fn read_rule_shared(
     }
     if rule.rule.live_listing.is_some() && !out.records.is_empty() {
         // 読めなくても失敗にしない (印を入れず、今の形のまま出す。D133)
-        if let Err(e) = mark_listing_states(client, &mut out.records, stats).await {
+        if let Err(e) = mark_listing_states(client, &mut out.records, today, stats).await {
             tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 求人の公開の状態を読めませんでした");
             out.problems.push(format!(
                 "「{}」: 求人の公開の状態を読めなかったので、前に読めた状態で出しています（一度も読めていない取引は、公開中の求人があるかを見ずに出しています）",
@@ -1696,16 +1698,20 @@ impl Count {
 
 /// 求人 (0-420) の `kyuujin_status` の値
 const LISTING_PUBLISHED: &str = "公開中";
-const LISTING_ENDED: &str = "公開終了";
+
+/// HubSpot の日時を日本時間の日にする (読めなければ無し)
+fn jst_day(v: &str) -> Option<NaiveDate> {
+    parse_hubspot_time(v).map(|t| t.with_timezone(&jst()).date_naive())
+}
 
 /// 取引に結び付いた求人 (0-420) のうち、公開中のものと、これから公開するもの (公開中でも公開終了でもない) があるか。
 /// 状態を読めなかった求人は「これから公開する」に数える (出さない側に倒さない)
 async fn mark_listing_states(
     client: &HubSpotClient,
     records: &mut [FlowRecord],
+    today: NaiveDate,
     stats: &mut ReadStats,
 ) -> Result<(), HubSpotError> {
-    const STATUS: &str = "kyuujin_status";
     let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
     stats.other_calls += ids.len().div_ceil(500) as u32;
     let linked = client
@@ -1718,28 +1724,52 @@ async fn mark_listing_states(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let mut status: HashMap<String, String> = HashMap::new();
-    if !listings.is_empty() {
-        stats.other_calls += listings.len().div_ceil(100) as u32;
-        for r in client.batch_read("0-420", &listings, &[STATUS]).await? {
-            let v = (r.properties.get(STATUS).cloned().flatten()).unwrap_or_default();
-            status.insert(r.id, v.trim().to_string());
-        }
-    }
+    let status = listing_states(client, &listings, stats).await?;
     for r in records.iter_mut() {
-        let mine: Vec<Option<&str>> = (linked.get(&r.id).into_iter().flatten())
-            .map(|l| status.get(l).map(String::as_str))
+        let mine = || linked.get(&r.id).into_iter().flatten();
+        let live = mine().any(|l| status.get(l).is_some_and(|s| s.0 == LISTING_PUBLISHED));
+        let from = check_from(contract_start(r), today);
+        // 返らなかった求人は、今までどおり確かめる求人に数える (無いことにしない)
+        let check: Vec<&str> = mine()
+            .filter(|l| status.get(*l).is_none_or(|(s, at)| is_target(s, *at, from)))
+            .map(String::as_str)
             .collect();
-        let live = mine.contains(&Some(LISTING_PUBLISHED));
-        let pending = mine
-            .iter()
-            .any(|s| !matches!(s, Some(LISTING_PUBLISHED | LISTING_ENDED)));
+        let (pending, check) = (!check.is_empty(), check.join(","));
         let yn = |b: bool| if b { "yes" } else { "no" }.to_string();
         r.props.insert(super::detect::LIVE_LISTING.into(), yn(live));
         r.props
             .insert(super::detect::PENDING_LISTING.into(), yn(pending));
+        r.props.insert(super::detect::CHECK_LISTINGS.into(), check);
     }
     Ok(())
+}
+
+/// 求人の公開の状態と、HubSpot に登録された日 (日本時間)
+async fn listing_states(
+    client: &HubSpotClient,
+    ids: &[String],
+    stats: &mut ReadStats,
+) -> Result<HashMap<String, (String, Option<NaiveDate>)>, HubSpotError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    stats.other_calls += ids.len().div_ceil(100) as u32;
+    let rows = client.batch_read("0-420", ids, &["kyuujin_status", LISTING_CREATED]);
+    Ok((rows.await?.into_iter())
+        .map(|r| {
+            let get = |k: &str| r.properties.get(k).cloned().flatten().unwrap_or_default();
+            let v = (
+                get("kyuujin_status").trim().to_string(),
+                jst_day(&get(LISTING_CREATED)),
+            );
+            (r.id, v)
+        })
+        .collect())
+}
+
+/// 取引の契約の始まりの日
+pub(crate) fn contract_start(r: &FlowRecord) -> Option<NaiveDate> {
+    jst_day(r.prop(CONTRACT_START)?)
 }
 
 /// 解約の取引の会社に、解約 (今のステージに入った時刻) より後に作られた別の取引があるか
@@ -1966,12 +1996,14 @@ pub async fn company_deals(
         .collect())
 }
 
-/// 求人ごとの記録が、対象の求人の全部にそろっている取引。
-/// 対象 = 取引に結び付いた求人 (0-420) のうち、これから公開するもの (公開中でも公開終了でもない)。
-/// 公開中・公開終了の求人に記録が無くてもよい (D148)
+/// 求人ごとの記録が、対象の求人 ([`is_target`]) の全部にそろっている取引。
+/// 前から公開中の求人・公開終了の求人に記録が無くてもよい (D148・D318)。
+/// `starts` は取引の契約の始まり (分からなければ入れない)
 pub async fn complete_listing_records(
     client: &HubSpotClient,
     recorded: &HashMap<&str, std::collections::HashSet<&str>>,
+    starts: &HashMap<String, NaiveDate>,
+    today: NaiveDate,
     stats: &mut ReadStats,
 ) -> Result<std::collections::HashSet<String>, HubSpotError> {
     if recorded.is_empty() {
@@ -1983,8 +2015,7 @@ pub async fn complete_listing_records(
     let linked = client
         .batch_association_ids_complete("deals", "0-420", &deals)
         .await?;
-    // 記録の無い求人だけ、公開が終わっているか・もう公開中かを読む。
-    // 記録を求めるのはこれから公開する求人だけ (公開中の求人には求めない。D148)
+    // 記録の無い求人だけ、公開の状態と登録された日を読む
     let missing = |deal: &str| -> Vec<String> {
         let has = recorded.get(deal);
         linked
@@ -1998,24 +2029,19 @@ pub async fn complete_listing_records(
     let mut ids: Vec<String> = deals.iter().flat_map(|d| missing(d)).collect();
     ids.sort();
     ids.dedup();
-    let mut ended = std::collections::HashSet::new();
-    if !ids.is_empty() {
-        stats.other_calls += ids.len().div_ceil(100) as u32;
-        for r in client
-            .batch_read("0-420", &ids, &["kyuujin_status"])
-            .await?
-        {
-            let status = r.properties.get("kyuujin_status").cloned().flatten();
-            if matches!(status.as_deref(), Some(LISTING_ENDED | LISTING_PUBLISHED)) {
-                ended.insert(r.id);
-            }
-        }
-    }
+    let status = listing_states(client, &ids, stats).await?;
     Ok(deals
         .into_iter()
         // 求人が 1 件も結び付いていない取引は、そろったとは言えない
         .filter(|d| linked.get(d).is_some_and(|l| !l.is_empty()))
-        .filter(|d| missing(d).iter().all(|l| ended.contains(l)))
+        .filter(|d| {
+            let from = check_from(starts.get(d).copied(), today);
+            (missing(d).iter()).all(|l| {
+                status
+                    .get(l)
+                    .is_some_and(|(s, at)| !is_target(s, *at, from))
+            })
+        })
         .collect())
 }
 
