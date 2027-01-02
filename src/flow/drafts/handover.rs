@@ -232,7 +232,14 @@ impl Drafter for Handover {
                 ..Default::default()
             });
 
-            Ok(vec![FlowDraft {
+            // 初回 MTG の準備の行では、求人の初稿に渡す欄 (求人に使う欄だけ) も別に出す (A24)
+            let job_fields = ["J19d", "J19e"].contains(&task.junction.as_str()).then(|| {
+                job_fields_draft(
+                    note.map(|n| (n.text("shokushu"), n.text("ninzuu"), n.text("itsumade"))),
+                )
+            });
+
+            let mut out = vec![FlowDraft {
                 id: "handover".into(),
                 kind: FlowDraftKind::Doc,
                 title: match note {
@@ -259,8 +266,57 @@ impl Drafter for Handover {
                 sources,
                 warnings,
                 ..Default::default()
-            }])
+            }];
+            out.extend(job_fields);
+            Ok(out)
         })
+    }
+}
+
+/// 初稿に渡す欄 (求人に使う欄だけ)。商談メモにあるのは職種・人数・いつまでだけなので、ほかは空のまま。
+/// 契約の金額・プラン・予算・他社・困りごと・約束・担当の評価・社内の都合は、項目ごと渡さない
+fn job_fields_draft(note: Option<(&str, &str, &str)>) -> FlowDraft {
+    use crate::job_gen::auto::HANDOVER_FIELDS;
+    let (shokushu, ninzuu, itsumade) = note.unwrap_or(("", "", ""));
+    let from_note = |label: &str| match label {
+        "職種" => Some((shokushu, "商談メモの「職種」")),
+        "募集の人数" => Some((ninzuu, "商談メモの「人数」")),
+        "入社の希望の時期" => Some((itsumade, "商談メモの「いつまでに採用したいか」")),
+        _ => None,
+    };
+    let fields: Vec<FlowDraftField> = HANDOVER_FIELDS
+        .iter()
+        .map(|label| {
+            let (value, source) = from_note(label).unwrap_or(("", "引き継ぎにありません"));
+            let value = value.trim();
+            FlowDraftField {
+                label: (*label).to_string(),
+                current: (!value.is_empty() && value != EMPTY).then(|| value.to_string()),
+                proposed: None,
+                source: source.to_string(),
+            }
+        })
+        .collect();
+    let body = fields
+        .iter()
+        .filter_map(|f| f.current.as_ref().map(|v| format!("{}：{v}", f.label)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut warnings = vec![
+        "初稿に渡すのは、求人に使う欄だけです（契約の金額・プラン・予算・他社・困りごと・約束は渡しません）。中身を確かめ、求人に載せない内容は消してから初稿を作ってください（仮の決め）。"
+            .to_string(),
+    ];
+    if body.is_empty() {
+        warnings.push("商談メモに、求人に使う欄の記載がありません。".into());
+    }
+    FlowDraft {
+        id: "job_fields".into(),
+        kind: FlowDraftKind::Doc,
+        title: "初稿に渡す欄（求人に使う欄だけ）".into(),
+        body_text: Some(body),
+        fields,
+        warnings,
+        ..Default::default()
     }
 }
 
@@ -422,6 +478,41 @@ mod tests {
         let cs = DRAFTER.build(&t, &ctx).await.expect("下書き");
         assert_eq!(cs[0].body_text, fs[0].body_text);
         assert_eq!(cs[0].audience, FlowAudience::Owner);
+    }
+
+    /// 初回 MTG の準備の行では、初稿に渡す欄 (求人に使う欄だけ) を別に出す。金額・困りごと・約束は入れない
+    #[tokio::test]
+    async fn 準備の行では求人に使う欄だけを別に出す() {
+        let (hs, _) = spawn(routes(&note_html(&[]), deal_props(&[]))).await;
+        let mut t = task();
+        t.junction = "J19d".into();
+        let ctx = DraftCtx::for_test(Some(hs), None);
+        let drafts = DRAFTER.build(&t, &ctx).await.expect("下書き");
+        assert_eq!(drafts.len(), 2);
+        let j = &drafts[1];
+        assert_eq!(j.id, "job_fields");
+        assert_eq!(j.audience, FlowAudience::Owner);
+        let labels: Vec<&str> = j.fields.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, crate::job_gen::auto::HANDOVER_FIELDS);
+        let body = j.body_text.as_deref().unwrap_or_default();
+        assert!(body.starts_with("職種："), "{body}");
+        // 引き継ぎの 4 行にある契約の値・困りごと・約束は、初稿に渡す欄に入れない
+        let full = drafts[0].body_text.as_deref().unwrap_or_default();
+        for line in full
+            .lines()
+            .filter(|l| l.starts_with("2.") || l.starts_with("4.") || l.starts_with("約束"))
+        {
+            let value = line.split_once('：').map_or("", |(_, v)| v);
+            for part in value.split('／').filter(|p| !p.trim().is_empty()) {
+                assert!(
+                    !body.contains(part.trim()),
+                    "{part} が渡す欄に入った: {body}"
+                );
+            }
+        }
+        // 引き継ぎの行 (J18) には出さない
+        let (only, _) = build_with(routes(&note_html(&[]), deal_props(&[]))).await;
+        assert_eq!(only.len(), 1);
     }
 
     #[tokio::test]

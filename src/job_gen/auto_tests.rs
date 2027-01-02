@@ -370,3 +370,134 @@ async fn a_deal_id_that_is_not_a_number_is_refused_before_anything_is_written() 
     assert_eq!(count(&f, "jobgen_auto_runs"), 0);
     assert_eq!(count(&f, "jobgen_auto_run_deals"), 0);
 }
+
+/// 引き継ぎから作る初稿: 渡せるのは求人に使う欄だけで、その案件の行からだけ、全員で 1 日 20 件まで
+#[tokio::test]
+async fn a_first_draft_from_the_handover_takes_only_job_fields_and_stops_at_twenty_a_day() {
+    let _g = guard().lock().await;
+    let f = setup().await;
+    let task = format!("J19d:{DEAL}:1700000000");
+    let fields =
+        json!([{"label":"職種","value":"合成の職種"},{"label":"募集の人数","value":"2名"}]);
+    // 求人に使う欄でないもの (契約の金額・困りごと) は断る
+    for bad in [
+        json!([{"label":"プランと金額","value":"合成プラン"}]),
+        json!([{"label":"困りごと","value":"合成の困りごと"}]),
+        json!([{"label":"職種","value":"a"},{"label":"職種","value":"b"}]),
+    ] {
+        let (status, _) = start(
+            &f,
+            google().await,
+            json!({"stage":"first","deal_id":DEAL,"from_task":task,"handover_fields":bad}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    // 別の案件の行の番号は断る
+    let (status, _) = start(
+        &f,
+        google().await,
+        json!({"stage":"first","deal_id":DEAL,"from_task":"J19d:999:1","handover_fields":fields}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(count(&f, "jobgen_auto_runs"), 0);
+    // 求人票が無くても、渡す欄があれば始められる。印を付けて残す
+    let (status, v) = start(
+        &f,
+        google().await,
+        json!({"stage":"first","deal_id":DEAL,"from_task":task,"handover_fields":fields}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{v}");
+    let marked: i64 = f
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM jobgen_auto_runs WHERE base_run_id='handover'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(marked, 1);
+    // 今日の分が 20 件になったら止める (理由を出す)
+    let now = chrono::Utc::now().to_rfc3339();
+    {
+        let c = f.conn.lock().unwrap();
+        for i in 0..19 {
+            c.execute(
+                "INSERT INTO jobgen_auto_runs(id,stage,title,created_by,created_at,updated_at,status,base_run_id,error,result) VALUES(?1,'first','','x',?2,?2,'done','handover','','')",
+                [format!("h{i}"), now.clone()],
+            )
+            .unwrap();
+        }
+    }
+    let (status, v) = start(
+        &f,
+        google().await,
+        json!({"stage":"first","deal_id":DEAL,"from_task":task,"handover_fields":fields}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert!(v.to_string().contains("1 日 20 件"), "{v}");
+    // 引き継ぎを使わない初稿は、上限と関係なく始められる
+    let (status, _) = start(
+        &f,
+        google().await,
+        json!({"stage":"first","posting_text":"合成の求人票","deal_id":DEAL}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+}
+
+#[test]
+fn the_handover_block_keeps_only_the_allowed_fields() {
+    let f = |l: &str, v: &str| HandoverField {
+        label: l.into(),
+        value: v.into(),
+    };
+    let block = handover_block(
+        &[
+            f("職種", "合成の\n職種"),
+            f("給与", ""),
+            f("募集の人数", "2名"),
+        ],
+        "J19d:901:1",
+        "901",
+    )
+    .unwrap();
+    assert_eq!(
+        block,
+        "【引き継ぎから渡す欄（求人に使う欄だけ）】\n職種：合成の 職種\n募集の人数：2名"
+    );
+    assert!(handover_block(&[f("給与", "")], "J19d:901:1", "901").is_err());
+    assert!(handover_block(&[f("職種", "a")], "J19d:901:1", "").is_err());
+}
+
+#[test]
+fn internal_words_in_the_made_text_are_flagged() {
+    let words = deny_words_of(Some("900000"), Some("合成プラン"));
+    assert!(words.contains(&"90万".to_string()) && words.contains(&"900000".to_string()));
+    let hr = json!({"row": {
+        "キャッチコピー": "合成プランで月額900,000円",
+        "仕事内容": "社内の事情で募集します",
+        "案件名": "合成の職種",
+    }});
+    let got = handover_check(&hr, &words);
+    assert!(
+        got.iter()
+            .any(|w| w.contains("「キャッチコピー」に「合成プラン」")),
+        "{got:?}"
+    );
+    assert!(
+        got.iter()
+            .any(|w| w.contains("「キャッチコピー」に「900000」")),
+        "{got:?}"
+    );
+    assert!(
+        got.iter().any(|w| w.contains("「仕事内容」に「社内」")),
+        "{got:?}"
+    );
+    assert!(!got.iter().any(|w| w.contains("案件名")), "{got:?}");
+}

@@ -27,6 +27,10 @@ export interface AutoResult {
   tidy_notes?: string[];
   review_notes?: Record<string, string>;
   digest?: { quoted: number; dropped: number } | null;
+  /** 引き継ぎから作った初稿か */
+  from_handover?: boolean;
+  /** 引き継ぎから作った初稿の文に見つけた、社内の言葉 (契約の金額・プラン・自社の名前など) */
+  handover_check?: string[];
 }
 
 /** 求人票の入れ方。ファイルは拡張子で種類を決め、求人票生成の取り込み (/api/jobgen/normalize) で文字にする。 */
@@ -122,6 +126,8 @@ export function AutoDraftPanel({
   const [file, setFile] = useState<File | null>(null);
   const [jobs, setJobs] = useState<NormalizedJob[]>([]);
   const [pick, setPick] = useState(0);
+  /** 引き継ぎから初稿に渡す欄 (人が消す・直す)。null なら使わない */
+  const [handover, setHandover] = useState<{ label: string; value: string }[] | null>(null);
 
   /** 求人票の本文を用意する。複数の求人が入ったファイルは、選んでもらってから使う (null を返す)。 */
   const resolvePosting = async (): Promise<string | null> => {
@@ -168,12 +174,11 @@ export function AutoDraftPanel({
     setJobs([]);
     setPick(0);
   };
-  /** 「やること」の行の引き継ぎの 4 行 (商談メモから作った文) を、求人票の欄に足す。 */
-  /** 引き継ぎの文の頭に付ける断り。社内の事情が求人の文に入らないように（A24、仮の決め） */
-  const HANDOVER_NOTE =
-    "【社内の引き継ぎメモ。顧客の求人票ではありません。採用の背景・社内の事情・媒体の使い方・営業の約束は、求人の文（キャッチコピー・仕事内容・メリット）に書かず、仕事・条件・応募資格の材料にだけ使ってください】";
-
-  const addHandover = async () => {
+  /**
+   * 「やること」の行の引き継ぎから、求人に使う欄だけ (サーバが選んだもの) を読む。
+   * 引き継ぎの全文は読まない・欄に貼らない (契約の金額・困りごと・約束などを渡さない。A24)。
+   */
+  const readHandover = async () => {
     setMessage("");
     try {
       const r = await apiGet<FlowDraftResponse>(
@@ -181,24 +186,22 @@ export function AutoDraftPanel({
         { timeoutMs: 60_000 },
       );
       if (!r.ok) throw r.error;
-      const text = r.data.groups
+      const draft = r.data.groups
         .find((g) => g.drafter === "handover")
-        ?.drafts.find((d) => d.id === "handover")?.body_text;
-      if (!text?.trim()) {
+        ?.drafts.find((d) => d.id === "job_fields");
+      const fields = (draft?.fields ?? [])
+        .filter((f) => f.current?.trim())
+        .map((f) => ({ label: f.label, value: f.current ?? "" }));
+      if (!fields.length) {
+        setHandover(null);
         setMessage(
-          "この行には引き継ぎの文がありません（担当と管理者だけが見られます）。求人票を貼り付けてください。",
+          "この行には、初稿に渡せる引き継ぎの欄がありません（担当と管理者だけが見られます）。求人票を貼り付けてください。",
         );
         return;
       }
-      setSource("paste");
-      clearSource();
-      const block = `${HANDOVER_NOTE}\n${text}`;
-      setPosting((cur) => (cur.trim() ? `${cur.trim()}\n\n${block}` : block));
-      setMessage(
-        "引き継ぎの文を入れました。引き継ぎは求人票ではないので、初稿は空欄が多くなります。顧客の今の求人票があれば足してください（仮の決め）。",
-      );
+      setHandover(fields);
     } catch {
-      setMessage("引き継ぎの文を読めませんでした。");
+      setMessage("引き継ぎを読めませんでした。");
     }
   };
 
@@ -238,7 +241,7 @@ export function AutoDraftPanel({
     };
   }, [anyRunning, load]);
 
-  const start = async (body: Record<string, string>) => {
+  const start = async (body: Record<string, unknown>) => {
     setBusy(true);
     setMessage("");
     try {
@@ -247,7 +250,7 @@ export function AutoDraftPanel({
         body: JSON.stringify(dealId ? { ...body, deal_id: dealId } : body),
       });
       setMessage(
-        body.mtg_text?.trim()
+        typeof body.mtg_text === "string" && body.mtg_text.trim()
           ? "作り始めました。MTGの記録を読むので10〜15分ほどかかります。この画面を閉じても裏で進みます。"
           : "作り始めました。初稿は数分でできます。この画面を閉じても裏で進みます。",
       );
@@ -348,22 +351,83 @@ export function AutoDraftPanel({
       />
       <label>顧客の求人票</label>
       {fromTask ? (
-        <p>
-          <button
-            type="button"
-            className="btn"
-            disabled={busy}
-            onClick={() => {
-              void addHandover();
-            }}
-          >
-            引き継ぎを材料に入れる
-          </button>{" "}
-          <span className="note">
-            「やること」の行の引き継ぎ（商談メモから作った 4
-            行）を、下の欄に足します。
-          </span>
-        </p>
+        <div className="jg-handover" role="group" aria-label="引き継ぎから渡す欄">
+          <p>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => {
+                void readHandover();
+              }}
+            >
+              引き継ぎから求人に使う欄を読む
+            </button>{" "}
+            <span className="note">
+              職種・人数・入社の時期など、求人に使う欄だけを読みます。契約の金額・予算・他社・困りごと・約束は渡しません。
+            </span>
+          </p>
+          {handover ? (
+            <>
+              <p className="note">
+                初稿に渡すのは下の欄だけです。求人に載せない内容は消すか直してから、「この欄で初稿を作る」を押してください（仮の決め）。
+              </p>
+              {handover.map((f, i) => (
+                <div key={f.label} className="jg-handover-field">
+                  <label htmlFor={`hf-${String(i)}`}>{f.label}</label>
+                  <textarea
+                    id={`hf-${String(i)}`}
+                    rows={2}
+                    value={f.value}
+                    maxLength={500}
+                    disabled={busy}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setHandover((cur) =>
+                        (cur ?? []).map((x, j) => (j === i ? { ...x, value: v } : x)),
+                      );
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busy}
+                    onClick={() => {
+                      setHandover((cur) => (cur ?? []).filter((_, j) => j !== i));
+                    }}
+                  >
+                    {f.label}を消す
+                  </button>
+                </div>
+              ))}
+              <p>
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={busy || dealStops || !handover.some((f) => f.value.trim())}
+                  onClick={() => {
+                    void (async () => {
+                      const ok = await start({
+                        stage: "first",
+                        title,
+                        posting_text: source === "paste" ? posting : "",
+                        mtg_text: "",
+                        handover_fields: handover.filter((f) => f.value.trim()),
+                        from_task: fromTask,
+                      });
+                      if (ok) setHandover(null);
+                    })();
+                  }}
+                >
+                  この欄で初稿を作る
+                </button>{" "}
+                <span className="note">
+                  引き継ぎだけでは給与・勤務時間・休日などは埋まりません。顧客の今の求人票があれば、下の欄に貼ってから押すと一緒に使います。
+                </span>
+              </p>
+            </>
+          ) : null}
+        </div>
       ) : null}
       <div className="tabs" role="tablist" aria-label="求人票の入れ方">
         {(
