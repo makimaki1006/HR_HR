@@ -20,7 +20,7 @@ use crate::flow::worker::FlowState;
 use crate::flow::{records, FlowObjectType};
 
 /// 部品 1 つが下書きを作るのを待つ最長 (仮)
-const BUILD_LIMIT: Duration = Duration::from_secs(40);
+pub(super) const BUILD_LIMIT: Duration = Duration::from_secs(40);
 /// 作れなかった部品・読めなかった記録があるときに覚える時間 (仮)
 const ERROR_TTL: Duration = Duration::from_secs(60);
 /// 保存された設定を覚える時間
