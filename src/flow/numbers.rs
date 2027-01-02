@@ -258,7 +258,7 @@ fn cached() -> Option<Arc<Numbers>> {
     (g.as_ref().filter(|(at, _)| at.elapsed() < TTL)).map(|(_, n)| n.clone())
 }
 
-/// 数の元を決める。どこにも無ければ `Ok(None)`、読めなければ `Err`
+/// 数の元を決める。まだ届いていなければ `Ok(None)`、読めなければ (監査 DB につながらないときも) `Err`
 pub async fn source(audit: Option<&AuditDb>) -> Result<Option<Source>, String> {
     if let Some(path) = db_path_from_env() {
         return Ok(Some(Source::Db(path)));
@@ -267,7 +267,7 @@ pub async fn source(audit: Option<&AuditDb>) -> Result<Option<Source>, String> {
         return Ok(Some(Source::Sent(n)));
     }
     let Some(audit) = audit else {
-        return Ok(None);
+        return Err("監査 DB につながっていません".into());
     };
     let rows = blocking(audit, |t| {
         t.query("SELECT value FROM flow_settings WHERE key = ?1", &[&KEY])

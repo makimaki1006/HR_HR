@@ -777,6 +777,11 @@ async fn numbers(
     (before, from, to): (NaiveDate, NaiveDate, NaiveDate),
 ) -> Result<(HashMap<String, [u64; 5]>, HashMap<String, [u64; 5]>), &'static str> {
     const UNREAD: &str = "数の変化は出していません。毎朝の数を読めませんでした";
+    if audit.is_none() && std::env::var_os("RIKUROZI_OPS_DB_PATH").is_none() {
+        return Err(
+            "数の変化は出していません。監査 DB につながっていないため、毎朝の数を読めませんでした",
+        );
+    }
     let Some(source) = daily::source(audit).await.map_err(|_| UNREAD)? else {
         return Err("数の変化は出していません。毎朝の数が、まだこのアプリに届いていません");
     };

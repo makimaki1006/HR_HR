@@ -68,16 +68,48 @@ def build(path):
     return {'version': 1, 'from': first, 'until': until, 'imports': imports, 'people': list(people.values())}
 
 
+class Redirected(ValueError):
+    """ほかの URL に回された (回された先へ鍵を送らないよう、追わない)。"""
+
+
+class Refused(ValueError):
+    """返事の中身が違う (もう一度送っても同じなので、やり直さない)。"""
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Redirected
+
+
+def accepted(raw):
+    """受け取った口の返事か。ログイン画面などの 200 を「送れた」としない。"""
+    try:
+        v = json.loads(raw)
+    except ValueError:
+        return False
+    return isinstance(v, dict) and v.get('ok') is True
+
+
 def send(body):
     url, token = (os.environ.get(k, '').strip() for k in ENV)
     if not url or not token:
         raise ValueError('FLOW_NUMBERS_URL か FLOW_NUMBERS_TOKEN がありません')
+    if not url.startswith('https://'):
+        raise ValueError('FLOW_NUMBERS_URL が https:// で始まっていません')
+    opener = urllib.request.build_opener(NoRedirect)
     for left in (2, 1, 0):
         try:
             req = urllib.request.Request(url, data=body, method='POST', headers={
                 'Content-Type': 'application/json', 'X-Api-Token': token})
-            urllib.request.urlopen(req, timeout=60).close()
-            return
+            with opener.open(req, timeout=60) as r:
+                raw = r.read(10_000)
+            if accepted(raw):
+                return
+            raise Refused('返事が受け取りの口のものではありません。FLOW_NUMBERS_URL を確かめてください')
+        except Redirected:
+            raise ValueError('ほかの URL に回されました。FLOW_NUMBERS_URL を確かめてください') from None
+        except Refused:
+            raise
         except urllib.error.HTTPError as e:
             if left == 0 or e.code < 500:
                 raise ValueError(f'断られました (HTTP {e.code})') from None

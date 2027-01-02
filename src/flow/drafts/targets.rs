@@ -435,10 +435,10 @@ async fn provisional_units(a: &mut Actuals, ctx: &DraftCtx) -> Option<String> {
         None => None,
     };
     put_units(a, &owners, confirmed.as_ref());
-    // 対応表が無い間は HubSpot の担当者の全員が「所属あり」になるので、実績の無い人の数は出さない
+    // 対応表が無い間は HubSpot の担当者の全員が「所属あり」になるので、実績の無い人の数は当てにならない (下の文だけを出す)
     a.no_actuals.clear();
     Some(
-        "ユニットは仮です。組織の対応表がまだ無いため、管理画面で確かめた所属、無ければ HubSpot のチームで分けています。取り込み用のファイルには、ユニットの行は入っていません"
+        "ユニットは仮です。組織の対応表がまだ無いため、管理画面で確かめた所属、無ければ HubSpot のチームで分けています。取り込み用のファイルには、ユニットの行は入っていません。実績が 1 件も無い人 (新しく入った人など) は、表に入っていません"
             .into(),
     )
 }
@@ -452,6 +452,10 @@ fn put_units(
         let hit = (m.owners.iter())
             .filter_map(|id| owners.get(id))
             .max_by_key(|o| o.active);
+        // 毎朝の数の名前は「担当 番号」のままのことがあるので、HubSpot の名前にそろえる
+        if let Some(o) = hit.filter(|o| !o.name.trim().is_empty()) {
+            m.name = o.name.clone();
+        }
         m.unit_id = String::new();
         m.unit_name = match hit {
             None => "HubSpot の担当者なし".into(),
@@ -490,7 +494,11 @@ impl Drafter for Targets {
             let month = w.2.format("%Y-%m").to_string();
             let unread = |e: String| {
                 tracing::warn!(reason = %e, "flow: 目標の案の実績を読めませんでした");
-                DraftError("毎朝の数を読めませんでした".into())
+                DraftError(if ctx.audit.is_none() {
+                    "監査 DB につながっていないため、毎朝の数を読めませんでした".into()
+                } else {
+                    "毎朝の数を読めませんでした".into()
+                })
             };
             let Some(source) = numbers::source(ctx.audit.as_ref()).await.map_err(unread)? else {
                 return Ok(no_material(
