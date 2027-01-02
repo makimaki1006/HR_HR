@@ -39,6 +39,8 @@ pub struct ListingRow {
     pub status: String,
     /// その状態に入った時刻（HubSpot の値のまま）
     pub entered_at: String,
+    /// 保存してある求人の案（掲載前の確認が見る原稿）が、まだ HubSpot の本文に入っていない
+    pub draft_not_in_body: bool,
 }
 
 /// 求人の自動作成の実行 1 回。
@@ -63,6 +65,8 @@ pub struct TransferDraftRow {
     pub confirmation: String,
     pub created_at: String,
     pub updated_at: String,
+    /// 最後に保存した人 (自動で用意しただけの案は `transfer::AUTO_BY`)
+    pub updated_by: String,
 }
 
 /// 媒体に入れた記録 1 行。
@@ -102,11 +106,15 @@ pub struct Inputs {
 
 /// 求人の HubSpot オブジェクト。
 const LISTING: &str = "0-420";
-const LISTING_PROPERTIES: [&str; 3] = [
+const LISTING_PROPERTIES: [&str; 5] = [
     "hs_name",
     "kyuujin_status",
     "hs_v2_date_entered_current_stage",
+    HRH_BODY,
+    crate::job_gen::drafts::FACTS,
 ];
+/// HRハッカーの本文 (確認した原稿が入っているかを見る)
+const HRH_BODY: &str = "hrh_kyuujinhyou_honbun";
 /// 1 案件で読む求人の上限。超えた分は読まず、warnings に書く（黙って切らない）。
 pub(crate) const MAX_LISTINGS: usize = 50;
 /// 求人ごとの状態を sources に出す上限。
@@ -240,6 +248,10 @@ pub(crate) async fn read_listings_counted(
             title: prop(&r, "hs_name"),
             status: prop(&r, "kyuujin_status"),
             entered_at: prop(&r, "hs_v2_date_entered_current_stage"),
+            draft_not_in_body: super::prepublish_check::saved_draft_not_in_body(
+                &prop(&r, crate::job_gen::drafts::FACTS),
+                &prop(&r, HRH_BODY),
+            ),
         })
         .collect();
     rows.sort_by(|a, b| a.id.cmp(&b.id));
@@ -279,6 +291,23 @@ async fn read_runs(audit: &AuditDb, deal_id: &str) -> Result<Vec<AutoRun>, Strin
     .await?
 }
 
+/// アイデム・ジモティーに「公開した」記録 (取り消していないもの) がある元の求人の番号。
+/// 掲載 0 件の行 (J22b) に、その媒体の掲載は見ていないことを添えるため。読むのは 1 文だけ
+pub(crate) async fn off_hubspot_public_listings(
+    audit: &AuditDb,
+) -> Result<BTreeSet<String>, String> {
+    pending::blocking(audit, move |db| {
+        let rows = db.query(
+            "SELECT DISTINCT p.source_listing_id FROM job_copy_transfer_posts p \
+             WHERE p.kind='posted' AND p.visibility='public' AND p.medium IN ('aidem','jmty') \
+             AND NOT EXISTS (SELECT 1 FROM job_copy_transfer_posts v WHERE v.kind='voided' AND v.voids=p.id)",
+            &[],
+        )?;
+        Ok(rows.iter().map(|r| cell(r, "source_listing_id")).collect())
+    })
+    .await?
+}
+
 /// 求人の転載案と、媒体に入れた記録。
 async fn read_transfer(audit: &AuditDb, listing_ids: &[String]) -> Result<TransferRows, String> {
     if listing_ids.is_empty() {
@@ -290,7 +319,7 @@ async fn read_transfer(audit: &AuditDb, listing_ids: &[String]) -> Result<Transf
         let params: Vec<&dyn ToSqlTurso> = ids.iter().map(|s| s as &dyn ToSqlTurso).collect();
         let drafts = db.query(
             &format!(
-                "SELECT source_listing_id,medium,confirmation,created_at,updated_at \
+                "SELECT source_listing_id,medium,confirmation,created_at,updated_at,updated_by \
                  FROM job_copy_transfer_drafts WHERE source_listing_id IN ({}) \
                  ORDER BY source_listing_id,medium",
                 marks.join(",")
@@ -314,6 +343,7 @@ async fn read_transfer(audit: &AuditDb, listing_ids: &[String]) -> Result<Transf
                     confirmation: cell(row, "confirmation"),
                     created_at: cell(row, "created_at"),
                     updated_at: cell(row, "updated_at"),
+                    updated_by: cell(row, "updated_by"),
                 })
                 .collect(),
             posts: posts
@@ -463,6 +493,35 @@ fn confirmations(input: &Inputs, warnings: &mut Vec<String>) -> Option<Vec<Confi
     Some(out)
 }
 
+/// 取り消していない「入れ始め」「入れた」の記録
+fn live_posts(t: &TransferRows) -> Vec<&TransferPostRow> {
+    let voided: BTreeSet<&str> = (t.posts.iter())
+        .filter(|p| p.kind == "voided")
+        .map(|p| p.voids.as_str())
+        .collect();
+    (t.posts.iter())
+        .filter(|p| matches!(p.kind.as_str(), "started" | "posted"))
+        .filter(|p| !voided.contains(p.id.as_str()))
+        .collect()
+}
+
+/// 自動で用意しただけの案 (人が保存も確認もしておらず、媒体に入れた記録も無い)
+fn auto_only(t: &TransferRows, d: &TransferDraftRow) -> bool {
+    d.updated_by == crate::handlers::job_copy_live::transfer::AUTO_BY
+        && d.confirmation.trim().is_empty()
+        && !live_posts(t)
+            .iter()
+            .any(|p| p.listing_id == d.listing_id && p.medium == d.medium)
+}
+
+/// 確認の段で数える案 (人が使うと選んだ案)。自動で用意しただけの案は数えない
+fn used_drafts(t: &TransferRows) -> Vec<&TransferDraftRow> {
+    t.drafts.iter().filter(|d| !auto_only(t, d)).collect()
+}
+
+/// 直した案がまだ本文に入っていない求人があるときの文
+const DRAFT_NOT_IN_BODY: &str = "直した案がまだ求人票の本文に入っていません";
+
 fn second_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
     const SOURCE: &str = "監査 DB の job_copy_transfer_drafts（転載案）";
     let Some(transfer) = input.transfer.as_ref() else {
@@ -484,7 +543,26 @@ fn second_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
             done: false,
         };
     }
+    let not_in_body = input
+        .listings
+        .iter()
+        .filter(|l| l.draft_not_in_body)
+        .count();
+    if not_in_body > 0 {
+        warnings.push(format!(
+            "{DRAFT_NOT_IN_BODY}（{not_in_body} 件）。転載案は今の本文から作るので、媒体と HubSpot の中身がずれます"
+        ));
+    }
     if transfer.drafts.is_empty() {
+        if not_in_body > 0 {
+            return Step {
+                label: "転載案",
+                state: format!("まだありません（{DRAFT_NOT_IN_BODY}）"),
+                next: Some("直した案を HubSpot の求人票の本文に入れてから、掲載前の確認をし直します。入るまで、転載案は作りません（古い本文から作らないため）".into()),
+                source: SOURCE,
+                done: false,
+            };
+        }
         return Step {
             label: "転載案",
             state: "まだありません".into(),
@@ -498,9 +576,19 @@ fn second_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
         };
     }
     let media: BTreeSet<&str> = transfer.drafts.iter().map(|d| d.medium.as_str()).collect();
+    let auto = transfer.drafts.len() - used_drafts(transfer).len();
+    let note = if auto > 0 {
+        format!("、うち自動で用意しただけの案 {auto} 案")
+    } else {
+        String::new()
+    };
     Step {
         label: "転載案",
-        state: format!("あり（{} 案・{} 媒体）", transfer.drafts.len(), media.len()),
+        state: format!(
+            "あり（{} 案・{} 媒体{note}）",
+            transfer.drafts.len(),
+            media.len()
+        ),
         next: None,
         source: SOURCE,
         done: true,
@@ -518,6 +606,19 @@ fn third_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
             done: false,
         };
     };
+    let used = used_drafts(transfer);
+    if used.is_empty() && !transfer.drafts.is_empty() {
+        return Step {
+            label: "確認",
+            state: format!(
+                "自動で用意した案が {} 案（まだ使う媒体を選んでいません）",
+                transfer.drafts.len()
+            ),
+            next: Some("使う媒体の転載案を開いて確かめ、「確認した」を押します。使わない媒体の案は、そのままでかまいません".into()),
+            source: SOURCE,
+            done: false,
+        };
+    }
     if transfer.drafts.is_empty() {
         return Step {
             label: "確認",
@@ -538,7 +639,8 @@ fn third_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
     };
     let expired = confirmed.iter().filter(|c| c.expired).count();
     // 確認の記録が無い・読めない案（1 案でも残れば済みにしない。D56 と同じ考え方）
-    let unconfirmed = transfer.drafts.len().saturating_sub(confirmed.len());
+    // 自動で用意しただけの案は数えない (使わない媒体の分で止めない)
+    let unconfirmed = used.len().saturating_sub(confirmed.len());
     if confirmed.is_empty() {
         Step {
             label: "確認",
@@ -595,36 +697,44 @@ fn fourth_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
         };
     };
     // 取り消しは、元の記録の id を指す 1 行で残る（消さない）
-    let voided: BTreeSet<&str> = transfer
-        .posts
-        .iter()
-        .filter(|p| p.kind == "voided")
-        .map(|p| p.voids.as_str())
-        .collect();
-    let live: Vec<&TransferPostRow> = transfer
-        .posts
-        .iter()
-        .filter(|p| matches!(p.kind.as_str(), "started" | "posted"))
-        .filter(|p| !voided.contains(p.id.as_str()))
-        .collect();
+    let live = live_posts(transfer);
     let posted = live.iter().filter(|p| p.kind == "posted").count();
     let started = live.len() - posted;
-    if posted > 0 {
-        let private = live
-            .iter()
-            .filter(|p| p.kind == "posted" && p.visibility == "private")
-            .count();
+    let public = live
+        .iter()
+        .filter(|p| p.kind == "posted" && p.visibility == "public")
+        .count();
+    let private = posted - public;
+    if public > 0 {
         let note = if private > 0 {
-            format!("（うち非公開 {private} 件）")
+            format!("（ほかに非公開 {private} 件）")
         } else {
             String::new()
         };
         Step {
             label: "媒体に入れる",
-            state: format!("入れた記録が {posted} 件{note}"),
+            state: format!("公開した記録が {public} 件{note}"),
             next: None,
             source: SOURCE,
             done: true,
+        }
+    } else if posted > 0 && input.listings.iter().any(|l| l.status == LIVE) {
+        // 非公開で入れた記録だけでも、HubSpot の求人票で掲載中と分かれば止めない (公開はそちらで確かめられる)
+        Step {
+            label: "媒体に入れる",
+            state: format!("非公開で入れた記録が {private} 件（HubSpot の求人票は掲載中）"),
+            next: None,
+            source: SOURCE,
+            done: true,
+        }
+    } else if posted > 0 {
+        // 非公開で入れただけでは、掲載まで済んだことにしない
+        Step {
+            label: "媒体に入れる",
+            state: format!("非公開で入れた記録だけが {private} 件"),
+            next: Some("媒体で公開し、公開した記録（「公開されている」）を入れます".into()),
+            source: SOURCE,
+            done: false,
         }
     } else if started > 0 {
         Step {
@@ -645,23 +755,22 @@ fn fourth_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
     }
 }
 
-/// HubSpot に載らない媒体 (アイデム・ジモティー) に「入れた」記録 (取り消していないもの) の数
+/// HubSpot に載らない媒体 (アイデム・ジモティー) に「公開した」記録 (取り消していないもの) の数。非公開の記録は数えない
 fn off_hubspot_posted(input: &Inputs) -> usize {
     let Some(t) = input.transfer.as_ref() else {
         return 0;
     };
-    let voided: BTreeSet<&str> = (t.posts.iter())
-        .filter(|p| p.kind == "voided")
-        .map(|p| p.voids.as_str())
-        .collect();
-    (t.posts.iter())
-        .filter(|p| p.kind == "posted" && !voided.contains(p.id.as_str()))
+    live_posts(t)
+        .iter()
+        .filter(|p| p.kind == "posted" && p.visibility == "public")
         .filter(|p| OFF_HUBSPOT_MEDIA.contains(&p.medium.as_str()))
         .count()
 }
 
 /// 掲載まで済んだ後にすること (取引のステージは人が HubSpot で移す)
 const AFTER_LIVE: &str = "取引のステージを「求人出稿完了」に移します（人が HubSpot で）。この後は、掲載中になった知らせ・掲載 0 件・7 日応募なしの見張りが続きます";
+/// アイデム・ジモティーだけに載せたとき (求人票が HubSpot に載らず、見張りの 3 つはどれも出ない)
+const AFTER_OFF_HUBSPOT: &str = "取引のステージを「求人出稿完了」に移します（人が HubSpot で）。アイデム・ジモティーは自動の見張りがありません。媒体の画面で掲載を確かめ、掲載が始まったことをお客様に知らせます";
 
 fn fifth_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
     const SOURCE: &str = "HubSpot の求人票の kyuujin_status";
@@ -687,12 +796,12 @@ fn fifth_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
     if live == 0 && off > 0 {
         // アイデム・ジモティーは HubSpot に求人票が載らない。入れた記録 (掲載日と URL) で次へ進める
         warnings.push(format!(
-            "HubSpot の求人票で掲載中は 0 件です。アイデム・ジモティーに入れた記録が {off} 件あり、この媒体の掲載中かはここでは見られません（仮の決め: 入れた記録で次へ進めます）"
+            "HubSpot の求人票で掲載中は 0 件です。アイデム・ジモティーに公開した記録が {off} 件あり、この媒体の掲載中かはここでは見られません（仮の決め: 公開した記録で次へ進めます）"
         ));
         return Step {
             label: "掲載中の求人",
-            state: format!("HubSpot では 0 件・アイデム／ジモティーに入れた記録 {off} 件"),
-            next: Some(AFTER_LIVE.into()),
+            state: format!("HubSpot では 0 件・アイデム／ジモティーに公開した記録 {off} 件"),
+            next: Some(AFTER_OFF_HUBSPOT.into()),
             source: SOURCE,
             done: true,
         };
@@ -710,7 +819,11 @@ fn fifth_step(input: &Inputs, warnings: &mut Vec<String>) -> Step {
         Step {
             label: "掲載中の求人",
             state: format!("{live} 件（求人 {} 件）", input.listings.len()),
-            next: Some(AFTER_LIVE.into()),
+            next: Some(if off > 0 {
+                format!("{AFTER_LIVE}。アイデム・ジモティーに公開した分は自動の見張りがないので、媒体の画面で確かめます")
+            } else {
+                AFTER_LIVE.into()
+            }),
             source: SOURCE,
             done: true,
         }

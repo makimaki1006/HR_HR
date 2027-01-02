@@ -15,6 +15,7 @@ fn listing() -> ListingRow {
         title: "架空の求人".into(),
         status: "公開前".into(),
         entered_at: String::new(),
+        ..Default::default()
     }
 }
 fn record(props: &[(&str, &str)]) -> HubSpotRecord {
@@ -370,4 +371,24 @@ fn 年齢の指摘があっても性別で限る書き方を隠さない() {
         assert!(body.contains("年齢・性別の条件: 30代"), "{body}");
         assert!(!body.contains("年齢を挙げて"), "{body}");
     }
+}
+
+#[test]
+fn 保存した案が本文に入っているかを見分ける() {
+    let facts = saved(|_| {});
+    let draft: DraftSnapshot = serde_json::from_str(&facts).unwrap();
+    // 案をそのまま本文にしたもの (番号の列が空でも入っているとみなす)
+    let body = crate::job_gen::drafts::compose_body(&draft.row);
+    assert!(!saved_draft_not_in_body(&facts, &body));
+    // 本文が直す前のまま
+    let mut old = draft.row.clone();
+    old.insert("キャッチコピー".into(), "直す前の文".into());
+    let old_body = crate::job_gen::drafts::compose_body(&old);
+    assert!(saved_draft_not_in_body(&facts, &old_body));
+    assert!(saved_draft_not_in_body(&facts, ""));
+    // 案が無い・読めない・見送りなら、検査も本文を見るので止めない
+    assert!(!saved_draft_not_in_body("", &old_body));
+    assert!(!saved_draft_not_in_body("{壊れた", &old_body));
+    let rejected = saved(|s| s.review_status = DraftStatus::Rejected);
+    assert!(!saved_draft_not_in_body(&rejected, &old_body));
 }

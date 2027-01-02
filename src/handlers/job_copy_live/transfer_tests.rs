@@ -1299,6 +1299,8 @@ async fn after_the_prepublish_check_every_medium_gets_a_draft_and_a_persons_draf
             assert_eq!(v["updated_at"], mine["updated_at"]);
         } else {
             assert_eq!(v["created_by"], "checker@example.test");
+            // 自動で用意しただけの案と分かる印 (人が保存・確認するまで、確認の数に入れない)
+            assert_eq!(v["updated_by"], AUTO_BY);
         }
     }
     // もう一度呼んでも作り直さない
@@ -1307,4 +1309,38 @@ async fn after_the_prepublish_check_every_medium_gets_a_draft_and_a_persons_draf
     // HRハッカーの求人でなければ作らない (理由を返す)
     let bad = prepare_all(&state, &service, "x1", "checker@example.test").await;
     assert!(bad.is_empty());
+}
+
+#[tokio::test]
+async fn a_checked_draft_not_yet_in_the_body_stops_the_preparation() {
+    // 掲載前の確認が見た原稿 (保存してある求人の案) が、まだ本文に入っていない
+    let draft = crate::job_gen::drafts::DraftSnapshot::from_request(
+        &crate::job_gen::drafts::tests::request(),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let facts = serde_json::to_string(&draft).unwrap();
+    let (state, access, _) = setup(json!({
+        "hs_name": "見本の求人", "id_hrhakkaa": "2002",
+        "hrh_kyuujinhyou_honbun": "案件名：直す前の名前\n仕事内容：直す前の仕事\n雇用形態：正社員\n給与形態：月給\n基本給与 最小：250000",
+        "jobgen_draft_facts": facts,
+        "todoufuken": "千葉県", "shikuchouson": "見本市", "qinwude": "千葉県見本市",
+    }))
+    .await;
+    let service = access.service.clone().unwrap();
+    let got = prepare_all(&state, &service, "1001", "checker@example.test").await;
+    assert_eq!(got.len(), core::media().len());
+    assert!(
+        got.iter().all(|(_, r)| *r == Err(DRAFT_NOT_IN_BODY)),
+        "{got:?}"
+    );
+    let list = run(
+        &state,
+        format!("SELECT {COLUMNS} FROM job_copy_transfer_drafts WHERE source_listing_id=?1"),
+        vec!["1001".into()],
+    )
+    .await
+    .unwrap();
+    // 古い本文から作らない
+    assert!(list.is_empty());
 }

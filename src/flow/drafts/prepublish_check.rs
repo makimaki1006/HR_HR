@@ -153,6 +153,34 @@ fn prop<'a>(r: &'a HubSpotRecord, name: &str) -> &'a str {
         .unwrap_or("")
 }
 
+/// 保存してある求人の案 (掲載前の検査が見る原稿) が、今の HubSpot の本文 (HRハッカー) に入っていないか。
+/// 案が無い・読めない・見送りなら false (検査も本文を見るので、ずれない)。番号の列は、案が空なら比べない
+pub(crate) fn saved_draft_not_in_body(facts: &str, body: &str) -> bool {
+    const ID_COLUMNS: [&str; 3] = ["求人id", "店舗id", "職種id"];
+    let facts = facts.trim();
+    if facts.is_empty() {
+        return false;
+    }
+    let Some(d) = serde_json::from_str::<DraftSnapshot>(facts)
+        .ok()
+        .filter(DraftSnapshot::valid)
+    else {
+        return false;
+    };
+    if d.review_status == DraftStatus::Rejected {
+        return false;
+    }
+    let now = listing_salary_check::parse_body(body);
+    let norm = |v: &str| v.replace("\r\n", "\n").trim().to_string();
+    crate::job_gen::hrhacker::HRHACKER_COLUMNS.iter().any(|c| {
+        let saved = norm(d.row.get(*c).map_or("", String::as_str));
+        if saved.is_empty() && ID_COLUMNS.contains(c) {
+            return false;
+        }
+        saved != norm(now.get(*c).map_or("", String::as_str))
+    })
+}
+
 fn manuscript(record: Option<&HubSpotRecord>) -> Copy {
     let Some(r) = record else {
         return Copy::None("求人票を読めませんでした。検査していません。".into());

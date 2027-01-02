@@ -12,6 +12,7 @@ fn listing(id: &str) -> ListingRow {
         title: format!("合成求人{id}"),
         status: "公開前".into(),
         entered_at: String::new(),
+        ..Default::default()
     }
 }
 
