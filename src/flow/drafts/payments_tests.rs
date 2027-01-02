@@ -338,7 +338,7 @@ async fn 照らしは同時に1つまでで_時間の上限で止まる() {
     static GATE: Semaphore = Semaphore::const_new(1);
     let limit = Duration::from_millis(400);
     // 上限まで終わらない計算
-    let first = tokio::spawn(alone(&GATE, limit, |until| {
+    let first = tokio::spawn(alone(&GATE, limit, limit, |until| {
         while Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -348,18 +348,31 @@ async fn 照らしは同時に1つまでで_時間の上限で止まる() {
         tokio::task::yield_now().await;
     }
     // 待つ人の要求が先に切れても、計算中は次が始まらない
-    let short = alone(&GATE, Duration::from_millis(50), |_| Some(1)).await;
-    assert!(short.unwrap_err().contains("ほかの入金の照らし"));
+    let short = alone(&GATE, Duration::from_millis(50), limit, |_| Some(1)).await;
+    assert!(short.unwrap_err().contains("いまほかの照合中です"));
     first.abort();
     let started = Instant::now();
     assert_eq!(
-        alone(&GATE, Duration::from_secs(5), |_| Some(2)).await,
+        alone(&GATE, Duration::from_secs(5), limit, |_| Some(2)).await,
         Ok(2)
     );
     assert!(started.elapsed() > Duration::from_millis(100));
-    let over = alone(&GATE, Duration::ZERO, |until| {
+    let over = alone(&GATE, limit, Duration::ZERO, |until| {
         (Instant::now() < until).then_some(3)
     })
     .await;
     assert!(over.unwrap_err().contains("時間内に"));
+}
+
+/// 照らしが待ちきれない・順番が来ないときも、部品が待てる 40 秒のうちに理由が返り、印の欄を出せる
+#[tokio::test(start_paused = true)]
+async fn 照らしを待ちきれなければ理由にして先へ進む() {
+    assert!(DRAFT_WAIT + MATCH_LIMIT < DRAFT_CHECK);
+    assert!(DRAFT_CHECK + Duration::from_secs(10) < crate::flow::drafts::build::BUILD_LIMIT);
+    let started = tokio::time::Instant::now();
+    let never = std::future::pending::<Result<(), DraftError>>();
+    let e = in_time(DRAFT_CHECK, never).await.unwrap_err();
+    assert!(e.0.contains("照らさずに出しています"));
+    assert_eq!(started.elapsed(), DRAFT_CHECK);
+    assert_eq!(in_time(DRAFT_CHECK, async { Ok(1) }).await.ok(), Some(1));
 }

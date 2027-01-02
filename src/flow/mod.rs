@@ -34,6 +34,7 @@ pub mod maekaku;
 pub mod members;
 pub mod numbers;
 pub mod order;
+pub mod phone_candidates;
 pub mod read;
 pub(crate) mod recall;
 pub(crate) mod receivables;

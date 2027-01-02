@@ -659,7 +659,18 @@ fn 前から残っている満了の材料集めは次のmtgの準備にまと�
         ["1".to_string(), "2".into()].into(),
         ["3".to_string()].into(),
     );
-    let hidden = volume::fold_carried(run.rule("J23"), &mut tasks, run.go_live, &waiting, &done);
+    let mut folded = std::collections::HashMap::new();
+    let hidden = volume::fold_carried(
+        run.rule("J23"),
+        &mut tasks,
+        run.go_live,
+        &waiting,
+        &done,
+        &mut folded,
+    );
+    // 準備の行を開くと、継続の提案の下書きも並ぶ
+    assert_eq!(folded.len(), 1);
+    assert_eq!(folded["J22d:1:0"][0].rule, "J23");
     assert_eq!(hidden, 1, "準備の行が出るまで待つ分は、件数を知らせる");
     let mut left: Vec<(&str, bool)> = (tasks.iter())
         .map(|t| (t.key.as_str(), t.title.contains("継続の情報を聞く")))

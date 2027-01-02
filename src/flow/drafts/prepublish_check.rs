@@ -153,6 +153,74 @@ fn prop<'a>(r: &'a HubSpotRecord, name: &str) -> &'a str {
         .unwrap_or("")
 }
 
+/// 保存してある求人の案 (掲載前の検査が見る原稿) が、今の HubSpot の本文 (HRハッカー) に入っていないか。
+/// 案が無い・読めない・見送りなら false (検査も本文を見るので、ずれない)。
+/// 比べるのは原稿の文の欄だけ (番号・制作メモ・公開の設定と日時・応募の知らせ先・画像は比べない)。
+/// 空白・改行・HTML の書き方の違いは無視する
+pub(crate) fn saved_draft_not_in_body(facts: &str, body: &str) -> bool {
+    let facts = facts.trim();
+    if facts.is_empty() {
+        return false;
+    }
+    let Some(d) = serde_json::from_str::<DraftSnapshot>(facts)
+        .ok()
+        .filter(DraftSnapshot::valid)
+    else {
+        return false;
+    };
+    if d.review_status == DraftStatus::Rejected {
+        return false;
+    }
+    let now = listing_salary_check::parse_body(body);
+    crate::job_gen::hrhacker::HRHACKER_COLUMNS
+        .iter()
+        .filter(|c| !crate::job_gen::transfer::NOT_CONDITIONS.contains(c) && !c.starts_with("画像"))
+        .any(|c| {
+            plain_text(d.row.get(*c).map_or("", String::as_str))
+                != plain_text(now.get(*c).map_or("", String::as_str))
+        })
+}
+
+/// 保存してある求人の案の画像が、今の本文の画像と違うか (画像は比べていないことを知らせるため)。
+/// 案の画像が空の列は比べない
+pub(crate) fn saved_draft_images_differ(facts: &str, body: &str) -> bool {
+    let Some(d) = serde_json::from_str::<DraftSnapshot>(facts.trim())
+        .ok()
+        .filter(DraftSnapshot::valid)
+        .filter(|d| d.review_status != DraftStatus::Rejected)
+    else {
+        return false;
+    };
+    let now = listing_salary_check::parse_body(body);
+    crate::job_gen::hrhacker::HRHACKER_COLUMNS
+        .iter()
+        .filter(|c| c.starts_with("画像"))
+        .any(|c| {
+            let saved = d.row.get(*c).map_or("", |v| v.trim());
+            !saved.is_empty() && saved != now.get(*c).map_or("", |v| v.trim())
+        })
+}
+
+/// 比べるための文: HTML のタグ (名前の分かるものだけ) と文字の参照を外し、空白と改行を全部除く。
+/// 「<必須>」「<Web面接可>」のような、タグでない < > は文字として残す
+fn plain_text(v: &str) -> String {
+    static TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)</?(?:br|p|div|span|ul|ol|li|b|strong|i|em|u|a|h[1-6]|table|thead|tbody|tfoot|tr|td|th|caption|colgroup|col|font)(?:\s[^<>]*)?/?>",
+        )
+        .unwrap()
+    });
+    let v = TAG.replace_all(v, "");
+    v.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
 fn manuscript(record: Option<&HubSpotRecord>) -> Copy {
     let Some(r) = record else {
         return Copy::None("求人票を読めませんでした。検査していません。".into());

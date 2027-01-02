@@ -198,7 +198,7 @@ const DEFAULT_BLOCKED_SITES: &[&str] = &[
 const ALWAYS_BLOCKED_SITES: &[&str] = &["indeed.com", "indeed.jp"];
 
 /// 読まないサイトの設定を、ホスト名の並びにする (小文字、先頭の `*.` と `.` は外す)。
-fn host_list(v: &Value) -> Vec<String> {
+pub(in crate::flow) fn host_list(v: &Value) -> Vec<String> {
     v.as_str()
         .unwrap_or_default()
         .split(|c: char| c.is_whitespace() || c == ',' || c == '、')
@@ -778,18 +778,23 @@ pub fn garbled(text: &str) -> bool {
     bad >= 20 || (bad >= 3 && bad * 50 > all)
 }
 
-struct Raw {
-    status: u16,
-    content_type: Option<String>,
-    location: Option<String>,
-    bytes: Vec<u8>,
+#[derive(Clone)]
+pub(in crate::flow) struct Raw {
+    pub(in crate::flow) status: u16,
+    pub(in crate::flow) content_type: Option<String>,
+    pub(in crate::flow) location: Option<String>,
+    pub(in crate::flow) bytes: Vec<u8>,
 }
 
 /// 宛先 (ホスト名) を引けなかったときの文。このときだけ、次に登録されている宛先を試す
-const NO_HOST: &str = "宛先を引けませんでした";
+pub(in crate::flow) const NO_HOST: &str = "宛先を引けませんでした";
 
 /// 1 回だけ取りに行く (転送はたどらない)。宛先の検査と、大きさ・時間の上限を付ける。
-async fn fetch_raw(url: &reqwest::Url, max_bytes: usize) -> Result<Raw, String> {
+pub(in crate::flow) async fn fetch_raw(
+    url: &reqwest::Url,
+    max_bytes: usize,
+    user_agent: &str,
+) -> Result<Raw, String> {
     check_url(url)?;
     let host = url
         .host_str()
@@ -815,7 +820,7 @@ async fn fetch_raw(url: &reqwest::Url, max_bytes: usize) -> Result<Raw, String> 
         .connect_timeout(SITE_CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .user_agent(USER_AGENT)
+        .user_agent(user_agent)
         // 検査した IP に固定する (取り直しの DNS で社内の宛先にすり替えられないように)
         .resolve(&host, addrs[0])
         .build()
@@ -856,27 +861,34 @@ async fn fetch_raw(url: &reqwest::Url, max_bytes: usize) -> Result<Raw, String> 
 }
 
 /// 1 回取りに行く口 (本物はネット、試験は偽の返事)。
-type Fetched<'a> = Pin<Box<dyn Future<Output = Result<Raw, String>> + Send + 'a>>;
+pub(in crate::flow) type Fetched<'a> =
+    Pin<Box<dyn Future<Output = Result<Raw, String>> + Send + 'a>>;
 
-trait Fetcher: Sync {
+pub(in crate::flow) trait Fetcher: Sync {
     fn get<'a>(&'a self, url: &'a reqwest::Url, max_bytes: usize) -> Fetched<'a>;
+    /// `robots.txt` の User-agent と比べる名前
+    fn token(&self) -> &str {
+        UA_TOKEN
+    }
 }
 
 struct Net;
 
 impl Fetcher for Net {
     fn get<'a>(&'a self, url: &'a reqwest::Url, max_bytes: usize) -> Fetched<'a> {
-        Box::pin(fetch_raw(url, max_bytes))
+        Box::pin(fetch_raw(url, max_bytes, USER_AGENT))
     }
 }
 
 /// サイトの 1 ページ (文字にしたもの)。
-struct Page {
-    url: String,
-    text: String,
+pub(in crate::flow) struct Page {
+    pub(in crate::flow) url: String,
+    pub(in crate::flow) text: String,
+    /// 元の HTML (ページの中のリンクを見るとき用)
+    pub(in crate::flow) html: String,
 }
 
-fn strip_www(host: &str) -> String {
+pub(in crate::flow) fn strip_www(host: &str) -> String {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
     h.strip_prefix("www.").map(str::to_string).unwrap_or(h)
 }
@@ -940,11 +952,11 @@ async fn site_allowed(
         path.push('?');
         path.push_str(q);
     }
-    Ok(robots_allows(&text, &path, UA_TOKEN))
+    Ok(robots_allows(&text, &path, f.token()))
 }
 
 /// 会社のサイトの 1 ページを読む。転送は 2 回までで、転送先も同じ検査を通る。
-async fn fetch_page(
+pub(in crate::flow) async fn fetch_page(
     url: &reqwest::Url,
     blocked: &[String],
     f: &dyn Fetcher,
@@ -988,13 +1000,15 @@ async fn fetch_page(
                 return Err("文字のページではないため読みません".into());
             }
         }
-        let text = html_to_text(&decode(&raw.bytes, raw.content_type.as_deref()));
+        let html = decode(&raw.bytes, raw.content_type.as_deref());
+        let text = html_to_text(&html);
         if garbled(&text) {
             return Err("文字化けが多いため読めませんでした".into());
         }
         return Ok(Page {
             url: current.to_string(),
             text,
+            html,
         });
     }
     Err("転送が多すぎます".into())

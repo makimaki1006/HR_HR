@@ -71,7 +71,7 @@ async fn check(
         crate::flow::worker::FlowState::effective(&ctx.flow.settings(state.audit.as_ref()).await);
     let (days, yearly) = cfg.holiday_set();
     let cal = crate::flow::detect::BusinessCalendar::new(days, yearly);
-    let done = payments::match_alone(move |until| {
+    let done = payments::match_alone(payments::MATCH_LIMIT, move |until| {
         payments_csv::check(
             &statement, &bills, cut, today, &cal, &billing, &matching, until,
         )

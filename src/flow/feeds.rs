@@ -64,7 +64,16 @@ pub(crate) async fn feed_all(flow: &Arc<FlowState>, state: &Arc<AppState>) {
     if use_zero || use_quiet {
         let mut works = works().await;
         if use_zero {
-            flow.feed(zero, zero_live(&works, today));
+            // アイデム・ジモティーは求人票が HubSpot に載らない。公開した記録があれば、その旨を添える (読むのは 1 文)
+            let off = match (&works, audit) {
+                (Ok(w), Some(a)) if !w.zero_live(today).deals.is_empty() => {
+                    crate::flow::drafts::listing_status::off_hubspot_public_listings(a)
+                        .await
+                        .ok()
+                }
+                _ => None,
+            };
+            flow.feed(zero, zero_live(&works, today, off.as_ref()));
         }
         if use_quiet {
             let on = weekly_day(today, &cal);
@@ -321,12 +330,23 @@ fn found(
     ))
 }
 
-fn zero_live(works: &Result<Works, String>, today: NaiveDate) -> Fed {
+fn zero_live(
+    works: &Result<Works, String>,
+    today: NaiveDate,
+    off_hubspot: Option<&BTreeSet<String>>,
+) -> Fed {
     let w = works.as_ref().map_err(String::clone)?;
     let unknown = "掲載中の求人が 0 件か、いつ終わったかを確かめられない";
     found(w, w.zero_live(today), unknown, |d, ended| {
+        let off =
+            off_hubspot.is_some_and(|set| w.listing_ids(&d.id).iter().any(|l| set.contains(l)));
+        let note = if off {
+            "。アイデム・ジモティーに公開した記録があります（この媒体の掲載は自動では見ていないので、媒体の画面で確かめます）"
+        } else {
+            ""
+        };
         let title = format!(
-            "{}（掲載中の求人 0 件、最後の掲載は {} まで。アイデム・ブルルは見ていません）",
+            "{}（掲載中の求人 0 件、最後の掲載は {} まで。アイデム・ブルルは見ていません{note}）",
             deal_name(d),
             ended.format("%m/%d")
         );

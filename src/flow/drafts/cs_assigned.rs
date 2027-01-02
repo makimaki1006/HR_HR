@@ -1,6 +1,6 @@
 //! 2-8 担当決定の知らせ（初回 MTG の候補日つき）の下書きと、初回 MTG の予定日の記録。
 //!
-//! CS の担当が決まったら（J17b）、顧客あての下書き（担当名・これからの流れ・候補日 3 つ）を作る。
+//! CS の担当が決まったら（J17b。契約開始日からは J19e・J19d・J19）、顧客あての下書き（担当名・これからの流れ・候補日 3 つ）を作る。
 //! 候補日は担当の Zoom の「これからの会議」（ADR-048 と同じ読み方）から、契約開始日の前後 10 営業日（設定）の
 //! 空いている枠を 1 日 1 枠で 3 つ（設定）出す。
 //!
@@ -96,8 +96,9 @@ impl Drafter for CsAssigned {
         "担当決定の知らせと初回 MTG の候補日"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        // J17b（consultant が入って 1 営業日、初回 MTG の予定日の記録が無い）の決まりは 2-0 の 2 段目で足す
-        &["J17b"]
+        // 契約開始日から J17b は J19e・J19 に譲って消えるので、そちらの行にも付ける。
+        // J19d は予定日が入った後の行。日を変えるときに使う
+        &["J17b", "J19e", "J19d", "J19"]
     }
     fn settings(&self) -> Vec<&'static SettingSpec> {
         vec![&SLOTS, &MAIL_SUBJECT, &MAIL_BODY]
@@ -633,6 +634,15 @@ pub fn assemble(task: &FlowTask, input: &Inputs, settings: &Resolved) -> Vec<Flo
         "空いている枠は Zoom の予定だけで見ています。社内の会議など、Zoom に無い予定は分かりません。"
             .to_string(),
     ];
+    if let Some(r) = &input.record {
+        warnings.insert(
+            0,
+            format!(
+                "初回 MTG の予定日（{}）がもう入っています。この文は、日をまだ知らせていないか、日を変えるときだけ使います。",
+                r.value
+            ),
+        );
+    }
     let cal = calendar(&settings.slots.holidays);
     let (slots, slot_warnings) = match (&input.zoom, input.contract_start) {
         (ZoomState::Read(busy), Some(base)) => {
