@@ -275,7 +275,11 @@ fn もう公開中の媒体は載せるよう促さない() {
     );
     assert_eq!(current(&d, "確認"), "確認済み（2026-12-14）");
     let d = made(None, vec![]);
-    assert!(d.warnings[0].contains("読めませんでした"), "{:?}", d.warnings);
+    assert!(
+        d.warnings[0].contains("読めませんでした"),
+        "{:?}",
+        d.warnings
+    );
     // HR_HR から入れて公開された求人なら、済んだ工程として数える
     let d = made(live(true), vec![post_row("p1", "posted", "public", "")]);
     assert!(d.title.contains("すべて進んでいます"), "{}", d.title);

@@ -160,13 +160,17 @@ pub(crate) async fn of(
     let unique = |v: &HashMap<String, Vec<String>>| -> BTreeSet<String> {
         v.values().flatten().cloned().collect()
     };
-    let deals_of = (hs.batch_association_ids_complete(LISTING, "deals", ids).await)
+    let deals_of = (hs
+        .batch_association_ids_complete(LISTING, "deals", ids)
+        .await)
         .map_err(failed)?;
     let deals: Vec<String> = unique(&deals_of).into_iter().collect();
     let listings_of = if deals.is_empty() {
         HashMap::new()
     } else {
-        (hs.batch_association_ids_complete("deals", LISTING, &deals).await).map_err(failed)?
+        (hs.batch_association_ids_complete("deals", LISTING, &deals)
+            .await)
+            .map_err(failed)?
     };
     let mut all = unique(&listings_of);
     all.extend(ids.iter().cloned());
@@ -214,7 +218,10 @@ mod tests {
     #[test]
     fn 住所は書き方をそろえて比べ_番地の区切りは残す() {
         for (a, b) in [
-            ("見本県見本市中区倉田３３１番地３", "見本県見本市中区倉田331-3"),
+            (
+                "見本県見本市中区倉田３３１番地３",
+                "見本県見本市中区倉田331-3",
+            ),
             ("見本市大字浮谷７０５番地１", "見本市 浮谷705－1"),
             ("見本市常葉町字樋ノ口35", "見本市常葉町樋ノ口35番地"),
             ("見本市丸山1丁目1214", "見本市丸山1-1214"),
@@ -223,29 +230,52 @@ mod tests {
         }
         assert_ne!(place_key("見本市倉田33-1"), place_key("見本市倉田3-31"));
         assert_ne!(place_key("見本市"), place_key("見本市倉田33-1"));
-        assert_eq!(title_key("【急募】４ｔ ドライバー"), title_key("急募・4Tドライバー"));
+        assert_eq!(
+            title_key("【急募】４ｔ ドライバー"),
+            title_key("急募・4Tドライバー")
+        );
     }
 
     #[test]
     fn 求人名と勤務地が両方合うときだけ同じとし_ほかは決めきれないとする() {
         let live = ("kyuujin_status", "公開中");
         let here = ("kinmuchi_juusho", "見本市倉田331-3");
-        let source = row("1", &[("hs_name", "4tドライバー"), ("id_hrhakkaa", "77"), live, here]);
+        let source = row(
+            "1",
+            &[
+                ("hs_name", "4tドライバー"),
+                ("id_hrhakkaa", "77"),
+                live,
+                here,
+            ],
+        );
         let job = |id: &str, name: &str, medium: &str, at: &str| {
-            row(id, &[("hs_name", name), (medium, "9"), live, ("qinwude", at)])
+            row(
+                id,
+                &[("hs_name", name), (medium, "9"), live, ("qinwude", at)],
+            )
         };
         let air = |name: &str, at: &str| job("2", name, "id_airwork", at);
         let result = |others: &[HubSpotRecord]| {
             let mut mates = vec![&source];
             mates.extend(others);
             let found = compare(&source, &mates);
-            found.into_iter().map(|m| (m.medium, m.same, m.jobs.len())).collect::<Vec<_>>()
+            found
+                .into_iter()
+                .map(|m| (m.medium, m.same, m.jobs.len()))
+                .collect::<Vec<_>>()
         };
         let a = |same: bool, n: usize| vec![("airwork".to_string(), same, n)];
         assert!(result(&[]).is_empty());
-        assert_eq!(result(&[air("４ｔ ドライバー", "見本市倉田331番地3")]), a(true, 1));
+        assert_eq!(
+            result(&[air("４ｔ ドライバー", "見本市倉田331番地3")]),
+            a(true, 1)
+        );
         // 勤務地だけ・求人名だけ・勤務地が空は、決めきれない
-        assert_eq!(result(&[air("4t運搬ドライバー", "見本市倉田331-3")]), a(false, 1));
+        assert_eq!(
+            result(&[air("4t運搬ドライバー", "見本市倉田331-3")]),
+            a(false, 1)
+        );
         assert_eq!(result(&[air("4tドライバー", "見本市")]), a(false, 1));
         assert_eq!(result(&[air("4tドライバー", "")]), a(false, 1));
         // 同じ求人があれば、その求人だけを出す
@@ -257,9 +287,13 @@ mod tests {
         // リクロジは、元の求人番号が同じなら名前が違っても同じ求人
         let mut moto = job("4", "配送スタッフ", "id_reclogi", "見本市");
         moto.properties.insert(MOTO.into(), Some("77".into()));
-        assert_eq!(result(&[moto.clone()]), vec![("rikurozi".to_string(), true, 1)]);
+        assert_eq!(
+            result(&[moto.clone()]),
+            vec![("rikurozi".to_string(), true, 1)]
+        );
         // 終わった求人は見ない
-        moto.properties.insert("kyuujin_status".into(), Some("公開終了".into()));
+        moto.properties
+            .insert("kyuujin_status".into(), Some("公開終了".into()));
         assert!(result(&[moto]).is_empty());
         // 元の求人票そのものが AirWork にも出ている
         let mut two = source.clone();

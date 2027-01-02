@@ -3476,7 +3476,10 @@ async fn 公開中で登録された求人も_確認から公開の記録まで�
     let t = "2027-05-26T11:00";
     let fields = status(t).await.into_iter().flat_map(|d| d.fields);
     let shown: Vec<String> = fields.filter_map(|f| f.current).collect();
-    assert!(shown.iter().any(|x| x.starts_with("もう公開中です: ")), "{shown:?}");
+    assert!(
+        shown.iter().any(|x| x.starts_with("もう公開中です: ")),
+        "{shown:?}"
+    );
     assert!(title(status(t).await).contains("止まっている所: 確認"));
     let run = |sql: &'static str| {
         crate::crm::talk_review::store::blocking(&c.audit, move |db| db.execute(sql, &[]))

@@ -631,9 +631,10 @@ fn stop_if_live(medium: &str, live: &Live) -> Result<(), ReadError> {
     }
     match live {
         Err(()) => Err(err(StatusCode::BAD_GATEWAY, "transfer_live_unread")),
-        Ok(list) if list.iter().any(|m| m.same && m.medium == medium) => {
-            Err(err(StatusCode::UNPROCESSABLE_ENTITY, "transfer_already_live"))
-        }
+        Ok(list) if list.iter().any(|m| m.same && m.medium == medium) => Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "transfer_already_live",
+        )),
         Ok(_) => Ok(()),
     }
 }

@@ -1754,7 +1754,11 @@ async fn listing_states(
         return Ok(HashMap::new());
     }
     stats.other_calls += ids.len().div_ceil(100) as u32;
-    let rows = client.batch_read("0-420", ids, &["kyuujin_status", LISTING_CREATED, LISTING_OPENED]);
+    let rows = client.batch_read(
+        "0-420",
+        ids,
+        &["kyuujin_status", LISTING_CREATED, LISTING_OPENED],
+    );
     Ok((rows.await?.into_iter())
         .map(|r| {
             let get = |k: &str| r.properties.get(k).cloned().flatten().unwrap_or_default();
