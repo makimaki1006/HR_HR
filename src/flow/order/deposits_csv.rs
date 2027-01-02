@@ -69,7 +69,7 @@ pub struct Statement {
     pub deposits: Vec<Deposit>,
     /// 明細の最初の日と最後の日 (出金の行も入れる)
     pub range: Option<(NaiveDate, NaiveDate)>,
-    /// 日付か金額を読めない行の数
+    /// 日付か金額を読めない行の数 (出金と分かる行・合計の行は入れない)
     pub unread: usize,
     /// 入金か出金か分からない行の数
     pub unknown: usize,
@@ -219,14 +219,18 @@ pub fn read(bytes: &[u8]) -> Result<Statement, String> {
         if let Some(d) = on {
             out.range = Some(out.range.map_or((d, d), |(a, b)| (a.min(d), b.max(d))));
         }
-        // 入金だけの列が空の行は出金
-        if c.only_in && cell(c.amount).is_empty() {
-            out.unread += usize::from(on.is_none() && !cell(c.date).is_empty());
+        // 入金だけの列が空の行は出金。日付の無い合計の行は、明細ではない
+        let total = || {
+            r.iter()
+                .any(|v| ["合計", "小計", "総合計", "総計", "計"].contains(&norm(v).as_str()))
+        };
+        if (c.only_in && cell(c.amount).is_empty()) || (on.is_none() && total()) {
             continue;
         }
         let amount = yen(cell(c.amount));
         let (Some(on), Some(amount)) = (on, amount) else {
-            out.unread += 1;
+            let minus = !c.only_in && c.direction.and_then(|i| is_in(cell(i))) == Some(false);
+            out.unread += usize::from(!minus);
             continue;
         };
         let plus = match c.direction.map(cell) {
@@ -316,6 +320,14 @@ mod tests {
         );
         assert_eq!(s.deposits[0].id, "3 行目");
         assert_eq!(s.unread, 1);
+        // 出金と分かる行と、日付の無い合計の行は、読めない入金に数えない
+        let t = read(
+            "取引日,金額,収支,取引内容\n2026-12-01,5000,入金,架空\n12/25,300,出金,架空\n\
+             ,5300,,合計\n12/25,700,入金,架空\n"
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!((t.deposits.len(), t.unread, t.unknown), (1, 1, 0), "{t:?}");
         assert_eq!(
             s.range,
             Some(("2026-12-01".parse().unwrap(), "2026-12-03".parse().unwrap()))
